@@ -683,6 +683,7 @@ _WF_ARMS = (
     "wf_outbox_retention",
     "wf_loop_budget",
     "wf_phantom_reap",
+    "wf_cancelled_claims",
     "wf_nodeless_root_reap",
     "wf_progress_ring_prune",
     # the cross-run cache's step-cache expiry arm: pure append, same as every arm before.

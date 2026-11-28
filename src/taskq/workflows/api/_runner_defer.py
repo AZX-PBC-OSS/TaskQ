@@ -180,11 +180,13 @@ class _DeferHost(Protocol):
         worker_id: JobId,
         attempt: int,
         claim_epoch: int,
-    ) -> None:
+    ) -> str | None:
         """the LOOP'S own EXHAUSTION DOOR (the exhausted verdict's route
         for the loop's deferral — the loop's named state + STRANDED-FLOW
         + the escalation ride the loop's own machinery, never a
-        re-spelling)."""
+        re-spelling). Returns ``"cancelled"`` when an operator cancel owns
+        the terminal, ``"fenced"`` when that recovery loses the claim, and
+        ``None`` for the ordinary failure or an exhaust-CAS refusal."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,7 +460,7 @@ async def route_defer_terminal(
     error_message: str,
     terminal_effect: TerminalEffect | None = None,
     terminal_reason: TerminalEffectReason = "retry_exhausted",
-) -> None:
+) -> str | None:
     """the TERMINAL VERDICTS' SHARED ROUTE (the wf terminal door's own
     mechanics — the ledger's terminal + the door + the projection ride):
     the one identical shape both doors' terminal verdicts run, factored
@@ -476,7 +478,11 @@ async def route_defer_terminal(
     The DOORS' SEMANTICS live at the call sites (which verdict routes
     which door with which vocabulary — the step's exhaustion finalizes
     through this door, the loop's through ``_exhaust_loop``'s named
-    state); this function is the shape they share, never a decision."""
+    state); this function is the shape they share, never a decision.
+
+    Returns the outcome the finalize actually committed, or ``None`` when its
+    fence declined. A late cancelled-run conversion therefore governs the
+    caller's echo as well as the durable rows and projection."""
     from taskq.workflows.engine import finalize_node
 
     # The engine's tx1 is the sole job + current-ledger + attempt + event
@@ -517,6 +523,7 @@ async def route_defer_terminal(
                 ),
             },
         )
+    return final.outcome if final.applied else None
 
 
 async def policy_retry_defer(
@@ -563,7 +570,7 @@ async def policy_retry_defer(
         if cancelled
         else f"{signal_name} reached the workflow non_consuming_limit without consuming max_attempts"
     )
-    await route_defer_terminal(
+    committed_outcome = await route_defer_terminal(
         pool,
         wsql,
         flow_id=flow_id,
@@ -581,7 +588,9 @@ async def policy_retry_defer(
         terminal_effect=None if cancelled else terminal_effect,
         terminal_reason="non_consuming_exhausted",
     )
-    return "cancelled" if cancelled else "laddered"
+    if committed_outcome is None:
+        return "fenced"
+    return "cancelled" if committed_outcome == "cancelled" else "laddered"
 
 
 class DeferOps(_DeferHost):
@@ -701,7 +710,7 @@ class DeferOps(_DeferHost):
             if exhausted
             else "cancelled while deferring (the operator's cancel outranks the deferral)"
         )
-        await route_defer_terminal(
+        committed_outcome = await route_defer_terminal(
             self.pool,
             self.wsql,
             flow_id=flow_id,
@@ -718,6 +727,9 @@ class DeferOps(_DeferHost):
             error_message=error_message,
             terminal_effect=self._terminal_effect_for(None, row) if exhausted else None,
         )
+        outcome = committed_outcome or "fenced"
+        if outcome == "cancelled":
+            error_class = WORKFLOW_CANCELLED_CLASS
         logger.info(
             "node.defer-terminal",
             run_id=str(flow_id),
@@ -729,4 +741,6 @@ class DeferOps(_DeferHost):
         # The exhausted budget is the ladder's own face (the budget's
         # terminal); the cancel-fenced node is the cancel's. Both labels
         # name the verdict's owner, never a body failure class.
-        return "laddered" if exhausted else "cancelled"
+        if outcome == "fenced":
+            return "fenced"
+        return "laddered" if outcome == "failed" else "cancelled"

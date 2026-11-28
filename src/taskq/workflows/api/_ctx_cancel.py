@@ -139,8 +139,11 @@ class CancelState:
             self._event.set()
             return
         self._origin = origin
-        self._reason = reason
-        self._principal = principal
+        # Reason and principal describe the operator's request only. A
+        # shutdown carries no such record on the fleet carrier; accepting
+        # metadata here must not invent one on the direct door.
+        self._reason = reason if origin is CancelOrigin.OPERATOR else None
+        self._principal = principal if origin is CancelOrigin.OPERATOR else None
         self._event.set()
 
 

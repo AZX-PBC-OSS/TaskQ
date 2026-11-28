@@ -29,6 +29,7 @@ from taskq.workflows._progress import (
     MESSAGE_TERMINAL_MAX,
 )
 from taskq.workflows.api._attempt import AttemptClaim, repend_attempt
+from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
 from taskq.workflows.api._sql_runner import (
     NODE_DEADLINE_REPEND_SQL,
     render_sql,
@@ -497,8 +498,6 @@ class LadderOps(_LadderHost):
             if disposition == "repended":
                 return "retried"
             if disposition == "cancel_fenced":
-                from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
-
                 await self._project_auto(
                     flow_id,
                     JobId(row["id"]),
@@ -541,23 +540,26 @@ class LadderOps(_LadderHost):
         )
         await self._drain_created_intent(flow_id, final.intent_created)
         if final.applied:
+            committed_cancel = final.outcome == "cancelled"
             await self._project_auto(
                 flow_id,
                 JobId(row["id"]),
                 KIND_NODE_TERMINAL,
                 {
-                    "outcome": "failed",
+                    "outcome": final.outcome,
                     "step_key": row["step_key"],
                     # THE RECORD'S OWN TRUTH, projected (L-2): the same
                     # leaf the terminal write just used — the deterministic
                     # LEAF's own class name (a grouped deterministic error
                     # projects the leaf, never the group's wrapper name).
-                    # The projection is best-effort freshness, but it must
-                    # not disagree with the durable record it mirrors.
-                    "error_class": recorded_class,
+                    # A cancel winning the terminal race instead supplies its
+                    # own class, matching the converted jobs/ledger records.
+                    "error_class": (
+                        WORKFLOW_CANCELLED_CLASS if committed_cancel else recorded_class
+                    ),
                 },
             )
-            return "failed"
+            return "cancelled" if committed_cancel else "failed"
         # applied=False on a claimed path is the terminal-mark CAS's fence: a
         # peer owns the row (the ledger records this attempt 'fenced'). The
         # identity-less arm (ledger_id is None) is not a fence and keeps the
@@ -603,10 +605,7 @@ class LadderOps(_LadderHost):
         Returns the attempt's outcome label (the caller's log line — the
         ROW is the truth, this is the record's echo): ``"laddered"`` /
         ``"cancelled"`` / ``"fenced"``."""
-        from taskq.workflows.api._runner_defer import (
-            WORKFLOW_CANCELLED_CLASS,
-            route_defer_terminal,
-        )
+        from taskq.workflows.api._runner_defer import route_defer_terminal
 
         fallback = (
             (node.max_attempts, node.retry_kind or "transient")
@@ -680,13 +679,12 @@ class LadderOps(_LadderHost):
                             None,
                             ledger_claimed_at,
                         )
-                    else:
-                        # the attempt's failed row, the deadline's truthful
-                        # stamp — on both live faces (the repended retry and
-                        # the exhausted terminal: the attempt executed and the
-                        # deadline ended it) — keyed on the claim's own instant
-                        # (the re-mint guard: the failed stamp cannot land on a
-                        # re-minted live winner's ledger row).
+                    elif not exhausted:
+                        # A repended attempt needs its failed history now. The
+                        # exhausted terminal instead lets finalize_node write
+                        # the ledger with the jobs row in one transaction; a
+                        # cancel racing that finalize may convert both to
+                        # cancelled, which a premature failed write would block.
                         await conn.execute(
                             self.wsql.ledger_terminal_by_id,
                             ledger_id,
@@ -709,7 +707,7 @@ class LadderOps(_LadderHost):
             # the node terminalises through the wf terminal door (the own route
             # — the ledger's terminal + finalize_node + the projection ride
             # it).
-            await route_defer_terminal(
+            committed = await route_defer_terminal(
                 self.pool,
                 self.wsql,
                 flow_id=flow_id,
@@ -728,16 +726,18 @@ class LadderOps(_LadderHost):
                 ),
             )
             logger.info(
-                "node.deadline-cancelled",
+                "node.deadline-cancelled" if committed == "cancelled" else "node.deadline-fenced",
                 run_id=str(flow_id),
                 node=row["step_key"],
                 error_class=WORKFLOW_CANCELLED_CLASS,
             )
-            return "cancelled"
+            return "cancelled" if committed == "cancelled" else "fenced"
         # the row re-pended at the backoff (the burn's retry). The budget's
         # bound: past max_attempts — or a ``permanent`` kind — the deadline
         # terminal-fails the node (the ladder's own exhaustion face, the
         # deadline's stamp on the record).
+        committed_cancel = False
+        terminal_fenced = False
         if exhausted:
             final = await finalize_node(
                 self.pool,
@@ -760,15 +760,19 @@ class LadderOps(_LadderHost):
                 terminal_reason="deadline",
             )
             await self._drain_created_intent(flow_id, final.intent_created)
+            committed_cancel = final.applied and final.outcome == "cancelled"
+            terminal_fenced = not final.applied and ledger_id is not None
             if final.applied:
                 await self._project_auto(
                     flow_id,
                     JobId(row["id"]),
                     KIND_NODE_TERMINAL,
                     {
-                        "outcome": "failed",
+                        "outcome": final.outcome,
                         "step_key": row["step_key"],
-                        "error_class": DEADLINE_ERROR_CLASS,
+                        "error_class": (
+                            WORKFLOW_CANCELLED_CLASS if committed_cancel else DEADLINE_ERROR_CLASS
+                        ),
                     },
                 )
         logger.info(
@@ -779,7 +783,9 @@ class LadderOps(_LadderHost):
             error_class=DEADLINE_ERROR_CLASS,
             exhausted=exhausted,
         )
-        return "laddered"
+        if terminal_fenced:
+            return "fenced"
+        return "cancelled" if committed_cancel else "laddered"
 
     async def _reclaim_step(
         self,

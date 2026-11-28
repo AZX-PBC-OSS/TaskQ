@@ -522,6 +522,14 @@ def test_caller_supplied_connection_classes_win_over_the_guard() -> None:
 
 # ── the subprocess cousin: the documented contract ────────────────────
 
+#: The fd-inheritance probes walk ``/proc/self/fd``: a Linux-only kernel
+#: interface. Without it the walk cannot see an inherited socket at all, so
+#: the pin's precondition does not exist on platforms that export no /proc.
+_needs_proc_fds = pytest.mark.skipif(
+    not os.path.isdir("/proc/self/fd"),
+    reason="the fd-inheritance probe reads /proc/self/fd; this platform does not expose it",
+)
+
 
 def _socket_fd_count() -> int:
     """How many of THIS process's fds are sockets (/proc, Linux)."""
@@ -536,6 +544,7 @@ def _socket_fd_count() -> int:
     return count
 
 
+@_needs_proc_fds
 async def test_subprocess_default_close_fds_drops_the_inherited_wire(pg_dsn: str) -> None:
     """The gentler cousin's contract, pinned against a live pool: Python's
     ``subprocess`` default (``close_fds=True``) drops every inherited

@@ -275,6 +275,7 @@ async def _classify_own_ledger_no_match(
     ledger_id: JobId,
     flow_id: JobId,
     step_key: str,
+    outcome: str,
 ) -> None:
     """The admitted terminal write matched nothing: classify the no-match
     on the row's OWN current state (one keyed read, only on this rare
@@ -290,6 +291,16 @@ async def _classify_own_ledger_no_match(
         "WHERE id = $1",
         ledger_id,
     )
+    if row is not None and row["status"] == "fenced" and outcome == "cancelled":
+        # A phantom fence can land after the recovery read re-stamped nothing
+        # and before this terminal write. Its newer instant is not an
+        # idempotent cancelled record. Roll the jobs terminal back with this
+        # raise; the next recovery pass adopts the fenced row and settles it.
+        raise RuntimeError(
+            f"the workflow ledger's cancelled terminal lost its exact claim "
+            f"(flow {flow_id}, step {step_key!r}, ledger {ledger_id}) to a "
+            "concurrent fence; the transaction rolled back so recovery can retry"
+        )
     if row is not None and row["status"] not in ("running", "awaited", "crashed"):
         logger.info(
             "wf.ledger-terminal-idempotent-nomatch",
@@ -450,7 +461,9 @@ async def _run_tx1(
             # (the logged no-op behavior), or the running-ledger PHANTOM the
             # fence exists to prevent (raise; the tx rolls back).
             if written != "UPDATE 1":
-                await _classify_own_ledger_no_match(conn, wsql, ledger_id, flow_id, step_key)
+                await _classify_own_ledger_no_match(
+                    conn, wsql, ledger_id, flow_id, step_key, outcome
+                )
 
         if fork is not None:
             await insert_fork(

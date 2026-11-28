@@ -110,6 +110,7 @@ from taskq.workflows._sql_status import (
     WORKFLOW_ROOT_MAINTAIN_SQL,
 )
 from taskq.workflows._sql_sweep import (
+    CANCELLED_CLAIM_CANDIDATES_SQL,
     EDGE_RETENTION_SQL,
     HOLD_STAMP_RECONCILE_SQL,
     JOIN_BODY_UNAVAILABLE_SQL,
@@ -242,6 +243,7 @@ class WorkflowSql:
     ledger_fence_by_id: str
     ledger_row_status_by_id: str
     phantom_reap: str
+    cancelled_claim_candidates: str
     nodeless_root_reap: str
     node_insert: str
     node_edge: str
@@ -342,6 +344,7 @@ class WorkflowSql:
             ledger_fence_by_id=render(LEDGER_FENCE_BY_ID_SQL),
             ledger_row_status_by_id=render(LEDGER_ROW_STATUS_BY_ID_SQL),
             phantom_reap=render(PHANTOM_REAP_SQL),
+            cancelled_claim_candidates=render(CANCELLED_CLAIM_CANDIDATES_SQL),
             nodeless_root_reap=render(NODELESS_ROOT_REAP_SQL),
             node_insert=render(NODE_INSERT_SQL),
             node_edge=render(NODE_EDGE_SQL),

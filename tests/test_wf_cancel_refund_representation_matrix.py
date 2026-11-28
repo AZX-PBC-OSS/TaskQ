@@ -459,7 +459,25 @@ async def _drive_heartbeat_reconcile(
             job,
         )
     deps = _heartbeat_deps(_dsn_by_schema[schema], schema, pool)
-    await _one_tick(deps, worker)
+    # A tick that times out under a loaded full-suite host is a failed beat,
+    # not a successful reconcile: heartbeat_loop retries it promptly. Drive
+    # the real loop until the committed refund is visible, but never excuse a
+    # successful tick that leaves the orphan charged.
+    for _tick in range(4):
+        await _one_tick(deps, worker)
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f'SELECT attempt::int AS attempt, started_at FROM "{schema}".jobs WHERE id = $1',
+                job,
+            )
+        assert row is not None
+        if int(row["attempt"]) == 0 and row["started_at"] is None:
+            return
+        assert deps.heartbeat_failures > 0, (
+            "a successful heartbeat tick left the lost claim unreconciled",
+            dict(row),
+        )
+    raise AssertionError("the lost claim remained charged after four real heartbeat ticks")
 
 
 async def _drive_reclaim_crashed(

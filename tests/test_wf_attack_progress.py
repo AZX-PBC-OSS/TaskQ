@@ -25,6 +25,7 @@ storage).
 # ruff: noqa: S608  # Why: every f-string SQL below interpolates only the module fixture's own throwaway schema identifier (validated against the fixtures' _IDENT_RE) or renders the engine's own named constants with a named mutation; all values are $n-bound.
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -277,6 +278,61 @@ async def test_f_prog_4_the_refusal_classifies_permanent(
         f"(jobs.attempt={row['attempt']}) laddered as TRANSIENT before "
         "terminal-failing — the refusal must classify PERMANENT (one attempt, "
         "terminal, loud) or the taxonomy must name why it doesn't"
+    )
+
+
+async def test_a_submission_during_close_waits_for_the_next_explicit_close(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A detached body's emission during the attempt's close must not ride
+    the cadence flush that close is reaping. It remains buffered for a later
+    explicit close, which is the supported post-terminal freshness update."""
+    flow = await seed_flow(wf_conn, wf_schema)
+    node = await seed_running_node(wf_conn, wf_schema, flow)
+    emitter = ProgressEmitter(wf_pool, wf_sql, flow_id=flow, node_id=node, cadence_s=0)
+    first_flush_started = asyncio.Event()
+    release_first_flush = asyncio.Event()
+    real_flush_once = emitter._flush_once  # pyright: ignore[reportPrivateUsage]
+    flush_calls = 0
+
+    async def _gated_flush_once() -> None:
+        nonlocal flush_calls
+        flush_calls += 1
+        if flush_calls == 1:
+            first_flush_started.set()
+            await release_first_flush.wait()
+        await real_flush_once()
+
+    monkeypatch.setattr(emitter, "_flush_once", _gated_flush_once)
+    await emitter.emit(10, "before-close", None)
+    closer = asyncio.create_task(emitter.aclose())
+    await asyncio.wait_for(first_flush_started.wait(), timeout=5.0)
+
+    # The close is now reaping an already-armed cadence flush. This is the
+    # detached body's unwind window, not a new emission after close returned.
+    await emitter.emit(90, "during-close", None)
+    release_first_flush.set()
+    await asyncio.wait_for(closer, timeout=5.0)
+
+    async def _messages() -> list[str | None]:
+        rows = await wf_conn.fetch(
+            f"SELECT payload->>'message' AS message FROM \"{wf_schema}\".wf_node_stream "
+            "WHERE node_id = $1 AND kind = 'progress' ORDER BY seq",
+            node,
+        )
+        return [row["message"] for row in rows]
+
+    assert await _messages() == ["before-close"], (
+        "a submission made during close rode the flush being reaped"
+    )
+
+    await emitter.aclose()
+    assert await _messages() == ["before-close", "during-close"], (
+        "a later explicit close must flush the deferred freshness update"
     )
 
 

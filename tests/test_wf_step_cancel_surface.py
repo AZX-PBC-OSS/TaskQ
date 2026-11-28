@@ -186,6 +186,19 @@ def test_a_later_shutdown_does_not_downgrade_an_operator_cancel() -> None:
     assert state.cancel_principal == "ops"
 
 
+def test_a_shutdown_request_does_not_expose_operator_metadata() -> None:
+    """Metadata supplied with a shutdown signal is not an operator record.
+    The direct carrier must match the fleet's shutdown surface: both fields
+    remain ``None`` rather than inventing an operator story for a deploy."""
+    state = CancelState()
+
+    state.request_cancel(CancelOrigin.SHUTDOWN, reason="deploy", principal="deployer")
+
+    assert state.cancel_origin is CancelOrigin.SHUTDOWN
+    assert state.cancel_reason is None
+    assert state.cancel_principal is None
+
+
 # ── every body kind reads the carrier it was handed ───────────────────────
 
 

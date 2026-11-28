@@ -171,12 +171,16 @@ SET status = $2,
     updated_at = clock_timestamp()
 WHERE id = $1
   AND (status IN ('running', 'awaited', 'crashed')
-       -- the phantom reap's provisional fence on a ctx.substep row (#743):
-       -- the reap keeps that row's claim instant (PHANTOM_REAP_SQL), so the
-       -- call whose fn outlived its node still records its outcome. Node
-       -- and loop rows never take this arm; every other fence re-stamps
-       -- updated_at, and the guard below refuses it.
-       OR (status = 'fenced' AND starts_with(step_key, job_id::text)))
+       -- Two exact-claim exceptions may convert a fence. The phantom reap's
+       -- provisional fence on a ctx.substep row (#743) keeps that row's claim
+       -- instant, so the call whose fn outlived its node still records its
+       -- outcome. A cancelled terminal may also convert a phantom-fenced
+       -- node/loop row: the leader's reap can run just before its cancelled-
+       -- claim recovery, and the recovery's claim re-stamps the instant before
+       -- presenting it here. Every other fence re-stamps updated_at, so the
+       -- guard below still refuses a stale claimant.
+       OR (status = 'fenced'
+           AND (starts_with(step_key, job_id::text) OR $2 = 'cancelled')))
   -- The re-mint guard: the caller presents its OWN claim's RETURNING
   -- instant (the claim statement's updated_at — claim_step_ledger or
   -- claim_substep_ledger, whichever granted the claim — the claim's

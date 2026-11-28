@@ -277,6 +277,11 @@ class ProgressEmitter:
         self.write_errors = 0
         self._pending: dict[str, Any] | None = None
         self._pending_n = 0
+        # Closed emitters retain late submissions separately from the buffer
+        # their in-flight close is draining. Only a later explicit close may
+        # promote this deferred snapshot into the active flush buffer.
+        self._deferred: dict[str, Any] | None = None
+        self._deferred_n = 0
         self._flush_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._closed = False
@@ -308,8 +313,9 @@ class ProgressEmitter:
         message: str | None,
         data: dict[str, Any] | None,
     ) -> None:
-        """Buffer one ALREADY-VALIDATED emission (latest-wins) and arm the
-        cadence flush. Sync. PRIVATE BY LAW: the PUBLIC op is :meth:`emit` (``ctx.progress``'s delegate)
+        """Buffer one ALREADY-VALIDATED emission (latest-wins) and, unless the
+        emitter is already closed, arm the cadence flush. Sync. PRIVATE BY LAW:
+        the PUBLIC op is :meth:`emit` (``ctx.progress``'s delegate)
         and it VALIDATES — the buffer write was once a public ``submit``
         that validated nothing, and the rejected hole is exactly what a
         public unvalidated door admits: a ``pct=999`` persisted to the
@@ -319,10 +325,15 @@ class ProgressEmitter:
         engine caller who needs the validated write path goes through the
         gate."""
         self.emitted += 1
-        if self._closed or not self._enabled:
-            # A deadline-managed body can outlive the runner's cancellation
-            # close. Late finally-block emissions are counted but never arm
-            # another unfenced write against the released claim.
+        if not self._enabled:
+            return
+        if self._closed:
+            # A deadline-managed body can outlive the attempt's close. Keep
+            # its emission out of the active buffer: the close already in
+            # progress must not flush it, but a later explicit close may.
+            # Never arm another cadence task against the released claim.
+            self._deferred = {"pct": pct, "message": message, "data": data}
+            self._deferred_n += 1
             return
         self._pending = {"pct": pct, "message": message, "data": data}
         self._pending_n += 1
@@ -447,10 +458,18 @@ class ProgressEmitter:
         are logged and suppressed before finalization. Each wait allows
         1.0s, and the cancellation's completion may add unwind time past
         that bound. The caller's cancellation propagates. The caller
-        runs this before the finalize tx1, never inside it. Once closed,
-        later submissions are counted and dropped: a detached body's unwind
-        must not re-arm the cadence task after the attempt's final flush."""
+        runs this before the finalize tx1, never inside it. Submissions
+        received after this close begins stay deferred until a later explicit
+        close, so a detached body's unwind cannot ride the flush being reaped
+        or arm another cadence task after the attempt's final flush."""
         self._closed = True
+        # Only submissions deferred by an earlier close are eligible now.
+        # Anything arriving while this close waits or flushes belongs to the
+        # next explicit close, never to this one.
+        deferred = self._deferred
+        deferred_n = self._deferred_n
+        self._deferred = None
+        self._deferred_n = 0
         if self._flush_task is not None and not self._flush_task.done():
             try:
                 # No shield: the wait's timeout and the caller's
@@ -471,6 +490,9 @@ class ProgressEmitter:
                     phase="aclose_inflight",
                     error=str(exc)[:200],
                 )
+        if deferred is not None:
+            self._pending = deferred
+            self._pending_n = deferred_n
         try:
             await asyncio.wait_for(self._flush_once(), timeout=1.0)
         except asyncio.CancelledError:

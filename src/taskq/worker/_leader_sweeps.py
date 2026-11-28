@@ -933,6 +933,23 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             render_workflow_sql(ctx.deps.settings.schema_name),
         )
 
+    async def wf_cancelled_claims_call() -> int:
+        # The operator's cancelled claims' crash recovery: a held workflow
+        # node whose cancel outlived the grace ladder terminalises through
+        # the engine's operator-cancel door (the generic reclaim sweep
+        # excludes workflow nodes from its cancel leg — a node's terminal is
+        # the engine's). The lazy import keeps the import law.
+        from taskq.workflows._sweep import reclaim_cancelled_claims
+        from taskq.workflows.engine import render_workflow_sql
+
+        return await reclaim_cancelled_claims(
+            ctx.deps.dispatcher_pool,
+            render_workflow_sql(ctx.deps.settings.schema_name),
+            cancellation_grace=cancellation_grace,
+            cleanup_grace=cleanup_grace,
+            batch_size=ctx.deps.settings.event_writer_batch_size,
+        )
+
     async def wf_nodeless_root_reap_call() -> int:
         # a root row with zero node rows — the orphan shape a future
         # statement-order regression could commit — past the grace is reaped
@@ -1277,6 +1294,22 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             gated_on=("workflow_sweeps_capable",),
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             dbg_tick=_dbg_tick("wf_phantom_reap_tick"),
+        ),
+        _SweepSpec(
+            # wf_cancelled_claims — the operator's cancelled claims' crash
+            # recovery: a held node whose cancel request outlived the grace
+            # ladder settles through the engine's own operator-cancel
+            # terminal (the generic reclaim excludes workflow nodes from its
+            # cancel leg). A drain: a backlog deeper than one batch drains
+            # over passes, every settled row leaving the predicate.
+            name="wf_cancelled_claims",
+            call=wf_cancelled_claims_call,
+            warn_event="sweep-wf-cancelled-claims-failed",
+            warn_kind="sweep_wf_cancelled_claims_failed",
+            gated_on=("workflow_sweeps_capable",),
+            extra_except=(asyncpg.exceptions.UndefinedTableError,),
+            drain=True,
+            dbg_tick=_dbg_tick("wf_cancelled_claims_tick"),
         ),
         _SweepSpec(
             # wf_nodeless_root_reap — the orphan root's belt (the

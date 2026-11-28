@@ -599,7 +599,8 @@ async def _assert_cancelled_node(
     ledger = await conn.fetchrow(
         f"""SELECT status::text AS status, error_class FROM "{schema}".wf_step_ledger
             WHERE flow_id = $1 AND job_id = $2
-              AND step_key = (SELECT step_key FROM "{schema}".jobs WHERE id = $2)""",
+              AND step_key = (SELECT step_key FROM "{schema}".jobs WHERE id = $2)
+              AND claim_epoch = (SELECT claim_epoch FROM "{schema}".jobs WHERE id = $2)""",
         flow_id,
         node_id,
     )
@@ -1019,6 +1020,399 @@ async def test_a_cooperative_loop_raise_settles_its_iteration_ledger(
         assert live == [], [dict(item) for item in live]
     finally:
         seam.reset_app_registry_for_tests()
+
+
+async def test_a_loop_body_failure_after_cancel_keeps_the_operator_verdict(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """A loop body can ignore the signal and then fail ordinarily. The
+    operator's already-committed cancel must still own the outer node and run;
+    the loop's custom exhaustion writer must not record a second verdict.
+    """
+
+    def _topology(harness: _DoorHarness) -> Any:
+        async def _body(ctx: StepContext, _carry: object) -> object:
+            harness.body_started.set()
+            await harness.release_body.wait()
+            raise RuntimeError("the body failed after the run was cancelled")
+
+        return lambda: build(loop("spin", _body, max_iterations=3))
+
+    seam.reset_app_registry_for_tests()
+    try:
+        flow_id, node_id, harness, task = await _drive_operator_cancel(
+            key="loop_failure_after_cancel",
+            make_topology=_topology,
+            wf_conn=wf_conn,
+            wf_schema=wf_schema,
+            pool=wf_pool,
+            forced=False,
+            observe=False,
+        )
+        harness.release_body.set()
+        execution: Any = await asyncio.wait_for(task, timeout=15.0)
+
+        await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+        assert execution.outcome == "cancelled", execution
+    finally:
+        seam.reset_app_registry_for_tests()
+
+
+async def test_a_cancel_before_loop_deferral_exhaustion_keeps_the_ledger_cancelled(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The loop's real third consuming claim can race its operator cancel.
+
+    Two actual `RetryAfter` burns reach the default three-attempt bound. On
+    the third body, cancel lands after the deferral row law but before the
+    loop exhaust. No standalone failed-ledger pre-write may turn the later
+    cancelled terminal into a false idempotent no-match.
+    """
+    from taskq.exceptions import RetryAfter
+    from taskq.workflows.api._runner_loop import LoopOps
+
+    seam.reset_app_registry_for_tests()
+    app = WorkflowApp()
+    name = f"cancel_loop_deferral_{new_uuid().hex[:8]}"
+    third_started = asyncio.Event()
+    release_third = asyncio.Event()
+    calls = 0
+
+    @app.workflow(name)
+    def _flow() -> Promise[object]:
+        async def _body(ctx: StepContext, _carry: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                third_started.set()
+                await release_third.wait()
+            raise RetryAfter(timedelta(0), consume_budget=True)
+
+        return build(loop("counter", _body, max_iterations=3))
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    node_id = await wf_conn.fetchval(
+        f'SELECT id FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'counter'",
+        flow_id,
+    )
+    assert node_id is not None
+    real_exhaust = LoopOps._exhaust_loop
+    cancel_committed = False
+
+    async def _cancel_before_exhaust(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal cancel_committed
+        cancel_committed = True
+        await cancel_workflow_run(
+            wf_pool,
+            schema=wf_schema,
+            flow_id=flow_id,
+            reason="operator stop",
+            principal="ops",
+        )
+        return await real_exhaust(self, *args, **kwargs)
+
+    try:
+        assert await runner.tick(flow_id)
+        assert await runner.tick(flow_id)
+        assert calls == 2
+        monkeypatch.setattr(LoopOps, "_exhaust_loop", _cancel_before_exhaust)
+        third_tick = asyncio.create_task(runner.tick(flow_id))
+        await asyncio.wait_for(third_started.wait(), timeout=10.0)
+        release_third.set()
+        assert await asyncio.wait_for(third_tick, timeout=15.0)
+
+        assert cancel_committed
+        await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+        history = await wf_conn.fetch(
+            f"SELECT attempt::int AS attempt, status::text AS status "
+            f'FROM "{wf_schema}".wf_step_ledger '
+            "WHERE flow_id = $1 AND job_id = $2 AND step_key = 'counter' ORDER BY attempt",
+            flow_id,
+            node_id,
+        )
+        assert [(row["attempt"], row["status"]) for row in history] == [
+            (1, "awaited"),
+            (2, "awaited"),
+            (3, "cancelled"),
+        ]
+    finally:
+        seam.reset_app_registry_for_tests()
+
+
+async def test_a_cancel_committing_inside_the_loop_exhaust_read_still_owns_the_verdict(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+) -> None:
+    """The exhaust's root read must serialize with the cancel's root flip.
+
+    A real node-row lock freezes the interleaving: cancel flips the root and
+    queues on the node; exhaust then reads the root and queues behind it.
+    Once the node lock releases, the cancel commits first. A stale plain
+    root read would still let the exhaust record its body failure.
+    """
+    from taskq.workflows.api._sql_loop import LOOP_ERROR_BODY
+
+    flow_id, node_id, holder, attempt = await _seed_claimed_node(
+        wf_conn, wf_schema, step_key="counter"
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = $1',
+        node_id,
+        json.dumps({"kind": "loop", "iteration": 0, "max_iterations": 3}),
+    )
+    claim = await _node(wf_conn, wf_schema, node_id)
+    name = f"cancel_exhaust_race_{new_uuid().hex[:8]}"
+    app = WorkflowApp()
+
+    @app.workflow(name)
+    def _flow() -> Promise[object]:
+        async def _body(ctx: StepContext, _carry: object) -> object:
+            return {}
+
+        return build(loop("counter", _body, max_iterations=3))
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema, worker_id=holder)
+    blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+    cancel_task: asyncio.Task[int] | None = None
+    exhaust_task: asyncio.Task[Any] | None = None
+    try:
+        blocker_tx = blocker.transaction()
+        await blocker_tx.start()
+        assert (
+            await blocker.fetchval(
+                f'SELECT id FROM "{wf_schema}".jobs WHERE id = $1 FOR UPDATE', node_id
+            )
+            == node_id
+        )
+        blocker_xid = str(await blocker.fetchval("SELECT pg_current_xact_id()::xid::text"))
+
+        cancel_task = asyncio.create_task(
+            cancel_workflow_run(
+                wf_pool,
+                schema=wf_schema,
+                flow_id=flow_id,
+                reason="operator stop",
+                principal="ops",
+            )
+        )
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while True:
+            queued = await wf_conn.fetchval(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' "
+                "AND NOT granted AND transactionid::text = $1",
+                blocker_xid,
+            )
+            if queued:
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                pytest.fail("the cancel never reached the held node after flipping the root")
+            await asyncio.sleep(0.01)
+
+        exhaust_task = asyncio.create_task(
+            runner._exhaust_loop(  # pyright: ignore[reportPrivateUsage]  # Why: the loop terminal writer is the race's subject.
+                flow_id,
+                {"id": node_id, "step_key": "counter", "map_index": None},
+                LOOP_ERROR_BODY,
+                "the body failed as the operator cancel committed",
+                worker_id=holder,
+                attempt=attempt,
+                claim_epoch=int(claim["claim_epoch"]),
+            )
+        )
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while True:
+            parked = await wf_conn.fetchval(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+                "AND state = 'active' AND wait_event_type = 'Lock' "
+                "AND query LIKE '%WITH root_state AS MATERIALIZED%'"
+            )
+            if parked:
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                pytest.fail("the loop exhaust never reached its raced terminal statement")
+            await asyncio.sleep(0.01)
+
+        # Cancel was the first node waiter, so its root flip and cooperative
+        # node request commit before the exhaust's terminal write can run.
+        await blocker_tx.commit()
+        assert await asyncio.wait_for(cancel_task, timeout=15.0) == 1
+        assert await asyncio.wait_for(exhaust_task, timeout=15.0) == "cancelled"
+        await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+    finally:
+        tasks = [task for task in (cancel_task, exhaust_task) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await blocker.close()
+
+
+async def test_the_loop_wall_batch_serializes_with_a_racing_operator_cancel(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The batch wall must not hold a node lock ahead of the cancel's root.
+
+    The first real sweep read is paused at its return boundary. If it locked
+    the node, the racing cancel demonstrably queues there after flipping the
+    root; otherwise the cancel commits before the batch terminal. Either way
+    the batch must then preserve the operator's verdict without deadlocking.
+    """
+    from taskq.workflows._sweep import reclaim_cancelled_claims, sweep_loop_budget
+    from taskq.workflows.engine import render_workflow_sql
+
+    flow_id, node_id, _holder, _attempt = await _seed_claimed_node(
+        wf_conn, wf_schema, step_key="counter"
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb, '
+        "budget_deadline = clock_timestamp() - interval '1 hour', "
+        "lock_expires_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+        node_id,
+        json.dumps({"kind": "loop", "iteration": 3, "max_iterations": 3}),
+    )
+    wsql = render_workflow_sql(wf_schema)
+    real_fetch = asyncpg.Connection.fetch
+    cancel_task: asyncio.Task[int] | None = None
+
+    async def _race_after_candidate_read(
+        conn: asyncpg.Connection, sql: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal cancel_task
+        rows = await real_fetch(conn, sql, *args, **kwargs)
+        if "WITH loops AS (" not in sql:
+            return rows
+        sweep_xid = str(await conn.fetchval("SELECT pg_current_xact_id()::xid::text"))
+        cancel_task = asyncio.create_task(
+            cancel_workflow_run(
+                wf_pool,
+                schema=wf_schema,
+                flow_id=flow_id,
+                reason="operator stop",
+                principal="ops",
+            )
+        )
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while not cancel_task.done():
+            queued = await wf_conn.fetchval(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' "
+                "AND NOT granted AND transactionid::text = $1",
+                sweep_xid,
+            )
+            if queued:
+                # The old shape holds the node and the cancel holds the root:
+                # letting the batch continue exposes the root/node deadlock.
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                pytest.fail("the racing cancel neither committed nor reached the held loop row")
+            await asyncio.sleep(0.01)
+        return rows
+
+    monkeypatch.setattr(asyncpg.Connection, "fetch", _race_after_candidate_read)
+    try:
+        assert await sweep_loop_budget(wf_pool, wsql) == 0
+        assert cancel_task is not None, "the probe never reached the sweep's candidate read"
+        assert await asyncio.wait_for(cancel_task, timeout=15.0) == 1
+        settled = await reclaim_cancelled_claims(
+            wf_pool,
+            wsql,
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
+        assert settled == 1
+        await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+    finally:
+        if cancel_task is not None and not cancel_task.done():
+            cancel_task.cancel()
+        if cancel_task is not None:
+            await asyncio.gather(cancel_task, return_exceptions=True)
+
+
+async def test_the_loop_wall_sweep_leaves_a_cancelled_runs_loop_to_the_cancel_arm(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """A loop orphaned at its wall on an already-cancelled run: the wall
+    sweep must not terminal-fail it beside the operator's verdict, and the
+    cancelled-claims arm must settle it through the engine's own cancelled
+    terminal (node, ledger, lease, attempt record, escalation suppressed)."""
+    from taskq.workflows._sweep import reclaim_cancelled_claims, sweep_loop_budget
+    from taskq.workflows.engine import render_workflow_sql
+
+    async def _body(ctx: StepContext, _carry: object) -> object:
+        return {}
+
+    name = f"cancel_loop_wall_{new_uuid().hex[:8]}"
+    app = WorkflowApp()
+
+    @app.workflow(name)
+    def _flow() -> Promise[object]:
+        return build(loop("counter", _body, max_iterations=3, on_exhausted="escalate"))
+
+    compiled = app.get(name)
+    runner = FlowRunner(compiled, wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    # The worker died mid-iteration at the wall: the loop row is claimed by a
+    # worker that is gone, its budget long elapsed, its lease expired.
+    holder = new_uuid()
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'running', locked_by_worker = $3, "
+        "lock_expires_at = clock_timestamp() - interval '2 days', "
+        "budget_deadline = clock_timestamp() - interval '1 hour', "
+        "attempt = 1, claim_epoch = 1, metadata = metadata || $2::jsonb "
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+        json.dumps({"iteration": 3, "max_iterations": 3, "kind": "loop"}),
+        holder,
+    )
+    node_id = await wf_conn.fetchval(
+        f"SELECT id FROM \"{wf_schema}\".jobs WHERE step_key = 'counter' "
+        "AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node_id is not None
+    await cancel_workflow_run(
+        wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+    )
+
+    assert await sweep_loop_budget(wf_pool, runner.wsql) == 0, (
+        "the wall sweep exhausted a loop whose run the operator already cancelled"
+    )
+    node = await _node(wf_conn, wf_schema, node_id)
+    assert (node["status"], node["error_class"]) == ("running", None), dict(node)
+    assert "iteration_state" not in _metadata(node), "the wall's named state landed"
+    escalated = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_outbox WHERE join_job_id = $1', node_id
+    )
+    assert escalated == 0, "a cancelled run enqueued fresh work"
+
+    settled = await reclaim_cancelled_claims(
+        wf_pool,
+        render_workflow_sql(wf_schema),
+        cancellation_grace=timedelta(0),
+        cleanup_grace=timedelta(0),
+    )
+
+    assert settled == 1
+    await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+    escalated = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_outbox WHERE join_job_id = $1', node_id
+    )
+    assert escalated == 0, "the cancelled terminal enqueued the escalation policy's work"
 
 
 async def test_a_forced_loop_cancel_settles_its_iteration_ledger(
@@ -1464,6 +1858,613 @@ async def test_a_body_that_ignores_the_flag_cannot_land_succeeded_or_fork(
         seam.reset_app_registry_for_tests()
 
 
+async def test_a_failure_racing_cancel_reports_the_committed_cancel(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cancel can commit after the ladder's repend/cancel check but
+    before its terminal finalize. The committed conversion, not the body's
+    requested failure, must drive both the execution label and projection.
+    """
+    import taskq.workflows.api._runner_ladder as ladder_mod
+
+    seam.reset_app_registry_for_tests()
+    app = WorkflowApp()
+    harness = _DoorHarness(app, "cancel_channel_failure_finalize_race")
+
+    async def _body(ctx: StepContext) -> object:
+        raise RuntimeError("body failed while the operator cancel raced the terminal")
+
+    @app.workflow(harness.name)
+    def _flow() -> Promise[object]:
+        return build(step(_body, key="solo", max_attempts=1))
+
+    real_finalize = ladder_mod.finalize_node  # pyright: ignore[reportPrivateImportUsage]  # Why: the race probe wraps the exact module-global finalize door it patches.
+    cancel_committed = False
+
+    async def _cancel_before_finalize(*args: Any, **kwargs: Any) -> Any:
+        nonlocal cancel_committed
+        if not cancel_committed:
+            cancel_committed = True
+            await cancel_workflow_run(
+                wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+            )
+        return await real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(ladder_mod, "finalize_node", _cancel_before_finalize)
+    try:
+        flow_id, node_id, job = await _dispatch_one(wf_conn, wf_schema, harness, wf_pool)
+        execution = await seam.execute_flow_job(
+            pool=wf_pool,
+            schema=wf_schema,
+            worker_id=JobId(job.locked_by_worker),  # type: ignore[arg-type]
+            job=job,
+        )
+
+        assert cancel_committed, "the probe never reached the terminal race window"
+        assert execution.outcome == "cancelled", execution
+        await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+        projected = await wf_conn.fetchrow(
+            f"SELECT payload->>'outcome' AS outcome, "
+            f"payload->>'error_class' AS error_class FROM \"{wf_schema}\".wf_node_stream "
+            "WHERE node_id = $1 AND kind = 'wf.node.terminal'",
+            node_id,
+        )
+        assert projected is not None
+        assert (projected["outcome"], projected["error_class"]) == (
+            "cancelled",
+            "WorkflowCancelled",
+        )
+    finally:
+        seam.reset_app_registry_for_tests()
+
+
+async def test_a_deferral_racing_cancel_reports_the_committed_cancel(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deferral's exhausted route must echo a late converted terminal too."""
+    from taskq.exceptions import RetryAfter
+    from taskq.workflows import engine
+
+    seam.reset_app_registry_for_tests()
+    app = WorkflowApp()
+    harness = _DoorHarness(app, "cancel_channel_deferral_finalize_race")
+
+    async def _body(ctx: StepContext) -> object:
+        raise RetryAfter(timedelta(0), consume_budget=True)
+
+    @app.workflow(harness.name)
+    def _flow() -> Promise[object]:
+        return build(step(_body, key="solo", max_attempts=1))
+
+    real_finalize = engine.finalize_node
+    cancel_committed = False
+
+    async def _cancel_before_finalize(*args: Any, **kwargs: Any) -> Any:
+        nonlocal cancel_committed
+        if not cancel_committed:
+            cancel_committed = True
+            await cancel_workflow_run(
+                wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+            )
+        return await real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "finalize_node", _cancel_before_finalize)
+    try:
+        flow_id, node_id, job = await _dispatch_one(wf_conn, wf_schema, harness, wf_pool)
+        execution = await seam.execute_flow_job(
+            pool=wf_pool,
+            schema=wf_schema,
+            worker_id=JobId(job.locked_by_worker),  # type: ignore[arg-type]
+            job=job,
+        )
+
+        assert cancel_committed, "the probe never reached the deferral's terminal race"
+        await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+        assert execution.outcome == "cancelled", execution
+    finally:
+        seam.reset_app_registry_for_tests()
+
+
+async def test_a_policy_deferral_racing_cancel_reports_the_committed_cancel(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The advertised-retry budget route shares the same committed echo law."""
+    from taskq.workflows import engine
+    from taskq.workflows.api._runner_defer import policy_retry_defer
+    from taskq.workflows.ledger import claim_step_ledger
+
+    flow_id, node_id, holder, attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = $1',
+        node_id,
+        json.dumps({"wf_retry": {"non_consuming_count": 0, "non_consuming_limit": 1}}),
+    )
+    app = WorkflowApp()
+    name = f"cancel_policy_deferral_{new_uuid().hex[:8]}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[object]:
+        async def _body(ctx: StepContext) -> object:
+            return {}
+
+        return build(step(_body, key="run"))
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema, worker_id=holder)
+    claim_row = await _node(wf_conn, wf_schema, node_id)
+    ledger = await claim_step_ledger(
+        wf_conn,
+        runner.wsql,
+        flow_id=flow_id,
+        job_id=node_id,
+        step_key="run",
+        map_index=None,
+        attempt=attempt,
+        claim_epoch=int(claim_row["claim_epoch"]),
+    )
+    real_finalize = engine.finalize_node
+
+    async def _cancel_before_finalize(*args: Any, **kwargs: Any) -> Any:
+        await cancel_workflow_run(
+            wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+        )
+        return await real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "finalize_node", _cancel_before_finalize)
+    outcome = await policy_retry_defer(
+        wf_pool,
+        runner.wsql,
+        flow_id=flow_id,
+        row={"id": node_id, "step_key": "run", "map_index": None},
+        worker_id=holder,
+        attempt=attempt,
+        claim_epoch=int(claim_row["claim_epoch"]),
+        ledger_id=ledger.ledger_id,
+        ledger_claimed_at=ledger.claimed_at,
+        exc=RuntimeError("the provider advertised one last free retry"),
+        delay=timedelta(0),
+        capture_policy=runner.compiled.capture,
+        project_auto=runner._project_auto,  # pyright: ignore[reportPrivateUsage]  # Why: the real projection is part of the terminal route.
+    )
+
+    await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+    assert outcome == "cancelled"
+
+
+async def test_a_deferral_whose_terminal_fence_closes_reports_fenced(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A peer can win the claim after the deferral row law but before its
+    terminal CAS. That attempt wrote no failure and must not increment the
+    worker's failed-consumption metric under a ``laddered`` echo.
+    """
+    from taskq.exceptions import RetryAfter
+    from taskq.workflows import engine
+
+    seam.reset_app_registry_for_tests()
+    app = WorkflowApp()
+    harness = _DoorHarness(app, "cancel_channel_deferral_terminal_fence")
+
+    async def _body(ctx: StepContext) -> object:
+        raise RetryAfter(timedelta(0), consume_budget=True)
+
+    @app.workflow(harness.name)
+    def _flow() -> Promise[object]:
+        return build(step(_body, key="solo", max_attempts=1))
+
+    real_finalize = engine.finalize_node
+
+    async def _fence_finalize(*args: Any, **kwargs: Any) -> Any:
+        # Run the real finalize with a superseded worker identity: the jobs CAS
+        # declines exactly as it does when a peer takes the claim in this window.
+        kwargs["worker_id"] = JobId(new_uuid())
+        return await real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "finalize_node", _fence_finalize)
+    try:
+        _flow_id, node_id, job = await _dispatch_one(wf_conn, wf_schema, harness, wf_pool)
+        execution = await seam.execute_flow_job(
+            pool=wf_pool,
+            schema=wf_schema,
+            worker_id=JobId(job.locked_by_worker),  # type: ignore[arg-type]
+            job=job,
+        )
+
+        assert execution.outcome == "fenced", execution
+        assert (await _node(wf_conn, wf_schema, node_id))["status"] == "running"
+    finally:
+        seam.reset_app_registry_for_tests()
+
+
+async def test_a_policy_deferral_whose_terminal_fence_closes_reports_fenced(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The advertised-retry terminal route has the same fence-loss echo law."""
+    from taskq.workflows import engine
+    from taskq.workflows.api._runner_defer import policy_retry_defer
+    from taskq.workflows.ledger import claim_step_ledger
+
+    flow_id, node_id, holder, attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = $1',
+        node_id,
+        json.dumps({"wf_retry": {"non_consuming_count": 0, "non_consuming_limit": 1}}),
+    )
+    app = WorkflowApp()
+    name = f"cancel_policy_deferral_fence_{new_uuid().hex[:8]}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[object]:
+        async def _body(ctx: StepContext) -> object:
+            return {}
+
+        return build(step(_body, key="run"))
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema, worker_id=holder)
+    claim_row = await _node(wf_conn, wf_schema, node_id)
+    ledger = await claim_step_ledger(
+        wf_conn,
+        runner.wsql,
+        flow_id=flow_id,
+        job_id=node_id,
+        step_key="run",
+        map_index=None,
+        attempt=attempt,
+        claim_epoch=int(claim_row["claim_epoch"]),
+    )
+    real_finalize = engine.finalize_node
+
+    async def _fence_finalize(*args: Any, **kwargs: Any) -> Any:
+        kwargs["worker_id"] = JobId(new_uuid())
+        return await real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "finalize_node", _fence_finalize)
+    outcome = await policy_retry_defer(
+        wf_pool,
+        runner.wsql,
+        flow_id=flow_id,
+        row={"id": node_id, "step_key": "run", "map_index": None},
+        worker_id=holder,
+        attempt=attempt,
+        claim_epoch=int(claim_row["claim_epoch"]),
+        ledger_id=ledger.ledger_id,
+        ledger_claimed_at=ledger.claimed_at,
+        exc=RuntimeError("the provider advertised one last free retry"),
+        delay=timedelta(0),
+        capture_policy=runner.compiled.capture,
+        project_auto=runner._project_auto,  # pyright: ignore[reportPrivateUsage]  # Why: the real projection is part of the terminal route.
+    )
+
+    assert outcome == "fenced"
+    assert (await _node(wf_conn, wf_schema, node_id))["status"] == "running"
+
+
+async def test_a_loop_cancel_deferral_whose_terminal_fence_closes_reports_fenced(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The loop's cancel-fenced deferral must not claim a cancelled write
+    when a peer wins before the terminal CAS."""
+    from taskq.exceptions import RetryAfter
+    from taskq.workflows import engine
+    from taskq.workflows.ledger import claim_step_ledger
+
+    flow_id, node_id, holder, attempt = await _seed_claimed_node(
+        wf_conn, wf_schema, step_key="counter"
+    )
+    app = WorkflowApp()
+    name = f"cancel_loop_deferral_fence_{new_uuid().hex[:8]}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[object]:
+        async def _body(ctx: StepContext, _carry: object) -> object:
+            return {}
+
+        return build(loop("counter", _body, max_iterations=3))
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema, worker_id=holder)
+    claim_row = await _node(wf_conn, wf_schema, node_id)
+    ledger = await claim_step_ledger(
+        wf_conn,
+        runner.wsql,
+        flow_id=flow_id,
+        job_id=node_id,
+        step_key="counter",
+        map_index=None,
+        attempt=attempt,
+        claim_epoch=int(claim_row["claim_epoch"]),
+    )
+    await cancel_workflow_run(
+        wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+    )
+    real_finalize = engine.finalize_node
+
+    async def _fence_finalize(*args: Any, **kwargs: Any) -> Any:
+        kwargs["worker_id"] = JobId(new_uuid())
+        return await real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "finalize_node", _fence_finalize)
+    outcome = await runner._defer_loop_step(  # pyright: ignore[reportPrivateUsage]  # Why: the loop deferral's committed echo is the probe's subject.
+        flow_id,
+        {"id": node_id, "step_key": "counter", "map_index": None},
+        attempt,
+        ledger.ledger_id,
+        RetryAfter(timedelta(0)),
+        claim_epoch=int(claim_row["claim_epoch"]),
+        ledger_claimed_at=ledger.claimed_at,
+    )
+
+    assert outcome == "fenced"
+    assert (await _node(wf_conn, wf_schema, node_id))["status"] == "running"
+
+
+async def test_a_loop_exhaustion_recovery_fence_is_not_reported_as_a_failure(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The loop exhaustion door can answer ``fenced`` when its cancelled-run
+    recovery loses ownership. The deferral caller must propagate that answer,
+    not turn it into a failed consumption under ``laddered``."""
+    from taskq.exceptions import RetryAfter
+    from taskq.workflows.api._runner_loop import LoopOps
+    from taskq.workflows.ledger import claim_step_ledger
+
+    flow_id, node_id, holder, attempt = await _seed_claimed_node(
+        wf_conn, wf_schema, step_key="counter"
+    )
+    await wf_conn.execute(f'UPDATE "{wf_schema}".jobs SET max_attempts = 1 WHERE id = $1', node_id)
+    app = WorkflowApp()
+    name = f"cancel_loop_exhaust_fence_{new_uuid().hex[:8]}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[object]:
+        async def _body(ctx: StepContext, _carry: object) -> object:
+            return {}
+
+        return build(loop("counter", _body, max_iterations=3))
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema, worker_id=holder)
+    claim_row = await _node(wf_conn, wf_schema, node_id)
+    ledger = await claim_step_ledger(
+        wf_conn,
+        runner.wsql,
+        flow_id=flow_id,
+        job_id=node_id,
+        step_key="counter",
+        map_index=None,
+        attempt=attempt,
+        claim_epoch=int(claim_row["claim_epoch"]),
+    )
+    exhaustion_called = False
+
+    async def _fenced_exhaustion(self: Any, *args: Any, **kwargs: Any) -> str:
+        nonlocal exhaustion_called
+        exhaustion_called = True
+        return "fenced"
+
+    monkeypatch.setattr(LoopOps, "_exhaust_loop", _fenced_exhaustion)
+    outcome = await runner._defer_loop_step(  # pyright: ignore[reportPrivateUsage]  # Why: the deferral's propagation of the exhaustion verdict is the probe's subject.
+        flow_id,
+        {"id": node_id, "step_key": "counter", "map_index": None},
+        attempt,
+        ledger.ledger_id,
+        RetryAfter(timedelta(0), consume_budget=True),
+        claim_epoch=int(claim_row["claim_epoch"]),
+        ledger_claimed_at=ledger.claimed_at,
+    )
+
+    assert exhaustion_called, "the consuming deferral never reached its exhaustion door"
+    assert outcome == "fenced"
+
+
+async def test_a_deadline_cancel_whose_terminal_fence_closes_reports_fenced(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deadline's cancel route shares the deferral door: a peer winning
+    before its terminal CAS means this attempt did not write `cancelled`."""
+    from taskq.workflows import engine
+    from taskq.workflows.ledger import claim_step_ledger
+
+    flow_id, node_id, holder, attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    app = WorkflowApp()
+    name = f"cancel_deadline_fence_{new_uuid().hex[:8]}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[object]:
+        async def _body(ctx: StepContext) -> object:
+            return {}
+
+        return build(step(_body, key="run"))
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema, worker_id=holder)
+    claim_row = await _node(wf_conn, wf_schema, node_id)
+    ledger = await claim_step_ledger(
+        wf_conn,
+        runner.wsql,
+        flow_id=flow_id,
+        job_id=node_id,
+        step_key="run",
+        map_index=None,
+        attempt=attempt,
+        claim_epoch=int(claim_row["claim_epoch"]),
+    )
+    await cancel_workflow_run(
+        wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+    )
+    real_finalize = engine.finalize_node
+
+    async def _fence_finalize(*args: Any, **kwargs: Any) -> Any:
+        kwargs["worker_id"] = JobId(new_uuid())
+        return await real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "finalize_node", _fence_finalize)
+    outcome = await runner._deadline_disposition(  # pyright: ignore[reportPrivateUsage]  # Why: the deadline terminal's committed echo is the probe's subject.
+        flow_id,
+        {"id": node_id, "step_key": "run", "map_index": None},
+        attempt,
+        runner.compiled.nodes["run"],
+        claim_epoch=int(claim_row["claim_epoch"]),
+        ledger_id=ledger.ledger_id,
+        ledger_claimed_at=ledger.claimed_at,
+    )
+
+    assert outcome == "fenced"
+    assert (await _node(wf_conn, wf_schema, node_id))["status"] == "running"
+
+
+async def test_an_exhausted_deadline_whose_terminal_fence_closes_reports_fenced(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exhausted deadline whose CAS declines is a fenced stale attempt,
+    not a new `laddered` failure for the worker's consumption metrics."""
+    import taskq.workflows.api._runner_ladder as ladder_mod
+    from taskq.workflows.ledger import claim_step_ledger
+
+    flow_id, node_id, holder, attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await wf_conn.execute(f'UPDATE "{wf_schema}".jobs SET max_attempts = 1 WHERE id = $1', node_id)
+    app = WorkflowApp()
+    name = f"cancel_deadline_exhaust_fence_{new_uuid().hex[:8]}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[object]:
+        async def _body(ctx: StepContext) -> object:
+            return {}
+
+        return build(step(_body, key="run", max_attempts=1))
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema, worker_id=holder)
+    claim_row = await _node(wf_conn, wf_schema, node_id)
+    ledger = await claim_step_ledger(
+        wf_conn,
+        runner.wsql,
+        flow_id=flow_id,
+        job_id=node_id,
+        step_key="run",
+        map_index=None,
+        attempt=attempt,
+        claim_epoch=int(claim_row["claim_epoch"]),
+    )
+    real_finalize = ladder_mod.finalize_node  # pyright: ignore[reportPrivateImportUsage]  # Why: the fence probe wraps the exact module-global finalize door it patches.
+
+    async def _fence_finalize(*args: Any, **kwargs: Any) -> Any:
+        kwargs["worker_id"] = JobId(new_uuid())
+        return await real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(ladder_mod, "finalize_node", _fence_finalize)
+    outcome = await runner._deadline_disposition(  # pyright: ignore[reportPrivateUsage]  # Why: the deadline terminal's fence echo is the probe's subject.
+        flow_id,
+        {
+            "id": node_id,
+            "step_key": "run",
+            "map_index": None,
+            "max_attempts": 1,
+            "retry_kind": "transient",
+        },
+        attempt,
+        runner.compiled.nodes["run"],
+        claim_epoch=int(claim_row["claim_epoch"]),
+        ledger_id=ledger.ledger_id,
+        ledger_claimed_at=ledger.claimed_at,
+    )
+
+    assert outcome == "fenced"
+    assert (await _node(wf_conn, wf_schema, node_id))["status"] == "running"
+
+
+async def test_a_deadline_racing_cancel_reports_the_committed_cancel(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exhausted deadline arm has the same race after its repend read:
+    a cancel before the terminal CAS owns the label and terminal projection.
+    """
+    import taskq.workflows.api._runner_ladder as ladder_mod
+
+    seam.reset_app_registry_for_tests()
+    app = WorkflowApp()
+    harness = _DoorHarness(app, "cancel_channel_deadline_finalize_race")
+
+    async def _body(ctx: StepContext) -> object:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    @app.workflow(harness.name)
+    def _flow() -> Promise[object]:
+        return build(
+            step(
+                _body,
+                key="solo",
+                max_attempts=1,
+                start_to_close=timedelta(milliseconds=20),
+            )
+        )
+
+    real_finalize = ladder_mod.finalize_node  # pyright: ignore[reportPrivateImportUsage]  # Why: the race probe wraps the exact module-global finalize door it patches.
+    cancel_committed = False
+
+    async def _cancel_before_finalize(*args: Any, **kwargs: Any) -> Any:
+        nonlocal cancel_committed
+        if not cancel_committed:
+            cancel_committed = True
+            await cancel_workflow_run(
+                wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+            )
+        return await real_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(ladder_mod, "finalize_node", _cancel_before_finalize)
+    try:
+        flow_id, node_id, job = await _dispatch_one(wf_conn, wf_schema, harness, wf_pool)
+        execution = await seam.execute_flow_job(
+            pool=wf_pool,
+            schema=wf_schema,
+            worker_id=JobId(job.locked_by_worker),  # type: ignore[arg-type]
+            job=job,
+        )
+
+        assert cancel_committed, "the probe never reached the deadline terminal race"
+        assert execution.outcome == "cancelled", execution
+        await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+        projected = await wf_conn.fetchrow(
+            f"SELECT payload->>'outcome' AS outcome, "
+            f"payload->>'error_class' AS error_class FROM \"{wf_schema}\".wf_node_stream "
+            "WHERE node_id = $1 AND kind = 'wf.node.terminal'",
+            node_id,
+        )
+        assert projected is not None
+        assert (projected["outcome"], projected["error_class"]) == (
+            "cancelled",
+            "WorkflowCancelled",
+        )
+    finally:
+        seam.reset_app_registry_for_tests()
+
+
 async def test_a_cancelled_clean_return_publishes_neither_cache_nor_success_projection(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
@@ -1588,6 +2589,282 @@ async def test_phase_three_settles_a_claim_cancelled_before_ledger_registration(
     # 'running' beside it: the door took the ledger claim the runner would
     # have taken and settled it in the same fenced route.
     await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+
+
+async def test_a_holder_crash_during_operator_cancel_uses_the_workflow_terminal(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """A holder can die after the operator's request commits but before its
+    own terminal writer runs. The lease-expiry recovery must still settle the
+    workflow node's ledger and terminal vocabulary, not route around them —
+    and the generic reclaim must not write a workflow node's terminal at all:
+    the node belongs to the workflow estate's own cancelled-claim arm, which
+    routes it through the engine's operator-cancel door.
+    """
+    from taskq.backend._sweeps import sweep_expired_locks
+    from taskq.workflows._sweep import reclaim_cancelled_claims
+    from taskq.workflows.engine import render_workflow_sql
+
+    flow_id, node_id, _holder, _attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await cancel_workflow_run(
+        wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+    )
+    # The holder never observes the request. Its expired lease becomes
+    # reclaimable after the cancel protocol's grace ladder has elapsed.
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET lock_expires_at = clock_timestamp() - interval '2 days' "
+        "WHERE id = $1",
+        node_id,
+    )
+
+    # The generic reclaim passes the row BY: a workflow node's terminal is the
+    # engine's, not a plain job-row write around its ledger.
+    assert await sweep_expired_locks(wf_conn, timedelta(0), timedelta(0), schema=wf_schema) == 0
+    node = await _node(wf_conn, wf_schema, node_id)
+    assert (node["status"], node["error_class"]) == ("running", None), dict(node)
+
+    settled = await reclaim_cancelled_claims(
+        wf_pool,
+        render_workflow_sql(wf_schema),
+        cancellation_grace=timedelta(0),
+        cleanup_grace=timedelta(0),
+    )
+
+    assert settled == 1
+    node = await _node(wf_conn, wf_schema, node_id)
+    ledger_status = await wf_conn.fetchval(
+        f'SELECT status::text FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND job_id = $2 AND step_key = 'run'",
+        flow_id,
+        node_id,
+    )
+    assert (node["error_class"], ledger_status) == ("WorkflowCancelled", "cancelled")
+
+    # A second pass is not a second write: the row is terminal, so the arm's
+    # read finds nothing and the estate stands.
+    assert (
+        await reclaim_cancelled_claims(
+            wf_pool,
+            render_workflow_sql(wf_schema),
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
+        == 0
+    )
+    await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+
+
+async def test_a_vanilla_job_with_flow_id_metadata_keeps_generic_cancel_recovery(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """Vanilla metadata is free-form: a ``flow_id`` key alone does not make
+    the row a workflow node. If its holder dies after the operator request,
+    the workflow arm must pass it by and the generic reclaim must still settle
+    it; otherwise the ownership split strands a public vanilla-job shape.
+    """
+    from taskq.backend._sweeps import sweep_expired_locks
+    from taskq.workflows._sweep import reclaim_cancelled_claims
+    from taskq.workflows.engine import render_workflow_sql
+
+    job_id = new_uuid()
+    holder = new_uuid()
+    flow_marker = new_uuid()
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".workers (id, hostname, pid, queues) '
+        "VALUES ($1, 'vanilla-flow-metadata', 1, ARRAY['default'])",
+        holder,
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs ('
+        "id, actor, queue, payload, metadata, fairness_key, max_attempts, retry_kind, status, "
+        "attempt, scheduled_at, started_at, last_heartbeat_at, locked_by_worker, "
+        "lock_expires_at, cancel_phase, cancel_requested_at"
+        ") VALUES ("
+        "$1, 'vanilla', 'default', '{}'::jsonb, $3::jsonb, $4, 1, 'transient', "
+        "'running', 1, clock_timestamp(), clock_timestamp(), clock_timestamp(), $2, "
+        "clock_timestamp() - interval '2 days', 1, clock_timestamp() - interval '2 days'"
+        ")",
+        job_id,
+        holder,
+        json.dumps({"flow_id": str(flow_marker)}),
+        str(flow_marker),
+    )
+
+    # No step_key means this is not a workflow node: the workflow estate has
+    # no terminal to write for it.
+    assert (
+        await reclaim_cancelled_claims(
+            wf_pool,
+            render_workflow_sql(wf_schema),
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
+        == 0
+    )
+    assert await sweep_expired_locks(wf_conn, timedelta(0), timedelta(0), schema=wf_schema) == 1
+    row = await _node(wf_conn, wf_schema, job_id)
+    assert row["status"] == "cancelled", dict(row)
+    assert row["locked_by_worker"] is None and row["lock_expires_at"] is None
+
+
+async def test_a_silent_holder_with_a_live_lease_uses_the_workflow_cancel_recovery(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """The recovery hand-off covers heartbeat death before lease expiry too."""
+    from taskq.backend._sweeps import sweep_expired_locks
+    from taskq.workflows._sweep import reclaim_cancelled_claims
+    from taskq.workflows.engine import render_workflow_sql
+
+    flow_id, node_id, _holder, _attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET '
+        "lock_expires_at = clock_timestamp() + interval '1 hour', "
+        "heartbeat_timeout = interval '1 second', "
+        "last_heartbeat_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+        node_id,
+    )
+    await cancel_workflow_run(
+        wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+    )
+
+    assert await sweep_expired_locks(wf_conn, timedelta(0), timedelta(0), schema=wf_schema) == 0
+    assert (
+        await reclaim_cancelled_claims(
+            wf_pool,
+            render_workflow_sql(wf_schema),
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
+        == 1
+    )
+    await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+
+
+async def test_a_phantom_fence_before_crash_recovery_does_not_steal_the_cancelled_ledger(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """The leader runs phantom reap immediately before cancelled-claim recovery.
+
+    On an expired claim whose root is already cancelled, that reap can fence
+    the current ledger first. Recovery must still write the claim's cancelled
+    terminal; treating the fenced row as an idempotent terminal would leave
+    the jobs row and ledger permanently disagreeing.
+    """
+    from taskq.workflows._sweep import reap_phantom_ledger, reclaim_cancelled_claims
+    from taskq.workflows.engine import render_workflow_sql
+
+    flow_id, node_id, _holder, _attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await cancel_workflow_run(
+        wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET lock_expires_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+        node_id,
+    )
+    wsql = render_workflow_sql(wf_schema)
+
+    assert await reap_phantom_ledger(wf_pool, wsql) == 1
+    fenced = await wf_conn.fetchval(
+        f'SELECT status::text FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND job_id = $2 AND step_key = 'run'",
+        flow_id,
+        node_id,
+    )
+    assert fenced == "fenced"
+
+    assert (
+        await reclaim_cancelled_claims(
+            wf_pool,
+            wsql,
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
+        == 1
+    )
+    await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+
+
+async def test_a_phantom_fence_racing_recovery_cannot_steal_the_cancelled_ledger(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reaper can interleave after recovery's claim read, not only before it.
+
+    A fenced no-match is not an idempotent cancelled terminal: the transaction
+    must roll back so the next recovery pass can adopt and settle the claim,
+    rather than committing a cancelled jobs row beside a fenced ledger row.
+    """
+    from taskq.workflows._sweep import reap_phantom_ledger, reclaim_cancelled_claims
+    from taskq.workflows.engine import render_workflow_sql
+
+    flow_id, node_id, _holder, _attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await cancel_workflow_run(
+        wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET lock_expires_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+        node_id,
+    )
+    wsql = render_workflow_sql(wf_schema)
+    real_nested_fence = seam._fence_operator_cancelled_nested_claims  # pyright: ignore[reportPrivateUsage]  # Why: this is the recovery read→terminal window the race probe occupies.
+    reaped = False
+
+    async def _reap_between_read_and_terminal(*args: Any, **kwargs: Any) -> None:
+        nonlocal reaped
+        if not reaped:
+            assert await reap_phantom_ledger(wf_pool, wsql) == 1
+            reaped = True
+        await real_nested_fence(*args, **kwargs)
+
+    monkeypatch.setattr(
+        seam,
+        "_fence_operator_cancelled_nested_claims",
+        _reap_between_read_and_terminal,
+    )
+    try:
+        # Either the write refuses and the next pass settles, or a future
+        # atomic conversion settles immediately; both preserve the invariant.
+        try:
+            await reclaim_cancelled_claims(
+                wf_pool,
+                wsql,
+                cancellation_grace=timedelta(0),
+                cleanup_grace=timedelta(0),
+            )
+        except RuntimeError as exc:
+            assert "concurrent fence" in str(exc), exc
+            await reclaim_cancelled_claims(
+                wf_pool,
+                wsql,
+                cancellation_grace=timedelta(0),
+                cleanup_grace=timedelta(0),
+            )
+
+        assert reaped, "the probe never interleaved the phantom reaper"
+        await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+    finally:
+        # Keep an honest failure from leaving a cancelled row with a fenced
+        # ledger unexamined in the test output.
+        row = await _node(wf_conn, wf_schema, node_id)
+        ledger = await wf_conn.fetchval(
+            f'SELECT status::text FROM "{wf_schema}".wf_step_ledger '
+            "WHERE flow_id = $1 AND job_id = $2 AND step_key = 'run'",
+            flow_id,
+            node_id,
+        )
+        assert (row["status"], ledger) == ("cancelled", "cancelled"), (dict(row), ledger)
 
 
 async def test_the_ladder_phase_three_skill_writes_the_workflow_verdict(

@@ -8,6 +8,7 @@ binding. See _sql.py for the bundle and the JSONB-landmine rule.
 from __future__ import annotations
 
 from taskq._sql_render import render as shared_render
+from taskq.backend._sweeps import RECLAIM_CANCEL_LADDER_SQL, WORKFLOW_NODE_ROW_SQL
 
 # The sweep's lock-first re-derive — one batched statement. The fanout
 # shape beats the per-join round-trip variant on measure: 14.9 ms @ 200
@@ -565,6 +566,43 @@ WHERE l.status IN ('running', 'awaited', 'crashed')
   )
 RETURNING l.id, l.flow_id
 """
+
+
+# ── The operator-cancelled claims' crash recovery ───────────────────────
+# A held workflow node whose operator cancel has been in flight past the
+# whole cancellation protocol's grace ladder: its holder is provably gone
+# (the reclaim sweep's own arithmetic — ``cancel_ladder`` IS that
+# statement's threshold, shared so the two owners cannot drift), so the
+# node's terminal belongs to the ENGINE, not to the generic reclaim's
+# job-row write. ``taskq/backend/_sweeps.py`` excludes workflow-node rows
+# from its cancel leg for exactly this reason; this read hands them to
+# :func:`taskq.workflows._worker_execution.terminalize_operator_cancelled_claim`,
+# which settles the jobs row, the step ledger, the reservation and the
+# lease in one fenced finalize — the same door the worker's cancel ladder
+# and shutdown orchestration use. The batch bound is the estate's usual
+# (the arm drains over passes); the population is the live fleet's
+# claimed rows, bounded by its concurrency, never history.
+#
+# Both deadlines the reclaim sweep's cancel leg covers are covered here,
+# so the hand-off is total: a lapsed lease, and a silent holder past its
+# per-job heartbeat while the lease still holds.
+CANCELLED_CLAIM_CANDIDATES_SQL = """\
+SELECT id, locked_by_worker, attempt, claim_epoch
+FROM {schema}.jobs
+WHERE status = 'running'
+  AND {workflow_node}
+  AND cancel_phase != 0
+  AND locked_by_worker IS NOT NULL
+  AND (
+        lock_expires_at < {cancel_ladder}
+        OR (heartbeat_timeout > interval '0'
+            AND last_heartbeat_at + heartbeat_timeout < {cancel_ladder})
+      )
+ORDER BY id
+LIMIT $3
+""".replace("{cancel_ladder}", RECLAIM_CANCEL_LADDER_SQL).replace(
+    "{workflow_node}", WORKFLOW_NODE_ROW_SQL
+)
 
 
 # ── The nodeless-root reap (the create seam's belt) ─────────────────────
