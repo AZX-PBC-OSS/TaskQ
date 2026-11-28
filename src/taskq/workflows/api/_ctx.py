@@ -1,7 +1,7 @@
 """The body's RUNTIME CONTEXT (the split of ``api/_runner`` — §7b's
 concerns-separate law): :class:`StepContext` is the annotation every
 workflow body declares — bodies read ``ctx.input`` and run side effects
-through ``ctx.step`` (the ledger's replay contract), report progress
+through ``ctx.substep`` (the ledger's replay contract), report progress
 through ``ctx.progress``, and stream pages through ``ctx.emit_batch``
 (step bodies only: a loop body carries no emit claim view — see
 :func:`build_step_context`).
@@ -132,7 +132,7 @@ def build_step_context(
 class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
     """The body's runtime context: the run's identity + the input (cut
     #7) + the memoized step runner. Bodies read ``ctx.input`` and run
-    side effects through ``ctx.step`` (the ledger's replay contract);
+    side effects through ``ctx.substep`` (the ledger's replay contract);
     spawn + join sub-flows through ``ctx.spawn_flow`` (the child
     flows' face, the join the HITL hold's own shape).
 

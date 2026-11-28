@@ -3466,6 +3466,75 @@ The body's `ctx` is the observability primitive: every field the contract names 
 
 **The two doors' contracts differ (stated, not hidden):** the STEP door coerces — a body handing a pydantic model to `step(...)` has it re-validated at the boundary (the dict round-trips as the model). The EMIT door refuses — `ctx.progress(...)`'s payloads are dicts/bytes (the wire's own vocabulary); a pydantic model handed to emit is the LOUD `ProgressRefusedError` (an authoring error is the body's problem). Pass `model.model_dump()` at emit. (The emit door's model acceptance is not part of the contract; the refusal stands until the door learns models.)
 
+## The cancellation surface (what a body observes when a run is stopped)
+
+An operator's `cancel_workflow_run` (the api-reference's ID-addressed cancel) and a deploy's drain (SIGTERM, the drain monitor, an isolate, a sibling-crash teardown) both reach a running body through the SAME cooperative channel: the attempt's live cancel carrier, read through `ctx`. The full body-visible surface:
+
+| Member | What it is |
+|---|---|
+| `ctx.cancellation_requested` | `True` the moment a cancel reaches this attempt — a live, non-blocking bool (`cancel_event.is_set()`); safe to check inside tight loops |
+| `ctx.cancel_event` | the live `asyncio.Event` — `await ctx.cancel_event.wait()` wakes the instant the signal lands |
+| `await ctx.wait_cancelled()` | suspend until this attempt is cancelled, then return the origin **at wake time** (a shutdown escalated to an operator cancel while the body waited reports `OPERATOR`) |
+| `ctx.cancel_origin` | who asked — `CancelOrigin.NONE` / `OPERATOR` / `SHUTDOWN`, the LIVE read (a body re-reading after a `NONE → SHUTDOWN → OPERATOR` transition sees the current asker, never a construction-time snapshot) |
+| `ctx.cancel_reason` | the operator's stated reason — `None` unless operator-cancel metadata is present (a shutdown invents none) |
+| `ctx.cancel_principal` | who asked for the operator cancel — `None` on the same rule |
+
+Every member is a LIVE read through the attempt's carrier — the worker's own `JobContext` on the fleet path, an injected `CancelState` on the direct door (`run(...)` / `FlowRunner`, which default to an unset event and `CancelOrigin.NONE`) — never a snapshot: a mid-body origin transition is observed the instant it lands. Import the vocabulary from the package root:
+
+```python no-exec — not executed: fragment, the body's ctx (a StepContext) is the runner's to supply
+from taskq.workflows import CancelOrigin, StepContext
+```
+
+### Drain vs operator cancel: the disposition table
+
+On the fleet path, the two channels share one event but route to OPPOSITE verdicts — the origin decides, never the exception type (a deploy and an operator cancel both surface as `asyncio.CancelledError`). A direct door's injected `CancelState` is an observation seam only: it neither flips the run root nor invokes the worker's shutdown release, so this table's durable dispositions belong to `cancel_workflow_run` and worker shutdown:
+
+| | `CancelOrigin.SHUTDOWN` — a deploy's drain | `CancelOrigin.OPERATOR` — an operator cancel |
+|---|---|---|
+| The attempt's end | **Released, never terminalized**: a claim-epoch-scoped shutdown release (`mark_interrupted`) hands the row back to the fleet — `pending`, or `scheduled` behind the release hold while a detached body task has not provably unwound — `interrupt_count` bumps, the lease clears, no cancel verdict is written | **Terminalized `cancelled`**: the workflow-aware operator finalization writes the verdict (idempotent — cancel twice is one cancel); the run is over |
+| Retry budget | **Preserved** — the release writes ZERO `failed` `wf_step_ledger` rows, so the body-failure ladder is untouched. The spent attempt stands: the increment is **not refunded** (it started executing), the same law the vanilla rows keep | The recorded attempt rows stand; the cancelled run is not resumed, so no budget question arises |
+| Resume contract on re-claim | All three: the **step ledger's memoization** (every `succeeded` `ctx.substep` record replays its result — completed work never re-runs), the **durable `chain_source` cursor** (the source row's `emit_cursor` metadata, fenced by the full dispatch fence — the re-claim re-emits exactly the lost page, never a committed one), and the **loop iteration ledger** (the node row's `iteration` counter + carry, advanced once per iteration under the claim fence — the resumed loop continues at the recorded iteration) | None — the body does not resume |
+| Who wins a race | An operator cancel that lands mid-drain WINS: the release's `cancel_phase = 0` fence answers `noop` and the row routes through the operator's terminalization | Final — a later shutdown signal never downgrades an operator's verdict |
+
+Two body-level corollaries the table implies: a body that observes `SHUTDOWN` and returns normally (ignoring the interruption) commits `succeeded` cleanly if its claim fence still holds — a completed result is never discarded by a deploy; and the cancel-that-races pattern is the [cancellation guide's](cancellation.md#shutdown-is-not-an-operator-cancel-ctxcancel_origin) reconcile law carried to the workflow rows.
+
+### The two-channel body pattern
+
+A body that holds something expensive reads the origin and picks its exit:
+
+```python no-exec — not executed: fragment, the body's ctx (a StepContext) is the runner's to supply
+import asyncio
+
+from taskq.workflows import CancelOrigin, StepContext
+
+
+async def close_or_checkpoint(ctx: StepContext) -> None:
+    if not ctx.cancellation_requested:
+        return
+    if ctx.cancel_origin is CancelOrigin.OPERATOR:
+        # The run is over for good: close/clean up the domain record and
+        # exit. The row terminalizes `cancelled` — the cancel is the run's
+        # final word, and a result a cancelled run's body returns is never
+        # published (anything that must survive the cancel belongs in the
+        # domain record you just closed out). The one exemption is a
+        # materialized after-terminal effect — its committed intent is a
+        # durable obligation the cancel does not revoke (see "Authored
+        # terminal effects" below).
+        await archive_domain_record(ctx.job_id)
+        return
+    # CancelOrigin.SHUTDOWN: this attempt is released back to the fleet and
+    # re-run on a surviving worker from the durable checkpoints. Record the
+    # checkpoint through the memoized ledger and raise — returning a partial
+    # result the fleet cannot use as-is would record `succeeded` for half the
+    # work. ctx.progress is best-effort observability, not resume state.
+    await ctx.substep("shutdown-checkpoint", checkpoint_domain_record, ctx.job_id)
+    raise asyncio.CancelledError
+```
+
+### How fast a body sees it (the observation latency guarantee)
+
+Cancellation is COOPERATIVE and BEST-EFFORT by contract: nothing pre-empts a body's code at the signal itself. A body that never reads the surface is interrupted by the operator ladder after `cancellation_grace_period`, or by the shutdown orchestration's forcing phase after its own grace. The per-attempt `start_to_close` deadline is independent machinery, not the cancel escalation setting. For an operator cancel, the wake chain is: the cancel commits and posts `pg_notify` → the worker's notify listener wakes the heartbeat loop ahead of its next tick → the cancel-poll tick stamps the live carrier → `ctx.cancel_event` sets. SHUTDOWN is stamped locally by the worker's shutdown orchestration. In the normal fleet both channels are SUB-SECOND from the request to the body's wake (the suite's bound is `<= 1.0 s`, measured over the real production paths). A lost operator NOTIFY degrades to the heartbeat poll backstop (the loop reads the cancel flags on every tick — `heartbeat_interval`, default 10 s): the observation is delayed, never lost. The DATABASE FENCES stay authoritative either way — the dispatch fence (a pending child of a cancelled flow is unclaimable), the finalize CAS, and the release's claim-epoch fence are checked in-statement regardless of what any body observed — so a body that misses the signal cannot commit a competing node verdict or fork new database work past the fence: the rows decide.
+
 ## The observability contract (the workflow spans)
 
 The vanilla lifecycle emits spans at every messaging point (`enqueue

@@ -389,6 +389,9 @@ async def test_a_direct_body_observes_a_mid_run_operator_cancel(
         signaller.cancel()
 
     assert landed.outcome == "terminal", landed
+    # Direct injection is an observation seam, not cancel_workflow_run: it
+    # does not flip the durable root, so this clean return still publishes.
+    assert landed.result == "observed", landed
     assert observed == [(CancelOrigin.OPERATOR, "bad record", "ops@example.com")], observed
 
 

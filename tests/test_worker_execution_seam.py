@@ -1101,9 +1101,13 @@ async def test_a_released_flow_node_resumes_from_its_durable_checkpoint(
     wf_schema: str,
     wf_pool: asyncpg.Pool,
 ) -> None:
-    """After the shutdown release, a peer's re-claim re-executes the node but
-    NOT the completed ``ctx.substep`` work: the step ledger's record is the
-    resume checkpoint, and the second attempt completes."""
+    """A checkpoint written AFTER observing SHUTDOWN commits and replays.
+
+    The peer's re-claim re-executes the node but not the completed
+    ``ctx.substep`` work: the step ledger's record is the resume checkpoint,
+    and the second attempt completes. This is the guide's checkpoint-and-raise
+    ordering, not merely a checkpoint written before the signal.
+    """
     seam.reset_app_registry_for_tests()
     parked = asyncio.Event()
     runs = {"bodies": 0, "substeps": 0}
@@ -1114,11 +1118,12 @@ async def test_a_released_flow_node_resumes_from_its_durable_checkpoint(
 
     async def body(ctx: Any) -> dict[str, int]:
         runs["bodies"] += 1
-        value = await ctx.substep("once", _count)
         if runs["bodies"] == 1:
             parked.set()
             await ctx.wait_cancelled()
+            await ctx.substep("once", _count)
             raise asyncio.CancelledError
+        value = await ctx.substep("once", _count)
         return {"value": value}
 
     try:
