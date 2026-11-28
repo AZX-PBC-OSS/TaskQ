@@ -65,7 +65,13 @@ def _ws(**overrides: float | str) -> WorkerSettings:
 
 
 class _MockRow(dict[str, object]):
-    """Dict subclass so row["id"] / row["cancel_phase"] work like asyncpg Records."""
+    """Dict subclass so row["id"] / row["cancel_phase"] / the operator
+    metadata columns work like asyncpg Records."""
+
+    def __init__(self, *, id: object, cancel_phase: object, **extra: object) -> None:
+        super().__init__(
+            id=id, cancel_phase=cancel_phase, cancel_reason=None, cancel_principal=None, **extra
+        )
 
 
 class _Recorder:

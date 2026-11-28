@@ -31,6 +31,9 @@ Key correctness invariants ():
 - Phase-2 PG write (``conn.execute``) happens before the cancel delivery
   (``deliver_first_cancel(active.task)``) in
   code order with no intervening ``await`` (PG-first invariant).
+- Phase-1 stamps the operator's origin and cancel metadata on the live
+  context BEFORE it sets ``cancel_event``/``_abort_requested``: a body
+  woken by the event always reads a coherent cancel state.
 - No ``try/except`` inside the phase-2 block, PG-write failures propagate
   to ``heartbeat_loop``'s outer handler.
 - ``run_post_tx`` is always called after ``run_in_tx`` on the same tick, even
@@ -41,7 +44,6 @@ Key correctness invariants ():
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
-from functools import partial
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from uuid import UUID
 
@@ -56,6 +58,7 @@ from taskq.backend._sql import (
     CANCEL_ESCALATION_SQL,
     INSERT_EVENT_SQL,
     POLL_CANCEL_FLAGS_SQL,
+    READ_CANCEL_RECORD_SQL,
     parse_rowcount,
 )
 from taskq.constants import (
@@ -64,12 +67,19 @@ from taskq.constants import (
 from taskq.context import CancelOrigin, JobContext
 from taskq.obs import get_logger, get_meter, log_cancel_phase_change, record_cancel_actored
 from taskq.worker._cancel_delivery import deliver_first_cancel
+from taskq.worker._wf_seam import WorkflowCancelVerdict, terminalize_workflow_operator_cancel
 from taskq.worker.shutdown import ShutdownPhase
 
 if TYPE_CHECKING:
     from taskq.worker.deps import WorkerDeps
 
-__all__ = ["ActiveJobRegistry", "CancelController", "_ActiveJob", "make_cancel_controller"]
+__all__ = [
+    "ActiveJobRegistry",
+    "CancelController",
+    "_ActiveJob",
+    "hydrate_operator_record",
+    "make_cancel_controller",
+]
 
 _log: structlog.stdlib.BoundLogger = get_logger(__name__)
 
@@ -154,8 +164,9 @@ class _CancelController:
     Phases 1-3 run inside ``run_in_tx``:
 
     1. SELECT outstanding cancel flags for this worker.
-    2. Phase 1, set ``cancel_event``, record ``cancel_observed_at``,
-       set local ``cancel_phase=1`` (no PG write).
+    2. Phase 1, stamp the operator origin + cancel metadata (reason,
+       principal) on the live context, then set ``cancel_event``, record
+       ``cancel_observed_at``, set local ``cancel_phase=1`` (no PG write).
     3. PG-observation fast-advance, if PG is already at phase 2, skip
        ahead locally (no PG write, no cancel delivery).
     4. Phase 2, after cancel grace, write ``cancel_phase=2`` to PG,
@@ -253,11 +264,28 @@ class _CancelController:
         # The PG check constraint guarantees rows carry phase 0/1/2; we
         # construct CancelPhase here so downstream comparisons stay typed.
         db_phases: dict[UUID, CancelPhase] = {}
+        # The operator's workflow-run cancel record (the poll's metadata
+        # columns): present when the row carries that record. Only registered
+        # workflow claims consume it; vanilla metadata is free-form and may
+        # coincidentally use the same key without changing vanilla behavior.
+        operator_records: dict[UUID, tuple[str | None, str | None]] = {}
         for row in rows:
             db_phases[row["id"]] = CancelPhase(row["cancel_phase"])
+            operator_records[row["id"]] = (row["cancel_reason"], row["cancel_principal"])
 
         for active in self._deps.active_jobs.all():
             db_phase = db_phases.get(active.job_id, CancelPhase.NONE)
+
+            # The row's operator record is refreshed independently of the
+            # local phase/origin gates. Shutdown's forcing probe can stamp
+            # OPERATOR before this poll has read the record; restricting this
+            # write to the first-observation arm would then leave the live
+            # context permanently without its reason/principal. This block
+            # precedes every signal below, so a first wake still observes the
+            # origin and metadata as one coherent state.
+            if db_phase >= CancelPhase.COOPERATIVE:
+                reason, principal = operator_records[active.job_id]
+                _stamp_operator_record(active, reason, principal)
 
             # ── Phase 1: cooperative observation ─────────────────────
             # The origin override is not the phase transition: a row already
@@ -274,6 +302,24 @@ class _CancelController:
                 active.cancel_phase < CancelPhase.COOPERATIVE
                 or active.cancel_origin is not CancelOrigin.OPERATOR
             ):
+                # The origin and the operator's metadata are stamped BEFORE
+                # the event is set: a body woken by cancel_event reads a
+                # coherent state, never a half-stamped one (an earlier
+                # SHUTDOWN origin or earlier metadata beside a set event).
+                first_operator_observation = active.cancel_origin is not CancelOrigin.OPERATOR
+                if first_operator_observation:
+                    # The poll only returns rows carrying cancel_requested_at,
+                    # so this observation is proof the operator asked, it
+                    # overrides a shutdown stamp from a deploy that signalled
+                    # the job first (the row is the final arbiter of origin).
+                    # The executing side's cancel count
+                    # (taskq.jobs.cancels_actored_total) rides the same
+                    # transition: it is the durable surface a scrape can see,
+                    # and this is the first tick to see the operator's
+                    # request, so one cancel is one increment.
+                    record_cancel_actored(active.ctx.actor)
+                    active.cancel_origin = CancelOrigin.OPERATOR
+                    active.ctx._set_cancel_origin(CancelOrigin.OPERATOR)  # pyright: ignore[reportPrivateUsage]  # Why: the controller is the designated writer of the context's origin stamp (set alongside cancel_event.set(), per the field's contract).
                 active.ctx.cancel_event.set()
                 active.ctx._abort_requested.set()  # pyright: ignore[reportPrivateUsage]  # Why: cancel controller intentionally accesses the private _abort_requested Event to signal sync actors.
                 # A grace clock the orchestrator already started keeps its
@@ -293,19 +339,7 @@ class _CancelController:
                         worker_id=worker_id,
                     )
                     _record_phase_transition(CancelPhase.NONE, CancelPhase.COOPERATIVE)
-                if active.cancel_origin is not CancelOrigin.OPERATOR:
-                    # The poll only returns rows carrying cancel_requested_at,
-                    # so this observation is proof the operator asked, it
-                    # overrides a shutdown stamp from a deploy that signalled
-                    # the job first (the row is the final arbiter of origin).
-                    # The executing side's cancel count
-                    # (taskq.jobs.cancels_actored_total) rides the same
-                    # transition: it is the durable surface a scrape can see,
-                    # and this is the first tick to see the operator's
-                    # request, so one cancel is one increment.
-                    record_cancel_actored(active.ctx.actor)
-                    active.cancel_origin = CancelOrigin.OPERATOR
-                    active.ctx._set_cancel_origin(CancelOrigin.OPERATOR)  # pyright: ignore[reportPrivateUsage]  # Why: the controller is the designated writer of the context's origin stamp (set alongside cancel_event.set(), per the field's contract).
+                if first_operator_observation:
                     _log.info(
                         "cancel-origin-observed-operator-cancel",
                         kind="cancel_origin",
@@ -589,6 +623,72 @@ class _CancelController:
                     )
                     _record_phase_transition(CancelPhase.NONE, CancelPhase.FORCED)
 
+    async def _terminal_verdict(
+        self,
+        job_id: JobId,
+        queued_entry: "_ActiveJob | None",
+        *,
+        shutdown_owns: bool,
+    ) -> bool:
+        """One queued row's terminal write: the workflow engine's verdict for
+        a workflow node, the generic writers for everything else.
+
+        A workflow node's cancel is the ENGINE's own fenced finalize — the
+        step ledger's terminal, the reservation release, the cleared lock
+        columns and the dependent/completion wake-ups. The generic
+        ``mark_abandoned`` / ``mark_cancelled`` settle the job row around all
+        of them: the node would read ``abandoned`` (or ``cancelled`` with its
+        claim still running) and the run's ledger would never learn the claim
+        ended. The seam answers ``NOT_WORKFLOW`` for a vanilla row, and the
+        generic writers below then own exactly what they always did.
+
+        Returns the write's applied bit (the drain's False arm re-reads the
+        row and either completes the delivery or re-arms the entry): a
+        workflow verdict that owns the row answers True only when its terminal
+        landed, so a fenced workflow verdict takes the same row-re-reading
+        path a fenced generic write does.
+
+        The entry's own ``workflow_claim`` decides the route with no I/O. Only
+        the UNHELD class (no entry: the walk's orphan) has to ask the row,
+        and that read is already inside this drain's shielded, re-queued
+        window.
+        """
+        if queued_entry is not None and not queued_entry.workflow_claim:
+            return await self._generic_terminal(job_id, queued_entry, shutdown_owns=shutdown_owns)
+        verdict = await terminalize_workflow_operator_cancel(
+            self._deps,
+            self._worker_id,
+            job_id=job_id,
+            attempt=queued_entry.ctx.attempt if queued_entry is not None else None,
+            claim_epoch=queued_entry.ctx.claim_epoch if queued_entry is not None else None,
+        )
+        if verdict is WorkflowCancelVerdict.NOT_WORKFLOW:
+            # The seam read the row and it is not a workflow node (the entry
+            # outlived the row it was registered for, or this deployment
+            # carries no workflows): the generic writer owns it. Never re-arm
+            # on this answer — the entry would loop.
+            return await self._generic_terminal(job_id, queued_entry, shutdown_owns=shutdown_owns)
+        return verdict is WorkflowCancelVerdict.APPLIED
+
+    async def _generic_terminal(
+        self,
+        job_id: JobId,
+        entry: "_ActiveJob | None",
+        *,
+        shutdown_owns: bool,
+    ) -> bool:
+        """The vanilla terminal write (the ladder's own, unchanged): an
+        abandoned attempt, or the operator's cancelled verdict while the
+        shutdown orchestration owns the held exit."""
+        if shutdown_owns and entry is not None:
+            return await self._backend.mark_cancelled(
+                job_id,
+                self._worker_id,
+                attempt=entry.ctx.attempt,
+                claim_epoch=entry.ctx.claim_epoch,
+            )
+        return await self._backend.mark_abandoned(job_id)
+
     async def run_post_tx(self) -> None:
         """Drain phase-3 abandonment queue after the heartbeat transaction commits.
 
@@ -607,7 +707,11 @@ class _CancelController:
         ``mark_cancelled`` while the shutdown orchestration is active -
         the orchestrator owns the held exit then, and its RELEASING phase
         plus the unwinding consumer both race the drain with the
-        operator's own verdict (see the comment in the body).
+        operator's own verdict (see the comment in the body). A WORKFLOW
+        node row takes neither generic writer: its terminal is the workflow
+        engine's own cancelled finalize (see :meth:`_terminal_verdict`), so
+        its step ledger, reservation and completion wake-ups are settled
+        together instead of being written around.
 
         An abandon that did not apply (the write returns ``False``,
         because its guard did not match) leaves the job registered and its
@@ -664,23 +768,15 @@ class _CancelController:
         while self._pending_abandons:
             job_id, queued_entry = self._pending_abandons.popleft()
             self._tick_liveness()
-            if shutdown_owns and queued_entry is not None:
-                write = partial(
-                    self._backend.mark_cancelled,
-                    job_id,
-                    worker_id,
-                    attempt=queued_entry.ctx.attempt,
-                    claim_epoch=queued_entry.ctx.claim_epoch,
-                )
-            else:
-                write = partial(self._backend.mark_abandoned, job_id)
             # shield_with_retrieval, not plain asyncio.shield: a second
             # CancelledError landing while this abandon write is detached
             # (shutdown racing a force-cancel escalation) must not orphan
             # the inner outcome, the retrieval callback logs its failure
             # instead of asyncio reporting "Task exception was never retrieved".
             try:
-                applied = await shield_with_retrieval(write())
+                applied = await shield_with_retrieval(
+                    self._terminal_verdict(job_id, queued_entry, shutdown_owns=shutdown_owns)
+                )
                 if not applied:
                     # A False is ambiguous: the guard no-ops for a job
                     # that finished naturally, for an escalation another
@@ -854,6 +950,14 @@ class _ActiveJob:
     cancel apart from an infrastructure interruption, the two surface
     identically as ``CancelledError``, so the distinction has to come from
     the recorded origin, not from the raised error's type.
+
+    ``workflow_claim`` records that this attempt executes a WORKFLOW node row
+    (the dispatch's workflow intercept is the only producer that registers
+    one). It is the zero-I/O fact the cancel ladder's terminal write and the
+    shutdown's RELEASING arm route on: a workflow node's terminal is the
+    workflow engine's own fenced finalize, a vanilla row's is the generic
+    writer, and deciding that from the row would put a database round trip
+    inside every cancellation-handling window.
     """
 
     job_id: JobId
@@ -862,6 +966,100 @@ class _ActiveJob:
     cancel_phase: CancelPhase = CancelPhase.NONE
     cancel_observed_at: float | None = field(default=None)  # loop.time(), not wall clock
     cancel_origin: CancelOrigin = CancelOrigin.NONE
+    workflow_claim: bool = False
+
+
+def _stamp_operator_record(active: _ActiveJob, reason: str | None, principal: str | None) -> None:
+    """Write a workflow row's operator record onto its attempt's live context.
+
+    This is the one writer for both observers of an operator request (the
+    poll's phase-1 arm and the shutdown's forcing probe). Vanilla attempts
+    never consume the workflow record: their free-form metadata may use the
+    same key, and their cancel reason/principal remain ``None`` by contract.
+
+    The comparison only keeps a repeat observation of the SAME request from
+    rewriting it; the row is the record's authority (it is written once, with
+    the request: the cancel's root flip and the nodes' stamps ride one
+    transaction)."""
+    if not active.workflow_claim:
+        return
+    if (reason, principal) != (active.ctx.cancel_reason, active.ctx.cancel_principal):
+        active.ctx._set_cancel_metadata(reason=reason, principal=principal)  # pyright: ignore[reportPrivateUsage]  # Why: the controller is the designated writer of the context's operator metadata, stamped beside the origin (per the field's contract).
+
+
+async def hydrate_operator_record(deps: "WorkerDeps", worker_id: UUID, active: _ActiveJob) -> None:
+    """Stamp ONE registered attempt with its row's operator record.
+
+    The shutdown's forcing probe is the second observer of an operator
+    request: its escalation can reach the row before the heartbeat poll's
+    phase-1 arm ever read it, and the attempt it then cancels must read the
+    operator's reason/principal — an OPERATOR origin beside a NULL record is
+    state no later tick repairs, because the attempt is gone. The read is the
+    poll's own record shape (:data:`taskq.backend._sql.READ_CANCEL_RECORD_SQL`)
+    over the shutdown's own row pool (the dispatcher pool, the one the drain's
+    hand-back statement runs on), and BOTH its awaits — the checkout and the
+    statement — carry ``dispatcher_command_timeout``: a saturated pool must
+    not park the forcing phase inside the cancellation window.
+
+    Never raises and never blocks the cancel it precedes: the request is
+    already proven by the row's phase column (the escalation matched), so a
+    failed or unusable read is logged with its cause and the caller proceeds —
+    the record is metadata, never the signal. Vanilla attempts skip the read
+    entirely; their reason/principal stay ``None`` whatever free-form metadata
+    their row carries."""
+    if not active.workflow_claim:
+        return
+    schema = require_schema(deps.settings.schema_name)
+    timeout = deps.settings.dispatcher_command_timeout
+    record: tuple[str | None, str | None] | None = None
+    for attempt in range(2):
+        try:
+            async with deps.dispatcher_pool.acquire(timeout=timeout) as conn:
+                row = await conn.fetchrow(
+                    READ_CANCEL_RECORD_SQL.format(schema=schema),
+                    active.job_id,
+                    worker_id,
+                    timeout=timeout,
+                )
+            record = None if row is None else (row["cancel_reason"], row["cancel_principal"])
+        except asyncio.CancelledError as exc:
+            if attempt == 0:
+                # The orchestrator itself can be cancelled while this read is
+                # in flight. Its escalation already proved the operator request,
+                # so unwinding here would suppress the origin stamp and forced
+                # delivery altogether. Retry the bounded read once: a single
+                # external cancel then still delivers the coherent record. A
+                # second cancel degrades to the same logged, signal-preserving
+                # path as any other failed metadata read.
+                continue
+            _log.warning(
+                "operator-record-read-failed",
+                job_id=str(active.job_id),
+                worker_id=str(worker_id),
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            return
+        except Exception as exc:  # Why: the shutdown delivers the cancel it has already proven durable; a lost record read must never turn into a lost or failed cancellation.
+            _log.warning(
+                "operator-record-read-failed",
+                job_id=str(active.job_id),
+                worker_id=str(worker_id),
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            return
+        break
+    if record is None:
+        # The row moved between the probe's escalation and this read (a peer's
+        # terminal, a reclaimed lease): there is no record left to stamp.
+        _log.info(
+            "operator-record-unavailable",
+            job_id=str(active.job_id),
+            worker_id=str(worker_id),
+        )
+        return
+    _stamp_operator_record(active, *record)
 
 
 @dataclass(frozen=True)
@@ -1060,6 +1258,8 @@ class ActiveJobRegistry:
         job_id: JobId,
         task: asyncio.Task[object],
         ctx: JobContext[BaseModel],
+        *,
+        workflow_claim: bool = False,
     ) -> _ActiveJob:
         """Register a job as in-flight.
 
@@ -1074,8 +1274,11 @@ class ActiveJobRegistry:
         re-registered by a later attempt of the same job (a lapsed lease
         re-claimed on this worker), and the return value is the only identity
         that tells the caller's own registration from the live attempt's.
+
+        ``workflow_claim`` marks an attempt that executes a workflow node row
+        (see :class:`_ActiveJob`): its terminal belongs to the workflow engine.
         """
-        entry = _ActiveJob(job_id=job_id, task=task, ctx=ctx)
+        entry = _ActiveJob(job_id=job_id, task=task, ctx=ctx, workflow_claim=workflow_claim)
         async with self._lock:
             # Absorb only the intent for the claim being registered. A stale
             # registration can arrive after a later take has replaced the

@@ -85,6 +85,7 @@ from taskq.worker._transient import (
     UnexpectedLoopErrorGuard,
     is_transient_pg_error,
 )
+from taskq.worker._wf_seam import workflow_execution_seam
 from taskq.worker.cancel import make_cancel_controller
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.dispatch import SlotPoolAcquireError, dispatch_one_job
@@ -760,24 +761,10 @@ async def _stub_terminal_write(
 #: worker core never imports the workflows package at module scope; the
 #: intercept's hook seam does, lazily, and remembers — a worker that
 #: never installed ``taskq[flows]`` resolves ``None`` and keeps paying
-#: nothing).
-_workflow_execution_seam_cache: "dict[str, ModuleType] | None" = None
-
-
-def _workflow_execution_seam() -> ModuleType | None:
-    """The lazily-imported ``taskq.workflows._worker_execution`` module,
-    or ``None`` when the workflows extra is absent. Resolved once: the
-    import outcome is process-stable."""
-    global _workflow_execution_seam_cache
-    if _workflow_execution_seam_cache is not None:
-        return _workflow_execution_seam_cache.get("module")
-    try:
-        from taskq.workflows import _worker_execution
-    except ImportError:  # the extra-less deployment — the vanilla shape
-        _workflow_execution_seam_cache = {}
-        return None
-    _workflow_execution_seam_cache = {"module": _worker_execution}
-    return _worker_execution
+#: nothing). The resolution itself lives in ``taskq.worker._wf_seam``
+#: because the cancel ladder and the shutdown orchestration ask the same
+#: question; this module keeps its historical name for the call site.
+_workflow_execution_seam = workflow_execution_seam
 
 
 #: The flow attempt's consumed-message outcome map: the execution tail's
@@ -1220,7 +1207,7 @@ async def _dispatch_flow_job(
             )
 
     task = asyncio.create_task(_run(), name=f"flow-attempt:{job.id}")
-    entry = await deps.active_jobs.register(job.id, task, ctx)
+    entry = await deps.active_jobs.register(job.id, task, ctx, workflow_claim=True)
     try:
         execution = await task
     except asyncio.CancelledError:

@@ -151,6 +151,7 @@ async def test_pin_child_driven_join_fires_exactly_once(
 
     # The children terminalize — the last decrement fires the join.
     c0_identity: tuple[JobId, datetime] | None = None
+    c0_worker: JobId | None = None
     for i, child in enumerate(children):
         child_ledger, child_claimed_at = await seed_ledger_claim(
             wf_conn,
@@ -163,6 +164,7 @@ async def test_pin_child_driven_join_fires_exactly_once(
         )
         if i == 0:
             c0_identity = (child_ledger, child_claimed_at)
+            c0_worker = (await claim_view(wf_conn, wf_schema, child))[0]
         result = await finalize_node(
             module_pg_pool,
             wf_sql,
@@ -187,6 +189,7 @@ async def test_pin_child_driven_join_fires_exactly_once(
     # minted — terminal since the first finalize): every duplicate loses
     # the jobs-row fence, and the fence arm refuses a terminal row.
     assert c0_identity is not None
+    assert c0_worker is not None
     dup_ledger, dup_claimed_at = c0_identity
     for _ in range(50):
         dup = await finalize_node(
@@ -195,7 +198,7 @@ async def test_pin_child_driven_join_fires_exactly_once(
             flow_id=flow_id,
             job_id=children[0],
             step_key="c0",
-            worker_id=(await claim_view(wf_conn, wf_schema, children[0]))[0],
+            worker_id=c0_worker,
             attempt=1,
             claim_epoch=0,
             outcome="succeeded",

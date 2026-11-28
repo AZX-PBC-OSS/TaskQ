@@ -489,7 +489,14 @@ WITH target AS (
     UPDATE {schema}.jobs SET status = 'cancelled',
         error_class = '{wf_cancelled_class}',
         error_message = $2,
-        finished_at = clock_timestamp()
+        finished_at = clock_timestamp(),
+        -- THE OPERATOR'S RECORD ($3 — the bounded, redacted wf_cancel
+        -- document carrying the operator's reason and principal): the
+        -- run's own durable answer to "who cancelled this and why",
+        -- written on the linearization row so an exhaustion/terminal hook
+        -- reads it beside the nodes' copies. No migration: it rides
+        -- metadata (the one writer is bound as a jsonb parameter).
+        metadata = metadata || $3::jsonb
     FROM target
     WHERE {schema}.jobs.id = target.id
     RETURNING {schema}.jobs.id, status::text AS to_state, target.from_state
@@ -544,15 +551,33 @@ WITH targets AS (
     SET status = CASE WHEN status = 'running' THEN status ELSE 'cancelled' END,
         finished_at = CASE WHEN status = 'running' THEN finished_at ELSE clock_timestamp() END,
         error_class = CASE WHEN status = 'running' THEN error_class ELSE '{wf_cancelled_class}' END,
+        -- THE COOPERATIVE ROW'S REAL CANCEL REQUEST: a still-running node
+        -- asks THE WAY THE WORKER'S CANCEL POLL ASKS — the row's own
+        -- cancel_phase / cancel_requested_at columns (the predicate
+        -- CANCEL_EDIT_BY_WORKER_SQL reads) — so the holding worker's ladder
+        -- observes it on its next tick even when the NOTIFY is lost. A
+        -- row this statement terminalises needs neither column: it is
+        -- already settled.
+        cancel_phase = CASE WHEN status = 'running'
+                            THEN GREATEST(cancel_phase, 1) ELSE cancel_phase END,
+        cancel_requested_at = CASE WHEN status = 'running'
+                                   THEN COALESCE(cancel_requested_at, clock_timestamp())
+                                   ELSE cancel_requested_at END,
         -- THE §2.4 KEY FATE: the COOPERATIVE row (still running) retains
         -- its key; a row this statement actually TERMINALIZES removes it.
+        -- $2 is the operator's bounded, redacted record ($3's shape on
+        -- the root): every targeted row carries "who cancelled this and
+        -- why", so a running body and the eventual terminal hook read the
+        -- same durable answer.
         metadata = CASE WHEN status = 'running'
-                        THEN metadata || '{"cancel_phase": "cooperative"}'::jsonb
-                        ELSE (metadata - 'wf_emit_reservation') || '{"cancel_phase": "cooperative"}'::jsonb END
+                        THEN metadata || '{"cancel_phase": "cooperative"}'::jsonb || $2::jsonb
+                        ELSE (metadata - 'wf_emit_reservation')
+                             || '{"cancel_phase": "cooperative"}'::jsonb || $2::jsonb END
     FROM targets AS t
     WHERE {schema}.jobs.id = t.id
     RETURNING {schema}.jobs.id, (status::text) AS to_state, t.from_state,
-              t.released_emit_reservation_width
+              t.released_emit_reservation_width,
+              {schema}.jobs.locked_by_worker AS locked_by_worker
 ), current_claim AS (
     -- THE CURRENT-CLAIM RESOLUTION (the ONE shared association core —
     -- `_sql_claim.current_claim_join`: job_id + the CURRENT claim_epoch +
@@ -617,7 +642,14 @@ WITH targets AS (
     LEFT JOIN current_claim AS c ON c.job_id = f.id
     WHERE f.to_state = 'cancelled'
 )
-SELECT count(*) FROM flipped
+-- THE WAKE-UP SET: the rows still running (the cooperative phase-1 set)
+-- and the worker holding each one. The caller fires its post-commit cancel
+-- NOTIFY at those workers — the row's columns above are the request, the
+-- knock is only what makes its observation sub-second.
+SELECT f.id, f.locked_by_worker
+FROM flipped AS f
+WHERE f.to_state = 'running'
+  AND f.locked_by_worker IS NOT NULL
 """.replace(
     "{current_claim_join}",
     current_claim_join("j", "l", ("running", "awaited", "crashed")),

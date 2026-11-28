@@ -783,7 +783,9 @@ async def test_cancel_of_every_refund_representation_is_claim_exact(
     # THE SEAT.
     failed_parent: Any = None
     if seat == "operator":
-        await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), estate.flow)
+        # ``{}`` is the empty operator record: this matrix drives the row
+        # mechanics, not the wf_cancel metadata document.
+        await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), estate.flow, "{}")
     else:
         from taskq.workflows.engine import _resolve_failed_parent, render_workflow_sql
 
@@ -1005,7 +1007,7 @@ async def test_duplicate_attempt_estate_inside_the_matrix_fences_exactly_one(
         estate.key,
     )
 
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), estate.flow)
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), estate.flow, "{}")
 
     statuses = await wf_conn.fetch(
         f"""SELECT id, attempt::int AS attempt, status::text AS status, error_class

@@ -127,6 +127,15 @@ _NARROWER_BY_DESIGN: Final[dict[tuple[str, str], str]] = {
     "same single positional dsn the CLI passes) and forwards every call, so the "
     "scan runs against the actual statement set, not a fake.",
     (
+        "test_wf_operator_cancel_channel.py",
+        "taskq.workflows.api._runner_exit.fire_cancel_notify",
+    ): "Why: the real signature is (conn, sql, *params) — there is no `params` "
+    "KEYWORD to model. The scanner reads the var-positional's name as a "
+    "keyword-only parameter, so it reports the recording double (which declares "
+    "the same (conn, sql, *params) and reads the pair the caller passes) as "
+    "narrower than a signature no caller could satisfy. The double accepts every "
+    "call the real function accepts.",
+    (
         "test_settings_coverage.py",
         "asyncpg.create_pool",
     ): "Why: asyncpg.create_pool takes the DSN positionally plus ~25 connection "

@@ -510,9 +510,11 @@ async def route_defer_terminal(
             JobId(row["id"]),
             KIND_NODE_TERMINAL,
             {
-                "outcome": outcome,
+                "outcome": final.outcome,
                 "step_key": row["step_key"],
-                "error_class": error_class,
+                "error_class": (
+                    WORKFLOW_CANCELLED_CLASS if final.outcome == "cancelled" else error_class
+                ),
             },
         )
 

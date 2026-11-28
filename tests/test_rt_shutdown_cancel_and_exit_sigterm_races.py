@@ -124,6 +124,9 @@ class _MinimalDeps:
         self.owns_leader_conn = False
         self.dispatcher_pool: Any = None
         self.worker_pool: Any = None
+        # The boot-resolved workflow capability (WorkerDeps' field): these
+        # harnesses are vanilla-only shells.
+        self.workflow_execution_capable = False
         self.redis_client: Any = None
         self.pending_publish_tasks: set[asyncio.Task[Any]] = set()
         self.liveness = _MinimalLiveness()
@@ -238,7 +241,16 @@ class _FakeCancelConn:
         row = await self._backend.get(self._job_id)
         if row is None or row.status != "running" or row.cancel_phase == 0:
             return []
-        return [{"id": self._job_id, "cancel_phase": row.cancel_phase}]
+        return [
+            {
+                "id": self._job_id,
+                "cancel_phase": row.cancel_phase,
+                # The operator metadata columns the poll carries (NULL here:
+                # this row is a vanilla job, not a workflow run's node).
+                "cancel_reason": None,
+                "cancel_principal": None,
+            }
+        ]
 
     async def execute(self, sql: str, *args: object) -> str:
         if "SET cancel_phase = 2" in sql:
@@ -1229,7 +1241,9 @@ class _ForcedRowConn:
         self._job_id = job_id
 
     async def fetch(self, *args: object, **kwargs: object) -> list[dict[str, object]]:
-        return [{"id": self._job_id, "cancel_phase": 2}]
+        return [
+            {"id": self._job_id, "cancel_phase": 2, "cancel_reason": None, "cancel_principal": None}
+        ]
 
     async def execute(self, sql: str, *args: object) -> str:
         return "UPDATE 0"

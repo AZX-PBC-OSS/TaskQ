@@ -71,7 +71,13 @@ def _make_settings(cancel_grace: float, cleanup_grace: float) -> WorkerSettings:
 
 
 class _MockRow(dict[str, object]):
-    """Dict subclass so ``row["id"]`` and ``row["cancel_phase"]`` work."""
+    """Dict subclass so ``row["id"]`` / ``row["cancel_phase"]`` / the operator
+    metadata columns work."""
+
+    def __init__(self, *, id: object, cancel_phase: object, **extra: object) -> None:
+        super().__init__(
+            id=id, cancel_phase=cancel_phase, cancel_reason=None, cancel_principal=None, **extra
+        )
 
 
 class _Recorder:

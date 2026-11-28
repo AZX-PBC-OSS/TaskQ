@@ -26,7 +26,6 @@ from uuid import UUID
 import asyncpg
 import structlog
 
-from taskq._json import dumps_str
 from taskq.backend._batch_sql import (
     BatchSql,
     render_batch_sql,
@@ -62,6 +61,21 @@ from taskq.backend._batch_sql import (
     reset_batch_failures as _reset_batch_failures,
 )
 from taskq.backend._cancel_bulk import _cancel_where
+from taskq.backend._cancel_notify import (
+    NOTIFY_STATEMENT as _CANCEL_NOTIFY_STATEMENT,
+)
+from taskq.backend._cancel_notify import (
+    cancel_notify_channels as _cancel_notify_channels,
+)
+from taskq.backend._cancel_notify import (
+    cancel_notify_payload as _cancel_notify_payload,
+)
+from taskq.backend._cancel_notify import (
+    fire_cancel_notify as _fire_cancel_notify,
+)
+from taskq.backend._cancel_notify import (
+    record_cancel_notify_sent as _record_cancel_notify_sent,
+)
 from taskq.backend._claim_cursor import ClaimCursor
 from taskq.backend._dispatch import (
     QueueModeCache,
@@ -183,14 +197,11 @@ from taskq.constants import (
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_RECLAIM_POLL_LIMIT,
     RECLAIM_EVENT_VISIBILITY_DELAY,
-    events_channel,
     require_schema,
     wake_channel,
-    worker_channel,
 )
 from taskq.obs import (
     get_logger,
-    get_meter,
     log_cancel_phase_change,
     log_state_change,
     record_sweep_batch_size,
@@ -213,12 +224,6 @@ __all__ = [
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
-_meter = get_meter()
-_cancel_notify_sent_counter = _meter.create_counter(
-    name="taskq.cancel.notify_sent",
-    description="Total pg_notify calls fired for running-job cancel requests.",
-)
-
 _EXPECTED_PROTOCOL_VERSION = 3
 if BACKEND_PROTOCOL_VERSION != _EXPECTED_PROTOCOL_VERSION:
     raise RuntimeError(
@@ -233,40 +238,6 @@ if BACKEND_PROTOCOL_VERSION != _EXPECTED_PROTOCOL_VERSION:
 # fields on the ``BackendSettings`` protocol, so every settings object that
 # reaches a PostgresBackend carries them, read directly at the use sites
 # below, no per-read fallbacks.
-
-
-def _cancel_notify_payload(job_id: UUID, worker_id: UUID) -> str:
-    return dumps_str({"type": "cancel", "job_id": str(job_id), "worker_id": str(worker_id)})
-
-
-def _cancel_notify_channels(schema: str, worker_id: UUID) -> list[str]:
-    return [events_channel(schema), worker_channel(schema, str(worker_id))]
-
-
-#: The client-side bound on the cancel paths' NOTIFY transport executes
-#: (``write_cancel_request`` and ``cancel_where``). The NOTIFY rides after
-#: the owning write has committed — the row is the request, the heartbeat
-#: poll remains authoritative for signal delivery, and both call sites'
-#: swallow-and-warn already declare that a transport failure must not
-#: surface to the caller. A transport that never answers (a silently-dead
-#: socket: packets accepted, never delivered — seen in the system-e2e
-#: leg) is the one failure shape that swallow never saw: the
-#: execute hung forever and held the operator's own call past its every
-#: budget. The bound converts that hang into the documented
-#: swallow-and-warn, at-least-once (the missed knock costs one poll
-#: interval, the same recovery the NOTIFY failure path already accepts).
-#: One pg_notify round trip is single-digit milliseconds on any healthy
-#: socket; 5s is two orders of margin.
-_NOTIFY_TRANSPORT_TIMEOUT_S = 5.0
-
-
-async def _fire_cancel_notify(conn: "ConnLike", sql: str, *params: object) -> None:
-    """One NOTIFY transport execute under the transport bound. Raises
-    ``TimeoutError`` past the bound — the caller's swallow-and-warn is
-    the designed handler (the row is the truth; the NOTIFY is
-    transport)."""
-    async with asyncio.timeout(_NOTIFY_TRANSPORT_TIMEOUT_S):
-        await conn.execute(sql, *params)
 
 
 class PostgresBackend:
@@ -970,7 +941,7 @@ class PostgresBackend:
                             worker_ch,
                             payload,
                         )
-                    _cancel_notify_sent_counter.add(1, {"schema": self._schema_name})
+                    _record_cancel_notify_sent(self._schema_name)
                 except Exception:
                     # The cancel flag is already committed, the transaction
                     # block above has exited by the time the NOTIFY fires ,
@@ -1036,12 +1007,11 @@ class PostgresBackend:
                 ) as notify_conn:
                     await _fire_cancel_notify(
                         notify_conn,
-                        "SELECT pg_notify(channel, payload) "
-                        "FROM unnest($1::text[], $2::text[]) AS t(channel, payload)",
+                        _CANCEL_NOTIFY_STATEMENT,
                         channels,
                         payloads,
                     )
-                _cancel_notify_sent_counter.add(len(notify_targets), {"schema": self._schema_name})
+                _record_cancel_notify_sent(self._schema_name, len(notify_targets))
             except Exception:
                 logger.warning(
                     "cancel-where-notify-failed",

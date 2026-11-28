@@ -8,6 +8,9 @@ the explicit public surface of this module within the backend package.
 from datetime import timedelta
 
 from taskq.constants import (
+    WF_CANCEL_METADATA_KEY,
+    WF_CANCEL_PRINCIPAL_KEY,
+    WF_CANCEL_REASON_KEY,
     require_schema,
 )
 
@@ -16,6 +19,7 @@ __all__ = [
     "INSERT_ATTEMPT_SQL",
     "INSERT_EVENT_SQL",
     "POLL_CANCEL_FLAGS_SQL",
+    "READ_CANCEL_RECORD_SQL",
     "UPDATE_JOBS_LOCK_RENEWAL_SQL_TEMPLATE",
     "UPDATE_JOBS_LOCK_SQL_TEMPLATE",
     "UPDATE_RESERVATION_LEASES_SQL_TEMPLATE",
@@ -114,12 +118,47 @@ FROM unnest($1::uuid[], $2::jsonb[]) WITH ORDINALITY AS e(job_id, detail, ord)""
 # leader, which carry no rendered templates, execute it directly.
 WAKE_NOTIFY_SQL = "SELECT pg_notify($1, '')"
 
+#: The operator cancel RECORD's column expressions, shared by the two
+#: statements that read it (the worker's poll and the shutdown's single-row
+#: observation) — one place for the record's shape. The request's own
+#: ``cancel_phase`` is the poll's column, not the record's.
+_CANCEL_RECORD_COLUMNS = (
+    """\
+metadata->'__wf_cancel__'->>'__wf_cancel_reason__' AS cancel_reason,
+metadata->'__wf_cancel__'->>'__wf_cancel_principal__' AS cancel_principal""".replace(
+        "__wf_cancel__", WF_CANCEL_METADATA_KEY
+    )
+    .replace("__wf_cancel_reason__", WF_CANCEL_REASON_KEY)
+    .replace("__wf_cancel_principal__", WF_CANCEL_PRINCIPAL_KEY)
+)
+
 POLL_CANCEL_FLAGS_SQL = """\
-SELECT id, cancel_phase
+SELECT id, cancel_phase, __cancel_record_columns__
 FROM "{schema}".jobs
 WHERE locked_by_worker = $1
   AND cancel_requested_at IS NOT NULL
-  AND status = 'running'"""
+  AND status = 'running'""".replace("__cancel_record_columns__", _CANCEL_RECORD_COLUMNS)
+# The two metadata columns are the operator's workflow-run cancel record
+# (taskq.constants.WF_CANCEL_METADATA_KEY): the workflow engine bounds and
+# redacts the strings before it stores them, and this poll is how they reach
+# the holding attempt's live context before its cancel_event is set.
+# Registered vanilla attempts do not consume the
+# record (their free-form metadata may use the same key; their reason and
+# principal stay NULL by contract). The keys are the shared constants,
+# substituted as tokens (never an f-string: the text is module-constant SQL,
+# and the single-braced ``{schema}`` token must survive for the render pass).
+
+READ_CANCEL_RECORD_SQL = """\
+SELECT __cancel_record_columns__
+FROM "{schema}".jobs
+WHERE id = $1
+  AND locked_by_worker = $2
+  AND status = 'running'""".replace("__cancel_record_columns__", _CANCEL_RECORD_COLUMNS)
+# ONE row's cancel record — the shutdown's forcing probe is the other observer
+# of an operator request (its escalation can win before the cancel poll ever
+# read the row): it asks the row the way :data:`POLL_CANCEL_FLAGS_SQL` asks it,
+# through the same column expressions, so the record it stamps on the live
+# context is the record the poll would have stamped.
 
 CANCEL_ESCALATION_SQL = """\
 UPDATE "{schema}".jobs

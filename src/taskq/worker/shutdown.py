@@ -66,9 +66,11 @@ from taskq.progress._buffer import (
 from taskq.worker._cancel_delivery import deliver_first_cancel
 from taskq.worker._transient import TRANSIENT_PG_ERRORS
 from taskq.worker._watchdog import dump_task_stacks
+from taskq.worker._wf_seam import WorkflowCancelVerdict, terminalize_workflow_operator_cancel
 
 if TYPE_CHECKING:
     from taskq.settings import WorkerSettings
+    from taskq.worker.cancel import _ActiveJob
     from taskq.worker.deps import WorkerDeps
 
 __all__ = [
@@ -484,6 +486,42 @@ async def _shielded_mark_cancelled(
         return False
 
 
+async def _shielded_workflow_cancel(
+    deps: "WorkerDeps",
+    worker_id: UUID,
+    active: "_ActiveJob",
+) -> WorkflowCancelVerdict:
+    """One shielded workflow-aware operator-cancel terminal.
+
+    The same contract as :func:`_shielded_mark_cancelled`: the shutdown walk
+    must continue past a failed or interrupted write. Cancellation returns
+    ``FENCED`` immediately; an infra failure is logged
+    (``workflow-cancel-write-failed``) before the same verdict — this write
+    just did not land — never as ``NOT_WORKFLOW``,
+    which would send the caller back to the generic verdict this route exists
+    to avoid.
+    """
+    try:
+        return await shield_with_retrieval(
+            terminalize_workflow_operator_cancel(
+                deps,
+                worker_id,
+                job_id=active.job_id,
+                attempt=active.ctx.attempt,
+                claim_epoch=active.ctx.claim_epoch,
+            )
+        )
+    except asyncio.CancelledError:
+        return WorkflowCancelVerdict.FENCED
+    except Exception as exc:
+        _log.warning(
+            "workflow-cancel-write-failed",
+            job_id=str(active.job_id),
+            error=str(exc),
+        )
+        return WorkflowCancelVerdict.FENCED
+
+
 async def orchestrate_shutdown(
     deps: "WorkerDeps",
     settings: "WorkerSettings",
@@ -669,6 +707,18 @@ async def orchestrate_shutdown(
                 if active.cancel_phase >= CancelPhase.ABANDON_PENDING:
                     continue
                 if escalated and active.cancel_origin is CancelOrigin.SHUTDOWN:
+                    # The probe can be the FIRST observer of the operator's
+                    # request (the row still carried cancel_phase = 1, so the
+                    # poll's phase-1 arm never saw it). Deliver that
+                    # observation WHOLE: the operator's record is stamped onto
+                    # the attempt before the origin flip, so the body this arm
+                    # cancels reads one coherent state and no later tick has to
+                    # fill in a reason/principal for an attempt that is already
+                    # unwinding. Why the function-level import: taskq.worker.cancel
+                    # imports ShutdownPhase and the registry from here.
+                    from taskq.worker.cancel import hydrate_operator_record
+
+                    await hydrate_operator_record(deps, worker_id, active)
                     active.cancel_origin = CancelOrigin.OPERATOR
                     active.ctx._set_cancel_origin(CancelOrigin.OPERATOR)  # pyright: ignore[reportPrivateUsage]  # Why: the orchestrator is the designated shutdown-side writer of the context's origin stamp (per the field's contract).
                     # The probe is the first observer of this request: the row
@@ -775,7 +825,18 @@ async def orchestrate_shutdown(
             # mark_cancelled writes commits, the other's fence no-ops,
             # and the row reads `cancelled` at every timing.
             if active.cancel_origin is CancelOrigin.OPERATOR:
-                if await _shielded_mark_cancelled(
+                # A WORKFLOW node row's terminal belongs to the workflow
+                # engine (its step ledger, reservation release and completion
+                # wake-ups settle with the row); the attempt's own
+                # registration says which, so both arms are ONE shielded
+                # write with no decision I/O in the cancellable window.
+                if active.workflow_claim:
+                    if (
+                        await _shielded_workflow_cancel(deps, worker_id, active)
+                        is WorkflowCancelVerdict.APPLIED
+                    ):
+                        cancelled_count += 1
+                elif await _shielded_mark_cancelled(
                     backend,
                     active.job_id,
                     worker_id,

@@ -11,15 +11,25 @@ row mechanics; the runner's exit face here.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 import asyncpg
 import structlog
 
+from taskq.backend._cancel_notify import (
+    CANCEL_NOTIFY_TRANSPORT_TIMEOUT_S,
+    NOTIFY_STATEMENT,
+    cancel_notify_channels,
+    cancel_notify_payload,
+    fire_cancel_notify,
+    record_cancel_notify_sent,
+)
 from taskq.backend._protocol import JobId
+from taskq.constants import WF_CANCEL_METADATA_KEY, WF_CANCEL_PRINCIPAL_KEY, WF_CANCEL_REASON_KEY
 from taskq.obs import get_logger
-from taskq.workflows._types import _jsonb
+from taskq.workflows._types import FinalizeResult, _jsonb
 from taskq.workflows.api._graph import Exit
 from taskq.workflows.api._runner_codec import jsonable
 from taskq.workflows.api._runner_errors import WorkflowRunError
@@ -36,6 +46,8 @@ from taskq.workflows.api._sql_runner import (
 from taskq.workflows.engine import finalize_node
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from taskq.workflows._sql import WorkflowSql
 
 __all__ = ["ExitOps"]
@@ -80,7 +92,7 @@ class ExitOps(_ExitHost):
         claim_epoch: int = 0,
         ledger_id: JobId | None = None,
         ledger_claimed_at: datetime | None = None,
-    ) -> None:
+    ) -> FinalizeResult:
         """TYPED EARLY-EXIT (§17.1, attack-audit's Missing #1): the
         body returned ``Exit(payload)`` — the node TERMINAL-SUCCEEDS
         with the typed payload (the envelope records the exit — it never
@@ -115,7 +127,11 @@ class ExitOps(_ExitHost):
         # runtime guess), skipped with the record. Bounded by the graph's size;
         # a downstream row that is already terminal (or does not exist — an
         # unspawned map join) is untouched.
-        descendants = self._descendants_of(step_key)
+        # A late Exit on an already-cancelled run commits `cancelled`, not the
+        # requested success; it cannot resolve descendants as skipped-succeeded.
+        descendants: set[str] = (
+            self._descendants_of(step_key) if exit_final.outcome == "succeeded" else set()
+        )
         if descendants:
             async with self.pool.acquire() as conn:
                 await conn.execute(
@@ -124,6 +140,7 @@ class ExitOps(_ExitHost):
                     _jsonb({"skipped": True, "exit_from": step_key}),
                     sorted(descendants),
                 )
+        return exit_final
 
     def _descendants_of(self, node_key: str) -> set[str]:
         """The compiled graph's transitive downstream of one node (the
@@ -195,11 +212,27 @@ async def _cancel_one_run(
     the linearization point; every non-terminal node + held signal
     resolves in the same snapshot; terminal rows untouched; IDEMPOTENT.
     Returns the held signals cancelled (0 when the run was already
-    terminal — the idempotent no-op)."""
-    from taskq.audit import bound_reason
+    terminal — the idempotent no-op).
+
+    The operator's record rides the flip: ``metadata.wf_cancel`` carries
+    the bounded, redacted reason and principal onto the root and every
+    targeted node (the running body's ``cancel_reason`` /
+    ``cancel_principal`` read it through the worker's cancel poll), and the
+    rows still running after the statement get a post-COMMIT cancel
+    NOTIFY aimed at the worker holding each one — the sub-second wake-up;
+    their own ``cancel_phase`` / ``cancel_requested_at`` columns stay the
+    durable request when the knock is lost."""
+    from taskq.audit import bound_reason, principal_subject
     from taskq.workflows.api._hitl import cancel_run_signals
 
     bounded_reason = bound_reason(reason or "cancel_workflow", 500)
+    cancel_record = {
+        WF_CANCEL_METADATA_KEY: {
+            WF_CANCEL_REASON_KEY: bounded_reason,
+            WF_CANCEL_PRINCIPAL_KEY: principal_subject(principal),
+        }
+    }
+    cancel_record_param = _jsonb(cancel_record)
 
     async with pool.acquire() as conn, conn.transaction():
         # the cancel's flip is a mutation — the event names it.
@@ -207,13 +240,16 @@ async def _cancel_one_run(
             render_sql(CANCEL_ROOT_SQL_TEMPLATE, schema),
             flow_id,
             bounded_reason,
+            cancel_record_param,
         )
         if flipped is None:
             return 0  # already terminal — idempotent
         # only the rows this statement terminalised (the running row's
         # cooperative phase-1 keeps it running — its own terminal write carries
-        # its event).
-        await conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, schema), flow_id)
+        # its event); the rows it left running are the wake-up set.
+        notify_targets = await conn.fetch(
+            render_sql(CANCEL_NODES_SQL_TEMPLATE, schema), flow_id, cancel_record_param
+        )
         held = await cancel_run_signals(conn, schema=schema, workflow_id=flow_id)
         # the audit row (the caller owns the tx — the same-tx
         # guarantee; the lazy import keeps the layering).
@@ -229,7 +265,47 @@ async def _cancel_one_run(
             reason=reason,
             detail={"held_signals_cancelled": held},
         )
+    # POST-COMMIT, strictly: the knock only ever names a committed request,
+    # and a transport failure or timeout degrades to the warning below —
+    # the cancel call itself already succeeded.
+    await _notify_cancel_targets(schema=schema, pool=pool, targets=notify_targets)
     return int(held) + 1
+
+
+async def _notify_cancel_targets(
+    *, schema: str, pool: asyncpg.Pool, targets: Sequence[Any]
+) -> None:
+    """Wake the workers holding rows a cancel just left running.
+
+    Best-effort by design (the shared cancel NOTIFY transport): the row's
+    ``cancel_requested_at`` is the request and the worker's heartbeat poll
+    is the durable backstop, so a NOTIFY that fails, or one that never
+    answers its transport bound, is logged with the targets it lost and
+    swallowed — never surfaced as a failed cancellation."""
+    if not targets:
+        return
+    channels: list[str] = []
+    payloads: list[str] = []
+    for target in targets:
+        worker_id = target["locked_by_worker"]
+        payload = cancel_notify_payload(JobId(target["id"]), worker_id)
+        channels.extend(cancel_notify_channels(schema, worker_id))
+        payloads.extend([payload, payload])
+    try:
+        # Checkout is transport too: an exhausted or black-holed pool must
+        # not hold an already-committed cancel forever before the execute's
+        # own bound gets a chance to run. One outer bound covers both.
+        async with asyncio.timeout(CANCEL_NOTIFY_TRANSPORT_TIMEOUT_S):
+            async with pool.acquire() as notify_conn:
+                await fire_cancel_notify(notify_conn, NOTIFY_STATEMENT, channels, payloads)
+        record_cancel_notify_sent(schema, len(targets))
+    except Exception:  # Why: the cancel is already committed; a NOTIFY is transport, and the heartbeat poll is the durable backstop (the shared cancel-notify contract).
+        logger.warning(
+            "cancel-run-notify-failed",
+            job_ids=[str(target["id"]) for target in targets],
+            target_count=len(targets),
+            exc_info=True,
+        )
 
 
 async def cancel_cascade(

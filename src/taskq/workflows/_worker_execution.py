@@ -50,19 +50,22 @@ import asyncio
 import weakref
 from collections.abc import Iterator
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
 from uuid import UUID
 
 import asyncpg
 
+from taskq._shield import shield_with_retrieval
 from taskq.actor_config import ActorConfig
 from taskq.backend._protocol import JobId, JobRow
 from taskq.constants import resolve_priority_stamp
+from taskq.context import CancelOrigin
 from taskq.obs import get_logger
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.workflows._policy import FiniteReservationCohort
+from taskq.workflows._sql_claim import current_claim_join
 from taskq.workflows._worker_deps import (
     prepare_worker_deps,
     reset_worker_deps_for_tests,
@@ -77,6 +80,7 @@ from taskq.workflows.api._sql_runner import render_sql
 from taskq.workflows.definitions import DuplicateWorkflowError
 
 if TYPE_CHECKING:
+    from taskq.workflows._emit import EmitCapacityDeclaration
 
     class WorkflowAppFace:
         """The projection's contract with a registered app (the two
@@ -106,11 +110,17 @@ __all__ = [
     "reload_worker_workflow_state",
     "reset_app_registry_for_tests",
     "teardown_worker_workflow_state",
+    "terminalize_operator_cancelled_claim",
     "workflow_deps_factory_count",
     "workflow_execution_capable",
 ]
 
 logger = get_logger(__name__)
+
+#: The out-of-band operator-cancel write's answer (see
+#: :func:`terminalize_operator_cancelled_claim`): whether the row was a
+#: workflow node at all, and whether this call's fenced terminal landed.
+CancelVerdictResult = Literal["not_workflow", "applied", "fenced"]
 
 #: The node-row read the execution door makes: the claimed row's step
 #: identity (the dispatch decode drops ``step_key``/``map_index`` — the
@@ -131,6 +141,52 @@ FROM {schema}.jobs j
 LEFT JOIN {schema}.jobs root ON root.id = (j.metadata->>'flow_id')::uuid
                           AND root.step_key = '__flow__'
 WHERE j.id = $1
+"""
+
+#: The cancelled-claim resolution: one claimed row's workflow identity
+#: (flow, step key, map index), its claim identity (attempt, claim epoch)
+#: and its CURRENT ledger claim (the shared association core, the same one
+#: the operator cancel's ledger fence uses — never a second spelling).
+#: Read by the out-of-band operator-cancel writer, which reaches a row from
+#: the cancel ladder / shutdown orchestration rather than from the executing
+#: runner, so it must recover both identities from the row itself.
+_CANCELLED_CLAIM_READ_SQL_TEMPLATE = """
+SELECT (j.metadata->>'flow_id')::uuid AS flow_id,
+       j.step_key, j.map_index, j.status::text AS status,
+       root.metadata->>'workflow' AS workflow,
+       j.attempt, j.claim_epoch, j.locked_by_worker,
+       l.id AS ledger_id, l.updated_at AS ledger_claimed_at
+FROM {schema}.jobs AS j
+LEFT JOIN {schema}.jobs AS root ON root.id = (j.metadata->>'flow_id')::uuid
+                              AND root.step_key = '__flow__'
+LEFT JOIN {schema}.wf_step_ledger AS l
+  ON __CURRENT_CLAIM_JOIN__
+WHERE j.id = $1
+""".replace(
+    "__CURRENT_CLAIM_JOIN__", current_claim_join("j", "l", ("running", "awaited", "crashed"))
+)
+
+#: Live nested claims owned by one physical node attempt. Plain substeps key
+#: as ``<job_id>/<name>``, loop substeps as ``<job_id>.iter<n>/<name>``, and
+#: driver-owned loop iterations as ``<step_key>.iter<n>``; the outer node key
+#: is excluded explicitly. Each returned id + instant feeds the ledger's
+#: re-mint-guarded fence before the outer node's cancelled terminal lands, so
+#: no nested claim is left with no writer after its ``CancelledError``
+#: bypassed ``except Exception`` or the body absorbed that cancellation.
+_CANCELLED_LIVE_NESTED_CLAIMS_SQL_TEMPLATE = """
+SELECT id, updated_at
+FROM {schema}.wf_step_ledger
+WHERE flow_id = $1
+  AND job_id = $2
+  AND attempt = $3
+  AND claim_epoch = $4
+  AND (
+    starts_with(step_key, $5)
+    OR starts_with(step_key, $6)
+    OR starts_with(step_key, $8)
+  )
+  AND step_key <> $7
+  AND status IN ('running', 'awaited', 'crashed')
 """
 
 #: The projection's metadata stamp on the projected ``actor_config``
@@ -1266,6 +1322,259 @@ async def reload_worker_workflow_state(worker_id: UUID, *, drain_timeout: float)
         _forget_worker_runners(worker_id)
 
 
+async def terminalize_operator_cancelled_claim(
+    pool: asyncpg.Pool,
+    *,
+    schema: str,
+    worker_id: JobId,
+    job_id: JobId,
+    attempt: int | None = None,
+    claim_epoch: int | None = None,
+) -> CancelVerdictResult:
+    """Write the workflow-aware ``cancelled`` terminal for one claimed row.
+
+    A workflow node's terminal is the ENGINE's, never a generic job write:
+    the same fenced finalize every body outcome takes (the step ledger's
+    terminal row, the ``state_change`` event, the reservation release, the
+    cleared lock columns, the attempt ledger, and the dependent/completion
+    wake-ups). A cancelled claim cannot finalize through the runner — the
+    body may never unwind (the ladder's whole reason for existing), or the
+    worker's shutdown orchestration owns the exit — so this door reconstructs
+    the claim from the row and takes the identical route.
+
+    ``"not_workflow"``: the row is not a workflow node row (a vanilla job,
+    the run's own root row, a missing row) — the caller's generic
+    ``mark_cancelled`` / ``mark_abandoned`` still owns it, unchanged.
+    ``"applied"``: the cancelled terminal landed.
+    ``"fenced"``: the row IS a workflow node but the finalize fence declined
+    — a peer owns it now or it is already terminal. Nothing was written and
+    the caller must not write a generic verdict either; the row's own state
+    is the record.
+
+    *attempt* / *claim_epoch* are the caller's in-memory claim identity (the
+    fence a registered attempt must present). ``None`` means the caller holds
+    no identity (the ladder's unheld class), and the row's own current
+    identity is the fence — sound because a re-claim bumps the epoch, so a
+    stale read can only lose the fence.
+    """
+    async with pool.acquire() as conn:
+        rec = await conn.fetchrow(render_sql(_CANCELLED_CLAIM_READ_SQL_TEMPLATE, schema), job_id)
+    if rec is None or rec["flow_id"] is None or rec["step_key"] is None:
+        return "not_workflow"
+    if rec["step_key"] == "__flow__":
+        # The run's own root row is not a node: the cancel's root flip owns it.
+        return "not_workflow"
+    # The read resolves the CURRENT ledger claim, but a registered caller
+    # presents its OWN claim fence. Refuse a stale/foreign claim before
+    # finalize's fenced arm can touch that current ledger row: otherwise a
+    # re-claimed row's new ledger is fenced by the old attempt's call even
+    # though the jobs-row CAS correctly declines the terminal.
+    if rec["status"] != "running" or rec["locked_by_worker"] != worker_id:
+        return "fenced"
+    if attempt is not None and rec["attempt"] != attempt:
+        return "fenced"
+    if claim_epoch is not None and rec["claim_epoch"] != claim_epoch:
+        return "fenced"
+    if attempt is None or claim_epoch is None:
+        attempt = cast(int, rec["attempt"])
+        claim_epoch = cast(int, rec["claim_epoch"])
+    ledger_id = JobId(rec["ledger_id"]) if rec["ledger_id"] is not None else None
+    ledger_claimed_at = rec["ledger_claimed_at"]
+    if ledger_id is None:
+        # THE CLAIM-TO-LEDGER WINDOW: the fleet's dispatch claims the jobs row
+        # (running, the epoch bumped, the lock taken) BEFORE
+        # ``run_fleet_claimed_step`` claims its step-ledger row, so a cancel
+        # landing between the two finds a running node with no ledger claim.
+        # This door is that claim's last writer, so it takes the claim the
+        # runner would have taken next (the same idempotent statement: a
+        # conflict with an existing row re-stamps it and hands the row back)
+        # and settles it. Without it the row's only terminal writer would
+        # refuse forever and the node would keep the lease the cancel exists
+        # to release.
+        from taskq.workflows.engine import render_workflow_sql
+        from taskq.workflows.ledger import claim_step_ledger
+
+        async with pool.acquire() as conn:
+            adopted = await claim_step_ledger(
+                conn,
+                render_workflow_sql(schema),
+                flow_id=JobId(cast(UUID, rec["flow_id"])),
+                job_id=job_id,
+                step_key=str(rec["step_key"]),
+                map_index=cast("int | None", rec["map_index"]),
+                attempt=attempt,
+                claim_epoch=claim_epoch,
+            )
+        ledger_id = adopted.ledger_id
+        ledger_claimed_at = adopted.claimed_at
+    await _fence_operator_cancelled_nested_claims(
+        pool,
+        schema=schema,
+        flow_id=JobId(cast(UUID, rec["flow_id"])),
+        job_id=job_id,
+        step_key=str(rec["step_key"]),
+        attempt=attempt,
+        claim_epoch=claim_epoch,
+    )
+    applied = await _write_cancelled_terminal(
+        pool,
+        schema=schema,
+        flow_id=JobId(cast(UUID, rec["flow_id"])),
+        job_id=job_id,
+        step_key=str(rec["step_key"]),
+        map_index=cast("int | None", rec["map_index"]),
+        workflow_name=cast("str | None", rec["workflow"]),
+        worker_id=worker_id,
+        attempt=attempt,
+        claim_epoch=claim_epoch,
+        ledger_id=ledger_id,
+        ledger_claimed_at=ledger_claimed_at,
+    )
+    return "applied" if applied else "fenced"
+
+
+async def _fence_operator_cancelled_nested_claims(
+    pool: asyncpg.Pool,
+    *,
+    schema: str,
+    flow_id: JobId,
+    job_id: JobId,
+    step_key: str,
+    attempt: int,
+    claim_epoch: int,
+) -> None:
+    """Fence every live nested claim before the outer terminal.
+
+    A substep's ``except Exception`` outcome writer does not see cancellation,
+    and a loop body can absorb it without running the driver's unwind arms.
+    The shared operator terminal seam is therefore the one owner that covers
+    body unwinds, phase 3 and shutdown alike. Failure propagates: committing
+    the outer terminal after a failed cleanup would knowingly strand the very
+    phantom this fence exists to settle, so the caller's normal retry owns it.
+    """
+    from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
+    from taskq.workflows.engine import render_workflow_sql
+
+    wsql = render_workflow_sql(schema)
+    async with pool.acquire() as conn:
+        claims = await conn.fetch(
+            render_sql(_CANCELLED_LIVE_NESTED_CLAIMS_SQL_TEMPLATE, schema),
+            flow_id,
+            job_id,
+            attempt,
+            claim_epoch,
+            f"{job_id}/",
+            f"{job_id}.iter",
+            step_key,
+            f"{step_key}.iter",
+        )
+        for claim in claims:
+            await conn.execute(
+                wsql.ledger_fence_by_id,
+                claim["id"],
+                WORKFLOW_CANCELLED_CLASS,
+                claim["updated_at"],
+            )
+
+
+async def _write_cancelled_terminal(
+    pool: asyncpg.Pool,
+    *,
+    schema: str,
+    flow_id: JobId,
+    job_id: JobId,
+    step_key: str,
+    map_index: int | None,
+    workflow_name: str | None,
+    worker_id: JobId,
+    attempt: int,
+    claim_epoch: int,
+    ledger_id: JobId | None,
+    ledger_claimed_at: Any,
+) -> bool:
+    """The operator-cancel terminal, once for every door that reaches it.
+
+    Returns whether the fenced terminal landed. A refusal (an absent claim
+    identity, a row a peer now owns, an already-terminal row) writes nothing
+    and is not an error — the row's actual state is the record.
+    """
+    from taskq.workflows._emit import run_pays_emit_capacity, wake_emit_backpressure
+    from taskq.workflows._progress import KIND_NODE_TERMINAL, project_auto_event
+    from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
+    from taskq.workflows.engine import finalize_node, render_workflow_sql
+
+    # An applied terminal without its claim's ledger record would leave the
+    # ledger 'running' beside a terminal row: refused, never written. The
+    # caller filters this case (it is the one that read the row's status), so
+    # this is the door's own closed guard, not a reachable path.
+    if ledger_id is None:  # pragma: no cover
+        return False
+    wsql = render_workflow_sql(schema)
+    compiled = None
+    if workflow_name is not None:
+        try:
+            compiled = get_compiled_workflow(workflow_name)
+        except KeyError:
+            # The stamp names a workflow this process did not compile (a
+            # rolling wave's superseded definition, a hand-built row). The
+            # cancel terminal still lands; only the §4.1 capacity probe is
+            # skipped, and the durable exact-marker sweep owns that rule.
+            logger.info(
+                "workflow-cancel-terminal-uncompiled-run",
+                flow_id=str(flow_id),
+                workflow=workflow_name,
+            )
+    final = await finalize_node(
+        pool,
+        wsql,
+        flow_id=flow_id,
+        job_id=job_id,
+        step_key=step_key,
+        worker_id=worker_id,
+        attempt=attempt,
+        claim_epoch=claim_epoch,
+        outcome="cancelled",
+        error_class=WORKFLOW_CANCELLED_CLASS,
+        error_message="cancelled by an operator before the node completed",
+        map_index=map_index,
+        ledger_id=ledger_id,
+        ledger_claimed_at=ledger_claimed_at,
+        # The run's own §4.1 predicate (the shared one): only a bounded run
+        # with a capacity-parking source pays the terminal probe, and an
+        # unbuilt workflow here simply pays it not at all — the durable
+        # exact-marker sweep remains that rule's completeness authority.
+        emit_capacity=compiled is not None
+        and run_pays_emit_capacity(cast("EmitCapacityDeclaration", compiled)),
+    )
+    if not final.applied:
+        return False
+    if final.intent_created:
+        await wake_emit_backpressure(pool, wsql, flow_id=flow_id)
+    try:
+        await project_auto_event(
+            pool,
+            wsql,
+            flow_id=flow_id,
+            node_id=job_id,
+            kind=KIND_NODE_TERMINAL,
+            payload={
+                "outcome": "cancelled",
+                "step_key": step_key,
+                "error_class": WORKFLOW_CANCELLED_CLASS,
+            },
+        )
+    except Exception as exc:  # Why: the asymmetry every projection keeps — a lost projection is a freshness loss, never a correctness one.
+        logger.warning(
+            "progress-projection-lost",
+            kind="progress-projection-lost",
+            run_id=str(flow_id),
+            node=str(job_id),
+            projection=KIND_NODE_TERMINAL,
+            error=str(exc)[:200],
+        )
+    return True
+
+
 async def execute_flow_job(
     *,
     pool: asyncpg.Pool,
@@ -1421,6 +1730,39 @@ async def execute_flow_job(
         # and the worker's own bounded release arm owns the disposition.
         # Wrapping it here would misdiagnose the corruption as a missing
         # step key and snooze it under the wrong reason forever.
+        raise
+    except asyncio.CancelledError:
+        # AN OPERATOR'S CANCELLED CLAIM TERMINALISES HERE, inside the attempt's
+        # own task — the same place the vanilla consumer's CancelledError arm
+        # writes its verdict. The cancellation may arrive as the body honouring
+        # the flag (a cooperative raise), as the cancel ladder's phase-2
+        # escalation delivering its cancel, or as a shutdown's forcing phase;
+        # the LIVE carrier the dispatch registered says who asked. OPERATOR is
+        # this door's verdict: the workflow node terminalises as `cancelled`
+        # through the engine's own fenced finalize (step ledger, reservation
+        # release, lock columns, completion wake-ups), never `abandoned` and
+        # never stranded `running`. A SHUTDOWN signal stays with the shutdown
+        # orchestration's own release disposition.
+        if cancel_state is not None and cancel_state.cancel_origin is CancelOrigin.OPERATOR:
+            try:
+                await shield_with_retrieval(
+                    terminalize_operator_cancelled_claim(
+                        pool,
+                        schema=schema,
+                        worker_id=worker_id,
+                        job_id=job.id,
+                        attempt=job.attempt,
+                        claim_epoch=job.claim_epoch,
+                    )
+                )
+            except Exception as exc:  # Why: the CancelledError below is the real signal and must survive; the terminal's failure is logged with its cause, and the cancel ladder's later workflow-aware write is the retry that owns it.
+                logger.warning(
+                    "workflow-cancel-terminal-failed",
+                    job_id=str(job.id),
+                    flow_id=str(flow_raw),
+                    error_type=type(exc).__name__,
+                    error=str(exc)[:200],
+                )
         raise
     except WorkflowRunError as exc:
         # the deterministic WorkflowRunError refusals' own bounded route: a

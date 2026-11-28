@@ -340,19 +340,18 @@ async def test_pin_6_duplicate_finalizes_one_decrement(
     )
 
     async def fifty_duplicates(target: JobId, step: str) -> None:
+        # Each duplicate presents the same (stale) view: only the row's own
+        # first finalize can win the fence, and a terminal row releases its
+        # lease — so the view is read ONCE, before the first write.
+        view = await claim_view(wf_conn, wf_schema, target)
         for _ in range(50):
-            # Each duplicate presents a different (stale) worker view: only
-            # the row's own first finalize can win the fence.
-            view = await claim_view(wf_conn, wf_schema, target)
             res = await finalize_node(
                 module_pg_pool,
                 wf_sql,
                 flow_id=flow_id,
                 job_id=target,
                 step_key=step,
-                worker_id=(await claim_view(wf_conn, wf_schema, target))[
-                    0
-                ],  # a stale/duplicate caller's view
+                worker_id=view[0],
                 attempt=view[1],
                 claim_epoch=view[2],
                 outcome="succeeded",

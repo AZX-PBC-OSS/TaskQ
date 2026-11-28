@@ -126,8 +126,9 @@ async def test_cancel_before_park_and_after_park_never_reenters_and_spares_sibli
 
     # CANCEL BEFORE the park's own resolution: the operator's flip marks
     # the cooperative phase (the root's own terminal follows its
-    # cooperative unwind) and TERMINALIZES the parked row.
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+    # cooperative unwind) and TERMINALIZES the parked row. ``{}`` is the
+    # empty operator record (this file drives the row mechanics).
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
     root = await wf_conn.fetchrow(
         f"SELECT status::text AS status, metadata->>'cancel_phase' AS phase "
         f'FROM "{wf_schema}".jobs WHERE id = $1',
@@ -255,7 +256,7 @@ async def test_park_and_cancel_race_resolves_by_row_state(
     # The cancel lands on the parked row: the exact awaited claim fences.
     from taskq.workflows.api._sql_runner import CANCEL_NODES_SQL_TEMPLATE
 
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
     source_row = await wf_conn.fetchrow(
         f'SELECT status::text AS status, attempt::int AS attempt FROM "{wf_schema}".jobs WHERE id = $1',
         source,
@@ -382,7 +383,7 @@ async def test_operator_cancel_of_nonrunning_targets_is_claim_exact(
     )
     before_stamps = {str(r["id"]): str(r["updated_at"]) for r in before}
 
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
 
     row = await wf_conn.fetchrow(
         f"""SELECT status::text AS status, error_class, metadata FROM "{wf_schema}".jobs
@@ -507,7 +508,7 @@ async def test_operator_cancel_after_refunded_deferrals_fences_the_current_claim
         # THE CANCEL: the exact current claim fences (no attempt-equality
         # narrowing), with the truthful from_state ('scheduled' — the
         # deferred row) and the non-narrowing claim_attempt=1 detail.
-        await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+        await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
         fenced = await wf_conn.fetchval(
             f'SELECT status::text FROM "{wf_schema}".wf_step_ledger WHERE id = $1',
             claim.ledger_id,
@@ -553,7 +554,7 @@ async def test_deadline_repend_failed_history_is_never_fenced(
         failed_id,
     )
     assert before is not None
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
     after = await wf_conn.fetchrow(
         f"""SELECT status::text AS status, error_class, updated_at
             FROM "{wf_schema}".wf_step_ledger WHERE id = $1""",
@@ -903,7 +904,7 @@ async def test_duplicate_attempt_estate_fences_exactly_one_row_and_writes_one_ev
     events_before = await wf_conn.fetchval(
         f'SELECT count(*) FROM "{wf_schema}".job_events WHERE job_id = $1', job
     )
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
 
     cancelled = await wf_conn.fetchval(
         f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1', job

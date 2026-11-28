@@ -154,6 +154,14 @@ WITH target AS (
         error_class = $5,
         error_message = $6,
         error_traceback = $7,
+        -- THE TERMINAL RELEASES THE LEASE (the vanilla mark_succeeded /
+        -- mark_failed / mark_cancelled doctrine, `_sql_fragments`): a
+        -- finished row holds no lock, so the claim's lock columns clear
+        -- while `last_heartbeat_at` stays as the finished attempt's audit
+        -- trail. A terminal row left locked is a lease the reaper has to
+        -- age out before the row is even readable as finished.
+        locked_by_worker = NULL,
+        lock_expires_at = NULL,
         -- THE TERMINAL REMOVES THE RESERVATION KEY (§2.4): no key survives
         -- a terminal row for re-arm; a row without one is unchanged.
         metadata = metadata - 'wf_emit_reservation',

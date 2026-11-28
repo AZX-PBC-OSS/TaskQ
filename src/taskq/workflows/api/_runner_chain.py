@@ -20,6 +20,7 @@ from taskq.workflows.engine import finalize_node
 
 if TYPE_CHECKING:
     from taskq.workflows._sql import WorkflowSql
+    from taskq.workflows._types import FinalizeResult
 
 __all__ = ["ChainOps"]
 
@@ -58,7 +59,7 @@ class ChainOps(_ChainHost):
         run_priority: int | None = None,
         ledger_id: JobId | None = None,
         ledger_claimed_at: Any = None,
-    ) -> None:
+    ) -> FinalizeResult:
         """The body's typed
         outcome is the router's decision —
 
@@ -104,3 +105,4 @@ class ChainOps(_ChainHost):
             emit_capacity=self._emit_capacity,
         )
         await self._drain_created_intent(flow_id, chain_final.intent_created)
+        return chain_final

@@ -73,9 +73,9 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from uuid import UUID
 
 import structlog
@@ -102,6 +102,16 @@ if TYPE_CHECKING:
     from taskq.backend._protocol import ConnLike
     from taskq.workflows._sql import WorkflowSql
 
+    class EmitCapacityDeclaration(Protocol):
+        """The compiled-graph face :func:`run_pays_emit_capacity` reads."""
+
+        @property
+        def max_in_flight(self) -> int | None: ...
+
+        @property
+        def nodes(self) -> Mapping[str, object]: ...
+
+
 __all__ = [
     "EMIT_CURSOR_KEY",
     "EMIT_MAX_IN_FLIGHT_DEFAULT",
@@ -116,10 +126,31 @@ __all__ = [
     "MapIndexExhaustedError",
     "PageDivergedError",
     "emit_batch",
+    "run_pays_emit_capacity",
     "wake_emit_backpressure",
 ]
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+
+def run_pays_emit_capacity(compiled: EmitCapacityDeclaration) -> bool:
+    """Whether a compiled workflow pays the §4.1 terminal/park event rule.
+
+    The predicate is the run's own declaration: a whole-page bound
+    (``max_in_flight``) plus a ``chain_source`` node — the only node kind
+    that parks on capacity. Anything else is an unbounded run with neither
+    a stamp nor an intent row, and pays no feature tax.
+
+    Stated ONCE here because two seats ask the same question: the runner
+    (its per-terminal finalize gating) and the worker seam that
+    terminalises a cancelled claim out of band (it has the compiled graph,
+    not the runner's cached flag). Two spellings would silently split the
+    rule.
+    """
+    if getattr(compiled, "max_in_flight", None) is None:
+        return False
+    return any(getattr(node, "kind", None) == "chain_source" for node in compiled.nodes.values())
+
 
 #: The §5.4 non-drainage refusal's own counter — the ONE declaration (the
 #: maintenance seat imports this; two instruments with divergent attribute

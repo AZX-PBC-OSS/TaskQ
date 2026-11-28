@@ -430,6 +430,10 @@ class TestCancelAbandonSite:
             # active orchestration, mark_abandoned otherwise); none keeps
             # the ladder's own terminal here.
             shutdown_phase=ShutdownPhase.NONE,
+            # The workflow-aware cancel route's gate: this shell is vanilla
+            # (a production WorkerDeps always carries the boot-resolved
+            # capability), so the generic writers own every row.
+            workflow_execution_capable=False,
         )
         controller = _CancelController(
             deps,  # pyright: ignore[reportArgumentType]  # Why: run_post_tx only touches settings' grace fields, active_jobs, liveness, and the orchestration phase, all stubbed above

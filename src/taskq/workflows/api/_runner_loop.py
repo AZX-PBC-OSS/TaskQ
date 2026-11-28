@@ -12,6 +12,7 @@ driver here.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
@@ -24,6 +25,7 @@ from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str
 from taskq.backend._protocol import JobId
 from taskq.constants import ERROR_CLASS_MAX_ATTEMPTS_EXCEEDED
+from taskq.context import CancelOrigin
 from taskq.exceptions import RetryAfter, Snooze
 from taskq.obs import get_logger
 from taskq.workflows._progress import MESSAGE_TERMINAL_MAX, ProgressEmitter
@@ -57,6 +59,23 @@ LoopDeferVerdict = Literal["deferred", "fenced", "cancelled", "laddered"]
 #: non-``"deferred"`` verdicts. A ``"deferred"`` keeps the tail's own
 #: ``"loop"`` echo (the row re-claims and resumes this iteration).
 LoopEchoOutcome = Literal["fenced", "cancelled", "laddered"]
+
+#: The cancellation recovery's exact physical-claim population. Iteration
+#: keys are driver-owned beneath the outer node key; attempt + epoch prevent
+#: this attempt's unwind from touching a successor's resumed iterations. The
+#: returned id + instant feed the same re-mint-guarded fence as the local
+#: claim path, including when cancellation prevented claim_step_ledger from
+#: returning its LedgerClaim after the INSERT had already committed.
+LOOP_LIVE_ITERATION_CLAIMS_SQL = """\
+SELECT id, updated_at
+FROM {schema}.wf_step_ledger
+WHERE flow_id = $1
+  AND job_id = $2
+  AND attempt = $3
+  AND claim_epoch = $4
+  AND starts_with(step_key, $5)
+  AND status IN ('running', 'awaited', 'crashed')
+"""
 
 
 class _LoopHost(Protocol):
@@ -371,6 +390,23 @@ class LoopOps(_LoopHost):
                 run_priority=run_priority,
                 cancel_state=cancel_state,
             )
+        except asyncio.CancelledError as cancelled:
+            # The local body/terminal arms fence the claim they hold. This
+            # operator recovery covers the other real cancellation points
+            # after an iteration INSERT: the flow-input read before the body,
+            # and the post-commit claim return whose LedgerClaim never reached
+            # a local variable. It is scoped to THIS physical attempt + epoch.
+            # A shutdown cancel does not sweep here: its deferred/awaited
+            # iteration is resumable state, not an operator-terminal phantom.
+            if cancel_state is not None and cancel_state.cancel_origin is CancelOrigin.OPERATOR:
+                await self._fence_live_iteration_claims(
+                    flow_id=flow_id,
+                    row=row,
+                    attempt=attempt,
+                    claim_epoch=claim_epoch,
+                    cancelled=cancelled,
+                )
+            raise
         except Exception as exc:  # Why: the machinery boundary — the classifier reads WHERE the error escaped, never its type (the escape-point contract). BLE001 is the boundary's shape: any machinery exception is classified, then re-raised or reclaimed.
             if is_infra_fault(exc):
                 return await self._reclaim_loop(
@@ -496,7 +532,7 @@ class LoopOps(_LoopHost):
             # the until predicate — awaited (a sync closure returning a
             # coroutine object is the rejected dragon).
             if node.loop_until is not None and await node.loop_until():
-                await self._finalize_success(
+                success_final = await self._finalize_success(
                     flow_id,
                     row,
                     attempt,
@@ -508,6 +544,8 @@ class LoopOps(_LoopHost):
                     ledger_claimed_at=ledger_claimed_at,
                     run_priority=run_priority,
                 )
+                if success_final.applied and success_final.outcome == "cancelled":
+                    return "cancelled"
                 return
 
             # the cap check . The named state + the flow terminalized in the
@@ -542,7 +580,7 @@ class LoopOps(_LoopHost):
                 memo_doc = cast(dict[str, object], memo.result)
                 if memo_doc.get("done"):
                     payload: object = memo_doc.get("payload")
-                    await self._finalize_success(
+                    success_final = await self._finalize_success(
                         flow_id,
                         row,
                         attempt,
@@ -554,6 +592,8 @@ class LoopOps(_LoopHost):
                         ledger_claimed_at=ledger_claimed_at,
                         run_priority=run_priority,
                     )
+                    if success_final.applied and success_final.outcome == "cancelled":
+                        return "cancelled"
                     return
                 carry = cast(object, memo_doc.get("feedback"))  # the walk's boundary
                 # the recorded feedback is the iteration's committed
@@ -678,6 +718,21 @@ class LoopOps(_LoopHost):
                                 iteration_claim.claimed_at,
                             )
                     return "fenced"
+                except asyncio.CancelledError as cancelled:
+                    # A cancellation is a BaseException, so the failure arms
+                    # below never see it. The iteration's claim is the driver's
+                    # own: left 'running' it would outlive a node the door
+                    # terminalises as `cancelled` with no later writer to settle
+                    # it (the ladder's poll stops at a terminal row; only the
+                    # phantom reaper would, a sweep interval later).
+                    await self._fence_cancelled_iteration(
+                        flow_id=flow_id,
+                        row=row,
+                        iteration=iteration,
+                        iteration_claim=iteration_claim,
+                        cancelled=cancelled,
+                    )
+                    raise
                 except (Snooze, RetryAfter) as exc:
                     # the iteration's control-flow signals route through the
                     # same deferral disposition the step bodies share
@@ -734,18 +789,32 @@ class LoopOps(_LoopHost):
                         claim_epoch=claim_epoch,
                     )
                     return
-                await self._record_iteration_terminal(
-                    flow_id,
-                    iter_key,
-                    attempt,
-                    outcome,
-                    iteration_claim,
-                )
+                try:
+                    await self._record_iteration_terminal(
+                        flow_id,
+                        iter_key,
+                        attempt,
+                        outcome,
+                        iteration_claim,
+                    )
+                except asyncio.CancelledError as cancelled:
+                    # The forced cancel may arrive after the body returned,
+                    # while its iteration terminal is still being written. It
+                    # is the same live claim and needs the same fenced unwind;
+                    # catching only around the body leaves this window running.
+                    await self._fence_cancelled_iteration(
+                        flow_id=flow_id,
+                        row=row,
+                        iteration=iteration,
+                        iteration_claim=iteration_claim,
+                        cancelled=cancelled,
+                    )
+                    raise
 
                 # consumed with the residual machinery.
                 if isinstance(outcome, Done):
                     done_payload = cast(object, outcome.payload)  # the union's boundary
-                    await self._finalize_success(
+                    success_final = await self._finalize_success(
                         flow_id,
                         row,
                         attempt,
@@ -757,6 +826,8 @@ class LoopOps(_LoopHost):
                         ledger_claimed_at=ledger_claimed_at,
                         run_priority=run_priority,
                     )
+                    if success_final.applied and success_final.outcome == "cancelled":
+                        return "cancelled"
                     return
                 if not isinstance(outcome, Refine):
                     # The shape error, named (the ledger's truth rule): a
@@ -816,6 +887,85 @@ class LoopOps(_LoopHost):
             f"loop {row['step_key']!r} exceeded the driver's iteration bound "
             f"({max_wall}) — the walls never fired; a bug, refused loudly"
         )
+
+    async def _fence_live_iteration_claims(
+        self,
+        *,
+        flow_id: JobId,
+        row: dict[str, Any],
+        attempt: int,
+        claim_epoch: int,
+        cancelled: asyncio.CancelledError,
+    ) -> None:
+        """Best-effort recovery for every live iteration of one cancelled claim.
+
+        Unlike the local fence, this does not assume the cancelled claim call
+        returned its identity. Each row still takes the exact id + instant
+        fence, so a concurrent terminal or re-mint wins and is never rewritten.
+        Failure is logged and the original cancellation continues to the door.
+        """
+        from taskq.workflows.api._sql_loop import render_loop_sql
+
+        try:
+            async with self.pool.acquire() as conn:
+                claims = await conn.fetch(
+                    render_loop_sql(LOOP_LIVE_ITERATION_CLAIMS_SQL, self.schema),
+                    flow_id,
+                    JobId(row["id"]),
+                    attempt,
+                    claim_epoch,
+                    f"{row['step_key']}.iter",
+                )
+                for claim in claims:
+                    await conn.execute(
+                        self.wsql.ledger_fence_by_id,
+                        claim["id"],
+                        type(cancelled).__name__,
+                        claim["updated_at"],
+                    )
+        except Exception as exc:  # Why: cleanup is best-effort; the outer node's cancelled terminal still depends on receiving the original cancellation.
+            logger.warning(
+                "loop.iteration-claim-recovery-failed",
+                run_id=str(flow_id),
+                node=row["step_key"],
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+
+    async def _fence_cancelled_iteration(
+        self,
+        *,
+        flow_id: JobId,
+        row: dict[str, Any],
+        iteration: int,
+        iteration_claim: LedgerClaim,
+        cancelled: asyncio.CancelledError,
+    ) -> None:
+        """Fence one live iteration on its cancellation unwind.
+
+        The exact claim id + instant keeps a stale attempt off a resumed
+        iteration's re-minted row. A failed fence never replaces the real
+        cancellation signal: the door still writes the outer node's terminal,
+        and the phantom reaper owns any residue the failed fence could not take.
+        """
+        try:
+            async with self.pool.acquire() as conn:
+                if iteration_claim.ledger_id is not None and iteration_claim.claimed_at is not None:
+                    await conn.execute(
+                        self.wsql.ledger_fence_by_id,
+                        iteration_claim.ledger_id,
+                        type(cancelled).__name__,
+                        iteration_claim.claimed_at,
+                    )
+        except Exception as exc:  # Why: the cancellation is the real signal — the door writes the node's cancelled terminal on it and must still receive it; a failed fence is logged with its cause and the phantom reaper owns the residue.
+            logger.warning(
+                "loop.iteration-claim-fence-failed",
+                run_id=str(flow_id),
+                node=row["step_key"],
+                iteration=iteration,
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
 
     async def _record_iteration_terminal(
         self,

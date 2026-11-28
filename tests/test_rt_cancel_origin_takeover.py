@@ -98,7 +98,11 @@ class _OperatorCancelRowConn:
         self._job_id = job_id
 
     async def fetch(self, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
-        return [{"id": self._job_id, "cancel_phase": 1}]
+        # The poll's row shape, including the operator metadata columns (NULL
+        # here: this row is a vanilla job, not a workflow node).
+        return [
+            {"id": self._job_id, "cancel_phase": 1, "cancel_reason": None, "cancel_principal": None}
+        ]
 
     async def execute(self, sql: str, *_args: object) -> str:
         raise AssertionError(f"unexpected write on the phase-1 takeover tick: {sql[:80]!r}")
