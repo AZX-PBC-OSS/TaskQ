@@ -1792,6 +1792,93 @@ async def test_the_shutdown_releasing_arm_writes_the_workflow_verdict(
     await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
 
 
+async def test_shutdown_releasing_noop_writes_the_workflow_verdict(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An operator cancel landing after FORCING's probe makes RELEASING's
+    interrupt write no-op. That fallback is still an operator terminal for a
+    workflow node: it must not bypass the ledger with generic mark_cancelled.
+    """
+    from taskq.backend.clock import SystemClock
+    from taskq.backend.postgres import PostgresBackend
+    from taskq.worker.cancel import ActiveJobRegistry
+    from taskq.worker.shutdown import orchestrate_shutdown
+
+    settings = _zero_grace_settings(module_pg_schema, wf_schema)
+    deps = _worker_deps(settings, wf_pool)
+    flow_id, node_id, holder, _attempt = await _seed_claimed_node(
+        wf_conn, wf_schema, reservation_from=2
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET started_at = COALESCE(started_at, created_at) '
+        "WHERE id = $1",
+        node_id,
+    )
+    ctx: JobContext[_Payload] = JobContext(
+        job_id=node_id,
+        actor="wf",
+        queue="default",
+        attempt=1,
+        claim_epoch=0,
+        worker_id=holder,
+        payload=_Payload(),
+        jobs=None,  # type: ignore[arg-type]  # Why: the shutdown never sub-enqueues.
+        log=bind_job_context(
+            structlog.get_logger("taskq.test"),
+            job_id=node_id,
+            actor="wf",
+            queue="default",
+            attempt=1,
+            identity_key=None,
+            trace_id="",
+        ),
+    )
+    deps.active_jobs = ActiveJobRegistry()
+    stubborn = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
+    entry = await deps.active_jobs.register(node_id, stubborn, ctx, workflow_claim=True)
+    entry.cancel_phase = CancelPhase.COOPERATIVE
+    entry.cancel_origin = CancelOrigin.SHUTDOWN
+    ctx._set_cancel_origin(CancelOrigin.SHUTDOWN)  # pyright: ignore[reportPrivateUsage]  # Why: mirror the shutdown CANCELLING stamp.
+
+    backend = PostgresBackend(deps, SystemClock(), timedelta(0), timedelta(0))
+    probe_returned = asyncio.Event()
+    finish_probe = asyncio.Event()
+    real_probe = backend.write_cancel_escalation
+
+    async def _probe(*args: Any, **kwargs: Any) -> bool:
+        escalated = await real_probe(*args, **kwargs)
+        probe_returned.set()
+        await finish_probe.wait()
+        return escalated
+
+    monkeypatch.setattr(backend, "write_cancel_escalation", _probe)
+    orchestrator = asyncio.get_running_loop().create_task(
+        orchestrate_shutdown(deps, settings, holder, asyncio.Event(), None, backend=backend)
+    )
+    try:
+        # The real probe sees no operator request. The cancel commits after
+        # that answer but before RELEASING, so mark_interrupted hits its
+        # cancel_phase fence with the entry still stamped SHUTDOWN.
+        await asyncio.wait_for(probe_returned.wait(), timeout=10.0)
+        await cancel_workflow_run(
+            wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+        )
+        finish_probe.set()
+        rc = await asyncio.wait_for(orchestrator, timeout=10.0)
+    finally:
+        finish_probe.set()
+        orchestrator.cancel()
+        stubborn.cancel()
+        await asyncio.gather(orchestrator, stubborn, return_exceptions=True)
+
+    assert rc == 0
+    await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+
+
 async def test_shutdown_forcing_delivers_operator_metadata_with_the_cancel(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
@@ -1984,6 +2071,7 @@ async def test_the_dispatch_declares_its_attempt_a_workflow_claim() -> None:
     the registration itself."""
     from datetime import UTC, datetime
     from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
     from taskq.backend._protocol import JobRow
     from taskq.worker import run as worker_run
@@ -2028,6 +2116,7 @@ async def test_the_dispatch_declares_its_attempt_a_workflow_claim() -> None:
     )
     outcome = await worker_run._dispatch_flow_job(  # pyright: ignore[reportPrivateUsage]  # Why: the dispatch intercept is the producer under test.
         deps=deps,  # type: ignore[arg-type]
+        backend=AsyncMock(),  # the attempt is never cancelled here: no release write is reached
         job=job,
         worker_id=new_uuid(),
         enqueuer=Any,

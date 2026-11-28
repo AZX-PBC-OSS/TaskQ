@@ -279,6 +279,7 @@ class ProgressEmitter:
         self._pending_n = 0
         self._flush_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        self._closed = False
 
     @property
     def schema_decl(self) -> type[Any] | None:
@@ -318,8 +319,11 @@ class ProgressEmitter:
         engine caller who needs the validated write path goes through the
         gate."""
         self.emitted += 1
-        if not self._enabled:
-            return  # counted, written nowhere (the best-effort asymmetry)
+        if self._closed or not self._enabled:
+            # A deadline-managed body can outlive the runner's cancellation
+            # close. Late finally-block emissions are counted but never arm
+            # another unfenced write against the released claim.
+            return
         self._pending = {"pct": pct, "message": message, "data": data}
         self._pending_n += 1
         if self._flush_task is None or self._flush_task.done():
@@ -443,7 +447,10 @@ class ProgressEmitter:
         are logged and suppressed before finalization. Each wait allows
         1.0s, and the cancellation's completion may add unwind time past
         that bound. The caller's cancellation propagates. The caller
-        runs this before the finalize tx1, never inside it."""
+        runs this before the finalize tx1, never inside it. Once closed,
+        later submissions are counted and dropped: a detached body's unwind
+        must not re-arm the cadence task after the attempt's final flush."""
+        self._closed = True
         if self._flush_task is not None and not self._flush_task.done():
             try:
                 # No shield: the wait's timeout and the caller's

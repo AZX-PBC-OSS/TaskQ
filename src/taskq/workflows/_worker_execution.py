@@ -1741,8 +1741,9 @@ async def execute_flow_job(
         # this door's verdict: the workflow node terminalises as `cancelled`
         # through the engine's own fenced finalize (step ledger, reservation
         # release, lock columns, completion wake-ups), never `abandoned` and
-        # never stranded `running`. A SHUTDOWN signal stays with the shutdown
-        # orchestration's own release disposition.
+        # never stranded `running`. A SHUTDOWN signal is the DISPATCH's own
+        # release disposition (the claim-epoch-scoped interruption back to the
+        # fleet), never a terminal here.
         if cancel_state is not None and cancel_state.cancel_origin is CancelOrigin.OPERATOR:
             try:
                 await shield_with_retrieval(

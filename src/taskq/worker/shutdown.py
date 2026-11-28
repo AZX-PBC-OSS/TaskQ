@@ -902,11 +902,11 @@ async def orchestrate_shutdown(
                 # operator cancel landed on it between forcing and
                 # releasing). The row is the arbiter of origin: a
                 # cancel-carrying row gets the operator's own verdict -
-                # mark_cancelled, the same fenced write the consumer's
-                # unwind is racing (the operator arm's comment), so either
-                # the consumer's write landed and this fence no-ops, or
-                # this one lands and the consumer's does. A row that moved
-                # to another owner no-ops the fence either way.
+                # the workflow engine's fenced finalize for a workflow
+                # claim, generic mark_cancelled otherwise. Either is the
+                # same verdict the consumer's unwind is racing, so only
+                # one fence lands. A row that moved to another owner
+                # no-ops the fence either way.
                 noop_count += 1
                 _log.debug(
                     "release-interrupted-noop",
@@ -914,7 +914,13 @@ async def orchestrate_shutdown(
                     worker_id=str(worker_id),
                     cancel_origin=int(active.cancel_origin),
                 )
-                if await _shielded_mark_cancelled(
+                if active.workflow_claim:
+                    if (
+                        await _shielded_workflow_cancel(deps, worker_id, active)
+                        is WorkflowCancelVerdict.APPLIED
+                    ):
+                        cancelled_count += 1
+                elif await _shielded_mark_cancelled(
                     backend,
                     active.job_id,
                     worker_id,

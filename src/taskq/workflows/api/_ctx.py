@@ -31,7 +31,12 @@ from taskq.workflows._childflow import CtxSpawnOps
 from taskq.workflows._progress import ProgressEmitter, validate_emission
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._types import EmitChild
-from taskq.workflows.api._ctx_cancel import CancelCarrier, CancelOps, CancelState
+from taskq.workflows.api._ctx_cancel import (
+    BodyTaskCarrier,
+    CancelCarrier,
+    CancelOps,
+    CancelState,
+)
 from taskq.workflows.api._ctx_timer import CtxTimerOps
 from taskq.workflows.api._ctx_wait import CtxWaitOps
 from taskq.workflows.api._runner_errors import DuplicateSubstepError, WorkflowRunError
@@ -253,12 +258,16 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         deadline can win over whatever the body does after expiry (a
         cancellation-absorbing return, a hostile ``finally``); the task
         then unwinds ASYNCHRONOUSLY — the handle is the wf face's own
-        record of that detached unwind. ``object.__setattr__`` because
-        the dataclass is frozen; the handle is enforcement state that
-        arrives after construction, exactly as the vanilla ctx's
-        handles do.
+        record of that detached unwind. A carrier supporting the dispatch
+        hold receives the same handle: on a fleet claim that is the worker
+        JobContext whose shutdown release must wait before re-pending the row.
+        ``object.__setattr__`` because the dataclass is frozen; the handle
+        is enforcement state that arrives after construction, exactly as
+        the vanilla ctx's handles do.
         """
         object.__setattr__(self, "_actor_body_task", task)
+        if isinstance(self._cancel, BodyTaskCarrier):
+            self._cancel._set_actor_body_task(task)  # pyright: ignore[reportPrivateUsage]  # Why: StepContext is the enforcement's designated mirror onto the fleet carrier's shutdown-hold handle.
 
     def _record_actor_body_finished_at(self, when: float) -> None:
         """Record the body's real finish time on the loop's monotonic

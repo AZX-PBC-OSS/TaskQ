@@ -28,7 +28,7 @@ carrier is stamped.
 from __future__ import annotations
 
 import asyncio
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from taskq.context import CancelOrigin
 
@@ -55,6 +55,17 @@ class CancelCarrier(Protocol):
 
     @property
     def cancel_principal(self) -> str | None: ...
+
+
+@runtime_checkable
+class BodyTaskCarrier(Protocol):
+    """The enforcement's optional detached-body write seam.
+
+    The worker's JobContext exposes it for the dispatch's shutdown hold.
+    Direct-door carriers need only the cancellation reads above.
+    """
+
+    def _set_actor_body_task(self, task: asyncio.Task[object]) -> None: ...
 
 
 class CancelState:

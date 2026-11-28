@@ -38,6 +38,8 @@ from taskq._ids import new_uuid
 from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL, dispatch_batch
 from taskq.backend._protocol import JobId, JobRow
 from taskq.backend._records import _job_row_from_record
+from taskq.backend.clock import SystemClock
+from taskq.backend.postgres import PostgresBackend
 from taskq.context import CancelOrigin
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
@@ -453,6 +455,16 @@ def _deps(pool: asyncpg.Pool, schema: str) -> WorkerDeps:
     )
 
 
+def _backend(deps: WorkerDeps) -> PostgresBackend:
+    """The claim's non-terminal write door, over the fixture's own pool."""
+    return PostgresBackend(
+        deps,
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(0),
+        cleanup_grace_period=timedelta(0),
+    )
+
+
 class _NoEnqueuer:
     """The dispatch's enqueuer knob: these flows write no sub-jobs."""
 
@@ -548,6 +560,7 @@ async def test_the_fleet_dispatch_threads_the_registered_carrier_into_the_body(
     dispatch = asyncio.create_task(
         _dispatch_flow_job(
             deps=deps,
+            backend=_backend(deps),
             job=job,
             worker_id=_FLEET_WORKER,
             enqueuer=_NoEnqueuer(),
@@ -637,6 +650,7 @@ async def test_fleet_terminal_effect_reads_its_registered_attempts_carrier(
         task = asyncio.create_task(
             _dispatch_flow_job(
                 deps=deps,
+                backend=_backend(deps),
                 job=job,
                 worker_id=_FLEET_WORKER,
                 enqueuer=_NoEnqueuer(),

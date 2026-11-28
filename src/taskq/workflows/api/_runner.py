@@ -1807,33 +1807,41 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # The durable carrier is the only public source attempt authority;
             # the actual claim's physical attempt stays private to fencing.
             logical_attempt = resolve_source_logical_attempt(row["metadata"], attempt)
-        ctx = build_step_context(
-            flow_id=flow_id,
-            job_id=JobId(row["id"]),
-            node_key=row["step_key"],
-            attempt=logical_attempt,
-            physical_attempt=attempt,
-            pool=self.pool,
-            wsql=self.wsql,
-            input=await self._flow_input(flow_id),
-            map_index=row["map_index"],
-            ledger_id=ledger_id,
-            worker_id=self._worker_id,
-            workflow_name=self.compiled.name,
-            redact=self._redact_hook(),
-            progress=emitter,
-            claim_epoch=claim_epoch,
-            # the run's declared admission control, handed to every
-            # ctx.emit_batch — the workflow-level declare's runtime wiring.
-            max_in_flight=getattr(self.compiled, "max_in_flight", None),
-            # the runtime info (the context contract — the observability
-            # primitive the body asserts on).
-            flow_name=self.compiled.name,
-            queue=self._body_queue(node, row),
-            claimed_at=datetime.now(UTC),
-            run_priority=run_priority,
-            cancel_state=cancel_state,
-        )
+        try:
+            ctx = build_step_context(
+                flow_id=flow_id,
+                job_id=JobId(row["id"]),
+                node_key=row["step_key"],
+                attempt=logical_attempt,
+                physical_attempt=attempt,
+                pool=self.pool,
+                wsql=self.wsql,
+                input=await self._flow_input(flow_id),
+                map_index=row["map_index"],
+                ledger_id=ledger_id,
+                worker_id=self._worker_id,
+                workflow_name=self.compiled.name,
+                redact=self._redact_hook(),
+                progress=emitter,
+                claim_epoch=claim_epoch,
+                # the run's declared admission control, handed to every
+                # ctx.emit_batch — the workflow-level declare's runtime wiring.
+                max_in_flight=getattr(self.compiled, "max_in_flight", None),
+                # the runtime info (the context contract — the observability
+                # primitive the body asserts on).
+                flow_name=self.compiled.name,
+                queue=self._body_queue(node, row),
+                claimed_at=datetime.now(UTC),
+                run_priority=run_priority,
+                cancel_state=cancel_state,
+            )
+        except asyncio.CancelledError:
+            # The flow-input read is the one await between the emitter's
+            # arming and the body boundary: a cancellation delivered here must
+            # not leave the cadence task alive to write this attempt's progress
+            # after its claim is released.
+            await emitter.aclose()
+            raise
         try:
             # the parents' results' read and the arg resolution ran before the
             # try — a resolution failure (a parent with no result yet, a
@@ -2025,6 +2033,15 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         run_priority=run_priority,
                     )
                 result = encode_result(outcome_value)
+        except asyncio.CancelledError:
+            # Cancellation (a shutdown escalation, an operator's phase-2
+            # delivery) reaches this frame while the emitter's cadence task may
+            # still be armed. Close it before the claim is released: the
+            # flush is node-keyed and unfenced, so a surviving task could write
+            # this attempt's progress onto a row a peer now owns. The
+            # cancellation itself propagates to the claim's own disposition.
+            await emitter.aclose()
+            raise
         except NodeHeldError as held:
             # the node rests in the held representation (pending + the deadline
             # + the signal row as truth) — no terminal, no ledger failure; the
