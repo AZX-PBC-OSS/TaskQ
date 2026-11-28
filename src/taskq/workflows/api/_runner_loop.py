@@ -30,6 +30,7 @@ from taskq.workflows._progress import MESSAGE_TERMINAL_MAX, ProgressEmitter
 from taskq.workflows._types import FinalizeResult
 from taskq.workflows.api._attempt import AttemptClaim, repend_attempt
 from taskq.workflows.api._ctx import build_step_context
+from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
 from taskq.workflows.api._runner_codec import encode_result, jsonable
 from taskq.workflows.api._runner_errors import WorkflowRunError
@@ -313,6 +314,10 @@ class LoopOps(_LoopHost):
         # run's per-call override — an omission here re-opens the dropped-
         # priority defect silently, so the seam refuses it statically.
         run_priority: int | None,
+        # Required for the same reason: every iteration's context must read
+        # the claim attempt's LIVE cancel carrier — a fresh event per
+        # iteration would be invisible to the writers that cancel it.
+        cancel_state: CancelCarrier | None,
     ) -> LoopEchoOutcome | None:
         """Fresh jobs per iteration
         (``<loop>.iter<i>`` — the ledger's per-iteration identity); the
@@ -364,6 +369,7 @@ class LoopOps(_LoopHost):
                 claim_epoch=claim_epoch,
                 ledger_claimed_at=ledger_claimed_at,
                 run_priority=run_priority,
+                cancel_state=cancel_state,
             )
         except Exception as exc:  # Why: the machinery boundary — the classifier reads WHERE the error escaped, never its type (the escape-point contract). BLE001 is the boundary's shape: any machinery exception is classified, then re-raised or reclaimed.
             if is_infra_fault(exc):
@@ -391,6 +397,7 @@ class LoopOps(_LoopHost):
         claim_epoch: int,
         ledger_claimed_at: Any = None,
         run_priority: int | None,
+        cancel_state: CancelCarrier | None,
     ) -> LoopEchoOutcome | None:
         """The loop driver's own drive (the machinery side of the
         escape-point contract — the escape-point contract): every exception
@@ -606,6 +613,7 @@ class LoopOps(_LoopHost):
                     budget_remaining_ms=remaining,
                     claim_epoch=claim_epoch,
                     loop_iteration=iteration,
+                    cancel_state=cancel_state,
                 )
                 # the carry's typed contract, at the one point a carry reaches
                 # a body: re-hydrated through the declared type's validator —

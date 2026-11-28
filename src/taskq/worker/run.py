@@ -1212,6 +1212,11 @@ async def _dispatch_flow_job(
                 # outranks it (the vanilla _effective_start_to_close chain's own
                 # order).
                 default_start_to_close=deps.settings.default_start_to_close,
+                # THIS attempt's live cancel carrier: the context registered
+                # above, so the shutdown orchestrator, the isolate path and the
+                # cancel controller stamp exactly the state the flow bodies
+                # observe.
+                cancel_state=ctx,
             )
 
     task = asyncio.create_task(_run(), name=f"flow-attempt:{job.id}")

@@ -297,3 +297,48 @@ def test_the_documented_backpressure_control_is_importable_at_its_documented_pat
     # deliberately NOT an error-ladder member.
     control = EmitBackpressure(page_width=2, bound=3, outstanding=1)
     assert control.page_width == 2 and control.bound == 3 and control.outstanding == 1
+
+
+def test_cancel_vocabulary_is_reexported_from_the_workflows_surface() -> None:
+    """``from taskq.workflows import CancelOrigin`` resolves to the CORE
+    enum (``taskq.context.CancelOrigin``) a workflow body compares against —
+    one vocabulary, never a shadow copy — and the injectable carrier the
+    direct door's ``cancel_state=`` accepts rides the same public surface.
+    Both names are in the package's own ``__all__`` so neither can vanish
+    without a red pin."""
+    import taskq.context as core_context
+    import taskq.workflows as workflows_surface
+    from taskq.workflows import CancelOrigin, CancelState
+
+    assert CancelOrigin is core_context.CancelOrigin
+    assert {"CancelOrigin", "CancelState"} <= set(workflows_surface.__all__)
+    # the injected carrier's default: unset event, no origin, no metadata.
+    state = CancelState()
+    assert state.cancel_event.is_set() is False
+    assert state.cancel_origin is CancelOrigin.NONE
+    assert state.cancel_reason is None and state.cancel_principal is None
+
+
+def test_cancel_carrier_annotations_resolve_for_runtime_reflection() -> None:
+    """The new injection surface is introspectable by dependency-injection
+    and documentation tools: every newly annotated door can resolve its
+    ``CancelCarrier`` annotation outside the type checker's process."""
+    from typing import get_type_hints
+
+    from taskq.workflows import FlowRunner, run
+    from taskq.workflows._worker_execution import execute_flow_job
+    from taskq.workflows.api._ctx import build_step_context
+    from taskq.workflows.api._ctx_cancel import CancelCarrier
+    from taskq.workflows.api._runner_loop import LoopOps
+
+    doors = (
+        run,
+        FlowRunner.__init__,
+        FlowRunner.run_fleet_claimed_step,
+        build_step_context,
+        execute_flow_job,
+        LoopOps._run_loop_node,
+        LoopOps._drive_loop,
+    )
+    for door in doors:
+        assert get_type_hints(door)["cancel_state"] == CancelCarrier | None, door

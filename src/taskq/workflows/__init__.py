@@ -42,6 +42,7 @@ their homes without the tax:
   progress plumbing; ``_status`` the derivation.
 """
 
+from taskq.context import CancelOrigin
 from taskq.workflows._childflow import (
     DEFAULT_SPAWN_MAX_DEPTH,
     ChildCancelled,
@@ -87,6 +88,7 @@ from taskq.workflows.api import (
     sink,
     step,
 )
+from taskq.workflows.api._ctx_cancel import CancelState
 from taskq.workflows.api._ctx_timer import TimerWake
 from taskq.workflows.api._ctx_wait import Expired, LoopWaitShapeError
 from taskq.workflows.api._deps_factory import DepsRotation
@@ -132,6 +134,8 @@ __all__ = [
     "DEFAULT_SPAWN_MAX_DEPTH",
     "DONE",
     "Backfilled",
+    "CancelOrigin",
+    "CancelState",
     "Chain",
     "ChildCancelled",
     "ChildFailed",

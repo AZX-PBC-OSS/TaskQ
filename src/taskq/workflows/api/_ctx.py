@@ -9,8 +9,10 @@ through ``ctx.progress``, and stream pages through ``ctx.emit_batch``
 The wait/deliver face (``wait_signal``/``signal`` — the HITL machinery)
 lives in ``_ctx_wait`` and composes in; the DURABLE TIMER
 (``wait_until`` — the hold whose resolver is the clock) lives in
-``_ctx_timer`` beside it; the runner builds the context at the claim
-seam (``_runner``).
+``_ctx_timer`` beside it; the CANCELLATION face (``cancel_event``,
+``cancellation_requested``, ``cancel_origin``, ``wait_cancelled()``, the
+operator metadata) lives in ``_ctx_cancel``; the runner builds the
+context at the claim seam (``_runner``).
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from taskq.workflows._childflow import CtxSpawnOps
 from taskq.workflows._progress import ProgressEmitter, validate_emission
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._types import EmitChild
+from taskq.workflows.api._ctx_cancel import CancelCarrier, CancelOps, CancelState
 from taskq.workflows.api._ctx_timer import CtxTimerOps
 from taskq.workflows.api._ctx_wait import CtxWaitOps
 from taskq.workflows.api._runner_errors import DuplicateSubstepError, WorkflowRunError
@@ -63,6 +66,7 @@ def build_step_context(
     physical_attempt: int | None = None,
     run_priority: int | None = None,
     loop_iteration: int | None = None,
+    cancel_state: CancelCarrier | None = None,
 ) -> StepContext:
     """The one context construction (the claim seam's factory). Both the
     runner's step path and the loop driver's iteration path build through
@@ -82,7 +86,15 @@ def build_step_context(
       ``ctx.emit_batch`` — the guard refuses loudly ("without this node's
       claim view") before a single child row is written. A loop-sourced
       map's children are forked by the driver's success finalizes, which
-      resolve the run's stamp there, not here."""
+      resolve the run's stamp there, not here.
+
+    ``cancel_state`` is the LIVE cancel carrier the body observes
+    (:mod:`taskq.workflows.api._ctx_cancel`): the worker's own
+    ``JobContext`` when the fleet dispatched this attempt (so a shutdown
+    or an operator cancel mid-body is visible through the frozen
+    context), an embedder's ``CancelState`` on the direct door when one
+    was injected, and ``None`` — a fresh unset event at
+    ``CancelOrigin.NONE`` — for a direct/unit run that injected none."""
     return StepContext(
         flow_id=flow_id,
         job_id=job_id,
@@ -107,11 +119,12 @@ def build_step_context(
         budget_remaining_ms=budget_remaining_ms,
         _claim_attempt=attempt if physical_attempt is None else physical_attempt,
         _run_priority=run_priority,
+        _cancel=cancel_state if cancel_state is not None else CancelState(),
     )
 
 
 @dataclass(frozen=True, slots=True)
-class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps):
+class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
     """The body's runtime context: the run's identity + the input (cut
     #7) + the memoized step runner. Bodies read ``ctx.input`` and run
     side effects through ``ctx.step`` (the ledger's replay contract);
@@ -120,7 +133,10 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps):
 
     The two WAIT faces compose in: the HUMAN hold (``ctx.wait_signal``
     — the HITL machinery) and the DURABLE TIMER (``ctx.wait_until`` —
-    the hold whose resolver is the clock).
+    the hold whose resolver is the clock). The CANCELLATION face composes
+    in beside them (``ctx.cancellation_requested``,
+    ``ctx.cancel_origin``, ``await ctx.wait_cancelled()``) — live reads
+    through to the attempt's cancel carrier, never a snapshot.
 
     A workflow body declares its context as
     ``ctx: StepContext`` — the checker verifies the body's ``ctx.*``
@@ -219,6 +235,13 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps):
     # Earliest-wins, and the rescue's cancelled arm reads it on either
     # face.
     _actor_body_outcome: tuple[object, BaseException | None] | None = None
+    #: This attempt's LIVE cancel carrier (see
+    #: :mod:`taskq.workflows.api._ctx_cancel`): the worker's ``JobContext``
+    #: when the fleet dispatched this attempt, an injected ``CancelState``
+    #: on the direct door, a fresh unset one otherwise. The cancellation
+    #: properties read THROUGH it, so mid-body transitions are observed
+    #: without this frozen context being rebuilt.
+    _cancel: CancelCarrier = field(default_factory=CancelState)
 
     def _set_actor_body_task(self, task: asyncio.Task[object]) -> None:
         """Record the deadline-enforced body task. Called by the

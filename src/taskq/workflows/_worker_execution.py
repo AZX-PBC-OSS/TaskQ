@@ -53,6 +53,8 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 from uuid import UUID
 
+import asyncpg
+
 from taskq.actor_config import ActorConfig
 from taskq.backend._protocol import JobId, JobRow
 from taskq.constants import resolve_priority_stamp
@@ -68,13 +70,13 @@ from taskq.workflows._worker_deps import (
     teardown_worker_deps,
 )
 from taskq.workflows.api._app import CompiledWorkflow
+from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._deps_factory import DepsResolution
 from taskq.workflows.api._runner_errors import WorkflowRootMissingError, WorkflowRunError
 from taskq.workflows.api._sql_runner import render_sql
 from taskq.workflows.definitions import DuplicateWorkflowError
 
 if TYPE_CHECKING:
-    import asyncpg
 
     class WorkflowAppFace:
         """The projection's contract with a registered app (the two
@@ -1271,6 +1273,7 @@ async def execute_flow_job(
     worker_id: JobId,
     job: JobRow,
     default_start_to_close: timedelta | None = None,
+    cancel_state: CancelCarrier | None = None,
 ) -> FlowExecution:
     """Execute one claimed workflow row on THIS worker.
 
@@ -1290,6 +1293,14 @@ async def execute_flow_job(
     own stamp (the declared bound) outranks it — the vanilla
     ``_effective_start_to_close`` chain's own order. ``None`` = no
     default — an undeclared row's body runs unbounded.
+
+    ``cancel_state`` is the attempt's LIVE cancel carrier: the dispatch's
+    own ``JobContext``, registered in ``deps.active_jobs`` before this
+    door runs, so the shutdown orchestrator, the isolate path and the
+    cancel controller mutate the very state the flow bodies observe
+    through ``ctx.cancel_event`` / ``ctx.cancel_origin``. ``None`` = a
+    caller with no worker behind it (each context gets a fresh unset
+    event at ``CancelOrigin.NONE``).
 
     Returns the execution record (:class:`FlowExecution`) — the outcome
     label (``succeeded`` / ``laddered`` / ``held`` / ``deferred`` /
@@ -1401,6 +1412,7 @@ async def execute_flow_job(
             attempt=job.attempt,
             claim_epoch=job.claim_epoch,
             run_priority=run_priority,
+            cancel_state=cancel_state,
         )
     except WorkflowRootMissingError:
         # THE ROOT-MISSING PASS-THROUGH (A9.2): durable run-root corruption

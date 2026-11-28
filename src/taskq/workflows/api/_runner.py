@@ -28,8 +28,9 @@ seams are the engine's own sweeps/fences/dispatch shape):
 * ``_sql_runner`` — the runner's named statements (never inline SQL);
 * ``_runner_codec`` — the row-codec seam (the jsonb envelope's boundary);
 * ``_runner_errors`` — :class:`WorkflowRunError` (the loud refusal);
-* ``_ctx`` / ``_ctx_wait`` — the body's runtime context + the HITL
-  wait/deliver machinery;
+* ``_ctx`` / ``_ctx_wait`` / ``_ctx_cancel`` — the body's runtime
+  context, the HITL wait/deliver machinery, and the live cancellation
+  state it observes;
 * ``_runner_loop`` — the loop driver (the machinery + the reclaim);
 * ``_runner_chain`` — the chain step's routed finalize;
 * ``_runner_ladder`` — the retry ladder + the failure-class classifier;
@@ -105,6 +106,7 @@ from taskq.workflows._types import (
 )
 from taskq.workflows.api._app import CompiledWorkflow
 from taskq.workflows.api._ctx import StepContext, build_step_context
+from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
 from taskq.workflows.api._deps import deps_param_declared
 from taskq.workflows.api._deps_factory import DepsResolution, DepsRotation, Generation
@@ -339,6 +341,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         deps_generation: Callable[[], Generation] | None = None,
         deps_resolution: DepsResolution | None = None,
         default_start_to_close: timedelta | None = None,
+        cancel_state: CancelCarrier | None = None,
     ) -> None:
         from taskq.workflows.api._deps_factory import DepsResolver, deps_factory_declaration
         from taskq.workflows.api._validate import validate_compiled
@@ -444,6 +447,12 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # default). ``None`` = no default — the undeclared row's body runs
         # unbounded.
         self._default_start_to_close = default_start_to_close
+        # the DIRECT DOOR's cancel carrier (the fleet threads its own per
+        # claim — ``run_fleet_claimed_step``'s argument outranks this). An
+        # embedder driving the run in-process supplies a carrier to signal
+        # the bodies; ``None`` leaves each context with a fresh unset event
+        # at ``CancelOrigin.NONE``.
+        self._cancel_state = cancel_state
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -1127,7 +1136,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # value: the same worker's settings govern the descendant's
         # undeclared steps).
         child = FlowRunner(
-            compiled, self.pool, self.schema, default_start_to_close=self._default_start_to_close
+            compiled,
+            self.pool,
+            self.schema,
+            default_start_to_close=self._default_start_to_close,
+            # an embedder's cancel carrier governs the whole run tree: a
+            # spawned flow's bodies are cancelled by the same signal.
+            cancel_state=self._cancel_state,
         )
         self._child_runners[str(flow_id)] = child
         return child
@@ -1226,6 +1241,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             claim_epoch=claim_epoch_direct,
             run_priority=run_priority,
             ledger_claimed_at=ledger_claimed_at,
+            cancel_state=self._cancel_state,
         )
 
     async def _fail_vanished_node(
@@ -1448,6 +1464,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         attempt: int,
         claim_epoch: int,
         run_priority: int | None = None,
+        cancel_state: CancelCarrier | None = None,
     ) -> str:
         """the WORKER-HOSTED EXECUTION DOOR (the execution verdict's gap-1
         fix): *row* is a node the FLEET's queue-routed dispatch already
@@ -1473,6 +1490,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         workflow-name stamp rides): the fork builds this door performs
         resolve it as the law's first level. ``None`` = no override (the
         declarations — or the column default — speak).
+
+        ``cancel_state`` is the attempt's LIVE cancel carrier — the
+        dispatch's own ``JobContext``, registered in ``deps.active_jobs``
+        before this door was entered, so the shutdown orchestrator and the
+        cancel controller mutate exactly the state this attempt's bodies
+        observe. ``None`` = a direct/unit caller driving the tail without
+        one (each context gets a fresh unset event at ``CancelOrigin.NONE``).
 
         The worker's heartbeat renews the fleet claim's lease
         for as long as the body runs (the row is ``running`` and locked
@@ -1515,6 +1539,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             claim_epoch=claim_epoch,
             run_priority=run_priority,
             ledger_claimed_at=claim.claimed_at,
+            cancel_state=cancel_state,
         )
 
     async def _execute_claimed(
@@ -1529,6 +1554,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         claim_epoch: int,
         run_priority: int | None = None,
         ledger_claimed_at: Any = None,
+        cancel_state: CancelCarrier | None = None,
     ) -> str:
         """The shared execution tail, from the ledger claim to the
         terminal: the in-process driver (:meth:`_run_node`) and the
@@ -1598,6 +1624,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         claim_epoch=claim_epoch,
                         run_priority=run_priority,
                         ledger_claimed_at=ledger_claimed_at,
+                        cancel_state=cancel_state,
                     )
             except Exception:
                 # safe_start_span's fallback recorded the scrubbed error on its
@@ -1620,6 +1647,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         claim_epoch: int,
         run_priority: int | None = None,
         ledger_claimed_at: Any = None,
+        cancel_state: CancelCarrier | None = None,
     ) -> str:
         """The claim tail's body — :meth:`_execute_claimed` wraps THIS
         call in the step span; the semantics, the fences and the
@@ -1737,6 +1765,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     # they resolve the run's stamped override like every
                     # other forked row (the priority surface's first level).
                     run_priority=run_priority,
+                    # the same live carrier every other body kind receives:
+                    # each iteration's context reads through it, so a cancel
+                    # arriving between iterations is observed on the next one.
+                    cancel_state=cancel_state,
                 )
             finally:
                 await emitter.aclose()
@@ -1787,6 +1819,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             queue=self._body_queue(node, row),
             claimed_at=datetime.now(UTC),
             run_priority=run_priority,
+            cancel_state=cancel_state,
         )
         try:
             # the parents' results' read and the arg resolution ran before the
