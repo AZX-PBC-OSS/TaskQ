@@ -1,5 +1,5 @@
 # ruff: noqa: S608  # Why: the schema interpolation is the fixture's validated per-module identifier; every value is $N-bound.
-"""Positive guard for W9: the legacy single-job cancel templates must leave
+"""Positive guard: the legacy single-job cancel templates must leave
 workflow nodes untouched.
 
 ``SqlTemplates.cancel_pending_scheduled`` and ``cancel_running`` are public

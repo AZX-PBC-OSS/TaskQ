@@ -291,6 +291,194 @@ async def test_a_vanilla_flow_id_does_not_consume_the_record_before_classificati
             await attempt
 
 
+@pytest.mark.asyncio
+async def test_a_workflow_node_flushes_pre_classification_operator_record_on_classification() -> (
+    None
+):
+    """A genuine node that is polled before classification finishes must flush
+    its buffered operator record as soon as classification proves it is a node."""
+    job_id = new_job_id()
+    worker_id = new_uuid()
+    flow_id = str(new_uuid())
+    ws = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": _FAKE_DSN,
+            "TASKQ_CANCELLATION_GRACE_PERIOD": "30",
+            "TASKQ_CLEANUP_GRACE_PERIOD": "10",
+        }
+    )
+    deps = WorkerDeps(  # type: ignore[call-arg]
+        settings=ws,
+        dispatcher_pool=_FakePool(),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool(),  # type: ignore[arg-type]
+        worker_pool=_FakePool(),  # type: ignore[arg-type]
+        notify_conn=None,
+        leader_conn=None,
+    )
+    job = JobRow(
+        id=job_id,
+        actor="wf-step",
+        queue="default",
+        payload={},
+        payload_schema_ver=1,
+        status="running",
+        priority=0,
+        attempt=1,
+        max_attempts=3,
+        retry_kind="transient",
+        created_at=datetime.now(tz=UTC),
+        scheduled_at=datetime.now(tz=UTC),
+        metadata={"flow_id": flow_id},
+    )
+    started = asyncio.Event()
+    classify_release = asyncio.Event()
+    classified = asyncio.Event()
+    release = asyncio.Event()
+    observed_in_body: dict[str, object] = {}
+
+    async def _door(**kwargs: object) -> object:
+        started.set()
+        await classify_release.wait()
+        classify = kwargs.get("on_node_classification")
+        if classify is not None:
+            classify(True)  # type: ignore[operator]
+        ctx = kwargs["cancel_state"]
+        observed_in_body["origin"] = ctx.cancel_origin  # type: ignore[attr-defined]
+        observed_in_body["reason"] = ctx.cancel_reason  # type: ignore[attr-defined]
+        observed_in_body["principal"] = ctx.cancel_principal  # type: ignore[attr-defined]
+        classified.set()
+        await release.wait()
+        return SimpleNamespace(
+            outcome="cancelled",
+            step_key="s1",
+            workflow_name="wf",
+            flow_id=flow_id,
+        )
+
+    attempt = asyncio.create_task(
+        worker_run._dispatch_flow_job(  # pyright: ignore[reportPrivateUsage]  # Why: drive the real dispatch pre-classification poll window.
+            deps=deps,  # type: ignore[arg-type]
+            backend=SimpleNamespace(),  # type: ignore[arg-type]
+            job=job,
+            worker_id=worker_id,
+            enqueuer=SimpleNamespace(),  # type: ignore[arg-type]
+            flow_seam=SimpleNamespace(execute_flow_job=_door),  # type: ignore[arg-type]
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        recorder = _Recorder()
+        recorder.rows = [
+            _PollRow(
+                id=job_id,
+                cancel_phase=1,
+                cancel_reason="ops-cancel",
+                cancel_principal="actor:ops",
+            )
+        ]
+        controller = make_cancel_controller(deps, worker_id, FakeBackend())  # type: ignore[arg-type]
+        await controller.run_in_tx(recorder)  # type: ignore[arg-type]
+
+        entry = deps.active_jobs.get(job_id)
+        assert entry is not None
+        assert entry.ctx.cancel_reason is None
+        classify_release.set()
+        await asyncio.wait_for(classified.wait(), timeout=5.0)
+        assert observed_in_body == {
+            "origin": CancelOrigin.OPERATOR,
+            "reason": "ops-cancel",
+            "principal": "actor:ops",
+        }
+    finally:
+        classify_release.set()
+        release.set()
+        await attempt
+
+
+@pytest.mark.asyncio
+async def test_pre_registration_node_classification_opens_operator_record_claim() -> None:
+    """When ``on_node_classification(True)`` fires before ``active_jobs.register``
+    returns, the dispatch must still open ``operator_record_claim`` on the entry."""
+    job_id = new_job_id()
+    worker_id = new_uuid()
+    ws = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": _FAKE_DSN,
+            "TASKQ_CANCELLATION_GRACE_PERIOD": "30",
+            "TASKQ_CLEANUP_GRACE_PERIOD": "10",
+        }
+    )
+    deps = WorkerDeps(  # type: ignore[call-arg]
+        settings=ws,
+        dispatcher_pool=_FakePool(),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool(),  # type: ignore[arg-type]
+        worker_pool=_FakePool(),  # type: ignore[arg-type]
+        notify_conn=None,
+        leader_conn=None,
+    )
+    job = JobRow(
+        id=job_id,
+        actor="wf-step",
+        queue="default",
+        payload={},
+        payload_schema_ver=1,
+        status="running",
+        priority=0,
+        attempt=1,
+        max_attempts=3,
+        retry_kind="transient",
+        created_at=datetime.now(tz=UTC),
+        scheduled_at=datetime.now(tz=UTC),
+        metadata={"flow_id": str(new_uuid())},
+    )
+    classified_early = asyncio.Event()
+    registered = asyncio.Event()
+    release_body = asyncio.Event()
+
+    orig_register = deps.active_jobs.register
+
+    async def _gated_register(*args: object, **kwargs: object) -> object:
+        await asyncio.wait_for(classified_early.wait(), timeout=5.0)
+        entry = await orig_register(*args, **kwargs)  # type: ignore[arg-type]
+        registered.set()
+        return entry
+
+    deps.active_jobs.register = _gated_register  # type: ignore[method-assign]
+
+    async def _door(**kwargs: object) -> object:
+        classify = kwargs.get("on_node_classification")
+        if classify is not None:
+            classify(True)  # type: ignore[operator]
+        classified_early.set()
+        await release_body.wait()
+        return SimpleNamespace(
+            outcome="succeeded",
+            step_key="s1",
+            workflow_name="wf",
+            flow_id=job.metadata["flow_id"],
+        )
+
+    attempt = asyncio.create_task(
+        worker_run._dispatch_flow_job(  # pyright: ignore[reportPrivateUsage]  # Why: exercise the pre-registration classification callback arm.
+            deps=deps,  # type: ignore[arg-type]
+            backend=SimpleNamespace(),  # type: ignore[arg-type]
+            job=job,
+            worker_id=worker_id,
+            enqueuer=SimpleNamespace(),  # type: ignore[arg-type]
+            flow_seam=SimpleNamespace(execute_flow_job=_door),  # type: ignore[arg-type]
+        )
+    )
+    try:
+        await asyncio.wait_for(registered.wait(), timeout=5.0)
+        entry = deps.active_jobs.get(job_id)
+        assert entry is not None
+        assert entry.operator_record_claim is True
+    finally:
+        classified_early.set()
+        release_body.set()
+        await attempt
+
+
 # ── The generic recovery owners' selectivity, on the real engine ───────
 
 

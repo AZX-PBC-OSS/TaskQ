@@ -16,7 +16,7 @@ the release hands it back so its own generic ``mark_cancelled`` runs: a row
 that looks like a workflow row to the dispatcher is exactly the row that must
 not be left with no writer.
 
-That distinction is load-bearing because a row CAN be both "released with
+That distinction matters because a row CAN be both "released with
 ``workflow_cancel=True``" and "not a workflow node". The two predicates
 disagree by construction:
 

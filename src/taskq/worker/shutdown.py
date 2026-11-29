@@ -50,7 +50,7 @@ import structlog
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._shield import shield_with_retrieval
-from taskq.backend._protocol import Backend, CancelPhase, JobId
+from taskq.backend._protocol import Backend, CancelFlag, CancelPhase, JobId
 from taskq.backend._sql import (
     parse_rowcount,  # pyright: ignore[reportPrivateUsage]  # Why: parse_rowcount is the canonical command-tag parser; used identically in worker/cancel.py.
 )
@@ -878,6 +878,21 @@ async def orchestrate_shutdown(
         deliveries_refused = 0
         force_budget = _phase_budget(deps, settings, loop)
 
+        # Coalesce the fallback cancel-flag poll to one shared query per
+        # FORCING phase: during an ordinary rolling deploy with N non-cancelled
+        # active jobs, every probe sees escalated=False and would otherwise fan
+        # out N identical full-worker queries against the pool at once.
+        shared_poll_task: asyncio.Task[list[CancelFlag]] | None = None
+
+        async def _shared_poll_cancel_flags() -> list[CancelFlag]:
+            nonlocal shared_poll_task
+            if shared_poll_task is None:
+                shared_poll_task = asyncio.create_task(
+                    backend.poll_cancel_flags(worker_id),
+                    name="shutdown-force-poll-cancel-flags",
+                )
+            return await asyncio.shield(shared_poll_task)
+
         async def _probe(active: "_ActiveJob") -> bool | None:
             """One entry's row-side forcing half, run inside the phase budget.
 
@@ -896,8 +911,9 @@ async def orchestrate_shutdown(
             past the graces).
 
             ``None`` means the row-side half could not answer at all (the
-            write failed, already warned): the caller's post-wait pass still
-            delivers the local cancel, but has no escalation verdict to judge.
+            write or fallback poll failed, already warned): the caller's
+            post-wait pass still delivers the local cancel, but has no
+            escalation verdict to judge.
             """
             try:
                 escalated = await shield_with_retrieval(
@@ -920,10 +936,11 @@ async def orchestrate_shutdown(
             if not escalated and active.cancel_origin is not CancelOrigin.OPERATOR:
                 # A false escalation can mean the row already reached FORCED
                 # under another writer, not that no operator request exists.
-                # Read the effective dual-carrier request before choosing the
-                # deploy's release path; a moved/terminal row has no match.
+                # Read the effective dual-carrier request (shared once across
+                # this FORCING pass) before choosing the deploy's release path;
+                # a moved/terminal row has no match.
                 try:
-                    flags = await backend.poll_cancel_flags(worker_id)
+                    flags = await _shared_poll_cancel_flags()
                 except Exception as exc:
                     _log.warning(
                         "force-cancel-pg-write-failed",
@@ -931,7 +948,7 @@ async def orchestrate_shutdown(
                         error_type=type(exc).__name__,
                         error=str(exc),
                     )
-                    return False
+                    return None
                 if isinstance(flags, list):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the protocol returns a list, but lightweight shutdown test doubles may return a Mock instead; treating that shape as no matching request keeps the fallback safe.
                     escalated = any(
                         flag.job_id == active.job_id
@@ -957,6 +974,8 @@ async def orchestrate_shutdown(
                 first_operator_observation = active.cancel_origin is not CancelOrigin.OPERATOR  # pyright: ignore[reportUnnecessaryComparison]  # Why: the heartbeat can take the operator origin while this probe awaits its metadata read.
                 active.cancel_origin = CancelOrigin.OPERATOR
                 active.ctx._set_cancel_origin(CancelOrigin.OPERATOR)  # pyright: ignore[reportPrivateUsage]  # Why: the orchestrator is the designated shutdown-side writer of the context's origin stamp (per the field's contract).
+                active.ctx.cancel_event.set()
+                active.ctx._abort_requested.set()  # pyright: ignore[reportPrivateUsage]  # Why: set alongside cancel_origin so late-registered async/sync actors never observe OPERATOR with cancellation_requested=False.
                 if first_operator_observation:
                     # Count the request the worker now acts on; the OPERATOR
                     # stamp closes the controller's first-observation arms, so
@@ -984,7 +1003,21 @@ async def orchestrate_shutdown(
             for active in deps.active_jobs.all()
             if active.cancel_phase <= CancelPhase.FORCED
         }
-        escalated_by_job = await _run_bounded(probes, force_budget, phase="FORCING")
+        try:
+            escalated_by_job = await _run_bounded(probes, force_budget, phase="FORCING")
+        finally:
+            if shared_poll_task is not None:
+                if not shared_poll_task.done():
+                    shared_poll_task.cancel()
+                    done_poll, pending_poll = await asyncio.wait(
+                        {shared_poll_task}, timeout=_STRAGGLER_JOIN_GRACE_SECONDS
+                    )
+                    for pending_task in pending_poll:
+                        pending_task.add_done_callback(_retrieve_detached_outcome)
+                    if done_poll:
+                        _retrieve_detached_outcome(shared_poll_task)
+                else:
+                    _retrieve_detached_outcome(shared_poll_task)
 
         # The process-side half of forcing for every entry the drain has not
         # already taken over, run outside the budget clock: the local cancel

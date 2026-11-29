@@ -14,7 +14,7 @@ so if that cast ever did raise, the ORPHAN SURVIVES FOREVER behind a
 per-tick warn.
 
 The pin: one genuine orphan root plus one vanilla cohort-linked job, one pass,
-the orphan reaped and the vault-like row untouched.
+the orphan reaped and the vanilla row untouched.
 """
 
 from __future__ import annotations

@@ -1,19 +1,16 @@
-"""Two failure-signal truths this change's own words assert.
+"""Failure-signal contract pins for workflow cancellation and loop deferral.
 
-1. ``loop.defer-terminal``'s ``outcome`` field is the echoed verdict that
-   actually committed (the committed-echo repair). ``_exhaust_loop`` answers
-   ``None`` for **two different** facts — "the ordinary failure terminal
-   committed" and "the exhaust CAS held, nothing was written" — and the
-   record maps both to ``outcome="failed"``, so a zombie driver's refusal
-   (or a racing operator cancel that took the row) is logged as a failure
-   that never happened. The sibling arm in the same function maps the same
-   ``None`` to ``"fenced"``.
+Pins four operational observability invariants:
 
-2. ``taskq.cancel.notify_sent`` declares itself as the count of
-   ``pg_notify`` calls fired, while every producer bumps it once per woken
-   *target* and each target fires one ``pg_notify`` per channel (two).
-
-Each test states the defect in its assertion message.
+1. ``loop.defer-terminal`` logs ``outcome="failed"`` only when the ordinary
+   failure terminal actually committed, and logs ``outcome="fenced"`` when the
+   exhaustion CAS was refused because another writer moved the row first.
+2. ``taskq.cancel.notify_sent`` counts every ``pg_notify`` call fired across
+   all cancel-notify producers (two channels per woken target).
+3. ``worker/run.py::_terminalize_flow_operator_claim`` includes structured
+   ``stage`` and ``acquire_timeout_s`` fields matching its sibling handlers.
+4. ``_CancelController.run_post_tx`` catches ``ConcurrentLedgerFenceError``
+   narrowly and re-queues the entry without burning ``heartbeat_failures``.
 """
 
 # ruff: noqa: S608  # Why: every query's schema identifier comes from the fixture-validated schema name and every value is $-bound.

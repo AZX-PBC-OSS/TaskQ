@@ -1039,6 +1039,7 @@ class _ActiveJob:
     cancel_origin: CancelOrigin = CancelOrigin.NONE
     workflow_claim: bool = False
     operator_record_claim: bool = True
+    pending_operator_record: tuple[str | None, str | None] | None = None
 
 
 def _stamp_operator_record(active: _ActiveJob, reason: str | None, principal: str | None) -> None:
@@ -1050,16 +1051,39 @@ def _stamp_operator_record(active: _ActiveJob, reason: str | None, principal: st
     same key, and their cancel reason/principal remain ``None`` by contract.
     ``operator_record_claim`` keeps the dispatch's unclassified ``flow_id``
     candidates on that same side of the gate until the execution door proves
-    a real node.
+    a real node — buffering any pre-classification observation so genuine
+    nodes still flush a coherent reason/principal once classified, while
+    vanilla rows discard the buffer untouched.
 
     The comparison only keeps a repeat observation of the SAME request from
     rewriting it; the row is the record's authority (it is written once, with
     the request: the cancel's root flip and the nodes' stamps ride one
     transaction)."""
-    if not active.workflow_claim or not active.operator_record_claim:
+    if not active.workflow_claim:
         return
+    if not active.operator_record_claim:
+        active.pending_operator_record = (reason, principal)
+        return
+    active.pending_operator_record = None
     if (reason, principal) != (active.ctx.cancel_reason, active.ctx.cancel_principal):
         active.ctx._set_cancel_metadata(reason=reason, principal=principal)  # pyright: ignore[reportPrivateUsage]  # Why: the controller is the designated writer of the context's operator metadata, stamped beside the origin (per the field's contract).
+
+
+def apply_node_classification(active: _ActiveJob, *, is_workflow_node: bool) -> None:
+    """Apply the execution door's node-classification verdict to a live attempt.
+
+    Genuine workflow nodes open ``operator_record_claim`` and immediately flush
+    any operator record observed by a heartbeat poll while classification was
+    in flight, preserving coherent ``(cancel_origin, cancel_reason,
+    cancel_principal)`` state before the step body executes. Non-node rows
+    close the gate and discard any buffered record so caller-supplied vanilla
+    metadata never leaks onto ``JobContext``.
+    """
+    active.operator_record_claim = is_workflow_node
+    pending = active.pending_operator_record
+    active.pending_operator_record = None
+    if is_workflow_node and pending is not None:
+        _stamp_operator_record(active, pending[0], pending[1])
 
 
 async def hydrate_operator_record(deps: "WorkerDeps", worker_id: UUID, active: _ActiveJob) -> None:

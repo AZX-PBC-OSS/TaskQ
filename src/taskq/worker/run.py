@@ -1450,13 +1450,15 @@ async def _dispatch_flow_job(
                 on_node_classification=_classify_node,
             )
 
+    from taskq.worker.cancel import apply_node_classification
+
     classification: list[bool] = []
 
     def _classify_node(is_workflow_node: bool) -> None:
         classification.append(is_workflow_node)
         current = deps.active_jobs.get(job.id)
         if current is not None and current.ctx is ctx:
-            current.operator_record_claim = is_workflow_node
+            apply_node_classification(current, is_workflow_node=is_workflow_node)
 
     task = asyncio.create_task(_run(), name=f"flow-attempt:{job.id}")
     entry = None
@@ -1473,7 +1475,7 @@ async def _dispatch_flow_job(
                 operator_record_claim=False,
             )
             if classification:
-                entry.operator_record_claim = classification[-1]
+                apply_node_classification(entry, is_workflow_node=classification[-1])
         except BaseException:
             # The take-to-register WINDOW GUARD: a cancellation delivered while
             # the registration awaited would leave the child unattended and the

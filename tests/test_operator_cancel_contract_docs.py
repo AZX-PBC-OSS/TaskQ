@@ -1,33 +1,20 @@
-"""The published contract of the generic-cancel doors vs what they now do.
+"""Published contract pins for the generic-cancel operator doors.
 
-This change partitioned cancellation: a workflow graph node and a ``__flow__`` root
-are cancelled **as a run**, through the workflow door, and the generic verbs refuse
-(``WorkflowCancellationRequiredError``) or skip them. ``docs/guides/cancellation.md``,
-``docs/guides/runbooks.md`` and ``docs/architecture.md`` were updated with the new
-rule; the reference pages an operator or integrator actually reads for the three
-changed doors were not:
+Cancellation is partitioned by ownership: workflow graph nodes and ``__flow__``
+roots are cancelled **as a run** through the workflow door, while the generic
+single-job and bulk-cancel doors refuse (``WorkflowCancellationRequiredError``)
+or skip them. These section-scoped pins hold the three operator-facing reference
+pages to that shipped contract:
 
-* ``docs/guides/cli.md`` still says ``taskq job cancel-where`` *"Bulk-cancels every job
-  matching the given filters"*, and its ``taskq job cancel`` exit-code table lists
-  exit ``1`` only for a malformed id, a missing id and a terminal row — while the CLI
-  now also exits ``1`` for a live workflow row, the one case whose remedy is a
-  different command (``taskq flows cancel``).
-* ``docs/guides/admin-ui.md`` still says the job detail page *"includes a Cancel
-  button (for non-terminal jobs)"* (a workflow row's page renders the run-door panel
-  instead) and documents ``POST /admin/jobs/{job_id}/cancel``'s ``409`` as *"the job
-  is already in a terminal state"* — the route also answers ``409``, naming the run,
-  for a **live** workflow row.
-* ``docs/guides/jobs-clients.md`` documents ``cancel()``'s three steps and
-  ``cancel_where()``'s arms without the refusal or the skip, and is where
-  ``docs/guides/cancellation.md`` sends the reader: *"See
-  [jobs-clients.md](jobs-clients.md#cancel_where) for the full API."*
-
-These pins hold the reference pages to the shipped behaviour. They are section-scoped
-and keyword-based rather than verbatim-phrase pins, so any accurate wording satisfies
-them; every assertion names the fact the section has to carry. A page that describes
-the pre-partition contract fails here, which is the red state this module was written
-in — the documentation fix is what turns it green (the wording in
-``docs/guides/cancellation.md`` §2 and ``docs/guides/runbooks.md`` is the model).
+* ``docs/guides/cli.md`` — ``taskq job cancel-where`` skips workflow graph nodes
+  and ``__flow__`` roots, and ``taskq job cancel`` exits ``1`` with the
+  ``taskq flows cancel`` remedy when pointed at a live workflow row.
+* ``docs/guides/admin-ui.md`` — ``GET /admin/jobs/{job_id}`` replaces the
+  Cancel form with the run-door panel on workflow rows, and
+  ``POST /admin/jobs/{job_id}/cancel`` returns ``409`` naming the run for a live
+  workflow row.
+* ``docs/guides/jobs-clients.md`` — ``cancel()``, ``JobHandle.cancel()``, and
+  ``cancel_where()`` document the typed refusal and bulk skip.
 """
 
 from __future__ import annotations

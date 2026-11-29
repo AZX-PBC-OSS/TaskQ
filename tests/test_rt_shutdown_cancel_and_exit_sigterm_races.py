@@ -1402,6 +1402,8 @@ async def test_late_forcing_probe_takes_an_unstamped_operator_request(
 
     assert rc == 0
     assert job.cancel_origin is CancelOrigin.OPERATOR
+    assert job.ctx.cancel_event.is_set()
+    assert job.ctx._abort_requested.is_set()  # pyright: ignore[reportPrivateUsage]  # Why: verify late-probe promotion stamps sync abort flag beside cancel_origin.
     assert sum(int(p["amount"]) for p in counter.points) == 1, counter.points
     backend.mark_cancelled.assert_awaited_once()
     backend.mark_interrupted.assert_not_called()
@@ -1449,9 +1451,64 @@ async def test_a_forced_row_probe_recovers_an_unstamped_operator_request(
 
     assert rc == 0
     assert job.cancel_origin is CancelOrigin.OPERATOR
+    assert job.ctx.cancel_event.is_set()
+    assert job.ctx._abort_requested.is_set()  # pyright: ignore[reportPrivateUsage]  # Why: verify fallback-poll promotion stamps sync abort flag beside cancel_origin.
     assert sum(int(p["amount"]) for p in counter.points) == 1, counter.points
     backend.mark_cancelled.assert_awaited_once()
     backend.mark_interrupted.assert_not_called()
+
+
+async def test_forcing_probe_coalesces_fallback_poll_and_reports_none_on_poll_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multiple probes seeing escalated=False share one fallback poll, and a
+    failing fallback poll counts as a probe failure (None, never False)."""
+    # 1. Coalescing: three ordinary shutdown jobs trigger exactly one fallback poll.
+    jobs = [_make_fake_active_job(job_id=new_uuid()) for _ in range(3)]
+    settings = _orchestrator_settings(cancellation_grace=0.0, cleanup_grace=0.0)
+    deps = _make_deps(registry=_LadderRegistry(jobs), settings=settings)
+    backend = AsyncMock(spec=Backend)
+    backend.write_cancel_escalation = AsyncMock(return_value=False)
+    backend.poll_cancel_flags = AsyncMock(return_value=[])
+    backend.mark_interrupted = AsyncMock(return_value="scheduled")
+    backend.mark_cancelled = AsyncMock(return_value=True)
+    monkeypatch.setattr(shutdown_mod, "drain_local_queue_to_pending", AsyncMock(return_value=0))
+    _patch_clock(monkeypatch, FakeClock(), Mock())
+
+    rc = await orchestrate_shutdown(
+        deps, settings, new_uuid(), asyncio.Event(), None, backend=backend
+    )
+    assert rc == 0
+    assert backend.poll_cancel_flags.await_count == 1, (
+        f"expected 1 coalesced fallback poll for 3 jobs, got {backend.poll_cancel_flags.await_count}"
+    )
+
+    # 2. Error contract: a failing fallback poll returns None (counted in probes_failed)
+    #    and never emits a false force-cancel-escalation-unmatched warning.
+    failing_job = _make_fake_active_job(job_id=new_uuid())
+    deps_err = _make_deps(registry=_LadderRegistry([failing_job]), settings=settings)
+    backend_err = AsyncMock(spec=Backend)
+    backend_err.write_cancel_escalation = AsyncMock(return_value=False)
+
+    async def _poll_fails(_worker_id: object) -> list[CancelFlag]:
+        # Simulate heartbeat flipping origin to OPERATOR while poll fails.
+        failing_job.cancel_origin = CancelOrigin.OPERATOR
+        raise RuntimeError("pool closed")
+
+    backend_err.poll_cancel_flags = AsyncMock(side_effect=_poll_fails)
+    backend_err.mark_interrupted = AsyncMock(return_value="scheduled")
+    backend_err.mark_cancelled = AsyncMock(return_value=True)
+
+    with structlog.testing.capture_logs() as logs:
+        rc_err = await orchestrate_shutdown(
+            deps_err, settings, new_uuid(), asyncio.Event(), None, backend=backend_err
+        )
+    assert rc_err == 0
+    forcing_summaries = [
+        r for r in logs if r.get("event") == "shutdown-phase" and r.get("phase") == "FORCING"
+    ]
+    assert forcing_summaries and forcing_summaries[-1].get("probes_failed") == 1, forcing_summaries
+    assert not [r for r in logs if r.get("event") == "force-cancel-escalation-unmatched"], logs
 
 
 async def test_forced_fast_advance_does_not_recount_an_operator_origin(
