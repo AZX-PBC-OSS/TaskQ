@@ -371,6 +371,7 @@ async def test_capable_fleet_claim_executes_the_guarded_body_and_preserves_requi
             row,
             attempt=row["attempt"],
             claim_epoch=row["claim_epoch"],
+            cancel_state=None,
         )
         == "succeeded"
     )

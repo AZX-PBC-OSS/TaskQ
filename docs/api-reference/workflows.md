@@ -469,11 +469,11 @@ observed the instant it lands.
 | Member | Signature | Contract |
 |---|---|---|
 | `cancellation_requested` | `bool` property | the live "is a cancel in flight" read (`cancel_event.is_set()`) — non-blocking, safe in tight loops |
-| `cancel_event` | `asyncio.Event` | set the moment a shutdown, an isolate or an operator cancel reaches this attempt |
-| `wait_cancelled()` | `async () → CancelOrigin` | suspends until cancellation, returns the origin at WAKE time (a shutdown escalated mid-wait reports `OPERATOR`) |
-| `cancel_origin` | `CancelOrigin` | who asked — `NONE` / `OPERATOR` / `SHUTDOWN`, the live read |
-| `cancel_reason` | `str \| None` | the operator's reason, `None` when no operator metadata is present |
-| `cancel_principal` | `str \| None` | who asked for the operator cancel, same rule |
+| `cancel_event` | `asyncio.Event` | set the moment a shutdown, an isolate or an operator cancel reaches this attempt. **Read-only for step bodies**: await it, hand it to `asyncio.wait`/`TaskGroup`, never `set()` it — the writers stamp the origin first, and a body-set event raises `RuntimeError` from `cancel_origin`/`wait_cancelled` rather than reporting a cancel nobody owns |
+| `wait_cancelled()` | `async () → CancelOrigin` | suspends until cancellation, returns the origin at WAKE time. Every writer stamps the origin and then sets the event in one step, so the waiter wakes on the transition itself; a wake after an operator cancel over an earlier shutdown signal reports `OPERATOR` |
+| `cancel_origin` | `CancelOrigin` | who asked — `NONE` / `OPERATOR` / `SHUTDOWN`, the live read; `RuntimeError` if the event was set with `NONE` |
+| `cancel_reason` | `str \| None` | the operator's reason, `None` when no operator metadata is present. **UNTRUSTED INPUT**: operator free text. The fleet record is shape-bounded only (control characters escaped, length capped by `bound_reason`); a direct-door `CancelState` carries its embedder's values as supplied. Neither path output-encodes — escape it for the sink that renders it |
+| `cancel_principal` | `str \| None` | who asked for the operator cancel, same rule — fleet-bounded or embedder-supplied, and the same untrusted-input terms |
 
 The origin vocabulary rides the package root — `from taskq.workflows
 import CancelOrigin, StepContext` (`CancelOrigin` is the `taskq.context`

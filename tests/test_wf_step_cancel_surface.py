@@ -25,6 +25,7 @@ record the carrier identity they were handed, so a disconnected fresh
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import enum
 import json
 from datetime import timedelta
@@ -168,6 +169,81 @@ def test_request_cancel_refuses_the_none_origin() -> None:
     nobody'."""
     with pytest.raises(ValueError, match="NONE"):
         CancelState().request_cancel(CancelOrigin.NONE)
+
+
+def test_a_set_event_with_no_origin_is_refused_on_the_read_side() -> None:
+    """``cancel_event`` publishes the raw ``asyncio.Event``, so a direct
+    ``set()`` can bypass ``request_cancel``'s refusal. Both reads that would
+    otherwise report the impossible 'cancelled, by nobody' state (``NONE``
+    beside a set event) fail loudly instead: the guide's two-channel pattern
+    branches on the origin, and treating ``NONE`` as a resumable drain would
+    checkpoint and raise for a run that was never drained."""
+    state = CancelState()
+    ctx = _context(cancel_state=state)
+
+    ctx.cancel_event.set()
+
+    with pytest.raises(RuntimeError, match="without an origin"):
+        _ = ctx.cancel_origin
+
+
+async def test_wait_cancelled_refuses_a_set_event_with_no_origin() -> None:
+    """The same refusal where a body reads it: ``wait_cancelled`` must not
+    return ``NONE`` for a signalled carrier nobody owns."""
+    state = CancelState()
+    ctx = _context(cancel_state=state)
+    waiter = asyncio.create_task(ctx.wait_cancelled())
+    await asyncio.sleep(0)
+
+    ctx.cancel_event.set()
+
+    with pytest.raises(RuntimeError, match="without an origin"):
+        await asyncio.wait_for(waiter, 1.0)
+
+
+async def test_wait_cancelled_propagates_its_own_tasks_cancellation() -> None:
+    """``CancelledError`` aimed at the awaiting task is that task's, not the
+    run's: it must propagate, and the carrier must not be reported as
+    cancelled by the unwind."""
+    state = CancelState()
+    ctx = _context(cancel_state=state)
+    waiter = asyncio.create_task(ctx.wait_cancelled())
+    await asyncio.sleep(0)
+    assert waiter.done() is False
+
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert ctx.cancellation_requested is False
+    assert state.cancel_event.is_set() is False
+
+
+async def test_two_bodies_awaiting_the_same_carrier_both_wake() -> None:
+    """Two contexts on one carrier both observe one signal."""
+    state = CancelState()
+    first = _context(cancel_state=state)
+    second = _context(cancel_state=state)
+
+    w1 = asyncio.create_task(first.wait_cancelled())
+    w2 = asyncio.create_task(second.wait_cancelled())
+    await asyncio.sleep(0)
+    assert (w1.done(), w2.done()) == (False, False)
+
+    state.request_cancel(CancelOrigin.OPERATOR, reason="stop", principal="ops")
+    assert await asyncio.wait_for(w1, 5.0) is CancelOrigin.OPERATOR
+    assert await asyncio.wait_for(w2, 5.0) is CancelOrigin.OPERATOR
+
+
+def test_the_context_stays_frozen_with_the_carrier_composed_in() -> None:
+    """``frozen=True, slots=True`` must survive the cancellation mixin: no
+    duplicate slot, and the freeze must still refuse assignment to the
+    carrier field."""
+    assert len(StepContext.__slots__) == len(set(StepContext.__slots__))
+    assert "_cancel" in StepContext.__slots__
+
+    ctx = _context()
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        ctx._cancel = CancelState()  # pyright: ignore[reportAttributeAccessIssue]  # Why: the refusal IS the assertion; the frozen dataclass raises at runtime.
 
 
 def test_a_later_shutdown_does_not_downgrade_an_operator_cancel() -> None:

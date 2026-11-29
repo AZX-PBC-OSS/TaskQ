@@ -118,6 +118,7 @@ from taskq.backend._retention_floor import retention_policy_floor
 from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL, WAKE_NOTIFY_SQL
 from taskq.backend._sql_fragments import (
     DEADLINE_EXCEEDED_MESSAGE,
+    WORKFLOW_NODE_ROW_SQL,
     double_braces,
     emit_park_marker_core,
 )
@@ -144,6 +145,7 @@ from taskq.obs import (
 
 __all__ = [
     "RECLAIM_CANCEL_LADDER_SQL",
+    "WORKFLOW_NODE_ROW_SQL",
     "_RECLAIM_DISPOSITIONS",
     "_RECLAIM_UNKNOWN_DISPOSITION",
     "_SWEEP_1_SQL",
@@ -244,12 +246,6 @@ RECLAIM_CANCEL_LADDER_SQL = (
     "statement_timestamp() - $1::interval - $2::interval - interval '60 seconds'"
 )
 
-#: A workflow NODE, not merely a row whose free-form metadata mentions a flow.
-#: Vanilla jobs may carry a user ``flow_id``/fairness cohort with NULL step_key;
-#: those rows remain the generic reclaim owner's responsibility. The workflow
-#: recovery arm and the generic exclusion splice this same predicate so neither
-#: can strand or double-own that public vanilla shape.
-WORKFLOW_NODE_ROW_SQL = "(metadata ? 'flow_id' AND step_key IS NOT NULL AND step_key <> '__flow__')"
 
 # The exponent clamp mirrors taskq.retry's _MAX_BACKOFF_EXPONENT exactly
 # (that module's comment carries the full derivation).  In short: 67 is

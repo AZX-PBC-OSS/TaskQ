@@ -535,6 +535,97 @@ async def test_the_poll_hands_the_operator_record_to_the_holding_attempt(
         await asyncio.gather(parked, return_exceptions=True)
 
 
+async def test_pre_column_cancel_record_reaches_the_live_holder_and_escalates(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+) -> None:
+    """A legacy cancel must drive the live ladder, not only crash recovery.
+
+    The pre-column writer left ``metadata.cancel_phase`` without either
+    first-class cancel column. A healthy holder must observe that mark,
+    signal its body, and persist the forced escalation; otherwise heartbeat
+    renews the lease forever and the crash-recovery arm never becomes due.
+    """
+    settings = make_integration_settings(
+        module_pg_schema.pg_dsn,
+        SCHEMA_NAME=wf_schema,
+        TASKQ_CANCELLATION_GRACE_PERIOD="0",
+        TASKQ_CLEANUP_GRACE_PERIOD="1",
+    )
+    deps = _worker_deps(settings, wf_pool)
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    node_id = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="run")
+    holder = (await _node(wf_conn, wf_schema, node_id))["locked_by_worker"]
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled', "
+        "error_class = 'WorkflowCancelled', finished_at = clock_timestamp() WHERE id = $1",
+        flow_id,
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = $1',
+        node_id,
+        json.dumps({"cancel_phase": "cooperative"}),
+    )
+    ctx, probe = _ctx_with_probe(node_id, holder)
+    parked = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
+    entry = await deps.active_jobs.register(node_id, parked, ctx, workflow_claim=True)
+    try:
+        async with wf_pool.acquire() as poll_conn:
+            controller = make_cancel_controller(deps, holder, backend=None)  # type: ignore[arg-type]
+            await controller.run_in_tx(poll_conn)
+        after = await _node(wf_conn, wf_schema, node_id)
+        assert probe.seen == [(CancelOrigin.OPERATOR, None, None)]
+        assert entry.cancel_phase is CancelPhase.FORCED
+        assert after["cancel_phase"] == 2
+        assert after["cancel_requested_at"] is not None
+        await asyncio.gather(parked, return_exceptions=True)
+        assert parked.cancelled(), "the legacy request never forced the live attempt"
+    finally:
+        parked.cancel()
+        await asyncio.gather(parked, return_exceptions=True)
+
+
+async def test_pre_column_metadata_on_a_vanilla_row_does_not_start_the_ladder(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+) -> None:
+    """The legacy carrier is recognized only on a genuine workflow node."""
+    settings = make_integration_settings(module_pg_schema.pg_dsn, SCHEMA_NAME=wf_schema)
+    deps = _worker_deps(settings, wf_pool)
+    holder = new_uuid()
+    job_id = JobId(new_uuid())
+    await wf_conn.execute(
+        f"""INSERT INTO "{wf_schema}".jobs
+            (id, actor, queue, payload, max_attempts, retry_kind, status, attempt,
+             locked_by_worker, lock_expires_at, claim_epoch, cancel_phase, metadata,
+             fairness_key)
+            VALUES ($1, 'plain', 'default', '{{}}', 3, 'transient', 'running', 1,
+                    $2, now() + interval '90 seconds', 1, 0,
+                    '{{"flow_id": "free-form", "cancel_phase": "cooperative"}}',
+                    'free-form')""",
+        job_id,
+        holder,
+    )
+    ctx, _probe = _ctx_with_probe(job_id, holder)
+    parked = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
+    entry = await deps.active_jobs.register(job_id, parked, ctx)
+    try:
+        async with wf_pool.acquire() as poll_conn:
+            controller = make_cancel_controller(deps, holder, backend=None)  # type: ignore[arg-type]
+            await controller.run_in_tx(poll_conn)
+
+        assert not ctx.cancellation_requested
+        assert entry.cancel_phase is CancelPhase.NONE
+        assert (await _node(wf_conn, wf_schema, job_id))["cancel_phase"] == 0
+    finally:
+        parked.cancel()
+        await asyncio.gather(parked, return_exceptions=True)
+
+
 async def test_vanilla_cancel_never_adopts_a_workflow_shaped_metadata_record(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
@@ -3695,7 +3786,11 @@ async def test_the_dispatch_declares_its_attempt_a_workflow_claim() -> None:
         active_jobs=registry,
         dispatcher_pool=object(),
         reload_gate=ReloadGate(),
-        settings=SimpleNamespace(schema_name="wf_schema", default_start_to_close=None),
+        settings=SimpleNamespace(
+            schema_name="wf_schema",
+            default_start_to_close=None,
+            dispatcher_command_timeout=5.0,
+        ),
         producer_stop_event=asyncio.Event(),
         shutdown_phase=ShutdownPhase.NONE,
     )

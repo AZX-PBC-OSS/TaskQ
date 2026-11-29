@@ -42,7 +42,7 @@ import signal
 import sys
 from datetime import timedelta
 from enum import IntEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
 
 import asyncpg
@@ -54,7 +54,7 @@ from taskq.backend._protocol import Backend, CancelPhase, JobId
 from taskq.backend._sql import (
     parse_rowcount,  # pyright: ignore[reportPrivateUsage]  # Why: parse_rowcount is the canonical command-tag parser; used identically in worker/cancel.py.
 )
-from taskq.backend._sql_fragments import ATTEMPT_REFUND_SQL
+from taskq.backend._sql_fragments import ATTEMPT_REFUND_SQL, WORKFLOW_NODE_ROW_SQL
 from taskq.constants import (
     require_schema,
 )
@@ -236,6 +236,10 @@ async def drain_local_queue_to_pending(
         # re-pend class as _SWEEP_1_SQL and the isolate template.
         f"lock_expires_at=NULL, assignment_routed=true, attempt = {ATTEMPT_REFUND_SQL} "
         f"WHERE locked_by_worker=$1 AND status='running' AND j.cancel_phase = 0 "
+        # The pre-column workflow cancel rides metadata alone. Keep that node
+        # running for the workflow estate's cancelled-claim recovery; vanilla
+        # rows with coincidental metadata remain on this generic hand-back.
+        f"AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase') "
         "AND NOT EXISTS ("
         f'    SELECT 1 FROM "{schema}".job_attempts a'
         "    WHERE a.job_id = j.id AND a.attempt = j.attempt"
@@ -260,8 +264,9 @@ async def drain_local_queue_to_pending(
     # a guard-blocked row stays running under its lease, which lapse
     # hands to Sweep 1, the same owner every other started attempt's
     # reclaim has.
-    # The cancel fence (``cancel_phase = 0``): a row carrying an operator
-    # cancel in flight must not re-enter the fleet through the drain: the
+    # The cancel fence (the column phase, plus a workflow node's metadata
+    # carrier): a row carrying an operator cancel in flight must not re-enter
+    # the fleet through the drain: the
     # same fence every other deferral/release arm carries (the snooze and
     # retry-after arms, mark_interrupted's release arm, sweep-1's
     # cancel-first case, the isolate template). Without it, a cancel
@@ -269,8 +274,9 @@ async def drain_local_queue_to_pending(
     # poll would be handed back to dispatch, and the row would execute
     # again under the next holder before any ladder terminalises it. The
     # fenced row stays here: running, owned by this worker, refund never
-    # applied; its lease expiry hands it to sweep-1's cancel arm, which
-    # terminalises it with the operator's audit intact.
+    # applied; its lease expiry hands it to the appropriate cancelled-claim
+    # recovery owner (Sweep 1 for vanilla rows, the workflow estate for nodes),
+    # which terminalises it with the operator's audit intact.
     # The exclusion clauses are only bound when there is something to
     # exclude: an empty registry (the common drained-worker case) keeps
     # the single-parameter statement shape the helper has always issued.
@@ -443,6 +449,99 @@ def _release_hold(
     return timedelta(seconds=max(0.0, remaining) + tail)
 
 
+class _ReleaseTally(NamedTuple):
+    """One RELEASING entry's disposition counts (exactly one is 1, or none)."""
+
+    released: int = 0
+    noop: int = 0
+    cancelled: int = 0
+
+
+def _phase_budget(
+    deps: "WorkerDeps", settings: "WorkerSettings", loop: asyncio.AbstractEventLoop
+) -> float:
+    """The seconds a per-claim phase may spend, from the shutdown's own start.
+
+    Derived from ``deps.shutdown_started_at``, never a phase-local instant, so
+    a caller that stamped the shutdown before entering the orchestrator is
+    honoured. The arithmetic matches :func:`_release_hold`'s: the watchdog
+    force-exits at ``termination_grace_period`` counted from the first signal,
+    and a phase that outlives it races that exit. Zero or negative is a real
+    answer (the budget is gone) — the phase then starts nothing new.
+    """
+    started_at = deps.shutdown_started_at
+    if started_at is None:
+        # Unreachable through orchestrate_shutdown (draining stamps it first);
+        # the defensive shape is the full budget.
+        return float(settings.termination_grace_period)
+    return max(0.0, settings.termination_grace_period - (loop.time() - started_at))
+
+
+async def _run_bounded[T](calls: dict[asyncio.Task[T], JobId], budget: float) -> dict[JobId, T]:
+    """Await one phase's per-entry tasks within the shutdown's remaining budget.
+
+    Bounded by one ``asyncio.wait`` over all the entries, not a per-entry
+    timeout: every claim's share of the remaining budget is concurrent, so one
+    stalled write cannot starve the rest and the phase cannot outlive the
+    clock the watchdog counts down. At the deadline the still-pending tasks are
+    cancelled and drained — each wraps its statement in
+    ``shield_with_retrieval``, so a started write finishes detached while the
+    phase returns — and their entries are absent from the result.
+
+    An external cancellation is delivered into the per-entry tasks (see the
+    comment below), so teardown never leaves one behind and an arm that absorbs
+    the cancel still completes its work.
+
+    A task that raised propagates, as the serial phase it replaces did.
+    """
+    if not calls:
+        return {}
+    if budget <= 0:
+        # The callers create these tasks but yield nowhere before calling us,
+        # so cancelling here prevents their first step: an exhausted shutdown
+        # clock must not launch a fresh shielded write that then outlives it.
+        for task in calls:
+            task.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
+        return {}
+    done: set[asyncio.Task[T]] = set()
+    try:
+        done, _ = await asyncio.wait(calls, timeout=budget)
+    except asyncio.CancelledError:
+        # Mirror the serial walk's cancellation semantics exactly: the serial
+        # phase awaited each entry's write inline, so a cancellation landed in
+        # THAT arm and the arm's own handler decided (the operator-record read
+        # retries and absorbs; the release's CancelledError arm returns and the
+        # walk continues). Deliver the cancel into the per-entry tasks and let
+        # them finish: an arm that absorbs it lets the phase complete, and one
+        # that ends cancelled re-raises, just as the serial await would have.
+        for task in calls:
+            task.cancel()
+        results = await asyncio.gather(*calls, return_exceptions=True)
+        if any(isinstance(result, asyncio.CancelledError) for result in results):
+            raise
+        # The orchestrator was cancelled and every arm absorbed it: the phase
+        # ran to completion anyway. An absorbed cancellation is an operational
+        # fact (a responder asking "why did the drain not stop?" needs it), so
+        # it is said out loud, never silently swallowed.
+        _log.warning(
+            "shutdown-phase-cancel-absorbed",
+            kind="shutdown_phase_cancel_absorbed",
+            entries=len(calls),
+            note="an external cancellation of the orchestrator was absorbed by "
+            "the per-entry arms; they finished their own writes and the phase "
+            "continued",
+        )
+        done = {task for task in calls if not task.cancelled()}
+    finally:
+        stragglers = {task for task in calls if not task.done()}
+        for task in stragglers:
+            task.cancel()
+        if stragglers:
+            await asyncio.gather(*stragglers, return_exceptions=True)
+    return {calls[task]: task.result() for task in done if not task.cancelled()}
+
+
 def _cancel_origin_counts(deps: "WorkerDeps") -> dict[str, int]:
     """Active-job cancel-origin tallies for the CANCELLING phase log."""
     counts: dict[str, int] = {"operator": 0, "shutdown": 0}
@@ -520,6 +619,39 @@ async def _shielded_workflow_cancel(
             error=str(exc),
         )
         return WorkflowCancelVerdict.FENCED
+
+
+async def _release_operator_verdict(
+    deps: "WorkerDeps",
+    backend: Backend,
+    worker_id: UUID,
+    active: "_ActiveJob",
+) -> bool:
+    """Write one operator-cancel verdict for a still-registered entry.
+
+    A workflow claim's terminal belongs to the workflow engine (its step
+    ledger, reservation release and completion wake-ups settle with the row).
+    A vanilla claim takes the generic fenced ``mark_cancelled`` — and so does
+    a claim the seam refuses as ``NOT_WORKFLOW``: the dispatch intercept enters
+    on ``metadata.flow_id`` alone, so a vanilla row may carry a user flow id
+    with no ``step_key``, and returning on that verdict would drop the
+    operator's cancel entirely.
+
+    Returns whether this call's write landed.
+    """
+    if active.workflow_claim:
+        verdict = await _shielded_workflow_cancel(deps, worker_id, active)
+        if verdict is WorkflowCancelVerdict.APPLIED:
+            return True
+        if verdict is not WorkflowCancelVerdict.NOT_WORKFLOW:
+            return False
+    return await _shielded_mark_cancelled(
+        backend,
+        active.job_id,
+        worker_id,
+        attempt=active.ctx.attempt,
+        claim_epoch=active.ctx.claim_epoch,
+    )
 
 
 async def orchestrate_shutdown(
@@ -637,6 +769,95 @@ async def orchestrate_shutdown(
         )
         deliveries_delivered = 0
         deliveries_refused = 0
+        force_budget = _phase_budget(deps, settings, loop)
+
+        async def _probe(active: "_ActiveJob") -> bool | None:
+            """One entry's row-side forcing half, run inside the phase budget.
+
+            ``shield_with_retrieval``, not plain ``asyncio.shield``: shutdown
+            races escalating cancellation, so a detached write here can be
+            double-cancelled and its outcome must be retrieved (see
+            ``taskq._shield``).
+
+            The escalation write doubles as the origin probe: it lands on a
+            column-carried phase-1 request or a genuine workflow node's legacy
+            metadata request. A shutdown-stamped entry whose probe
+            lands was racing an unobserved operator cancel (the heartbeat poll
+            had not seen the row yet); the row says who asked, so the entry
+            re-stamps operator and stays on the operator ladder (releasing
+            abandons it past the graces).
+
+            ``None`` means the row-side half could not answer at all (the
+            write failed, already warned): the caller's post-wait pass still
+            delivers the local cancel, but has no escalation verdict to judge.
+            """
+            try:
+                escalated = await shield_with_retrieval(
+                    backend.write_cancel_escalation(active.job_id, worker_id, phase=2)
+                )
+            except Exception as e:
+                _log.warning(
+                    "force-cancel-pg-write-failed",
+                    job_id=str(active.job_id),
+                    error=str(e),
+                )
+                # The local cancel is delivered even when the row-side write
+                # failed: skipping it let a cancellable actor run untouched
+                # into releasing and be released-with-hold while still alive,
+                # the exact overlap the hold exists to prevent. The escalation
+                # probe is the row-side half of forcing, deliver_first_cancel
+                # is the process-side half, and only both together advance the
+                # entry (the caller's post-wait pass owns the second half).
+                return None
+            if escalated and active.cancel_origin is CancelOrigin.SHUTDOWN:
+                # The probe can be the FIRST observer of the operator's
+                # request (the row's column or legacy metadata carrier was
+                # still live, so the poll's phase-1 arm never saw it). Deliver that
+                # observation WHOLE: the operator's record is stamped onto
+                # the attempt before the origin flip, so the body this arm
+                # cancels reads one coherent state and no later tick has to
+                # fill in a reason/principal for an attempt that is already
+                # unwinding. Why the function-level import: taskq.worker.cancel
+                # imports ShutdownPhase and the registry from here.
+                from taskq.worker.cancel import hydrate_operator_record
+
+                await hydrate_operator_record(deps, worker_id, active)
+                active.cancel_origin = CancelOrigin.OPERATOR
+                active.ctx._set_cancel_origin(CancelOrigin.OPERATOR)  # pyright: ignore[reportPrivateUsage]  # Why: the orchestrator is the designated shutdown-side writer of the context's origin stamp (per the field's contract).
+                # The probe is the first observer of this request: the row
+                # request was still live on either carrier, so the controller
+                # never polled it. Count the request the worker now acts on; no
+                # later tick can (the OPERATOR stamp closes the phase-1
+                # arm, the FORCED phase closes the fast-advance's
+                # ``local was NONE`` gate).
+                record_cancel_actored(active.ctx.actor)
+                _log.info(
+                    "force-cancel-escalation-observed-operator-cancel",
+                    kind="cancel_origin",
+                    job_id=str(active.job_id),
+                    worker_id=str(worker_id),
+                )
+            return escalated
+
+        # The row-side half of every entry runs concurrently under the one
+        # remaining-budget clock: a serial walk is unfair (one stalled write
+        # spends every later entry's share) and unbounded (N claims, N writes,
+        # no budget). A local FORCED stamp can describe an escalation whose
+        # heartbeat transaction rolled back, so those entries probe too: the
+        # write re-issues a live request on either carrier, while an already-durable phase-2 row
+        # simply returns False.
+        probes = {
+            asyncio.create_task(
+                _probe(active), name=f"shutdown-force-probe:{active.job_id}"
+            ): active.job_id
+            for active in deps.active_jobs.all()
+            if active.cancel_phase <= CancelPhase.FORCED
+        }
+        escalated_by_job = await _run_bounded(probes, force_budget)
+
+        # The process-side half of forcing for every entry the drain has not
+        # already taken over, run outside the budget clock: the local cancel
+        # must not be lost to an exhausted or timed-out PG write.
         for active in deps.active_jobs.all():
             # The abandon drain owns an entry already queued for abandonment:
             # its mark_abandoned write is the terminal verdict, and cancelling
@@ -644,110 +865,21 @@ async def orchestrate_shutdown(
             # still roll back.
             if active.cancel_phase >= CancelPhase.ABANDON_PENDING:
                 continue
-            # A local FORCED stamp can describe an escalation whose heartbeat
-            # transaction rolled back. Probe in that state too: the write
-            # re-issues a phase-1 row, while an already-durable phase-2 row
-            # simply returns False and is handled without a spurious warning.
-            if active.cancel_phase <= CancelPhase.FORCED:
-                try:
-                    # shield_with_retrieval, not plain asyncio.shield: shutdown
-                    # races escalating cancellation, so a detached write here can
-                    # be double-cancelled, its outcome must be retrieved (see
-                    # taskq._shield).
-                    #
-                    # The escalation write doubles as the origin probe: it lands
-                    # only when the row is at cancel_phase = 1, i.e. carrying an
-                    # operator's cancel request. A shutdown-stamped entry whose
-                    # probe lands was racing an unobserved operator cancel (the
-                    # heartbeat poll had not seen the row yet), the row says
-                    # who asked, so the entry re-stamps operator and stays on
-                    # the operator ladder (releasing abandons it past the
-                    # graces). A probe that misses on an operator-stamped entry
-                    # means the row moved under the ladder (already terminal or
-                    # reclaimed); that is logged, never silently discarded.
-                    escalated = await shield_with_retrieval(
-                        backend.write_cancel_escalation(active.job_id, worker_id, phase=2)
-                    )
-                except Exception as e:
-                    _log.warning(
-                        "force-cancel-pg-write-failed",
-                        job_id=str(active.job_id),
-                        error=str(e),
-                    )
-                    # The local cancel is delivered even when the row-side
-                    # write failed: skipping it let a cancellable actor run
-                    # untouched into releasing and be released-with-hold
-                    # while still alive: the exact overlap the hold exists
-                    # to prevent. The escalation probe is the row-side
-                    # half of forcing; deliver_first_cancel is the
-                    # process-side half, and only both together advance the
-                    # entry. The phase stamp mirrors the success path below
-                    # so the registry's local ladder stays truthful either
-                    # way.
-                    if active.cancel_phase < CancelPhase.ABANDON_PENDING:
-                        if deliver_first_cancel(active.task):
-                            deliveries_delivered += 1
-                        else:
-                            deliveries_refused += 1
-                            _log.debug(
-                                "force-cancel-delivery-refused",
-                                kind="cancel_delivery",
-                                job_id=str(active.job_id),
-                                worker_id=str(worker_id),
-                                cancel_phase=int(active.cancel_phase),
-                                deliveries_refused=deliveries_refused,
-                            )
-                        if active.cancel_phase < CancelPhase.FORCED:
-                            active.cancel_phase = CancelPhase.FORCED
-                    continue
-                # The await above is an interleaving point: the cancel
-                # controller's own tick can force this entry or queue it for
-                # abandonment while the probe is in flight. Both outcomes
-                # belong to the controller from here on.
-                if active.cancel_phase >= CancelPhase.ABANDON_PENDING:
-                    continue
-                if escalated and active.cancel_origin is CancelOrigin.SHUTDOWN:
-                    # The probe can be the FIRST observer of the operator's
-                    # request (the row still carried cancel_phase = 1, so the
-                    # poll's phase-1 arm never saw it). Deliver that
-                    # observation WHOLE: the operator's record is stamped onto
-                    # the attempt before the origin flip, so the body this arm
-                    # cancels reads one coherent state and no later tick has to
-                    # fill in a reason/principal for an attempt that is already
-                    # unwinding. Why the function-level import: taskq.worker.cancel
-                    # imports ShutdownPhase and the registry from here.
-                    from taskq.worker.cancel import hydrate_operator_record
-
-                    await hydrate_operator_record(deps, worker_id, active)
-                    active.cancel_origin = CancelOrigin.OPERATOR
-                    active.ctx._set_cancel_origin(CancelOrigin.OPERATOR)  # pyright: ignore[reportPrivateUsage]  # Why: the orchestrator is the designated shutdown-side writer of the context's origin stamp (per the field's contract).
-                    # The probe is the first observer of this request: the row
-                    # still carried cancel_phase = 1, so the controller never
-                    # polled it. Count the request the worker now acts on; no
-                    # later tick can (the OPERATOR stamp closes the phase-1
-                    # arm, the FORCED phase closes the fast-advance's
-                    # ``local was NONE`` gate).
-                    record_cancel_actored(active.ctx.actor)
-                    _log.info(
-                        "force-cancel-escalation-observed-operator-cancel",
-                        kind="cancel_origin",
-                        job_id=str(active.job_id),
-                        worker_id=str(worker_id),
-                    )
-                elif (
-                    not escalated
-                    and active.cancel_origin is CancelOrigin.OPERATOR
-                    and active.cancel_phase < CancelPhase.FORCED
-                ):
-                    # Not when the phase already reached forced during the
-                    # await: the controller's escalation won that race, and this
-                    # probe losing to it is not the vanished-bookkeeping shape
-                    # the warning exists for.
-                    _log.warning(
-                        "force-cancel-escalation-unmatched",
-                        job_id=str(active.job_id),
-                        worker_id=str(worker_id),
-                    )
+            escalated = escalated_by_job.get(active.job_id)
+            if (
+                escalated is False
+                and active.cancel_origin is CancelOrigin.OPERATOR
+                and active.cancel_phase < CancelPhase.FORCED
+            ):
+                # Not when the phase already reached forced while the probes
+                # ran: the controller's escalation won that race, and this
+                # probe losing to it is not the vanished-bookkeeping shape the
+                # warning exists for.
+                _log.warning(
+                    "force-cancel-escalation-unmatched",
+                    job_id=str(active.job_id),
+                    worker_id=str(worker_id),
+                )
             # The delivery is first-delivery-only, so a consumer already
             # unwinding its terminal write is left alone. The probe above is
             # still required for a locally-forced entry whose escalation
@@ -804,10 +936,10 @@ async def orchestrate_shutdown(
             active_jobs_count=deps.active_jobs.count(),
             elapsed_seconds=loop.time() - t0,
         )
-        released_count = 0
-        noop_count = 0
-        cancelled_count = 0
-        for active in deps.active_jobs.all():
+        release_budget = _phase_budget(deps, settings, loop)
+
+        async def _release(active: "_ActiveJob") -> "_ReleaseTally":
+            """One entry's RELEASING disposition, run inside the phase budget."""
             # An operator entry belongs to the cancel ladder, never to a
             # release: one shielded write carrying the operator's own
             # verdict. mark_cancelled, fenced to this worker's attempt
@@ -830,21 +962,9 @@ async def orchestrate_shutdown(
                 # wake-ups settle with the row); the attempt's own
                 # registration says which, so both arms are ONE shielded
                 # write with no decision I/O in the cancellable window.
-                if active.workflow_claim:
-                    if (
-                        await _shielded_workflow_cancel(deps, worker_id, active)
-                        is WorkflowCancelVerdict.APPLIED
-                    ):
-                        cancelled_count += 1
-                elif await _shielded_mark_cancelled(
-                    backend,
-                    active.job_id,
-                    worker_id,
-                    attempt=active.ctx.attempt,
-                    claim_epoch=active.ctx.claim_epoch,
-                ):
-                    cancelled_count += 1
-                continue
+                return _ReleaseTally(
+                    cancelled=int(await _release_operator_verdict(deps, backend, worker_id, active))
+                )
             _buf = deps.progress_buffers.get(active.job_id)
             _seq, _state = _terminal_seq_and_state(_buf)
             try:
@@ -860,7 +980,7 @@ async def orchestrate_shutdown(
                     )
                 )
             except asyncio.CancelledError:
-                continue
+                return _ReleaseTally()
             except Exception as exc:
                 # No retry, no disown. The row stays running and locked.
                 # Its recovery is the lease-expiry reclaim sweep. What
@@ -895,7 +1015,7 @@ async def orchestrate_shutdown(
                     job_id=str(active.job_id),
                     error=str(exc),
                 )
-                continue
+                return _ReleaseTally()
             if outcome == "noop":
                 # The fence declined: the row is no longer this worker's to
                 # release (its own consumer already terminalised it, or an
@@ -907,29 +1027,35 @@ async def orchestrate_shutdown(
                 # same verdict the consumer's unwind is racing, so only
                 # one fence lands. A row that moved to another owner
                 # no-ops the fence either way.
-                noop_count += 1
                 _log.debug(
                     "release-interrupted-noop",
                     job_id=str(active.job_id),
                     worker_id=str(worker_id),
                     cancel_origin=int(active.cancel_origin),
                 )
-                if active.workflow_claim:
-                    if (
-                        await _shielded_workflow_cancel(deps, worker_id, active)
-                        is WorkflowCancelVerdict.APPLIED
-                    ):
-                        cancelled_count += 1
-                elif await _shielded_mark_cancelled(
-                    backend,
-                    active.job_id,
-                    worker_id,
-                    attempt=active.ctx.attempt,
-                    claim_epoch=active.ctx.claim_epoch,
-                ):
-                    cancelled_count += 1
-            else:
-                released_count += 1
+                return _ReleaseTally(
+                    noop=1,
+                    cancelled=int(
+                        await _release_operator_verdict(deps, backend, worker_id, active)
+                    ),
+                )
+            return _ReleaseTally(released=1)
+
+        # One task per entry, settled concurrently inside the remaining
+        # shutdown budget: a stalled claim (up to ten dispatcher round trips on
+        # a workflow terminal) must not spend every later entry's share, and
+        # the whole phase must not outlive the budget the watchdog counts down.
+        release_calls = {
+            asyncio.create_task(
+                _release(active), name=f"shutdown-release:{active.job_id}"
+            ): active.job_id
+            for active in deps.active_jobs.all()
+        }
+        tallies = await _run_bounded(release_calls, release_budget)
+        released_count = sum(tally.released for tally in tallies.values())
+        noop_count = sum(tally.noop for tally in tallies.values())
+        cancelled_count = sum(tally.cancelled for tally in tallies.values())
+        unsettled_count = len(release_calls) - len(tallies)
         _log.info(
             "shutdown-phase",
             kind="shutdown_phase",
@@ -938,6 +1064,10 @@ async def orchestrate_shutdown(
             held_seconds=hold.total_seconds(),
             noop=noop_count,
             cancelled=cancelled_count,
+            # Entries whose write did not answer inside the remaining budget
+            # (the watchdog owns their residue). Surfaced so an exhausted
+            # phase never reads as a clean one.
+            unsettled=unsettled_count,
             elapsed_seconds=loop.time() - t0,
         )
 

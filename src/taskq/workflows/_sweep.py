@@ -687,7 +687,7 @@ async def reclaim_cancelled_claims(
     never through a generic job-row write.
 
     This arm is the owning half of a two-part contract: the generic reclaim
-    sweep (``taskq/backend/_sweeps.py``) excludes flow-linked rows from its
+    sweep (``taskq/backend/_sweeps.py``) excludes workflow node rows from its
     cancel leg precisely because a workflow node's terminal is not a plain
     job write. Both deadlines that leg covers are covered here — a lapsed
     lease, and a silent holder past its per-job heartbeat while the lease

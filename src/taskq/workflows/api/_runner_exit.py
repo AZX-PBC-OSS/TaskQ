@@ -228,7 +228,11 @@ async def _cancel_one_run(
     bounded_reason = bound_reason(reason or "cancel_workflow", 500)
     cancel_record = {
         WF_CANCEL_METADATA_KEY: {
-            WF_CANCEL_REASON_KEY: bounded_reason,
+            # The operator's own reason, ``None`` when none was given: the
+            # record must agree with ``admin_audit.reason`` and with the
+            # documented ``ctx.cancel_reason`` contract (no reason = no
+            # reason), while ``error_message`` keeps its non-null default.
+            WF_CANCEL_REASON_KEY: bound_reason(reason, 500),
             WF_CANCEL_PRINCIPAL_KEY: principal_subject(principal),
         }
     }

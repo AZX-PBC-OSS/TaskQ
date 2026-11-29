@@ -289,6 +289,13 @@ An interruption by shutdown spends the interrupted attempt: the claim's incremen
 
 This is distinct from a `TimeoutError` or unhandled exception, both of which go through the normal retry decision logic (`decide_after_failure`) and may reschedule the job if budget remains.
 
+### If the worker dies mid-cancel
+
+A worker that dies during the cancellation protocol leaves the row `running` with the cancel columns set. Two crash recoveries pick it up, and which one owns the row depends on what the row is:
+
+- **Vanilla jobs** — Sweep 1 (`reclaim_expired_locks`, leader) and the worker's own `isolate_self` settle them, the cancel leg first: the row lands `cancelled` keeping its `cancel_phase`/`cancel_requested_at` as the audit trail. Both wait out a flat extra 60 s on top of `cancellation_grace_period + cleanup_grace_period`, so a merely-slow cancellation is not mistaken for a crash.
+- **Workflow nodes** — excluded from both of those legs. A node's terminal belongs to the workflow engine (its `wf_step_ledger` row, its reservation, its completion wake-ups), so the owning recovery is the leader's `wf_cancelled_claims` arm, which settles the node through the same fenced operator-cancel door the cancel ladder uses once the request has outlived `lock_lease + cancellation_grace_period + cleanup_grace_period + 60 s`. It is leader-gated and only runs on a workflow-capable worker; see [architecture.md](../architecture.md#crash-reclaim-interaction).
+
 ---
 
 ## 10. Observability

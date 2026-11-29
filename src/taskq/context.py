@@ -135,7 +135,7 @@ class JobContext[P: BaseModel]:
         Read it alongside :attr:`cancellation_requested` when the two
         answers differ in what the actor should do: on a shutdown
         (:attr:`CancelOrigin.SHUTDOWN`) the attempt is released back to the
-        fleet with its budget refunded, so an actor that can checkpoint
+        fleet without a failed outcome (the spent claim increment stands), so an actor that can checkpoint
         should prefer to stash progress and raise rather than return a
         partial result; on an operator cancel
         (:attr:`CancelOrigin.OPERATOR`) the job terminalises, so returning

@@ -141,6 +141,7 @@ async def _run_claimed(runner: FlowRunner, row: dict[str, Any]) -> str:
         row,
         attempt=int(row["attempt"]),
         claim_epoch=int(row["claim_epoch"]),
+        cancel_state=None,
     )
 
 
@@ -965,6 +966,7 @@ async def test_a_cancelled_loop_deferral_echoes_cancelled_through_the_claim_tail
         None,
         claim_epoch=int(epoch),
         ledger_claimed_at=claim.claimed_at,
+        cancel_state=None,
     )
 
     row = await module_pg_pool.fetchrow(

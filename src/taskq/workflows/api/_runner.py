@@ -1477,7 +1477,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         attempt: int,
         claim_epoch: int,
         run_priority: int | None = None,
-        cancel_state: CancelCarrier | None = None,
+        cancel_state: CancelCarrier | None,
     ) -> str:
         """the WORKER-HOSTED EXECUTION DOOR (the execution verdict's gap-1
         fix): *row* is a node the FLEET's queue-routed dispatch already
@@ -1567,7 +1567,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         claim_epoch: int,
         run_priority: int | None = None,
         ledger_claimed_at: Any = None,
-        cancel_state: CancelCarrier | None = None,
+        cancel_state: CancelCarrier | None,
     ) -> str:
         """The shared execution tail, from the ledger claim to the
         terminal: the in-process driver (:meth:`_run_node`) and the
@@ -1660,7 +1660,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         claim_epoch: int,
         run_priority: int | None = None,
         ledger_claimed_at: Any = None,
-        cancel_state: CancelCarrier | None = None,
+        cancel_state: CancelCarrier | None,
     ) -> str:
         """The claim tail's body — :meth:`_execute_claimed` wraps THIS
         call in the step span; the semantics, the fences and the
@@ -1740,6 +1740,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     flow_id,
                     row,
                     node,
+                    attempt=attempt,
                     claim_epoch=claim_epoch,
                     ledger_id=ledger_id,
                     ledger_claimed_at=ledger_claimed_at,
@@ -3397,6 +3398,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         row: dict[str, Any],
         node: Any,
         *,
+        attempt: int,
         claim_epoch: int = 0,
         ledger_id: JobId | None = None,
         ledger_claimed_at: Any = None,
@@ -3406,7 +3408,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         (collect | maybe) receive the typed skip item — a skip is not an
         attempt (zero ledger rows for the skipped DOWNSTREAM nodes). The
         terminal keys the EXACT claim identity (the claim's own row id +
-        instant) — never a four-expression fallback."""
+        instant) — never a four-expression fallback.
+
+        *attempt* is the claim's own attempt, threaded from the claim tail
+        that granted it. It is NEVER re-derived from *row*: the fleet door's
+        read model carries no ``attempt`` key at all (the claim's CAS returned
+        it), and the dev door's row is the pre-claim read — so a re-derivation
+        was both a ``KeyError`` on one door and an off-by-one on the other."""
         async with self.pool.acquire() as conn:
             await fan_in_skip(
                 conn,
@@ -3423,7 +3431,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             job_id=JobId(row["id"]),
             step_key=row["step_key"],
             worker_id=self._worker_id,
-            attempt=int(row["attempt"]) + 1,
+            attempt=attempt,
             claim_epoch=claim_epoch,
             outcome="succeeded",
             result=dict(SKIPPED_RESULT),

@@ -7,6 +7,7 @@ the explicit public surface of this module within the backend package.
 
 from datetime import timedelta
 
+from taskq.backend._sql_fragments import WORKFLOW_NODE_ROW_SQL
 from taskq.constants import (
     WF_CANCEL_METADATA_KEY,
     WF_CANCEL_PRINCIPAL_KEY,
@@ -132,12 +133,28 @@ metadata->'__wf_cancel__'->>'__wf_cancel_principal__' AS cancel_principal""".rep
     .replace("__wf_cancel_principal__", WF_CANCEL_PRINCIPAL_KEY)
 )
 
+#: The pre-column workflow cancel carrier. A vanilla row's coincidental
+#: metadata must not start the operator ladder, so the legacy leg always names
+#: the canonical workflow-node predicate as well as the mark.
+_LEGACY_WORKFLOW_CANCEL_SQL = (
+    f"({WORKFLOW_NODE_ROW_SQL} AND metadata ? 'cancel_phase' AND cancel_phase = 0)"
+)
+
 POLL_CANCEL_FLAGS_SQL = """\
-SELECT id, cancel_phase, __cancel_record_columns__
+SELECT id,
+       CASE WHEN __legacy_workflow_cancel__ THEN 1 ELSE cancel_phase END AS cancel_phase,
+       __cancel_record_columns__
 FROM "{schema}".jobs
 WHERE locked_by_worker = $1
-  AND cancel_requested_at IS NOT NULL
-  AND status = 'running'""".replace("__cancel_record_columns__", _CANCEL_RECORD_COLUMNS)
+  AND (cancel_requested_at IS NOT NULL OR __legacy_workflow_cancel__)
+  AND status = 'running'""".replace("__cancel_record_columns__", _CANCEL_RECORD_COLUMNS).replace(
+    "__legacy_workflow_cancel__", _LEGACY_WORKFLOW_CANCEL_SQL
+)
+# The selected phase is the effective request phase: a genuine workflow node
+# carrying only the pre-column metadata mark reads COOPERATIVE, and the forced
+# escalation below adopts it into the first-class columns. Vanilla rows with
+# coincidental metadata never match the legacy leg.
+#
 # The two metadata columns are the operator's workflow-run cancel record
 # (taskq.constants.WF_CANCEL_METADATA_KEY): the workflow engine bounds and
 # redacts the strings before it stores them, and this poll is how they reach
@@ -162,8 +179,14 @@ WHERE id = $1
 
 CANCEL_ESCALATION_SQL = """\
 UPDATE "{schema}".jobs
-SET cancel_phase = 2
-WHERE id = $1 AND status = 'running' AND locked_by_worker = $2 AND cancel_phase = 1"""
+SET cancel_phase = 2,
+    -- Adopt the pre-column carrier into the current request shape when the
+    -- forced write lands, so later polls and recovery reads see one record.
+    cancel_requested_at = COALESCE(cancel_requested_at, clock_timestamp())
+WHERE id = $1 AND status = 'running' AND locked_by_worker = $2
+  AND (cancel_phase = 1 OR __legacy_workflow_cancel__)""".replace(
+    "__legacy_workflow_cancel__", _LEGACY_WORKFLOW_CANCEL_SQL
+)
 # Shared between PostgresBackend and the cancel-poll hook factory
 # (taskq.worker.cancel), the hook uses a bare conn.execute on the heartbeat
 # connection that already holds an open transaction.  Keeping the SQL in a

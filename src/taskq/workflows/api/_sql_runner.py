@@ -554,7 +554,7 @@ WITH targets AS (
         -- THE COOPERATIVE ROW'S REAL CANCEL REQUEST: a still-running node
         -- asks THE WAY THE WORKER'S CANCEL POLL ASKS — the row's own
         -- cancel_phase / cancel_requested_at columns (the predicate
-        -- CANCEL_EDIT_BY_WORKER_SQL reads) — so the holding worker's ladder
+        -- POLL_CANCEL_FLAGS_SQL reads) — so the holding worker's ladder
         -- observes it on its next tick even when the NOTIFY is lost. A
         -- row this statement terminalises needs neither column: it is
         -- already settled.

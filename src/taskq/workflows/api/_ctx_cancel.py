@@ -32,7 +32,7 @@ from typing import Protocol, runtime_checkable
 
 from taskq.context import CancelOrigin
 
-__all__ = ["CancelCarrier", "CancelHost", "CancelOps", "CancelState"]
+__all__ = ["BodyTaskCarrier", "CancelCarrier", "CancelOps", "CancelState"]
 
 
 class CancelCarrier(Protocol):
@@ -154,6 +154,24 @@ class CancelHost(Protocol):
     _cancel: CancelCarrier
 
 
+def _require_origin(carrier: CancelCarrier) -> CancelOrigin:
+    """The carrier's origin, refusing the impossible "cancelled, by nobody".
+
+    ``cancel_event`` is public and mutable so step bodies can compose on it, so
+    a raw ``set()`` can bypass every designated writer. A set event beside
+    ``CancelOrigin.NONE`` is a state no cancel path produces; reporting it as
+    an origin would let a body unwind on a signal nobody owns. Fail loudly.
+    """
+    origin = carrier.cancel_origin
+    if origin is CancelOrigin.NONE and carrier.cancel_event.is_set():
+        raise RuntimeError(
+            "cancel_event was set without an origin: only the designated writers "
+            "(CancelState.request_cancel, the worker's cancel controller, the shutdown "
+            "orchestration) may signal cancellation"
+        )
+    return origin
+
+
 class CancelOps(CancelHost):
     """The context's cancellation mixin — the live cancel state a body
     observes."""
@@ -167,7 +185,17 @@ class CancelOps(CancelHost):
     @property
     def cancel_event(self) -> asyncio.Event:
         """The live cancellation event, set the moment a shutdown, an
-        isolate or an operator cancel reaches this attempt."""
+        isolate or an operator cancel reaches this attempt.
+
+        Read-only by contract: await it (``await ctx.cancel_event.wait()``,
+        or hand it to ``asyncio.wait``/``TaskGroup``) but never set it. The
+        writers are the designated owners — the worker's cancel controller and
+        shutdown orchestration on the fleet path, ``CancelState.request_cancel``
+        on the direct door — and they stamp the origin before the event. A
+        body-set event bypasses them and leaves the attempt cancelled by
+        nobody, which :attr:`cancel_origin` and :meth:`wait_cancelled` refuse
+        with ``RuntimeError`` rather than reporting as a real cancel.
+        """
         return self._cancel.cancel_event
 
     @property
@@ -180,24 +208,49 @@ class CancelOps(CancelHost):
     def cancel_origin(self) -> CancelOrigin:
         """Who asked for the cancellation — the LIVE origin, so a body
         re-reading it after a transition (``NONE → SHUTDOWN → OPERATOR``)
-        sees the current asker, not the one from construction time."""
-        return self._cancel.cancel_origin
+        sees the current asker, not the one from construction time.
+
+        Raises ``RuntimeError`` when the event is set while the origin is
+        still ``CancelOrigin.NONE``: a signalled attempt always has an owner.
+        """
+        return _require_origin(self._cancel)
 
     @property
     def cancel_reason(self) -> str | None:
         """The operator's stated reason, ``None`` when no operator cancel
-        metadata is present."""
+        metadata is present.
+
+        UNTRUSTED INPUT: operator-supplied free text from outside this
+        system. The fleet's durable record is shape-bounded only (control
+        characters escaped, length capped — see :func:`taskq.audit.bound_reason`).
+        A direct-door ``CancelState`` carries its embedder's values as supplied,
+        so that caller owns the equivalent bounds. Neither path output-encodes:
+        a consumer rendering into a terminal, a log line or HTML owns escaping.
+        """
         return self._cancel.cancel_reason
 
     @property
     def cancel_principal(self) -> str | None:
         """Who asked for the operator cancel, ``None`` when no operator
-        cancel metadata is present."""
+        cancel metadata is present.
+
+        UNTRUSTED INPUT like :attr:`cancel_reason`: shape-bounded on the
+        fleet, embedder-bounded on the direct door, never output-encoded —
+        escape it for the sink that displays it.
+        """
         return self._cancel.cancel_principal
 
     async def wait_cancelled(self) -> CancelOrigin:
         """Suspend until this attempt is cancelled, then return the origin
-        that cancelled it (read at WAKE time, so a shutdown escalated to
-        an operator cancel while the body waited reports ``OPERATOR``)."""
+        that cancelled it (read at WAKE time, so a later operator cancel
+        replacing an earlier shutdown signal reports ``OPERATOR``).
+
+        The wakes are synchronous with the signal: every writer stamps the
+        origin and then sets the event in the same step, so a body parked here
+        is woken by the transition itself, never by a later escalation while it
+        is still sleeping. Raises ``RuntimeError`` for the impossible
+        ``cancel_event`` set with ``CancelOrigin.NONE`` (see
+        :attr:`cancel_origin`).
+        """
         await self._cancel.cancel_event.wait()
-        return self._cancel.cancel_origin
+        return _require_origin(self._cancel)

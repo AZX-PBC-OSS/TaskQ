@@ -34,6 +34,7 @@ from taskq.backend._sql_fragments import (
     LEASE_CLEAR_SQL,
     MIN_DEFERRAL_INTERVAL_SQL,
     PROGRESS_MERGE_SQL,
+    WORKFLOW_NODE_ROW_SQL,
 )
 from taskq.constants import (
     BUDGET_EXHAUSTED_MESSAGE,
@@ -947,6 +948,14 @@ snoozed AS (
       -- conjunct is trivially true and the deferral semantics are
       -- unchanged.
       AND j.cancel_phase = 0
+      -- The workflow NODE's pre-column cancel carrier: a node cancelled by
+      -- the rolling deploy's metadata shape (metadata.cancel_phase, column
+      -- still 0) is the workflow engine's to terminalise. Matching this arm's
+      -- resets would launder the operator's request and strand the node
+      -- outside both recovery owners; the noop routes it to the
+      -- workflow-aware terminal instead. Vanilla rows (no flow link / no
+      -- step_key) and uncancelled nodes match exactly as before.
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       -- The reschedule point is the ONLY admission condition: a deferral
       -- that never ran spends nothing, so nothing but the job's own
       -- deadline can refuse it.
@@ -972,6 +981,11 @@ deadline_cancelled AS (
     -- survive untouched as the audit trail, the doctrine every
     -- terminal cancel path carries. The lease-clear trio matches the
     -- deadline arm below: the row's claim is released either way.
+    -- A workflow NODE is excluded outright: its cancelled terminal owns the
+    -- step ledger, the reservation release and the completion wake-ups, so a
+    -- generic status='cancelled' here would settle the row around them. The
+    -- noop hands it to the workflow-aware terminal instead; vanilla rows
+    -- (no flow link / no step_key) are unaffected.
     UPDATE "{s}".jobs j
     SET status = 'cancelled',
         -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
@@ -984,6 +998,8 @@ deadline_cancelled AS (
     WHERE j.id = (SELECT job_id FROM params)
       {JOB_FENCE_SQL}
       AND j.cancel_phase != 0
+      -- The workflow-node cancellation above: see this arm's comment.
+      AND NOT {WORKFLOW_NODE_ROW_SQL}
       AND j.schedule_to_close IS NOT NULL
       AND clock_timestamp() + (SELECT effective_delay FROM params) > j.schedule_to_close
       AND NOT EXISTS (SELECT 1 FROM snoozed)
@@ -1015,6 +1031,7 @@ deadline_failed AS (
       -- conjuncts are no-ops given the arm order, kept as
       -- defence-in-depth against direct-SQL shapes.
       AND j.cancel_phase = 0
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND NOT EXISTS (SELECT 1 FROM deadline_cancelled)
       AND j.schedule_to_close IS NOT NULL
       AND clock_timestamp() + (SELECT effective_delay FROM params) > j.schedule_to_close
@@ -1621,6 +1638,12 @@ released AS (
     WHERE j.id = (SELECT job_id FROM params)
       {JOB_FENCE_SQL}
       AND j.cancel_phase = 0
+      -- A workflow node's cancel channel is the workflow engine's: a node
+      -- cancelled through the rolling deploy's metadata-only shape must not be
+      -- released out from under its operator (the resets above would launder
+      -- the request and the rescue is the engine's cancelled terminal, not a
+      -- re-pend). Vanilla rows and uncancelled nodes match as before.
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND (j.schedule_to_close IS NULL
            OR clock_timestamp() + (SELECT effective_hold FROM params) <= j.schedule_to_close)
     RETURNING j.*, 'released'::text AS outcome_branch, clock_timestamp() AS now_ts
@@ -1639,6 +1662,7 @@ deadline_failed AS (
     WHERE j.id = (SELECT job_id FROM params)
       {JOB_FENCE_SQL}
       AND j.cancel_phase = 0
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND j.schedule_to_close IS NOT NULL
       AND clock_timestamp() + (SELECT effective_hold FROM params) > j.schedule_to_close
       AND NOT EXISTS (SELECT 1 FROM released)

@@ -158,6 +158,7 @@ async def _run(runners: dict[str, FlowRunner], row: dict[str, Any]) -> str:
         row,
         attempt=int(row["attempt"]),
         claim_epoch=int(row["claim_epoch"]),
+        cancel_state=None,
     )
 
 

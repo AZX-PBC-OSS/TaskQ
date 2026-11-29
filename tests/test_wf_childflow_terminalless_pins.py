@@ -211,6 +211,7 @@ async def _run_claimed_step(
         claimed,
         attempt=int(claimed["attempt"]),
         claim_epoch=int(claimed["claim_epoch"]),
+        cancel_state=None,
     )
     return claimed, outcome
 

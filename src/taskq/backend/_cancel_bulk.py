@@ -62,8 +62,8 @@ timeout is the enforcement, with one batched ``unnest`` INSERT per
 event kind, never one round trip per row.
 
 NOTIFY is sent by the caller (``PostgresBackend.cancel_where``) after the
-drain completes, because the ``taskq.cancel.notify_sent`` counter lives
-in ``postgres.py``.
+drain completes; the ``taskq.cancel.notify_sent`` counter it bumps lives in
+``backend/_cancel_notify.py`` (:func:`record_cancel_notify_sent`).
 """
 
 import asyncio
@@ -75,6 +75,7 @@ from uuid import UUID
 
 import asyncpg
 
+from taskq._json import sanitize_nul_str, sanitize_surrogates
 from taskq.backend._filter_sql import build_filter_conditions
 from taskq.backend._protocol import BulkCancelResult, ConnLike, JobFilter
 from taskq.backend._records import jsonb_param
@@ -319,6 +320,11 @@ async def _cancel_where(
     # (docs/architecture.md §Identifier validation), construction-time
     # validation alone is single-point.
     require_schema(schema)
+    # The reason's shape law, the same one every cancel surface applies: a lone
+    # surrogate is escaped to its visible form before the jsonb bind (see
+    # ``sanitize_surrogates``). ``backslashreplace`` is the identity for every
+    # encodable string, so no ordinary reason's bytes move; without it the bind
+    # refuses the whole bulk cancel.
     # LIMIT 0 is a legal rowless query that would otherwise stall the
     # drain forever (an empty window never falls below it); a zero
     # statement_timeout disables the batch's safety net outright.
@@ -483,7 +489,9 @@ async def _cancel_where(
     """
 
     event_batch_sql = INSERT_EVENTS_DETAIL_BATCH_SQL.format(schema=schema)
-    cr_detail = jsonb_param({"reason": reason} if reason is not None else {})
+    cr_detail = jsonb_param(
+        {"reason": sanitize_nul_str(sanitize_surrogates(reason))} if reason is not None else {}
+    )
 
     cancelled_ids: list[UUID] = []
     cancel_requested_ids: list[UUID] = []

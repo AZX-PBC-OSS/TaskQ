@@ -912,6 +912,7 @@ async def test_expiry_in_loop_escalation_leg_still_delivers(
         },
         attempt=int(job["attempt"]),
         claim_epoch=int(job["claim_epoch"]),
+        cancel_state=None,
     )
     assert outcome == "succeeded", outcome
 

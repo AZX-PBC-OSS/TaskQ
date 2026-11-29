@@ -528,6 +528,7 @@ async def test_a_terminal_effect_handler_receives_the_worker_resolved_deps(
                 claimed,
                 attempt=int(claimed["attempt"]),
                 claim_epoch=int(claimed["claim_epoch"]),
+                cancel_state=None,
             )
 
         assert await _execute("source") == "succeeded"

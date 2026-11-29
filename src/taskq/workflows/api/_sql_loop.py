@@ -345,7 +345,7 @@ WITH loops AS (
       -- operator's cancel owns it, and the cancelled-claims arm settles it
       -- through the engine's own cancelled terminal once the cancel
       -- protocol's grace ladder has elapsed (a cancelled run's claimed
-      -- nodes always carry cancel_phase != 0, so that arm sees them).
+      -- nodes carry the mark on either carrier, so that arm sees them).
       -- IS DISTINCT FROM keeps a rootless loop row (a LEFT JOIN NULL)
       -- inside this arm: the wall still fires for it.
       AND root.status IS DISTINCT FROM 'cancelled'
@@ -413,15 +413,11 @@ ORDER BY id
 #: The index-driven plan's assert target (the ≤ 5 ms-class band — the
 #: gate class): the arm's plan must walk the budget predicate from an
 #: index, never a seq scan of the jobs table (the EXPLAIN pin's subject).
-LOOP_BUDGET_EXPLAIN_SQL = """\
-EXPLAIN (FORMAT JSON)
-SELECT j.id FROM {schema}.jobs j
-WHERE j.metadata @> '{{"kind": "loop"}}'::jsonb
-  AND j.status = 'running'
-  AND NOT j.budget_paused
-  AND j.budget_deadline IS NOT NULL
-  AND j.budget_deadline <= clock_timestamp()
-"""
+#: Derived FROM the production statement itself, never restated: a
+#: hand-copied predicate drifts (this constant once lacked the cancelled-run
+#: exclusion the sweep had gained), and the plan being audited has to be the
+#: plan that ships.
+LOOP_BUDGET_EXPLAIN_SQL = "EXPLAIN (FORMAT JSON) " + LOOP_BUDGET_SWEEP_SQL
 
 #: The named states' vocabulary (the loop's error + events face — a
 #: defined ledger record, never a silent stop).

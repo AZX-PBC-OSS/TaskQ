@@ -71,7 +71,7 @@ from typing import TYPE_CHECKING, Any, cast
 import structlog
 from opentelemetry.metrics import Counter
 
-from taskq._json import dumps_jsonb_str
+from taskq._json import dumps_jsonb_str, sanitize_surrogates
 from taskq.backend._protocol import ConnLike
 from taskq.obs import get_meter
 from taskq.obs._redact_exc import mask_credentials
@@ -160,8 +160,15 @@ def _bound_subject(subject: str) -> str:
     """Pin a resolved subject to the audit column's shape: no control
     characters, bounded length. Truncation is the honest bound -- the row
     records what arrived, capped; the alternative (rejecting) would let a
-    broken auth dependency take down every admin mutation."""
-    escaped = subject.translate(_SUBJECT_CONTROL_ESCAPES)
+    broken auth dependency take down every admin mutation.
+
+    Lone surrogates are escaped first (``\\udcff``, exactly what
+    ``os.fsdecode`` of a non-UTF-8 byte yields): they are legal ``str`` that no
+    UTF-8 encoder accepts, so an unescaped one makes the text bind (and every
+    same-transaction audit insert) unencodable. Escaping at this leaf gives
+    every writer seat the sanitisation, and the length cap applies to the
+    final escaped text."""
+    escaped = sanitize_surrogates(subject).translate(_SUBJECT_CONTROL_ESCAPES)
     return escaped[:SUBJECT_MAX_LENGTH]
 
 
@@ -200,7 +207,10 @@ def bound_reason(reason: str | None, limit: int = REASON_MAX_LENGTH) -> str | No
     shim, the backend-mediated safe path — inherits the one law."""
     if reason is None:
         return None
-    escaped = reason.translate(_SUBJECT_CONTROL_ESCAPES)
+    # Lone surrogates first (see :func:`_bound_subject`): the escaped form is
+    # what the text bind and the jsonb record can both carry, and it is what
+    # the length cap then bounds.
+    escaped = sanitize_surrogates(reason).translate(_SUBJECT_CONTROL_ESCAPES)
     if len(escaped) <= limit:
         return escaped
     remaining = len(escaped) - limit

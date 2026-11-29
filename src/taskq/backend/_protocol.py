@@ -2405,7 +2405,17 @@ class Backend(Protocol):
         self,
         job_id: JobId,
         reason: str | None,
-    ) -> bool: ...
+    ) -> bool:
+        """Request cancellation of one job, recording *reason* on its
+        ``cancel_request`` event.
+
+        *reason* is free-form operator text and may be any ``str`` the caller
+        holds: a lone surrogate (what ``os.fsdecode`` yields for a non-UTF-8
+        argv byte) or a NUL is stored in its visible backslash-escaped form,
+        which is the identity for every other string. No reason shape may abort
+        the request before it is written.
+        """
+        ...
 
     async def cancel_where(
         self,
@@ -2416,6 +2426,10 @@ class Backend(Protocol):
 
         Pending/scheduled jobs → terminal 'cancelled'.
         Running jobs → cancel_phase=1 (cooperative cancel + NOTIFY).
+
+        *reason* is free-form operator text under the same shape law as
+        :meth:`write_cancel_request`: any ``str`` is accepted, with lone
+        surrogates stored in their visible escaped form.
 
         The filter's ``limit``, ``cursor``, and ``order_by`` fields are
         ignored, this is a bulk write, not a paginated read. The write is

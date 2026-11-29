@@ -533,10 +533,13 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     "LOOP_EXHAUST_BATCH_SQL": (
         "$1::uuid[]",
         "the budget sweep's set-based exhaust (the DRIVER keeps the keyed "
-        "LOOP_EXHAUST_SQL); its write set is the loop rows the LIMIT-ed "
-        "LOOP_BUDGET_SWEEP_SQL window locked in the same transaction, "
-        "bound as parallel arrays (the sweep_join_rederive fire arm's "
-        "shape), identity-fenced per row",
+        "LOOP_EXHAUST_SQL); its write set is bounded by the caller's own "
+        "parallel arrays, at most batch_size (100) ids handed over from a "
+        "LOOP_BUDGET_SWEEP_SQL read that deliberately takes NO row lock "
+        "(no FOR UPDATE / SKIP LOCKED: a stale candidate loses the "
+        "batch's root_state root lock and the per-row worker/attempt/"
+        "claim_epoch CAS instead of serializing the sweep), identity-"
+        "fenced per row",
     ),
     "_FLUSH_UPDATE_SQL": (
         "FROM unnest($1::uuid[]",

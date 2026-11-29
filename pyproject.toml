@@ -954,10 +954,28 @@ paths = [
     #   uv run pytest --gremlins --gremlin-executor=subprocess \
     #       tests/test_wf_finalize_pins.py tests/test_wf_sweep_pins.py \
     #       tests/test_workflows_ledger_pins.py \
+    #       tests/test_wf_cancel_review_pins.py tests/test_wf_cancel_origin_fleet.py \
+    #       tests/test_wf_cancel_park_races.py \
     #       --gremlin-report=console,json
     "src/taskq/workflows/engine.py",
     "src/taskq/workflows/_sweep.py",
     "src/taskq/workflows/_sql.py",
+    # The operator-cancel guards' own surfaces: the read-side NONE/origin
+    # refuse (workflows/api/_ctx_cancel.py), the claimed-claim terminal and
+    # its nested-claim fence (workflows/_worker_execution.py), the seam's
+    # three-value verdict and pool bound (worker/_wf_seam.py), and the loop
+    # budget sweep's cancelled-run exclusion (workflows/api/_sql_loop.py).
+    # Their killers are the cancel pins; run them with this surface:
+    #
+    #   uv run pytest --gremlins --gremlin-executor=subprocess \
+    #       tests/test_wf_cancel_review_pins.py tests/test_wf_step_cancel_surface.py \
+    #       tests/test_wf_operator_cancel_channel.py tests/test_worker_execution_seam.py \
+    #       tests/test_wf_progress_emission.py tests/test_wf_p5_cancellation_effects.py \
+    #       --gremlin-report=console,json
+    "src/taskq/workflows/api/_ctx_cancel.py",
+    "src/taskq/workflows/_worker_execution.py",
+    "src/taskq/worker/_wf_seam.py",
+    "src/taskq/workflows/api/_sql_loop.py",
     # 5. The phase-2 guard statements' surfaces: the fail-closed cascade's
     #    block/peers/flow
     #    arms + the absorbed decrement's policy filter + the fan-in cap's
@@ -972,6 +990,7 @@ paths = [
     #       tests/test_wf_propagation_pins.py tests/test_wf_status_pins.py \
     #       tests/test_wf_sweep_pins.py tests/test_wf_pruner_pins.py \
     #       tests/test_wf_pre_workflow_tolerance_pins.py \
+    #       tests/test_wf_cancel_review_pins.py \
     #       --gremlin-report=console,json
     "src/taskq/workflows/_sql_finalize.py",
     "src/taskq/workflows/_sql_sweep.py",

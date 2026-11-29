@@ -921,6 +921,7 @@ def _assert_operator_tuple(observed: dict[str, Any], *, reason: str, principal: 
 # ── scenario 1: shutdown parity across all five body kinds ───────────────
 
 
+@pytest.mark.load_sensitive  # Why: asserts a wall-clock <= 1.0s observation bound; CI runs the load_sensitive lane serially.
 async def test_sigterm_releases_every_body_kind_and_the_reclaim_resumes(
     module_pg_schema: ModulePgSchema,
     wf_conn: asyncpg.Connection,
@@ -1070,6 +1071,7 @@ async def _wait_for_rows_terminal(
     raise AssertionError(f"rows never became terminal: {pending}")
 
 
+@pytest.mark.load_sensitive  # Why: asserts a wall-clock <= 1.0s observation bound; CI runs the load_sensitive lane serially.
 async def test_operator_cancel_terminalises_every_body_kind(
     module_pg_schema: ModulePgSchema,
     wf_conn: asyncpg.Connection,
@@ -1159,6 +1161,7 @@ async def test_operator_cancel_terminalises_every_body_kind(
 # ── scenario 3: the two channels are distinguishable on one body ─────────
 
 
+@pytest.mark.load_sensitive  # Why: asserts a wall-clock <= 1.0s observation bound; CI runs the load_sensitive lane serially.
 async def test_a_shared_body_records_distinguishable_origin_tuples(
     module_pg_schema: ModulePgSchema,
     wf_conn: asyncpg.Connection,
@@ -1368,6 +1371,7 @@ async def _wait_for_parked_row(
     raise AssertionError(f"the source never took the EmitBackpressure park: {rows}")
 
 
+@pytest.mark.load_sensitive  # Why: asserts a wall-clock <= 1.0s observation bound; CI runs the load_sensitive lane serially.
 async def test_a_parked_or_running_backpressured_chain_source_is_cancelled(
     module_pg_schema: ModulePgSchema,
     wf_conn: asyncpg.Connection,

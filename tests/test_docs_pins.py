@@ -1158,3 +1158,51 @@ def test_wf_cancel_api_reference_documents_the_surface_and_the_reexport() -> Non
         "direct injection must not be presented as the fleet's durable cancel "
         "or shutdown disposition: it only signals the bodies"
     )
+
+
+def test_wf_cancelled_claims_ownership_is_documented_everywhere_it_bites() -> None:
+    """The cancelled-workflow-claim recovery owner's contract is stated in
+    every doc a crash-recovery reader lands on: ``wf_cancelled_claims`` is
+    named, Sweep 1 and ``isolate_self`` are documented to EXCLUDE
+    cancel-flagged workflow nodes, and the ladder latency
+    (``lease + cancel_grace + cleanup_grace + 60s``) is stated — so an
+    operator is never told the generic sweep settles a workflow node's
+    cancelled terminal."""
+    architecture = " ".join((_REPO / "docs" / "architecture.md").read_text().split())
+    sweeps = " ".join((_REPO / "docs" / "guides" / "maintenance-sweeps.md").read_text().split())
+    cancel_guide = " ".join((_REPO / "docs" / "guides" / "cancellation.md").read_text().split())
+    workflows_guide = " ".join(_GUIDE.read_text().split())
+
+    for name, body in (
+        ("architecture.md", architecture),
+        ("maintenance-sweeps.md", sweeps),
+        ("cancellation.md", cancel_guide),
+        ("workflows.md", workflows_guide),
+    ):
+        assert "wf_cancelled_claims" in body, (
+            f"{name} no longer names the cancelled-workflow-claim recovery owner"
+        )
+
+    assert "WORKFLOW_NODE_ROW_SQL" in architecture, (
+        "architecture.md no longer names the workflow-node predicate the generic "
+        "reclaim legs exclude on"
+    )
+    assert "workflow_sweeps_capable" in architecture or ("workflow-capable" in architecture), (
+        "architecture.md must state the workflow-capability gate on the recovery arm"
+    )
+    for term in ("cancel_grace", "cleanup_grace", "60 s"):
+        assert term in architecture, (
+            f"architecture.md's crash-reclaim section lost the ladder term {term!r} "
+            "— the latency an operator must budget for is unstated"
+        )
+    assert "isolate_self" in architecture and "exclude" in architecture.lower(), (
+        "architecture.md no longer states that Sweep 1 / isolate_self exclude "
+        "cancel-flagged workflow nodes"
+    )
+    assert "workflow node" in cancel_guide.lower() and "wf_cancelled_claims" in cancel_guide, (
+        "the cancellation guide's crash-recovery note must scope the generic "
+        "sweeps to vanilla jobs and name the workflow owner"
+    )
+    assert "leader" in sweeps and "wf_cancelled_claims" in sweeps, (
+        "the maintenance-sweeps table must state the arm's leader gate"
+    )

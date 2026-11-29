@@ -64,7 +64,7 @@ import structlog
 from pydantic import BaseModel
 
 from taskq._ids import new_uuid
-from taskq._json import dumps_jsonb_str, loads
+from taskq._json import dumps_jsonb_str, loads, sanitize_nul_str, sanitize_surrogates
 from taskq.actor_config import ActorConfig
 from taskq.backend._claim_cursor import ClaimCursor
 from taskq.backend._cursor import (
@@ -540,7 +540,12 @@ class InMemoryBackend:
         self._event_seq += 1
         detail: dict[str, object] = {}
         if reason is not None:
-            detail["reason"] = reason
+            # The reason's shape law, identical to the PG cancel surfaces': a
+            # lone surrogate is escaped to its visible form before it is stored
+            # (``backslashreplace`` is the identity for every encodable string,
+            # so no ordinary reason's bytes move). One seat serves both the
+            # single-job and the bulk cancel on this backend.
+            detail["reason"] = sanitize_nul_str(sanitize_surrogates(reason))
         self._events.append(
             EventRow(
                 event_id=self._event_seq,

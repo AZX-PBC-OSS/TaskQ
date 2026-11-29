@@ -137,7 +137,7 @@ class _CancelController:
     """Drives the five-phase cancel-poll loop for one worker.
 
     The ladder is the OPERATOR-cancel ladder: its phases track a row whose
-    ``cancel_requested_at`` an operator set, and its PG-observation arms
+    first-class request or legacy workflow metadata mark an operator set, and its PG-observation arms
     stamp the entry's ``cancel_origin`` OPERATOR accordingly. A shutdown
     (SIGTERM / drain monitor) is not an operator cancel and never walks
     this ladder, the shutdown orchestrator's own phases release
@@ -308,8 +308,9 @@ class _CancelController:
                 # SHUTDOWN origin or earlier metadata beside a set event).
                 first_operator_observation = active.cancel_origin is not CancelOrigin.OPERATOR
                 if first_operator_observation:
-                    # The poll only returns rows carrying cancel_requested_at,
-                    # so this observation is proof the operator asked, it
+                    # The poll returns only a first-class request or a genuine
+                    # workflow node's legacy metadata cancel, so this observation
+                    # is proof the operator asked; it
                     # overrides a shutdown stamp from a deploy that signalled
                     # the job first (the row is the final arbiter of origin).
                     # The executing side's cancel count
@@ -382,11 +383,11 @@ class _CancelController:
             # was applied in memory but rolled back with its heartbeat
             # transaction, another job's statement failed inside the same
             # tick, or the COMMIT itself did.  Without re-issuing it, PG would
-            # stay at phase 1 forever: the escalation only ever fires from a
-            # local cooperative phase, so mark_abandoned's `cancel_phase = 2`
+            # stay at phase 1 (or on the legacy metadata carrier) forever: the
+            # escalation only ever fires from a local cooperative phase, so mark_abandoned's `cancel_phase = 2`
             # guard could never match and the job would never again be
             # cancellable.  Re-issuing is safe: the escalation UPDATE is itself
-            # guarded by `cancel_phase = 1`. The cancellation is not re-delivered
+            # guarded by the live request on either carrier. The cancellation is not re-delivered
             # in that arm - a task already cancelled (this arm's own earlier
             # tick) is unwinding through its terminal write, and a second
             # cancel interrupts it (see deliver_first_cancel).
@@ -404,8 +405,8 @@ class _CancelController:
                 if rowcount != 1:
                     continue
 
-                # PG held cancel_phase = 1 for the escalation, and only an
-                # operator's request writes that phase: the origin is the
+                # PG held a live request for the escalation, and only an
+                # operator's request writes either carrier: the origin is the
                 # operator's whatever the entry was stamped with before. The
                 # phase-1 arm normally got here first; this covers the row
                 # that appeared between the poll and the escalation.
@@ -476,8 +477,9 @@ class _CancelController:
             # transaction commits.
             #
             # Why db_phase == forced: the poll's predicate
-            # (locked_by_worker = this worker, cancel_requested_at set,
-            # status = 'running') is exactly the set of rows this worker's
+            # (locked_by_worker = this worker, a first-class request or a
+            # workflow node's legacy metadata cancel, status = 'running') is
+            # exactly the set of rows this worker's
             # abandon may touch, mark_abandoned itself is worker-unfenced,
             # so an abandon queued from stale local state alone can
             # terminate another worker's re-dispatched attempt once a
@@ -1030,7 +1032,16 @@ async def hydrate_operator_record(deps: "WorkerDeps", worker_id: UUID, active: _
                 # delivery altogether. Retry the bounded read once: a single
                 # external cancel then still delivers the coherent record. A
                 # second cancel degrades to the same logged, signal-preserving
-                # path as any other failed metadata read.
+                # path as any other failed metadata read. The absorbed cancel is
+                # still an operational fact: log it, so a successful retry does
+                # not hide that the shutdown was torn down mid-read.
+                _log.warning(
+                    "operator-record-read-cancelled",
+                    job_id=str(active.job_id),
+                    worker_id=str(worker_id),
+                    error_type=type(exc).__name__,
+                    note="absorbed to retry the bounded operator-record read",
+                )
                 continue
             _log.warning(
                 "operator-record-read-failed",

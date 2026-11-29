@@ -26,6 +26,7 @@ from uuid import UUID
 import asyncpg
 import structlog
 
+from taskq._json import sanitize_nul_str, sanitize_surrogates
 from taskq.backend._batch_sql import (
     BatchSql,
     render_batch_sql,
@@ -889,6 +890,15 @@ class PostgresBackend:
         job_id: JobId,
         reason: str | None,
     ) -> bool:
+        # The reason's shape law (the same one the workflow cancel's audit leaf
+        # applies): a lone surrogate — a legal ``str`` no UTF-8 encoder accepts,
+        # exactly what ``os.fsdecode`` yields for a non-UTF-8 argv byte — is
+        # escaped to its visible form. ``backslashreplace`` is the identity for
+        # every encodable string, so no ordinary reason's bytes move; the
+        # alternative is the text bind refusing the whole cancel, i.e. an
+        # operator's safety verb aborted by an unencodable reason. NUL gets
+        # the same visible-escape treatment: PostgreSQL rejects it in text.
+        reason = sanitize_nul_str(sanitize_surrogates(reason)) if reason is not None else None
         _prev_status: str | None = None
         _cancel_phase: int | None = None
         _locked_by_worker: UUID | None = None

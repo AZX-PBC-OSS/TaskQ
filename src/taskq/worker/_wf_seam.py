@@ -95,6 +95,11 @@ async def terminalize_workflow_operator_cancel(
     call. ``None`` means "the caller holds no identity" — the ladder's unheld
     class, whose ownership proof is the poll's own read — and the seam then
     fences on the row's current claim identity.
+
+    The workflow door's pool checkouts carry this worker's
+    ``dispatcher_command_timeout``: the cancel ladder, the shutdown
+    orchestration and the dispatch doors all call this inside budgets that an
+    exhausted pool must not outlive.
     """
     seam = workflow_execution_seam()
     if seam is None or not deps.workflow_execution_capable:
@@ -110,6 +115,7 @@ async def terminalize_workflow_operator_cancel(
         job_id=job_id,
         attempt=attempt,
         claim_epoch=claim_epoch,
+        acquire_timeout=deps.settings.dispatcher_command_timeout,
     )
     # The workflow module's answer is a closed three-value vocabulary; an
     # unknown value is a contract break, not a default to guess at.

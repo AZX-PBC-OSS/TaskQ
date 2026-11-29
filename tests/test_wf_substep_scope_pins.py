@@ -697,6 +697,7 @@ async def test_a_substep_recorded_on_the_direct_driver_replays_on_the_fleet_door
         },
         attempt=int(job["attempt"]),
         claim_epoch=int(job["claim_epoch"]),
+        cancel_state=None,
     )
     assert outcome == "succeeded", outcome
     assert calls == ["v"], f"the fleet door re-ran the direct driver's substep: {calls}"

@@ -450,7 +450,10 @@ Coverage note: the feed carries both reclaim writers.  The leader's sweep
 rows name the deadline that fired (`lock_expired` / `heartbeat_timeout`);
 `isolate_self` (worker heartbeat loss) performs the same `running →
 pending` / `running → crashed` transitions -- and, like the sweep, its own
-`running → cancelled` when a cancel was in flight -- and writes the same
+`running → cancelled` when a cancel was in flight (VANILLA rows: cancel-flagged
+workflow nodes are excluded from both, and settle through the leader's
+`wf_cancelled_claims` arm — see [Crash-reclaim interaction](#crash-reclaim-interaction))
+-- and writes the same
 `reason='lock_expired'` event with `cause='isolate_self'` (see the isolate
 asymmetries under
 [Crash-reclaim interaction](#crash-reclaim-interaction)).  The attempt row
@@ -951,6 +954,24 @@ both the consumer and the heartbeat attempt a terminal write.
 
 ### Crash-reclaim interaction
 
+**Workflow nodes are not Sweep 1's to reclaim when a cancel is in flight.**
+Sweep 1's cancel leg and `isolate_self` both exclude the cancel-flagged
+workflow node rows (`WORKFLOW_NODE_ROW_SQL`: a `metadata.flow_id` with a
+non-null, non-`__flow__` `step_key`) — a node's terminal is the workflow
+engine's to write (the `wf_step_ledger` terminal, the reservation release, the
+dependent/completion wake-ups), never a generic `jobs`-row write. The owning
+recovery is the leader's `wf_cancelled_claims` arm
+(`taskq.workflows._sweep.reclaim_cancelled_claims`): it is leader-gated and
+gated on the worker being workflow-capable, runs every `sweep_interval` as a
+drain (`event_writer_batch_size` candidates per pass), and only picks a node up
+once its cancel request has outlived the whole ladder — a lapsed lease, or a
+silent holder past its per-job heartbeat, **plus**
+`cancel_grace + cleanup_grace + 60 s` — before settling it through the same
+fenced operator-cancel door the cancel ladder and the shutdown use. Both the
+lease and the heartbeat deadlines Sweep 1 covers are covered by that arm, so no
+cancelled workflow claim falls between the two owners. `isolate_self`'s
+immediate cancel branch applies to vanilla rows only, on the same exclusion.
+
 The phases above only ever advance on the lock-holding worker. If that worker
 dies mid-protocol, Sweep 1 (`reclaim_expired_locks`) eventually reclaims the job
 , after a flat extra 60s of headroom on top of `cancel_grace + cleanup_grace`,
@@ -1119,6 +1140,13 @@ keeps winning.
    `sweep_expired_results`, `cleanup_stale_workers`,
    `sweep_expired_events`, `sweep_idle_keyed_rows`, and
    `complete_stale_batches` (see [Batch Subsystem](#batch-subsystem)). The
+   workflow recovery arms ride the same leader-only loop, gated on the worker
+   being workflow-capable (`workflow_sweeps_capable`): the cancelled-claim arm
+   `wf_cancelled_claims` (Sweep 1's owner for cancel-flagged workflow nodes —
+   see [Crash-reclaim interaction](#crash-reclaim-interaction)), the phantom
+   ledger reaper, the hold-stamp reconcile, the loop-budget sweep and the
+   nodeless-root reap.
+   The
    keyed machinery also has a second, deliberately **not** leader-gated half
    on this same loop: every worker evicts its own registry's idle keyed
    reservations and rate limits and drains the pending reservation-reclaim

@@ -1,15 +1,18 @@
 """The cancel NOTIFY transport: the payload, the channels, and the bound.
 
-One writer shape, three producers: :class:`~taskq.backend.postgres.
-PostgresBackend`'s single-job cancel (``write_cancel_request``), its bulk
-cancel (``cancel_where``), and the workflow engine's run cancel
-(``taskq.workflows.api._runner_exit._cancel_one_run``) all wake a holding
-worker through THIS module, so the payload format, the channel pair and
-the transport bound cannot drift between them.
+One payload and channel pair, TWO writer shapes: the single-job cancel
+(``PostgresBackend.write_cancel_request``) fires its own two-slot
+``SELECT pg_notify($1, $2), pg_notify($3, $4)`` statement through
+:func:`fire_cancel_notify`, while the bulk cancel
+(``PostgresBackend.cancel_where``) and the workflow engine's run cancel
+(``taskq.workflows.api._runner_exit._cancel_one_run``) fire the set-based
+``NOTIFY_STATEMENT`` (``unnest``) through the same
+:func:`fire_cancel_notify`. Every producer resolves its payload, channels
+and transport bound from THIS module, so the three cannot drift.
 
-The knock is transport, never authority: the row's ``cancel_requested_at``
-/ ``cancel_phase`` is the request, and the worker's heartbeat cancel poll
-remains the durable backstop when a NOTIFY is lost (a dropped listener, a
+The knock is transport, never authority: the row's first-class cancel
+columns (or a workflow node's legacy ``metadata.cancel_phase``) are the
+request, and the worker's heartbeat cancel poll remains the durable backstop when a NOTIFY is lost (a dropped listener, a
 dead socket, a disabled transport). Callers therefore commit their row
 write first and fire the NOTIFY afterwards, swallowing a transport failure
 into a structured warning.

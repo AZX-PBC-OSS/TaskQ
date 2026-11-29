@@ -3474,10 +3474,10 @@ An operator's `cancel_workflow_run` (the api-reference's ID-addressed cancel) an
 |---|---|
 | `ctx.cancellation_requested` | `True` the moment a cancel reaches this attempt — a live, non-blocking bool (`cancel_event.is_set()`); safe to check inside tight loops |
 | `ctx.cancel_event` | the live `asyncio.Event` — `await ctx.cancel_event.wait()` wakes the instant the signal lands |
-| `await ctx.wait_cancelled()` | suspend until this attempt is cancelled, then return the origin **at wake time** (a shutdown escalated to an operator cancel while the body waited reports `OPERATOR`) |
+| `await ctx.wait_cancelled()` | suspend until this attempt is cancelled, then return the origin **at wake time**. Every writer stamps the origin and then sets the event in the same step, so the waiter is woken once, by the transition itself: a body parked here is never re-woken by a later escalation, and a wake that follows an operator's cancel over an earlier shutdown signal reports `OPERATOR` |
 | `ctx.cancel_origin` | who asked — `CancelOrigin.NONE` / `OPERATOR` / `SHUTDOWN`, the LIVE read (a body re-reading after a `NONE → SHUTDOWN → OPERATOR` transition sees the current asker, never a construction-time snapshot) |
-| `ctx.cancel_reason` | the operator's stated reason — `None` unless operator-cancel metadata is present (a shutdown invents none) |
-| `ctx.cancel_principal` | who asked for the operator cancel — `None` on the same rule |
+| `ctx.cancel_reason` | the operator's stated reason — `None` unless operator-cancel metadata is present (a shutdown invents none). **UNTRUSTED INPUT**: operator free text from outside the system. The fleet record is shape-bounded only (control characters escaped, length capped at 500 by `bound_reason`); a direct-door `CancelState` carries its embedder's values as supplied. Neither path output-encodes — escape it for whatever sink renders it |
+| `ctx.cancel_principal` | who asked for the operator cancel — `None` on the same rule, and **UNTRUSTED** on the same terms (fleet-bounded or embedder-supplied, never output-encoded) |
 
 Every member is a LIVE read through the attempt's carrier — the worker's own `JobContext` on the fleet path, an injected `CancelState` on the direct door (`run(...)` / `FlowRunner`, which default to an unset event and `CancelOrigin.NONE`) — never a snapshot: a mid-body origin transition is observed the instant it lands. Import the vocabulary from the package root:
 
@@ -3497,6 +3497,20 @@ On the fleet path, the two channels share one event but route to OPPOSITE verdic
 | Who wins a race | An operator cancel that lands mid-drain WINS: the release's `cancel_phase = 0` fence answers `noop` and the row routes through the operator's terminalization | Final — a later shutdown signal never downgrades an operator's verdict |
 
 Two body-level corollaries the table implies: a body that observes `SHUTDOWN` and returns normally (ignoring the interruption) commits `succeeded` cleanly if its claim fence still holds — a completed result is never discarded by a deploy; and the cancel-that-races pattern is the [cancellation guide's](cancellation.md#shutdown-is-not-an-operator-cancel-ctxcancel_origin) reconcile law carried to the workflow rows.
+
+**If the worker dies mid-cancel**, the node belongs to the workflow estate's
+own recovery owner, never to the vanilla crash sweep. Sweep 1
+(`reclaim_expired_locks`) and `isolate_self` both exclude cancel-flagged
+workflow node rows — a node's terminal owns its step ledger, its reservation
+and its completion wake-ups, which a generic job-row write would settle around.
+The leader's `wf_cancelled_claims` arm is the owner: leader-gated and gated on
+the worker being workflow-capable, it runs every `sweep_interval`, and once the
+cancel request has outlived the whole ladder (`lock_lease` +
+`cancellation_grace_period` + `cleanup_grace_period` + 60 s) it settles the
+node through the same fenced operator-cancel door the cancel ladder uses. See
+[architecture.md](../architecture.md#crash-reclaim-interaction) for both
+deadlines it covers and [maintenance-sweeps.md](maintenance-sweeps.md) for its
+cadence and batch bound.
 
 ### The two-channel body pattern
 
@@ -3530,6 +3544,16 @@ async def close_or_checkpoint(ctx: StepContext) -> None:
     await ctx.substep("shutdown-checkpoint", checkpoint_domain_record, ctx.job_id)
     raise asyncio.CancelledError
 ```
+
+**Fleet path only.** The two dispositions above are the worker's: on the fleet
+path the attempt that observes the origin is the one whose row the worker
+releases or terminalises. A **direct door** — `run(..., cancel_state=...)` or a
+`FlowRunner` handed a `CancelState` — has no worker behind it: injecting a
+carrier there flips nothing durable and raises nothing for you, so a body that
+sees `OPERATOR` on a direct door must still return or raise on its own (and the
+run's own `CancelledError` propagation aborts `run()`). Use the carrier on the
+direct door to observe and to test a body's cancellation branch, not to expect
+the durable dispositions.
 
 ### How fast a body sees it (the observation latency guarantee)
 

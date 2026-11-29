@@ -31,6 +31,7 @@ from typing import Any
 
 import asyncpg
 import pytest
+import structlog
 from pydantic import BaseModel
 
 from taskq.workflows import FlowRunner, Promise, StepContext, WorkflowApp, build, step
@@ -281,7 +282,7 @@ async def test_f_prog_4_the_refusal_classifies_permanent(
     )
 
 
-async def test_a_submission_during_close_waits_for_the_next_explicit_close(
+async def test_a_submission_during_close_is_dropped_and_counted(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
@@ -289,8 +290,10 @@ async def test_a_submission_during_close_waits_for_the_next_explicit_close(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A detached body's emission during the attempt's close must not ride
-    the cadence flush that close is reaping. It remains buffered for a later
-    explicit close, which is the supported post-terminal freshness update."""
+    the cadence flush that close is reaping — and, the emitter having exactly
+    one close, it is not buffered for a phantom second one either: it is
+    dropped, COUNTED on ``write_errors``, and reported once at warning. A
+    later ``aclose`` is an idempotent no-op."""
     flow = await seed_flow(wf_conn, wf_schema)
     node = await seed_running_node(wf_conn, wf_schema, flow)
     emitter = ProgressEmitter(wf_pool, wf_sql, flow_id=flow, node_id=node, cadence_s=0)
@@ -329,10 +332,17 @@ async def test_a_submission_during_close_waits_for_the_next_explicit_close(
     assert await _messages() == ["before-close"], (
         "a submission made during close rode the flush being reaped"
     )
+    assert emitter.write_errors >= 1, (
+        "the post-close drop was silent: it was neither flushed nor counted"
+    )
 
-    await emitter.aclose()
-    assert await _messages() == ["before-close", "during-close"], (
-        "a later explicit close must flush the deferred freshness update"
+    with structlog.testing.capture_logs() as logs:
+        await emitter.aclose()
+    assert await _messages() == ["before-close"], (
+        "a second aclose() must be an idempotent no-op: the emitter has exactly one close"
+    )
+    assert not [entry for entry in logs if entry.get("event") == "progress-flush-lost"], (
+        "an idempotent second close reported a loss it did not suffer"
     )
 
 
@@ -423,9 +433,12 @@ async def test_guard_the_progress_lie_never_flips_the_terminal_state(
         ledger_id=node_ledger,
         ledger_claimed_at=node_claimed_at,
     )
-    # a late emission lands after the terminal (the aclose race).
-    await emitter.emit(100, "really done", None)
-    await emitter.aclose()
+    # a late emission from a STALE writer lands after the terminal (the real
+    # straggler shape: a competing emitter on the same node, not a second
+    # close of the closed one).
+    straggler = ProgressEmitter(wf_pool, wf_sql, flow_id=flow, node_id=node)
+    await straggler.emit(100, "really done", None)
+    await straggler.aclose()
 
     # face 1 — the connect shape: failed, with the 100% inside it.
     display = await run_display(wf_pool, wf_sql, flow)

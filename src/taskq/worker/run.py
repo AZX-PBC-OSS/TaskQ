@@ -1090,15 +1090,61 @@ async def _terminalize_flow_operator_claim(
 
 async def _cancel_fenced_unstarted_flow(
     deps: WorkerDeps, worker_id: UUID, job: JobRow
-) -> Literal["cancelled", "noop", "failed"]:
-    """Settle an operator-cancelled workflow row that never registered."""
+) -> Literal["cancelled", "noop", "failed", "not_workflow"]:
+    """Settle an operator-cancelled workflow row that never registered.
+
+    Returns ``"not_workflow"`` when the seam refuses the row as a workflow
+    node: the dispatch intercept enters on ``metadata.flow_id`` alone, and a
+    vanilla row may carry a user ``flow_id`` with no ``step_key``. The
+    release's own generic cancel fall-through owns that row, so this door
+    hands it back rather than reporting a noop nothing wrote.
+    """
     verdict = await _terminalize_flow_operator_claim(
         deps, worker_id, job, failure_event="unstarted-flow-cancel-failed"
     )
     if verdict is None:
         _disown_job(deps.disowned_jobs, job)
         return "failed"
+    if verdict is WorkflowCancelVerdict.NOT_WORKFLOW:
+        return "not_workflow"
     return "cancelled" if verdict is WorkflowCancelVerdict.APPLIED else "noop"
+
+
+async def _terminalize_generic_claim(
+    deps: WorkerDeps, backend: Backend, job: JobRow, worker_id: UUID
+) -> bool | None:
+    """Write the generic claim-fenced ``mark_cancelled`` for a claimed row.
+
+    The fallback every workflow door takes when the seam answers
+    ``WorkflowCancelVerdict.NOT_WORKFLOW``: the dispatch intercept enters on
+    ``metadata.flow_id`` alone, so a vanilla row may carry a user flow id with
+    no ``step_key`` and the generic terminal is its writer. Same contract as
+    the vanilla cancel arms: one fenced write, bounded retry, an infra failure
+    logged with its cause and the row disowned to the lease reclaim, and a
+    cancellation disowned before it propagates.
+
+    Returns whether this call terminalised the row, ``None`` when the write
+    failed and the row was disowned.
+    """
+    try:
+        return await _terminal_write_with_retry(
+            lambda: backend.mark_cancelled(
+                job.id,
+                worker_id,
+                attempt=job.attempt,
+                claim_epoch=job.claim_epoch,
+            ),
+            log=_consumer_log,
+            job=job,
+            write_name="mark_cancelled",
+        )
+    except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
+        _log_terminal_write_failed(_consumer_log, job, None, infra_exc)
+        _disown_job(deps.disowned_jobs, job)
+        return None
+    except asyncio.CancelledError:
+        _disown_job(deps.disowned_jobs, job)
+        raise
 
 
 async def _release_unstarted_claim_write(
@@ -1110,7 +1156,9 @@ async def _release_unstarted_claim_write(
     event_prefix: str,
     snooze_for: timedelta,
     metadata_update: dict[str, object],
-    cancel_fallback: Callable[[], Awaitable[Literal["cancelled", "noop", "failed"]]] | None = None,
+    cancel_fallback: (
+        Callable[[], Awaitable[Literal["cancelled", "noop", "failed", "not_workflow"]]] | None
+    ) = None,
 ) -> str | None:
     """Hand a claimed-but-never-started row back, terminalising a cancel.
 
@@ -1128,7 +1176,9 @@ async def _release_unstarted_claim_write(
     other cancellation arms use by default: an operator's row terminalises
     ``cancelled`` now (and publishes the terminal transition), while a row
     that really moved no-ops the fence. ``cancel_fallback`` substitutes the
-    workflow engine's fenced terminal where the row's protocol requires it.
+    workflow engine's fenced terminal where the row's protocol requires it;
+    a fallback that answers ``"not_workflow"`` (the row is not a workflow
+    node after all) falls through to that same generic terminal.
 
     Returns the snooze outcome (``"cancelled"`` when the fall-through
     terminalised the row, ``None`` when a write failed and the row was
@@ -1281,6 +1331,10 @@ async def _release_flow_shutdown_claim(
             actor=job.actor,
             verdict=verdict.value,
         )
+    if verdict is WorkflowCancelVerdict.NOT_WORKFLOW:
+        # The row is not a workflow node at all, so the seam wrote nothing:
+        # the generic fenced terminal is the writer this release displaced.
+        await _terminalize_generic_claim(deps, backend, job, worker_id)
 
 
 async def _dispatch_flow_job(
@@ -1378,6 +1432,11 @@ async def _dispatch_flow_job(
                 # cancel controller stamp exactly the state the flow bodies
                 # observe.
                 cancel_state=ctx,
+                # The attempt's own operator-cancel terminal checkouts are
+                # bounded by the dispatcher's command timeout: this arm can run
+                # inside a shutdown window whose budget an exhausted pool must
+                # not outlive.
+                acquire_timeout=deps.settings.dispatcher_command_timeout,
             )
 
     task = asyncio.create_task(_run(), name=f"flow-attempt:{job.id}")
@@ -1459,9 +1518,14 @@ async def _dispatch_flow_job(
                 # The door repeats the fenced write because cancellation can
                 # land during the child's initial pool acquisition / row read,
                 # before that function's own CancelledError handler exists.
-                await _terminalize_flow_operator_claim(
+                verdict = await _terminalize_flow_operator_claim(
                     deps, worker_id, job, failure_event="flow-operator-cancel-terminal-failed"
                 )
+                if verdict is WorkflowCancelVerdict.NOT_WORKFLOW:
+                    # The seam refused the row as a workflow node (a vanilla row
+                    # carrying a user flow id): the generic terminal is the
+                    # writer that keeps the operator's cancel from being lost.
+                    await _terminalize_generic_claim(deps, backend, job, worker_id)
             current = asyncio.current_task()
             if (
                 (current is not None and current.cancelling() > 0)

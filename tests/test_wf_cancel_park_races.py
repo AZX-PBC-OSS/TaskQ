@@ -1105,6 +1105,7 @@ async def test_a_parked_chain_source_is_cancelled_with_no_reservation_or_lease(
     assert [row["status"] for row in ledger] == ["fenced"], ledger
 
 
+@pytest.mark.load_sensitive  # Why: asserts a wall-clock <= 1.0s observation bound; CI runs the load_sensitive lane serially.
 async def test_a_running_chain_source_observes_an_operator_cancel_within_the_bound(
     wf_conn: asyncpg.Connection,
     wf_schema: str,

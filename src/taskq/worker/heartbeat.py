@@ -356,7 +356,15 @@ _SELECT_STILL_HELD_SQL_TEMPLATE = (
 # unchanged.
 _RECONCILE_LOST_CLAIMS_SQL_TEMPLATE = (
     'UPDATE "{schema}".jobs j SET '  # noqa: S608  # Why: schema validated against _IDENT_RE before interpolation; asyncpg has no parameter binding for identifiers (the still-held template's same shape).
-    f"attempt = {ATTEMPT_REFUND_SQL}, started_at = NULL "
+    # A lost claim carrying a pre-column workflow cancel transfers to the
+    # disowned set so its lease can lapse into the engine's recovery, but its
+    # attempt identity is NOT refunded: that terminal still needs the real
+    # attempt and start instant. Every other eligible row keeps the ordinary
+    # never-started refund. Vanilla metadata is deliberately not a match.
+    f"attempt = CASE WHEN {{workflow_node}} AND j.metadata ? 'cancel_phase' "
+    f"THEN j.attempt ELSE {ATTEMPT_REFUND_SQL} END, "
+    "started_at = CASE WHEN {workflow_node} AND j.metadata ? 'cancel_phase' "
+    "THEN j.started_at ELSE NULL END "
     "WHERE j.locked_by_worker = $1 AND j.status = 'running' "
     "AND j.cancel_phase = 0 "
     "AND NOT (j.id = ANY($2::uuid[])) "
@@ -366,7 +374,7 @@ _RECONCILE_LOST_CLAIMS_SQL_TEMPLATE = (
     "    WHERE a.job_id = j.id AND a.attempt = j.attempt"
     ") "
     "RETURNING j.id"
-)
+).replace("{workflow_node}", WORKFLOW_NODE_ROW_SQL)
 _tick_duration = _meter.create_histogram(
     name="taskq.heartbeat.tick_duration_seconds",
     unit="s",

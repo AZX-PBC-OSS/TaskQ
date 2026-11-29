@@ -22,6 +22,7 @@ import croniter as cr
 import structlog
 
 from taskq.backend._protocol import ConnLike
+from taskq.backend._sql_fragments import WORKFLOW_NODE_ROW_SQL
 from taskq.backend._sweeps import SweepBatchSizer
 from taskq.backend.clock import SystemClock
 from taskq.backend.statemachine import ACTIVE_STATUSES
@@ -2518,7 +2519,11 @@ _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE = (
     'SELECT count(*) FROM "{schema}".jobs '
     "WHERE status = 'running' AND lock_expires_at < statement_timestamp() "
     "AND cancel_phase = 0"
-)
+    # The pre-column workflow cancel belongs to the same grace ladder as the
+    # column carrier. Scope the metadata leg to genuine nodes so a vanilla
+    # row's coincidental keys cannot hide a genuinely stuck job.
+    " AND (NOT {workflow_node} OR NOT metadata ? 'cancel_phase')"
+).replace("{workflow_node}", WORKFLOW_NODE_ROW_SQL)
 # Running jobs per actor, and the age of the oldest running attempt per
 # actor, from one grouped read so count and age never describe two moments.
 # The running population is bounded by the fleet's total concurrency, never

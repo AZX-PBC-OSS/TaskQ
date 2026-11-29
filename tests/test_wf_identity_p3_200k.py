@@ -209,6 +209,7 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
                                 document,
                                 attempt=int(document["attempt"]),
                                 claim_epoch=int(document["claim_epoch"]),
+                                cancel_state=None,
                             )
                         )
                         for document in documents
