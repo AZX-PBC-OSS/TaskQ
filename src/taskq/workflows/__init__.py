@@ -34,7 +34,8 @@ their homes without the tax:
   F7 fix: the docs' path said "private" while the docs blessed it —
   the public re-export is the one tax paid, the private module stays
   the home).
-* ``chain`` owns the chain surface; ``context`` owns ``ctx.step``;
+* ``chain`` owns the chain surface; ``context`` owns ``WorkflowSteps.step``
+  (the substep ledger machinery ``StepContext.substep`` delegates to);
   ``definitions`` owns the registered-definition registry;
   ``ledger`` the step-ledger claim + the run-key arbiter; ``engine`` the
   finalize mechanics; ``_sweep`` the sweep arms; ``_types`` the wire

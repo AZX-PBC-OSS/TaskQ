@@ -591,7 +591,13 @@ SELECT id, locked_by_worker, attempt, claim_epoch
 FROM {schema}.jobs
 WHERE status = 'running'
   AND {workflow_node}
-  AND cancel_phase != 0
+  -- THE MARK RIDES EITHER CARRIER: the column phase the cooperative
+  -- writers stamp, or the metadata stamp a cancel writes beside it
+  -- (the same mark every estate fence reads — the hold mint, the
+  -- deadline disposition, the attempt CAS). A node marked on either
+  -- carrier past the ladder is the recovery's subject; a mark on only
+  -- one carrier is still a mark, not an ordinary expired claim.
+  AND (cancel_phase != 0 OR metadata ? 'cancel_phase')
   AND locked_by_worker IS NOT NULL
   AND (
         lock_expires_at < {cancel_ladder}

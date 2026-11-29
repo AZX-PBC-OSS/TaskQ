@@ -2656,15 +2656,323 @@ async def test_a_holder_crash_during_operator_cancel_uses_the_workflow_terminal(
     await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
 
 
+async def test_a_pre_column_cancel_record_reaches_workflow_crash_recovery(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """A rolling upgrade can inherit the old writer's durable cancel shape.
+
+    Before the real column was stamped, ``cancel_workflow_run`` left a running
+    node with only ``metadata.cancel_phase``. Recovery must not treat that
+    operator request as an ordinary crash and re-pend it past the cancelled
+    root; the workflow terminal owns it just as it owns a new-shape request.
+    """
+    from taskq.backend._sweeps import sweep_expired_locks
+    from taskq.workflows._sweep import reclaim_cancelled_claims
+    from taskq.workflows.engine import render_workflow_sql
+
+    flow_id, node_id, _holder, _attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled', "
+        "error_class = 'WorkflowCancelled', error_message = 'operator stop', "
+        "finished_at = clock_timestamp() WHERE id = $1",
+        flow_id,
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb, '
+        "lock_expires_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+        node_id,
+        json.dumps({"cancel_phase": "cooperative"}),
+    )
+    # This is the old writer's actual durable shape: the metadata fence is
+    # present, but the column the new poll/recovery reads was never stamped.
+    legacy = await _node(wf_conn, wf_schema, node_id)
+    assert legacy["cancel_phase"] == 0 and legacy["cancel_requested_at"] is None
+
+    assert await sweep_expired_locks(wf_conn, timedelta(0), timedelta(0), schema=wf_schema) == 0
+    assert (
+        await reclaim_cancelled_claims(
+            wf_pool,
+            render_workflow_sql(wf_schema),
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
+        == 1
+    )
+    await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+
+
+async def test_a_pre_column_cancel_record_with_a_live_lease_reaches_workflow_recovery(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """The legacy hand-off covers the stale-heartbeat arm independently.
+
+    A live lease keeps this row out of the lease-expiry arm, so this probe
+    cannot pass through the other legacy pin's predicate.
+    """
+    from taskq.backend._sweeps import sweep_expired_locks
+    from taskq.workflows._sweep import reclaim_cancelled_claims
+    from taskq.workflows.engine import render_workflow_sql
+
+    flow_id, node_id, _holder, _attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled', "
+        "error_class = 'WorkflowCancelled', error_message = 'operator stop', "
+        "finished_at = clock_timestamp() WHERE id = $1",
+        flow_id,
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb, '
+        "lock_expires_at = clock_timestamp() + interval '1 hour', "
+        "heartbeat_timeout = interval '1 second', "
+        "last_heartbeat_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+        node_id,
+        json.dumps({"cancel_phase": "cooperative"}),
+    )
+    legacy = await _node(wf_conn, wf_schema, node_id)
+    assert legacy["cancel_phase"] == 0 and legacy["cancel_requested_at"] is None
+
+    assert await sweep_expired_locks(wf_conn, timedelta(0), timedelta(0), schema=wf_schema) == 0
+    assert (
+        await reclaim_cancelled_claims(
+            wf_pool,
+            render_workflow_sql(wf_schema),
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
+        == 1
+    )
+    await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+
+
+async def test_heartbeat_isolation_of_an_unheld_cancelled_node_uses_the_workflow_terminal(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+) -> None:
+    """Heartbeat loss can strand a claimed row after its body deregistered.
+
+    That unheld row is outside every registry exclusion in ``isolate_self``.
+    Its operator terminal still belongs to the workflow engine: a generic
+    job-row cancel would leave the claim's ledger running beside it.
+    """
+    from taskq.worker.heartbeat import isolate_self
+    from taskq.workflows._sweep import reclaim_cancelled_claims
+    from taskq.workflows.engine import render_workflow_sql
+
+    settings = make_integration_settings(module_pg_schema.pg_dsn, SCHEMA_NAME=wf_schema)
+    deps = _worker_deps(settings, wf_pool)
+    flow_id, node_id, holder, _attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await cancel_workflow_run(
+        wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+    )
+    assert deps.active_jobs.held_claims() == []
+    assert deps.active_jobs.queued_claims() == []
+    # The departed holder's lease has reached the recovery deadline; the
+    # workflow arm can settle it immediately after the isolate hand-off.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET lock_expires_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+        node_id,
+    )
+
+    shutdown = asyncio.Event()
+    await isolate_self(deps, holder, shutdown)
+
+    assert shutdown.is_set()
+    # The generic isolate writer must pass the node by, exactly as the
+    # leader's generic reclaim does. The workflow recovery arm owns the
+    # engine terminal rather than leaving a generic job-row verdict behind.
+    isolated = await _node(wf_conn, wf_schema, node_id)
+    assert (isolated["status"], isolated["error_class"]) == ("running", None), dict(isolated)
+    assert (
+        await reclaim_cancelled_claims(
+            wf_pool,
+            render_workflow_sql(wf_schema),
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
+        == 1
+    )
+    await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+
+
+async def test_heartbeat_isolation_of_a_pre_column_cancel_record_uses_the_workflow_terminal(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+) -> None:
+    """Isolate's hand-off must read the metadata carrier, not the column alone.
+
+    The sibling pin above seeds through ``cancel_workflow_run``, which stamps
+    BOTH carriers, so its node is already excluded from the generic isolate
+    writer by the ``cancel_phase = 0`` leg. The rolling-upgrade shape needs its
+    own pin: ``metadata.cancel_phase`` present, the column never stamped.
+    Without the selection guard's metadata leg the isolate writer terminalises
+    that node generically, stranding its ``wf_step_ledger`` row running beside
+    a settled job — the same defect the generic reclaim's dual-carrier
+    exclusion closes, on the isolate seam.
+    """
+    from taskq.worker.heartbeat import isolate_self
+    from taskq.workflows._sweep import reclaim_cancelled_claims
+    from taskq.workflows.engine import render_workflow_sql
+
+    settings = make_integration_settings(module_pg_schema.pg_dsn, SCHEMA_NAME=wf_schema)
+    deps = _worker_deps(settings, wf_pool)
+    flow_id, node_id, holder, _attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled', "
+        "error_class = 'WorkflowCancelled', error_message = 'operator stop', "
+        "finished_at = clock_timestamp() WHERE id = $1",
+        flow_id,
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb, '
+        "lock_expires_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+        node_id,
+        json.dumps({"cancel_phase": "cooperative"}),
+    )
+    # The old writer's actual durable shape: the metadata fence is present, the
+    # column the new poll/recovery reads was never stamped.
+    legacy = await _node(wf_conn, wf_schema, node_id)
+    assert legacy["cancel_phase"] == 0 and legacy["cancel_requested_at"] is None
+    assert deps.active_jobs.held_claims() == []
+    assert deps.active_jobs.queued_claims() == []
+
+    shutdown = asyncio.Event()
+    await isolate_self(deps, holder, shutdown)
+
+    assert shutdown.is_set()
+    # The generic isolate writer must pass the metadata-marked node by exactly
+    # as it passes a column-marked one; the workflow recovery arm owns the
+    # engine terminal rather than a generic job-row verdict.
+    isolated = await _node(wf_conn, wf_schema, node_id)
+    assert (isolated["status"], isolated["error_class"]) == ("running", None), dict(isolated)
+    assert (
+        await reclaim_cancelled_claims(
+            wf_pool,
+            render_workflow_sql(wf_schema),
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
+        == 1
+    )
+    await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)
+
+
+async def test_a_cancel_free_workflow_node_keeps_generic_crash_recovery(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """The ownership hand-off is conditional on a cancel mark, not on being
+    a workflow node: an ordinary expired claim keeps its generic retry path.
+    """
+    from taskq.backend._sweeps import sweep_expired_locks
+    from taskq.workflows._sweep import reclaim_cancelled_claims
+    from taskq.workflows.engine import render_workflow_sql
+
+    _flow_id, node_id, _holder, _attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET lock_expires_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+        node_id,
+    )
+
+    assert (
+        await reclaim_cancelled_claims(
+            wf_pool,
+            render_workflow_sql(wf_schema),
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
+        == 0
+    )
+    assert await sweep_expired_locks(wf_conn, timedelta(0), timedelta(0), schema=wf_schema) == 1
+    row = await _node(wf_conn, wf_schema, node_id)
+    assert row["status"] == "pending", dict(row)
+    assert row["locked_by_worker"] is None and row["lock_expires_at"] is None
+
+
+async def test_heartbeat_isolation_keeps_a_cancel_free_workflow_node_on_generic_retry(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+) -> None:
+    """Isolate's selection guard must not strand an ordinary workflow crash."""
+    from taskq.worker.heartbeat import isolate_self
+
+    settings = make_integration_settings(module_pg_schema.pg_dsn, SCHEMA_NAME=wf_schema)
+    deps = _worker_deps(settings, wf_pool)
+    _flow_id, node_id, holder, _attempt = await _seed_claimed_node(wf_conn, wf_schema)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET started_at = COALESCE(started_at, clock_timestamp()), '
+        "lock_expires_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+        node_id,
+    )
+
+    await isolate_self(deps, holder, asyncio.Event())
+
+    row = await _node(wf_conn, wf_schema, node_id)
+    assert row["status"] == "pending", dict(row)
+    assert row["locked_by_worker"] is None and row["lock_expires_at"] is None
+
+
+async def test_heartbeat_isolation_keeps_vanilla_flow_id_metadata_on_the_generic_cancel(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+) -> None:
+    """The isolate hand-off keys on a real non-root node shape, not metadata alone.
+
+    Even a vanilla row carrying both ``flow_id`` and a free-form
+    ``cancel_phase`` metadata key stays on the generic writer.
+    """
+    from taskq.worker.heartbeat import isolate_self
+
+    settings = make_integration_settings(module_pg_schema.pg_dsn, SCHEMA_NAME=wf_schema)
+    deps = _worker_deps(settings, wf_pool)
+    job_id = JobId(new_uuid())
+    holder = new_uuid()
+    flow_marker = new_uuid()
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs ('
+        "id, actor, queue, payload, metadata, fairness_key, max_attempts, retry_kind, status, "
+        "attempt, started_at, locked_by_worker, lock_expires_at, cancel_phase, "
+        "cancel_requested_at) VALUES ("
+        "$1, 'vanilla', 'default', '{}'::jsonb, $3::jsonb, $4, 3, 'transient', "
+        "'running', 1, clock_timestamp(), $2, "
+        "clock_timestamp() - interval '2 days', 1, clock_timestamp())",
+        job_id,
+        holder,
+        json.dumps({"flow_id": str(flow_marker), "cancel_phase": "cooperative"}),
+        str(flow_marker),
+    )
+
+    await isolate_self(deps, holder, asyncio.Event())
+
+    row = await _node(wf_conn, wf_schema, job_id)
+    assert row["status"] == "cancelled", dict(row)
+    assert row["locked_by_worker"] is None and row["lock_expires_at"] is None
+
+
 async def test_a_vanilla_job_with_flow_id_metadata_keeps_generic_cancel_recovery(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
 ) -> None:
-    """Vanilla metadata is free-form: a ``flow_id`` key alone does not make
-    the row a workflow node. If its holder dies after the operator request,
-    the workflow arm must pass it by and the generic reclaim must still settle
-    it; otherwise the ownership split strands a public vanilla-job shape.
+    """Vanilla metadata is free-form: neither a ``flow_id`` key nor a
+    user-owned ``cancel_phase`` key makes the row a workflow node. If its
+    holder dies after the operator request, the workflow arm must pass it by
+    and the generic reclaim must still settle it; otherwise the ownership
+    split strands a public vanilla-job shape.
     """
     from taskq.backend._sweeps import sweep_expired_locks
     from taskq.workflows._sweep import reclaim_cancelled_claims
@@ -2690,7 +2998,7 @@ async def test_a_vanilla_job_with_flow_id_metadata_keeps_generic_cancel_recovery
         ")",
         job_id,
         holder,
-        json.dumps({"flow_id": str(flow_marker)}),
+        json.dumps({"flow_id": str(flow_marker), "cancel_phase": "cooperative"}),
         str(flow_marker),
     )
 

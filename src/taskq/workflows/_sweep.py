@@ -1285,10 +1285,10 @@ async def sweep_loop_budget(
             step_keys.append(loop_row["step_key"])
             map_indexes.append(loop_row["map_index"])
             # The candidate read takes no node lock: the batch statement locks
-        # each run root before its node writes, then these worker/attempt/epoch
-        # legs fence the exact claim. A candidate that moved on loses the CAS;
-        # a racing operator cancel serializes on the root rather than forming
-        # a root-vs-node deadlock. Refusals fall out of the RETURNING.
+            # each run root before its node writes, then these worker/attempt/epoch
+            # legs fence the exact claim. A candidate that moved on loses the CAS;
+            # a racing operator cancel serializes on the root rather than forming
+            # a root-vs-node deadlock. Refusals fall out of the RETURNING.
         winners = await conn.fetch(
             render_loop_sql(LOOP_EXHAUST_BATCH_SQL, wsql.schema),
             ids,

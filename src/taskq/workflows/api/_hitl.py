@@ -1176,7 +1176,7 @@ async def sweep_expired_signals(pool: asyncpg.Pool, *, schema: str, batch_size: 
             # The held node's marker clears → the node re-pends; the
             # wait site's resume finds the row 'abandoned' → the typed
             # error (the re-execution doctrine: the body re-runs from
-            # the top; pre-wait side effects are ctx.step-ledgered).
+            # the top; pre-wait side effects are ctx.substep-ledgered).
             # the node's ``metadata->>'hold'`` is this hold's id, so the
             # resolve matches the expired hold's own node — a map sibling's
             # expiry can never wake a sibling that was never timed out (the

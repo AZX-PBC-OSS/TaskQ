@@ -45,6 +45,7 @@ from taskq.backend._sql_fragments import ATTEMPT_REFUND_SQL
 from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: isolate and the reclaim sweep must decide a job's budget and its hand-back delay identically, one fragment, no second hand-maintained copy.
     _RECLAIM_DELAY_SQL,
     _RECLAIM_HAS_BUDGET_SQL,
+    WORKFLOW_NODE_ROW_SQL,
 )
 from taskq.constants import (
     ERROR_CLASS_HEARTBEAT_LOST,
@@ -1041,13 +1042,23 @@ _SELECT_RUNNING_JOBS_SQL_TEMPLATE = (
     "SELECT id, attempt, started_at, scheduled_at, max_attempts, retry_kind, cancel_phase "
     'FROM "{schema}".jobs j '
     "WHERE locked_by_worker = $1 AND status = 'running'"
+    # A cancel-flagged workflow node belongs to the workflow estate's
+    # cancelled-claim recovery, not the generic job-row terminal below:
+    # that engine finalize also settles the step ledger and reservation.
+    # The mark rides EITHER carrier (the estate's fences read both), so
+    # a node carrying the column phase OR the metadata stamp is handed
+    # to the recovery arm. Vanilla rows stay immediate, including
+    # free-form flow_id metadata; cancel-free workflow nodes keep their
+    # existing crash/retry arms.
+    " AND (NOT {workflow_node}"
+    "      OR (cancel_phase = 0 AND NOT metadata ? 'cancel_phase'))"
     # The still-owned claims, paired: a bare id array would spare every
     # epoch of a held row, including an unstarted re-claim this process
     # took while an older attempt of the same row was still unwinding.
     " AND NOT EXISTS (SELECT 1"
     " FROM unnest($2::uuid[], $3::bigint[]) AS h(id, claim_epoch)"
     " WHERE h.id = j.id AND h.claim_epoch = j.claim_epoch)"
-)
+).replace("{workflow_node}", WORKFLOW_NODE_ROW_SQL)
 
 # Recovery transitions via isolate_self: running→cancelled when a
 # cancel is in-flight (any retry budget); running→pending when no
@@ -1083,9 +1094,11 @@ _SELECT_RUNNING_JOBS_SQL_TEMPLATE = (
 # selection predicate: the sweep leaves cancel-in-flight jobs alone until
 # cancel_grace + cleanup_grace + 60s has passed (a merely-slow
 # cancellation isn't pre-empted), while isolate applies the 'cancelled'
-# arm immediately, deliberate asymmetry, since isolate means this worker
-# is going away now and there is no lock-holder left to complete the
-# cooperative protocol.
+# arm immediately to vanilla rows, deliberate asymmetry, since isolate
+# means this worker is going away now and there is no lock-holder left to
+# complete the cooperative protocol. Cancel-flagged workflow nodes are the
+# ownership exception: the workflow cancelled-claim arm applies their engine
+# terminal instead of this generic statement writing around its ledger.
 #
 # Isolate writes the reclaim event row. Every reclaim rides the
 # crash-reclaim outbox channel (kind='state_change', detail

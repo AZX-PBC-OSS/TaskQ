@@ -539,8 +539,9 @@ _SWEEP_1_BODY = """\
 -- operator-cancel terminal the worker's cancel ladder uses. The legacy
 -- cancel leg keeps the vanilla cohort whole; it never lands a generic
 -- 'cancelled' around a workflow node's ledger. Only the cancel leg moves:
--- a workflow node whose holder simply died carries cancel_phase = 0 and
--- is reclaimed here exactly as before.
+-- a workflow node whose holder simply died carries no cancel mark (no
+-- column phase, no metadata stamp) and is reclaimed here exactly as
+-- before.
 --
 -- Cancel-state handling on reclaim (operator intent outranks retry
 -- budget, the pinned ordering):
@@ -671,6 +672,14 @@ WITH lease_arm AS MATERIALIZED (
     FROM "{schema}".jobs
     WHERE status = 'running'
       AND lock_expires_at < statement_timestamp()
+      -- The mark rides EITHER carrier (the estate's fences read both:
+      -- the column and the metadata stamp a cancel writes beside it),
+      -- so a workflow node marked on either belongs to the workflow
+      -- estate's cancelled-claim arm, never this statement's arms.
+      -- Vanilla rows are untouched: metadata alone moves nothing
+      -- generic.
+      AND (NOT {workflow_node}
+           OR NOT metadata ? 'cancel_phase')
       AND (cancel_phase = 0
            OR (NOT {workflow_node}
                AND lock_expires_at < {cancel_ladder}))
@@ -686,6 +695,9 @@ heartbeat_arm AS MATERIALIZED (
       AND lock_expires_at >= statement_timestamp()
       AND last_heartbeat_at < statement_timestamp()
       AND last_heartbeat_at + heartbeat_timeout < statement_timestamp()
+      -- The lease arm's dual-carrier exclusion, same contract.
+      AND (NOT {workflow_node}
+           OR NOT metadata ? 'cancel_phase')
       AND (cancel_phase = 0
            OR (NOT {workflow_node}
                AND last_heartbeat_at + heartbeat_timeout < {cancel_ladder}))
