@@ -678,6 +678,7 @@ async def reclaim_cancelled_claims(
     cancellation_grace: timedelta,
     cleanup_grace: timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The operator-cancelled claims' crash recovery: a held workflow node
     whose cancel request outlived the whole grace ladder terminalises
@@ -699,12 +700,20 @@ async def reclaim_cancelled_claims(
     A candidate that a peer settles first, or whose claim moved on, answers
     ``fenced``/``not_workflow`` from the door; the row's own state is the
     record and nothing else is written. Returns the count this pass settled.
+
+    *acquire_timeout* bounds every pool checkout — the candidate read and the
+    door's own settlement writes. ``None`` resolves to
+    :data:`taskq.constants.DEFAULT_DISPATCHER_COMMAND_TIMEOUT` rather than an
+    unbounded wait: an exhausted pool must not park the leader's sole
+    recovery owner of a cancelled workflow claim forever.
     """
     # The door pulls the workflow execution graph (the runner, the engine);
     # the sweep module stays free of it until this arm actually runs.
+    from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT
     from taskq.workflows._worker_execution import terminalize_operator_cancelled_claim
 
-    async with pool.acquire() as conn:
+    bound = DEFAULT_DISPATCHER_COMMAND_TIMEOUT if acquire_timeout is None else acquire_timeout
+    async with pool.acquire(timeout=bound) as conn:
         claims = await conn.fetch(
             wsql.cancelled_claim_candidates,
             cancellation_grace,
@@ -721,6 +730,7 @@ async def reclaim_cancelled_claims(
             job_id=job_id,
             attempt=claim["attempt"],
             claim_epoch=claim["claim_epoch"],
+            acquire_timeout=bound,
         )
         if verdict != "applied":
             # Another writer owns the row now (a peer's ladder, a shutdown
@@ -1354,7 +1364,9 @@ async def sweep_loop_budget(
         if exhausted:
             from taskq.workflows._emit import emit_capacity_event
 
-            for terminal_flow in sorted({JobId(row["flow_id"]) for row in winners}):
+            for terminal_flow in sorted(
+                {JobId(row["flow_id"]) for row in winners if row["flow_id"] is not None}
+            ):
                 # The sweep serves every flow and holds no declaration: a
                 # missing capacity record is an UNBOUNDED run (no feature
                 # tax, nothing to notify), not corruption.

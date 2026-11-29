@@ -1,4 +1,4 @@
-"""The assembled fleet-level proof of workflow cancellation-origin parity (#720).
+"""The assembled fleet-level proof of workflow cancellation-origin parity.
 
 Unit and slice pins verify each channel where it lives. This file assembles the
 system an operator actually runs — real worker processes spawned from the
@@ -24,7 +24,7 @@ execution door — and proves the acceptance scenarios together:
 * **ignoring-flag safety** — a body that never reads the flag cannot commit an
   emitted page past the cancel fence, and its clean return cannot land
   ``succeeded`` on the cancelled run;
-* **backpressure interaction (#718)** — a ``chain_source`` parked on
+* **backpressure interaction** — a ``chain_source`` parked on
   ``EmitBackpressure`` is terminalised by ``cancel_workflow_run``, and one
   retrying a backpressured page mid-body observes the operator's cancel within
   the bound, leaving no stale rows, reservations or leases.
@@ -264,7 +264,7 @@ async def _loop_body(ctx: StepContext, carry: Any) -> Done[Any] | Refine[Any]:
     return Done(carry)
 
 
-# ── the #718 interaction shapes ──────────────────────────────────────────
+# ── the backpressure interaction shapes ────────────────────────────────
 
 async def _bp_child_body(ctx: StepContext, item: object) -> _Outcome:
     """The emitted chain step: it holds its row open (and therefore the run's
@@ -1346,7 +1346,7 @@ async def test_a_body_ignoring_the_flag_cannot_emit_past_the_cancel_fence(
     await _assert_no_live_rows_and_zero_capacity(wf_conn, schema, flow_id)
 
 
-# ── scenario 6: #718 backpressure interaction ───────────────────────────
+# ── scenario 6: the backpressure interaction ──────────────────────────
 
 
 async def _wait_for_parked_row(
@@ -1378,7 +1378,7 @@ async def test_a_parked_or_running_backpressured_chain_source_is_cancelled(
     wf_pool: asyncpg.Pool,
     tmp_path: Path,
 ) -> None:
-    """#718's cancellation interaction, on the assembled worker: a
+    """The backpressure cancellation interaction, on the assembled worker: a
     ``chain_source`` parked on ``EmitBackpressure`` is terminalised by
     ``cancel_workflow_run``, while one retrying a backpressured page mid-body
     observes ``OPERATOR`` through the real NOTIFY wake inside the bound —

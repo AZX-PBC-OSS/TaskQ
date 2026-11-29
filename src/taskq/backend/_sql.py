@@ -6,6 +6,7 @@ the explicit public surface of this module within the backend package.
 """
 
 from datetime import timedelta
+from typing import Final
 
 from taskq.backend._sql_fragments import WORKFLOW_NODE_ROW_SQL
 from taskq.constants import (
@@ -17,6 +18,8 @@ from taskq.constants import (
 
 __all__ = [
     "CANCEL_ESCALATION_SQL",
+    "CANCEL_RECORD_ALIASES",
+    "CANCEL_RECORD_FIELDS",
     "INSERT_ATTEMPT_SQL",
     "INSERT_EVENT_SQL",
     "POLL_CANCEL_FLAGS_SQL",
@@ -119,18 +122,22 @@ FROM unnest($1::uuid[], $2::jsonb[]) WITH ORDINALITY AS e(job_id, detail, ord)""
 # leader, which carry no rendered templates, execute it directly.
 WAKE_NOTIFY_SQL = "SELECT pg_notify($1, '')"
 
-#: The operator cancel RECORD's column expressions, shared by the two
-#: statements that read it (the worker's poll and the shutdown's single-row
-#: observation) — one place for the record's shape. The request's own
-#: ``cancel_phase`` is the poll's column, not the record's.
-_CANCEL_RECORD_COLUMNS = (
-    """\
-metadata->'__wf_cancel__'->>'__wf_cancel_reason__' AS cancel_reason,
-metadata->'__wf_cancel__'->>'__wf_cancel_principal__' AS cancel_principal""".replace(
-        "__wf_cancel__", WF_CANCEL_METADATA_KEY
-    )
-    .replace("__wf_cancel_reason__", WF_CANCEL_REASON_KEY)
-    .replace("__wf_cancel_principal__", WF_CANCEL_PRINCIPAL_KEY)
+#: The operator cancel RECORD's fields, ``(sql_alias, metadata_key)`` per
+#: column, shared by the two statements that read it (the worker's poll and
+#: the shutdown's single-row observation) — one place for the record's shape.
+#: The request's own ``cancel_phase`` is the poll's column, not the record's.
+#: The alias tuple rides beside it so a row fake can be generated from the same
+#: declaration the statements project, never a hand-copied column list.
+CANCEL_RECORD_FIELDS: Final[tuple[tuple[str, str], ...]] = (
+    ("cancel_reason", WF_CANCEL_REASON_KEY),
+    ("cancel_principal", WF_CANCEL_PRINCIPAL_KEY),
+)
+
+CANCEL_RECORD_ALIASES: Final[tuple[str, ...]] = tuple(alias for alias, _key in CANCEL_RECORD_FIELDS)
+
+_CANCEL_RECORD_COLUMNS = ",\n".join(
+    f"metadata->'{WF_CANCEL_METADATA_KEY}'->>'{key}' AS {alias}"
+    for alias, key in CANCEL_RECORD_FIELDS
 )
 
 #: The pre-column workflow cancel carrier. A vanilla row's coincidental

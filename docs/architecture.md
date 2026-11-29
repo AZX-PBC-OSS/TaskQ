@@ -962,7 +962,9 @@ engine's to write (the `wf_step_ledger` terminal, the reservation release, the
 dependent/completion wake-ups), never a generic `jobs`-row write. The owning
 recovery is the leader's `wf_cancelled_claims` arm
 (`taskq.workflows._sweep.reclaim_cancelled_claims`): it is leader-gated and
-gated on the worker being workflow-capable, runs every `sweep_interval` as a
+gated on the backend implementing the workflow sweep surface
+(`workflow_sweeps_capable`, a class-level constant on `PostgresBackend`), runs
+every `sweep_interval` as a
 drain (`event_writer_batch_size` candidates per pass), and only picks a node up
 once its cancel request has outlived the whole ladder — a lapsed lease, or a
 silent holder past its per-job heartbeat, **plus**
@@ -1140,8 +1142,10 @@ keeps winning.
    `sweep_expired_results`, `cleanup_stale_workers`,
    `sweep_expired_events`, `sweep_idle_keyed_rows`, and
    `complete_stale_batches` (see [Batch Subsystem](#batch-subsystem)). The
-   workflow recovery arms ride the same leader-only loop, gated on the worker
-   being workflow-capable (`workflow_sweeps_capable`): the cancelled-claim arm
+   workflow recovery arms ride the same leader-only loop, gated on the backend
+   implementing the workflow sweep surface (`workflow_sweeps_capable`, a
+   class-level constant on `PostgresBackend` — not on the worker having
+   compiled a workflow app): the cancelled-claim arm
    `wf_cancelled_claims` (Sweep 1's owner for cancel-flagged workflow nodes —
    see [Crash-reclaim interaction](#crash-reclaim-interaction)), the phantom
    ledger reaper, the hold-stamp reconcile, the loop-budget sweep and the

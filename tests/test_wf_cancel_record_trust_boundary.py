@@ -1,6 +1,6 @@
 # ruff: noqa: S608  # Why: every schema interpolation is the fixture's hashed per-module identifier, never user input; every value is $-bound.
-"""Probe (review I-20261128-c4ov, area ``operator-input-trust-boundary``):
-what a CRAFTED ``cancel_workflow_run(reason=…, principal=…)`` does as it
+"""The operator-cancel record's trust boundary: what a CRAFTED
+``cancel_workflow_run(reason=…, principal=…)`` does as it
 crosses into ``jobs.metadata`` jsonb, ``jobs.error_message``, the worker's
 cancel poll and the ``admin_audit`` row.
 

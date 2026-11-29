@@ -949,6 +949,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             cancellation_grace=cancellation_grace,
             cleanup_grace=cleanup_grace,
             batch_size=ctx.deps.settings.event_writer_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     async def wf_nodeless_root_reap_call() -> int:

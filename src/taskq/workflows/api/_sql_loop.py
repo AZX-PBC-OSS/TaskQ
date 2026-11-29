@@ -313,6 +313,40 @@ flow_terminal AS (
 )
 SELECT id, flow_id FROM loop_row
 """
+#: The value-shape guard for a loop row's ``metadata.flow_id`` link. The
+#: key is caller-settable (``jobs.enqueue(metadata=...)`` validates shape,
+#: never which keys a caller may use), so the text is NOT castable to uuid on
+#: trust. Restate both conjuncts the partial expression index
+#: (``jobs_wf_flow_nodes_idx``) carries, so the qual matches the index and a
+#: vanilla-shaped row's free-form link is never cast at all — then guard the
+#: cast by value shape for the rows a GIN scan on ``metadata`` reaches before
+#: any ``WHERE`` leg does. One expression for both the projection and the
+#: ``LEFT JOIN`` predicate: a second hand-written spelling is exactly the
+#: drift that leaves one of the two casts unguarded.
+LOOP_FLOW_LINK_UUID_SQL = (
+    "CASE WHEN j.metadata ? 'flow_id' "
+    "AND (j.metadata->>'flow_id') ~"
+    " '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' "
+    "THEN (j.metadata->>'flow_id')::uuid ELSE NULL END"
+)
+
+#: The same value-shape discipline for the loop counters the arm casts to
+#: ``int``: ``iteration`` and ``max_iterations`` are as caller-settable as the
+#: link above, and one non-numeric value would abort every pass of the only
+#: enforcer of every loop's budget. Absent or malformed reads as NULL, which
+#: the sweep's ``cap_hit`` test already treats as "no cap" — never an error.
+LOOP_COUNTER_SQL = (
+    "CASE WHEN (j.metadata->>'{key}') ~ '^-?[0-9]+$' "
+    "AND length(j.metadata->>'{key}') <= 11 THEN "
+    # The outer CASE makes the length check precede the widening cast. Every
+    # accepted string fits bigint; the range check then makes the int cast
+    # total, including a syntactically numeric value such as 2147483648.
+    "CASE WHEN (j.metadata->>'{key}')::bigint "
+    "BETWEEN -2147483648 AND 2147483647 "
+    "THEN (j.metadata->>'{key}')::int ELSE NULL END "
+    "ELSE NULL END"
+)
+
 #: the arm's heart is ``and not budget_paused`` — a loop holding on a human is
 #: invisible to the wall even when its deadline is forced into the past (the
 #: consume-budget guard; the arm missing the leg is the mutation the pin
@@ -328,18 +362,26 @@ SELECT id, flow_id FROM loop_row
 #: the root instead of deadlocking root-vs-node. The wall columns and policy
 #: source still ride this one read; the terminal statement's fresh root lock
 #: and claim CAS, not a stale candidate snapshot, own the write decision.
-LOOP_BUDGET_SWEEP_SQL = """\
+LOOP_BUDGET_SWEEP_SQL = (
+    """\
 WITH loops AS (
-    SELECT j.id, (j.metadata->>'flow_id')::uuid AS flow_id, j.step_key,
+    SELECT j.id, __flow_link__ AS flow_id, j.step_key,
            j.locked_by_worker, j.attempt, j.claim_epoch, j.map_index,
-           (j.metadata->>'iteration')::int AS iteration,
-           (j.metadata->>'max_iterations')::int AS max_iterations,
+           __iteration__ AS iteration,
+           __max_iterations__ AS max_iterations,
            root.metadata->>'workflow' AS workflow_name
     FROM {schema}.jobs j
-    LEFT JOIN {schema}.jobs root ON root.id = (j.metadata->>'flow_id')::uuid
+    LEFT JOIN {schema}.jobs root ON root.id = __flow_link__
     WHERE j.metadata @> '{{"kind": "loop"}}'::jsonb
       AND j.status = 'running'
       AND NOT j.budget_paused
+      -- A loop NODE, never merely a row whose caller-set metadata says
+      -- ``kind: loop``: a vanilla job carries a NULL ``step_key`` and its
+      -- ``flow_id`` is a fairness cohort, not a run link. Without this leg a
+      -- vanilla row that lapsed its lease and claims a lapsed cap is failed
+      -- by the wall as if it were a loop.
+      AND j.step_key IS NOT NULL
+      AND j.step_key <> '__flow__'
       -- THE CANCELLED-RUN EXCLUSION: a loop whose run already carries the
       -- operator's cancelled verdict is not this arm's to fail — the
       -- operator's cancel owns it, and the cancelled-claims arm settles it
@@ -354,8 +396,7 @@ WITH loops AS (
         OR (
             (j.lock_expires_at IS NULL OR j.lock_expires_at < clock_timestamp())
             AND j.metadata ? 'max_iterations'
-            AND COALESCE((j.metadata->>'iteration')::int, 0)
-                >= (j.metadata->>'max_iterations')::int
+            AND COALESCE(__iteration__, 0) >= __max_iterations__
         )
       )
     ORDER BY j.id
@@ -364,7 +405,10 @@ WITH loops AS (
 SELECT l.id, l.flow_id, l.step_key, l.locked_by_worker, l.attempt, l.claim_epoch,
        l.map_index, l.iteration, l.max_iterations, l.workflow_name
 FROM loops l
-"""
+""".replace("__flow_link__", LOOP_FLOW_LINK_UUID_SQL)
+    .replace("__iteration__", LOOP_COUNTER_SQL.format(key="iteration"))
+    .replace("__max_iterations__", LOOP_COUNTER_SQL.format(key="max_iterations"))
+)
 
 #: holds are free. computed FROM PG'S clock on every resume — the deadline is
 #: not burning while the loop waits on a human; the remaining is a read of the

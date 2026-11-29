@@ -34,6 +34,7 @@ from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.worker.cancel import ActiveJobRegistry, make_cancel_controller
 from taskq.worker.deps import WorkerDeps
+from tests._cancel_ctx import PollRow
 from tests.conftest import _FakePool
 
 _FAKE_DSN = "postgresql://fake:fake@fake:5432/fake"
@@ -97,12 +98,10 @@ class _OperatorCancelRowConn:
     def __init__(self, job_id: object) -> None:
         self._job_id = job_id
 
-    async def fetch(self, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
+    async def fetch(self, *_args: object, **_kwargs: object) -> list[PollRow]:
         # The poll's row shape, including the operator metadata columns (NULL
         # here: this row is a vanilla job, not a workflow node).
-        return [
-            {"id": self._job_id, "cancel_phase": 1, "cancel_reason": None, "cancel_principal": None}
-        ]
+        return [PollRow(id=self._job_id, cancel_phase=1)]
 
     async def execute(self, sql: str, *_args: object) -> str:
         raise AssertionError(f"unexpected write on the phase-1 takeover tick: {sql[:80]!r}")

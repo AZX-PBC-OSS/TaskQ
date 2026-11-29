@@ -1276,10 +1276,10 @@ async def isolate_self(
     active_entries = deps.active_jobs.all()
     loop = asyncio.get_running_loop()
     for active in active_entries:
-        active.ctx.cancel_event.set()
         if active.cancel_origin is CancelOrigin.NONE:
             active.cancel_origin = CancelOrigin.SHUTDOWN
-            active.ctx._set_cancel_origin(CancelOrigin.SHUTDOWN)  # pyright: ignore[reportPrivateUsage]  # Why: the isolate path is the other designated shutdown-side writer of the context's origin stamp, same contract as the orchestrator's cancelling phase.
+            active.ctx._set_cancel_origin(CancelOrigin.SHUTDOWN)  # pyright: ignore[reportPrivateUsage]  # Why: the isolate path is the other designated shutdown-side writer of the context's origin stamp, set before the event per the field's contract.
+        active.ctx.cancel_event.set()
         if active.cancel_phase < CancelPhase.COOPERATIVE:
             active.cancel_phase = CancelPhase.COOPERATIVE
             active.cancel_observed_at = loop.time()

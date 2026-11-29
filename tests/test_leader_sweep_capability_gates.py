@@ -4,13 +4,13 @@ sweep arm, with no log line, no metric, and no failing test.
 
 ``_sweep_loop`` skips a spec when ``any(not hasattr(ctx.backend, attr) for attr
 in spec.gated_on)``. That gate is what keeps the maintenance sweeps off the
-in-memory backend, and it is also the ONLY thing that registers the eighteen
+in-memory backend, and it is also the ONLY thing that registers the nineteen
 workflow arms — including ``wf_hold_stamp_reconcile``, which since issue #748
 is the sole repair for a job row that carries a dead ``metadata.hold`` stamp
 (the fleet's dispatch fence never claims a stamped row).
 
 A rename or removal of ``PostgresBackend.workflow_sweeps_capable`` therefore
-drops all eighteen arms in silence. Every existing pin of this table declares
+drops all nineteen arms in silence. Every existing pin of this table declares
 the marker FOR ITSELF (a double assigning ``workflow_sweeps_capable = True``),
 so nothing in the suite ever reads the real class's marker. These pins read it.
 """

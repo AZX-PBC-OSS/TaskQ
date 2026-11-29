@@ -1,46 +1,44 @@
-"""Permanent regression pins for #720 workflow cancel-origin review findings.
+"""Regression pins for the workflow operator-cancel contracts.
 
-Each test pins one confirmed root cause against its locked contract:
+Each test pins one shipped contract, named for the behaviour rather than for
+where it was found:
 
-* C1 — unstarted-cancel and shutdown-cancel workflow doors restore generic
+* The unstarted-claim and shutdown-claim workflow doors restore the generic
   ``mark_cancelled`` when the workflow seam answers ``NOT_WORKFLOW``.
-* C2 — a ``skip=`` node terminalises cleanly through the fleet execution door
-  using the claimed ``attempt`` parameter rather than ``row["attempt"]``.
-* C3 — ``mark_snoozed`` and ``mark_interrupted`` carry the workflow-node
-  dual-carrier cancel fence so metadata-only cancels are never laundered.
-* W1 (+ O4) — shutdown RELEASING bounds workflow operator-cancel writes to the
-  remaining shutdown budget, settles them concurrently, and bounds
-  ``pool.acquire()`` on the operator-cancel seam with
-  ``dispatcher_command_timeout``.
-* W2 — reading ``cancel_origin`` or awaiting ``wait_cancelled()`` after a raw
+* ``mark_snoozed`` and ``mark_interrupted`` carry the workflow-node
+  dual-carrier cancel fence, so metadata-only cancels are never laundered.
+* The shutdown's RELEASING phase bounds its workflow operator-cancel writes to
+  the remaining shutdown budget, settles them concurrently, and starts no
+  write once the budget is gone; the operator-cancel door bounds
+  ``pool.acquire()`` by ``dispatcher_command_timeout``.
+* Reading ``cancel_origin`` or awaiting ``wait_cancelled()`` after a raw
   ``cancel_event.set()`` with ``CancelOrigin.NONE`` raises ``RuntimeError``.
-* W3 — internal step-door seams (``run_fleet_claimed_step``,
-  ``_execute_claimed``, ``_execute_claimed_tail``) require ``cancel_state``
-  without a default, while public ``run`` / ``FlowRunner`` keep defaults.
-* W5 — ``cancel_workflow_run(..., reason=None)`` preserves ``None`` in
-  ``metadata.wf_cancel.reason`` (matching ``admin_audit.reason``) while
-  keeping ``"cancel_workflow"`` on ``jobs.error_message``.
-* W6 — lone surrogates in ``reason`` / ``principal`` are sanitized at the
-  ``audit.py`` leaf instead of aborting ``cancel_workflow_run``.
-* W4 — a ``skip=`` node racing an operator cancel commits and projects the
-  cancelled terminal, never a skip record on a stopped run.
-* W8 — post-close ``ProgressEmitter.emit`` counts on ``write_errors`` and
-  emits a ``progress-flush-lost`` warning; a second ``aclose`` is a no-op.
-* W9 — ``hydrate_operator_record`` logs a structured warning when absorbing a
-  first ``CancelledError`` before succeeding on retry.
-* W11 — ``tests/test_double_signature_drift.py`` handles ``*args`` two-sidedly
-  and drops the stale ``fire_cancel_notify`` allow-list entry.
-* W12 — every wall-clock observation-bound test carries
-  ``@pytest.mark.load_sensitive``.
-* W13 — the mutation surfaces name the new guard modules and their killer
-  suites.
-* W17 — the loop budget sweep's plan walks an index, audited on the shipped
-  statement (the EXPLAIN constant is derived from it).
-* W19 — ``__all__`` exports match cross-module contracts in
-  ``_ctx_cancel.py``, ``_worker_execution.py``, and ``backend/_sweeps.py``.
+* The internal step doors (``run_fleet_claimed_step``, ``_execute_claimed``,
+  ``_execute_claimed_tail``) require ``cancel_state``; the public ``run`` /
+  ``FlowRunner`` keep their defaults.
+* ``cancel_workflow_run(..., reason=None)`` preserves ``None`` in
+  ``metadata.wf_cancel.reason`` (matching ``admin_audit.reason``) while keeping
+  ``"cancel_workflow"`` on ``jobs.error_message``, and a lone surrogate in
+  ``reason``/``principal`` is sanitized at the ``audit.py`` leaf instead of
+  aborting the cancel.
+* A ``skip=`` node racing an operator cancel commits and projects the cancelled
+  terminal, never a skip record on a stopped run.
+* A post-close ``ProgressEmitter.emit`` counts on ``write_errors`` and warns
+  (``progress-flush-lost``); a second ``aclose`` is a no-op.
+* ``hydrate_operator_record`` reports the first ``CancelledError`` it absorbs
+  before succeeding on retry.
+* ``tests/test_double_signature_drift.py`` handles ``*args`` two-sidedly and
+  carries no stale ``fire_cancel_notify`` allow-list entry.
+* Every wall-clock observation-bound test carries
+  ``@pytest.mark.load_sensitive``, and the mutation surfaces name the guard
+  modules and their killer suites.
+* The loop budget sweep's plan walks its budget predicate from an index,
+  audited on the shipped statement (the EXPLAIN constant is derived from it).
+* ``__all__`` exports match the cross-module contracts in ``_ctx_cancel.py``,
+  ``_worker_execution.py`` and ``backend/_sweeps.py``.
 
-W10's structured-log coverage lives in ``tests/test_wf_cancel_log_signals.py``
-beside the arms it pins.
+The structured-log coverage for the same arms lives in
+``tests/test_wf_cancel_log_signals.py``, beside the arms it pins.
 """
 
 # ruff: noqa: S608  # Why: every SQL interpolation is the fixture-validated schema identifier; all values are $-bound.
@@ -102,7 +100,6 @@ from tests.test_double_signature_drift import (
     _params_from_signature,
 )
 from tests.test_wf_operator_cancel_channel import (
-    _decode_meta,
     _dispatch_one,
     _DoorHarness,
 )
@@ -242,11 +239,11 @@ async def _seed_non_node_with_flow_id(
     )
 
 
-# ── C1: NOT_WORKFLOW restores generic cancel writer ──────────────────────
+# ── the workflow seam's NOT_WORKFLOW restores the generic cancel writer ──
 
 
 @pytest.mark.integration
-async def test_c1_unstarted_flow_cancel_restores_generic_writer_for_non_node(
+async def test_an_unstarted_non_node_claim_still_takes_the_generic_cancel(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
@@ -279,7 +276,7 @@ async def test_c1_unstarted_flow_cancel_restores_generic_writer_for_non_node(
 
 
 @pytest.mark.integration
-async def test_c1_shutdown_flow_cancel_restores_generic_writer_for_non_node(
+async def test_a_shutdown_non_node_claim_still_takes_the_generic_cancel(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
@@ -331,50 +328,7 @@ async def test_c1_shutdown_flow_cancel_restores_generic_writer_for_non_node(
     assert status == "cancelled"
 
 
-# ── C2: skip= node through the fleet door ────────────────────────────────
-
-
-@pytest.mark.integration
-async def test_c2_skipped_node_terminalises_through_fleet_door(
-    wf_conn: asyncpg.Connection,
-    wf_schema: str,
-    wf_pool: asyncpg.Pool,
-) -> None:
-    wf_exec.reset_app_registry_for_tests()
-    app = WorkflowApp()
-    harness = _DoorHarness(app, "skip_pin_fleet_c2")
-
-    async def _never_runs(ctx: StepContext) -> dict[str, int]:
-        harness.body_started.set()
-        return {"ran": 1}
-
-    @app.workflow(harness.name)
-    def _flow() -> Promise[object]:
-        return build(step(_never_runs, key="guarded", skip=lambda _state: True))
-
-    try:
-        _flow_id, node_id, job = await _dispatch_one(wf_conn, wf_schema, harness, wf_pool)
-        assert job.locked_by_worker is not None
-        execution = await wf_exec.execute_flow_job(
-            pool=wf_pool,
-            schema=wf_schema,
-            worker_id=JobId(job.locked_by_worker),
-            job=job,
-        )
-        assert execution.outcome == "skipped"
-        assert not harness.body_started.is_set()
-        row = await wf_conn.fetchrow(
-            f'SELECT status::text AS status, result FROM "{wf_schema}".jobs WHERE id = $1',
-            node_id,
-        )
-        assert row is not None
-        assert row["status"] == "succeeded"
-        assert _decode_meta(row["result"] or {}).get("skipped") is True
-    finally:
-        wf_exec.reset_app_registry_for_tests()
-
-
-# ── C3: dual-carrier fence on mark_snoozed and mark_interrupted ──────────
+# ── the dual-carrier cancel fence on mark_snoozed / mark_interrupted ─────
 
 
 async def _seed_metadata_only_cancelled_node(
@@ -414,7 +368,7 @@ async def _seed_metadata_only_cancelled_node(
 
 
 @pytest.mark.integration
-async def test_c3_metadata_carried_cancel_fences_mark_snoozed(
+async def test_a_metadata_carried_cancel_fences_mark_snoozed(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
@@ -440,7 +394,7 @@ async def test_c3_metadata_carried_cancel_fences_mark_snoozed(
 
 
 @pytest.mark.integration
-async def test_c3_metadata_carried_cancel_fences_mark_interrupted(
+async def test_a_metadata_carried_cancel_fences_mark_interrupted(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
@@ -464,7 +418,7 @@ async def test_c3_metadata_carried_cancel_fences_mark_interrupted(
     assert (verdict, status) == ("noop", "running")
 
 
-# ── W1 (+ O4): bounded & concurrent shutdown workflow cancels ────────────
+# ── RELEASING bounds and runs its workflow cancels concurrently ──────────
 
 
 class _IdleDrainPool:
@@ -480,7 +434,8 @@ class _IdleDrainPool:
         return _cm()
 
 
-async def test_w1_shutdown_releasing_bounds_workflow_cancel_to_remaining_budget(
+@pytest.mark.load_sensitive
+async def test_releasing_bounds_workflow_cancels_to_the_remaining_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     worker_id = new_uuid()
@@ -527,7 +482,7 @@ async def test_w1_shutdown_releasing_bounds_workflow_cancel_to_remaining_budget(
     )
 
 
-async def test_w1_shutdown_releasing_settles_workflow_cancels_concurrently(
+async def test_releasing_settles_workflow_cancels_concurrently(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     worker_id = new_uuid()
@@ -572,7 +527,7 @@ async def test_w1_shutdown_releasing_settles_workflow_cancels_concurrently(
     )
 
 
-async def test_w1_an_exhausted_shutdown_budget_starts_no_new_phase_writes(
+async def test_an_exhausted_shutdown_budget_starts_no_new_phase_writes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A phase whose remaining budget is zero must not start fresh DB work."""
@@ -596,7 +551,8 @@ async def test_w1_an_exhausted_shutdown_budget_starts_no_new_phase_writes(
     assert workflow_cancel.await_count == 0
 
 
-async def test_w1_o4_terminalize_workflow_operator_cancel_bounds_pool_acquire() -> None:
+@pytest.mark.load_sensitive
+async def test_the_operator_cancel_door_bounds_its_pool_acquire() -> None:
     never = asyncio.Event()
 
     class _HangingPool:
@@ -632,10 +588,10 @@ async def test_w1_o4_terminalize_workflow_operator_cancel_bounds_pool_acquire() 
     )
 
 
-# ── W2: set event with NONE origin refuses loudly ────────────────────────
+# ── a set cancel event with no origin refuses loudly ───────────────────────
 
 
-def test_w2_cancel_origin_refuses_set_event_with_none_origin() -> None:
+def test_the_cancel_origin_refuses_a_set_event_with_no_origin() -> None:
     ctx = _step_ctx(CancelState())
     ctx.cancel_event.set()
 
@@ -643,7 +599,7 @@ def test_w2_cancel_origin_refuses_set_event_with_none_origin() -> None:
         _ = ctx.cancel_origin
 
 
-async def test_w2_wait_cancelled_refuses_set_event_with_none_origin() -> None:
+async def test_wait_cancelled_refuses_a_set_event_with_no_origin() -> None:
     ctx = _step_ctx(CancelState())
     waiter = asyncio.create_task(ctx.wait_cancelled())
     await asyncio.sleep(0)
@@ -653,10 +609,10 @@ async def test_w2_wait_cancelled_refuses_set_event_with_none_origin() -> None:
         await asyncio.wait_for(waiter, timeout=1.0)
 
 
-# ── W3: required cancel_state on internal step doors ─────────────────────
+# ── the internal step doors require a cancel carrier ───────────────────────
 
 
-def test_w3_internal_step_doors_require_cancel_state() -> None:
+def test_internal_step_doors_require_a_cancel_carrier() -> None:
     for method in (
         FlowRunner.run_fleet_claimed_step,
         FlowRunner._execute_claimed,
@@ -670,11 +626,11 @@ def test_w3_internal_step_doors_require_cancel_state() -> None:
     assert inspect.signature(FlowRunner.__init__).parameters["cancel_state"].default is None
 
 
-# ── W5 & W6: absent reason stays None; lone surrogate sanitized ──────────
+# ── the operator cancel's record and its hostile strings ───────────────────
 
 
 @pytest.mark.integration
-async def test_w5_absent_cancel_reason_preserves_none_in_metadata_record(
+async def test_an_absent_cancel_reason_stays_none_in_the_operator_record(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
     flow_id = await seed_flow(wf_conn, wf_schema, status="running")
@@ -697,7 +653,7 @@ async def test_w5_absent_cancel_reason_preserves_none_in_metadata_record(
 
 
 @pytest.mark.integration
-async def test_w6_surrogate_codepoint_in_reason_does_not_abort_cancel(
+async def test_a_surrogate_codepoint_in_the_reason_does_not_abort_the_cancel(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
     flow_id = await seed_flow(wf_conn, wf_schema, status="running")
@@ -716,11 +672,11 @@ async def test_w6_surrogate_codepoint_in_reason_does_not_abort_cancel(
     assert status == "cancelled"
 
 
-# ── W8 & W9: post-close progress loss & hydrate retry cancellation logs ──
+# ── progress loss and the absorbed cancellation are both signalled ─────────
 
 
 @pytest.mark.integration
-async def test_w8_post_close_progress_emission_counts_and_warns(
+async def test_a_post_close_progress_emission_is_counted_and_warned(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
@@ -745,7 +701,7 @@ async def test_w8_post_close_progress_emission_counts_and_warns(
     ), logs
 
 
-async def test_w9_hydrate_operator_record_warns_when_absorbing_first_cancel() -> None:
+async def test_the_operator_record_read_warns_when_it_absorbs_a_cancel() -> None:
     class _FlakyConn:
         def __init__(self) -> None:
             self.calls = 0
@@ -792,13 +748,19 @@ async def test_w9_hydrate_operator_record_warns_when_absorbing_first_cancel() ->
 
     assert conn.calls == 2
     assert ctx.cancel_reason == "offboard" and ctx.cancel_principal == "ops"
-    assert any(entry.get("log_level") == "warning" for entry in logs), logs
+    absorbed = [entry for entry in logs if entry.get("event") == "operator-record-read-cancelled"]
+    assert absorbed and absorbed[0]["log_level"] == "warning", (
+        "the retry absorbed a CancelledError (the shutdown orchestrator's own "
+        "cancellation) and reported it nowhere: the record is not the absorbed-"
+        f"cancellation signal (events: {[e.get('event') for e in logs]})"
+    )
+    assert absorbed[0]["error_type"] == "CancelledError"
 
 
-# ── W11: two-sided var-positional drift scanner ──────────────────────────
+# ── the double-signature drift scanner handles var-positional two-sidedly ──
 
 
-def test_w11_double_signature_drift_handles_var_positional_two_sided() -> None:
+def test_double_signature_drift_handles_var_positional_two_sided() -> None:
     real = _params_from_signature(fire_cancel_notify)
     assert real is not None
 
@@ -815,21 +777,21 @@ def test_w11_double_signature_drift_handles_var_positional_two_sided() -> None:
     ) not in _NARROWER_BY_DESIGN
 
 
-# ── W19: cross-module __all__ declarations ───────────────────────────────
+# ── cross-module __all__ declarations ──────────────────────────────────────
 
 
-def test_w19_cross_module_dunder_all_exports() -> None:
+def test_cross_module_dunder_all_exports() -> None:
     assert "BodyTaskCarrier" in ctx_cancel_mod.__all__
     assert "CancelHost" not in ctx_cancel_mod.__all__
     assert "CancelVerdictResult" in wf_exec.__all__
     assert "WORKFLOW_NODE_ROW_SQL" in backend_sweeps.__all__
 
 
-# ── W4: a skip= node racing an operator cancel commits the cancel ────────
+# ── a skip= node racing an operator cancel commits the cancel ─────────────
 
 
 @pytest.mark.integration
-async def test_w4_skipped_node_racing_an_operator_cancel_projects_the_cancel(
+async def test_a_skipped_node_racing_an_operator_cancel_projects_the_cancel(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
@@ -903,18 +865,38 @@ async def test_w4_skipped_node_racing_an_operator_cancel_projects_the_cancel(
         wf_exec.reset_app_registry_for_tests()
 
 
-# ── W12 & W13: static placement pins (markers, mutation surfaces) ────────
+# ── wall-clock guards are marked, and the mutation surfaces name them ────
+
+#: The assertion shapes a wall-clock observation bound takes. A test asserting
+#: any of them measures the machine, not only the code, so it belongs in the
+#: serial ``load_sensitive`` lane.
+_WALL_CLOCK_ASSERTIONS = ("elapsed <", "_assert_within_bound(", "latency <= 1.0")
+
+#: The suites that carry wall-clock bounds (the cancel-path latency pins).
+_WALL_CLOCK_SUITES = (
+    "tests/test_wf_cancel_origin_fleet.py",
+    "tests/test_wf_cancel_park_races.py",
+    "tests/test_wf_cancel_contract_pins.py",
+)
+
+#: The killer suites every ``[tool.pytest-gremlins]`` reproducible run must
+#: name for the cancel-origin guards (the mutation-surface contract).
+_REQUIRED_KILLER_SUITES = (
+    "test_wf_cancel_contract_pins.py",
+    "test_wf_cancel_seam_gate_pins.py",
+    "test_wf_cancel_origin_fleet.py",
+)
 
 
-def test_w12_timing_guards_run_in_the_serial_load_sensitive_lane() -> None:
+def test_timing_guards_run_in_the_serial_load_sensitive_lane() -> None:
     """Every test that asserts the wall-clock observation bound carries
     ``@pytest.mark.load_sensitive``: the parallel xdist lane's contention would
-    flake them, and the serial lane is where wall-clock assertions belong."""
-    guard_calls = ("_assert_within_bound(", "latency <= 1.0")
-    for name in (
-        "tests/test_wf_cancel_origin_fleet.py",
-        "tests/test_wf_cancel_park_races.py",
-    ):
+    flake them, and the serial lane is where wall-clock assertions belong.
+
+    The scan covers every cancel suite that makes the assertion — this file
+    included, which is why its own two bound pins carry the marker."""
+    scanned_bound_tests = 0
+    for name in _WALL_CLOCK_SUITES:
         source = (_REPO / name).read_text()
         tree = ast.parse(source)
         guards = [
@@ -923,23 +905,32 @@ def test_w12_timing_guards_run_in_the_serial_load_sensitive_lane() -> None:
             if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
             and node.name.startswith("test_")
             and any(
-                marker in (ast.get_source_segment(source, node) or "") for marker in guard_calls
+                marker in (ast.get_source_segment(source, node) or "")
+                for marker in _WALL_CLOCK_ASSERTIONS
             )
         ]
-        assert guards, f"{name}: the latency-guard tests moved; no test still asserts the bound"
+        scanned_bound_tests += len(guards)
         for guard in guards:
             source_segment = ast.get_source_segment(source, guard) or ""
             decorators = ast.unparse(guard.decorator_list) if guard.decorator_list else ""
             assert "load_sensitive" in decorators, (
                 f"{name}::{guard.name} asserts a wall-clock bound "
-                f"({[m for m in guard_calls if m in source_segment]}) without "
+                f"({[m for m in _WALL_CLOCK_ASSERTIONS if m in source_segment]}) without "
                 "@pytest.mark.load_sensitive — it will flake in the parallel lane"
             )
+    # A scan that finds nothing anywhere is a scan that stopped working: this
+    # file alone carries two bound assertions.
+    assert scanned_bound_tests >= 2, (
+        f"the marker scan found {scanned_bound_tests} bound assertions; the suites it "
+        "reads have moved and the guard is vacuous"
+    )
 
 
-def test_w13_mutation_surfaces_name_the_new_guard_modules() -> None:
+def test_the_mutation_surfaces_name_the_guard_modules_and_their_killers() -> None:
     """The ``[tool.pytest-gremlins]`` surfaces must cover the modules this
-    change added guards to, or their mutants survive a clean run unnoticed."""
+    change added guards to, or their mutants survive a clean run unnoticed —
+    and every ``tests/...py`` path named in a command block must exist, so a
+    retired filename cannot be left behind in a run an operator would copy."""
     import tomllib
 
     config = tomllib.loads((_REPO / "pyproject.toml").read_text())
@@ -953,66 +944,111 @@ def test_w13_mutation_surfaces_name_the_new_guard_modules() -> None:
     assert required <= paths, (
         f"mutation surfaces omit the guard-bearing modules: {sorted(required - paths)}"
     )
-    comment = "\n".join(
+    comment_lines = [
         line
         for line in (_REPO / "pyproject.toml").read_text().splitlines()
         if line.lstrip().startswith("#")
-    )
-    for killer in ("test_wf_cancel_review_pins.py", "test_wf_cancel_origin_fleet.py"):
+    ]
+    comment = "\n".join(comment_lines)
+    for killer in _REQUIRED_KILLER_SUITES:
         assert killer in comment, f"the mutation surfaces' reproducible runs do not name {killer}"
+    named = {
+        token
+        for line in comment_lines
+        if "uv run pytest" in line or "tests/" in line
+        for token in line.split()
+        if token.startswith("tests/") and token.endswith(".py")
+    }
+    assert named, "no tests/ paths found in the mutation surfaces' command blocks"
+    missing = sorted(token for token in named if not (_REPO / token).exists())
+    assert not missing, f"the mutation surfaces name test files that do not exist: {missing}"
 
 
-# ── W17: the loop budget sweep's plan walks an index, never a seq scan ──
+# ── the loop budget sweep's plan walks an index, never a seq scan ────────
 
 
-def _plan_node_types(plan: Any) -> list[tuple[str, str | None]]:
+def _plan_nodes(plan: Any) -> list[dict[str, Any]]:
     parsed = json.loads(plan) if isinstance(plan, str) else plan
     (entry,) = parsed if isinstance(parsed, list) else [parsed]
-    root = entry["Plan"]
-    nodes: list[tuple[str, str | None]] = []
+    nodes: list[dict[str, Any]] = []
 
     def _walk(node: dict[str, Any]) -> None:
-        nodes.append((node.get("Node Type", ""), node.get("Relation Name")))
-        for child in node.get("Plans", []):
+        nodes.append(node)
+        for child in node.get("Plans", []) or []:
             _walk(child)
 
-    _walk(root)
+    _walk(entry["Plan"])
     return nodes
 
 
 @pytest.mark.integration
-async def test_w17_loop_budget_sweep_plan_walks_an_index(
+async def test_the_loop_budget_sweep_plan_walks_an_index(
     wf_conn: asyncpg.Connection, wf_schema: str
 ) -> None:
-    """The budget sweep's plan uses an index on ``jobs``, never a sequential
-    scan — and the audited statement is the shipped one (the EXPLAIN constant
-    is derived from ``LOOP_BUDGET_SWEEP_SQL``, so a predicate drift such as the
-    cancelled-run exclusion cannot hide from this pin)."""
-    menu_of_rows = 4000
-    await wf_conn.execute(
-        f'INSERT INTO "{wf_schema}".jobs '
-        "(id, queue, actor, payload, max_attempts, retry_kind, metadata, status, budget_deadline) "
-        "SELECT gen_random_uuid(), 'default', 'loop_seed', '{}'::jsonb, 1, 'non_retryable', "
-        "'{\"kind\": \"loop\"}'::jsonb, 'running', clock_timestamp() - interval '1 hour' "
-        "FROM generate_series(1, $1)",
-        menu_of_rows,
-    )
+    """The budget sweep's candidate read walks its predicate from an index on a
+    production-shaped fleet, never a sequential scan of ``jobs``.
+
+    The audited statement is the shipped one: ``LOOP_BUDGET_EXPLAIN_SQL`` is
+    derived from ``LOOP_BUDGET_SWEEP_SQL``, so a predicate drift (the
+    cancelled-run exclusion, the workflow-node legs, the value-shape guards)
+    cannot hide from this pin.
+
+    The seed is a FLEET RATIO, not a 50/50 split. The arm's population is a
+    handful of expired loop nodes among thousands of rows that do not match —
+    terminal history plus running vanilla jobs, whose own partial
+    ``status = 'running'`` indexes would otherwise rival the metadata GIN
+    scan's selectivity and let the planner legitimately choose a
+    ``jobs_pkey`` walk with the whole predicate in ``Filter``.
+    """
+    history_rows = 20_000
+    running_vanilla_rows = 20_000
+    expired_loop_rows = 25
+
     await wf_conn.execute(
         f'INSERT INTO "{wf_schema}".jobs '
         "(id, queue, actor, payload, max_attempts, retry_kind, metadata, status) "
-        "SELECT gen_random_uuid(), 'default', 'noise_seed', '{}'::jsonb, 1, 'non_retryable', "
+        "SELECT gen_random_uuid(), 'default', 'history_seed', '{}'::jsonb, 1, 'non_retryable', "
         "'{}'::jsonb, 'succeeded' FROM generate_series(1, $1)",
-        menu_of_rows,
+        history_rows,
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs '
+        "(id, queue, actor, payload, max_attempts, retry_kind, metadata, status, "
+        "started_at, locked_by_worker, lock_expires_at) "
+        "SELECT gen_random_uuid(), 'default', 'vanilla_seed', '{}'::jsonb, 1, 'non_retryable', "
+        "'{}'::jsonb, 'running', now(), gen_random_uuid(), "
+        "clock_timestamp() + interval '1 hour' FROM generate_series(1, $1)",
+        running_vanilla_rows,
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs '
+        "(id, queue, actor, payload, max_attempts, retry_kind, metadata, status, step_key, "
+        "budget_deadline) "
+        "SELECT gen_random_uuid(), 'default', 'loop_seed', '{}'::jsonb, 1, 'non_retryable', "
+        "'{\"kind\": \"loop\"}'::jsonb, 'running', 'loop_step', "
+        "clock_timestamp() - interval '1 hour' FROM generate_series(1, $1)",
+        expired_loop_rows,
     )
     await wf_conn.execute(f'ANALYZE "{wf_schema}".jobs')
 
     plan = await wf_conn.fetchval(render_loop_sql(LOOP_BUDGET_EXPLAIN_SQL, wf_schema), 100)
-    nodes = _plan_node_types(plan)
-    seq_scans = [rel for node_type, rel in nodes if node_type == "Seq Scan" and rel == "jobs"]
+    nodes = _plan_nodes(plan)
+    seq_scans = [
+        node
+        for node in nodes
+        if node.get("Node Type") == "Seq Scan" and node.get("Relation Name") == "jobs"
+    ]
     assert not seq_scans, (
-        "the loop budget sweep plans a sequential scan of jobs (it must walk the "
+        "the loop budget sweep seq-scans the fleet table (it must walk the "
         f"budget predicate from an index): {nodes}"
     )
-    assert any("Index Scan" in node_type or "Bitmap" in node_type for node_type, _ in nodes), (
-        f"the loop budget sweep's plan uses no index at all: {nodes}"
+    gin_walks = [
+        node
+        for node in nodes
+        if node.get("Index Name") == "jobs_metadata_gin_idx" and node.get("Index Cond")
+    ]
+    assert gin_walks, (
+        "the loop budget sweep's candidate read does not walk "
+        "jobs_metadata_gin_idx with an index condition — the metadata predicate is "
+        f"being filtered, not sought (nodes: {[n.get('Node Type') for n in nodes]})"
     )

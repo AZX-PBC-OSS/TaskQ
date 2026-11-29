@@ -58,6 +58,7 @@ from taskq.worker.deps import WorkerDeps
 from taskq.worker.heartbeat import (
     _SELECT_RUNNING_JOBS_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: the probe executes the rendered isolate selection to prove the vanilla cohort is still admitted by it.
 )
+from tests._cancel_ctx import PollRow
 from tests.conftest import _FakePool
 
 _FAKE_DSN = "postgresql://fake:fake@fake:5432/fake"
@@ -70,23 +71,8 @@ class _StubPayload(BaseModel):
     pass
 
 
-class _PollRow(dict[str, object]):
-    """A polled row as the widened projection returns it (by name only)."""
-
-    def __init__(
-        self,
-        *,
-        id: object,
-        cancel_phase: object,
-        cancel_reason: object = None,
-        cancel_principal: object = None,
-    ) -> None:
-        super().__init__(
-            id=id,
-            cancel_phase=cancel_phase,
-            cancel_reason=cancel_reason,
-            cancel_principal=cancel_principal,
-        )
+#: The poll projection's row (shared with the other cancel-watch suites).
+_PollRow = PollRow
 
 
 class _Recorder:

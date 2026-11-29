@@ -539,7 +539,15 @@ WITH targets AS (
            j.status::text AS from_state,
            {wf_emit_validated_reservation_width}
     FROM {schema}.jobs AS j
-    WHERE (j.metadata->>'flow_id')::uuid = $1
+    -- The run's NODES: the metadata link predicate and the step-key leg are
+    -- both restated here (not merely implied by the cast) so the qual matches
+    -- ``jobs_wf_flow_nodes_idx`` (``WHERE step_key IS NOT NULL AND metadata ?
+    -- 'flow_id'``) and vanilla rows — which may carry a free-form
+    -- ``metadata.flow_id`` with a NULL ``step_key`` — are never evaluated by
+    -- the ::uuid cast at all.
+    WHERE j.metadata ? 'flow_id'
+      AND j.step_key IS NOT NULL
+      AND (j.metadata->>'flow_id')::uuid = $1
       AND status NOT IN ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned')
       -- A materialized terminal effect owns an independent ordinary policy.
       -- Its committed intent has already been granted this one physical job;

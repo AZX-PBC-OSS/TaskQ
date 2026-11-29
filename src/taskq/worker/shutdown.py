@@ -42,7 +42,7 @@ import signal
 import sys
 from datetime import timedelta
 from enum import IntEnum
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, assert_never
 from uuid import UUID
 
 import asyncpg
@@ -59,6 +59,7 @@ from taskq.constants import (
     require_schema,
 )
 from taskq.context import CancelOrigin
+from taskq.exceptions import settlement_stage_of
 from taskq.obs import get_logger, record_cancel_actored
 from taskq.progress._buffer import (
     _terminal_seq_and_state,  # pyright: ignore[reportPrivateUsage]  # Why: the release write carries the coalesced buffer exactly as the consumer's own terminal writes do, one seq/state projection, not a second copy.
@@ -450,11 +451,19 @@ def _release_hold(
 
 
 class _ReleaseTally(NamedTuple):
-    """One RELEASING entry's disposition counts (exactly one is 1, or none)."""
+    """One RELEASING entry's disposition: exactly one count is 1.
+
+    The four fields partition the entries the phase started, so
+    ``released + noop + cancelled + unsettled`` equals the phase's entry count.
+    ``noop`` means **cleanly fenced** (the row already moved or settled under
+    another writer), never a write that failed or was cut; those are
+    ``unsettled``.
+    """
 
     released: int = 0
     noop: int = 0
     cancelled: int = 0
+    unsettled: int = 0
 
 
 def _phase_budget(
@@ -477,7 +486,9 @@ def _phase_budget(
     return max(0.0, settings.termination_grace_period - (loop.time() - started_at))
 
 
-async def _run_bounded[T](calls: dict[asyncio.Task[T], JobId], budget: float) -> dict[JobId, T]:
+async def _run_bounded[T](
+    calls: dict[asyncio.Task[T], JobId], budget: float, *, phase: str
+) -> dict[JobId, T]:
     """Await one phase's per-entry tasks within the shutdown's remaining budget.
 
     Bounded by one ``asyncio.wait`` over all the entries, not a per-entry
@@ -493,6 +504,9 @@ async def _run_bounded[T](calls: dict[asyncio.Task[T], JobId], budget: float) ->
     the cancel still completes its work.
 
     A task that raised propagates, as the serial phase it replaces did.
+
+    *phase* names the phase for the absorbed-cancellation record: a responder
+    asking why the drain did not stop needs to know which phase absorbed it.
     """
     if not calls:
         return {}
@@ -527,10 +541,11 @@ async def _run_bounded[T](calls: dict[asyncio.Task[T], JobId], budget: float) ->
         _log.warning(
             "shutdown-phase-cancel-absorbed",
             kind="shutdown_phase_cancel_absorbed",
+            phase=phase,
             entries=len(calls),
             note="an external cancellation of the orchestrator was absorbed by "
-            "the per-entry arms; they finished their own writes and the phase "
-            "continued",
+            "the per-entry arms; the phase continued, and an arm that detached "
+            "its shielded write did so without awaiting its completion",
         )
         done = {task for task in calls if not task.cancelled()}
     finally:
@@ -560,11 +575,13 @@ async def _shielded_mark_cancelled(
     *,
     attempt: int,
     claim_epoch: int | None,
-) -> bool:
-    """One shielded ``mark_cancelled`` write: True when this write
-    landed, False when cancelled or when the backend failed (warned as
-    ``cancel-pg-write-failed``, never raised — the shutdown walk
-    continues past it)."""
+) -> bool | None:
+    """One shielded ``mark_cancelled`` write: True when this write landed,
+    False when the fence declined it (another writer owns the row), and
+    ``None`` when the write did not answer at all — cancelled or failed
+    (warned as ``cancel-pg-write-failed``, never raised, the shutdown walk
+    continues past it). "Did not land" and "did not answer" are different
+    operational facts and the phase's account must not blur them."""
     try:
         return await shield_with_retrieval(
             backend.mark_cancelled(
@@ -575,30 +592,33 @@ async def _shielded_mark_cancelled(
             )
         )
     except asyncio.CancelledError:
-        return False
+        return None
     except Exception as exc:
         _log.warning(
             "cancel-pg-write-failed",
             job_id=str(job_id),
+            error_type=type(exc).__name__,
             error=str(exc),
         )
-        return False
+        return None
 
 
 async def _shielded_workflow_cancel(
     deps: "WorkerDeps",
     worker_id: UUID,
     active: "_ActiveJob",
-) -> WorkflowCancelVerdict:
+) -> WorkflowCancelVerdict | None:
     """One shielded workflow-aware operator-cancel terminal.
 
     The same contract as :func:`_shielded_mark_cancelled`: the shutdown walk
-    must continue past a failed or interrupted write. Cancellation returns
-    ``FENCED`` immediately; an infra failure is logged
-    (``workflow-cancel-write-failed``) before the same verdict — this write
-    just did not land — never as ``NOT_WORKFLOW``,
-    which would send the caller back to the generic verdict this route exists
-    to avoid.
+    must continue past a failed or interrupted write. The seam's own verdict
+    is passed through unchanged; a cancellation or an infra failure returns
+    ``None`` — this write did not answer — after logging
+    (``workflow-cancel-write-failed``) with the failure class, the settlement
+    stage and the pool-checkout bound, so a pool-acquire timeout and a
+    Postgres error are distinguishable in the record. ``None`` is never
+    ``NOT_WORKFLOW``, which would send the caller back to the generic verdict
+    this route exists to avoid.
     """
     try:
         return await shield_with_retrieval(
@@ -611,14 +631,17 @@ async def _shielded_workflow_cancel(
             )
         )
     except asyncio.CancelledError:
-        return WorkflowCancelVerdict.FENCED
+        return None
     except Exception as exc:
         _log.warning(
             "workflow-cancel-write-failed",
             job_id=str(active.job_id),
+            error_type=type(exc).__name__,
+            stage=settlement_stage_of(exc) or "terminalize_workflow_operator_cancel",
+            acquire_timeout_s=deps.settings.dispatcher_command_timeout,
             error=str(exc),
         )
-        return WorkflowCancelVerdict.FENCED
+        return None
 
 
 async def _release_operator_verdict(
@@ -626,7 +649,7 @@ async def _release_operator_verdict(
     backend: Backend,
     worker_id: UUID,
     active: "_ActiveJob",
-) -> bool:
+) -> "_ReleaseTally":
     """Write one operator-cancel verdict for a still-registered entry.
 
     A workflow claim's terminal belongs to the workflow engine (its step
@@ -637,21 +660,33 @@ async def _release_operator_verdict(
     with no ``step_key``, and returning on that verdict would drop the
     operator's cancel entirely.
 
-    Returns whether this call's write landed.
+    Returns this entry's single-unit disposition: ``cancelled`` when the
+    verdict landed, ``noop`` when a peer owns the row (a clean refusal), and
+    ``unsettled`` when the write did not answer.
     """
     if active.workflow_claim:
         verdict = await _shielded_workflow_cancel(deps, worker_id, active)
-        if verdict is WorkflowCancelVerdict.APPLIED:
-            return True
-        if verdict is not WorkflowCancelVerdict.NOT_WORKFLOW:
-            return False
-    return await _shielded_mark_cancelled(
+        if verdict is None:
+            return _ReleaseTally(unsettled=1)
+        match verdict:
+            case WorkflowCancelVerdict.APPLIED:
+                return _ReleaseTally(cancelled=1)
+            case WorkflowCancelVerdict.FENCED:
+                return _ReleaseTally(noop=1)
+            case WorkflowCancelVerdict.NOT_WORKFLOW:
+                pass  # the vanilla row's generic verdict below owns it
+            case _ as unreachable:
+                assert_never(unreachable)
+    landed = await _shielded_mark_cancelled(
         backend,
         active.job_id,
         worker_id,
         attempt=active.ctx.attempt,
         claim_epoch=active.ctx.claim_epoch,
     )
+    if landed is None:
+        return _ReleaseTally(unsettled=1)
+    return _ReleaseTally(cancelled=1) if landed else _ReleaseTally(noop=1)
 
 
 async def orchestrate_shutdown(
@@ -724,24 +759,25 @@ async def orchestrate_shutdown(
         deps.shutdown_phase = ShutdownPhase.CANCELLING
         cancel_grace = settings.cancellation_grace_period
         for active in deps.active_jobs.all():
+            # Stamp the shutdown as the cancel's origin BEFORE the event is
+            # set (the CancelOps field contract: the origin is readable the
+            # instant the event is), unless an operator's cancel was already
+            # observed (the controller's PG-observation arms stamp operator;
+            # the row says who asked). The consumer's terminal routing reads
+            # the origin: shutdown releases the attempt back to the fleet
+            # (interrupted), an operator's keeps the cancel ladder. A later
+            # operator cancel still wins: the controller overrides the stamp
+            # on its next observation, and mark_interrupted's cancel_phase = 0
+            # fence declines the row either way.
+            if active.cancel_origin is CancelOrigin.NONE:
+                active.cancel_origin = CancelOrigin.SHUTDOWN
+                active.ctx._set_cancel_origin(CancelOrigin.SHUTDOWN)  # pyright: ignore[reportPrivateUsage]  # Why: the orchestrator is the designated shutdown-side writer of the context's origin stamp (set before cancel_event.set(), per the field's contract).
             active.ctx.cancel_event.set()
             if active.cancel_phase < CancelPhase.COOPERATIVE:
                 active.cancel_phase = CancelPhase.COOPERATIVE
                 active.cancel_observed_at = loop.time()
             elif active.cancel_observed_at is None:
                 active.cancel_observed_at = loop.time()
-            # Stamp the shutdown as the cancel's origin, unless an
-            # operator's cancel was already observed (the controller's
-            # PG-observation arms stamp operator; the row says who asked).
-            # The consumer's terminal routing reads the origin: shutdown
-            # releases the attempt back to the fleet (interrupted), an
-            # operator's keeps the cancel ladder. A later operator cancel
-            # still wins: the controller overrides the stamp on its next
-            # observation, and mark_interrupted's cancel_phase = 0 fence
-            # declines the row either way.
-            if active.cancel_origin is CancelOrigin.NONE:
-                active.cancel_origin = CancelOrigin.SHUTDOWN
-                active.ctx._set_cancel_origin(CancelOrigin.SHUTDOWN)  # pyright: ignore[reportPrivateUsage]  # Why: the orchestrator is the designated shutdown-side writer of the context's origin stamp (set alongside cancel_event.set(), per the field's contract).
         _log.info(
             "shutdown-phase",
             kind="shutdown_phase",
@@ -853,7 +889,7 @@ async def orchestrate_shutdown(
             for active in deps.active_jobs.all()
             if active.cancel_phase <= CancelPhase.FORCED
         }
-        escalated_by_job = await _run_bounded(probes, force_budget)
+        escalated_by_job = await _run_bounded(probes, force_budget, phase="FORCING")
 
         # The process-side half of forcing for every entry the drain has not
         # already taken over, run outside the budget clock: the local cancel
@@ -907,6 +943,12 @@ async def orchestrate_shutdown(
             active_jobs_count=deps.active_jobs.count(),
             deliveries_delivered=deliveries_delivered,
             deliveries_refused=deliveries_refused,
+            # The probes that never answered: an exhausted budget cancels them
+            # before their first step, so the phase's row-side half did not
+            # run for those entries. ``probes_failed`` is the subset whose
+            # write raised (already warned): it ran and could not answer.
+            unprobed=len(probes) - len(escalated_by_job),
+            probes_failed=sum(1 for value in escalated_by_job.values() if value is None),
             elapsed_seconds=loop.time() - t0,
         )
 
@@ -962,9 +1004,7 @@ async def orchestrate_shutdown(
                 # wake-ups settle with the row); the attempt's own
                 # registration says which, so both arms are ONE shielded
                 # write with no decision I/O in the cancellable window.
-                return _ReleaseTally(
-                    cancelled=int(await _release_operator_verdict(deps, backend, worker_id, active))
-                )
+                return await _release_operator_verdict(deps, backend, worker_id, active)
             _buf = deps.progress_buffers.get(active.job_id)
             _seq, _state = _terminal_seq_and_state(_buf)
             try:
@@ -980,7 +1020,10 @@ async def orchestrate_shutdown(
                     )
                 )
             except asyncio.CancelledError:
-                return _ReleaseTally()
+                # The shielded write is detached, not awaited: its outcome is
+                # unknown when the account is written, which is exactly
+                # ``unsettled``.
+                return _ReleaseTally(unsettled=1)
             except Exception as exc:
                 # No retry, no disown. The row stays running and locked.
                 # Its recovery is the lease-expiry reclaim sweep. What
@@ -1013,9 +1056,10 @@ async def orchestrate_shutdown(
                 _log.warning(
                     "release-pg-write-failed",
                     job_id=str(active.job_id),
+                    error_type=type(exc).__name__,
                     error=str(exc),
                 )
-                return _ReleaseTally()
+                return _ReleaseTally(unsettled=1)
             if outcome == "noop":
                 # The fence declined: the row is no longer this worker's to
                 # release (its own consumer already terminalised it, or an
@@ -1033,12 +1077,10 @@ async def orchestrate_shutdown(
                     worker_id=str(worker_id),
                     cancel_origin=int(active.cancel_origin),
                 )
-                return _ReleaseTally(
-                    noop=1,
-                    cancelled=int(
-                        await _release_operator_verdict(deps, backend, worker_id, active)
-                    ),
-                )
+                # ONE disposition for this entry: the operator verdict's own
+                # (cancelled / noop / unsettled). Counting the fence refusal
+                # here as well reported two dispositions for one entry.
+                return await _release_operator_verdict(deps, backend, worker_id, active)
             return _ReleaseTally(released=1)
 
         # One task per entry, settled concurrently inside the remaining
@@ -1051,11 +1093,16 @@ async def orchestrate_shutdown(
             ): active.job_id
             for active in deps.active_jobs.all()
         }
-        tallies = await _run_bounded(release_calls, release_budget)
+        tallies = await _run_bounded(release_calls, release_budget, phase="RELEASING")
         released_count = sum(tally.released for tally in tallies.values())
         noop_count = sum(tally.noop for tally in tallies.values())
         cancelled_count = sum(tally.cancelled for tally in tallies.values())
-        unsettled_count = len(release_calls) - len(tallies)
+        # Every started entry lands in exactly one bucket: the tallies that
+        # answered, plus the entries whose task answered nothing at all (the
+        # budget expired first).
+        unsettled_count = sum(tally.unsettled for tally in tallies.values()) + (
+            len(release_calls) - len(tallies)
+        )
         _log.info(
             "shutdown-phase",
             kind="shutdown_phase",
@@ -1065,8 +1112,11 @@ async def orchestrate_shutdown(
             noop=noop_count,
             cancelled=cancelled_count,
             # Entries whose write did not answer inside the remaining budget
-            # (the watchdog owns their residue). Surfaced so an exhausted
-            # phase never reads as a clean one.
+            # (the watchdog owns their residue), whether the budget expired
+            # before the task answered or the write itself was detached/failed.
+            # ``noop`` is the clean refusal (a peer settled the row), never a
+            # write that did not land. Surfaced so an exhausted phase never
+            # reads as a clean one.
             unsettled=unsettled_count,
             elapsed_seconds=loop.time() - t0,
         )

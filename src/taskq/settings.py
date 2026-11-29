@@ -38,6 +38,7 @@ from taskq.connections import (
 )
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
     DEFAULT_EVENT_RETENTION_PERIOD,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
@@ -1077,7 +1078,7 @@ class WorkerSettings(TaskQSettings):
         "dispatcher pool. Bypasses PgBouncer.",
     )
     dispatcher_command_timeout: float = Field(
-        default=5.0,
+        default=DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
         ge=1.0,
         description="TASKQ_DISPATCHER_COMMAND_TIMEOUT (seconds). Per-query "
         "timeout for the dispatcher pool and the TaskQ-built leader "

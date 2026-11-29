@@ -7,6 +7,10 @@ The context is shaped for the cancel ladder's seams: a real bound logger
 (``bind_job_context``) so job-scoped log assertions see the envelope, and
 a ``SubJobEnqueuer`` stubbed to ``None`` on every dependency, because the
 cancel path must never actually enqueue a sub-job for these scenarios.
+
+It also owns :class:`PollRow`, the poll projection's row fake, generated
+from the projection's own column declaration so the double cannot drift
+from the statement it stands in for.
 """
 
 from __future__ import annotations
@@ -16,11 +20,30 @@ from uuid import UUID
 import structlog
 from pydantic import BaseModel
 
+from taskq.backend._sql import CANCEL_RECORD_ALIASES
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.context import JobContext
 from taskq.obs import bind_job_context
 
-__all__ = ["StubPayload", "make_ctx"]
+__all__ = ["PollRow", "StubPayload", "make_ctx"]
+
+
+class PollRow(dict[str, object]):
+    """A row as ``POLL_CANCEL_FLAGS_SQL`` / ``READ_CANCEL_RECORD_SQL`` return it.
+
+    The cancel-record columns are generated from the statements' own field
+    declaration (``taskq.backend._sql.CANCEL_RECORD_FIELDS``), so a column
+    added to the projection is present here without a hand edit — a dict
+    subclass, so ``row["id"]``/``row[alias]`` read like asyncpg ``Record``s.
+    """
+
+    def __init__(self, *, id: object, cancel_phase: object, **extra: object) -> None:
+        super().__init__(
+            id=id,
+            cancel_phase=cancel_phase,
+            **{alias: extra.pop(alias, None) for alias in CANCEL_RECORD_ALIASES},
+            **extra,
+        )
 
 
 class StubPayload(BaseModel):

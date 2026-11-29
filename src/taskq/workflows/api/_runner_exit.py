@@ -30,8 +30,6 @@ from taskq.backend._protocol import JobId
 from taskq.constants import WF_CANCEL_METADATA_KEY, WF_CANCEL_PRINCIPAL_KEY, WF_CANCEL_REASON_KEY
 from taskq.obs import get_logger
 from taskq.workflows._types import FinalizeResult, _jsonb
-from taskq.workflows.api._graph import Exit
-from taskq.workflows.api._runner_codec import jsonable
 from taskq.workflows.api._runner_errors import WorkflowRunError
 from taskq.workflows.api._sql_runner import (
     CANCEL_NODES_SQL_TEMPLATE,
@@ -87,7 +85,7 @@ class ExitOps(_ExitHost):
         row: dict[str, Any],
         attempt: int,
         node: Any,
-        exit_value: Exit[object],
+        exit_result: dict[str, object],
         *,
         claim_epoch: int = 0,
         ledger_id: JobId | None = None,
@@ -104,7 +102,13 @@ class ExitOps(_ExitHost):
         workflow COMPLETE. The LEDGER records the exit on the exited
         node's own terminal row (the result carries the marker) — keyed
         on the EXACT claim identity (the claim's own row id + instant),
-        never a four-expression fallback."""
+        never a four-expression fallback.
+
+        *exit_result* is the envelope the body boundary already encoded and
+        validated (an unencodable payload is an authoring failure the body
+        ladder names, never a machinery escape): one producer of the envelope,
+        so this tail cannot encode a second, divergent shape.
+        """
         step_key: str = row["step_key"]
         exit_final = await finalize_node(
             self.pool,
@@ -116,7 +120,7 @@ class ExitOps(_ExitHost):
             attempt=attempt,
             claim_epoch=claim_epoch,
             outcome="succeeded",
-            result={"value": jsonable(exit_value.payload), "exit": True},
+            result=exit_result,
             map_index=row["map_index"],
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
@@ -127,8 +131,10 @@ class ExitOps(_ExitHost):
         # runtime guess), skipped with the record. Bounded by the graph's size;
         # a downstream row that is already terminal (or does not exist — an
         # unspawned map join) is untouched.
-        # A late Exit on an already-cancelled run commits `cancelled`, not the
-        # requested success; it cannot resolve descendants as skipped-succeeded.
+        # A late Exit on a run that already committed a terminal (a cancelled
+        # run's `cancelled`, a fenced claim whose row had already moved) cannot
+        # resolve descendants as skipped-succeeded: only a finalize that
+        # actually committed `succeeded` owns them.
         descendants: set[str] = (
             self._descendants_of(step_key) if exit_final.outcome == "succeeded" else set()
         )

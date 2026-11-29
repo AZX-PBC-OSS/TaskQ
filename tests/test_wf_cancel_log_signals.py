@@ -225,6 +225,7 @@ async def test_shielded_workflow_cancel_warns_on_an_infra_failure(
     monkeypatch.setattr(shutdown_mod, "terminalize_workflow_operator_cancel", _boom)
     deps = Mock()
     deps.workflow_execution_capable = True
+    deps.settings.dispatcher_command_timeout = 5.0
     active = _active(new_uuid(), new_uuid())
 
     with structlog.testing.capture_logs() as logs:
@@ -232,10 +233,14 @@ async def test_shielded_workflow_cancel_warns_on_an_infra_failure(
             deps, new_uuid(), active
         )
 
-    assert verdict is WorkflowCancelVerdict.FENCED
+    # The write did not answer: not a clean refusal, not a verdict.
+    assert verdict is None
     records = _events(logs, "workflow-cancel-write-failed")
     assert records and records[0]["log_level"] == "warning"
     assert records[0]["job_id"] == str(active.job_id)
+    assert records[0]["error_type"] == "RuntimeError"
+    assert records[0]["stage"] == "terminalize_workflow_operator_cancel"
+    assert records[0]["acquire_timeout_s"] == 5.0
 
 
 async def test_an_absorbed_phase_cancellation_is_reported() -> None:
@@ -255,7 +260,7 @@ async def test_an_absorbed_phase_cancellation_is_reported() -> None:
 
     async def _phase() -> dict[JobId, str]:
         return await shutdown_mod._run_bounded(  # pyright: ignore[reportPrivateUsage]  # Why: the phase runner's cancellation arm is the subject.
-            calls, 30.0
+            calls, 30.0, phase="RELEASING"
         )
 
     orchestrator = asyncio.create_task(_phase())
@@ -268,6 +273,7 @@ async def test_an_absorbed_phase_cancellation_is_reported() -> None:
     records = _events(logs, "shutdown-phase-cancel-absorbed")
     assert records and records[0]["log_level"] == "warning"
     assert records[0]["entries"] == 1
+    assert records[0]["phase"] == "RELEASING"
 
 
 # ── worker/cancel.py: the operator-record read's three traces ────────────
@@ -503,6 +509,7 @@ async def test_a_failed_cancelled_terminal_inside_the_attempt_task_warns(
                 worker_id=JobId(worker_id),
                 job=job,
                 cancel_state=state,
+                acquire_timeout=5.0,
             )
 
         records = _events(logs, "workflow-cancel-terminal-failed")
@@ -510,8 +517,107 @@ async def test_a_failed_cancelled_terminal_inside_the_attempt_task_warns(
         assert records[0]["job_id"] == str(job.id)
         assert records[0]["flow_id"] == str(flow_id)
         assert records[0]["error_type"] == "RuntimeError"
+        # The failure record names the settlement step and the bound the
+        # attempt was dispatched under, so a stalled step and a failing
+        # statement are distinguishable at 3am.
+        assert records[0]["stage"] == "terminalize_operator_cancelled_claim"
+        assert records[0]["acquire_timeout_s"] == 5.0
     finally:
         wf_exec.reset_app_registry_for_tests()
+
+
+async def test_a_timed_out_cancelled_terminal_names_the_step_and_the_bound(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exhausted pool on the cancelled-claim terminal is diagnosable.
+
+    ``asyncio.timeout`` and ``asyncpg.Pool.acquire(timeout=…)`` both raise a
+    ``TimeoutError`` with an empty message, so a log record built from
+    ``str(exc)`` alone cannot tell this apart from a Postgres error — nor say
+    which settlement step stalled. The door raises a ``TimeoutError`` whose
+    message names the step and its bound, tagged with the step's name.
+    """
+    from taskq.exceptions import settlement_stage_of
+
+    never = asyncio.Event()
+
+    class _HangingPool:
+        def acquire(self, *, timeout: float | None = None) -> Any:
+            @contextlib.asynccontextmanager
+            async def _cm() -> AsyncGenerator[None, None]:
+                await asyncio.wait_for(never.wait(), timeout=timeout)
+                yield None
+
+            return _cm()
+
+    with pytest.raises(TimeoutError) as caught:
+        await asyncio.wait_for(
+            wf_exec.terminalize_operator_cancelled_claim(
+                cast(Any, _HangingPool()),
+                schema=wf_schema,
+                worker_id=JobId(new_uuid()),
+                job_id=JobId(new_uuid()),
+                attempt=1,
+                claim_epoch=0,
+                acquire_timeout=0.05,
+            ),
+            timeout=2.0,
+        )
+
+    message = str(caught.value)
+    assert "read_claim" in message and "0.05" in message, (
+        f"the timed-out settlement step does not name itself or its bound: {message!r}"
+    )
+    assert settlement_stage_of(caught.value) == "read_claim"
+
+
+@pytest.mark.integration
+async def test_a_finalize_timeout_names_the_step_and_the_bound(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The engine-finalize wait carries the same diagnostics as pool acquisition.
+
+    This drives the public cancelled-claim door past its real claim read into
+    ``_finalize_within``: the engine statement hangs, the attempt's bound
+    expires, and the escaping ``TimeoutError`` names ``finalize_node`` and the
+    bound rather than reducing to the empty ``asyncio.timeout`` message.
+    """
+    from taskq.exceptions import settlement_stage_of
+    from taskq.workflows import engine
+
+    node_id, holder, _flow_id, attempt, claim_epoch = await _seed_claimed_node(wf_conn, wf_schema)
+    never = asyncio.Event()
+
+    async def _hang(*args: object, **kwargs: object) -> None:
+        await never.wait()
+
+    monkeypatch.setattr(engine, "finalize_node", _hang)
+
+    with pytest.raises(TimeoutError) as caught:
+        await asyncio.wait_for(
+            wf_exec.terminalize_operator_cancelled_claim(
+                wf_pool,
+                schema=wf_schema,
+                worker_id=holder,
+                job_id=node_id,
+                attempt=attempt,
+                claim_epoch=claim_epoch,
+                acquire_timeout=0.05,
+            ),
+            timeout=2.0,
+        )
+
+    message = str(caught.value)
+    assert "finalize_node" in message and "0.05" in message, (
+        f"the engine-finalize timeout does not name its step and bound: {message!r}"
+    )
+    assert settlement_stage_of(caught.value) == "finalize_node"
 
 
 # ── workflows/api/_runner_loop.py: the loop's cancellation traces ────────
@@ -520,7 +626,7 @@ async def test_a_failed_cancelled_terminal_inside_the_attempt_task_warns(
 _loop_compiled: Any = None
 
 
-def _loop_runner(pool: object) -> FlowRunner:
+def _loop_runner(pool: object, *, acquire_timeout: float | None = None) -> FlowRunner:
     global _loop_compiled
     if _loop_compiled is None:
         app = WorkflowApp()
@@ -534,7 +640,11 @@ def _loop_runner(pool: object) -> FlowRunner:
 
         _loop_compiled = app.get("log_signals_loop")
     return FlowRunner(
-        _loop_compiled, cast(Any, pool), "taskq_log_signals", worker_id=JobId(new_uuid())
+        _loop_compiled,
+        cast(Any, pool),
+        "taskq_log_signals",
+        worker_id=JobId(new_uuid()),
+        acquire_timeout=acquire_timeout,
     )
 
 
@@ -547,12 +657,85 @@ class _FailingConn:
 
 
 class _FailingPool:
-    def acquire(self) -> Any:
+    def acquire(self, *, timeout: float | None = None) -> Any:
         @contextlib.asynccontextmanager
         async def _cm() -> AsyncGenerator[_FailingConn, None]:
             yield _FailingConn()
 
         return _cm()
+
+
+class _StarvingLoopPool:
+    def __init__(self) -> None:
+        self.timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self.timeouts.append(timeout)
+
+        @contextlib.asynccontextmanager
+        async def _cm() -> AsyncGenerator[None, None]:
+            if timeout is None:
+                raise RuntimeError("unbounded pool checkout")
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=timeout)
+            yield None  # pragma: no cover - the starvation wait never answers
+
+        return _cm()
+
+
+@pytest.mark.parametrize("arm", ["recovery", "single"], ids=["recovery", "single"])
+async def test_loop_cancellation_cleanup_bounds_its_pool_checkout(arm: str) -> None:
+    """A cancelled loop's nested-claim cleanup cannot park before its terminal.
+
+    Both cleanup arms run on the cancellation unwind ahead of the outer node's
+    engine-owned terminal. They must use the runner's dispatcher bound rather
+    than leaving the cancelled attempt waiting forever on an exhausted pool.
+    """
+    pool = _StarvingLoopPool()
+    runner = _loop_runner(pool, acquire_timeout=0.05)
+    flow_id = JobId(new_uuid())
+    row = {"id": new_uuid(), "step_key": "counter"}
+
+    with structlog.testing.capture_logs() as logs:
+        if arm == "recovery":
+            await runner._fence_live_iteration_claims(  # pyright: ignore[reportPrivateUsage]  # Why: the cancellation cleanup's own bounded failure is the subject.
+                flow_id=flow_id,
+                row=row,
+                attempt=1,
+                claim_epoch=0,
+                cancelled=asyncio.CancelledError(),
+            )
+        else:
+            from taskq.workflows.ledger import LedgerClaim
+
+            claim = LedgerClaim(
+                flow_id=flow_id,
+                job_id=JobId(row["id"]),
+                step_key="counter",
+                map_index=None,
+                attempt=1,
+                status="running",
+                result=None,
+                error_class=None,
+                error_message=None,
+                ledger_id=JobId(new_uuid()),
+                claimed_at=Mock(),
+            )
+            await runner._fence_cancelled_iteration(  # pyright: ignore[reportPrivateUsage]  # Why: the single-iteration cleanup's own bounded failure is the subject.
+                flow_id=flow_id,
+                row=row,
+                iteration=3,
+                iteration_claim=claim,
+                cancelled=asyncio.CancelledError(),
+            )
+
+    assert pool.timeouts == [0.05]
+    event = (
+        "loop.iteration-claim-recovery-failed"
+        if arm == "recovery"
+        else "loop.iteration-claim-fence-failed"
+    )
+    records = _events(logs, event)
+    assert records and records[0]["error_type"] == "TimeoutError"
 
 
 async def test_loop_iteration_claim_recovery_failure_warns() -> None:

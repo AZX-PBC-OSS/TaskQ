@@ -954,7 +954,7 @@ paths = [
     #   uv run pytest --gremlins --gremlin-executor=subprocess \
     #       tests/test_wf_finalize_pins.py tests/test_wf_sweep_pins.py \
     #       tests/test_workflows_ledger_pins.py \
-    #       tests/test_wf_cancel_review_pins.py tests/test_wf_cancel_origin_fleet.py \
+    #       tests/test_wf_cancel_contract_pins.py tests/test_wf_cancel_origin_fleet.py \
     #       tests/test_wf_cancel_park_races.py \
     #       --gremlin-report=console,json
     "src/taskq/workflows/engine.py",
@@ -968,7 +968,8 @@ paths = [
     # Their killers are the cancel pins; run them with this surface:
     #
     #   uv run pytest --gremlins --gremlin-executor=subprocess \
-    #       tests/test_wf_cancel_review_pins.py tests/test_wf_step_cancel_surface.py \
+    #       tests/test_wf_cancel_contract_pins.py tests/test_wf_step_cancel_surface.py \
+    #       tests/test_wf_cancel_seam_gate_pins.py \
     #       tests/test_wf_operator_cancel_channel.py tests/test_worker_execution_seam.py \
     #       tests/test_wf_progress_emission.py tests/test_wf_p5_cancellation_effects.py \
     #       --gremlin-report=console,json
@@ -990,7 +991,7 @@ paths = [
     #       tests/test_wf_propagation_pins.py tests/test_wf_status_pins.py \
     #       tests/test_wf_sweep_pins.py tests/test_wf_pruner_pins.py \
     #       tests/test_wf_pre_workflow_tolerance_pins.py \
-    #       tests/test_wf_cancel_review_pins.py \
+    #       tests/test_wf_cancel_contract_pins.py \
     #       --gremlin-report=console,json
     "src/taskq/workflows/_sql_finalize.py",
     "src/taskq/workflows/_sql_sweep.py",

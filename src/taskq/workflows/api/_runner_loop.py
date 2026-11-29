@@ -89,6 +89,9 @@ class _LoopHost(Protocol):
     #: the id the node claim stamped on the row — the loop's advance/exhaust
     #: bind it (a zombie driver's write is refused by its own legs).
     _worker_id: JobId
+    #: the pool-checkout bound the runner's out-of-band settlement writes use
+    #: (the worker's dispatcher command timeout, or the shared finite default).
+    _acquire_timeout: float
 
     def _deps_scope(
         self, body: Callable[..., object], wired_count: int
@@ -892,7 +895,7 @@ class LoopOps(_LoopHost):
         from taskq.workflows.api._sql_loop import render_loop_sql
 
         try:
-            async with self.pool.acquire() as conn:
+            async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
                 claims = await conn.fetch(
                     render_loop_sql(LOOP_LIVE_ITERATION_CLAIMS_SQL, self.schema),
                     flow_id,
@@ -934,7 +937,7 @@ class LoopOps(_LoopHost):
         and the phantom reaper owns any residue the failed fence could not take.
         """
         try:
-            async with self.pool.acquire() as conn:
+            async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
                 if iteration_claim.ledger_id is not None and iteration_claim.claimed_at is not None:
                     await conn.execute(
                         self.wsql.ledger_fence_by_id,
@@ -1244,6 +1247,7 @@ class LoopOps(_LoopHost):
             job_id=JobId(row["id"]),
             attempt=attempt,
             claim_epoch=claim_epoch,
+            acquire_timeout=self._acquire_timeout,
         )
         logger.info(
             "loop.cancelled-terminal",

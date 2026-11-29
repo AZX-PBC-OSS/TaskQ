@@ -33,7 +33,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, assert_never, cast
 from uuid import UUID
 
 import asyncpg
@@ -1107,7 +1107,15 @@ async def _cancel_fenced_unstarted_flow(
         return "failed"
     if verdict is WorkflowCancelVerdict.NOT_WORKFLOW:
         return "not_workflow"
-    return "cancelled" if verdict is WorkflowCancelVerdict.APPLIED else "noop"
+    match verdict:
+        case WorkflowCancelVerdict.APPLIED:
+            return "cancelled"
+        case WorkflowCancelVerdict.FENCED:
+            return "noop"
+        case _ as unreachable:
+            # A member added to the closed enum without a routing decision is
+            # a compile-time error here, never a silent no-op write.
+            assert_never(unreachable)
 
 
 async def _terminalize_generic_claim(
@@ -1487,8 +1495,11 @@ async def _dispatch_flow_job(
             # alone being cancelled (an operator cancel's phase-2 escalation,
             # or a force-cancel) is absorbed after the live origin's
             # disposition: OPERATOR terminalises through the workflow engine,
-            # SHUTDOWN releases the claim, and an unstamped cancellation keeps
-            # the ordinary interrupted-attempt recovery backstop.
+            # and SHUTDOWN releases the claim. A cancellation with NO origin
+            # outside a shutdown (the stamping pass never saw it and no phase
+            # is running) releases nothing here: the row stays running and
+            # locked until lease expiry, which is the reclaim backstop — this
+            # frame writes no interrupted-attempt release for it.
             entry_origin = entry.cancel_origin
             if entry_origin is CancelOrigin.NONE and deps.shutdown_phase is not ShutdownPhase.NONE:
                 # A registration that landed after the shutdown's stamping

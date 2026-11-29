@@ -62,6 +62,7 @@ from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
 from taskq.backend._protocol import ConnLike, JobId
+from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT
 from taskq.exceptions import RetryAfter, Snooze
 from taskq.obs import get_logger, safe_start_span
 from taskq.retry import RetryPolicy
@@ -126,6 +127,7 @@ from taskq.workflows.api._runner_codec import (
     decode_result_with_detail,
     encode_data_arg,
     encode_result,
+    jsonable,
     next_data,
 )
 from taskq.workflows.api._runner_defer import DeferOps
@@ -354,6 +356,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         deps_resolution: DepsResolution | None = None,
         default_start_to_close: timedelta | None = None,
         cancel_state: CancelCarrier | None = None,
+        acquire_timeout: float | None = None,
     ) -> None:
         from taskq.workflows.api._deps_factory import DepsResolver, deps_factory_declaration
         from taskq.workflows.api._validate import validate_compiled
@@ -466,6 +469,15 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # the bodies; ``None`` leaves each context with a fresh unset event
         # at ``CancelOrigin.NONE``.
         self._cancel_state = cancel_state
+        # The pool-checkout bound for the runner's own out-of-band settlement
+        # writes (the operator-cancel terminal a loop wall fires on an
+        # already-cancelled run). The fleet door threads the worker's
+        # ``dispatcher_command_timeout``; an embedder that owns no worker
+        # settings gets the shared finite default rather than an unbounded
+        # checkout — a starving pool must not park a recovery write forever.
+        self._acquire_timeout = (
+            DEFAULT_DISPATCHER_COMMAND_TIMEOUT if acquire_timeout is None else acquire_timeout
+        )
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -1795,6 +1807,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # catch. A successful body followed by a failing route write is
         # machinery recovery, never another author-classified body attempt.
         chain_success: tuple[Any, object, dict[str, object]] | None = None
+        # The typed early-exit's encoded envelope, captured (and validated)
+        # inside the body boundary and finalized at the machinery boundary
+        # after the emitter's one close.
+        exit_result: dict[str, object] | None = None
 
         # the miss path's envelope, None on the hit path (the hit's finalize is
         # the tail's — below — and returns before the miss finalize reads
@@ -1999,41 +2015,39 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 elif isinstance(outcome_value, Exit):
                     # the sentinel ends the node now — terminal-succeed with
                     # the typed payload, the downstream graph marked
-                    # skipped-with-the-record.
-                    exit_value = cast("Exit[object]", outcome_value)  # pyright: ignore[reportUnknownArgumentType]  # Why: the body's object-typed return — the isinstance guard is the runtime shape check; the sentinel's payload is the walk's boundary.
-                    exit_final = await self._finalize_exit(
-                        flow_id,
-                        row,
-                        attempt,
-                        node,
-                        exit_value,
-                        claim_epoch=claim_epoch,
-                        ledger_id=ledger_id,
-                        ledger_claimed_at=ledger_claimed_at,
-                    )
-                    return _committed_success_label(exit_final)
-                if node is not None and node.map_arms is not None:
-                    # the typed route's arm dispatch — on the live elements.
-                    # A non-list return or a no-arm element is the loud death:
-                    # RouterNotTotal escapes into the body-failure boundary
-                    # below and the deterministic ladder terminal-fails the
-                    # source on attempt 1 with ``error_class='RouterNotTotal'``
-                    # — NOTHING routes (the skip-silent shape is dead).
+                    # skipped-with-the-record. The payload is ENCODED and
+                    # validated HERE, inside the body boundary: a payload the
+                    # JSON layer refuses (an unserialisable authoring value) is
+                    # a body failure the ladder names on the record, never a
+                    # machinery escape that would leave the row `running`.
+                    # The finalize itself runs at the machinery boundary, after
+                    # the emitter's one close.
+                    exit_payload = cast("Exit[object]", outcome_value)  # pyright: ignore[reportUnknownArgumentType]  # Why: the body's object-typed return — the isinstance guard is the runtime shape check; the sentinel's payload is the walk's boundary.
+                    exit_result = {"value": jsonable(exit_payload.payload), "exit": True}
+                    _jsonb(exit_result)
+                else:
+                    if node is not None and node.map_arms is not None:
+                        # the typed route's arm dispatch — on the live elements.
+                        # A non-list return or a no-arm element is the loud death:
+                        # RouterNotTotal escapes into the body-failure boundary
+                        # below and the deterministic ladder terminal-fails the
+                        # source on attempt 1 with ``error_class='RouterNotTotal'``
+                        # — NOTHING routes (the skip-silent shape is dead).
 
-                    # No identity read happens here: this is the BODY failure
-                    # boundary, and a runner-issued catalog statement escaping it
-                    # would be recorded as a body failure. A route's width is
-                    # bounded by jobs.deps_pending (the join counter); the fork's
-                    # own validate_fork call below sits on this body path, inside
-                    # the execution ladder's try, so the bound's exceed is the
-                    # deterministic named refusal, never a mid-finalize raise.
-                    route_fork = self._route_fork(
-                        row,
-                        node,
-                        outcome_value,
-                        run_priority=run_priority,
-                    )
-                result = encode_result(outcome_value)
+                        # No identity read happens here: this is the BODY failure
+                        # boundary, and a runner-issued catalog statement escaping it
+                        # would be recorded as a body failure. A route's width is
+                        # bounded by jobs.deps_pending (the join counter); the fork's
+                        # own validate_fork call below sits on this body path, inside
+                        # the execution ladder's try, so the bound's exceed is the
+                        # deterministic named refusal, never a mid-finalize raise.
+                        route_fork = self._route_fork(
+                            row,
+                            node,
+                            outcome_value,
+                            run_priority=run_priority,
+                        )
+                    result = encode_result(outcome_value)
         except asyncio.CancelledError:
             # Cancellation (a shutdown escalation, an operator's phase-2
             # delivery) reaches this frame while the emitter's cadence task may
@@ -2245,6 +2259,18 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # (the re-raise — the driver's loop counts it, the F2-2 arm).
             # Anything else re-raises unchanged (the loud escape).
             await emitter.aclose()
+            if exit_result is not None:
+                exit_final = await self._finalize_exit(
+                    flow_id,
+                    row,
+                    attempt,
+                    node,
+                    exit_result,
+                    claim_epoch=claim_epoch,
+                    ledger_id=ledger_id,
+                    ledger_claimed_at=ledger_claimed_at,
+                )
+                return _committed_success_label(exit_final)
             if chain_success is not None:
                 chain, chain_outcome, chain_payload = chain_success
                 try:

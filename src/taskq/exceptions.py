@@ -1493,3 +1493,27 @@ class ReservedTimerNamespaceError(TaskQError):
     fit a human payload model). The refusal is at the MINT — no row is
     written; the fix is named in the message (rename the payload model /
     choose a key outside the reserved namespace)."""
+
+
+#: The attribute a bounded settlement step tags its failure with, so the
+#: logger that sees only the escaping exception can name WHICH step of a
+#: multi-statement write failed. The class is never altered (the typed
+#: ``TimeoutError``/Postgres error stays exactly what it was); the stage is
+#: carried beside it, the way a traceback is.
+_SETTLEMENT_STAGE_ATTR: str = "settlement_stage"
+
+
+def tag_settlement_stage(exc: BaseException, stage: str) -> None:
+    """Name the settlement step *exc* escaped from (see the attribute above)."""
+    setattr(exc, _SETTLEMENT_STAGE_ATTR, stage)
+
+
+def settlement_stage_of(exc: BaseException) -> str | None:
+    """The settlement step *exc* was tagged with, or ``None`` when untagged.
+
+    Lets a caller that only holds the exception (a shutdown arm logging a
+    failed operator-cancel write) report the stage without importing the
+    engine module that performed it.
+    """
+    stage = getattr(exc, _SETTLEMENT_STAGE_ATTR, None)
+    return stage if isinstance(stage, str) else None

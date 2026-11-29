@@ -1,5 +1,4 @@
-"""The operator-cancel door's claim-identity fence (review area
-``cancel-fencing-races``), measured on the real engine.
+"""The operator-cancel door's claim-identity fence, measured on the real engine.
 
 The door's docstring claims the unheld fence is "sound because a re-claim bumps
 the epoch, so a stale read can only lose the fence". ``terminalize_operator_
@@ -12,9 +11,8 @@ orphan walk and nothing else reaches — is pinned here: pause the door at its
 nested-fence seam, perform a SAME-WORKER re-claim across the pause (the shape
 the worker fence cannot catch), and check what the door wrote.
 
-The shutdown budget's per-claim cost (the RELEASING phase's serial, unbounded
-``_shielded_workflow_cancel`` walk) is pinned behaviourally in
-``tests/test_wf_cancel_review_pins.py``: the phase is bounded by the remaining
+The shutdown budget's per-claim cost is pinned behaviourally in
+``tests/test_wf_cancel_contract_pins.py``: the phase is bounded by the remaining
 budget, settles claims concurrently, and bounds the door's ``pool.acquire()``
 by ``dispatcher_command_timeout``. Counting the door's round trips here would
 re-pin the shape rather than the contract (the round-trip count is an

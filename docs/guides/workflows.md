@@ -3504,7 +3504,8 @@ own recovery owner, never to the vanilla crash sweep. Sweep 1
 workflow node rows — a node's terminal owns its step ledger, its reservation
 and its completion wake-ups, which a generic job-row write would settle around.
 The leader's `wf_cancelled_claims` arm is the owner: leader-gated and gated on
-the worker being workflow-capable, it runs every `sweep_interval`, and once the
+the backend implementing the workflow sweep surface (`workflow_sweeps_capable`,
+a class-level constant on `PostgresBackend`), it runs every `sweep_interval`, and once the
 cancel request has outlived the whole ladder (`lock_lease` +
 `cancellation_grace_period` + `cleanup_grace_period` + 60 s) it settles the
 node through the same fenced operator-cancel door the cancel ladder uses. See

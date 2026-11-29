@@ -723,7 +723,10 @@ async def test_releasing_noop_abandons_operator_cancelled_job(
         "it as released frees an operator-cancelled job back to pending"
     )
     assert summaries[0]["released"] == 0
-    assert summaries[0]["noop"] == 1
+    # One entry, one disposition: the fence refusal and the operator verdict
+    # are the same entry's story, so ``noop`` must not be counted beside it.
+    assert summaries[0]["noop"] == 0
+    assert summaries[0]["unsettled"] == 0
 
 
 async def test_releasing_noop_abandon_pg_failure_is_swallowed_and_logged(
@@ -805,6 +808,11 @@ async def test_releasing_noop_abandon_pg_failure_is_swallowed_and_logged(
         "only the landing verdict is tallied - counting the failed one "
         "reports a hand-back that never happened"
     )
+    # The failed write is an entry whose row nobody terminalised: it must be
+    # reported as unsettled, never folded into a settled bucket.
+    assert summaries[0]["unsettled"] == 1
+    assert summaries[0]["released"] == 0
+    assert summaries[0]["noop"] == 0
 
 
 async def test_releasing_routes_operator_cancel_and_cancellederror_arms(
@@ -923,7 +931,11 @@ async def test_releasing_routes_operator_cancel_and_cancellederror_arms(
         "must not report a terminal that never happened"
     )
     assert summaries[0]["released"] == 1
-    assert summaries[0]["noop"] == 1
+    # Neither a fence refusal nor a write that did not answer is a settled
+    # entry: the noop entry's own verdict landed (counted under cancelled), and
+    # the two CancelledError arms are unsettled - one disposition per entry.
+    assert summaries[0]["noop"] == 0
+    assert summaries[0]["unsettled"] == 2
 
 
 async def test_releasing_operator_entry_writes_the_operators_verdict(

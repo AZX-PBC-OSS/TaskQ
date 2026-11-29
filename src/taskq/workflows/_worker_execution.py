@@ -48,7 +48,8 @@ from __future__ import annotations
 
 import asyncio
 import weakref
-from collections.abc import Coroutine, Iterator
+from collections.abc import Coroutine, Generator, Iterator
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
 from uuid import UUID
@@ -60,6 +61,7 @@ from taskq.actor_config import ActorConfig
 from taskq.backend._protocol import JobId, JobRow
 from taskq.constants import resolve_priority_stamp
 from taskq.context import CancelOrigin
+from taskq.exceptions import settlement_stage_of, tag_settlement_stage
 from taskq.obs import get_logger
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry
@@ -1157,8 +1159,8 @@ def collect_workflow_reservations(
 
 # ── the execution door ───────────────────────────────────────────────────
 
-type _RunnerKey = tuple[str, str, str, str]
-"""``(schema, workflow name, worker id, worker default)``."""
+type _RunnerKey = tuple[str, str, str, str, str]
+"""``(schema, workflow name, worker id, worker default, checkout bound)``."""
 
 _RunnerEntry = tuple[Any, DepsResolution | None, Any]
 """``(pool, deps resolution, runner)`` — the pool and the resolution ride the
@@ -1226,11 +1228,13 @@ def _runner_for(
     default_start_to_close: timedelta | None = None,
     *,
     deps_resolution: DepsResolution | None = None,
+    acquire_timeout: float | None = None,
 ) -> Any:
     from taskq.workflows.api._runner import FlowRunner
 
     default_key = "" if default_start_to_close is None else repr(default_start_to_close)
-    key: _RunnerKey = (schema, name, str(worker_id), default_key)
+    timeout_key = "" if acquire_timeout is None else repr(acquire_timeout)
+    key: _RunnerKey = (schema, name, str(worker_id), default_key, timeout_key)
     bucket = _runner_bucket()
     cached = bucket.get(key)
     if cached is not None and cached[0] is pool and cached[1] is deps_resolution:
@@ -1261,6 +1265,10 @@ def _runner_for(
         # Process-stable (the settings load once at boot), and part of the
         # cache key — a changed default builds its own runner, never inherits.
         default_start_to_close=default_start_to_close,
+        # the attempt's own pool-checkout bound, threaded the same way and
+        # keyed the same way: the runner's out-of-band operator-cancel
+        # terminal must not outlive the bound its attempt was dispatched under.
+        acquire_timeout=acquire_timeout,
     )
     bucket[key] = (pool, deps_resolution, runner)
     return runner
@@ -1371,8 +1379,11 @@ async def terminalize_operator_cancelled_claim(
     which is exactly the budget the orchestrator's own phases are racing.
     ``None`` keeps the unbounded contract for callers with no settings handle.
     """
-    async with pool.acquire(timeout=acquire_timeout) as conn:
-        rec = await conn.fetchrow(render_sql(_CANCELLED_CLAIM_READ_SQL_TEMPLATE, schema), job_id)
+    with _settlement_stage("read_claim", acquire_timeout):
+        async with pool.acquire(timeout=acquire_timeout) as conn:
+            rec = await conn.fetchrow(
+                render_sql(_CANCELLED_CLAIM_READ_SQL_TEMPLATE, schema), job_id
+            )
     if rec is None or rec["flow_id"] is None or rec["step_key"] is None:
         return "not_workflow"
     if rec["step_key"] == "__flow__":
@@ -1408,29 +1419,31 @@ async def terminalize_operator_cancelled_claim(
         from taskq.workflows.engine import render_workflow_sql
         from taskq.workflows.ledger import claim_step_ledger
 
-        async with pool.acquire(timeout=acquire_timeout) as conn:
-            adopted = await claim_step_ledger(
-                conn,
-                render_workflow_sql(schema),
-                flow_id=JobId(cast(UUID, rec["flow_id"])),
-                job_id=job_id,
-                step_key=str(rec["step_key"]),
-                map_index=cast("int | None", rec["map_index"]),
-                attempt=attempt,
-                claim_epoch=claim_epoch,
-            )
+        with _settlement_stage("adopt_ledger", acquire_timeout):
+            async with pool.acquire(timeout=acquire_timeout) as conn:
+                adopted = await claim_step_ledger(
+                    conn,
+                    render_workflow_sql(schema),
+                    flow_id=JobId(cast(UUID, rec["flow_id"])),
+                    job_id=job_id,
+                    step_key=str(rec["step_key"]),
+                    map_index=cast("int | None", rec["map_index"]),
+                    attempt=attempt,
+                    claim_epoch=claim_epoch,
+                )
         ledger_id = adopted.ledger_id
         ledger_claimed_at = adopted.claimed_at
-    await _fence_operator_cancelled_nested_claims(
-        pool,
-        schema=schema,
-        flow_id=JobId(cast(UUID, rec["flow_id"])),
-        job_id=job_id,
-        step_key=str(rec["step_key"]),
-        attempt=attempt,
-        claim_epoch=claim_epoch,
-        acquire_timeout=acquire_timeout,
-    )
+    with _settlement_stage("fence_nested_claims", acquire_timeout):
+        await _fence_operator_cancelled_nested_claims(
+            pool,
+            schema=schema,
+            flow_id=JobId(cast(UUID, rec["flow_id"])),
+            job_id=job_id,
+            step_key=str(rec["step_key"]),
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+            acquire_timeout=acquire_timeout,
+        )
     applied = await _write_cancelled_terminal(
         pool,
         schema=schema,
@@ -1494,14 +1507,51 @@ async def _fence_operator_cancelled_nested_claims(
             )
 
 
-async def _finalize_within[T](acquire_timeout: float | None, write: Coroutine[Any, Any, T]) -> T:
+@contextmanager
+def _settlement_stage(stage: str, acquire_timeout: float | None) -> Generator[None]:
+    """Name the settlement step a bounded write escapes from.
+
+    Every step below makes at least one bounded wait, and both shapes raise
+    ``TimeoutError`` without a word of context: ``asyncio.timeout`` expiry and
+    ``asyncpg.Pool.acquire(timeout=…)`` both produce a bare ``TimeoutError()``
+    whose message is the empty string. A log record built from ``str(exc)``
+    then renders an exhausted pool identically to a Postgres error with no
+    message, and cannot say which of the six steps stalled. The exception
+    class is preserved; only the stage tag and (when the message is empty) a
+    message naming the stage and its bound (or the bound's absence) are added.
+    """
+    try:
+        yield
+    except asyncio.CancelledError:
+        # A cancellation is a control signal, not a failed step: no stage tag.
+        raise
+    except Exception as exc:
+        tag_settlement_stage(exc, stage)
+        if isinstance(exc, TimeoutError) and not str(exc):
+            message = (
+                f"{stage} timed out with no explicit bound"
+                if acquire_timeout is None
+                else f"{stage} timed out after {acquire_timeout}s"
+            )
+            enriched = TimeoutError(message)
+            tag_settlement_stage(enriched, stage)
+            raise enriched from exc
+        raise
+
+
+async def _finalize_within[T](
+    acquire_timeout: float | None, write: Coroutine[Any, Any, T], *, stage: str
+) -> T:
     """Await one settlement step under the caller's pool/statement bound.
 
     ``asyncio.timeout(None)`` is the unbounded case, so every caller keeps one
-    code path whether or not it holds a worker settings bound.
+    code path whether or not it holds a worker settings bound. *stage* names
+    the step (see :func:`_settlement_stage`) so a timeout says which step
+    expired instead of raising a bare ``TimeoutError()``.
     """
-    async with asyncio.timeout(acquire_timeout):
-        return await write
+    with _settlement_stage(stage, acquire_timeout):
+        async with asyncio.timeout(acquire_timeout):
+            return await write
 
 
 async def _write_cancelled_terminal(
@@ -1584,11 +1634,16 @@ async def _write_cancelled_terminal(
             emit_capacity=compiled is not None
             and run_pays_emit_capacity(cast("EmitCapacityDeclaration", compiled)),
         ),
+        stage="finalize_node",
     )
     if not final.applied:
         return False
     if final.intent_created:
-        await _finalize_within(acquire_timeout, wake_emit_backpressure(pool, wsql, flow_id=flow_id))
+        await _finalize_within(
+            acquire_timeout,
+            wake_emit_backpressure(pool, wsql, flow_id=flow_id),
+            stage="wake_emit_backpressure",
+        )
     try:
         await _finalize_within(
             acquire_timeout,
@@ -1604,6 +1659,7 @@ async def _write_cancelled_terminal(
                     "error_class": WORKFLOW_CANCELLED_CLASS,
                 },
             ),
+            stage="project_auto_event",
         )
     except Exception as exc:  # Why: the asymmetry every projection keeps — a lost projection is a freshness loss, never a correctness one.
         logger.warning(
@@ -1761,6 +1817,7 @@ async def execute_flow_job(
         worker_id,
         default_start_to_close=default_start_to_close,
         deps_resolution=deps_resolution,
+        acquire_timeout=acquire_timeout,
     )
     try:
         outcome = await runner.run_fleet_claimed_step(
@@ -1811,6 +1868,12 @@ async def execute_flow_job(
                     job_id=str(job.id),
                     flow_id=str(flow_raw),
                     error_type=type(exc).__name__,
+                    # The settlement step the write escaped from (the door tags
+                    # its own stages) and the pool-checkout bound this attempt
+                    # was dispatched under, so a stalled step and a failing
+                    # statement are distinguishable at 3am.
+                    stage=settlement_stage_of(exc) or "terminalize_operator_cancelled_claim",
+                    acquire_timeout_s=acquire_timeout,
                     error=str(exc)[:200],
                 )
         raise

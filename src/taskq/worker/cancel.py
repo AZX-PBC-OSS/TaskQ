@@ -44,7 +44,7 @@ Key correctness invariants ():
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, assert_never, runtime_checkable
 from uuid import UUID
 
 import asyncpg
@@ -670,7 +670,15 @@ class _CancelController:
             # carries no workflows): the generic writer owns it. Never re-arm
             # on this answer — the entry would loop.
             return await self._generic_terminal(job_id, queued_entry, shutdown_owns=shutdown_owns)
-        return verdict is WorkflowCancelVerdict.APPLIED
+        match verdict:
+            case WorkflowCancelVerdict.APPLIED:
+                return True
+            case WorkflowCancelVerdict.FENCED:
+                return False
+            case _ as unreachable:
+                # A member added to the closed enum without a routing decision
+                # is a compile-time error here, never a silent no-op write.
+                assert_never(unreachable)
 
     async def _generic_terminal(
         self,
@@ -953,13 +961,15 @@ class _ActiveJob:
     identically as ``CancelledError``, so the distinction has to come from
     the recorded origin, not from the raised error's type.
 
-    ``workflow_claim`` records that this attempt executes a WORKFLOW node row
-    (the dispatch's workflow intercept is the only producer that registers
-    one). It is the zero-I/O fact the cancel ladder's terminal write and the
-    shutdown's RELEASING arm route on: a workflow node's terminal is the
-    workflow engine's own fenced finalize, a vanilla row's is the generic
-    writer, and deciding that from the row would put a database round trip
-    inside every cancellation-handling window.
+    ``workflow_claim`` records that this attempt executes a WORKFLOW node row.
+    The dispatch's workflow intercept is the producer for workflow rows;
+    ``run.consumer_loop_stub`` also registers vanilla entries (with
+    ``workflow_claim=False``), which is why the field is a registration-time
+    fact rather than an inference. It is the zero-I/O fact the cancel ladder's
+    terminal write and the shutdown's RELEASING arm route on: a workflow
+    node's terminal is the workflow engine's own fenced finalize, a vanilla
+    row's is the generic writer, and deciding that from the row would put a
+    database round trip inside every cancellation-handling window.
     """
 
     job_id: JobId

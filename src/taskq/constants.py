@@ -23,6 +23,7 @@ __all__ = [
     "CANCEL_ORIGIN_PENDING",
     "CANCEL_ORIGIN_UNREQUESTED",
     "DEFAULT_CHUNK_SIZE",
+    "DEFAULT_DISPATCHER_COMMAND_TIMEOUT",
     "DEFAULT_EVENT_RETENTION_BATCH_SIZE",
     "DEFAULT_EVENT_RETENTION_PERIOD",
     "DEFAULT_EVENT_WRITER_BATCH_SIZE",
@@ -401,6 +402,19 @@ point eviction is vetoed until the drain empties it. The heal-stamp
 dicts sit at or below the tracked-entry count (they ride the
 registration lifecycle). Named here so the settings default and the
 registry fallback cannot drift apart.
+"""
+
+DEFAULT_DISPATCHER_COMMAND_TIMEOUT: Final[float] = 5.0
+"""Default per-query timeout for the dispatcher pool and leader connections.
+
+The effective value is ``WorkerSettings.dispatcher_command_timeout``; this
+constant is that setting's default and the finite fallback used by recovery
+paths constructed without a settings object (the cancelled-claim sweep and
+``FlowRunner``'s out-of-band settlement). ``asyncpg.Pool.acquire`` waits
+forever without one, so an exhausted pool would park the leader's sole
+recovery owner of a cancelled workflow claim with no timeout, metric, or
+warning. Named here so the setting's default and those fallbacks cannot
+drift apart.
 """
 
 DEFAULT_PRUNE_BATCH_SIZE: Final[int] = 10000

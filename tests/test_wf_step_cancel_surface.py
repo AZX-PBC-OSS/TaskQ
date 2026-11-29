@@ -1,4 +1,4 @@
-"""The ``StepContext`` cancellation surface (#720): the live cancel state a
+"""The ``StepContext`` cancellation surface: the live cancel state a
 workflow body observes, across every body kind and both doors.
 
 Two production producers stamp one carrier, and both are exercised here

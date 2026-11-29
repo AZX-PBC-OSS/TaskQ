@@ -216,6 +216,55 @@ def test_the_runner_door_hands_each_worker_its_own_runner(wf_pool: asyncpg.Pool)
         seam.reset_app_registry_for_tests()
 
 
+async def test_the_runner_cache_preserves_each_calls_settlement_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The loop's out-of-band cancel inherits its attempt's checkout bound.
+
+    Two bounds on the same schema/workflow/worker/pool must not share a cached
+    runner: the second attempt's settlement would otherwise use the first
+    attempt's timeout.
+    """
+    seam.reset_app_registry_for_tests()
+    observed: list[float | None] = []
+
+    async def _terminal(*args: object, **kwargs: object) -> str:
+        observed.append(cast("float | None", kwargs["acquire_timeout"]))
+        return "applied"
+
+    monkeypatch.setattr(seam, "terminalize_operator_cancelled_claim", _terminal)
+    try:
+        app = WorkflowApp()
+
+        @app.workflow("seam_runner_timeout_flow")
+        def seam_runner_timeout_flow() -> Promise[object]:
+            return build(step(_observed_body, Ingest(doc_id="d"), key="solo"))
+
+        app.get("seam_runner_timeout_flow")
+        pool = cast(Any, object())
+        worker_id = JobId(new_uuid())
+        for bound in (0.125, 0.25, None):
+            runner = seam._runner_for(
+                "seam_runner_timeout_flow",
+                pool,
+                "timeout_probe_schema",
+                worker_id,
+                acquire_timeout=bound,
+            )
+            outcome = await runner._terminalize_cancelled_run(  # pyright: ignore[reportPrivateUsage]  # Why: the loop driver's outbound settlement call is the observable boundary.
+                JobId(new_uuid()),
+                {"id": new_uuid(), "step_key": "counter"},
+                worker_id=worker_id,
+                attempt=1,
+                claim_epoch=0,
+            )
+            assert outcome == "cancelled"
+
+        assert observed == [0.125, 0.25, 5.0]
+    finally:
+        seam.reset_app_registry_for_tests()
+
+
 def test_the_projection_projects_the_declared_cohorts() -> None:
     """Every imported app's workflows compile here (the D1 registry
     populates as a side effect) and the graphs' (actor, queue) cohorts
