@@ -26,9 +26,18 @@ _NOTIFY_SQL_FRAGMENT = "pg_notify"
 
 def _running_record() -> dict[str, object]:
     # The fused cancel_request statement RETURNs the locked observation:
-    # prev_status drives the arm choice, locked_by_worker feeds the NOTIFY
-    # payload. A 'running' prev_status at phase 0 is the notify-guard arm.
-    return {"prev_status": "running", "locked_by_worker": new_uuid()}
+    # applied_status drives the arm choice (None means no write occurred;
+    # prev_status + is_workflow_excluded then distinguish refusal from no-op),
+    # and locked_by_worker feeds the NOTIFY payload. A 'running' applied_status
+    # at phase 0 is the notify-guard arm.
+    return {
+        "applied_status": "running",
+        "prev_status": "running",
+        "locked_by_worker": new_uuid(),
+        "is_workflow_excluded": False,
+        "step_key": None,
+        "flow_ref": None,
+    }
 
 
 def _mock_pool(conn: Mock) -> Mock:

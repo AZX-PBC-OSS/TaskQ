@@ -245,10 +245,10 @@ async def test_attack_barrier_racing_a_cancel(
         )
         late_worker, late_attempt, late_epoch = await claim_view(wf_conn, wf_schema, late_child)
 
-        # the late child's success tx2 vs the cancelled flow. The terminal-mark
-        # CAS (status='running') still matches the child row — the child marks
-        # succeeded — but tx2's decrement/fire must refuse on the flow-status
-        # leg.
+        # the late child's success tx1 vs the cancelled flow. Because the root
+        # is already 'cancelled' before tx1's terminal CAS, tx1 converts the
+        # late 'succeeded' verdict into 'cancelled' (the cancel is the run's
+        # final word) and tx2 refuses to fire the join into the cancelled flow.
         d1_ledger, d1_claimed_at = await seed_ledger_claim(
             wf_conn,
             wf_schema,
@@ -278,9 +278,9 @@ async def test_attack_barrier_racing_a_cancel(
             "the fire's flow-status leg lost the race"
         )
         child_state = await node_state(wf_conn, wf_schema, late_child)
-        assert child_state["status"] == "succeeded", (
+        assert child_state["status"] == "cancelled", (
             f"round {round_no}: the child's own verdict was {child_state['status']!r} — "
-            "the fence set's semantics unclear"
+            "expected 'cancelled' once the flow root is already cancelled"
         )
         deps = child_state  # the join keeps its counter? (the decrement's flow leg)
         join_state = await node_state(wf_conn, wf_schema, join_id)
