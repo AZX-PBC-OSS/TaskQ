@@ -55,7 +55,7 @@ from taskq.constants import (
     require_schema,
 )
 from taskq.context import CancelOrigin, JobContext
-from taskq.exceptions import MissingProvider, ReservationUnavailable
+from taskq.exceptions import MissingProvider, ReservationUnavailable, settlement_stage_of
 from taskq.obs import (
     ConsumedOutcome,
     bind_job_context,
@@ -1083,6 +1083,8 @@ async def _terminalize_flow_operator_claim(
             job_id=str(job.id),
             actor=job.actor,
             error_type=type(exc).__name__,
+            stage=settlement_stage_of(exc) or "terminalize_workflow_operator_cancel",
+            acquire_timeout_s=deps.settings.dispatcher_command_timeout,
             error=str(exc)[:200],
         )
         return None
@@ -1445,13 +1447,33 @@ async def _dispatch_flow_job(
                 # inside a shutdown window whose budget an exhausted pool must
                 # not outlive.
                 acquire_timeout=deps.settings.dispatcher_command_timeout,
+                on_node_classification=_classify_node,
             )
+
+    classification: list[bool] = []
+
+    def _classify_node(is_workflow_node: bool) -> None:
+        classification.append(is_workflow_node)
+        current = deps.active_jobs.get(job.id)
+        if current is not None and current.ctx is ctx:
+            current.operator_record_claim = is_workflow_node
 
     task = asyncio.create_task(_run(), name=f"flow-attempt:{job.id}")
     entry = None
     try:
         try:
-            entry = await deps.active_jobs.register(job.id, task, ctx, workflow_claim=True)
+            entry = await deps.active_jobs.register(
+                job.id,
+                task,
+                ctx,
+                workflow_claim=True,
+                # The execution door must prove this is a real node before
+                # the poll may consume metadata.wf_cancel: the intercept also
+                # admits vanilla rows with a coincidental user flow_id.
+                operator_record_claim=False,
+            )
+            if classification:
+                entry.operator_record_claim = classification[-1]
         except BaseException:
             # The take-to-register WINDOW GUARD: a cancellation delivered while
             # the registration awaited would leave the child unattended and the

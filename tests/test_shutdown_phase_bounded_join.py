@@ -34,6 +34,7 @@ from tests.test_shutdown_orchestrator import (  # pyright: ignore[reportPrivateU
 _JOB_ID = UUID("11111111-1111-1111-1111-111111111111")
 
 
+@pytest.mark.load_sensitive
 async def test_run_bounded_bounds_straggler_join_when_arm_absorbs_cancellation() -> None:
     """An arm that absorbs the deadline cancellation and keeps working cannot
     hold ``_run_bounded`` open past a small bounded join cap."""
@@ -80,6 +81,7 @@ async def test_run_bounded_bounds_straggler_join_when_arm_absorbs_cancellation()
     assert detached[0]["job_ids"] == [str(job_id)]
 
 
+@pytest.mark.load_sensitive
 async def test_run_bounded_bounds_the_external_cancellation_join_behind_a_stalled_arm() -> None:
     """An arm that absorbs the orchestrator's OWN cancellation and keeps
     working cannot hold the orchestrator open.

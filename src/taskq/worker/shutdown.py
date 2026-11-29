@@ -888,11 +888,12 @@ async def orchestrate_shutdown(
 
             The escalation write doubles as the origin probe: it lands on a
             column-carried phase-1 request or a genuine workflow node's legacy
-            metadata request. A shutdown-stamped entry whose probe
-            lands was racing an unobserved operator cancel (the heartbeat poll
-            had not seen the row yet); the row says who asked, so the entry
-            re-stamps operator and stays on the operator ladder (releasing
-            abandons it past the graces).
+            metadata request. An entry whose probe lands was racing an
+            unobserved operator cancel (the heartbeat poll had not seen the row
+            yet), whether its origin is SHUTDOWN or still NONE after a late
+            registration; the row says who asked, so the entry re-stamps
+            operator and stays on the operator ladder (releasing abandons it
+            past the graces).
 
             ``None`` means the row-side half could not answer at all (the
             write failed, already warned): the caller's post-wait pass still
@@ -916,7 +917,28 @@ async def orchestrate_shutdown(
                 # is the process-side half, and only both together advance the
                 # entry (the caller's post-wait pass owns the second half).
                 return None
-            if escalated and active.cancel_origin is CancelOrigin.SHUTDOWN:
+            if not escalated and active.cancel_origin is not CancelOrigin.OPERATOR:
+                # A false escalation can mean the row already reached FORCED
+                # under another writer, not that no operator request exists.
+                # Read the effective dual-carrier request before choosing the
+                # deploy's release path; a moved/terminal row has no match.
+                try:
+                    flags = await backend.poll_cancel_flags(worker_id)
+                except Exception as exc:
+                    _log.warning(
+                        "force-cancel-pg-write-failed",
+                        job_id=str(active.job_id),
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
+                    return False
+                if isinstance(flags, list):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the protocol returns a list, but lightweight shutdown test doubles may return a Mock instead; treating that shape as no matching request keeps the fallback safe.
+                    escalated = any(
+                        flag.job_id == active.job_id
+                        and flag.cancel_phase >= CancelPhase.COOPERATIVE
+                        for flag in flags
+                    )
+            if escalated and active.cancel_origin is not CancelOrigin.OPERATOR:
                 # The probe can be the FIRST observer of the operator's
                 # request (the row's column or legacy metadata carrier was
                 # still live, so the poll's phase-1 arm never saw it). Deliver that
@@ -929,21 +951,23 @@ async def orchestrate_shutdown(
                 from taskq.worker.cancel import hydrate_operator_record
 
                 await hydrate_operator_record(deps, worker_id, active)
+                # The metadata read yields to the heartbeat. If that tick took
+                # the operator takeover first, it also recorded the request;
+                # only a probe still seeing a non-OPERATOR origin is the first observer.
+                first_operator_observation = active.cancel_origin is not CancelOrigin.OPERATOR  # pyright: ignore[reportUnnecessaryComparison]  # Why: the heartbeat can take the operator origin while this probe awaits its metadata read.
                 active.cancel_origin = CancelOrigin.OPERATOR
                 active.ctx._set_cancel_origin(CancelOrigin.OPERATOR)  # pyright: ignore[reportPrivateUsage]  # Why: the orchestrator is the designated shutdown-side writer of the context's origin stamp (per the field's contract).
-                # The probe is the first observer of this request: the row
-                # request was still live on either carrier, so the controller
-                # never polled it. Count the request the worker now acts on; no
-                # later tick can (the OPERATOR stamp closes the phase-1
-                # arm, the FORCED phase closes the fast-advance's
-                # ``local was NONE`` gate).
-                record_cancel_actored(active.ctx.actor)
-                _log.info(
-                    "force-cancel-escalation-observed-operator-cancel",
-                    kind="cancel_origin",
-                    job_id=str(active.job_id),
-                    worker_id=str(worker_id),
-                )
+                if first_operator_observation:
+                    # Count the request the worker now acts on; the OPERATOR
+                    # stamp closes the controller's first-observation arms, so
+                    # no later tick or probe can count it a second time.
+                    record_cancel_actored(active.ctx.actor)
+                    _log.info(
+                        "force-cancel-escalation-observed-operator-cancel",
+                        kind="cancel_origin",
+                        job_id=str(active.job_id),
+                        worker_id=str(worker_id),
+                    )
             return escalated
 
         # The row-side half of every entry runs concurrently under the one

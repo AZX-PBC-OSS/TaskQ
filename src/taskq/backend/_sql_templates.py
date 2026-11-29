@@ -1741,17 +1741,25 @@ UPDATE "{s}".jobs
 -- state_change event detail keeps its {{from_state, to_state}} shape ,
 -- a from_state of pending/scheduled already says the job never ran, and
 -- the differential suite pins that detail exactly.
+-- The ownership partition rides the WHERE: a pending/scheduled workflow
+-- graph node or `__flow__` root belongs to `cancel_workflow_run`, which
+-- settles it against its ledger, so the generic verb matches nothing there.
 SET status = 'cancelled', finished_at = clock_timestamp(),
     -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
     metadata = metadata - 'wf_emit_reservation',
     error_class = '{CANCEL_ORIGIN_PENDING}'
 FROM prev
 WHERE "{s}".jobs.id = $1 AND "{s}".jobs.status IN ('pending', 'scheduled')
+  AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
 RETURNING prev.prev_status""",
         cancel_running=f"""\
+-- Same ownership partition as `cancel_pending_scheduled`: a running
+-- workflow node is settled by `write_cancel_request`'s typed refusal and
+-- the run's own cancel door, never by this generic stamp.
 UPDATE "{s}".jobs
 SET cancel_requested_at = clock_timestamp(), cancel_phase = 1
 WHERE id = $1 AND status = 'running' AND cancel_phase = 0
+  AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
 RETURNING locked_by_worker""",
         # write_cancel_request's single arbiter statement, fused for the
         # same reason every mark_* here is one statement. Its two-statement

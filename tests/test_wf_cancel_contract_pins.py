@@ -30,8 +30,9 @@ where it was found:
 * ``tests/test_double_signature_drift.py`` handles ``*args`` two-sidedly and
   carries no stale ``fire_cancel_notify`` allow-list entry.
 * Every wall-clock observation-bound test carries
-  ``@pytest.mark.load_sensitive``, and the mutation surfaces name the guard
-  modules and their killer suites.
+  ``@pytest.mark.load_sensitive`` — pinned filesystem-wide by
+  ``tests/test_timing_bounds_are_in_the_serial_lane.py`` — and the mutation
+  surfaces name the guard modules and their killer suites.
 * The loop budget sweep's plan walks its budget predicate from an index,
   audited on the shipped statement (the EXPLAIN constant is derived from it).
 * ``__all__`` exports match the cross-module contracts in ``_ctx_cancel.py``,
@@ -865,19 +866,7 @@ async def test_a_skipped_node_racing_an_operator_cancel_projects_the_cancel(
         wf_exec.reset_app_registry_for_tests()
 
 
-# ── wall-clock guards are marked, and the mutation surfaces name them ────
-
-#: The assertion shapes a wall-clock observation bound takes. A test asserting
-#: any of them measures the machine, not only the code, so it belongs in the
-#: serial ``load_sensitive`` lane.
-_WALL_CLOCK_ASSERTIONS = ("elapsed <", "_assert_within_bound(", "latency <= 1.0")
-
-#: The suites that carry wall-clock bounds (the cancel-path latency pins).
-_WALL_CLOCK_SUITES = (
-    "tests/test_wf_cancel_origin_fleet.py",
-    "tests/test_wf_cancel_park_races.py",
-    "tests/test_wf_cancel_contract_pins.py",
-)
+# ── the mutation surfaces name their guard modules and killers ──────────
 
 #: The killer suites every ``[tool.pytest-gremlins]`` reproducible run must
 #: name for the cancel-origin guards (the mutation-surface contract).
@@ -886,44 +875,6 @@ _REQUIRED_KILLER_SUITES = (
     "test_wf_cancel_seam_gate_pins.py",
     "test_wf_cancel_origin_fleet.py",
 )
-
-
-def test_timing_guards_run_in_the_serial_load_sensitive_lane() -> None:
-    """Every test that asserts the wall-clock observation bound carries
-    ``@pytest.mark.load_sensitive``: the parallel xdist lane's contention would
-    flake them, and the serial lane is where wall-clock assertions belong.
-
-    The scan covers every cancel suite that makes the assertion — this file
-    included, which is why its own two bound pins carry the marker."""
-    scanned_bound_tests = 0
-    for name in _WALL_CLOCK_SUITES:
-        source = (_REPO / name).read_text()
-        tree = ast.parse(source)
-        guards = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
-            and node.name.startswith("test_")
-            and any(
-                marker in (ast.get_source_segment(source, node) or "")
-                for marker in _WALL_CLOCK_ASSERTIONS
-            )
-        ]
-        scanned_bound_tests += len(guards)
-        for guard in guards:
-            source_segment = ast.get_source_segment(source, guard) or ""
-            decorators = ast.unparse(guard.decorator_list) if guard.decorator_list else ""
-            assert "load_sensitive" in decorators, (
-                f"{name}::{guard.name} asserts a wall-clock bound "
-                f"({[m for m in _WALL_CLOCK_ASSERTIONS if m in source_segment]}) without "
-                "@pytest.mark.load_sensitive — it will flake in the parallel lane"
-            )
-    # A scan that finds nothing anywhere is a scan that stopped working: this
-    # file alone carries two bound assertions.
-    assert scanned_bound_tests >= 2, (
-        f"the marker scan found {scanned_bound_tests} bound assertions; the suites it "
-        "reads have moved and the guard is vacuous"
-    )
 
 
 def test_the_mutation_surfaces_name_the_guard_modules_and_their_killers() -> None:

@@ -759,6 +759,8 @@ taskq job cancel JOB_ID [--reason TEXT]
 
 A `pending` or `scheduled` job moves straight to terminal `cancelled`. A `running` job gets a cooperative cancel request (`cancel_phase=1`): the worker running it stops the attempt at its next cancellation checkpoint and writes the terminal state itself, so the command prints `cooperative cancel requested` and the job's status stays `running` until that write lands. See [cancellation.md](cancellation.md).
 
+This is a generic verb: it owns the vanilla estate only. A non-terminal workflow row — a graph node with a `step_key` under a `flow_id`, or the run's `__flow__` root — is refused with `WorkflowCancellationRequiredError`, naming the run. Nothing is written; cancel the run instead. Independent `wf_after_terminal_effect` leaf jobs and vanilla jobs whose free-form `metadata` happens to carry a `flow_id` (with no `step_key`) are ordinary matches. See [cancellation.md](cancellation.md#workflow-rows-are-cancelled-as-a-run-never-as-a-node).
+
 **Options:**
 
 | Option | Type | Default | Description |
@@ -770,7 +772,7 @@ A `pending` or `scheduled` job moves straight to terminal `cancelled`. A `runnin
 | Code | Condition |
 |---|---|
 | `0` | Cancel applied (directly, or requested on a running job) |
-| `1` | Invalid job id (not a UUID), no job with that id, or the job is already in a terminal state |
+| `1` | Invalid job id (not a UUID), no job with that id, the job is already in a terminal state, or the job is a live workflow row (`WorkflowCancellationRequiredError` — use `taskq flows cancel <flow_id>`) |
 
 ---
 
@@ -797,13 +799,17 @@ The attempt counter is **not** reset: the re-pended job climbs to fresh attempt 
 
 ## `taskq job cancel-where`
 
-Bulk-cancels every job matching the given filters in one set-based operation, through `JobsClient.cancel_where`'s bounded drain.
+Bulk-cancels the matching jobs in one set-based operation, through `JobsClient.cancel_where`'s bounded drain.
 
 ```shell
 taskq job cancel-where [--queue NAME] [--status S]... [--actor NAME] [--tag T]... [--older-than DURATION] [--reason TEXT] [--dry-run]
 ```
 
 Pending/scheduled matches move straight to terminal `cancelled`; running matches get `cancel_phase=1` (cooperative cancel). The write executes as bounded committed batches, so a mid-operation failure leaves partial progress rather than rolling everything back; re-running continues where it stopped (already-cancelled rows are skipped).
+
+**Workflow rows are skipped, not cancelled.** A workflow graph node or a run's `__flow__` root that matches the filters is left untouched and never appears in the printed counts — in the dry run and the write alike. Those rows belong to their run: cancel the run with `taskq flows cancel <flow_id>` (or `POST /api/runs/<flow_id>/cancel`). Independent `wf_after_terminal_effect` leaf jobs and vanilla jobs whose free-form `metadata` happens to carry a `flow_id` (with no `step_key`) are ordinary matches. See [cancellation.md](cancellation.md#workflow-rows-are-cancelled-as-a-run-never-as-a-node).
+
+Because of that skip, `total affected: N` is the count of vanilla rows this verb cancelled, not proof that a queue holds nothing else. Check the run side with `taskq flows list` before treating a queue as drained.
 
 **Guardrail:** with no filter at all the command refuses to run - a filter with no predicates would cancel the entire table, and the CLI offers no `allow_empty_filter` bypass. Add at least one of `--queue`, `--status`, `--actor`, `--tag`, or `--older-than`.
 

@@ -83,8 +83,10 @@ def cancel_notify_channels(schema: str, worker_id: UUID) -> list[str]:
 
 
 def record_cancel_notify_sent(schema: str, count: int = 1) -> None:
-    """Count the cancels whose NOTIFY transport completed (the
-    ``taskq.cancel.notify_sent`` counter's one bump point)."""
+    """Count the ``pg_notify`` calls fired for running-job cancel requests
+    (one per channel; a target knocks its fleet channel and its worker's
+    own, so a one-target knock counts two). This is the
+    ``taskq.cancel.notify_sent`` counter's one bump point."""
     _cancel_notify_sent_counter.add(count, {"schema": schema})
 
 

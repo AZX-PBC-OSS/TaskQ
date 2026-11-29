@@ -1187,7 +1187,9 @@ without a client.
 async def cancel(self, reason: str | None = None) -> CancelResult: ...
 ```
 
-Delegates to `JobsClient.cancel()`. Raises `RuntimeError` without a client.
+Delegates to `JobsClient.cancel()`. Raises `RuntimeError` without a client, and therefore
+raises `WorkflowCancellationRequiredError` for a non-terminal workflow row exactly as the
+client call does.
 
 #### `progress_stream()`
 
@@ -1320,6 +1322,17 @@ Requests cancellation of a job and returns a `CancelResult`.
 
 `previous_status` reflects the row at step 1, not atomically at write time (TOCTOU).
 
+**Workflow rows are refused, not cancelled.** A row that is a graph node of a workflow
+run (a `step_key` under a `flow_id`) or the run's `__flow__` root raises
+`WorkflowCancellationRequiredError` from step 2, naming the run and the door that owns
+it. Nothing is written: the row keeps its status, its `cancel_phase` and its step-ledger
+claim, and `cancellation_initiated` is never reached. Cancel the run instead with
+`cancel_workflow_run(flow_id=...)`, `taskq flows cancel <flow_id>`, or
+`POST /api/runs/<flow_id>/cancel`. Independent `wf_after_terminal_effect` leaf jobs and
+vanilla jobs whose free-form `metadata` happens to carry a `flow_id` (with no `step_key`)
+are cancelled as usual. See
+[cancellation.md](cancellation.md#workflow-rows-are-cancelled-as-a-run-never-as-a-node).
+
 ### `CancelResult`
 
 Frozen Pydantic model returned by `cancel()`.
@@ -1357,6 +1370,15 @@ Cancel all jobs matching `filter` using set-based SQL, drained in bounded commit
 batches. Pending/scheduled jobs go straight to terminal `cancelled`; running jobs get
 `cancel_phase=1` (cooperative cancel): the worker's heartbeat observes the phase change
 and sets the in-process `cancel_event` at the next tick.
+
+**Workflow rows are skipped.** A workflow graph node or a run's `__flow__` root that
+matches the filter is left untouched and never appears in `BulkCancelResult` (neither in
+`cancelled_ids` nor `cancel_requested_ids`). Those rows belong to their run: cancel it
+with `cancel_workflow_run(flow_id=...)` or `taskq flows cancel <flow_id>`. Independent
+`wf_after_terminal_effect` leaf jobs and vanilla jobs whose free-form `metadata` happens
+to carry a `flow_id` (with no `step_key`) are ordinary matches, so `total_affected` is a
+count of vanilla rows only. See
+[cancellation.md](cancellation.md#workflow-rows-are-cancelled-as-a-run-never-as-a-node).
 
 **Guardrail:** a filter with no predicates (no `queue`, `status`, `actor`,
 `identity_key`, `batch_id`, `tags`, or `active`) is rejected with `EmptyFilterError`

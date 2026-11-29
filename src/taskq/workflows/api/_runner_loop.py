@@ -1087,9 +1087,11 @@ class LoopOps(_LoopHost):
         finalize (:meth:`_terminalize_cancelled_run`) and no escalation
         enqueues — a cancelled run must not spawn fresh work. The return
         echoes the verdict that committed — ``"cancelled"`` when the operator
-        terminal lands, ``"fenced"`` when its recovery loses the claim, and
-        ``None`` for the ordinary failure/CAS-refusal faces — so the claim tail
-        never reports the loop's generic face over a cancelled row.
+        terminal lands, ``"fenced"`` when its recovery loses the claim or the
+        exhaust CAS refused (another writer got there first, so this driver
+        wrote nothing), and ``None`` only for the ordinary committed failure —
+        so the claim tail never reports the loop's generic face over a
+        cancelled row nor a committed verdict this attempt never wrote.
 
         The exhaust statement carries the
         same legs every other terminal write carries (worker + attempt +
@@ -1153,7 +1155,9 @@ class LoopOps(_LoopHost):
                 cancelled_run = True
                 intent_created = False
             elif result is None or not result["loop_exhausted"]:
-                return None  # another writer got there first — the CAS held
+                # another writer got there first — the CAS held and this driver
+                # wrote nothing, so the tail echoes the fence, never a failure.
+                return "fenced"
             else:
                 cancelled_run = False
                 intent_created = False

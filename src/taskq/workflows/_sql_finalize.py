@@ -1334,8 +1334,9 @@ RETURNING j.id, j.deps_pending
 #     cancel in flight wins over the deferral" — on either carrier: the wf
 #     cancel's own mark vocabulary, ``CANCEL_NODES_SQL_TEMPLATE``'s
 #     ``metadata.cancel_phase``, and the vanilla cancel's own column mark
-#     — the admin job-page cancel's ``cancel_running`` arm,
-#     ``cancel_requested_at = now, cancel_phase = 1`` on the running row —
+#     — ``PostgresBackend.write_cancel_request``'s ``cancel_request``
+#     template, ``cancel_requested_at = now, cancel_phase = 1`` on the
+#     running row —
 #     a mark a wf node row can carry like any job): a row carrying either
 #     mark must never match the deferral arm — the merge below would
 #     otherwise read as never-cancelled and the operator's request would
@@ -1477,9 +1478,10 @@ deferred AS (
       AND j.claim_epoch = (SELECT claim_epoch FROM params)
       -- THE CANCEL FENCE (the wf cancel's own mark — the block
       -- comment), on EITHER carrier: the wf cancel's metadata stamp
-      -- AND the vanilla cancel's own COLUMN mark (the admin job-page
-      -- cancel's cancel_running arm — cancel_requested_at = now,
-      -- cancel_phase = 1 on the running row). An operator cancel in
+      -- AND the vanilla cancel's own COLUMN mark (the
+      -- write_cancel_request's cancel_request template —
+      -- cancel_requested_at = now, cancel_phase = 1 on the running
+      -- row). An operator cancel in
       -- flight WINS over the deferral on both faces; the resets above
       -- can therefore only ever land on a clean row (never laundry).
       AND j.cancel_phase = 0

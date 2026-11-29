@@ -1334,6 +1334,7 @@ async def test_defensive_none_observed_at_guard(monkeypatch: pytest.MonkeyPatch)
 # ── Second-signal fast-advance ───────────────────────────────────
 
 
+@pytest.mark.load_sensitive
 async def test_second_signal_fast_advance(monkeypatch: pytest.MonkeyPatch) -> None:
     """escalate_event triggers fast transition from CANCELLING to FORCING."""
     import taskq.worker.shutdown as shutdown_mod

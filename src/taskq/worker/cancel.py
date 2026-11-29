@@ -67,7 +67,11 @@ from taskq.constants import (
 from taskq.context import CancelOrigin, JobContext
 from taskq.obs import get_logger, get_meter, log_cancel_phase_change, record_cancel_actored
 from taskq.worker._cancel_delivery import deliver_first_cancel
-from taskq.worker._wf_seam import WorkflowCancelVerdict, terminalize_workflow_operator_cancel
+from taskq.worker._wf_seam import (
+    WorkflowCancelVerdict,
+    is_concurrent_ledger_fence_error,
+    terminalize_workflow_operator_cancel,
+)
 from taskq.worker.shutdown import ShutdownPhase
 
 if TYPE_CHECKING:
@@ -707,8 +711,9 @@ class _CancelController:
         the transaction are released, so the terminal write (which opens a
         separate pool connection) can proceed without deadlocking.
 
-        Each entry is processed unconditionally: failures propagate to the
-        caller (heartbeat_loop), which counts them toward heartbeat_failures.
+        Each entry is processed unconditionally, and a failure propagates to the
+        caller (heartbeat_loop), which counts it toward heartbeat_failures. The
+        one exception is the workflow ledger's ordinary claim race: see below.
 
         The verdict per entry: an UNHELD class entry (no registry entry -
         the unheld walk's orphan) writes ``mark_abandoned``, the ladder's
@@ -749,6 +754,18 @@ class _CancelController:
         the re-queue hands it to the next tick's drain exactly as the
         not-applied path hands a False back for re-issue.
 
+        One raise is not a failure of this tick: the workflow engine's
+        ``ConcurrentLedgerFenceError``, the ordinary claim race it documents
+        as recoverable (the transaction rolled back, a peer owns the row, the
+        sweep is the durable owner). It is deferred to the same deque for the
+        next tick's drain — never re-raised, because a raise here lands in
+        "heartbeat-tick-unexpected-error", burns ``heartbeat_failures`` and
+        counts toward the threshold that calls ``isolate_self`` on every
+        running job. Deferring it (rather than re-appending and looping on
+        the same entry) lets the rest of this tick's queue drain, and the
+        entries are re-queued in a ``finally`` so a later entry's failure
+        cannot lose them.
+
         The drain also OWNS the cancellation for an abandon queued by
         run_in_tx's same-tick fast path: that arm sets the ABANDON_PENDING
         sentinel and queues the job without delivering the cancel, so a
@@ -759,7 +776,6 @@ class _CancelController:
         the write has made the verdict durable - first delivery only
         (a task already cancelling or done takes no second cancel).
         """
-        worker_id = self._worker_id
         # The shutdown handover: while the shutdown orchestration is
         # active, the orchestrator owns every held entry's exit (its
         # releasing phase writes the operator's own verdict). A held
@@ -775,6 +791,23 @@ class _CancelController:
         # no consumer, no other writer - the ladder is the row's only
         # terminal writer.
         shutdown_owns = self._deps.shutdown_phase is not ShutdownPhase.NONE
+        # Entries whose write lost a concurrent step-ledger fence: the race is
+        # ordinary, so they wait for the next tick rather than this one.
+        deferred: list[tuple[JobId, _ActiveJob | None]] = []
+        try:
+            await self._drain_pending_abandons(shutdown_owns=shutdown_owns, deferred=deferred)
+        finally:
+            self._pending_abandons.extend(deferred)
+
+    async def _drain_pending_abandons(
+        self,
+        *,
+        shutdown_owns: bool,
+        deferred: "list[tuple[JobId, _ActiveJob | None]]",
+    ) -> None:
+        """Drain ``_pending_abandons`` for one tick; *deferred* collects the
+        entries a concurrent ledger fence left for the next tick."""
+        worker_id = self._worker_id
         while self._pending_abandons:
             job_id, queued_entry = self._pending_abandons.popleft()
             self._tick_liveness()
@@ -800,7 +833,26 @@ class _CancelController:
                     row = await self._backend.get(job_id)
                 else:
                     row = None
-            except BaseException:
+            except BaseException as exc:
+                if is_concurrent_ledger_fence_error(exc):
+                    # The workflow ledger's cancelled terminal lost its exact
+                    # claim to a racing pass: the transaction rolled back and
+                    # wrote nothing, the sweep is the durable owner, and the
+                    # entry stays armed for the next tick's drain. Logged as
+                    # the ordinary race it is, never as a tick failure (a
+                    # raise here becomes heartbeat-tick-unexpected-error,
+                    # bumps heartbeat_failures and counts toward the budget
+                    # that calls isolate_self on every running job).
+                    _log.info(
+                        "cancel-abandon-ledger-fence-race",
+                        kind="state_change",
+                        cause="concurrent_ledger_fence",
+                        job_id=str(job_id),
+                        worker_id=worker_id,
+                        error_type=type(exc).__name__,
+                    )
+                    deferred.append((job_id, queued_entry))
+                    continue
                 # Why the broad catch: whatever failed, a pool-acquire
                 # TimeoutError, a PostgresError, a socket death, or the
                 # heartbeat tick's command-budget cut, delivered as a
@@ -970,6 +1022,13 @@ class _ActiveJob:
     node's terminal is the workflow engine's own fenced finalize, a vanilla
     row's is the generic writer, and deciding that from the row would put a
     database round trip inside every cancellation-handling window.
+
+    ``operator_record_claim`` is the narrower metadata gate. The dispatch
+    starts it False until the execution door's row read proves a genuine node,
+    because its intercept also sees vanilla jobs carrying a user ``flow_id``.
+    Such a row must never consume a same-named ``wf_cancel`` document from its
+    free-form metadata. Direct registrations of workflow entries default True
+    for compatibility with the registry's existing private callers.
     """
 
     job_id: JobId
@@ -979,6 +1038,7 @@ class _ActiveJob:
     cancel_observed_at: float | None = field(default=None)  # loop.time(), not wall clock
     cancel_origin: CancelOrigin = CancelOrigin.NONE
     workflow_claim: bool = False
+    operator_record_claim: bool = True
 
 
 def _stamp_operator_record(active: _ActiveJob, reason: str | None, principal: str | None) -> None:
@@ -988,12 +1048,15 @@ def _stamp_operator_record(active: _ActiveJob, reason: str | None, principal: st
     poll's phase-1 arm and the shutdown's forcing probe). Vanilla attempts
     never consume the workflow record: their free-form metadata may use the
     same key, and their cancel reason/principal remain ``None`` by contract.
+    ``operator_record_claim`` keeps the dispatch's unclassified ``flow_id``
+    candidates on that same side of the gate until the execution door proves
+    a real node.
 
     The comparison only keeps a repeat observation of the SAME request from
     rewriting it; the row is the record's authority (it is written once, with
     the request: the cancel's root flip and the nodes' stamps ride one
     transaction)."""
-    if not active.workflow_claim:
+    if not active.workflow_claim or not active.operator_record_claim:
         return
     if (reason, principal) != (active.ctx.cancel_reason, active.ctx.cancel_principal):
         active.ctx._set_cancel_metadata(reason=reason, principal=principal)  # pyright: ignore[reportPrivateUsage]  # Why: the controller is the designated writer of the context's operator metadata, stamped beside the origin (per the field's contract).
@@ -1019,7 +1082,7 @@ async def hydrate_operator_record(deps: "WorkerDeps", worker_id: UUID, active: _
     the record is metadata, never the signal. Vanilla attempts skip the read
     entirely; their reason/principal stay ``None`` whatever free-form metadata
     their row carries."""
-    if not active.workflow_claim:
+    if not active.workflow_claim or not active.operator_record_claim:
         return
     schema = require_schema(deps.settings.schema_name)
     timeout = deps.settings.dispatcher_command_timeout
@@ -1281,6 +1344,7 @@ class ActiveJobRegistry:
         ctx: JobContext[BaseModel],
         *,
         workflow_claim: bool = False,
+        operator_record_claim: bool = True,
     ) -> _ActiveJob:
         """Register a job as in-flight.
 
@@ -1298,8 +1362,17 @@ class ActiveJobRegistry:
 
         ``workflow_claim`` marks an attempt that executes a workflow node row
         (see :class:`_ActiveJob`): its terminal belongs to the workflow engine.
+        ``operator_record_claim`` is the narrower gate for consuming the row's
+        operator metadata; the dispatch clears it until the execution door
+        classifies the row.
         """
-        entry = _ActiveJob(job_id=job_id, task=task, ctx=ctx, workflow_claim=workflow_claim)
+        entry = _ActiveJob(
+            job_id=job_id,
+            task=task,
+            ctx=ctx,
+            workflow_claim=workflow_claim,
+            operator_record_claim=operator_record_claim,
+        )
         async with self._lock:
             # Absorb only the intent for the claim being registered. A stale
             # registration can arrive after a later take has replaced the

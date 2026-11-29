@@ -18,15 +18,24 @@ their intended work without the hostile row.
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 
 # ruff: noqa: S608  # Why: the only interpolation is the fixture's schema identifier (validated upstream); every caller-controlled value is $N-bound.
 import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
+from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL, dispatch_batch
 from taskq.backend._protocol import JobId
+from taskq.backend._records import _job_row_from_record
+from taskq.workflows import _worker_execution as seam
 from taskq.workflows.api._runner_exit import cancel_workflow_run
 from taskq.workflows.api._sql_loop import LOOP_BUDGET_SWEEP_SQL, render_loop_sql
+from taskq.workflows.api._sql_runner import (
+    CLAIMABLE_NODES_SQL_TEMPLATE,
+    TERMINAL_RESULT_SQL_TEMPLATE,
+    render_sql,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -94,6 +103,121 @@ async def _seed_run(
             worker_id=new_uuid(),
         )
     return root, node
+
+
+@pytest.mark.integration
+async def test_dispatch_tolerates_a_vanilla_row_with_a_free_form_flow_id(
+    wf_conn: asyncpg.Connection, wf_schema: str
+) -> None:
+    """A vanilla row must reach dispatch without its cohort reaching a UUID cast.
+
+    ``step_key IS NULL`` is the ownership discriminator. The workflow root fence
+    must not evaluate its run-link cast for that row, even when a capable
+    worker's root-existence subquery is on the statement's workflow path.
+    """
+    await _insert_row(
+        wf_conn,
+        wf_schema,
+        new_uuid(),
+        step_key="__flow__",
+        metadata={"workflow": "probe"},
+    )
+    vanilla_id = new_uuid()
+    await _insert_row(
+        wf_conn,
+        wf_schema,
+        vanilla_id,
+        step_key=None,
+        metadata={"flow_id": "cohort-a"},
+        status="pending",
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".actor_config (actor, queue) VALUES ($1, $2)',
+        "probe",
+        "default",
+    )
+    worker_id = new_uuid()
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".workers (id, hostname, pid, queues, metadata) '
+        "VALUES ($1, 'hostile-cast-pin', 1, '{default}', $2::jsonb)",
+        worker_id,
+        json.dumps({"workflow_execution": True}),
+    )
+
+    claimed = await dispatch_batch(
+        wf_conn,
+        sql=DISPATCH_STRICT_FIFO_SQL.format(schema=wf_schema),
+        queues=["default"],
+        limit_n=5,
+        worker_id=worker_id,
+        lock_lease=timedelta(seconds=30),
+    )
+
+    assert [row["id"] for row in claimed] == [vanilla_id]
+    assert claimed[0]["step_key"] is None
+
+
+@pytest.mark.integration
+async def test_the_direct_node_enumeration_ignores_a_vanilla_flow_id(
+    wf_conn: asyncpg.Connection, wf_schema: str
+) -> None:
+    """The direct driver's flow-scoped enumeration must not cast a cohort."""
+    root, _node = await _seed_run(wf_conn, wf_schema, poison_vanilla_row=True)
+
+    rows = await wf_conn.fetch(render_sql(CLAIMABLE_NODES_SQL_TEMPLATE, wf_schema), root)
+
+    assert rows == []
+
+
+@pytest.mark.integration
+async def test_the_terminal_result_read_ignores_a_vanilla_flow_id(
+    wf_conn: asyncpg.Connection, wf_schema: str
+) -> None:
+    """The run result read must not cast an unrelated vanilla cohort."""
+    root, _node = await _seed_run(wf_conn, wf_schema, poison_vanilla_row=True)
+
+    row = await wf_conn.fetchrow(render_sql(TERMINAL_RESULT_SQL_TEMPLATE, wf_schema), "n1", root)
+
+    assert row is not None
+    assert row["run_status"] == "running"
+
+
+@pytest.mark.integration
+async def test_the_execution_door_classifies_a_vanilla_flow_id_before_casting(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """The execution door must refuse a non-node, not fail on its free text.
+
+    The dispatcher intercepts on the presence of ``metadata.flow_id``. A vanilla
+    row with no step key therefore reaches this door, which must answer with its
+    typed unresolvable-row refusal rather than a driver UUID-cast error.
+    """
+    await _insert_row(
+        wf_conn,
+        wf_schema,
+        new_uuid(),
+        step_key="__flow__",
+        metadata={"workflow": "probe"},
+    )
+    vanilla_id = new_uuid()
+    await _insert_row(
+        wf_conn,
+        wf_schema,
+        vanilla_id,
+        step_key=None,
+        metadata={"flow_id": "cohort-a"},
+        worker_id=new_uuid(),
+    )
+    record = await wf_conn.fetchrow(f'SELECT * FROM "{wf_schema}".jobs WHERE id = $1', vanilla_id)
+    assert record is not None
+
+    with pytest.raises(seam.WorkflowBodyUnresolvableError, match="carries no step_key"):
+        await seam.execute_flow_job(
+            pool=wf_pool,
+            schema=wf_schema,
+            worker_id=JobId(new_uuid()),
+            job=_job_row_from_record(record),
+        )
 
 
 @pytest.mark.integration

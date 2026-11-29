@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import asyncio
 import weakref
-from collections.abc import Coroutine, Generator, Iterator
+from collections.abc import Callable, Coroutine, Generator, Iterator
 from contextlib import contextmanager
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
@@ -136,12 +136,16 @@ CancelVerdictResult = Literal["not_workflow", "applied", "fenced"]
 #: primary-key round trip per claimed flow row (the same cost class the
 #: leader's fire arm pays for the same stamped name).
 _CLAIMED_NODE_READ_SQL_TEMPLATE = """
+-- Classify BEFORE casting: vanilla metadata.flow_id is free-form text, so a
+-- non-node must be able to reach the step_key refusal without a UUID cast error.
 SELECT j.step_key, j.map_index,
        root.id AS root_id,
        root.metadata->>'workflow' AS workflow,
        root.metadata->>'wf_priority' AS wf_priority
 FROM {schema}.jobs j
-LEFT JOIN {schema}.jobs root ON root.id = (j.metadata->>'flow_id')::uuid
+LEFT JOIN {schema}.jobs root ON root.id = CASE
+                              WHEN j.step_key IS NOT NULL AND j.step_key <> '__flow__'
+                              THEN (j.metadata->>'flow_id')::uuid END
                           AND root.step_key = '__flow__'
 WHERE j.id = $1
 """
@@ -1362,9 +1366,11 @@ async def terminalize_operator_cancelled_claim(
     ``mark_cancelled`` / ``mark_abandoned`` still owns it, unchanged.
     ``"applied"``: the cancelled terminal landed.
     ``"fenced"``: the row IS a workflow node but the finalize fence declined
-    — a peer owns it now or it is already terminal. Nothing was written and
-    the caller must not write a generic verdict either; the row's own state
-    is the record.
+    — a peer owns it now or it is already terminal. No terminal verdict was
+    written on the job row or its outer ledger, and the caller must not write
+    a generic verdict either; the row's own state is the record. The attempt's
+    claim-to-ledger adoption and its nested-claim fencing may still have
+    committed before the finalize fence declined.
 
     *attempt* / *claim_epoch* are the caller's in-memory claim identity (the
     fence a registered attempt must present). ``None`` means the caller holds
@@ -1682,6 +1688,7 @@ async def execute_flow_job(
     default_start_to_close: timedelta | None = None,
     cancel_state: CancelCarrier | None = None,
     acquire_timeout: float | None = None,
+    on_node_classification: Callable[[bool], None] | None = None,
 ) -> FlowExecution:
     """Execute one claimed workflow row on THIS worker.
 
@@ -1715,6 +1722,12 @@ async def execute_flow_job(
     ``dispatcher_command_timeout``). ``None`` = no worker settings behind
     the call, so the write stays unbounded as it always was.
 
+    ``on_node_classification`` is an optional dispatch hook invoked with
+    whether the claimed row is a genuine workflow node (a non-root
+    ``step_key``). The dispatch uses it to open the operator-record gate only
+    after this read; a vanilla row carrying a coincidental ``flow_id`` must
+    not consume a same-named ``wf_cancel`` document.
+
     Returns the execution record (:class:`FlowExecution`) — the outcome
     label (``succeeded`` / ``laddered`` / ``held`` / ``deferred`` /
     ``fenced`` — the tail's outcome faces, including control-flow and
@@ -1737,6 +1750,10 @@ async def execute_flow_job(
         )
     async with pool.acquire() as conn:
         read = await conn.fetchrow(render_sql(_CLAIMED_NODE_READ_SQL_TEMPLATE, schema), job.id)
+    if on_node_classification is not None:
+        on_node_classification(
+            read is not None and read["step_key"] is not None and read["step_key"] != "__flow__"
+        )
     if read is None or read["step_key"] is None:
         raise WorkflowBodyUnresolvableError(
             f"the claimed row {job.id} is gone or carries no step_key — "

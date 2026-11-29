@@ -20,6 +20,7 @@ shutdown orchestration's RELEASING arm.
 from __future__ import annotations
 
 import asyncio
+import enum
 import json
 from datetime import timedelta
 from typing import Any
@@ -46,11 +47,14 @@ from taskq.worker._wf_seam import WorkflowCancelVerdict, terminalize_workflow_op
 from taskq.worker.cancel import make_cancel_controller
 from taskq.worker.deps import WorkerDeps
 from taskq.workflows import (
+    Chain,
     FlowRunner,
     Promise,
+    Step,
     StepContext,
     WorkflowApp,
     build,
+    chain_source,
     loop,
     map_source,
     step,
@@ -858,6 +862,174 @@ async def test_the_seam_leaves_a_vanilla_row_to_the_generic_writers(
         f'SELECT status::text AS status FROM "{wf_schema}".jobs WHERE id = $1', job_id
     )
     assert row is not None and row["status"] == "running", "the seam wrote a verdict it did not own"
+
+
+# ── the seam's §4.1 capacity crossing (the bounded-run cancel) ──────────
+
+
+class _EmitOutcome(enum.Enum):
+    """The bounded chain's one child outcome (the body never runs here: the
+    estate is seeded, so only the compiled declaration matters)."""
+
+    OK = "ok"
+
+
+async def _unused_child_body(ctx: StepContext, _item: object) -> _EmitOutcome:
+    raise AssertionError("the seeded estate's bodies are never executed")
+
+
+async def _unused_source_body(ctx: StepContext) -> None:
+    raise AssertionError("the seeded estate's bodies are never executed")
+
+
+async def test_the_seam_crosses_the_emit_bound_and_promotes_the_parked_source(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+) -> None:
+    """A bounded run's cancelled node is a §4.1 terminal event like any other.
+
+    The run declares ``max_in_flight`` and parks a ``chain_source`` at the
+    bound: one running child (the claim this cancel settles) plus one live
+    pending sibling fill it, so the parked page does not fit. Cancelling the
+    running child crosses the threshold. The terminal must therefore create
+    the durable wake generation and, after its commit, promote the parked
+    source — with ``emit_capacity=False`` the intent is never created and the
+    source stays parked for the rest of the run.
+    """
+    from tests._wf_fixtures import seed_ledger_claim
+
+    seam.reset_app_registry_for_tests()
+    suffix = new_uuid().hex[:12]
+    name = f"cancel_emit_{suffix}"
+    chain = Chain(
+        name=f"cancel-emit-chain-{suffix}",
+        start="screen",
+        steps={"screen": Step(body=_unused_child_body, outcomes=_EmitOutcome)},
+    )
+    try:
+        app = WorkflowApp()
+
+        @app.workflow(name, max_in_flight=2)
+        def _flow() -> Promise[object]:
+            return build(chain_source(chain, _unused_source_body, key="source"))
+
+        # The boot projection is what records the compiled graph the seam's
+        # §4.1 predicate reads (the production boot runs it before any row is
+        # claimed).
+        seam.project_workflow_actor_configs()
+
+        flow_id = await seed_flow(wf_conn, wf_schema, workflow=name)
+        # The parked source: a whole page of one that cannot fit beside the two
+        # live rows, so the run is genuinely at its bound.
+        source_id = new_uuid()
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, status, attempt, '
+            "max_attempts, retry_kind, step_key, metadata, scheduled_at, created_at, "
+            "fairness_key, assignment_routed) "
+            "VALUES ($1, 'wf', 'default', '{}', 'scheduled', 0, 2, 'transient', 'source', "
+            "$2::jsonb, clock_timestamp(), clock_timestamp(), $3, true)",
+            source_id,
+            json.dumps(
+                {
+                    "flow_id": str(flow_id),
+                    "blocking_reason": "backpressure",
+                    "emit_cursor": {"page": 0},
+                    "wf_deferral": {
+                        "signal": "EmitBackpressure",
+                        "consume_budget": False,
+                        "attempt": 0,
+                    },
+                    "wf_emit_backpressure": {
+                        "version": 1,
+                        "page_width": 1,
+                        "bound": 2,
+                        "outstanding": 2,
+                        "deferrals": 1,
+                        "wakes": 0,
+                        "deferred_at": "2026-11-15T09:30:00.123456Z",
+                    },
+                    "wf_source_logical_attempt": 1,
+                }
+            ),
+            str(flow_id),
+        )
+        # The running child whose cancel crosses the bound, plus the live
+        # sibling that keeps the run full before it does.
+        running = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="screen")
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, status, attempt, '
+            "max_attempts, retry_kind, step_key, map_index, metadata, created_at, "
+            "fairness_key) "
+            "VALUES ($1, 'wf', 'default', '{}', 'pending', 0, 2, 'transient', 'screen', "
+            "1, $2::jsonb, clock_timestamp(), $3)",
+            new_uuid(),
+            json.dumps({"flow_id": str(flow_id)}),
+            str(flow_id),
+        )
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".wf_emit_capacity '
+            "(flow_id, bound, wake_generation, handled_generation) VALUES ($1, 2, 0, 0)",
+            flow_id,
+        )
+        row = await _node(wf_conn, wf_schema, running)
+        await seed_ledger_claim(
+            wf_conn,
+            wf_schema,
+            flow_id=flow_id,
+            job_id=running,
+            step_key="screen",
+            attempt=int(row["attempt"]),
+            epoch=int(row["claim_epoch"]),
+        )
+        assert row["locked_by_worker"] is not None, dict(row)
+        deps = _worker_deps(
+            make_integration_settings(module_pg_schema.pg_dsn, SCHEMA_NAME=wf_schema), wf_pool
+        )
+
+        verdict = await terminalize_workflow_operator_cancel(
+            deps,
+            JobId(row["locked_by_worker"]),
+            job_id=running,
+            attempt=int(row["attempt"]),
+            claim_epoch=int(row["claim_epoch"]),
+        )
+
+        assert verdict is WorkflowCancelVerdict.APPLIED, verdict
+        await _assert_cancelled_node(wf_conn, wf_schema, running, flow_id)
+
+        intent = await wf_conn.fetchrow(
+            f'SELECT wake_generation, handled_generation FROM "{wf_schema}".wf_emit_capacity '
+            "WHERE flow_id = $1",
+            flow_id,
+        )
+        assert intent is not None
+        assert int(intent["wake_generation"]) >= 1, (
+            "the cancelled node's terminal crossed the bound but created no "
+            f"durable wake generation: {dict(intent)}"
+        )
+        assert int(intent["handled_generation"]) == int(intent["wake_generation"]), (
+            f"the post-COMMIT drain never completed the generation it created: {dict(intent)}"
+        )
+
+        source = await wf_conn.fetchrow(
+            f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1',
+            source_id,
+        )
+        assert source is not None
+        assert source["status"] == "pending", (
+            "the parked source was never promoted out of `scheduled` after the "
+            f"terminal freed capacity: {dict(source)}"
+        )
+        marker = _decode_meta(source["metadata"])["wf_emit_backpressure"]
+        assert marker["wakes"] == 1, marker
+        assert _decode_meta(source["metadata"])["wf_emit_reservation"] == {
+            "version": 1,
+            "width": 1,
+        }, "the promotion must attach the page-width reservation"
+    finally:
+        seam.reset_app_registry_for_tests()
 
 
 # ── the door: every operator exit path the ticket names ─────────────────
@@ -3774,9 +3946,13 @@ async def test_the_dispatch_declares_its_attempt_a_workflow_claim() -> None:
     )
 
     async def _door(**kwargs: Any) -> seam.FlowExecution:
+        classify = kwargs.get("on_node_classification")
+        assert classify is not None
+        classify(True)
         entry = registry.get(JobId(job.id))
         assert entry is not None, "the attempt was not registered before the door ran"
         seen["workflow_claim"] = entry.workflow_claim
+        seen["operator_record_claim"] = entry.operator_record_claim
         return seam.FlowExecution(
             outcome="succeeded", step_key="solo", workflow_name="w", flow_id=flow_id
         )
@@ -3803,4 +3979,4 @@ async def test_the_dispatch_declares_its_attempt_a_workflow_claim() -> None:
     )
 
     assert outcome == "succeeded"
-    assert seen == {"workflow_claim": True}, seen
+    assert seen == {"workflow_claim": True, "operator_record_claim": True}, seen

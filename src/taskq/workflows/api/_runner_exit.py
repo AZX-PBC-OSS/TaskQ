@@ -308,7 +308,7 @@ async def _notify_cancel_targets(
         async with asyncio.timeout(CANCEL_NOTIFY_TRANSPORT_TIMEOUT_S):
             async with pool.acquire() as notify_conn:
                 await fire_cancel_notify(notify_conn, NOTIFY_STATEMENT, channels, payloads)
-        record_cancel_notify_sent(schema, len(targets))
+        record_cancel_notify_sent(schema, len(channels))
     except Exception:  # Why: the cancel is already committed; a NOTIFY is transport, and the heartbeat poll is the durable backstop (the shared cancel-notify contract).
         logger.warning(
             "cancel-run-notify-failed",

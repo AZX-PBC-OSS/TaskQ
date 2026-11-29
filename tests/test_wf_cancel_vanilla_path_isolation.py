@@ -6,11 +6,13 @@ own end. Two properties, one from each side of the same predicate:
 
 1. The operator cancel RECORD the widened poll now projects never reaches a
    vanilla attempt's live context — not even when the vanilla row's free-form
-   metadata carries the very same key. The in-memory ``workflow_claim`` flag on
-   the registry entry is the *whole* contract (``backend/_sql.py``'s comment
-   claims vanilla "reason and principal stay NULL by contract"), so it is
-   pinned here at its one consumer. The workflow end is asserted in the same
-   pair so the gate cannot pass by never firing at all.
+   metadata carries the very same key. ``workflow_claim`` routes the terminal,
+   while ``operator_record_claim`` is the narrower metadata gate opened only
+   after the execution door proves a real node (``backend/_sql.py``'s comment
+   claims vanilla "reason and principal stay NULL by contract"). Both are
+   pinned at their consumers, including the dispatch's pre-classification
+   window. The workflow end is asserted in the same pair so the gate cannot
+   pass by never firing at all.
 
 2. ``WORKFLOW_NODE_ROW_SQL`` keeps every vanilla row inside the generic
    recovery owners. A vanilla ``running`` row carrying a user ``flow_id`` in
@@ -34,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 # ruff: noqa: S608  # Why: the only interpolation is the module fixture's schema identifier (validated upstream); every caller-controlled value is $N-bound.
 import asyncpg
@@ -42,6 +45,7 @@ import structlog
 from pydantic import BaseModel
 
 from taskq._ids import new_job_id, new_uuid
+from taskq.backend._protocol import JobRow
 from taskq.backend._sweeps import _SWEEP_1_SQL
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.constants import DEFAULT_EVENT_WRITER_BATCH_SIZE, DEFAULT_MAX_RETRY_BACKOFF
@@ -53,11 +57,13 @@ from taskq.testing.actor import FakeBackend
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.worker import run as worker_run
 from taskq.worker.cancel import make_cancel_controller
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.heartbeat import (
     _SELECT_RUNNING_JOBS_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: the probe executes the rendered isolate selection to prove the vanilla cohort is still admitted by it.
 )
+from taskq.workflows import _worker_execution as seam
 from tests._cancel_ctx import PollRow
 from tests.conftest import _FakePool
 
@@ -187,6 +193,102 @@ async def test_a_workflow_claim_does_consume_the_operator_record() -> None:
     assert active.workflow_claim is True  # type: ignore[attr-defined]
     assert ctx.cancel_reason == "operator said so"
     assert ctx.cancel_principal == "actor:alice"
+
+
+@pytest.mark.asyncio
+async def test_a_vanilla_flow_id_does_not_consume_the_record_before_classification() -> None:
+    """The dispatch candidate is not proof of a workflow node.
+
+    A vanilla row may carry both a user ``flow_id`` and a same-named
+    ``wf_cancel`` document. The dispatch registers before the execution door
+    classifies the row, so the record gate must stay closed until that read
+    proves a real node; otherwise caller metadata reaches a vanilla body.
+    """
+    job_id = new_job_id()
+    worker_id = new_uuid()
+    flow_id = str(new_uuid())
+    ws = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": _FAKE_DSN,
+            "TASKQ_CANCELLATION_GRACE_PERIOD": "30",
+            "TASKQ_CLEANUP_GRACE_PERIOD": "10",
+        }
+    )
+    deps = WorkerDeps(  # type: ignore[call-arg]
+        settings=ws,
+        dispatcher_pool=_FakePool(),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool(),  # type: ignore[arg-type]
+        worker_pool=_FakePool(),  # type: ignore[arg-type]
+        notify_conn=None,
+        leader_conn=None,
+    )
+    job = JobRow(
+        id=job_id,
+        actor="vanilla",
+        queue="default",
+        payload={},
+        payload_schema_ver=1,
+        status="running",
+        priority=0,
+        attempt=1,
+        max_attempts=3,
+        retry_kind="transient",
+        created_at=datetime.now(tz=UTC),
+        scheduled_at=datetime.now(tz=UTC),
+        metadata={
+            "flow_id": flow_id,
+            "wf_cancel": {"reason": "caller-controlled", "principal": "not-ops"},
+        },
+    )
+    started = asyncio.Event()
+    classify_release = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _door(**kwargs: object) -> object:
+        started.set()
+        await classify_release.wait()
+        classify = kwargs.get("on_node_classification")
+        if classify is not None:
+            classify(False)  # type: ignore[operator]
+        await release.wait()
+        raise seam.WorkflowBodyUnresolvableError("carries no step_key")
+
+    attempt = asyncio.create_task(
+        worker_run._dispatch_flow_job(  # pyright: ignore[reportPrivateUsage]  # Why: drive the real dispatch registration before the execution door's classification.
+            deps=deps,  # type: ignore[arg-type]
+            backend=SimpleNamespace(),  # type: ignore[arg-type]
+            job=job,
+            worker_id=worker_id,
+            enqueuer=SimpleNamespace(),  # type: ignore[arg-type]
+            flow_seam=SimpleNamespace(execute_flow_job=_door),  # type: ignore[arg-type]
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        recorder = _Recorder()
+        recorder.rows = [
+            _PollRow(
+                id=job_id,
+                cancel_phase=1,
+                cancel_reason="caller-controlled",
+                cancel_principal="not-ops",
+            )
+        ]
+        controller = make_cancel_controller(deps, worker_id, FakeBackend())  # type: ignore[arg-type]
+        await controller.run_in_tx(recorder)  # type: ignore[arg-type]
+
+        entry = deps.active_jobs.get(job_id)
+        assert entry is not None
+        assert entry.ctx.cancel_reason is None, (
+            "the dispatch's unclassified flow_id candidate consumed a caller's "
+            "wf_cancel document as though it were a workflow node"
+        )
+        assert entry.ctx.cancel_principal is None
+    finally:
+        classify_release.set()
+        release.set()
+        with pytest.raises(seam.WorkflowBodyUnresolvableError):
+            await attempt
 
 
 # ── The generic recovery owners' selectivity, on the real engine ───────

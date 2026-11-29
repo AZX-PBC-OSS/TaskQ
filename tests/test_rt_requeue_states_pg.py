@@ -543,9 +543,16 @@ class _GatedRegisterRegistry(ActiveJobRegistry):
         ctx: JobContext[BaseModel],
         *,
         workflow_claim: bool = False,
+        operator_record_claim: bool = True,
     ) -> _ActiveJob:
         await self.gate.wait()
-        return await super().register(job_id, task, ctx, workflow_claim=workflow_claim)
+        return await super().register(
+            job_id,
+            task,
+            ctx,
+            workflow_claim=workflow_claim,
+            operator_record_claim=operator_record_claim,
+        )
 
 
 async def test_state2_late_registration_torn_down_by_the_shutdown_requeues(

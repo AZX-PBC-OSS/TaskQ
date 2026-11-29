@@ -185,8 +185,9 @@ class _DeferHost(Protocol):
         for the loop's deferral — the loop's named state + STRANDED-FLOW
         + the escalation ride the loop's own machinery, never a
         re-spelling). Returns ``"cancelled"`` when an operator cancel owns
-        the terminal, ``"fenced"`` when that recovery loses the claim, and
-        ``None`` for the ordinary failure or an exhaust-CAS refusal."""
+        the terminal, ``"fenced"`` when that recovery loses the claim or the
+        exhaust CAS refused (this driver wrote nothing), and ``None`` only for
+        the ordinary committed failure."""
 
 
 @dataclass(frozen=True, slots=True)

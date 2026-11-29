@@ -958,7 +958,8 @@ class PostgresBackend:
             )
             if _locked_by_worker is not None:
                 payload = _cancel_notify_payload(job_id, _locked_by_worker)
-                fleet_ch, worker_ch = _cancel_notify_channels(self._schema_name, _locked_by_worker)
+                cancel_channels = _cancel_notify_channels(self._schema_name, _locked_by_worker)
+                fleet_ch, worker_ch = cancel_channels
                 try:
                     async with _bounded_checkout(
                         self._worker_pool, "write_cancel_request_notify"
@@ -971,7 +972,7 @@ class PostgresBackend:
                             worker_ch,
                             payload,
                         )
-                    _record_cancel_notify_sent(self._schema_name)
+                    _record_cancel_notify_sent(self._schema_name, len(cancel_channels))
                 except Exception:
                     # The cancel flag is already committed, the transaction
                     # block above has exited by the time the NOTIFY fires ,
@@ -1041,7 +1042,7 @@ class PostgresBackend:
                         channels,
                         payloads,
                     )
-                _record_cancel_notify_sent(self._schema_name, len(notify_targets))
+                _record_cancel_notify_sent(self._schema_name, len(channels))
             except Exception:
                 logger.warning(
                     "cancel-where-notify-failed",

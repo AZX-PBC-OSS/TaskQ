@@ -50,7 +50,7 @@
                 <a href="{{ base_path }}/workflows/{{ workflow_run_id }}"
                    class="text-blue-600 dark:text-blue-400 hover:underline">{{ workflow_run_id }}</a>.
                 Cancel the run instead: <code>taskq flows cancel {{ workflow_run_id }}</code>
-                or <code>POST /api/runs/{{ workflow_run_id }}/cancel</code>.
+                or <code>POST {{ base_path }}/api/runs/{{ workflow_run_id }}/cancel</code>.
             </div>
             {% else %}
             <form method="post" action="{{ base_path }}/jobs/{{ job.id }}/cancel" class="inline-flex items-center gap-2">

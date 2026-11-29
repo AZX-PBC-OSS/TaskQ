@@ -2186,7 +2186,7 @@ async def _main(
             from taskq.workflows import _worker_execution as _wf_execution_mod
 
             _wf_execution = _wf_execution_mod
-        except ImportError:  # pragma: no cover - the extra-less deployment
+        except ImportError:  # pragma: no cover - the engine module is unimportable here
             _wf_execution = None
         wf_execution_capable = False
         _wf_cohort_configs: list[ActorConfig] = []

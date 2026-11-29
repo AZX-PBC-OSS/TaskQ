@@ -8,9 +8,11 @@ drain.
   child, one pending intent) makes the parked source FIT — the real
   promotion primitive :func:`wake_emit_backpressure` (the same function
   every arm calls) reads the fitting candidate and its CAS lands on the
-  park row. The control holds the park row's own lock, starts the REAL
-  vanilla cancel (``cancel_pending_scheduled`` — its lock request
-  enqueues FIRST), then the drain (its CAS enqueues SECOND), releases
+  park row. The control holds the park row's own lock, starts a
+  cancel-shaped row flip (the same terminal shape the vanilla cancel writes
+  for a never-started row — its lock request enqueues FIRST; the generic
+  cancel verb itself now skips workflow nodes by design), then the drain
+  (its CAS enqueues SECOND), releases
   when both are queued (the census's own candidate-read receipt + the
   queued waiters), and the cancel wins the row: the CAS re-evaluates
   the moved row and matches ZERO — the miss. Asserts: zero promotions,
@@ -43,7 +45,7 @@ import pytest
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
-from taskq.backend._sql_templates import render as render_backend_sql
+from taskq.constants import CANCEL_ORIGIN_PENDING
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.workflows._emit import COUNTERS, wake_emit_backpressure
 from taskq.workflows._sql import WorkflowSql
@@ -200,9 +202,20 @@ async def _race_phase(
     from taskq.workflows._emit import COUNTERS as _C
 
     del _C
-    cancel_task = asyncio.create_task(
-        pool.fetchrow(render_backend_sql(schema).cancel_pending_scheduled, source_id)
+    # The cancel-shaped flip this control races the drain with: the terminal a
+    # generic cancel writes for a never-started row, applied here directly
+    # because the generic verbs now skip workflow nodes by design (the source
+    # belongs to ``cancel_workflow_run``). One statement, so its lock request
+    # queues on the holder's row lock exactly as ``cancel_pending_scheduled``'s
+    # did.
+    cancel_sql = (
+        f'UPDATE "{schema}".jobs '
+        "SET status = 'cancelled', finished_at = clock_timestamp(), "
+        f"error_class = '{CANCEL_ORIGIN_PENDING}', "
+        "metadata = metadata - 'wf_emit_reservation' "
+        "WHERE id = $1::uuid AND status = 'scheduled' RETURNING id"
     )
+    cancel_task = asyncio.create_task(pool.fetchrow(cancel_sql, source_id))
     drain_task: Any = None
     try:
         pre_census = COUNTERS.snapshot()
@@ -259,7 +272,7 @@ async def _race_phase(
         wake = await drain_task
 
         # THE MISS: the cancel won the row; the CAS matched ZERO.
-        assert cancelled is not None, "the vanilla cancel's own UPDATE matched the parked row"
+        assert cancelled is not None, "the cancel-shaped flip matched the parked row"
         assert wake.promoted == 0, wake
         assert wake.intent_completed is False, wake
     finally:

@@ -5,7 +5,8 @@ driven through the real production function:
 
 * ``test_run_cancel_knocks_only_the_rows_it_left_running`` — the guard for
   the run cancel's knock set (``f.to_state = 'running'``) and its counter:
-  ``taskq.cancel.notify_sent`` counts woken workers, not treated rows.
+  ``taskq.cancel.notify_sent`` counts the ``pg_notify`` calls fired (two per
+  woken target: its fleet channel and its own), not treated rows.
 
 The operator-record read's absorbed-cancellation signal is pinned in
 ``tests/test_wf_cancel_contract_pins.py``, beside the retry it reports on.
@@ -73,7 +74,7 @@ async def test_run_cancel_knocks_only_the_rows_it_left_running(
         f"{sorted(knocked)} (running row is {running}, terminalised row is {pending}); "
         f"worker_ids knocked = {sorted({knock['worker_id'] for knock in knocks})}"
     )
-    assert counted == [1], (
-        "taskq.cancel.notify_sent counted the treated row set, not the running "
-        f"rows actually woken: {counted}"
+    assert counted == [2], (
+        "taskq.cancel.notify_sent counted something other than the two pg_notify "
+        f"calls one woken target fires (fleet + worker): {counted}"
     )
