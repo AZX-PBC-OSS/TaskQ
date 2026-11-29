@@ -96,7 +96,7 @@ _SHAPES: dict[str, Shape] = dict(
             step_key=None,
             cancel_phase=1,
             lease=_PAST_LADDER,
-            owners=frozenset({"sweep1", "isolate", "poll", "escalation"}),
+            owners=frozenset({"sweep1", "isolate", "poll", "escalation", "gauge"}),
         ),
         _shape(
             name="vanilla_heartbeat_silent_column_mark",
@@ -122,7 +122,7 @@ _SHAPES: dict[str, Shape] = dict(
             lease=_PAST_LADDER,
             metadata_mark=True,
             ledger=True,
-            owners=frozenset({"reconcile", "arm", "poll", "escalation"}),
+            owners=frozenset({"reconcile", "arm", "poll", "escalation", "gauge"}),
         ),
         _shape(
             name="node_column_mark",
@@ -130,7 +130,7 @@ _SHAPES: dict[str, Shape] = dict(
             cancel_phase=1,
             lease=_PAST_LADDER,
             ledger=True,
-            owners=frozenset({"arm", "poll", "escalation"}),
+            owners=frozenset({"arm", "poll", "escalation", "gauge"}),
         ),
         _shape(
             name="node_both_marks",
@@ -140,7 +140,7 @@ _SHAPES: dict[str, Shape] = dict(
             metadata_mark=True,
             ledger=True,
             # already forced: the poll still reports it, escalation has nothing to adopt
-            owners=frozenset({"arm", "poll"}),
+            owners=frozenset({"arm", "poll", "gauge"}),
         ),
         _shape(
             name="node_iter_meta_mark",
@@ -149,7 +149,7 @@ _SHAPES: dict[str, Shape] = dict(
             lease=_PAST_LADDER,
             metadata_mark=True,
             ledger=True,
-            owners=frozenset({"reconcile", "arm", "poll", "escalation"}),
+            owners=frozenset({"reconcile", "arm", "poll", "escalation", "gauge"}),
         ),
         # The root marker is matched EXACTLY (``step_key <> '__flow__'``), so a
         # user step merely PREFIXED with it is an ordinary node.
@@ -160,7 +160,7 @@ _SHAPES: dict[str, Shape] = dict(
             lease=_PAST_LADDER,
             metadata_mark=True,
             ledger=True,
-            owners=frozenset({"reconcile", "arm", "poll", "escalation"}),
+            owners=frozenset({"reconcile", "arm", "poll", "escalation", "gauge"}),
         ),
         _shape(
             name="node_meta_mark_heartbeat_silent",
@@ -365,7 +365,9 @@ async def _acted_gauge(
     lease, so it is never counted), which is why the count is compared to 1
     rather than to `> 0`.
     """
-    counted = await conn.fetchval(_QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE.format(schema=schema))
+    counted = await conn.fetchval(
+        _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE.format(schema=schema), _GRACE, _GRACE
+    )
     return counted == 1
 
 

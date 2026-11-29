@@ -89,6 +89,17 @@ _log: structlog.stdlib.BoundLogger = get_logger(__name__)
 #: failure.
 _DRAIN_POOL_ACQUIRE_TIMEOUT_S = 2.0
 
+#: How long a shutdown phase may wait for the entries it just cancelled before
+#: it returns without them. The arms wrap their statements in
+#: ``shield_with_retrieval``, so an ordinary straggler settles the moment the
+#: cancellation lands and the join is a formality; the cap exists for the arm
+#: that *absorbs* the cancellation instead (``worker/cancel.py::
+#: hydrate_operator_record`` catches the first ``CancelledError`` and issues a
+#: second bounded checkout, up to ``2 * dispatcher_command_timeout``). Long
+#: enough to keep a write that is already answering, far short of the rate the
+#: watchdog's ``os._exit`` and the following phases need.
+_STRAGGLER_JOIN_GRACE_SECONDS = 0.25
+
 
 def _orchestration_in_progress(
     orchestrator_holder: list[asyncio.Task[int]],
@@ -495,18 +506,33 @@ async def _run_bounded[T](
     timeout: every claim's share of the remaining budget is concurrent, so one
     stalled write cannot starve the rest and the phase cannot outlive the
     clock the watchdog counts down. At the deadline the still-pending tasks are
-    cancelled and drained — each wraps its statement in
-    ``shield_with_retrieval``, so a started write finishes detached while the
-    phase returns — and their entries are absent from the result.
+    cancelled and joined for at most :data:`_STRAGGLER_JOIN_GRACE_SECONDS`
+    more; an entry that settles inside that grace is part of the phase's
+    answer (a write that answered must not be reported as unprobed), and one
+    that does not is detached with its only entry absent from the result.
 
-    An external cancellation is delivered into the per-entry tasks (see the
-    comment below), so teardown never leaves one behind and an arm that absorbs
-    the cancel still completes its work.
+    The grace exists because the arms are allowed to absorb the cancellation:
+    ``worker/cancel.py::hydrate_operator_record`` deliberately catches the
+    first ``CancelledError`` and issues a second bounded checkout, so an
+    unbounded join would let one arm hold the phase open for
+    ``2 * dispatcher_command_timeout`` — starving the phases after this one
+    and overrunning the watchdog's ``os._exit``. A detached straggler keeps
+    running (its statement is already shielded), so its eventual outcome is
+    retrieved by a done-callback rather than left to asyncio's
+    "Task exception was never retrieved" path, and the detachment is said out
+    loud with the phase and the entry IDs.
+
+    An external cancellation is delivered into the per-entry tasks and joined
+    under the same grace: if every arm absorbs it and answers, the phase
+    completes and says so; if any arm ends cancelled, or one is still pending
+    past the grace, the cancellation is re-raised so a stalled absorbing arm
+    cannot hold the orchestrator open.
 
     A task that raised propagates, as the serial phase it replaces did.
 
-    *phase* names the phase for the absorbed-cancellation record: a responder
-    asking why the drain did not stop needs to know which phase absorbed it.
+    *phase* names the phase for the absorbed-cancellation and detachment
+    records: a responder asking why the drain did not stop needs to know which
+    phase it was.
     """
     if not calls:
         return {}
@@ -514,30 +540,29 @@ async def _run_bounded[T](
         # The callers create these tasks but yield nowhere before calling us,
         # so cancelling here prevents their first step: an exhausted shutdown
         # clock must not launch a fresh shielded write that then outlives it.
-        for task in calls:
-            task.cancel()
-        await asyncio.gather(*calls, return_exceptions=True)
+        await _cancel_and_bounded_join(calls, phase=phase)
         return {}
-    done: set[asyncio.Task[T]] = set()
+
+    joined: set[asyncio.Task[T]] = set()
+    answered: set[asyncio.Task[T]] = set()
     try:
         done, _ = await asyncio.wait(calls, timeout=budget)
+        answered = set(done)
     except asyncio.CancelledError:
         # Mirror the serial walk's cancellation semantics exactly: the serial
         # phase awaited each entry's write inline, so a cancellation landed in
         # THAT arm and the arm's own handler decided (the operator-record read
         # retries and absorbs; the release's CancelledError arm returns and the
-        # walk continues). Deliver the cancel into the per-entry tasks and let
-        # them finish: an arm that absorbs it lets the phase complete, and one
-        # that ends cancelled re-raises, just as the serial await would have.
-        for task in calls:
-            task.cancel()
-        results = await asyncio.gather(*calls, return_exceptions=True)
-        if any(isinstance(result, asyncio.CancelledError) for result in results):
+        # walk continues). Deliver the cancel into the per-entry tasks and give
+        # them the straggler grace: an arm that absorbs it lets the phase
+        # complete, and one that ends cancelled — or never answers — re-raises.
+        finished, detached = await _cancel_and_bounded_join(calls, phase=phase)
+        joined = finished | detached
+        if detached or any(task.cancelled() for task in finished):
             raise
         # The orchestrator was cancelled and every arm absorbed it: the phase
-        # ran to completion anyway. An absorbed cancellation is an operational
-        # fact (a responder asking "why did the drain not stop?" needs it), so
-        # it is said out loud, never silently swallowed.
+        # ran to completion. Logged at warning because a responder asking why
+        # the drain did not stop needs the record.
         _log.warning(
             "shutdown-phase-cancel-absorbed",
             kind="shutdown_phase_cancel_absorbed",
@@ -547,14 +572,60 @@ async def _run_bounded[T](
             "the per-entry arms; the phase continued, and an arm that detached "
             "its shielded write did so without awaiting its completion",
         )
-        done = {task for task in calls if not task.cancelled()}
+        answered = {task for task in finished if not task.cancelled()}
     finally:
-        stragglers = {task for task in calls if not task.done()}
-        for task in stragglers:
-            task.cancel()
-        if stragglers:
-            await asyncio.gather(*stragglers, return_exceptions=True)
-    return {calls[task]: task.result() for task in done if not task.cancelled()}
+        remaining = {task: calls[task] for task in calls if task not in joined}
+        if remaining:
+            finished, _detached = await _cancel_and_bounded_join(remaining, phase=phase)
+            # A straggler that answered during the bounded join answered for
+            # its entry. Dropping it here reported settled entries as
+            # unprobed/unsettled in the phase summary.
+            answered |= {task for task in finished if not task.cancelled()}
+    return {calls[task]: task.result() for task in answered if not task.cancelled()}
+
+
+def _retrieve_detached_outcome(task: "asyncio.Task[object]") -> None:
+    """Read a detached task's outcome so asyncio does not log it later.
+
+    The task was cancelled once and given the join grace. It is still pending
+    because an arm absorbed that cancellation, and nothing awaits its result.
+    Reading the exception here marks it retrieved; the alternative is a delayed
+    "Task exception was never retrieved" pointing at a phase that has already
+    returned.
+    """
+    if not task.cancelled():
+        task.exception()
+
+
+async def _cancel_and_bounded_join[T](
+    calls: dict["asyncio.Task[T]", JobId], *, phase: str
+) -> tuple[set["asyncio.Task[T]"], set["asyncio.Task[T]"]]:
+    """:func:`_run_bounded`'s straggler join: cancel *calls*, wait the grace.
+
+    Returns ``(finished, detached)``: the tasks that settled inside the grace
+    and the ones still pending after it. Detached tasks are left running and
+    warned about here, once, so every caller that gives up on an arm reports
+    it the same way.
+    """
+    for task in calls:
+        task.cancel()
+    if not calls:
+        return set(), set()
+    finished, detached = await asyncio.wait(set(calls), timeout=_STRAGGLER_JOIN_GRACE_SECONDS)
+    if detached:
+        for task in detached:
+            task.add_done_callback(_retrieve_detached_outcome)
+        _log.warning(
+            "shutdown-phase-straggler-detached",
+            kind="shutdown_phase_straggler_detached",
+            phase=phase,
+            detached=len(detached),
+            job_ids=sorted(str(calls[task]) for task in detached),
+            note="the phase budget expired and these entries absorbed the "
+            "cancellation past the join grace; the phase returned without "
+            "them and their statements finish detached",
+        )
+    return finished, detached
 
 
 def _cancel_origin_counts(deps: "WorkerDeps") -> dict[str, int]:
@@ -1109,6 +1180,10 @@ async def orchestrate_shutdown(
             phase="RELEASING",
             released=released_count,
             held_seconds=hold.total_seconds(),
+            # The partition's denominator: the entries this phase started, so
+            # ``released + noop + cancelled + unsettled == entries`` is
+            # checkable from the log line alone.
+            entries=len(release_calls),
             noop=noop_count,
             cancelled=cancelled_count,
             # Entries whose write did not answer inside the remaining budget

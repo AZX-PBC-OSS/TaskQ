@@ -72,6 +72,7 @@ import structlog
 from opentelemetry.metrics import Counter
 
 from taskq._json import dumps_jsonb_str, sanitize_surrogates
+from taskq._text import truncate_with_dropped_count
 from taskq.backend._protocol import ConnLike
 from taskq.obs import get_meter
 from taskq.obs._redact_exc import mask_credentials
@@ -174,16 +175,16 @@ def _bound_subject(subject: str) -> str:
 
 #: The reason column's shape bound — the other free-text field this module
 #: writes (the cancel form's own ``maxlength`` on its reason input; the
-#: module docstring names the pair). the audit seam's bounds (finding 10's
-#: fix): ``admin_audit`` is the never-pruned table — an unbounded reason
-#: was unbounded retention per row — and the reason rode the text bind raw:
-#: a NUL byte in an operator-supplied reason made asyncpg refuse the INSERT,
-#: and the audit leg's failure rolled back the whole cancel (the same-tx
-#: guarantee turned a poisoned free-text field into a failed mutation). The
-#: reason rides the same law the subject rides: the control escapes (NUL
-#: included — it renders as the ``\\x00`` escape, the bind survives) and
-#: the length cap applied at the leaf, so every writer path (the engine's
-#: cancel, the admin shim, the backend-mediated safe path) inherits it.
+#: module docstring names the pair). ``admin_audit`` is the never-pruned
+#: table — an unbounded reason was unbounded retention per row — and the
+#: reason rode the text bind raw: a NUL byte in an operator-supplied reason
+#: made asyncpg refuse the INSERT, and the audit leg's failure rolled back
+#: the whole cancel (the same-tx guarantee turned a poisoned free-text field
+#: into a failed mutation). The reason rides the same law the subject rides:
+#: the control escapes (NUL included — it renders as the ``\\x00`` escape,
+#: the bind survives) and the length cap applied at the leaf, so every writer
+#: path (the engine's cancel, the admin shim, the backend-mediated safe path)
+#: inherits it.
 REASON_MAX_LENGTH: int = 512
 
 
@@ -191,31 +192,25 @@ def bound_reason(reason: str | None, limit: int = REASON_MAX_LENGTH) -> str | No
     """Pin the audit reason to the column's shape: no control characters
     (the NUL byte dies as its ``\\x00`` escape — the poison is inert at
     the write), bounded length (the never-pruned table's per-row bound).
-    Truncation is the honest bound, per :func:`_bound_subject` — and it
-    is NAMED: an over-cap reason carries the
-    house's "... (N more characters)" marker, the same honesty the
-    display caps keep, so a bounded row never masquerades as a whole
-    one.
+    An over-cap reason is cut and carries the ``... (N more characters)``
+    marker, so a bounded row is distinguishable from a whole one.
 
     PUBLIC — the reason's OTHER write seats call THIS (never a second
     implementation): the cancel's root flip binds the reason into
     ``jobs.error_message`` before the audit row exists, and a raw NUL
-    there refused the bind and rolled back the whole cancel (finding
-    10's finding — the poisoned free-text field was a failed
-    mutation). The audit leaf's own ``_bound_reason`` delegates here, so
-    every writer path — the engine's cancel (both binds), the admin
-    shim, the backend-mediated safe path — inherits the one law."""
+    there refused the bind and rolled back the whole cancel. The audit
+    leaf's own ``_bound_reason`` delegates here, so every writer path —
+    the engine's cancel (both binds), the admin shim, the
+    backend-mediated safe path — inherits it."""
     if reason is None:
         return None
     # Lone surrogates first (see :func:`_bound_subject`): the escaped form is
     # what the text bind and the jsonb record can both carry, and it is what
     # the length cap then bounds.
     escaped = sanitize_surrogates(reason).translate(_SUBJECT_CONTROL_ESCAPES)
-    if len(escaped) <= limit:
-        return escaped
-    remaining = len(escaped) - limit
-    suffix = f"... ({remaining} more characters)"
-    return escaped[: limit - len(suffix)] + suffix
+    # The marker's own width is part of the bound, so the cut and the count it
+    # reports are solved together (:func:`taskq._text.truncate_with_dropped_count`).
+    return truncate_with_dropped_count(escaped, limit)
 
 
 def _bound_reason(reason: str | None) -> str | None:
@@ -227,7 +222,7 @@ def _bound_reason(reason: str | None) -> str | None:
 #: ``admin_audit`` is the never-pruned table
 #: and the detail rode the jsonb bind verbatim — a 5MB ``detail`` dict
 #: landed whole (unbounded retention per row). The serialized record
-#: above the bound is replaced by the house's named-truncation record:
+#: above the bound is replaced by the truncation record:
 #: the ``__truncated__`` marker (the capture marker's own shape), the
 #: dropped-character count, and a bounded preview of the serialized
 #: original. The row never lies about being whole.
@@ -469,12 +464,25 @@ def principal_subject(principal: Any) -> str:
     if principal is None:
         return ANONYMOUS_SUBJECT
     subject = getattr(principal, "subject", None)
-    if isinstance(subject, str) and subject:
+    if isinstance(subject, str):
+        # An empty typed subject is the no-auth case in spirit: the
+        # dependency answered, with nothing that identifies anyone. Storing
+        # ``""`` (or the object's repr, the fall-through this branch used to
+        # take) makes an unattributed row indistinguishable from an
+        # attributed one, which is the exact confusion ANONYMOUS_SUBJECT
+        # exists to prevent.
+        if not subject:
+            return ANONYMOUS_SUBJECT
         _warn_typed_subject_credential_shaped(subject)
         return _bound_subject(subject)
-    if isinstance(principal, str) and principal:
+    if isinstance(principal, str):
+        if not principal:
+            return ANONYMOUS_SUBJECT
         return _bound_untyped_subject(principal)
-    return _bound_untyped_subject(str(principal))
+    rendered = str(principal)
+    if not rendered:
+        return ANONYMOUS_SUBJECT
+    return _bound_untyped_subject(rendered)
 
 
 async def _record_admin_action(

@@ -3233,23 +3233,22 @@ async def test_a_phantom_fence_racing_recovery_cannot_steal_the_cancelled_ledger
         _reap_between_read_and_terminal,
     )
     try:
-        # Either the write refuses and the next pass settles, or a future
-        # atomic conversion settles immediately; both preserve the invariant.
-        try:
-            await reclaim_cancelled_claims(
-                wf_pool,
-                wsql,
-                cancellation_grace=timedelta(0),
-                cleanup_grace=timedelta(0),
-            )
-        except RuntimeError as exc:
-            assert "concurrent fence" in str(exc), exc
-            await reclaim_cancelled_claims(
-                wf_pool,
-                wsql,
-                cancellation_grace=timedelta(0),
-                cleanup_grace=timedelta(0),
-            )
+        # The per-candidate fence handler rolls the raced write back and
+        # returns without settling it. The next pass is therefore mandatory,
+        # not an exception-handler detail: drive it explicitly and let any
+        # unexpected escape fail this test.
+        await reclaim_cancelled_claims(
+            wf_pool,
+            wsql,
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
+        await reclaim_cancelled_claims(
+            wf_pool,
+            wsql,
+            cancellation_grace=timedelta(0),
+            cleanup_grace=timedelta(0),
+        )
 
         assert reaped, "the probe never interleaved the phantom reaper"
         await _assert_cancelled_node(wf_conn, wf_schema, node_id, flow_id)

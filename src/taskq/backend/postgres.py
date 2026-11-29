@@ -201,6 +201,7 @@ from taskq.constants import (
     require_schema,
     wake_channel,
 )
+from taskq.exceptions import WorkflowCancellationRequiredError
 from taskq.obs import (
     get_logger,
     log_cancel_phase_change,
@@ -915,7 +916,26 @@ class PostgresBackend:
                 rec = await conn.fetchrow(self._sql.cancel_request, job_id, reason)
                 if rec is None:
                     return False
-                prev_status: str = rec["prev_status"]
+                if rec["applied_status"] is None:
+                    # The statement decided not to write. A non-terminal
+                    # workflow row is a refusal with an owner, not a no-op:
+                    # the operator aimed a generic verb at a row the workflow
+                    # engine settles against its ledger. Raise inside the
+                    # transaction so it rolls back cleanly (nothing was
+                    # written either way). Terminal and already-cancelling
+                    # vanilla rows keep the historical False.
+                    if rec["is_workflow_excluded"] and rec["prev_status"] in (
+                        "pending",
+                        "scheduled",
+                        "running",
+                    ):
+                        raise WorkflowCancellationRequiredError(
+                            job_id=job_id,
+                            step_key=rec["step_key"],
+                            flow_id=rec["flow_ref"],
+                        )
+                    return False
+                prev_status: str = rec["applied_status"]
                 if prev_status in ("pending", "scheduled"):
                     _prev_status = prev_status
                 else:

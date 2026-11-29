@@ -61,9 +61,20 @@ async def _seed_flow_root(conn: asyncpg.Connection, schema: str, flow: JobId) ->
 
 
 async def _seed_reserved(
-    conn: asyncpg.Connection, schema: str, flow: JobId, step_key: str, status: str, *, width: int
+    conn: asyncpg.Connection,
+    schema: str,
+    flow: JobId,
+    step_key: str | None,
+    status: str,
+    *,
+    width: int,
 ) -> JobId:
-    """A reserved row in the given status (the families' shared input)."""
+    """A reserved row in the given status (the families' shared input).
+
+    ``step_key=None`` seeds the VANILLA shape: a row whose free-form metadata
+    carries a flow link but which is not a node of the graph, so it stays the
+    generic terminals' to cancel.
+    """
     job = JobId(new_uuid())
     await conn.execute(
         f'INSERT INTO "{schema}".jobs '
@@ -279,13 +290,19 @@ async def test_bulk_cancel_terminal_removes_the_reservation_key(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
     """The bulk-cancel family's terminal removes the key in its own
-    winning statement."""
+    winning statement — for the rows a generic cancel owns, and only those.
+
+    The bulk cancel skips workflow graph nodes (they are cancelled with their
+    run), so the row whose terminal it writes is the EXEMPT one; the graph node
+    beside it keeps its status and its key.
+    """
     from taskq.backend._cancel_bulk import _cancel_where
     from taskq.backend._protocol import JobFilter
     from taskq.backend._sql_templates import render as render_backend_sql
 
     flow = JobId(new_uuid())
-    job = await _seed_reserved(wf_conn, wf_schema, flow, "source", "pending", width=4)
+    graph_node = await _seed_reserved(wf_conn, wf_schema, flow, "source", "pending", width=4)
+    exempt = await _seed_reserved(wf_conn, wf_schema, flow, None, "pending", width=4)
     result, _targets = await _cancel_where(
         wf_pool,
         wf_schema,
@@ -293,12 +310,20 @@ async def test_bulk_cancel_terminal_removes_the_reservation_key(
         JobFilter(actor="wf-node"),
         "the control's cancel",
     )
-    assert len(result.cancelled_ids) >= 1, result
+    assert tuple(result.cancelled_ids) == (exempt,), result
     row = await wf_conn.fetchrow(
-        f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1', job
+        f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1', exempt
     )
     assert row is not None and row["status"] == "cancelled", row
     assert "wf_emit_reservation" not in _meta(row["metadata"]), row
+    untouched = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1',
+        graph_node,
+    )
+    assert untouched is not None and untouched["status"] == "pending", (
+        f"the bulk cancel terminalised a workflow graph node: {untouched!r}"
+    )
+    assert "wf_emit_reservation" in _meta(untouched["metadata"]), untouched
 
 
 async def test_batch_abort_terminal_removes_the_reservation_key(

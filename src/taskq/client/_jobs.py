@@ -1863,6 +1863,12 @@ class JobsClient:
         must not race the transition should re-check ``new_status``
         rather than assume ``previous_status``.
 
+        A workflow graph node or ``__flow__`` root is refused with
+        :class:`~taskq.exceptions.WorkflowCancellationRequiredError` by
+        :meth:`Backend.write_cancel_request`; the message names the run to
+        cancel and the verb that owns it. A job is never half-cancelled, the
+        refusal lands before any write.
+
         Metrics: increments ``taskq.cancellation.requested`` exactly once
         per call, regardless of ``cancellation_initiated`` outcome.
         """
@@ -1921,6 +1927,13 @@ class JobsClient:
         actor, identity_key, batch_id, tags, active, or created_before)
         is rejected with :class:`EmptyFilterError` unless
         ``allow_empty_filter=True`` is passed.
+
+        Workflow graph nodes and ``__flow__`` roots never match: they are
+        skipped rather than cancelled, because a run is cancelled as a run
+        (via :func:`taskq.workflows.cancel_workflow_run` / ``taskq flows
+        cancel``) and not by its parts. ``wf_after_terminal_effect`` leaf
+        jobs, and vanilla jobs carrying a coincidental ``metadata.flow_id``,
+        are ordinary matches.
 
         **Filter fields used:** ``queue``, ``status``, ``actor``,
         ``identity_key``, ``batch_id``, ``tags``, ``active``,

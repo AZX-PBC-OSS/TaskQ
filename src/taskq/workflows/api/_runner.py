@@ -1168,6 +1168,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # an embedder's cancel carrier governs the whole run tree: a
             # spawned flow's bodies are cancelled by the same signal.
             cancel_state=self._cancel_state,
+            # the parent's pool checkout bound governs the descendant's
+            # settlement writes too: without it a child runner silently falls
+            # back to DEFAULT_DISPATCHER_COMMAND_TIMEOUT while the worker that
+            # minted it was deliberately given a different bound.
+            acquire_timeout=self._acquire_timeout,
         )
         self._child_runners[str(flow_id)] = child
         return child

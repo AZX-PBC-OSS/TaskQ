@@ -117,6 +117,7 @@ from taskq.workflows._types import (
 
 __all__ = [
     "DISPATCH_EXCLUSION_CLAUSE",
+    "ConcurrentLedgerFenceError",
     "DeadlockRetriesExhaustedError",
     "FinalizeResult",
     "fan_in_skip",
@@ -142,6 +143,24 @@ _DEADLOCK_BACKOFF_BASE_S: Final[float] = 0.05
 
 class DeadlockRetriesExhaustedError(RuntimeError):
     """The deadlock-retry budget exhausted (the loud failure)."""
+
+
+class ConcurrentLedgerFenceError(RuntimeError):
+    """A cancelled terminal's exact-claim ledger write lost to a peer fence.
+
+    Raised when the ledger row the terminal write targeted is already
+    ``fenced`` by a concurrent recovery pass: the newer instant is not this
+    claim's record, so the transaction rolls back and the next recovery pass
+    adopts the fenced row and settles it. A racing pass is ordinary and
+    recoverable, which is exactly why the recovery owner catches this class
+    per candidate instead of letting the rollback abort its whole batch.
+
+    Deliberately a plain ``RuntimeError`` and **not** a
+    :class:`~taskq.workflows.api._runner_errors.WorkflowRunError`: the
+    execution door translates that family into the deterministic
+    ``WorkflowBodyUnresolvableError`` (parking the row), which would mislabel
+    a transient race that the next pass repairs as an unresolvable run.
+    """
 
 
 def render_workflow_sql(schema: str) -> WorkflowSql:
@@ -296,7 +315,7 @@ async def _classify_own_ledger_no_match(
         # and before this terminal write. Its newer instant is not an
         # idempotent cancelled record. Roll the jobs terminal back with this
         # raise; the next recovery pass adopts the fenced row and settles it.
-        raise RuntimeError(
+        raise ConcurrentLedgerFenceError(
             f"the workflow ledger's cancelled terminal lost its exact claim "
             f"(flow {flow_id}, step {step_key!r}, ledger {ledger_id}) to a "
             "concurrent fence; the transaction rolled back so recovery can retry"

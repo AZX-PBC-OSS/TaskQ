@@ -493,9 +493,12 @@ WITH target AS (
         -- THE OPERATOR'S RECORD ($3 — the bounded, redacted wf_cancel
         -- document carrying the operator's reason and principal): the
         -- run's own durable answer to "who cancelled this and why",
-        -- written on the linearization row so an exhaustion/terminal hook
-        -- reads it beside the nodes' copies. No migration: it rides
-        -- metadata (the one writer is bound as a jsonb parameter).
+        -- written on the linearization row. Its readers are the run-level
+        -- audit trail and the admin job page's metadata display (the
+        -- exhaustive copy lives on the nodes); no in-process hook polls
+        -- it, because the root leaves 'running' in this same statement.
+        -- No migration: it rides metadata (the one writer is bound as a
+        -- jsonb parameter).
         metadata = metadata || $3::jsonb
     FROM target
     WHERE {schema}.jobs.id = target.id

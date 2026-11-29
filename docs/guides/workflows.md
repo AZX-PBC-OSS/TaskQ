@@ -3485,6 +3485,18 @@ Every member is a LIVE read through the attempt's carrier — the worker's own `
 from taskq.workflows import CancelOrigin, StepContext
 ```
 
+The reason and the principal also land **durably**, outside any body. An
+operator's `cancel_workflow_run` writes the bounded record under
+`jobs.metadata.wf_cancel` (`{"reason": ..., "principal": ...}`, both already
+normalized and shape-bounded) on the run's root row and on every targeted
+non-terminal row, including one left running for cooperative cancellation. That
+is the record the run-level audit trail and the
+admin job page's metadata display read, and it is why the values outlive the
+process with no column and no migration. Nothing polls it in-process: the
+root leaves `running` in the same statement that writes it. The strings in it
+carry exactly the trust `ctx.cancel_reason` / `ctx.cancel_principal` carry —
+untrusted operator free text, bounded but never output-encoded.
+
 ### Drain vs operator cancel: the disposition table
 
 On the fleet path, the two channels share one event but route to OPPOSITE verdicts — the origin decides, never the exception type (a deploy and an operator cancel both surface as `asyncio.CancelledError`). A direct door's injected `CancelState` is an observation seam only: it neither flips the run root nor invokes the worker's shutdown release, so this table's durable dispositions belong to `cancel_workflow_run` and worker shutdown:

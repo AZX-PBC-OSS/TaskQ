@@ -711,6 +711,7 @@ async def reclaim_cancelled_claims(
     # the sweep module stays free of it until this arm actually runs.
     from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT
     from taskq.workflows._worker_execution import terminalize_operator_cancelled_claim
+    from taskq.workflows.engine import ConcurrentLedgerFenceError
 
     bound = DEFAULT_DISPATCHER_COMMAND_TIMEOUT if acquire_timeout is None else acquire_timeout
     async with pool.acquire(timeout=bound) as conn:
@@ -723,15 +724,33 @@ async def reclaim_cancelled_claims(
     settled = 0
     for claim in claims:
         job_id = JobId(claim["id"])
-        verdict = await terminalize_operator_cancelled_claim(
-            pool,
-            schema=wsql.schema,
-            worker_id=JobId(claim["locked_by_worker"]),
-            job_id=job_id,
-            attempt=claim["attempt"],
-            claim_epoch=claim["claim_epoch"],
-            acquire_timeout=bound,
-        )
+        try:
+            verdict = await terminalize_operator_cancelled_claim(
+                pool,
+                schema=wsql.schema,
+                worker_id=JobId(claim["locked_by_worker"]),
+                job_id=job_id,
+                attempt=claim["attempt"],
+                claim_epoch=claim["claim_epoch"],
+                acquire_timeout=bound,
+            )
+        except ConcurrentLedgerFenceError:
+            # A peer fence landed inside this door's read-to-terminal window:
+            # the candidate's transaction rolled back so its jobs terminal
+            # never commits without the matching ledger terminal, and the
+            # next pass adopts the fenced row and settles it. Per candidate,
+            # not per batch: the other candidates in this batch are unrelated
+            # and must keep settling, and an uncaught rollback here would
+            # surface as an unexpected loop error that skips the rest of the
+            # tick's sweep arms.
+            logger.info(
+                "wf.cancelled-claim-fence-race",
+                kind="wf_cancelled_claim_fence_race",
+                node=str(job_id),
+                note="a concurrent fence took the ledger claim; the transaction "
+                "rolled back and the next recovery pass will adopt the row",
+            )
+            continue
         if verdict != "applied":
             # Another writer owns the row now (a peer's ladder, a shutdown
             # release, an already-terminal row): the door wrote nothing and

@@ -119,6 +119,7 @@ from taskq.exceptions import (
     UniqueForLockTimeoutError,
     UnknownQueueError,
     WorkerOwnershipMismatch,
+    WorkflowCancellationRequiredError,
 )
 from taskq.obs import ErrorReporter, NullErrorReporter
 from taskq.progress import ProgressEvent
@@ -255,6 +256,7 @@ __all__ = [
     "WorkerConnections",
     "WorkerOwnershipMismatch",
     "WorkerSettings",
+    "WorkflowCancellationRequiredError",
     "__version__",
     "actor",
     "apply_batch_terminal_outcome",

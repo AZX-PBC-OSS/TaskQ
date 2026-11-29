@@ -1014,6 +1014,39 @@ class EmptyFilterError(TaskQError):
         )
 
 
+class WorkflowCancellationRequiredError(TaskQError):
+    """A generic cancel was aimed at a workflow graph row or a flow root.
+
+    Workflow rows belong to the workflow cancel door: terminalising a graph
+    node behind its ``wf_step_ledger`` claim strands the run around its
+    dependents, and stamping ``cancel_phase`` on a node or root the workflow
+    engine is not watching leaves a cancel request nothing will ever act on.
+    The generic surfaces therefore refuse instead of half-cancelling, and
+    name the verb that does own the row.
+
+    ``flow_id`` is the run to cancel — the root row's own id for a
+    ``__flow__`` root, the owning run otherwise. A root's ``step_key`` is
+    ``"__flow__"``.
+    """
+
+    def __init__(
+        self,
+        job_id: UUID,
+        step_key: str | None,
+        flow_id: str,
+    ) -> None:
+        self.job_id = job_id
+        self.step_key = step_key
+        self.flow_id = flow_id
+        role = "the flow root" if step_key == "__flow__" else f"step {step_key!r}"
+        super().__init__(
+            f"job {job_id} is {role} of workflow run {flow_id}; workflow rows are "
+            "cancelled by the workflow cancel door, not by a generic job cancel: "
+            f"call cancel_workflow_run(flow_id={flow_id!r}) or run "
+            f"`taskq flows cancel {flow_id}`"
+        )
+
+
 class ScopedIdempotencyMigrationPendingError(TaskQError):
     """``idempotency_scope`` was used, but the schema has not yet had
     ``01.00.03_01_post_idempotency_scope_drop_old_index.sql`` applied.

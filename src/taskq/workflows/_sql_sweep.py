@@ -8,7 +8,7 @@ binding. See _sql.py for the bundle and the JSONB-landmine rule.
 from __future__ import annotations
 
 from taskq._sql_render import render as shared_render
-from taskq.backend._sweeps import RECLAIM_CANCEL_LADDER_SQL, WORKFLOW_NODE_ROW_SQL
+from taskq.backend._sql_fragments import RECLAIM_CANCEL_LADDER_SQL, WORKFLOW_NODE_ROW_SQL
 
 # The sweep's lock-first re-derive — one batched statement. The fanout
 # shape beats the per-join round-trip variant on measure: 14.9 ms @ 200

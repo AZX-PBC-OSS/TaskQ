@@ -118,6 +118,7 @@ from taskq.backend._retention_floor import retention_policy_floor
 from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL, WAKE_NOTIFY_SQL
 from taskq.backend._sql_fragments import (
     DEADLINE_EXCEEDED_MESSAGE,
+    RECLAIM_CANCEL_LADDER_SQL,
     WORKFLOW_NODE_ROW_SQL,
     double_braces,
     emit_park_marker_core,
@@ -235,16 +236,10 @@ three times (which status to write, whether to reschedule, whether to
 stamp a finish), and three hand-maintained copies is how the
 ``indefinite`` kind came to match none of them."""
 
-#: The cancellation protocol's grace-ladder threshold: the instant before
-#: which a cancelling row's deadline must have passed before crash recovery
-#: pre-empts the live cancellation (see ``_SWEEP_1_BODY``'s comment block).
-#: ``$1``/``$2`` are the caller's cancel_grace / cleanup_grace intervals.
-#: The workflow estate's own cancelled-claim arm binds the same two
-#: parameters in the same positions and splices this same text, so the two
-#: recovery owners can never disagree about when a cancel is abandoned.
-RECLAIM_CANCEL_LADDER_SQL = (
-    "statement_timestamp() - $1::interval - $2::interval - interval '60 seconds'"
-)
+# ``RECLAIM_CANCEL_LADDER_SQL`` is re-exported from
+# :mod:`taskq.backend._sql_fragments`, where it now lives: the workflow and
+# worker packages splice this same text, and a fragment defined here would
+# make this sweep implementation a template dependency for them.
 
 
 # The exponent clamp mirrors taskq.retry's _MAX_BACKOFF_EXPONENT exactly

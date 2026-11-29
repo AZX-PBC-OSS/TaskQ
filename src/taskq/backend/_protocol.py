@@ -2414,6 +2414,17 @@ class Backend(Protocol):
         argv byte) or a NUL is stored in its visible backslash-escaped form,
         which is the identity for every other string. No reason shape may abort
         the request before it is written.
+
+        Workflow rows are not the generic verb's to cancel. A non-terminal
+        workflow graph node or ``__flow__`` root raises
+        :class:`~taskq.exceptions.WorkflowCancellationRequiredError`, whose
+        message names the run and the verb that owns it
+        (:func:`taskq.workflows.cancel_workflow_run` / ``taskq flows
+        cancel``). The refusal is raised before anything is written, so the
+        row keeps its status, its cancel phase, and its ledger claim. A
+        missing row, an already-terminal row, and an already-cancelling
+        vanilla row all return ``False``; a cancellable vanilla row — including one
+        carrying a coincidental ``metadata.flow_id`` — returns ``True``.
         """
         ...
 
@@ -2433,11 +2444,19 @@ class Backend(Protocol):
 
         The filter's ``limit``, ``cursor``, and ``order_by`` fields are
         ignored, this is a bulk write, not a paginated read. The write is
-        still not paginated in outcome, every matching row is cancelled ,
-        but it executes as internally bounded committed batches, so a
-        mid-operation failure leaves partial progress rather than rolling
-        back everything (re-running continues; already-cancelled rows are
-        skipped).
+        still not paginated in outcome, every cancellable matching row is
+        cancelled, but it executes as internally bounded committed batches,
+        so a mid-operation failure leaves partial progress rather than
+        rolling back everything (re-running continues; already-cancelled
+        rows are skipped).
+
+        **Workflow rows are skipped, not cancelled.** Workflow graph nodes
+        and ``__flow__`` roots belong to the workflow cancel door and never
+        appear in the result; cancel a run with
+        :func:`taskq.workflows.cancel_workflow_run` (``taskq flows cancel``)
+        instead. ``wf_after_terminal_effect`` leaf jobs and vanilla jobs
+        carrying a coincidental ``metadata.flow_id`` are ordinary matches and
+        are cancelled here.
 
         **Guardrail:** the client layer (:meth:`JobsClient.cancel_where`)
         rejects empty filters (no predicates) with

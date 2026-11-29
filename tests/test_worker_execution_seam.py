@@ -677,6 +677,35 @@ def test_the_intercepts_lazy_seam_resolves_and_maps_the_outcomes() -> None:
     assert "fenced" not in _FLOW_OUTCOME_TO_CONSUMED
 
 
+def test_the_seams_first_resolution_supplies_the_module_and_memoises_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """COLD resolution: the first call in a process supplies the module.
+
+    Every other pin here presets ``_seam_cache`` (one of them to ``{}``, another
+    to a stub dict), so they all exercise the memo-HIT branch. Only the cold
+    branch runs in a real worker process, and its answer is what every later
+    call reads: if it returned ``None`` the first operator cancel of every
+    process would answer NOT_WORKFLOW and a workflow node would be handed to
+    the generic terminal writer — settled around its step ledger, the exact
+    partition break ``WORKFLOW_NODE_ROW_SQL`` and the door exist to prevent —
+    while later calls in the same process succeeded. Intermittent and silent.
+    """
+    from taskq.worker import _wf_seam
+    from taskq.workflows import _worker_execution as door
+
+    monkeypatch.setattr(_wf_seam, "_seam_cache", None)
+
+    assert _wf_seam.workflow_execution_seam() is door, (
+        "the seam's cold resolution did not supply the workflow execution module: "
+        "the first operator cancel in every process would answer NOT_WORKFLOW"
+    )
+    assert _wf_seam._seam_cache == {"module": door}, (  # pyright: ignore[reportPrivateUsage]  # Why: the memo is the cold path's own output - the state the later memo-hit calls read.
+        "the cold resolution did not memoise the module the resolver returned"
+    )
+    assert _wf_seam.workflow_execution_seam() is door
+
+
 # ── the SHUTDOWN channel through the door (release, reclaim, operator win) ─
 
 

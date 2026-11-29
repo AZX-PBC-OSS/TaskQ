@@ -16,6 +16,7 @@ imports these constants at module level, so nothing here may reach
 ``asyncpg`` or any other database package, even transitively.
 """
 
+from collections.abc import Mapping
 from typing import Final
 
 from taskq.constants import MIN_DEFERRAL_INTERVAL
@@ -29,10 +30,13 @@ __all__ = [
     "LEASE_CLEAR_SQL",
     "MIN_DEFERRAL_INTERVAL_SQL",
     "PROGRESS_MERGE_SQL",
+    "RECLAIM_CANCEL_LADDER_SQL",
+    "WORKFLOW_CANCEL_EXCLUDED_ROW_SQL",
     "WORKFLOW_NODE_ROW_SQL",
     "double_braces",
     "emit_park_marker_core",
     "emit_park_predicate",
+    "workflow_cancel_excluded_row",
 ]
 
 #: A workflow NODE, not merely a row whose free-form metadata mentions a flow.
@@ -47,6 +51,55 @@ __all__ = [
 #: not become a template dependency.
 WORKFLOW_NODE_ROW_SQL: Final[str] = (
     "(metadata ? 'flow_id' AND step_key IS NOT NULL AND step_key <> '__flow__')"
+)
+
+#: The ownership partition: TRUE exactly for the rows a generic cancel must
+#: not touch — the ``__flow__`` root and every workflow graph node that is
+#: not an independent ``wf_after_terminal_effect`` leaf. Those rows belong to
+#: the workflow cancel door (``cancel_workflow_run``). Cancelling a graph node
+#: here terminalises its job row while the run's ``wf_step_ledger`` claim and
+#: dependents still expect it to settle, and stamping ``cancel_phase`` on a
+#: node or root leaves a request no workflow cancel controller reads.
+#: ``wf_after_terminal_effect`` rows are durable leaf obligations outside the
+#: graph, so they stay generically cancellable, and a vanilla job carrying a
+#: coincidental ``metadata.flow_id`` (``step_key`` NULL) stays generic too —
+#: the same vanilla shape ``WORKFLOW_NODE_ROW_SQL`` protects.
+#:
+#: The ``step_key IS NOT NULL`` guard is required, not stylistic: ``step_key``
+#: is NULL on every vanilla row, so ``step_key = '__flow__' OR (...)``
+#: evaluates to UNKNOWN for them and ``NOT`` of UNKNOWN is UNKNOWN, which a
+#: WHERE clause rejects — that spelling excludes the whole vanilla estate from
+#: every cancel. With the guard every row evaluates TRUE or FALSE
+#: (``jobs.metadata`` is NOT NULL), so ``NOT`` of this fragment is decidable.
+#:
+#: Unqualified: every consumer splices it where ``jobs`` is the only relation
+#: in scope exposing ``metadata``/``step_key``. A consumer that joins another
+#: relation carrying those columns (the single-job cancel's ``prev`` CTE)
+#: projects this as a boolean from its own single-relation subquery instead of
+#: splicing it into the outer join.
+WORKFLOW_CANCEL_EXCLUDED_ROW_SQL: Final[str] = (
+    "(step_key IS NOT NULL"
+    " AND (step_key = '__flow__'"
+    f" OR ({WORKFLOW_NODE_ROW_SQL}"
+    " AND NOT metadata ? 'wf_after_terminal_effect')))"
+)
+
+#: The cancellation protocol's grace-ladder threshold: the instant before
+#: which a cancelling row's deadline must have passed before crash recovery
+#: pre-empts the live cancellation (see ``_SWEEP_1_BODY``'s comment block).
+#: ``$1``/``$2`` are the caller's cancel_grace / cleanup_grace intervals.
+#: The workflow estate's own cancelled-claim arm binds the same two
+#: parameters in the same positions and splices this same text, so the two
+#: recovery owners can never disagree about when a cancel is abandoned, and
+#: the running-lease-expired gauge splices it a third time so a cancelling
+#: row stays out of the zombie count exactly while the ladder still owns it.
+#:
+#: Lives here rather than in ``backend/_sweeps.py`` because its consumers
+#: span the workflow and worker packages too: a fragment defined beside one
+#: sweep implementation makes that implementation a template dependency for
+#: every other package that reads it.
+RECLAIM_CANCEL_LADDER_SQL: Final[str] = (
+    "statement_timestamp() - $1::interval - $2::interval - interval '60 seconds'"
 )
 
 # The non-consuming deferral floor, pre-rendered for the two arms that
@@ -246,6 +299,32 @@ def emit_park_marker_core(alias: str) -> str:
     Single-brace canonical text; double it for a brace-collapsing
     template."""
     return _render_park_legs(alias, 1)
+
+
+def workflow_cancel_excluded_row(
+    step_key: str | None, metadata: Mapping[str, object] | None
+) -> bool:
+    """The Python projection of :data:`WORKFLOW_CANCEL_EXCLUDED_ROW_SQL`.
+
+    Duplicating a SQL predicate in Python is only safe when the two are
+    pinned equal, so ``tests/test_wf_generic_cancel_ownership_partition.py``
+    evaluates the fragment in PostgreSQL against this function over every
+    row shape either side can see. The only reason a Python spelling exists
+    at all: the admin job page reads the row through ``SELECT *`` and must
+    decide *before* rendering whether to offer the generic cancel form, and
+    a second round trip only to ask the database that question would be a
+    TOCTOU window on the page instead of an answer.
+
+    ``metadata`` is the decoded jsonb mapping; ``None`` reads as the empty
+    object the column defaults to.
+    """
+    if step_key is None:
+        return False
+    if step_key == "__flow__":
+        return True
+    if metadata is None or "flow_id" not in metadata:
+        return False
+    return "wf_after_terminal_effect" not in metadata
 
 
 def double_braces(text: str) -> str:

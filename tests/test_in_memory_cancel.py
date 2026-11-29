@@ -484,6 +484,37 @@ class TestCancelOriginAuditability:
             f"event timeline; kinds were {[e.kind for e in events]}"
         )
 
+    async def test_a_vanilla_job_carrying_a_coincidental_flow_id_stays_cancellable(
+        self,
+    ) -> None:
+        """The in-memory twin is the vanilla estate's twin, and stays it.
+
+        The PostgreSQL generic cancel refuses workflow graph rows (the
+        ownership partition). This twin has no workflow-execution surface at
+        all — no ``step_key``, no ledger, no run — so every row it holds is a
+        vanilla row, and a vanilla row whose free-form ``metadata`` happens to
+        carry a ``flow_id`` (the documented user-cohort shape) is still the
+        generic cancel's to cancel. A refusal branch here would be unreachable
+        through any public in-memory API and would contradict the twin's own
+        documented asymmetry.
+        """
+        backend = _make_backend()
+        args = EnqueueArgs(
+            id=new_job_id(),
+            actor="test_actor",
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=_START,
+            metadata={"flow_id": "user-cohort-1"},
+        )
+        await backend.enqueue(args)
+
+        assert await backend.write_cancel_request(args.id, "operator stop") is True
+        row = await backend.get(args.id)
+        assert row is not None and row.status == "cancelled"
+
     async def test_cancelled_while_scheduled_leaves_terminal_timeline_entry(self) -> None:
         """The same holds for a job cancelled while scheduled for a future
         run - the deferred-start path must not be the one that loses its

@@ -22,7 +22,10 @@ import croniter as cr
 import structlog
 
 from taskq.backend._protocol import ConnLike
-from taskq.backend._sql_fragments import WORKFLOW_NODE_ROW_SQL
+from taskq.backend._sql_fragments import (
+    RECLAIM_CANCEL_LADDER_SQL,
+    WORKFLOW_NODE_ROW_SQL,
+)
 from taskq.backend._sweeps import SweepBatchSizer
 from taskq.backend.clock import SystemClock
 from taskq.backend.statemachine import ACTIVE_STATUSES
@@ -2497,34 +2500,47 @@ _QUERY_OLDEST_DUE_AGE_SQL_TEMPLATE = (
 # count) and in the miss counters (a dead worker emits nothing), and this one
 # statement is the direct count.
 #
-# The cancel_phase = 0 carve-out: a row with a cancel in flight
-# (cancel_phase != 0: an operator asked to cancel, and the worker owns the
-# terminal write) is in the cancellation protocol's own window, where an
-# expired lease is expected, not a zombie: the reclaim sweep's lease arm
-# deliberately waits cancel_grace + cleanup_grace + 60 s past lease expiry
-# before it pre-empts one (backend/_sweeps.py's
-# `cancel_phase = 0 OR lock_expires_at < now - <grace ladder>`), so a merely
-# slow cancel is not mistaken for a crash. Counting those rows here made
-# TaskQRunningLeaseExpired page on reclaim working exactly as designed: with
-# the alert's 5-minute `for`, the gauge stays non-zero for roughly grace +
-# 60 s plus a sweep interval and a sampling interval, and combined graces
-# from about four minutes up crossed the firing line on every cancel. The
-# filter keys on the phase, not on the sweep's grace ladder, so it stays
-# correct whatever that ladder becomes, and a cancelling row that outlives
-# the whole ladder is not lost: reclaim takes it (to 'cancelled', the
-# caller's request honored) and the never-completing cancel has its own
-# pager in TaskQAbandonedJobs. The term rides as a post-scan Filter over
-# the expired-lease candidates the Index Cond already bounded, cancel_phase
-# is not NULL default 0, and count(*) had to visit those rows anyway.
+# The cancel carve-out is the sweep's OWN grace ladder, on both carriers.
+# A row with a cancel in flight (cancel_phase != 0 on the column, or the
+# pre-column `metadata.cancel_phase` carrier on a workflow node) is in the
+# cancellation protocol's own window, where an expired lease is expected,
+# not a zombie: the reclaim sweep's lease arm deliberately waits
+# cancel_grace + cleanup_grace + 60 s past lease expiry before it pre-empts
+# one (backend/_sweeps.py's `cancel_phase = 0 OR lock_expires_at < now -
+# <grace ladder>`), so a merely slow cancel is not mistaken for a crash.
+# Counting those rows unconditionally made TaskQRunningLeaseExpired page on
+# reclaim working exactly as designed: with the alert's 5-minute `for`, the
+# gauge stays non-zero for roughly grace + 60 s plus a sweep interval and a
+# sampling interval, and combined graces from about four minutes up crossed
+# the firing line on every cancel.
+#
+# So the carve-out is bounded by that same ladder rather than keyed on the
+# phase alone: a cancelling row is carved out only while the ladder still
+# owns it (lock_expires_at is inside cancel_grace + cleanup_grace + 60 s)
+# and falls back into the zombie count once it is past the whole ladder.
+# Phase-only was wrong because the two recovery owners are not equally
+# available: this sampler runs on every worker while `wf_cancelled_claims` is
+# leader-gated, so a cancel-marked workflow node stranded across a leaderless
+# window read 0 here for as long as the outage lasted. Past the ladder the row
+# is stuck (reclaim takes a vanilla one long before), and a cancel that never
+# completes has its own pager in TaskQAbandonedJobs. The ladder term is a
+# post-scan Filter over the expired-lease candidates the Index Cond already
+# bounded: the top-level `lock_expires_at < statement_timestamp()` stays the
+# index condition, and count(*) visits those rows anyway.
 _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE = (
-    'SELECT count(*) FROM "{schema}".jobs '
-    "WHERE status = 'running' AND lock_expires_at < statement_timestamp() "
-    "AND cancel_phase = 0"
-    # The pre-column workflow cancel belongs to the same grace ladder as the
-    # column carrier. Scope the metadata leg to genuine nodes so a vanilla
-    # row's coincidental keys cannot hide a genuinely stuck job.
-    " AND (NOT {workflow_node} OR NOT metadata ? 'cancel_phase')"
-).replace("{workflow_node}", WORKFLOW_NODE_ROW_SQL)
+    (
+        'SELECT count(*) FROM "{schema}".jobs '
+        "WHERE status = 'running' AND lock_expires_at < statement_timestamp() "
+        "AND ((cancel_phase = 0"
+        # The pre-column workflow cancel belongs to the same ladder as the
+        # column carrier. Scope the metadata leg to genuine nodes so a vanilla
+        # row's coincidental keys cannot hide a genuinely stuck job.
+        " AND (NOT {workflow_node} OR NOT metadata ? 'cancel_phase'))"
+        " OR lock_expires_at < {cancel_ladder})"
+    )
+    .replace("{workflow_node}", WORKFLOW_NODE_ROW_SQL)
+    .replace("{cancel_ladder}", RECLAIM_CANCEL_LADDER_SQL)
+)
 # Running jobs per actor, and the age of the oldest running attempt per
 # actor, from one grouped read so count and age never describe two moments.
 # The running population is bounded by the fleet's total concurrency, never
@@ -2689,7 +2705,11 @@ async def _backlog_detection_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
             ) as conn:
                 status_rows = await conn.fetch(by_status_sql)
                 oldest_due: float | None = await conn.fetchval(oldest_due_sql)
-                expired_lease: int | None = await conn.fetchval(expired_lease_sql)
+                expired_lease: int | None = await conn.fetchval(
+                    expired_lease_sql,
+                    timedelta(seconds=ctx.deps.settings.cancellation_grace_period),
+                    timedelta(seconds=ctx.deps.settings.cleanup_grace_period),
+                )
                 # The retry ladder's per-actor read: isolated like the
                 # running-by-actor read below and for the same reason —
                 # a haunt read that fails must not cost the tick the

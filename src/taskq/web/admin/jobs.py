@@ -8,15 +8,18 @@ import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
+from taskq._text import truncate_with_dropped_count
 from taskq.backend._cursor import CursorValue, JobOrdering, SortColumn
 from taskq.backend._protocol import Backend, JobId
+from taskq.backend._sql_fragments import workflow_cancel_excluded_row
+from taskq.exceptions import WorkflowCancellationRequiredError
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._sse_limit import acquire_sse_slot, release_after
@@ -517,11 +520,11 @@ def _cursor_field(value: Any) -> str:
 def _truncate_traceback(tb: str | None) -> str | None:
     if tb is None:
         return None
-    if len(tb) <= _TRACEBACK_DISPLAY_LIMIT:
-        return tb
-    remaining = len(tb) - _TRACEBACK_DISPLAY_LIMIT
-    suffix = f"\n... ({remaining} more characters)"
-    return tb[: _TRACEBACK_DISPLAY_LIMIT - len(suffix)] + suffix
+    # The marker rides its own line for a traceback, and its width is part of
+    # the bound: the count it reports is the text it actually dropped
+    # (:func:`taskq._text.truncate_with_dropped_count`), never the naive
+    # ``len - limit`` that under-reports by the marker's own width.
+    return truncate_with_dropped_count(tb, _TRACEBACK_DISPLAY_LIMIT, marker_prefix="\n")
 
 
 def _blob_display_text(value: Any) -> str | None:
@@ -918,6 +921,28 @@ def register(router: APIRouter) -> None:
         job_dict["payload"] = _blob_display_text(job_dict["payload"])
         job_dict["result"] = _blob_display_text(job_dict["result"])
         job_dict["metadata_display"] = _blob_display_text(job_dict["metadata"])
+        # Workflow rows are cancelled as a run, never as a node: the page
+        # must offer the run's own door instead of a generic cancel form
+        # whose POST would be refused. Classified from the same predicate the
+        # backend's refusal applies (pinned equal against PostgreSQL), so the
+        # page and the write can never disagree about which rows those are.
+        raw_metadata = job_dict["metadata"]
+        metadata_map: dict[str, Any] | None = (
+            cast("dict[str, Any]", raw_metadata) if isinstance(raw_metadata, dict) else None
+        )
+        workflow_node = workflow_cancel_excluded_row(
+            job_dict.get("step_key"),  # pyright: ignore[reportUnknownArgumentType]  # Why: SELECT * projection, its shape is the row's own.
+            metadata_map,
+        )
+        workflow_run_id: str | None = None
+        if workflow_node:
+            metadata_flow_id = metadata_map.get("flow_id") if metadata_map is not None else None
+            # A `__flow__` root owns itself, so its own id names the run when
+            # metadata carries no flow link — the same fallback the backend's
+            # refusal message uses.
+            workflow_run_id = (
+                metadata_flow_id if isinstance(metadata_flow_id, str) else str(job_dict["id"])
+            )
         attempts_list = [_normalize_row(dict(a)) for a in attempts]
         for a in attempts_list:
             a["error_traceback"] = _truncate_traceback(a.get("error_traceback"))
@@ -946,6 +971,8 @@ def register(router: APIRouter) -> None:
             admin_actions_enabled=settings.admin_actions_enabled,
             backend_configured=backend is not None,
             error_text=error_text,
+            workflow_cancel_required=workflow_node,
+            workflow_run_id=workflow_run_id,
             # realtime.js is this page's transport in every mode (the
             # script block below: the stream in real-time mode, the state
             # poll everywhere else). The meta refresh alongside it was the
@@ -991,8 +1018,15 @@ def register(router: APIRouter) -> None:
         if job.status in _TERMINAL_STATUSES:
             raise HTTPException(status_code=409, detail="Job is already in a terminal state")
 
-        written = await backend.write_cancel_request(JobId(job_id), reason)
-
+        try:
+            written = await backend.write_cancel_request(JobId(job_id), reason)
+        except WorkflowCancellationRequiredError as exc:
+            # The row is a node of a running flow (or the flow's root): a
+            # generic cancel would strand the run around its ledger, so the
+            # backend refuses. Report the refusal as a conflict and stop here:
+            # nothing was written, so neither the audit row nor the folded
+            # principal may claim a cancel that did not happen.
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not written:
             # The write refused: the row left its cancellable state between
             # the pre-check above and the write (a worker terminalised it),

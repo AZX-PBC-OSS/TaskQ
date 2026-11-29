@@ -905,8 +905,9 @@ tick:
 
 **Phase 1: Cooperative**
 
-The heartbeat reads `cancel_requested_at IS NOT NULL AND status='running'` rows for
-this worker via `POLL_CANCEL_FLAGS_SQL`. On first observation of `db_phase >= 1`:
+The heartbeat reads this worker's `status='running'` rows carrying either
+`cancel_requested_at` or a genuine workflow node's legacy `metadata.cancel_phase`
+mark via `POLL_CANCEL_FLAGS_SQL`. On first observation of `db_phase >= 1`:
 - Sets `active.ctx.cancel_event.set()` (signals the actor).
 - Records `cancel_observed_at = loop.time()` (monotonic, not wall clock).
 - Sets local `cancel_phase = COOPERATIVE`. No PG write in this phase.
@@ -973,6 +974,24 @@ fenced operator-cancel door the cancel ladder and the shutdown use. Both the
 lease and the heartbeat deadlines Sweep 1 covers are covered by that arm, so no
 cancelled workflow claim falls between the two owners. `isolate_self`'s
 immediate cancel branch applies to vanilla rows only, on the same exclusion.
+
+**The same partition governs the generic CANCEL verbs.** `cancel_where` (bulk)
+and `write_cancel_request` (single job) both refuse to touch these rows:
+`WORKFLOW_CANCEL_EXCLUDED_ROW_SQL` excludes the `__flow__` root and every graph
+node that is not an independent `wf_after_terminal_effect` leaf, so a bulk
+drain does not match a node (its keyset `matching` CTE and its EPQ-safe
+target both carry the predicate) and a single-job cancel raises
+`WorkflowCancellationRequiredError` naming the run. That decision is made
+inside the existing `prev ... FOR UPDATE` statement, so there is no
+check/write window. `wf_after_terminal_effect` leaves stay generically
+cancellable, and so does a vanilla job carrying a coincidental
+`metadata.flow_id` (NULL `step_key`) — the two shapes
+`WORKFLOW_NODE_ROW_SQL` distinguishes. The
+reason is the same one this section opens with: terminalising a graph node
+around its `wf_step_ledger` claim strands its dependents, and stamping
+`cancel_phase` on a node or root that no workflow cancel controller watches
+leaves a request nothing acts on. Runs are cancelled as runs
+(`cancel_workflow_run`, `taskq flows cancel`, `POST /api/runs/<id>/cancel`).
 
 The phases above only ever advance on the lock-holding worker. If that worker
 dies mid-protocol, Sweep 1 (`reclaim_expired_locks`) eventually reclaims the job
