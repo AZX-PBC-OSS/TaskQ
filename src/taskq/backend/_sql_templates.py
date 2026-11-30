@@ -2178,14 +2178,17 @@ LIMIT $2""",
 -- hands back as Decimal, but LongRunningJobEventsWriter.xact_age_seconds
 -- is a float, and Decimal is not JSON-serializable for the monitoring
 -- loop this diagnostic feeds.
-SELECT a.pid, a.xact_start,
-       EXTRACT(EPOCH FROM (clock_timestamp() - a.xact_start))::float8 AS xact_age_seconds
+SELECT DISTINCT ON (a.pid) a.pid, a.xact_start,
+       EXTRACT(EPOCH FROM (statement_timestamp() - a.xact_start))::float8 AS xact_age_seconds
 FROM pg_locks l
 JOIN pg_stat_activity a ON a.pid = l.pid
-WHERE l.relation = '"{s}".job_events'::regclass
+WHERE l.database = a.datid
+  AND a.datname = current_database()
+  AND l.relation = '"{s}".job_events'::regclass
   AND l.locktype = 'relation'
   AND a.pid != pg_backend_pid()
-  AND a.xact_start < clock_timestamp() - $1::interval""",
+  AND a.xact_start < statement_timestamp() - $1::interval
+ORDER BY a.pid""",
             # The event-prune watermark (migration 01.00.20_02): the highest
             # job_events id any retention deleter has committed a delete below-or-at.
             # watch_reclaims' transports compare the consumer's persisted cursor

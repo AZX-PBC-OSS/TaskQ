@@ -1165,6 +1165,128 @@ class TestPollReclaimEvents:
             with contextlib.suppress(Exception):
                 await conn_a.close()
 
+    async def test_check_reclaim_visibility_delay_risk_deduplicates_multiple_lock_modes_per_pid(
+        self, clean_jobs_app: JobsApp
+    ) -> None:
+        """A transaction holding both AccessShareLock (SELECT) and
+        RowExclusiveLock (INSERT) on job_events must be reported once per PID,
+        not once per pg_locks row."""
+        backend = clean_jobs_app.backend
+        deps = clean_jobs_app.deps
+        schema = deps.settings.schema_name
+        dsn = str(deps.settings.pg_dsn)
+
+        detail_json = json.dumps(
+            {"reason": "lock_expired", "to_state": "crashed", "from_state": "running"}
+        )
+
+        async with deps.worker_pool.acquire() as conn:
+            worker_id = new_uuid()
+            await create_worker(conn, schema, worker_id)
+            job_id = await create_running_job(
+                conn,
+                schema,
+                worker_id,
+                lock_expires_at=datetime.now(UTC) - timedelta(seconds=10),
+                max_attempts=1,
+                retry_kind="transient",
+                attempt=1,
+            )
+
+        conn_a = await asyncpg.connect(dsn)
+        tx_a = conn_a.transaction()
+        try:
+            await tx_a.start()
+            await conn_a.fetchval(f'SELECT count(*) FROM "{schema}".job_events')
+            await conn_a.execute(
+                f'INSERT INTO "{schema}".job_events (job_id, kind, detail) '
+                "VALUES ($1, 'state_change', $2::jsonb)",
+                job_id,
+                detail_json,
+            )
+            tiny_margin = timedelta(milliseconds=50)
+            await asyncio.sleep(0.15)
+
+            risky = await backend.check_reclaim_visibility_delay_risk(visibility_delay=tiny_margin)
+            assert len(risky) == 1
+        finally:
+            with contextlib.suppress(Exception):
+                await tx_a.rollback()
+            with contextlib.suppress(Exception):
+                await conn_a.close()
+
+    async def test_check_reclaim_visibility_delay_risk_ignores_other_databases(
+        self, pg_dsn: str
+    ) -> None:
+        """pg_locks is cluster-wide and relation OIDs collide across databases
+        built from the same migration chain. A long-running transaction locking
+        job_events in another database with the exact same relation OID must
+        not be reported as a risk in this database."""
+        from urllib.parse import urlsplit, urlunsplit
+
+        from taskq.backend._reads import _check_reclaim_visibility_risk
+        from taskq.backend._sql_templates import render as render_sql
+        from taskq.migrate import apply_pending
+
+        suffix = new_uuid().hex[:12]
+        db_a = f"taskq_vis_a_{suffix}"
+        db_b = f"taskq_vis_b_{suffix}"
+        schema = "taskq"
+        parts = urlsplit(pg_dsn)
+        dsn_a = urlunsplit(parts._replace(path=f"/{db_a}"))
+        dsn_b = urlunsplit(parts._replace(path=f"/{db_b}"))
+
+        admin_conn = await asyncpg.connect(pg_dsn)
+        pool_a: asyncpg.Pool | None = None
+        conn_b: asyncpg.Connection | None = None
+        tx_b = None
+        try:
+            await admin_conn.execute(f'CREATE DATABASE "{db_a}" TEMPLATE template0')
+            setup_conn = await asyncpg.connect(dsn_a)
+            try:
+                await apply_pending(setup_conn, schema=schema)
+            finally:
+                await setup_conn.close()
+            # Cloning db_a guarantees job_events has the exact same OID in both DBs.
+            await admin_conn.execute(f'CREATE DATABASE "{db_b}" TEMPLATE "{db_a}"')
+
+            pool_a = await asyncpg.create_pool(dsn=dsn_a, min_size=1, max_size=2)
+            assert pool_a is not None
+            conn_b = await asyncpg.connect(dsn_b)
+
+            async with pool_a.acquire() as conn_a:
+                oid_a = await conn_a.fetchval(f"SELECT '\"{schema}\".job_events'::regclass::oid")
+            oid_b = await conn_b.fetchval(f"SELECT '\"{schema}\".job_events'::regclass::oid")
+            assert oid_a == oid_b, "premise check: cloned DBs must share the job_events OID"
+
+            tx_b = conn_b.transaction()
+            await tx_b.start()
+            await conn_b.execute(f'LOCK TABLE "{schema}".job_events IN ROW EXCLUSIVE MODE')
+
+            tiny_margin = timedelta(milliseconds=50)
+            await asyncio.sleep(0.15)
+
+            risky = await _check_reclaim_visibility_risk(
+                pool_a,
+                render_sql(schema),
+                visibility_delay=tiny_margin,
+            )
+            assert risky == [], (
+                f"lock held in sibling database {db_b!r} leaked into {db_a!r}: {risky!r}"
+            )
+        finally:
+            if tx_b is not None:
+                with contextlib.suppress(Exception):
+                    await tx_b.rollback()
+            if conn_b is not None:
+                with contextlib.suppress(Exception):
+                    await conn_b.close()
+            if pool_a is not None:
+                await pool_a.close()
+            await admin_conn.execute(f'DROP DATABASE IF EXISTS "{db_b}" WITH (FORCE)')
+            await admin_conn.execute(f'DROP DATABASE IF EXISTS "{db_a}" WITH (FORCE)')
+            await admin_conn.close()
+
     async def test_settings_configured_visibility_delay_is_the_default(
         self, clean_jobs_app: JobsApp
     ) -> None:
