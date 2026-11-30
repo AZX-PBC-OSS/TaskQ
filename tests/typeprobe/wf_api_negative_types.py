@@ -94,7 +94,7 @@ def _exit_body():
     async def exit_body(ctx: Any, params: Ingest) -> Exit[Report]:
         return Report(
             ref=params.doc_id
-        )  # MUST_ERROR(reportReturnType, invalid-return-type): a bare Report is not the Exit payload
+        )  # MUST_ERROR(reportReturnType, invalid-explicit-return): a bare Report is not the Exit payload
 
     return exit_body
 
@@ -150,6 +150,6 @@ async def _map_body(ctx: Any, item: Report) -> Report:
 
 def _exit_body_none():
     async def exit_body_none(ctx: Any, params: Ingest) -> Exit[Report]:
-        return  # MUST_ERROR(reportReturnType, invalid-return-type): a bare return carries no Exit payload — the sentinel's return position
+        return  # MUST_ERROR(reportReturnType, invalid-explicit-return): a bare return carries no Exit payload — the sentinel's return position
 
     return exit_body_none

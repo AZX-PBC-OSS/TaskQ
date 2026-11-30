@@ -6,7 +6,7 @@ The probe corpus (``*_negative_types.py``) names the wrong-shape
 calls the typed-doors law (build-protocol §7b: "the negative probes
 (wrong-shape inputs red on both checkers) ship with the API") requires to
 be checker errors. This gate is the enforcement: it runs the corpus under
-the pinned checkers (``pyright 1.1.414`` + ``ty 0.0.85`` — the typeprobe
+the pinned checkers (``pyright 1.1.414`` + ``ty 0.0.112`` — the typeprobe
 dependency group) and fails unless every marker line
 
 1. produces at least one error diagnostic from each checker whose
@@ -45,7 +45,7 @@ from pathlib import Path
 #: release moves the corpus's reds under the gate's feet — the pins are
 #: the review).
 PYRIGHT_VERSION = "1.1.414"
-TY_VERSION = "0.0.85"
+TY_VERSION = "0.0.112"
 
 #: The probe corpus: one file per API surface round (the claim door's engine corpus,
 #: the typed API flow API's wiring corpus, the type-mechanism round's generic

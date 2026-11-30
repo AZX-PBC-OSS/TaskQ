@@ -134,7 +134,7 @@ class TestProtocolVersion:
         assert BACKEND_PROTOCOL_VERSION == 3
 
     def test_version_matches_backend(self) -> None:
-        from taskq.backend import BACKEND_PROTOCOL_VERSION as backend_ver  # noqa: N811, I001  # Why: alias avoids shadowing the un-aliased import above; inline import avoids name collision
+        from taskq.backend import BACKEND_PROTOCOL_VERSION as backend_ver  # noqa: N811  # Why: alias avoids shadowing the un-aliased import above; inline import avoids name collision
 
         assert backend_ver == BACKEND_PROTOCOL_VERSION
 

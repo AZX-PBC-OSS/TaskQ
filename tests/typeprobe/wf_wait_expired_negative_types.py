@@ -43,13 +43,13 @@ async def probe_bare_unwrap_ignores_expired(ctx: StepContext, params: Params) ->
     _ = params
     outcome = await ctx.wait_signal((Approval,), timeout_s=30.0)
     return Approval(
-        verdict=outcome.verdict  # MUST_ERROR(reportAttributeAccessIssue, unresolved-attribute): the outcome is Approval | Expired — Expired carries no verdict; the fail-close arm is forced
+        verdict=outcome.verdict  # MUST_ERROR(reportAttributeAccessIssue, missing-union-attribute): the outcome is Approval | Expired — Expired carries no verdict; the fail-close arm is forced
     )
 
 
 async def probe_match_ignores_expired(
     ctx: StepContext, params: Params
-) -> Approval:  # MUST_ERROR(reportReturnType, invalid-return-type): the match below ignores the Expired arm — the fall-through implicitly returns None against the declared Approval (the marker rides the def line: the checker reports the fall-through at the signature's return annotation; the fail-close arm is not optional — the body's own signature enforces it)
+) -> Approval:  # MUST_ERROR(reportReturnType, invalid-implicit-return): the match below ignores the Expired arm — the fall-through implicitly returns None against the declared Approval (the marker rides the def line: the checker reports the fall-through at the signature's return annotation; the fail-close arm is not optional — the body's own signature enforces it)
     """The match that ignores the arm: only the decision case is
     handled — the Expired arm falls through and the body IMPLICITLY
     returns None against the declared return type."""
@@ -115,7 +115,7 @@ async def probe_timer_when_must_be_temporal(
 
 async def probe_timer_wake_bare_unwrap(
     ctx: StepContext, params: Params
-) -> str:  # MUST_ERROR(reportAttributeAccessIssue, unresolved-attribute): the wake carries no decision fields — a body reading a human gate's verdict off the clock's receipt reds
+) -> str:  # MUST_ERROR(reportAttributeAccessIssue, missing-attribute): the wake carries no decision fields — a body reading a human gate's verdict off the clock's receipt reds
     """The wake is not A decision: a body that treats the timer's
     receipt as a human gate's answer (reading a `verdict` off it) reds
     — the timer's face has no fail-close to borrow fields from."""
@@ -123,4 +123,4 @@ async def probe_timer_wake_bare_unwrap(
     wake = await ctx.wait_until(30.0, key="probe")
     return (
         wake.verdict
-    )  # MUST_ERROR(reportAttributeAccessIssue, unresolved-attribute): TimerWake carries no verdict
+    )  # MUST_ERROR(reportAttributeAccessIssue, missing-attribute): TimerWake carries no verdict

@@ -132,4 +132,4 @@ async def probe_envelope_payload_is_not_any(conn: asyncpg.Connection, wsql: Work
         map_index=None,
     )
     if memo is not None:
-        memo.result.anything_at_all()  # MUST_ERROR(reportAttributeAccessIssue, unresolved-attribute) (arbitrary member on the typed payload)
+        memo.result.anything_at_all()  # MUST_ERROR(reportAttributeAccessIssue, missing-attribute) (arbitrary member on the typed payload)
