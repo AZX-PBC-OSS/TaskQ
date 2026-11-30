@@ -149,10 +149,12 @@ jobs:
 
   verify-ci-green:
     # Release gate: the tagged commit must have a completed green ci.yaml push
-    # run whose `build` job succeeded. Fails closed on missing, in-progress,
-    # cancelled, or failed runs without busy-waiting on a runner.
+    # run whose `build` job succeeded. release-please starts this job on the
+    # same push as CI, so the gate waits for that run instead of mistaking its
+    # initial in-progress state for missing evidence. The 90-minute poll covers
+    # slow-suite's 70-minute cap plus queue time; the job cap leaves headroom.
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 100
     permissions:
       contents: read
       checks: read
@@ -168,44 +170,54 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
+          CI_GREEN_POLL_SECONDS: "5400"
+          CI_GREEN_POLL_INTERVAL_SECONDS: "15"
         run: |
           set -euo pipefail
           sha="$(git rev-parse --verify "${TAG_NAME}^{commit}")"
           echo "release tag ${TAG_NAME} -> commit ${sha}"
-          if ! runs="$(gh api --paginate "repos/${GH_REPO}/actions/workflows/ci.yaml/runs?head_sha=${sha}&event=push&per_page=100")"; then
-            echo "::error::could not read ci.yaml's runs for ${sha}; refusing to publish without a verified build"
-            exit 1
-          fi
-          read -r run_id run_status run_conclusion <<<"$(printf '%s' "${runs}" | jq -rs \
-            --arg sha "${sha}" '
-              [ .[].workflow_runs[] | select(.head_sha == $sha and .event == "push") ] as $runs
-              | [ $runs[] | select(.status == "completed" and .conclusion == "success") ] as $green
-              | [ $runs[] | select(.status == "completed") ] as $done
-              | (if ($green | length) > 0 then ($green | sort_by(.created_at) | last)
-                 elif ($done | length) > 0 then ($done | sort_by(.created_at) | last)
-                 elif ($runs | length) > 0 then ($runs | sort_by(.created_at) | last)
-                 else null end) as $run
-              | (($run // {}) | [(.id // 0), (.status // "none"), (.conclusion // "none")] | @tsv)')"
-          if [ "${run_id}" = "0" ]; then
-            echo "::error::no ci.yaml push run found for ${sha}; refusing to publish"
-            exit 1
-          fi
-          if [ "${run_status}" != "completed" ] || [ "${run_conclusion}" != "success" ]; then
-            echo "::error::ci.yaml run ${run_id} is '${run_status}/${run_conclusion}' on ${sha}; refusing to publish"
-            exit 1
-          fi
-          if ! jobs="$(gh api --paginate "repos/${GH_REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100")"; then
-            echo "::error::could not read run ${run_id}'s jobs for ${sha}; refusing to publish without a verified build"
-            exit 1
-          fi
-          read -r build_status build_conclusion <<<"$(printf '%s' "${jobs}" | jq -rs \
-            '[.[].jobs[] | select(.name == "build")] | first | [(.status // "none"), (.conclusion // "none")] | @tsv')"
-          if [ "${build_status}" = "completed" ] && [ "${build_conclusion}" = "success" ]; then
-            echo "ci.yaml run ${run_id} passed, including its build job"
-            exit 0
-          fi
-          echo "::error::ci.yaml's build job is '${build_status}/${build_conclusion}' on ${sha}; refusing to publish"
-          exit 1
+          deadline=$(( $(date +%s) + CI_GREEN_POLL_SECONDS ))
+          while :; do
+            if ! runs="$(gh api --paginate "repos/${GH_REPO}/actions/workflows/ci.yaml/runs?head_sha=${sha}&event=push&per_page=100")"; then
+              echo "::error::could not read ci.yaml's runs for ${sha}; refusing to publish without a verified build"
+              exit 1
+            fi
+            read -r run_id run_status run_conclusion <<<"$(printf '%s' "${runs}" | jq -rs \
+              --arg sha "${sha}" '
+                [ .[].workflow_runs[] | select(.head_sha == $sha and .event == "push") ] as $runs
+                | [ $runs[] | select(.status == "completed" and .conclusion == "success") ] as $green
+                | [ $runs[] | select(.status != "completed") ] as $active
+                | [ $runs[] | select(.status == "completed") ] as $done
+                | (if ($green | length) > 0 then ($green | sort_by(.created_at) | last)
+                   elif ($active | length) > 0 then ($active | sort_by(.created_at) | last)
+                   elif ($done | length) > 0 then ($done | sort_by(.created_at) | last)
+                   elif ($runs | length) > 0 then ($runs | sort_by(.created_at) | last)
+                   else null end) as $run
+                | (($run // {}) | [(.id // 0), (.status // "none"), (.conclusion // "none")] | @tsv)')"
+            if [ "${run_id}" != "0" ] && [ "${run_status}" = "completed" ] && [ "${run_conclusion}" != "success" ]; then
+              echo "::error::ci.yaml run ${run_id} is '${run_status}/${run_conclusion}' on ${sha}; refusing to publish"
+              exit 1
+            fi
+            if [ "${run_id}" != "0" ] && [ "${run_status}" = "completed" ] && [ "${run_conclusion}" = "success" ]; then
+              if ! jobs="$(gh api --paginate "repos/${GH_REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100")"; then
+                echo "::error::could not read run ${run_id}'s jobs for ${sha}; refusing to publish without a verified build"
+                exit 1
+              fi
+              read -r build_status build_conclusion <<<"$(printf '%s' "${jobs}" | jq -rs \
+                '[.[].jobs[] | select(.name == "build")] | first | [(.status // "none"), (.conclusion // "none")] | @tsv')"
+              if [ "${build_status}" = "completed" ] && [ "${build_conclusion}" = "success" ]; then
+                echo "ci.yaml run ${run_id} passed, including its build job"
+                exit 0
+              fi
+              echo "::error::ci.yaml's build job is '${build_status}/${build_conclusion}' on ${sha}; refusing to publish"
+              exit 1
+            fi
+            if [ "$(date +%s)" -ge "${deadline}" ]; then
+              echo "::error::no green ci.yaml build check for ${sha} within ${CI_GREEN_POLL_SECONDS}s (run '${run_id}', status '${run_status}/${run_conclusion}')"
+              exit 1
+            fi
+            sleep "${CI_GREEN_POLL_INTERVAL_SECONDS}"
+          done
 
   publish:
     needs: [build, container-scan, verify-ci-green]

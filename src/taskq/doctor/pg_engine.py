@@ -166,19 +166,17 @@ def _capability_summary(snapshot: PgEngineSnapshot) -> str:
     (single and batch enqueue, the workflow run-key claim, the emit-capacity
     stamp): a report that named a capability no shipped statement used would
     tell an operator a code path was running that does not exist. It also keeps
-    the pooler recovery distinctions: a workflow statement inside a caller-owned
-    transaction verifies before it writes, while a caller-owned enqueue
-    transaction arms a savepoint, because either rejected render would
-    otherwise abort a transaction TaskQ does not own.
+    the topology distinction: direct PG 19 connections use the one-round-trip
+    render, while declared pooler-facing bundles use the safe floor rather than
+    trusting startup metadata or attempting a rejected render in a transaction.
     """
     if snapshot.on_conflict_do_select:
         capability = (
             "INSERT ... ON CONFLICT DO SELECT is available: idempotent enqueue returns an "
             "existing row in one round trip with no heap update, and the workflow run-key "
-            "claim and emit-capacity stamp do the same (on a pool declared to reach a "
-            "transaction-mode pooler they verify the connection's server first, so a stale "
-            "answer cannot abort a caller-owned transaction); a caller-owned enqueue "
-            "transaction arms a savepoint for the same reason"
+            "claim and emit-capacity stamp do the same on direct PG 19 connections; declared "
+            "pooler-facing bundles use the PG 18.6 floor render instead of trusting startup "
+            "metadata or attempting a rejected render in a transaction"
         )
     else:
         capability = (

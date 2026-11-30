@@ -348,8 +348,31 @@ jobs:
           } >> "$pgroot/data/postgresql.conf"
           pg_ctl -D "$pgroot/data" -l "$pgroot/pg.log" -w start >/dev/null
           export ATTACK4_PG_DATA="$pgroot/data" ATTACK4_PG_PORT=5711
+          modules=(
+            tests/probes_admin_actions_under_fire.py
+            tests/probes_cli_races.py
+            tests/probes_coverage_closers.py
+            tests/probes_failed_parent_cascade.py
+            tests/probes_fanin_and_pruner.py
+            tests/probes_held_drive_livelock.py
+            tests/probes_hold_identity.py
+            tests/probes_loop_machinery.py
+            tests/probes_nothing_stuck_shapes.py
+            tests/probes_nothing_stuck_teeth.py
+            tests/probes_teardown_endstate.py
+            tests/probes_validator_rules.py
+          )
           rc=0
-          uv run --no-sync pytest tests/probes_*.py tests/progress_numbers_run.py -m "not load_sensitive" --timeout=900 -q || rc=$?
+          if [ "${#modules[@]}" -eq 0 ]; then
+            echo "::error::the adversarial probe module list is empty; refusing to report green"
+            rc=1
+          fi
+          for module in "${modules[@]}"; do
+            uv run --no-sync pytest "${module}" -m "not load_sensitive" --fail-on-skip --timeout=900 -q || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              break
+            fi
+          done
           pg_ctl -D "$pgroot/data" stop -m fast >/dev/null || true
           exit "$rc"
 
@@ -456,15 +479,21 @@ jobs:
       - name: Run the hypertable family
         env:
           TASKQ_TEST_TIMESCALEDB_IMAGE: timescale/timescaledb:2.32.1-pg18
-        run: >-
-          uv run --no-sync pytest
-          tests/test_timescaledb_hypertables.py
-          tests/test_timescale_retention_interplay.py
-          tests/test_attack_rt_retention_integration.py
-          tests/test_attempt_due_at.py
-          tests/test_insights.py
-          tests/test_archive_page_idx_migration_attacks.py
-          -rs
+        run: |
+          set -euo pipefail
+          # One invocation per required module with --fail-on-skip: pytest exits
+          # 5 when a module collects no tests and 1 when any test or module skips.
+          modules=(
+            tests/test_timescaledb_hypertables.py
+            tests/test_timescale_retention_interplay.py
+            tests/test_attack_rt_retention_integration.py
+            tests/test_attempt_due_at.py
+            tests/test_insights.py
+            tests/test_archive_page_idx_migration_attacks.py
+          )
+          for module in "${modules[@]}"; do
+            uv run --no-sync pytest "${module}" --fail-on-skip -rs
+          done
 
   slow-suite:
     # The slow-marked family's own lane: the fleet/chaos tier whose tests are
@@ -591,7 +620,7 @@ jobs:
       # excludes load_sensitive work explicitly: this explicit-node
       - name: Run the panel latency benchmark
         if: matrix.shard == 1
-        run: uv run --no-sync pytest "tests/probes_admin_actions_under_fire.py::test_the_panel_and_page_latency_on_a_200_child_map" --system-e2e --timeout=900 -q
+        run: uv run --no-sync pytest "tests/probes_admin_actions_under_fire.py::test_the_panel_and_page_latency_on_a_200_child_map" --system-e2e --fail-on-skip --timeout=900 -q
 
   coverage-shard:
     # The coverage lane as four runner-isolated instrumented shards: the same
@@ -860,7 +889,9 @@ jobs:
     # (`tests/test_ratelimit_reservation_pg.py`) are the surfaces it assembles;
     # `tests/test_enterprise_dsn_surfaces.py` proves the direct-TLS ALPN
     # handshake and the other enterprise DSN forms on this same major.
-    # A new PG 19 module belongs in this list, and the floor goes up with it.
+    # A new PG 19 module belongs in this list. Each module runs in its own
+    # pytest invocation so zero collection fails that module instead of hiding
+    # behind the other modules' passing tests.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -879,24 +910,28 @@ jobs:
           node-version: "22"
 
       - name: Verify PostgreSQL 19 capabilities
-        run: >-
-          uv run --no-sync pytest
-          tests/test_pg_capabilities.py
-          tests/test_pg19_capabilities.py
-          tests/test_wf_capability_exact_preflight.py
-          tests/test_pg18_returning_old_new.py
-          tests/test_pg18_uuidv7_and_max_uuid.py
-          tests/test_pg18_storage_and_skip_scan.py
-          tests/test_pg18_transaction_timeout.py
-          tests/test_pg18_copy_ddl_recovery.py
-          tests/test_enterprise_dsn_surfaces.py
-          tests/test_pg_modernization_assembled.py
-          tests/test_doctor_pg_engine.py
-          tests/test_dispatch_statement_cache_pg.py
-          tests/test_index_audit.py
-          tests/test_slot_pool.py
-          tests/test_ratelimit_reservation_pg.py
-          -rs
+        run: |
+          set -euo pipefail
+          modules=(
+            tests/test_pg_capabilities.py
+            tests/test_pg19_capabilities.py
+            tests/test_wf_capability_exact_preflight.py
+            tests/test_pg18_returning_old_new.py
+            tests/test_pg18_uuidv7_and_max_uuid.py
+            tests/test_pg18_storage_and_skip_scan.py
+            tests/test_pg18_transaction_timeout.py
+            tests/test_pg18_copy_ddl_recovery.py
+            tests/test_enterprise_dsn_surfaces.py
+            tests/test_pg_modernization_assembled.py
+            tests/test_doctor_pg_engine.py
+            tests/test_dispatch_statement_cache_pg.py
+            tests/test_index_audit.py
+            tests/test_slot_pool.py
+            tests/test_ratelimit_reservation_pg.py
+          )
+          for module in "${modules[@]}"; do
+            uv run --no-sync pytest "${module}" --fail-on-skip -rs
+          done
 
   pg18-6-regression:
     # PostgreSQL 18.6 is the patch level the managed clouds are on (AWS
@@ -937,22 +972,26 @@ jobs:
           node-version: "22"
 
       - name: Verify the PostgreSQL 18.6 managed-cloud baseline
-        run: >-
-          uv run --no-sync pytest
-          tests/test_pg_capabilities.py
-          tests/test_pg18_returning_old_new.py
-          tests/test_pg18_uuidv7_and_max_uuid.py
-          tests/test_pg18_storage_and_skip_scan.py
-          tests/test_pg18_transaction_timeout.py
-          tests/test_pg18_copy_ddl_recovery.py
-          tests/test_wf_capability_exact_preflight.py
-          tests/test_enterprise_dsn_surfaces.py
-          tests/test_pg_modernization_assembled.py
-          tests/test_doctor_pg_engine.py
-          tests/test_dispatch_statement_cache_pg.py
-          tests/test_slot_pool.py
-          tests/test_ratelimit_reservation_pg.py
-          -rs
+        run: |
+          set -euo pipefail
+          modules=(
+            tests/test_pg_capabilities.py
+            tests/test_pg18_returning_old_new.py
+            tests/test_pg18_uuidv7_and_max_uuid.py
+            tests/test_pg18_storage_and_skip_scan.py
+            tests/test_pg18_transaction_timeout.py
+            tests/test_pg18_copy_ddl_recovery.py
+            tests/test_wf_capability_exact_preflight.py
+            tests/test_enterprise_dsn_surfaces.py
+            tests/test_pg_modernization_assembled.py
+            tests/test_doctor_pg_engine.py
+            tests/test_dispatch_statement_cache_pg.py
+            tests/test_slot_pool.py
+            tests/test_ratelimit_reservation_pg.py
+          )
+          for module in "${modules[@]}"; do
+            uv run --no-sync pytest "${module}" --fail-on-skip -rs
+          done
 
   scenario-grounds:
     # The scenario grounds (examples/scenario_grounds): seven runnable
@@ -1018,7 +1057,18 @@ jobs:
           node-version: "22"
 
       - name: Run the scenario grounds
-        run: uv run --no-sync pytest tests/test_scenario_grounds.py -v --timeout=900
+        run: |
+          set -euo pipefail
+          nodes=(
+            tests/test_scenario_grounds.py::test_s1_the_fan_out_with_the_approval_hold
+            tests/test_scenario_grounds.py::test_s2_the_three_tenant_priority_split
+            tests/test_scenario_grounds.py::test_s3_the_max_concurrent_damper
+            tests/test_scenario_grounds.py::test_s4_the_reservation_guard
+            tests/test_scenario_grounds.py::test_s5_retention_live
+            tests/test_scenario_grounds.py::test_s6_the_retry_ladder
+            tests/test_scenario_grounds.py::test_s7_the_degraded_faces
+          )
+          uv run --no-sync pytest "${nodes[@]}" --fail-on-skip -v --timeout=900
 
 
   security:

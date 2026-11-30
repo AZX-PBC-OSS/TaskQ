@@ -284,10 +284,18 @@ class SqlTemplates:
     supports_on_conflict_do_select: bool = False
 
     def uses_on_conflict_do_select(self, conn: VersionSource | None = None) -> bool:
-        """Return whether to issue the PG 19 ``ON CONFLICT DO SELECT`` render."""
-        if self.supports_on_conflict_do_select:
-            return True
-        return conn is not None and conn_supports_on_conflict_do_select(conn)
+        """Return whether to issue the PG 19 ``ON CONFLICT DO SELECT`` render.
+
+        The bundle's answer carries both the deployment topology and the worker
+        pool's probed floor. A pooler-facing bundle therefore stays on the floor
+        even when the pooler's startup metadata claims PG 19. On a direct PG 19
+        pool, a caller-supplied connection still has to prove PG 19 itself: a
+        cron or embedder connection may reach an older endpoint during a rolling
+        upgrade, and the worker pool's answer does not describe that connection.
+        """
+        if not self.supports_on_conflict_do_select:
+            return False
+        return conn is None or conn_supports_on_conflict_do_select(conn)
 
 
 def _strip_rendered_comments(templates: SqlTemplates) -> SqlTemplates:

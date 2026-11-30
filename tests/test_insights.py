@@ -1647,6 +1647,45 @@ async def test_attack_gin_containment_type_and_key_strictness(
     assert mine["outstanding"] == 0  # the numeric and NULL rows are not the schedule's
 
 
+def _seq_scan_count(root: dict[str, Any], relation: str) -> int:
+    """Count sequential scans of one relation anywhere in a plan tree."""
+    stack, count = [root], 0
+    while stack:
+        node = stack.pop()
+        if node.get("Node Type") == "Seq Scan" and node.get("Relation Name") == relation:
+            count += 1
+        stack.extend(node.get("Plans", []))
+    return count
+
+
+async def test_the_stranded_jobs_census_is_not_priced_into_llvm_jit(
+    plain_env: tuple[asyncpg.Connection, str],
+) -> None:
+    """The leader's per-tick census must stay below the default JIT threshold."""
+    conn, schema = plain_env
+    plan = await _explain(
+        conn,
+        insights_mod._STRANDED_JOBS_SQL.format(schema=schema),  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN must see the production statement, not a restatement.
+        30,
+    )
+
+    assert plan["Total Cost"] < 100_000, plan
+
+
+async def test_the_census_does_not_scan_the_hold_ledger_per_evaluation_site(
+    plain_env: tuple[asyncpg.Connection, str],
+) -> None:
+    """The shared hold lookup is evaluated once, not duplicated per FILTER/WHERE."""
+    conn, schema = plain_env
+    plan = await _explain(
+        conn,
+        insights_mod._STRANDED_JOBS_SQL.format(schema=schema),  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN must see the production statement, not a restatement.
+        30,
+    )
+
+    assert _seq_scan_count(plan, "wf_signals") <= 1, plan
+
+
 async def test_attack_elapsed_scheduled_row_is_armed_transient(
     matrix: tuple[asyncpg.Connection, str],
 ) -> None:

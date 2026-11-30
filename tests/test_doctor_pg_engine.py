@@ -137,7 +137,9 @@ def test_the_version_line_reports_the_capability_as_the_servers_when_present() -
     version = _matches(lines, "database engine: PostgreSQL 19.0")
     assert version and "ON CONFLICT DO SELECT" in version[0]
     assert "one round trip" in version[0]
-    assert "caller-owned enqueue transaction arms a savepoint" in version[0]
+    assert "declared pooler-facing bundles use the PG 18.6 floor render" in version[0]
+    assert "savepoint" not in version[0]
+    assert "verify the connection's server first" not in version[0]
     assert "unavailable" not in version[0]
 
 

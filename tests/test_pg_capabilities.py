@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -17,6 +18,8 @@ from taskq.backend._pg_capabilities import (
     probe_pg_capabilities,
     require_supported_pg,
 )
+from taskq.backend.clock import SystemClock
+from taskq.backend.postgres import PostgresBackend
 from taskq.client import TaskQ
 from taskq.exceptions import PgCapabilityProbeError, UnsupportedPostgresVersionError
 from tests._pg_capability_stub import server_version_metadata
@@ -144,6 +147,40 @@ async def test_taskq_with_a_caller_owned_pool_opens_under_global_direct_tls(
         await tq2.open()
     finally:
         await tq2.close()
+
+
+def _backend_for_version(version_num: int, *, pg_is_pooled: bool) -> PostgresBackend:
+    deps = SimpleNamespace(
+        settings=SimpleNamespace(schema_name="taskq", pg_is_pooled=pg_is_pooled),
+        pg_capabilities=PgCapabilities.from_server_version_num(version_num),
+    )
+    return PostgresBackend(
+        cast("Any", deps),
+        SystemClock(),
+        cancellation_grace_period=timedelta(seconds=30),
+        cleanup_grace_period=timedelta(seconds=10),
+    )
+
+
+def test_backend_pooler_never_uses_pg19_render_from_startup_metadata() -> None:
+    backend = _backend_for_version(190000, pg_is_pooled=True)
+    pooler_conn = _FakeConn(190000, sql_answer=180006)
+
+    assert backend._sql.uses_on_conflict_do_select(pooler_conn) is False
+
+
+def test_backend_pg19_pool_does_not_send_pg19_render_to_pg18_caller_conn() -> None:
+    backend = _backend_for_version(190000, pg_is_pooled=False)
+    caller_conn = _FakeConn(180006, sql_answer=180006)
+
+    assert backend._sql.uses_on_conflict_do_select(caller_conn) is False
+
+
+def test_backend_direct_pg19_pool_uses_pg19_render_on_pg19_conn() -> None:
+    backend = _backend_for_version(190000, pg_is_pooled=False)
+    direct_conn = _FakeConn(190000, sql_answer=190000)
+
+    assert backend._sql.uses_on_conflict_do_select(direct_conn) is True
 
 
 async def test_workflows_run_defaults_prefer_sql_true_and_honors_explicit_false(

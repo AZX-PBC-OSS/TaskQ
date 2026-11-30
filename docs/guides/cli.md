@@ -600,12 +600,12 @@ where their baselines live, and they drift across PostgreSQL majors.
   19+). The line names the statements that vary on it: single and batch
   enqueue, the workflow run-key claim, and the emit-capacity stamp return an
   existing row in that one round trip on 19, and read it back with
-  `ON CONFLICT DO NOTHING` + `SELECT` on 18. It also distinguishes the pooled
-  recovery costs: behind a declared transaction-mode pooler
-  (`TASKQ_PG_IS_POOLED`), a workflow statement inside a caller-owned transaction
-  asks the server for its version before it writes, while a caller-owned enqueue
-  transaction arms a savepoint, because a rejected render would otherwise abort
-  a transaction TaskQ does not own. A direct pool pays neither cost.
+  `ON CONFLICT DO NOTHING` + `SELECT` on 18. It also distinguishes the topology
+  rule: behind a declared transaction-mode pooler (`TASKQ_PG_IS_POOLED`), the
+  statement bundle uses the safe PG 18.6 floor render instead of trusting the
+  pooler's startup metadata or attempting a rejected render inside a caller-owned
+  transaction. Direct PG 19 connections use the one-round-trip render without an
+  extra version query.
   The answer comes from the
   backend's own `probe_pg_capabilities`, asking the server over SQL only when
   doctor's direct role actually reaches a declared pooler, so it is the version

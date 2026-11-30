@@ -49,6 +49,16 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "several minutes of wall clock."
         ),
     )
+    parser.addoption(
+        "--fail-on-skip",
+        action="store_true",
+        default=False,
+        help=(
+            "Fail the session if any collected test or module is skipped "
+            "(xfail is not treated as a skip). Used by CI evidence lanes so "
+            "skipped proofs fail closed without parsing console output."
+        ),
+    )
 
 
 #: Directory names of the opt-in containerized tiers, each gated the way the
@@ -338,6 +348,60 @@ def _no_outbound_network(request: pytest.FixtureRequest) -> Iterator[None]:
         socket.socket.connect_ex = real_connect_ex  # type: ignore[method-assign]
 
 
+class _FailOnSkipPlugin:
+    """Fail closed when any test or module skips under ``--fail-on-skip``."""
+
+    def __init__(self, config: pytest.Config) -> None:
+        self._config = config
+        self.skipped: list[tuple[str, str]] = []
+
+    def _record(self, nodeid: str, reason: str) -> None:
+        entry = (nodeid, reason)
+        if entry not in self.skipped:
+            self.skipped.append(entry)
+
+    def _reason(self, longrepr: object) -> str:
+        if isinstance(longrepr, tuple):
+            items: tuple[object, ...] = longrepr
+            if len(items) >= 3:
+                return str(items[2])
+        return str(longrepr)
+
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        if report.skipped and not hasattr(report, "wasxfail"):
+            self._record(report.nodeid, self._reason(report.longrepr))
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.skipped and not hasattr(report, "wasxfail"):
+            self._record(report.nodeid, self._reason(report.longrepr))
+
+    def pytest_testnodedown(self, node: object, error: object) -> None:
+        del error
+        workeroutput: object = getattr(node, "workeroutput", None)
+        if not isinstance(workeroutput, dict):
+            return
+        forwarded: object = workeroutput.get("taskq_skipped_items")
+        if isinstance(forwarded, list):
+            for entry in forwarded:
+                if isinstance(entry, tuple) and len(entry) == 2:
+                    self._record(str(entry[0]), str(entry[1]))
+
+    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        output = getattr(self._config, "workeroutput", None)
+        if output is not None:
+            output["taskq_skipped_items"] = self.skipped
+            return
+        if self.skipped and exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+    def pytest_terminal_summary(self, terminalreporter: pytest.TerminalReporter) -> None:
+        if not self.skipped:
+            return
+        terminalreporter.section("fail-on-skip: skipped evidence refused", red=True)
+        for nodeid, reason in self.skipped:
+            terminalreporter.line(f"  {nodeid}: {reason}")
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Intercept ``os._exit`` in the pytest process (see ``_intercepted_force_exit``).
 
@@ -357,6 +421,8 @@ def pytest_configure(config: pytest.Config) -> None:
     trained the reader to dismiss it.
     """
     os._exit = _intercepted_force_exit  # type: ignore[assignment]  # Why: the seam is deliberate (see _intercepted_force_exit); mypy/pyright see a module builtin reassigned.
+    if config.getoption("--fail-on-skip"):
+        config.pluginmanager.register(_FailOnSkipPlugin(config), name="taskq_fail_on_skip")
 
 
 @pytest.fixture

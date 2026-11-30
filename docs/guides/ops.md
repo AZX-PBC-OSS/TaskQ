@@ -52,8 +52,9 @@ Three consequences worth planning around:
   (which boots the exact 18.6 image, unlike the other lanes' floating `18-alpine`) is what pins
   that.
 * **Between 18.6 and 19 nothing is a feature flag.** A PG 19 server is supported exactly like a
-  PG 18.6 one, and the one behaviour that differs is chosen per connection from that
-  connection's own server — never from an operator setting:
+  PG 18.6 one. On a direct connection, the one behaviour that differs is chosen from that
+  connection's own startup metadata; a declared transaction-mode pooler uses the safe PG 18.6
+  render instead of trusting the pooler's startup answer:
 
   | | PostgreSQL 19 | PostgreSQL 18.6 |
   |---|---|---|
@@ -62,30 +63,21 @@ Three consequences worth planning around:
   | Emit-capacity stamp of an existing record | 1 statement returns the stored bound (see below) | 2 statements |
 
   Those last two rows carry one qualification. Every workflow create runs inside a
-  transaction the statement helper does not own, so if the pool
-  reaches a **transaction-mode pooler** (`TASKQ_PG_IS_POOLED`) the statement asks the server for
-  its version before it writes — one extra round trip — because the pooler answered the startup
-  packet and may have re-pointed the server side since, and a rejected render would abort a
-  transaction nothing above it could re-run. A direct pool (the default, and every deployment
-  that does not declare a pooler) trusts the connection's own handshake and pays nothing; a
-  metadata answer below 19 costs nothing on either, so an 18.6 deployment never pays for it, and
-  outside a transaction the claim keeps its single-statement shape and recovers in place.
-  Pool-owning enqueue attempts pay nothing up front either: they re-run the whole operation after
-  a rejection. The exception is an enqueue inside a caller-owned transaction, which has no attempt
-  wrapper above it and therefore arms a `SAVEPOINT`/`RELEASE` pair so the rejected render cannot
-  poison the caller's transaction.
+  transaction the statement helper does not own. On a declared **transaction-mode pooler**
+  (`TASKQ_PG_IS_POOLED`), the workflow bundle therefore selects the PG 18.6 floor render before
+  the write; it does not issue a version query or attempt a rejected PG 19 render inside the
+  caller's transaction. A direct pool (the default, and every deployment that does not declare a
+  pooler) trusts the connection's own handshake and pays no extra round trip. The same topology
+  rule applies to enqueue: pooler-facing bundles stay on the floor, while direct PG 19 bundles
+  use the one-round-trip render only on connections whose metadata reports PG 19.
 
   None of these write on a collision — the arbiter skips the row — so neither generation pays
   dead-tuple churn for a duplicate. `taskq doctor`'s engine line names which of the two you are
-  on. A pool can hold connections to both servers during a major-version failover or a rolling
-  upgrade: each statement is chosen from the connection about to run it, and behind a
-  transaction-mode pooler every physical connection is measured against its server when it
-  opens, so a pool that replaces its connections after a failover answers with the server they
-  actually reach — in both directions, including back *up* to 19. A connection the pooler
-  re-points *after* it opened keeps its measurement until the first statement that rejects it:
-  that rejection is re-probed and retried on the 18.6 form, and in a workflow create on a
-  declared pooled deployment the render is settled before the write instead, so it never fails
-  to parse mid-transaction.
+  on. During a rolling upgrade, a direct pool can hold connections to both server versions and
+  chooses from each connection's metadata. A declared pooler deliberately keeps the floor render
+  for the whole bundle, including when its startup metadata claims PG 19; it does not re-probe or
+  retry a rejected render. Declare the pooler topology explicitly rather than relying on a
+  startup packet to identify the backend version.
   Remaining
   PG 19-only operations (`REPACK` and `WAIT FOR LSN`) are deliberately
   **not** wrapped: TaskQ ships no `repack` CLI verb and no replica-router — they are DBA

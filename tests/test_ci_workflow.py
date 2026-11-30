@@ -34,6 +34,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -627,6 +628,435 @@ def test_a_postgres_capability_lane_pins_its_image_and_runs_outside_system_e2e(
             f"ci.yaml:{job_name} no longer runs {module}, so the major it exists to verify "
             "goes unchecked"
         )
+
+
+_PG19_REQUIRED_MODULES = (
+    "tests/test_pg_capabilities.py",
+    "tests/test_pg19_capabilities.py",
+    "tests/test_wf_capability_exact_preflight.py",
+    "tests/test_pg18_returning_old_new.py",
+    "tests/test_pg18_uuidv7_and_max_uuid.py",
+    "tests/test_pg18_storage_and_skip_scan.py",
+    "tests/test_pg18_transaction_timeout.py",
+    "tests/test_pg18_copy_ddl_recovery.py",
+    "tests/test_enterprise_dsn_surfaces.py",
+    "tests/test_pg_modernization_assembled.py",
+    "tests/test_doctor_pg_engine.py",
+    "tests/test_dispatch_statement_cache_pg.py",
+    "tests/test_index_audit.py",
+    "tests/test_slot_pool.py",
+    "tests/test_ratelimit_reservation_pg.py",
+)
+_PG186_REQUIRED_MODULES = (
+    "tests/test_pg_capabilities.py",
+    "tests/test_pg18_returning_old_new.py",
+    "tests/test_pg18_uuidv7_and_max_uuid.py",
+    "tests/test_pg18_storage_and_skip_scan.py",
+    "tests/test_pg18_transaction_timeout.py",
+    "tests/test_pg18_copy_ddl_recovery.py",
+    "tests/test_wf_capability_exact_preflight.py",
+    "tests/test_enterprise_dsn_surfaces.py",
+    "tests/test_pg_modernization_assembled.py",
+    "tests/test_doctor_pg_engine.py",
+    "tests/test_dispatch_statement_cache_pg.py",
+    "tests/test_slot_pool.py",
+    "tests/test_ratelimit_reservation_pg.py",
+)
+_TIMESCALE_REQUIRED_MODULES = (
+    "tests/test_timescaledb_hypertables.py",
+    "tests/test_timescale_retention_interplay.py",
+    "tests/test_attack_rt_retention_integration.py",
+    "tests/test_attempt_due_at.py",
+    "tests/test_insights.py",
+    "tests/test_archive_page_idx_migration_attacks.py",
+)
+_ADVERSARIAL_REQUIRED_MODULES = (
+    "tests/probes_admin_actions_under_fire.py",
+    "tests/probes_cli_races.py",
+    "tests/probes_coverage_closers.py",
+    "tests/probes_failed_parent_cascade.py",
+    "tests/probes_fanin_and_pruner.py",
+    "tests/probes_held_drive_livelock.py",
+    "tests/probes_hold_identity.py",
+    "tests/probes_loop_machinery.py",
+    "tests/probes_nothing_stuck_shapes.py",
+    "tests/probes_nothing_stuck_teeth.py",
+    "tests/probes_teardown_endstate.py",
+    "tests/probes_validator_rules.py",
+)
+_SCENARIO_REQUIRED_NODES = (
+    "tests/test_scenario_grounds.py::test_s1_the_fan_out_with_the_approval_hold",
+    "tests/test_scenario_grounds.py::test_s2_the_three_tenant_priority_split",
+    "tests/test_scenario_grounds.py::test_s3_the_max_concurrent_damper",
+    "tests/test_scenario_grounds.py::test_s4_the_reservation_guard",
+    "tests/test_scenario_grounds.py::test_s5_retention_live",
+    "tests/test_scenario_grounds.py::test_s6_the_retry_ladder",
+    "tests/test_scenario_grounds.py::test_s7_the_degraded_faces",
+)
+
+
+@pytest.mark.parametrize(
+    ("job_name", "step_name", "smallest_module", "expected_modules"),
+    [
+        pytest.param(
+            _PG19_LANE,
+            "Verify PostgreSQL 19 capabilities",
+            "tests/test_dispatch_statement_cache_pg.py",
+            _PG19_REQUIRED_MODULES,
+            id="pg19",
+        ),
+        pytest.param(
+            _PG186_LANE,
+            "Verify the PostgreSQL 18.6 managed-cloud baseline",
+            "tests/test_dispatch_statement_cache_pg.py",
+            _PG186_REQUIRED_MODULES,
+            id="pg18.6",
+        ),
+        pytest.param(
+            "test-timescale",
+            "Run the hypertable family",
+            "tests/test_archive_page_idx_migration_attacks.py",
+            _TIMESCALE_REQUIRED_MODULES,
+            id="timescale",
+        ),
+    ],
+)
+def test_each_capability_lane_reds_when_any_one_module_stops_contributing(
+    job_name: str,
+    step_name: str,
+    smallest_module: str,
+    expected_modules: tuple[str, ...],
+    tmp_path: Path,
+) -> None:
+    """Pytest's no-tests exit must belong to every required module, not their sum."""
+    step = next(step for step in _steps(_ci_job(job_name)) if step.get("name") == step_name)
+    script = str(step.get("run", ""))
+    assert re.findall(r"tests/[A-Za-z0-9_]+\.py", script) == list(expected_modules)
+    assert smallest_module in expected_modules
+    log = tmp_path / f"{job_name}-uv-calls.txt"
+    uv_double = """
+uv() {
+  printf '%s\\n' "$*" >> "${UV_CALL_LOG}"
+  case "$*" in
+    *"${UV_FAIL_ON}"*) return "${UV_FAIL_RC:-5}" ;;
+  esac
+  return 0
+}
+"""
+    env = {
+        **os.environ,
+        "UV_CALL_LOG": str(log),
+        "UV_FAIL_ON": "module-that-does-not-exist.py",
+        "UV_FAIL_RC": "5",
+    }
+    proc = subprocess.run(  # noqa: S603  # Why: execute the checked-in lane shell against a fixed uv double.
+        ["bash", "-c", uv_double + script],  # noqa: S607  # Why: the workflow runs this script with bash on PATH.
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env=env,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == len(expected_modules), calls
+    assert [re.findall(r"tests/[A-Za-z0-9_]+\.py", call) for call in calls] == [
+        [module] for module in expected_modules
+    ]
+    assert all("--fail-on-skip" in call for call in calls), (
+        f"{job_name} must pass --fail-on-skip to every required module so an all-skipped "
+        f"module fails closed instead of exiting 0: {calls}"
+    )
+
+    for fail_rc in ("5", "1"):
+        env["UV_FAIL_ON"] = smallest_module
+        env["UV_FAIL_RC"] = fail_rc
+        proc = subprocess.run(  # noqa: S603  # Why: same fixed shell double, modelling no-tests (5) and fail-on-skip (1).
+            ["bash", "-c", uv_double + script],  # noqa: S607  # Why: the workflow runs this script with bash on PATH.
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+            env=env,
+        )
+        assert proc.returncode != 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("files", "extra_args", "expected_rc"),
+    [
+        pytest.param(
+            {"test_ok.py": "def test_ok():\n    assert True\n"},
+            ("--fail-on-skip",),
+            0,
+            id="pass",
+        ),
+        pytest.param(
+            {
+                "test_s.py": (
+                    "import pytest\n@pytest.mark.skip(reason='gated')\ndef test_s():\n    pass\n"
+                )
+            },
+            ("--fail-on-skip",),
+            1,
+            id="marked-skip-fails-closed",
+        ),
+        pytest.param(
+            {
+                "test_s.py": (
+                    "import pytest\n@pytest.mark.skip(reason='gated')\ndef test_s():\n    pass\n"
+                )
+            },
+            (),
+            0,
+            id="marked-skip-allowed-without-flag",
+        ),
+        pytest.param(
+            {
+                "test_rt.py": (
+                    "import pytest\ndef test_runtime_skip():\n    pytest.skip('missing env')\n"
+                )
+            },
+            ("--fail-on-skip",),
+            1,
+            id="runtime-skip-fails-closed",
+        ),
+        pytest.param(
+            {
+                "test_ok.py": "def test_ok():\n    assert True\n",
+                "test_mod_skip.py": (
+                    "import pytest\npytest.skip('missing dep', allow_module_level=True)\n"
+                    "def test_never():\n    assert True\n"
+                ),
+            },
+            ("--fail-on-skip",),
+            1,
+            id="module-level-skip-fails-closed",
+        ),
+        pytest.param(
+            {
+                "test_x.py": (
+                    "import pytest\n"
+                    "@pytest.mark.xfail(reason='known')\ndef test_x():\n    assert False\n"
+                )
+            },
+            ("--fail-on-skip",),
+            0,
+            id="xfail-is-not-a-skip",
+        ),
+        pytest.param(
+            {
+                "test_ok.py": "def test_ok():\n    assert True\n",
+                "test_s.py": (
+                    "import pytest\n@pytest.mark.skip(reason='gated')\ndef test_s():\n    pass\n"
+                ),
+            },
+            ("-n", "2", "--fail-on-skip"),
+            1,
+            id="xdist-worker-skip-fails-closed",
+        ),
+        pytest.param(
+            {"test_ok.py": "def test_ok():\n    assert True\n"},
+            ("-n", "2", "--fail-on-skip"),
+            0,
+            id="xdist-pass-remains-green",
+        ),
+        pytest.param(
+            {
+                "test_ok.py": "def test_ok():\n    assert True\n",
+                "test_mod_skip.py": (
+                    "import pytest\npytest.skip('missing dep', allow_module_level=True)\n"
+                    "def test_never():\n    assert True\n"
+                ),
+            },
+            ("-n", "2", "--fail-on-skip"),
+            1,
+            id="xdist-module-skip-fails-closed",
+        ),
+    ],
+)
+def test_fail_on_skip_plugin_refuses_skipped_tests_and_modules(
+    files: dict[str, str],
+    extra_args: tuple[str, ...],
+    expected_rc: int,
+    tmp_path: Path,
+) -> None:
+    """The root conftest --fail-on-skip flag fails closed on any skip without log parsing."""
+    paths: list[str] = []
+    for name, source in files.items():
+        test_file = tmp_path / name
+        test_file.write_text(source, encoding="utf-8")
+        paths.append(str(test_file))
+    env = {**os.environ, "PYTHONPATH": str(_REPO_ROOT)}
+    proc = subprocess.run(  # noqa: S603  # Why: run pytest with the repo's root conftest plugin against temp test files.
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "conftest",
+            "--no-header",
+            "-q",
+            *extra_args,
+            *paths,
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+
+
+def test_adversarial_probes_panel_benchmark_and_scenario_grounds_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Adversarial probes, panel latency benchmark, and scenario grounds cannot lose
+    coverage silently via a shrinking wildcard glob or skipped tests."""
+    # 1. Adversarial probes: explicit module list matching every tests/probes_*.py file,
+    #    per-module --fail-on-skip invocation, and clean pg_ctl stop even on failure.
+    probe_step = next(
+        step for step in _steps(_ci_job("test")) if "ATTACK4_PG_DATA" in str(step.get("run", ""))
+    )
+    probe_script = str(probe_step.get("run", ""))
+    assert "tests/probes_*.py" not in probe_script, (
+        "Run the adversarial probes must enumerate probe modules explicitly instead of "
+        "using a wildcard glob that can silently shrink"
+    )
+    expected_probes = list(_ADVERSARIAL_REQUIRED_MODULES)
+    disk_probes = sorted(
+        f"tests/{path.name}" for path in (_REPO_ROOT / "tests").glob("probes_*.py")
+    )
+    assert disk_probes == expected_probes, (
+        f"adversarial probe corpus drifted from the required manifest: "
+        f"disk={disk_probes} required={expected_probes}"
+    )
+    listed_probes = re.findall(r"tests/probes_[A-Za-z0-9_]+\.py", probe_script)
+    assert listed_probes == expected_probes, (
+        f"adversarial probe list drifted from the required manifest: "
+        f"ci={listed_probes} required={expected_probes}"
+    )
+
+    # Run only the loop + teardown tail of the probe script against bash doubles.
+    loop_start = probe_script.index("modules=(")
+    loop_script = "pgroot=/tmp/fake-pg\n" + probe_script[loop_start:]
+    empty_loop_script = re.sub(
+        r"modules=\(\n(?:.*\n)*?\)",
+        "modules=()",
+        loop_script,
+        count=1,
+    )
+    assert empty_loop_script != loop_script
+    uv_log = tmp_path / "probes-uv.txt"
+    pg_log = tmp_path / "probes-pg.txt"
+    doubles = """
+uv() {
+  printf '%s\\n' "$*" >> "${UV_CALL_LOG}"
+  case "$*" in
+    *"${UV_FAIL_ON}"*) return "${UV_FAIL_RC:-1}" ;;
+  esac
+  return 0
+}
+pg_ctl() {
+  printf '%s\\n' "$*" >> "${PG_CALL_LOG}"
+  return 0
+}
+"""
+    env = {
+        **os.environ,
+        "UV_CALL_LOG": str(uv_log),
+        "PG_CALL_LOG": str(pg_log),
+        "UV_FAIL_ON": "no-such-probe.py",
+        "UV_FAIL_RC": "1",
+    }
+    ok_proc = subprocess.run(  # noqa: S603  # Why: fixed shell doubles over the checked-in loop.
+        ["bash", "-c", "set -euo pipefail\n" + doubles + loop_script],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env=env,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
+    probe_calls = uv_log.read_text(encoding="utf-8").splitlines()
+    assert len(probe_calls) == len(expected_probes), probe_calls
+    assert all("--fail-on-skip" in call for call in probe_calls), probe_calls
+    assert all("not load_sensitive" in call for call in probe_calls), probe_calls
+    assert "stop -m fast" in pg_log.read_text(encoding="utf-8")
+
+    pg_log.unlink()
+    empty_proc = subprocess.run(  # noqa: S603  # Why: prove an emptied evidence list cannot exit green.
+        ["bash", "-c", "set -euo pipefail\n" + doubles + empty_loop_script],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env=env,
+    )
+    assert empty_proc.returncode != 0, empty_proc.stdout + empty_proc.stderr
+    assert "stop -m fast" in pg_log.read_text(encoding="utf-8")
+
+    for fail_rc in ("1", "5"):
+        pg_log.unlink()
+        env["UV_FAIL_ON"] = expected_probes[-1]
+        env["UV_FAIL_RC"] = fail_rc
+        fail_proc = subprocess.run(  # noqa: S603  # Why: verify non-zero exit + pg_ctl teardown.
+            ["bash", "-c", "set -euo pipefail\n" + doubles + loop_script],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+            env=env,
+        )
+        assert fail_proc.returncode == int(fail_rc), fail_proc.stdout + fail_proc.stderr
+        assert "stop -m fast" in pg_log.read_text(encoding="utf-8")
+
+    # 2. Panel latency benchmark: exact node ID with --system-e2e and --fail-on-skip.
+    panel_step = next(
+        step
+        for step in _steps(_ci_job("load-sensitive"))
+        if step.get("name") == "Run the panel latency benchmark"
+    )
+    panel_run = str(panel_step.get("run", ""))
+    assert (
+        "tests/probes_admin_actions_under_fire.py::"
+        "test_the_panel_and_page_latency_on_a_200_child_map"
+    ) in panel_run
+    assert "--system-e2e" in panel_run
+    assert "--fail-on-skip" in panel_run
+
+    # 3. Scenario grounds: every test_* node in tests/test_scenario_grounds.py is
+    #    named explicitly and run with --fail-on-skip and TASKQ_SCENARIO_GROUNDS=1.
+    scenario_job = _ci_job("scenario-grounds")
+    scenario_env = cast(_YamlMap, scenario_job.get("env") or {})
+    assert scenario_env.get("TASKQ_SCENARIO_GROUNDS") == "1"
+    scenario_step = next(
+        step for step in _steps(scenario_job) if step.get("name") == "Run the scenario grounds"
+    )
+    scenario_run = str(scenario_step.get("run", ""))
+    scenario_ast = ast.parse(
+        (_REPO_ROOT / "tests" / "test_scenario_grounds.py").read_text(encoding="utf-8")
+    )
+    disk_nodes = [
+        f"tests/test_scenario_grounds.py::{node.name}"
+        for node in scenario_ast.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test_")
+    ]
+    expected_nodes = list(_SCENARIO_REQUIRED_NODES)
+    assert disk_nodes == expected_nodes, (
+        f"scenario-grounds corpus drifted from the required manifest: "
+        f"disk={disk_nodes} required={expected_nodes}"
+    )
+    listed_nodes = re.findall(r"tests/test_scenario_grounds\.py::test_[A-Za-z0-9_]+", scenario_run)
+    assert listed_nodes == expected_nodes, (
+        f"scenario-grounds node list drifted from the required manifest: "
+        f"ci={listed_nodes} required={expected_nodes}"
+    )
+    assert "--fail-on-skip" in scenario_run
 
 
 def test_the_full_suite_runs_enterprise_tls_on_the_floating_pg18() -> None:
@@ -1827,6 +2257,15 @@ def _verify_ci_green_step() -> _YamlMap:
     )
 
 
+def test_the_release_gate_window_outlasts_the_ci_run_it_waits_for() -> None:
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    job = _jobs(publish)["verify-ci-green"]
+    env = cast(_YamlMap, _verify_ci_green_step().get("env") or {})
+
+    assert env.get("CI_GREEN_POLL_SECONDS") == "5400"
+    assert job.get("timeout-minutes") == 100
+
+
 def test_the_release_gate_reads_its_permissions_and_fails_closed_by_construction() -> None:
     """The gate's shape: the APIs it reads, and the workflow it reads them for.
 
@@ -1859,6 +2298,9 @@ def test_the_release_gate_reads_its_permissions_and_fails_closed_by_construction
     ("mode", "expected_returncode"),
     [
         pytest.param("green", 0, id="green-run-publishes"),
+        pytest.param("poll-then-green", 0, id="in-progress-run-waits-then-publishes"),
+        pytest.param("paged-green", 0, id="older-green-run-survives-pagination"),
+        pytest.param("red-then-poll-green", 0, id="rerun-waits-for-active-evidence"),
         pytest.param(
             "green-then-cancelled",
             0,
@@ -1944,6 +2386,9 @@ gh() {
         pull-request-green) printf '%s' "${GH_PR_GREEN_RUNS}" ;;
         green-then-cancelled) printf '%s' "${GH_GREEN_THEN_CANCELLED_RUNS}" ;;
         build-red|build-missing|jobs-api-error|green) printf '%s' "${GH_GREEN_RUNS}" ;;
+        paged-green) printf '%s' "${GH_PAGED_RUNS}" ;;
+        red-then-poll-green)
+          if [ -f "${GH_COUNTER}" ]; then printf '%s' "${GH_RED_THEN_GREEN_RUNS}"; else : > "${GH_COUNTER}"; printf '%s' "${GH_RED_THEN_RUNNING_RUNS}"; fi ;;
         stuck) printf '%s' "${GH_STUCK_RUNS}" ;;
         poll-then-green)
           if [ -f "${GH_COUNTER}" ]; then printf '%s' "${GH_GREEN_RUNS}"; else : > "${GH_COUNTER}"; printf '%s' "${GH_STUCK_RUNS}"; fi ;;
@@ -1994,6 +2439,53 @@ gh() {
         # default actions/checkout tests the ephemeral merge commit instead.
         "GH_PR_GREEN_RUNS": _run("completed", "success", event="pull_request"),
         "GH_STUCK_RUNS": _run("in_progress", "none"),
+        # gh --paginate emits one JSON document per page. The first page has
+        # no evidence for this SHA; the green run is reachable on the next.
+        "GH_PAGED_RUNS": empty + "\n" + _run("completed", "success"),
+        "GH_RED_THEN_RUNNING_RUNS": json.dumps(
+            {
+                "workflow_runs": [
+                    {
+                        "id": 77,
+                        "head_sha": sha,
+                        "event": "push",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "created_at": "2026-01-01T00:00:00Z",
+                    },
+                    {
+                        "id": 78,
+                        "head_sha": sha,
+                        "event": "push",
+                        "status": "in_progress",
+                        "conclusion": "none",
+                        "created_at": "2026-01-02T00:00:00Z",
+                    },
+                ]
+            }
+        ),
+        "GH_RED_THEN_GREEN_RUNS": json.dumps(
+            {
+                "workflow_runs": [
+                    {
+                        "id": 77,
+                        "head_sha": sha,
+                        "event": "push",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "created_at": "2026-01-01T00:00:00Z",
+                    },
+                    {
+                        "id": 78,
+                        "head_sha": sha,
+                        "event": "push",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "created_at": "2026-01-02T00:00:00Z",
+                    },
+                ]
+            }
+        ),
         "GH_JOBS_JSON": json.dumps(
             {
                 "jobs": []
@@ -2037,7 +2529,8 @@ gh() {
     if expected_returncode == 0:
         assert "refusing to publish" not in proc.stdout
         calls = (tmp_path / "gh-calls.txt").read_text(encoding="utf-8")
-        assert "actions/runs/77/jobs?filter=latest&per_page=100" in calls
+        expected_run_id = 78 if mode == "red-then-poll-green" else 77
+        assert f"actions/runs/{expected_run_id}/jobs?filter=latest&per_page=100" in calls
         assert "api --paginate repos/owner/repo/actions/workflows/ci.yaml/runs" in calls
     else:
         assert "::error::" in proc.stdout, proc.stdout
