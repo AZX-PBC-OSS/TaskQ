@@ -146,27 +146,12 @@ class DeadlockRetriesExhaustedError(RuntimeError):
 
 
 class ConcurrentLedgerFenceError(RuntimeError):
-    """A cancelled terminal's exact-claim ledger write lost to a peer fence.
-
-    Raised when the ledger row the terminal write targeted is already
-    ``fenced`` by a concurrent recovery pass: the newer instant is not this
-    claim's record, so the transaction rolls back and the next recovery pass
-    adopts the fenced row and settles it. A racing pass is ordinary and
-    recoverable, which is exactly why the recovery owner catches this class
-    per candidate instead of letting the rollback abort its whole batch.
-
-    Deliberately a plain ``RuntimeError`` and **not** a
-    :class:`~taskq.workflows.api._runner_errors.WorkflowRunError`: the
-    execution door translates that family into the deterministic
-    ``WorkflowBodyUnresolvableError`` (parking the row), which would mislabel
-    a transient race that the next pass repairs as an unresolvable run.
-    """
+    """A cancelled terminal's exact-claim ledger write lost to a peer fence."""
 
 
-def render_workflow_sql(schema: str) -> WorkflowSql:
-    """The statement bundle for one validated schema (the engine's SQL
-    entry — every statement is a named constant, never an inline f-string)."""
-    return WorkflowSql.build(schema)
+def render_workflow_sql(schema: str, *, prefer_sql: bool = False) -> WorkflowSql:
+    """Return the statement bundle for *schema* and pool topology."""
+    return WorkflowSql.build(schema, prefer_sql=prefer_sql)
 
 
 # ── Enqueue: the workflow-node insert ───────────────────────────────────
@@ -384,16 +369,22 @@ async def _run_tx1(
         # Cancel takes the canonical root lock before its node cascade. Taking
         # the same root lock here arbitrates its commit against every fork and
         # terminal-effect decision without holding the lock across body code.
+        # The child's durable-effect stamp rides as a scalar subquery in the
+        # SAME round trip: it is a different row (the node, `job_id`) from the
+        # locked root (`flow_id`), and folding it onto the root read would
+        # answer about the wrong row — while a second SELECT would pay a
+        # second round trip on every terminal write. FOR UPDATE stays on the
+        # root only.
         root = await conn.fetchrow(
-            f"SELECT status, run_epoch, metadata->>'workflow' AS workflow_name "
+            f"SELECT status, run_epoch, metadata->>'workflow' AS workflow_name, "
+            f"(SELECT j.metadata ? 'wf_after_terminal_effect' "
+            f"FROM {wsql.schema}.jobs j WHERE j.id = $2) AS durable_effect "
             f"FROM {wsql.schema}.jobs WHERE id = $1 FOR UPDATE",
             flow_id,
-        )
-        durable_effect = await conn.fetchval(
-            f"SELECT metadata ? 'wf_after_terminal_effect' FROM {wsql.schema}.jobs WHERE id = $1",
             job_id,
         )
         orig_outcome = outcome
+        durable_effect = root["durable_effect"] if root is not None else None
         if (
             root is not None
             and root["status"] == "cancelled"
@@ -754,6 +745,21 @@ async def _resolve_failed_parent(
         CANCEL_ORIGIN_PEER_FAILURE,
         _jsonb(peer_record),
     )
+    # THE POST-WIN FENCE (its own statement, its own snapshot — the same law
+    # the gated root failure below obeys): the cascade's RETURNING names the
+    # epoch it locked, but a claim committed while it waited for that lock is
+    # invisible to the cascade's own ledger read, so the cascade cannot fence
+    # it. This statement's snapshot follows the cascade's write, so it sees
+    # every claim that committed before the win and fences the peers' current
+    # claims. ONE statement for the whole peer set (ids, never a loop).
+    if cascade_row is not None:
+        cancelled_ids = list(cascade_row.get("cancelled_ids") or ())
+        if cancelled_ids:
+            await conn.execute(
+                wsql.fence_cancelled_claims,
+                cancelled_ids,
+                CANCEL_ORIGIN_PEER_FAILURE,
+            )
     # THE UNRESOLVED-LIVE GATE (N1 — the maintenance seat's own law, applied
     # at the cascade seat too): `flow_failed` inside the statement fails the
     # root ONLY when NO unresolved live node remains (a promoted pending

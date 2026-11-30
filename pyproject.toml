@@ -18,17 +18,9 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
 ]
 dependencies = [
-    # Cap <0.32 until TaskQ adopts asyncpg 0.32's breaking pool/copy changes:
-    # - #1323 changed min_size from an initial-connection count into a
-    #   maintained floor that retains idle connections past
-    #   max_inactive_connection_lifetime (breaking credential rotation /
-    #   idle-connection expiry) and spawns background replacement tasks.
-    # - #1360 enabled statement caching on copy_records_to_table()
-    #   introspection, raising ProtocolViolationError across DDL migrations
-    #   that alter columns between copies.
-    "asyncpg>=0.31.0,<0.32",
+    "asyncpg>=0.32.0",
     "croniter>=6.2.4",
-    "dotenvmodel>=1.1.0,<2",
+    "dotenvmodel>=1.1.0",
     # 1.30.0 is the real floor for TaskQ's import surface, not a
     # latest-at-the-time-of-writing pin. Most of what src/taskq uses is
     # long-stable (trace.Span/SpanKind/StatusCode/Tracer, metrics.
@@ -45,8 +37,8 @@ dependencies = [
     # Insights export mutually unresolvable.
     "opentelemetry-api>=1.30.0",
     "orjson>=3.11.9",
-    "pydantic>=2.13.4,<3",
-    "structlog>=26.1.0,<27",
+    "pydantic>=2.13.4",
+    "structlog>=26.1.0",
     # Rust-backed escape-parity byte scan for the NUL guard on the jsonb
     # write path (src/taskq/_json.py imports tors.contains_unescaped
     # directly). First-party: published by the same org (AZX PBC) as
@@ -62,9 +54,9 @@ dependencies = [
     # operator's index; contributors testing against the local tors
     # checkout install it from the source tree instead
     # (`uv pip install ../tors`) — do NOT point this requirement at a path.
-    "tors>=0.15.0",
-    "typer>=0.27.0,<1",
-    "uuid-utils>=1.0.0,<2",
+    "tors>=0.18.0",
+    "typer>=0.27.0",
+    "uuid-utils>=1.0.0",
 ]
 
 [project.scripts]
@@ -89,10 +81,10 @@ Changelog = "https://github.com/AZX-PBC-OSS/TaskQ/blob/main/CHANGELOG.md"
 # not defined in the `optional-dependencies` table".
 flows = []
 redis = [
-    "redis>=8.0.1,<9",
+    "redis>=8.0.1",
 ]
 fastapi = [
-    "fastapi>=0.140.0,<1",
+    "fastapi>=0.140.0",
     "humanize>=4.16.0",
     "jinja2>=3.1.6",
     # Form parsing (starlette's request.form()) needs python-multipart at
@@ -103,7 +95,7 @@ fastapi = [
     "python-multipart>=0.0.32",
     "sse-starlette>=3.4.6",
     "starlette>=1.3.1",
-    "uvicorn>=0.51.0,<1",
+    "uvicorn>=0.51.0",
 ]
 reload = [
     "watchfiles>=1.2.0",
@@ -130,14 +122,14 @@ otel = [
     # do not raise these without re-checking that constraint.
     "opentelemetry-sdk>=1.43.0",
     "opentelemetry-exporter-otlp>=1.43.0",
-    "opentelemetry-instrumentation>=0.64b0,<1",
+    "opentelemetry-instrumentation>=0.64b0",
 ]
 prometheus = [
     # >=0.63b0 guarantees PrometheusMetricReader's public `registry=` kwarg;
     # earlier releases hard-coded the global
     # REGISTRY, which is not safe for isolated metric scrapes.
-    "opentelemetry-exporter-prometheus>=0.63b0,<1",
-    "prometheus-client>=0.26.0,<1",
+    "opentelemetry-exporter-prometheus>=0.63b0",
+    "prometheus-client>=0.26.0",
 ]
 oidc = [
     # OAuth2/OIDC client, discovery, and JWT/JWKS validation. Vendor-neutral —
@@ -153,7 +145,7 @@ oidc = [
     # src/taskq imports httpx. (The dev group keeps httpx for tests.)
     "httpx2>=2.9.1",
     # Signed session cookies (shared with the SAML backend via _session.py).
-    "itsdangerous>=2.2.0,<3",
+    "itsdangerous>=2.2.0",
 ]
 saml = [
     # OneLogin SP toolkit; xmlsec ships self-contained wheels on common platforms
@@ -161,38 +153,36 @@ saml = [
     # See docs/guides/sso.md for platform-specific notes.
     "python3-saml>=1.16.0",
     # Shared signed session cookies via _session.py.
-    "itsdangerous>=2.2.0,<3",
+    "itsdangerous>=2.2.0",
 ]
 aad = [
     # Microsoft Entra ID (AAD) managed-identity authentication for Azure
     # Database for PostgreSQL and Azure Cache for Redis. Used by the
     # credential providers in taskq.aad; see docs/guides/managed-identities.md.
-    "azure-identity>=1.25.3,<2",
+    "azure-identity>=1.25.3",
     # Async transport for azure.identity.aio credentials — azure-identity
     # treats aiohttp as a soft dependency, but constructing any async
     # credential (e.g. aio.DefaultAzureCredential) raises ImportError
     # without it.
-    "aiohttp>=3.14.3,<4",
+    "aiohttp>=3.14.3",
 ]
 aws = [
     # AWS IAM database authentication for Amazon RDS Postgres. Used by the
     # credential providers in taskq.aws; see docs/guides/managed-identities.md.
-    "boto3>=1.43.56,<2",
+    "boto3>=1.43.56",
 ]
 vault = [
     # HashiCorp Vault database secrets engine dynamic credentials. Used by
     # the credential providers in taskq.vault; see docs/guides/managed-identities.md.
-    "hvac>=2.4.0,<3",
+    "hvac>=2.4.0",
 ]
 [tool.uv]
-# Pin the uv toolchain to the validated 0.13.x line: setup-uv reads
-# required-version from pyproject and installs the highest match in CI.
-# A range (not ==) so contributors on any 0.13.x patch can run uv locally —
-# an exact pin hard-fails every local uv command on any other version —
-# while <0.14 keeps CI and local on the same validated minor line.
-# Trade-off vs. an exact pin: setup-uv must consult the versions manifest to
-# resolve the range (the fetch an exact pin skips); accepted per review.
-required-version = ">=0.13.0,<0.14"
+# The uv toolchain floor: setup-uv reads required-version from pyproject and
+# installs a matching release in CI. A lower bound (not ==) so contributors on
+# any newer uv can work locally — an exact pin hard-fails every local uv
+# command on any other version. Reproducibility comes from uv.lock + --locked
+# (pyproject.toml and uv.lock must agree), not from capping the tool.
+required-version = ">=0.13.0"
 # Supply-chain hardening: never resolve to distributions published within the
 # last 24 hours, giving time for malicious releases to be detected and yanked.
 exclude-newer = "24 hours"
@@ -277,9 +267,12 @@ ignore = [
     "E501",  # long lines (formatter handles)
 ]
 
-# UUIDv7-only invariant (TID251). Every UUID TaskQ persists — job, worker,
-# batch, actor, schedule and event ids — is minted by `new_uuid()` /
+# UUIDv7-only invariant (TID251). Application-minted UUIDs — job, worker,
+# batch, actor, schedule and event ids — go through `new_uuid()` /
 # `new_job_id()` in `src/taskq/_ids.py`, which wraps `uuid_utils.uuid7()`.
+# Server-internal rows may instead use the migrated PostgreSQL 18
+# `DEFAULT uuidv7()` (notably the sweep's `wf_join_fire` row); explicit ids
+# remain authoritative wherever the application must know them before commit.
 # UUIDv7 (RFC 9562 §5.7) puts a 48-bit big-endian Unix-millisecond timestamp
 # in the leading bits, so ids are time-ordered: inserts land at the right-hand
 # edge of the primary-key B-tree instead of scattering random pages across the
@@ -863,6 +856,10 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "module"
 asyncio_default_test_loop_scope = "module"
+# Dump every thread's stack this long before pytest-timeout kills a stalled
+# test: pytest-timeout's own dump skips the current thread, so a hang on the
+# main thread otherwise fails with no frame naming what it blocked on.
+faulthandler_timeout = 250
 addopts = [
     "-ra",
     "--strict-markers",
@@ -1018,7 +1015,7 @@ exclude_lines = [
 [dependency-groups]
 dev = [
     "anyio>=4.14.2",
-    "asyncpg-stubs>=0.31.3,<0.32",
+    "asyncpg-stubs>=0.32.0",
     "authlib>=1.7.2",
     "fakeredis>=2.37.0",
     "filelock>=3.32.4",
@@ -1057,7 +1054,7 @@ dev = [
     "python-multipart>=0.0.32",
     "pyyaml>=6.0.3",
     "respx>=0.23.1",
-    "ruff>=0.16.5,<0.17",
+    "ruff>=0.16.5",
     "testcontainers[postgres,redis]>=4.14.2",
 ]
 # The negative type-probe corpus's checkers, pinned EXACTLY: the probes'

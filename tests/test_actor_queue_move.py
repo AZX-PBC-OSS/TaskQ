@@ -109,6 +109,16 @@ class _FakeConn:
         self._select_rows = list(rows)
 
     async def fetch(self, query: str, *params: Any) -> list[_FakeRecord]:
+        if query.lstrip().startswith("INSERT"):
+            # The upsert, whose RETURNING reports one row per registered
+            # actor. Recorded in ``execute_calls`` - "the upsert statements
+            # this boot ran" - and classified against the rows this double
+            # was told already exist, as the real ``OLD.actor IS NULL`` is.
+            self.execute_calls.append((query, list(params)))
+            known = {row["actor"] for row in self._select_rows}
+            return [
+                _FakeRecord({"created": actor not in known, "actor": actor}) for actor in params[0]
+            ]
         return list(self._select_rows)
 
     async def execute(self, query: str, *params: Any) -> str:
@@ -749,7 +759,7 @@ def _patch_move(
 ) -> None:
     """Fake the move at the taskq.cli boundary, the diff tests' pattern."""
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         class _FakeConn:
             async def close(self) -> None: ...
 

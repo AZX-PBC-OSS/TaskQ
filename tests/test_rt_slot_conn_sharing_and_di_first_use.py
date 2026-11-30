@@ -932,11 +932,11 @@ async def test_heartbeat_and_notify_survive_transactional_role_exhaustion(
 
             # Exhaust every transactional role: both PG role pools plus
             # the per-slot transaction pool, every connection they have.
-            held: list[Any] = []
+            held: list[tuple[Any, Any]] = []
             try:
                 for pool in (deps.dispatcher_pool, deps.worker_pool, deps.slot_pool):
                     for _ in range(pool.get_max_size()):
-                        held.append(await pool.acquire())
+                        held.append((pool, await pool.acquire()))
 
                 shutdown = asyncio.Event()
                 hb_task = asyncio.create_task(heartbeat_loop(deps, _WORKER_ID, shutdown))
@@ -978,9 +978,14 @@ async def test_heartbeat_and_notify_survive_transactional_role_exhaustion(
                     with contextlib.suppress(BaseException):
                         await asyncio.wait_for(hb_task, timeout=5.0)
             finally:
-                for conn in held:
+                # Release, never close: a closed checked-out connection leaves
+                # its holder disconnected, and on a ``min_size=1`` static-DSN
+                # pool that spawns asyncpg's ``Pool._maintain_min_size``
+                # replacement task at test exit (the suite's loop guard fails
+                # the test for exactly that).
+                for pool, conn in held:
                     with contextlib.suppress(Exception):
-                        await conn.close()
+                        await pool.release(conn)
     finally:
         await loop_conn.close()
 

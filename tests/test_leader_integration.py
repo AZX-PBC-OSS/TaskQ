@@ -1096,6 +1096,20 @@ def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRec
     return [record for record in caplog.records if event in record.getMessage()]
 
 
+def _structured_events(caplog: pytest.LogCaptureFixture, event: str) -> list[dict[str, object]]:
+    """The structured fields of every logged *event*.
+
+    The stdlib bridge carries the structlog event dict as the record's own
+    ``msg`` (the JSON line is rendered from it on the way out), so a
+    field's value is readable without re-parsing the rendered text.
+    """
+    return [
+        record.msg  # pyright: ignore[reportUnknownMemberType]  # Why: LogRecord.msg is typed `object`; the isinstance narrow below is the runtime guarantee it is structlog's event dict.
+        for record in caplog.records
+        if isinstance(record.msg, dict) and record.msg.get("event") == event
+    ]
+
+
 def _route_logs_to_stdlib() -> None:
     """Bind structlog to the stdlib logging stream ``caplog`` observes.
 
@@ -1598,6 +1612,11 @@ class _HungElectConn:
             await asyncio.Future()  # never settles; released by task cancel
         return None
 
+    async def fetchrow(self, sql: str, *args: object) -> object:
+        if "maintenance_leader" in sql:
+            await asyncio.Future()  # never settles; released by task cancel
+        return None
+
     async def execute(self, sql: str, *args: object) -> str:
         return "DELETE 0"  # the teardown resign: bounded and inert here
 
@@ -1674,6 +1693,10 @@ async def test_leader_steps_down_on_its_own_clock_before_the_server_side_expiry(
             assert not deps.is_leader.is_set()
             assert deps.leader_term is None
             assert not deps.leading()
+            assert _events(caplog, "election-attempt-failed") == [], (
+                "the post-demotion elect must be parked in the hang double, "
+                "not failing on its driver surface"
+            )
 
             # The ordering the trust window exists for: the demotion is
             # already latched while the server still holds the lease live.
@@ -1769,6 +1792,67 @@ async def test_leader_whose_row_was_taken_over_steps_down_on_the_next_renewal(
             task.cancel()
             with suppress(asyncio.CancelledError, ExceptionGroup):
                 await task
+    finally:
+        await stack.aclose()
+
+
+# ── What the election line reports about the handover ────────────
+
+
+@pytest.mark.asyncio
+async def test_leader_elected_line_names_the_takeover_it_performed(
+    pg_dsn: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The ``leader-elected`` line says how the row changed hands: a pod
+    taking over a lapsed predecessor's row logs ``took_over`` and names the
+    deposed holder, from the elect statement's own ``OLD.worker_id``.
+
+    A row whose holder stopped renewing is exactly how a crash failover
+    reaches this pod (the elect's lapse predicate is what admits it), and
+    the operator reading the line needs to know leadership CHANGED hands
+    and from whom - not merely that this pod is leading.
+    """
+    schema, stack, deps, backend, worker_id = await _open_single(
+        pg_dsn, f"test_leader_{new_base62()}"
+    )
+    try:
+        # The predecessor's row, still present and lapsed: production's
+        # crash-failover state (its worker row too, for the FK).
+        predecessor = new_uuid()
+        async with deps.dispatcher_pool.acquire() as conn:
+            await create_worker(conn, schema, predecessor)
+            await conn.execute(
+                f'INSERT INTO "{schema}".maintenance_leader '
+                "(singleton, worker_id, elected_at, last_seen_at, expires_at) "
+                "VALUES (true, $1, clock_timestamp() - interval '1 hour', "
+                "clock_timestamp() - interval '1 hour', "
+                "clock_timestamp() - interval '1 second')",
+                predecessor,
+            )
+
+        leader = MaintenanceLeader(deps, worker_id, backend, clock=SystemClock())
+        shutdown = asyncio.Event()
+        _route_logs_to_stdlib()
+        task = asyncio.create_task(leader._election_loop(shutdown))
+        try:
+            with caplog.at_level(logging.DEBUG):
+                await asyncio.wait_for(deps.is_leader.wait(), timeout=5 * _HEARTBEAT_INTERVAL + 3)
+        finally:
+            shutdown.set()
+            with suppress(asyncio.CancelledError, ExceptionGroup):
+                await asyncio.wait_for(task, timeout=5.0)
+
+        elected = _structured_events(caplog, "leader-elected")
+        assert len(elected) == 1, f"expected one election line, got {elected!r}"
+        assert elected[0]["worker_id"] == str(worker_id)
+        assert elected[0]["transition"] == "took_over", (
+            "taking over a lapsed predecessor's row must be reported as a "
+            f"takeover, not a fresh election: {elected[0]!r}"
+        )
+        assert elected[0]["previous_worker_id"] == str(predecessor), (
+            "the takeover line must name the holder it displaced, the one "
+            f"fact an operator needs after a crash failover: {elected[0]!r}"
+        )
     finally:
         await stack.aclose()
 

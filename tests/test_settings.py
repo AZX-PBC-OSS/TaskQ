@@ -439,6 +439,7 @@ def test_statement_cache_round_trip_to_pool_kwargs() -> None:
     assert statement_cache_kwargs(s) == {
         "statement_cache_size": 768,
         "max_cached_statement_lifetime": 5400,
+        "max_cacheable_statement_size": 131072,
     }
 
 
@@ -487,6 +488,7 @@ def test_pg_is_pooled_forces_statement_cache_off_over_operator_tuning() -> None:
     assert statement_cache_kwargs(s) == {
         "statement_cache_size": 0,
         "max_cached_statement_lifetime": 0,
+        "max_cacheable_statement_size": 131072,
     }
 
 
@@ -503,6 +505,7 @@ def test_pg_is_pooled_false_keeps_statement_cache_tuning() -> None:
     assert statement_cache_kwargs(s) == {
         "statement_cache_size": 256,
         "max_cached_statement_lifetime": 900,
+        "max_cacheable_statement_size": 131072,
     }
 
 
@@ -2412,3 +2415,231 @@ def test_shutdown_budget_flag_tracks_the_model(
     tighter = _remedy_settings(termination, cancellation + 0.5, cleanup, lock_lease, heartbeat)
     assert tighter.worst_case_shutdown_seconds > s.worst_case_shutdown_seconds
     assert tighter.release_park_budget_bound < s.release_park_budget_bound
+
+
+# ── The empty-env guard runs on BOTH models ────────────────────────────
+#
+# dotenvmodel coerces a present-but-empty value to None and then skips every
+# constraint and validator (None is its "no value" sentinel), so a
+# ``TASKQ_X=""`` on a non-Optional field loads None and the failure surfaces
+# later as a raw TypeError somewhere downstream. ``TaskQSettings.post_load``
+# claimed the guard in its own docstring while only ``WorkerSettings`` had it;
+# these pins hold both models to it.
+
+
+@pytest.mark.parametrize(
+    ("env_var", "field_name"),
+    [
+        ("TASKQ_PG_CONNECT_TIMEOUT", "pg_connect_timeout"),
+        ("TASKQ_STATEMENT_CACHE_SIZE", "statement_cache_size"),
+        ("TASKQ_ADMIN_PORT", "admin_port"),
+    ],
+    ids=["float", "int", "bounded-int"],
+)
+def test_taskq_settings_names_an_empty_value_for_a_non_optional_field(
+    env_var: str, field_name: str
+) -> None:
+    """``TaskQSettings`` refuses ``TASKQ_X=""`` naming the variable."""
+    with pytest.raises(ValidationError, match=rf"{env_var} was set to an empty value") as refusal:
+        TaskQSettings.load_from_dict({env_var: ""})
+
+    assert refusal.value.field_name == field_name
+    assert refusal.value.env_var_name == env_var
+
+
+def test_worker_settings_names_every_empty_value_at_once() -> None:
+    """Several empty values aggregate, one error per variable."""
+    with pytest.raises(MultipleValidationErrors) as refusal:
+        _load(TASKQ_HEARTBEAT_INTERVAL="", TASKQ_DISPATCHER_POOL_SIZE="")
+
+    named = {error.field_name for error in refusal.value.errors}
+    assert named == {"heartbeat_interval", "dispatcher_pool_size"}
+
+
+def test_an_empty_non_optional_value_is_named_before_the_crossfield_arithmetic() -> None:
+    """The guard reports the typo, not ``NoneType + float``.
+
+    Without the guard the same load reaches the lock_lease arithmetic with a
+    ``None`` interval and raises a bare TypeError naming no setting at all.
+    """
+    with pytest.raises(ValidationError, match="TASKQ_HEARTBEAT_INTERVAL was set to an empty value"):
+        _load(TASKQ_HEARTBEAT_INTERVAL="")
+
+
+# ── Cross-field pool topology ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"TASKQ_PG_POOLER_PREPARED_STATEMENTS": "true"},
+        {"TASKQ_POOL_MIN_SIZE": "2", "TASKQ_PG_CREDENTIAL_PROVIDER": "myapp.auth:provider"},
+    ],
+    ids=["pooler-contradiction", "provider-floor"],
+)
+def test_taskq_settings_enforces_the_shared_pool_topology(
+    overrides: dict[str, str],
+) -> None:
+    """The base model cannot bypass the worker's shared refusals."""
+    with pytest.raises(ValidationError):
+        TaskQSettings.load_from_dict(overrides)
+
+
+def test_pooler_prepared_statements_requires_a_declared_pooler() -> None:
+    """The contradiction is refused with the remedy that resolves it."""
+    with pytest.raises(ValidationError, match="TASKQ_PG_IS_POOLED=true") as refusal:
+        _load(TASKQ_PG_POOLER_PREPARED_STATEMENTS="true")
+
+    assert refusal.value.field_name == "pg_pooler_prepared_statements"
+
+
+def test_pooler_prepared_statements_loads_on_a_declared_pooler() -> None:
+    settings = _load(TASKQ_PG_IS_POOLED="true", TASKQ_PG_POOLER_PREPARED_STATEMENTS="true")
+    assert settings.pg_pooler_prepared_statements is True
+
+
+def test_a_pinned_pool_floor_is_refused_on_a_credential_provider() -> None:
+    """A maintained floor cannot rotate onto a fresh credential."""
+    with pytest.raises(ValidationError, match="TASKQ_POOL_MIN_SIZE=2 pins") as refusal:
+        _load(TASKQ_POOL_MIN_SIZE="2", TASKQ_PG_CREDENTIAL_PROVIDER="myapp.auth:make_provider")
+    assert refusal.value.field_name == "pool_min_size"
+
+
+def test_a_zero_pool_floor_is_allowed_on_a_credential_provider() -> None:
+    """0 and 'auto' are the documented provider-safe values."""
+    for raw in ("0", "auto"):
+        settings = _load(
+            TASKQ_POOL_MIN_SIZE=raw, TASKQ_PG_CREDENTIAL_PROVIDER="myapp.auth:make_provider"
+        )
+        assert settings.pool_min_size == raw
+
+
+def test_a_pool_floor_above_a_role_ceiling_is_refused() -> None:
+    """Every ceiling the floor must fit is named, in one load."""
+    with pytest.raises(MultipleValidationErrors) as refusal:
+        _load(TASKQ_POOL_MIN_SIZE="6")
+
+    messages = " ".join(error.error_msg for error in refusal.value.errors)
+    assert "TASKQ_DISPATCHER_POOL_SIZE (4)" in messages
+    assert "TASKQ_HEARTBEAT_POOL_SIZE (4)" in messages
+
+
+def test_a_pool_floor_above_the_derived_worker_ceiling_is_refused() -> None:
+    """The dispatcher/heartbeat checks cannot hide the worker-pool ceiling."""
+    with pytest.raises(ValidationError, match="worker pool ceiling") as refusal:
+        _load(TASKQ_POOL_MIN_SIZE="2", TASKQ_MAX_CONCURRENCY="1")
+
+    assert refusal.value.field_name == "pool_min_size"
+    assert "int(TASKQ_MAX_CONCURRENCY * 1.5)" in refusal.value.error_msg
+
+
+def test_a_pool_floor_within_every_ceiling_loads() -> None:
+    settings = _load(TASKQ_POOL_MIN_SIZE="4")
+    assert settings.pool_min_size == "4"
+
+
+# ── Field validators that were missing ────────────────────────────────
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf"])
+def test_reload_interval_refuses_a_non_finite_value(raw: str) -> None:
+    # ``-inf`` is already rejected by ``gt=0``; the hook exists for the two
+    # values every ordered comparison lets through (``nan > 0`` is False but
+    # ``nan`` is not a comparison failure the constraint reports, and ``inf``
+    # satisfies ``> 0`` outright).
+    with pytest.raises(DotEnvModelError, match="reload_interval must be a finite number"):
+        _load(TASKQ_RELOAD_INTERVAL=raw)
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf"])
+def test_idle_max_runtime_refuses_a_non_finite_value(raw: str) -> None:
+    with pytest.raises(DotEnvModelError, match="idle_max_runtime must be a finite number"):
+        _load(TASKQ_IDLE_MAX_RUNTIME=raw)
+
+
+@pytest.mark.parametrize("raw", ["0", "-1"])
+def test_max_retry_backoff_refuses_a_non_positive_interval(raw: str) -> None:
+    with pytest.raises(DotEnvModelError, match="max_retry_backoff"):
+        _load(TASKQ_MAX_RETRY_BACKOFF=raw)
+
+
+def test_reload_interval_and_idle_max_runtime_accept_ordinary_values() -> None:
+    settings = _load(TASKQ_RELOAD_INTERVAL="720", TASKQ_IDLE_MAX_RUNTIME="60")
+    assert settings.reload_interval == 720.0
+    assert settings.idle_max_runtime == 60.0
+
+
+# ── The batch cascade read ────────────────────────────────────────────
+
+
+def test_resolve_cascade_values_reads_the_dotenv_cascade_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A whole field list costs ONE dotfile pass, and the same answers.
+
+    Every overlay in the codebase used to resolve its names one at a time,
+    re-reading and re-parsing the ``.env`` cascade per name (44 passes for the
+    UI's overlay). The batch form must return exactly what the single-name
+    form returns, including the process-environment precedence.
+    """
+    from taskq import settings as settings_mod
+
+    env_dir = tmp_path / "dotenv"
+    env_dir.mkdir()
+    (env_dir / ".env").write_text("TASKQ_SCHEMA_NAME=from_file\nTASKQ_ADMIN_HOST=file-host\n")
+    monkeypatch.setenv("DOTENV_DIR", str(env_dir))
+    monkeypatch.setenv("TASKQ_ADMIN_HOST", "env-host")
+    monkeypatch.delenv("TASKQ_SCHEMA_NAME", raising=False)
+
+    real_read = settings_mod.read_env_files
+    calls: list[int] = []
+
+    def counting_read(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(settings_mod, "read_env_files", counting_read)
+
+    names = ("TASKQ_SCHEMA_NAME", "TASKQ_ADMIN_HOST", "TASKQ_UNSET_ANYWHERE")
+    batch = TaskQSettings.resolve_cascade_values(names)
+
+    assert len(calls) == 1, f"the cascade was read {len(calls)} times for one batch"
+    assert batch == {
+        "TASKQ_SCHEMA_NAME": "from_file",
+        # The process environment wins by default (dotenvmodel's override=False).
+        "TASKQ_ADMIN_HOST": "env-host",
+    }
+    assert TaskQSettings.resolve_cascade_value("TASKQ_SCHEMA_NAME") == batch["TASKQ_SCHEMA_NAME"]
+
+
+def test_resolve_cascade_values_honours_the_dotfiles_off_knob(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``DOTENV_READ_DOTFILES=false`` empties the file layer for the batch too."""
+    env_dir = tmp_path / "dotenv"
+    env_dir.mkdir()
+    (env_dir / ".env").write_text("TASKQ_SCHEMA_NAME=from_file\n")
+    monkeypatch.setenv("DOTENV_DIR", str(env_dir))
+    monkeypatch.setenv("DOTENV_READ_DOTFILES", "false")
+    monkeypatch.delenv("TASKQ_SCHEMA_NAME", raising=False)
+
+    assert TaskQSettings.resolve_cascade_values(("TASKQ_SCHEMA_NAME",)) == {}
+    assert TaskQSettings.cascade_env_var_names() == frozenset()
+
+
+def test_cascade_env_var_names_lists_the_dotenv_keys_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The name set is the cascade's, never the process environment's.
+
+    ``taskq doctor`` unions it with ``os.environ`` to catch a typo'd
+    ``TASKQ_*`` name in a ``.env`` file - a name the loader reads but the
+    process environment never sees.
+    """
+    env_dir = tmp_path / "dotenv"
+    env_dir.mkdir()
+    (env_dir / ".env").write_text("TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS=1\n")
+    monkeypatch.setenv("DOTENV_DIR", str(env_dir))
+    monkeypatch.setenv("TASKQ_ONLY_IN_ENVIRON", "1")
+
+    assert TaskQSettings.cascade_env_var_names() == frozenset({"TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS"})

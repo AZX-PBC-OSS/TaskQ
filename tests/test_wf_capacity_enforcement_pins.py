@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import ModuleType
 from typing import Any, cast
@@ -157,6 +158,11 @@ def _flow_job(
         scheduled_at=_START,
         metadata=metadata,
         trace_id=None,
+        # The JobRow IS the dispatch claim, so its epoch is the row's own (the
+        # seeded row below carries 1). A row fabricated with the field's
+        # default would name a grant the row never had, and the door's entry
+        # claim refuses one of those before the body runs.
+        claim_epoch=1,
     )
 
 
@@ -411,6 +417,21 @@ async def test_two_flow_rows_sharing_a_reservation_run_one_body_at_a_time(
     # The denial-retry's local re-probe may win the freed slot for the
     # loser (a fast body's completion wakes it); it may never overlap
     # the winner — the tripwire screams if it did.
+    #
+    # Both rows must be CLAIMABLE here: phase 2 left row[0] terminal, and no
+    # real dispatch hands a terminal row to the execution door (the door's
+    # entry claim refuses one — nothing to execute). A retry is the real
+    # fresh claim of the same node, so row[0] is re-claimed on its next
+    # attempt — the same shape the ladder's retry produces.
+    await wf_pool.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'running', attempt = 2, "  # noqa: S608  # Why: the schema identifier is the fixture's own (module_pg_schema); asyncpg cannot bind identifiers as parameters.
+        "claim_epoch = 2, locked_by_worker = $2, "
+        "lock_expires_at = now() + interval '60 seconds' "
+        "WHERE id = $1",
+        claimed[0].id,
+        CAPABLE_WORKER,
+    )
+    claimed[0] = replace(claimed[0], attempt=2, claim_epoch=2)
     outcomes = await asyncio.gather(
         _claim_then_run(registry, claimed[0]), _claim_then_run(registry, claimed[1])
     )

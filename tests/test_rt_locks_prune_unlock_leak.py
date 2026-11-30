@@ -55,6 +55,12 @@ class _UnlockFailingConn:
     def transaction(self, **kwargs: object) -> Any:
         return self._conn.transaction(**kwargs)
 
+    def is_in_transaction(self) -> bool:
+        return self._conn.is_in_transaction()
+
+    def is_closed(self) -> bool:
+        return self._conn.is_closed()
+
     async def execute(
         self,
         query: str,

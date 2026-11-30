@@ -1207,6 +1207,19 @@ def set_slot_pool_occupancy_source(pool: _PoolOccupancySource | None) -> None:
     _slot_pool_occupancy_source = pool
 
 
+def clear_slot_pool_occupancy_source(pool: _PoolOccupancySource) -> None:
+    """Clear the slot-pool gauge's source if it is still *pool*.
+
+    Called at slot-pool teardown. The identity check mirrors
+    :func:`clear_pool_occupancy_source`: a credential reload may already have
+    pointed the gauge at a replacement pool, and closing the superseded one
+    must not unsubscribe the live pool.
+    """
+    global _slot_pool_occupancy_source
+    if _slot_pool_occupancy_source is pool:
+        _slot_pool_occupancy_source = None
+
+
 def _observe_slot_pool_occupancy(options: CallbackOptions) -> Iterable[Observation]:
     pool = _slot_pool_occupancy_source
     if pool is None:
@@ -1233,6 +1246,108 @@ _slot_pool_occupancy_gauge = get_meter().create_observable_gauge(
     unit="1",
     callbacks=[_observe_slot_pool_occupancy],
 )
+
+
+# ── PG pool lifecycle (per role) ─────────────────────────────────────
+#
+# The role pools (dispatcher, heartbeat, worker) had no lifecycle
+# telemetry at all: a pool stuck at its ceiling, or one reconnecting far
+# more often than the workload explains, was invisible until it started
+# failing. Two signals cover it, both labelled by the closed set of role
+# names below (a fixed vocabulary, so cardinality is bounded by the code,
+# not by the fleet).
+
+_pool_occupancy_sources: dict[str, _PoolOccupancySource] = {}
+"""The role pools the occupancy gauge reads, keyed by role."""
+
+
+def set_pool_occupancy_source(role: str, pool: _PoolOccupancySource | None) -> None:
+    """Point the role-pool occupancy gauge at *role*'s live pool.
+
+    Called where the pool is opened and again whenever a credential reload
+    swaps it, so the gauge always reads the pool currently serving the
+    role. ``None`` removes the role (a pool that has been closed).
+    """
+    if pool is None:
+        _pool_occupancy_sources.pop(role, None)
+        return
+    _pool_occupancy_sources[role] = pool
+
+
+def _pool_in_use(pool: _PoolOccupancySource) -> int | None:
+    """The pool's checked-out connection count, or ``None`` if unreadable.
+
+    Why defensive: a registered pool can have been closed by teardown
+    between the swap and this collection, and a scrape must never raise
+    into the SDK's export path.
+    """
+    # Why the broad catch: any read of a torn-down pool (teardown raced the
+    # scrape) must degrade to "no observation", never raise into the SDK's
+    # export path - see the docstring.
+    try:
+        return pool.get_size() - pool.get_idle_size()
+    except Exception:
+        return None
+
+
+def clear_pool_occupancy_source(role: str, pool: _PoolOccupancySource) -> None:
+    """Remove *role*'s occupancy source if it is still *pool*.
+
+    Called at teardown. The identity check is the point: a credential reload
+    may already have pointed the role at a newer pool, and closing the old
+    one must not unregister the live one.
+    """
+    if _pool_occupancy_sources.get(role) is pool:
+        _pool_occupancy_sources.pop(role, None)
+
+
+def _observe_pool_occupancy(options: CallbackOptions) -> Iterable[Observation]:
+    for role, pool in tuple(_pool_occupancy_sources.items()):
+        in_use = _pool_in_use(pool)
+        if in_use is None:
+            continue
+        yield Observation(in_use, {"role": role})
+
+
+_pool_occupancy_gauge = get_meter().create_observable_gauge(
+    name="taskq.pool.connections_in_use",
+    description=(
+        "Connections of one TaskQ-built role pool currently checked out. "
+        "Divide by the role's size for utilisation; a role pinned at its "
+        "ceiling is the saturation signal the acquire path only shows "
+        "once callers start timing out. One dimension: role (dispatcher, "
+        "heartbeat, worker)."
+    ),
+    unit="1",
+    callbacks=[_observe_pool_occupancy],
+)
+
+
+_pool_reconnects = get_meter().create_counter(
+    "taskq.pool.reconnects_total",
+    description=(
+        "Physical connections a TaskQ-built role pool opened after its "
+        "warm-up set, i.e. reconnects: idle recycling, max_queries "
+        "cycling, dropped backends and credential reloads. Each one pays "
+        "a TCP connect, a TLS handshake and (on a credential-provider "
+        "deployment) a token fetch, so a rate far above the configured "
+        "recycling cadence is connection churn worth chasing. One "
+        "dimension: role (dispatcher, heartbeat, worker)."
+    ),
+    unit="1",
+)
+
+
+def record_pool_reconnect(role: str) -> None:
+    """Count one physical connection a role pool opened past its warm-up.
+
+    Called from the pool's per-connection init hook (the only callback
+    asyncpg runs on every new physical connection). Respects
+    ``_otel_enabled``, no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _pool_reconnects.add(1, {"role": role})
 
 
 # ── Worker capacity ──────────────────────────────────────────────────

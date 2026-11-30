@@ -19,10 +19,15 @@ teaches it. Nothing here is new law; this page COLLECTS.
       fall back to the direct one if unset.
       → [deployment.md — the production checklist](deployment.md#production-checklist), [workers.md — PgBouncer compatibility](workers.md#pgbouncer-compatibility)
 - [ ] **Size `max_connections` for the POOL ARITHMETIC, not the pod
-      count.** Idle floor: 5 sessions per worker (7 as leader); the
-      per-slot path adds `max_concurrency + 1` direct connections per
-      worker and a credential-rotation window peaks at
-      `2 × (max_concurrency + 1)`. Ten workers at
+      count.** At the defaults a worker without the conditional slot pool
+      settles at a floor of 5 sessions (7 as leader), and the per-slot path
+      settles at 6 sessions (8 as leader); both peak at the pool sizes (see
+      ops.md's tables): every pool maintains `TASKQ_POOL_MIN_SIZE=auto`'s floor of one
+      connection (zero when a credential provider is active, so rotation
+      can still refresh it), and the per-slot path adds
+      `max_concurrency + 1` direct connections per worker, with a
+      credential-rotation window peaking at `2 × (max_concurrency + 1)`.
+      Ten workers at
       `max_concurrency=16`: ~340 connections steady, ~510 on the
       per-slot path. Your application's own pools ride on top.
       → [ops.md — Sizing](ops.md#4-sizing-workers-and-postgres-connections), [deployment.md — the two DSNs](deployment.md#worker-deployment)

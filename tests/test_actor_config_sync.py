@@ -4,6 +4,7 @@ Unit-tier tests use a fake ``asyncpg.Connection``; integration-tier tests
 use a real Postgres container via ``pg_conn``.
 """
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,6 +16,7 @@ from taskq._ids import new_base62
 from taskq._json import dumps_str, loads
 from taskq.actor_config import ActorConfig
 from taskq.exceptions import ActorConfigDriftList
+from taskq.testing.assertions import wait_for_condition
 from taskq.worker.startup import sync_actor_config
 
 
@@ -46,6 +48,18 @@ class FakeAsyncpgConnection:
 
     async def fetch(self, query: str, *params: Any) -> list[FakeRecord]:
         self._fetch_calls.append((query, list(params)))
+        if query.lstrip().startswith("INSERT"):
+            # The upsert, whose RETURNING reports one row per registered
+            # actor. Recorded in ``_execute_calls`` — that list is "the
+            # upsert statements this boot ran", which is what the arms
+            # below count and inspect. The created verdict comes from the
+            # rows this fake was told already exist, the same answer the
+            # real statement's ``OLD.actor IS NULL`` gives.
+            self._execute_calls.append((query, list(params)))
+            known = {row["actor"] for row in self._select_rows}
+            return [
+                FakeRecord({"created": actor not in known, "actor": actor}) for actor in params[0]
+            ]
         return list(self._select_rows)
 
     async def execute(self, query: str, *params: Any) -> str:
@@ -146,6 +160,29 @@ async def _select_configs(conn: asyncpg.Connection, schema: str) -> list[dict[st
         f'SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata, max_attempts, retry_kind FROM "{schema}".actor_config ORDER BY actor'
     )
     return [dict(row) for row in rows]
+
+
+def _synced_events(
+    capture: list[structlog.types.EventDict],
+) -> list[structlog.types.EventDict]:
+    return [event for event in capture if event["event"] == "actor-config-synced"]
+
+
+async def _another_backend_waits_on_a_lock(conn: asyncpg.Connection) -> bool:
+    """Whether a backend in THIS database is parked on a lock right now.
+
+    The server-side fact a race harness waits for, never a sleep. Scoped to
+    ``current_database()``: the shared test cluster hosts every module's own
+    database, and another module's parked statement is not this test's
+    contention (tests/test_suite_hygiene.py's rule for every
+    ``pg_stat_activity`` read).
+    """
+    waiting = await conn.fetchval(
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE datname = current_database() "
+        "AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'"
+    )
+    return bool(waiting)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -955,3 +992,110 @@ async def test_integration_max_pending_none_round_trip(
     rows = await _select_configs(pg_conn, schema)
     assert len(rows) == 1
     assert rows[0]["max_pending"] is None
+
+
+# ── Created-vs-updated telemetry from the statement's own RETURNING ────
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_integration_boot_line_reports_the_split_across_upsert_partitions(
+    pg_conn: asyncpg.Connection,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """The boot line aggregates both upsert partitions' own verdicts.
+
+    One operator-owned and one code-owned actor force two statements. Both
+    rows must count as created on the first boot and updated on re-sync;
+    dropping the second statement's RETURNING rows would undercount silently.
+    """
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+    configs = [
+        _make_config("a"),
+        ActorConfig(
+            actor="b",
+            max_concurrent=None,
+            queue="default",
+            capacity_owner="code",
+        ),
+    ]
+
+    await sync_actor_config(pg_conn, configs, schema=schema)
+    first = _synced_events(structlog_capture)
+    assert len(first) == 1
+    assert first[0]["total_count"] == 2
+    assert first[0]["created_count"] == 2
+    assert first[0]["updated_count"] == 0
+    assert first[0]["created_actors"] == ["a", "b"]
+
+    structlog_capture.clear()
+    await sync_actor_config(pg_conn, configs, schema=schema)
+    second = _synced_events(structlog_capture)
+    assert len(second) == 1
+    assert second[0]["created_count"] == 0, (
+        f"a re-sync of existing rows must not report them as created; got {second[0]!r}"
+    )
+    assert second[0]["updated_count"] == 2
+    assert second[0]["created_actors"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_integration_boot_line_stays_exact_when_a_peer_registers_under_it(
+    pg_dsn: str,
+    pg_conn: asyncpg.Connection,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A peer's registration landing between this boot's SELECT and its
+    UPSERT does not fool the split: the row the SELECT did not see but the
+    UPSERT updated is reported as updated, not created.
+
+    This is the window a pre-read cannot close - the peer's row is
+    uncommitted when this boot reads, and the upsert waits on its lock
+    before updating it - and it is exactly why the split comes from
+    ``RETURNING OLD.actor IS NULL`` rather than from the pre-read.
+    """
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+    configs = [_make_config("a"), _make_config("b")]
+
+    peer = await asyncpg.connect(pg_dsn)
+    try:
+        tx = peer.transaction()
+        await tx.start()
+        await peer.execute(
+            f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
+            "b",
+            "default",
+        )
+        sync_task = asyncio.create_task(sync_actor_config(pg_conn, configs, schema=schema))
+        try:
+            # Polled over the peer, not ``pg_conn``: that one is inside the
+            # upsert this wait is about.
+            await wait_for_condition(
+                lambda: _another_backend_waits_on_a_lock(peer),
+                description=(
+                    "the boot's upsert to park on the peer's uncommitted actor_config row"
+                ),
+                timeout=10.0,
+            )
+        except BaseException:
+            sync_task.cancel()
+            raise
+        await tx.commit()
+        await asyncio.wait_for(sync_task, timeout=10.0)
+    finally:
+        await peer.close()
+
+    synced = _synced_events(structlog_capture)
+    assert len(synced) == 1
+    assert synced[0]["created_actors"] == ["a"], (
+        "the row the peer inserted under this boot must not be reported as "
+        f"created here; got {synced[0]!r}"
+    )
+    assert synced[0]["created_count"] == 1
+    assert synced[0]["updated_count"] == 1
+
+    rows = await _select_configs(pg_conn, schema)
+    assert sorted(row["actor"] for row in rows) == ["a", "b"]

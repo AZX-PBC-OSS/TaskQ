@@ -62,7 +62,7 @@ from taskq.backend._sweeps import sweep_idle_keyed_rows
 from taskq.migrate import apply_pending
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry, sync_rate_limit_buckets
-from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.ratelimit.reservation import ConcurrencyReservation, sync_slots
 from taskq.ratelimit.sliding_window import SlidingWindow
 from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.settings import WorkerSettings
@@ -356,6 +356,55 @@ async def test_orphaned_keyed_rows_are_reclaimed_after_worker_death(pg_dsn: str)
             "rate_limit_buckets row per dead-worker key, unbounded in the caller-controlled "
             "key space"
         )
+    finally:
+        await pool.close()
+        await _drop_schema(pg_dsn)
+
+
+async def test_sync_slots_rematerialises_a_swept_keyed_reservation_as_reclaimable(
+    pg_dsn: str,
+) -> None:
+    """A keyed reservation whose rows the fleet sweep reclaimed comes back
+    marked keyed when its owner reconciles the bucket.
+
+    The orphan case is the sweep deleting a dead worker's whole bucket; the
+    owner's next ``sync_slots`` re-inserts the missing rows. If those rows
+    were re-materialised as ``keyed=false`` the bucket could never be swept
+    again - a permanent denying shell in the caller-controlled key space -
+    so the re-inserted rows must carry the reservation's own lifecycle class
+    and stay reclaimable at the next horizon."""
+    bucket = "resync-res:s1"
+    await _fresh_schema(pg_dsn)
+    pool = await asyncpg.create_pool(dsn=pg_dsn, min_size=1, max_size=2)
+    try:
+        res = ConcurrencyReservation(
+            name=bucket,
+            slots=3,
+            lease=timedelta(seconds=30),
+            schema=_schema(),
+            keyed=True,
+        )
+        await res.ensure_slots(pool)
+        assert await _slot_rows(pool, bucket) == 3, "fixture broken: ensure_slots did not run"
+        assert await _slots_keyed(pool, bucket) is True
+
+        # The owner dies; the horizon elapses; the fleet reclaims the bucket.
+        await _age_slots(pool, bucket, _HORIZON * 2)
+        assert await _sweep(pg_dsn) >= 1
+        assert await _slot_rows(pool, bucket) == 0
+
+        # The owner comes back and reconciles: the missing rows are re-inserted.
+        await sync_slots([res], pool, schema=_schema())
+        assert await _slot_rows(pool, bucket) == 3
+        assert await _slots_keyed(pool, bucket) is True, (
+            "the re-inserted rows lost the keyed mark: the bucket can never be "
+            "reclaimed again and its shell denies forever"
+        )
+
+        # ... and they are still reclaimable once their owner is gone again.
+        await _age_slots(pool, bucket, _HORIZON * 2)
+        assert await _sweep(pg_dsn) >= 1
+        assert await _slot_rows(pool, bucket) == 0
     finally:
         await pool.close()
         await _drop_schema(pg_dsn)

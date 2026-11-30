@@ -1,14 +1,17 @@
-"""The liveness-boundary contract: doctor and the leader sweep must agree on
-WHERE the liveness edge sits, and the operator must be told which surfaces
-DISAGREE on a worker dead-by-liveness whose leases are still alive.
+"""The liveness-boundary contract: one edge, read by every stranded surface,
+and the surfaces that DISAGREE with it on a worker dead-by-liveness whose
+leases are still alive.
 
 Three arms read the same ``workers`` row and do not use one window:
 
 - the liveness arm (``admin_worker_liveness_seconds``, default 30 s,
   strict ``>``): the leader's stranded-jobs detector
   (``_stranded_jobs_loop``), doctor's on-demand stranded scan
-  (``taskq.cli._list_stranded_pending_jobs``), the ``taskq.queue.live_workers``
-  gauge and the admin UI's unserved banner;
+  (``taskq.doctor.fetchers``) and the ``taskq.queue.live_workers`` gauge and
+  the admin UI's unserved banner. Both named consumers run ONE statement —
+  :func:`taskq.insights.fetch_stranded_jobs` — so their verdicts cannot
+  diverge; what this module pins is that the statement's edge sits where the
+  docs say it does, and moves with the window;
 - the stale-worker REMOVAL arm (``heartbeat_interval *
   (max_heartbeat_failures + 3)``, 60 s at the defaults): the sweep that
   deletes the row;
@@ -18,17 +21,15 @@ Three arms read the same ``workers`` row and do not use one window:
 
 In the band between the liveness edge and the removal edge (30 s - 60 s at
 the defaults, longer whenever an operator raises the heartbeat) the two
-surfaces disagree BY DESIGN: doctor says "no live worker serves" while the
-running row's reclaim still waits for its lease. That disagreement is the
-operator's confusion mid-incident; these tests pin the verdict so it is
-documented, executable truth rather than folklore.
+surfaces disagree BY DESIGN: the liveness read says "no live worker serves"
+while the running row's reclaim still waits for its lease. That disagreement
+is the operator's confusion mid-incident; these tests pin the verdict so it
+is documented, executable truth rather than folklore.
 """
 
 from __future__ import annotations
 
-import ast
 from datetime import timedelta
-from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -36,54 +37,12 @@ import pytest
 
 from taskq._ids import new_uuid
 from taskq.backend._sweeps import sweep_expired_locks
-from taskq.cli import _list_stranded_pending_jobs
+from taskq.insights import fetch_stranded_jobs
 from taskq.worker._leader_shared import cleanup_stale_workers
 
 pytestmark = pytest.mark.integration
 
 _LIVENESS_WINDOW = 30  # admin_worker_liveness_seconds' default
-
-_SWEEPS_SOURCE = (
-    Path(__file__).resolve().parents[1] / "src" / "taskq" / "worker" / "_leader_sweeps.py"
-)
-
-
-def _sweep_stranded_sql() -> str:
-    """The leader sweep's stranded-jobs SQL, extracted from its own source.
-
-    Reading the statement out of ``_stranded_jobs_loop`` (instead of
-    restating a copy here) is the point: if the sweep's liveness arm or
-    routing discriminator changes, this test's comparison tracks the NEW
-    statement, so a doctor/sweep divergence cannot hide behind a stale
-    second copy. The marker asserts the extraction found the liveness
-    arm - a refactor that moves or renames the statement must update this
-    accessor, not silently unpin the boundary.
-    """
-    tree = ast.parse(_SWEEPS_SOURCE.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
-            node.name == "_stranded_jobs_loop"
-        ):
-            for stmt in ast.walk(node):
-                if not isinstance(stmt, ast.Assign):
-                    continue
-                for target in stmt.targets:
-                    if not (isinstance(target, ast.Name) and target.id == "_stranded_sql"):
-                        continue
-                    literal = stmt.value
-                    if not (isinstance(literal, ast.Constant) and isinstance(literal.value, str)):
-                        continue
-                    sql = literal.value
-                    marker = "last_seen_at > statement_timestamp() - make_interval(secs => $1)"
-                    assert marker in sql, (
-                        "the sweep's stranded SQL no longer carries the "
-                        f"liveness arm at the expected spelling:\n{sql}"
-                    )
-                    return sql
-    raise AssertionError(
-        "could not extract _stranded_sql from _stranded_jobs_loop - the sweep's "
-        "statement moved; re-point this accessor, do not restate a copy"
-    )
 
 
 async def _seed_pending_job(
@@ -141,39 +100,30 @@ async def _seed_actor_config(
     )
 
 
-async def _doctor_unserved(
+async def _stranded_unserved(
     conn: asyncpg.Connection, schema: str, liveness: int
 ) -> dict[str, tuple[int, tuple[str, ...]]]:
-    """Doctor's stranded arm, verbatim (the CLI function the doctor runs)."""
-    rows = await _list_stranded_pending_jobs(conn, schema=schema, worker_liveness_seconds=liveness)
+    """The liveness arm's verdict, verbatim: the statement both surfaces run."""
+    rows = await fetch_stranded_jobs(conn, schema=schema, worker_liveness_seconds=liveness)
     return {r.actor: (r.unserved_queue, r.unserved_queues) for r in rows}
 
 
-async def _sweep_unserved(
-    conn: asyncpg.Connection, schema: str, liveness: int
-) -> dict[str, tuple[int, tuple[str, ...]]]:
-    """The leader sweep's stranded arm, verbatim SQL from its own source."""
-    sql = _sweep_stranded_sql().format(schema=schema)
-    rows = await conn.fetch(sql, liveness)
-    return {
-        str(r["actor"]): (int(r["unserved_queue_cnt"]), tuple(r["unserved_queues"])) for r in rows
-    }
-
-
-async def test_doctor_and_sweep_agree_at_the_exact_liveness_edge(
+async def test_the_shared_stranded_read_at_the_exact_liveness_edge(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: Any,
 ) -> None:
-    """A worker EXACTLY at the liveness edge: doctor and the sweep must give
-    the same verdict, and the edge must move with the window (strict ``>``).
+    """A worker EXACTLY at the liveness edge: the stranded read must give
+    the same verdict both sides of the edge, and the edge must move with
+    the window (strict ``>``).
 
     Bracketed around the boundary: a heartbeat stamped
     ``statement_timestamp() - interval '30 seconds'`` is at the edge the
     moment it lands, and every later read sees an age strictly past it, so
     with the 30 s window it is DEAD (the predicate is ``>``, not ``>=``);
-    the identical fleet read with a 31 s window is ALIVE. Both surfaces
-    must bracket together - any window or clock-source drift between them
-    lands an operator two verdicts for one fleet.
+    the identical fleet read with a 31 s window is ALIVE. The read is the
+    one both the leader's detector and doctor run, so the bracket is the
+    whole fleet's - any window or clock-source drift lands an operator two
+    verdicts for one fleet.
     """
     schema = module_pg_schema.schema_name
 
@@ -197,25 +147,19 @@ async def test_doctor_and_sweep_agree_at_the_exact_liveness_edge(
     )
 
     # At the documented window: the edge row is dead (strict >), the inside
-    # row is alive - and both surfaces name exactly the same stranded actor.
-    doctor = await _doctor_unserved(clean_pg_conn, schema, _LIVENESS_WINDOW)
-    sweep = await _sweep_unserved(clean_pg_conn, schema, _LIVENESS_WINDOW)
-    assert doctor == sweep, f"doctor and sweep disagree at the edge:\n{doctor}\n{sweep}"
-    assert doctor == {"actor_edge": (1, ("q_edge",))}, f"the 30 s edge verdict drifted: {doctor}"
+    # row is alive - the read names exactly the one stranded actor.
+    stranded = await _stranded_unserved(clean_pg_conn, schema, _LIVENESS_WINDOW)
+    assert stranded == {"actor_edge": (1, ("q_edge",))}, (
+        f"the 30 s edge verdict drifted: {stranded}"
+    )
 
-    # The edge moves with the window: one second wider resurrects the row on
-    # both surfaces; one second tighter kills the inside row on both.
-    for window in (29, 31):
-        doctor_w = await _doctor_unserved(clean_pg_conn, schema, window)
-        sweep_w = await _sweep_unserved(clean_pg_conn, schema, window)
-        assert doctor_w == sweep_w, (
-            f"doctor and sweep disagree at window={window}s:\n{doctor_w}\n{sweep_w}"
-        )
-    assert await _doctor_unserved(clean_pg_conn, schema, 29) == {
+    # The edge moves with the window: one second wider resurrects the row,
+    # one second tighter kills the inside row.
+    assert await _stranded_unserved(clean_pg_conn, schema, 29) == {
         "actor_edge": (1, ("q_edge",)),
         "actor_inside": (1, ("q_inside",)),
     }, "tightening the window to 29 s must strand both queues"
-    assert await _doctor_unserved(clean_pg_conn, schema, 31) == {}, (
+    assert await _stranded_unserved(clean_pg_conn, schema, 31) == {}, (
         "widening the window to 31 s must resurrect both workers"
     )
 
@@ -274,11 +218,9 @@ async def test_dead_by_liveness_with_live_lease_the_surfaces_disagree_by_design(
     )
 
     # Liveness verdict: the queue reads unserved - the pending work is named.
-    doctor = await _doctor_unserved(clean_pg_conn, schema, _LIVENESS_WINDOW)
-    sweep = await _sweep_unserved(clean_pg_conn, schema, _LIVENESS_WINDOW)
-    assert doctor == sweep == {"test_actor": (1, ("default",))}, (
-        f"the 45 s ghost must read unserved on both surfaces:\n{doctor}\n{sweep}"
-    )
+    assert await _stranded_unserved(clean_pg_conn, schema, _LIVENESS_WINDOW) == {
+        "test_actor": (1, ("default",))
+    }, "the 45 s ghost must read unserved"
 
     # Removal verdict: not yet - the row (and administratively, its leases)
     # survives its own window.

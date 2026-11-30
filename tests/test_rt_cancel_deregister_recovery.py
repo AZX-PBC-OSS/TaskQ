@@ -24,8 +24,7 @@ pinned test exercises:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
@@ -105,14 +104,10 @@ class _InstrumentedConn:
         self.release = asyncio.Event()
 
     def transaction(self, **kwargs: object) -> Any:
-        outer = self
-
-        @asynccontextmanager
-        async def _tx() -> AsyncGenerator[None]:
-            async with outer._conn.transaction(**kwargs):
-                yield
-
-        return _tx()
+        # The real transaction, unchanged: the batch machinery drives it
+        # through start/commit/rollback, and every other statement on this
+        # double forwards to the same connection.
+        return self._conn.transaction(**kwargs)
 
     async def fetch(self, sql: str, *args: object) -> Any:
         return await self._conn.fetch(sql, *args)

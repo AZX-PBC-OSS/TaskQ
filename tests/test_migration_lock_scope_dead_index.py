@@ -258,7 +258,11 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         "jobs_identity_status_idx",
         "jobs_singleton_uniq",
         "jobs_actor_running_idx",
-        "jobs_actor_pending_idx",
+        # 01.00.00_01's jobs_actor_pending_idx is DROPPED by 01.00.44_02:
+        # (actor) over the same active-status predicate as 01.00.06_01's
+        # (actor, id) key was strictly redundant, and the consolidated key
+        # serves every former reader (the max_pending count included) as a
+        # leading-column prefix.
         "jobs_finished_at_idx",
         "jobs_metadata_gin_idx",
         "jobs_cancel_requested_idx",

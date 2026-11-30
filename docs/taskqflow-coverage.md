@@ -179,7 +179,7 @@ all, the cell says so.*
 * **Versioning / deploy safety.** DIFFERENT-SHAPE, and the difference is
   the point: per-attempt `code_version` RECORDS (the cache's address is
   code-sensitive by construction), the capability fence (a vanilla pod
-  never claims a flow row), the deploy matrix (PG 15–18 × 6 cells).
+  never claims a flow row), the deploy matrix (PG 18–19 × 6 cells).
   Temporal's Worker Versioning + replay testing exists to manage the
   determinism contract — a problem the rows-only shape does not have.
   The honest residue: a run is not PINNED to the definition digest that

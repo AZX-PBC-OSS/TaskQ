@@ -89,6 +89,14 @@ class _FakeConn:
         return "UPDATE 1"
 
     async def fetchrow(self, sql: str, *args: object) -> object | None:
+        if sql.lstrip().upper().startswith("INSERT INTO") and "maintenance_leader" in sql:
+            # The elect: the won term plus the holder it replaced. Delegated
+            # to fetchval so the win flag drives both reads and the attempt
+            # stays recorded in ``fetchval_calls``.
+            elected_at = await self.fetchval(sql, *args)
+            if elected_at is None:
+                return None
+            return {"elected_at": elected_at, "prev_worker_id": None}
         return None
 
     async def fetch(self, sql: str, *args: object) -> list[object]:

@@ -414,7 +414,8 @@ ID-ADDRESSED doors that need no `FlowRunner` in hand):
 
 - `run(flow, pool, schema, *, input=None, key=None, run_key=None,
   until="terminal", max_ticks=5000, execute=True, deps=None,
-  deps_factory=None, deps_teardown=None, priority=None, cancel_state=None) →
+  deps_factory=None, deps_teardown=None, priority=None, cancel_state=None,
+  prefer_sql=None) →
   WorkflowRunResult` — the ONE-CALL door: create the run (*key* is the
   run key; `run_key=` rides as the alias), drive it to `until`, and return
   the claim + the drive's outcome + the decoded result. `execute=True`
@@ -428,7 +429,9 @@ ID-ADDRESSED doors that need no `FlowRunner` in hand):
   the call returns, on the success and the failure path alike; `deps=`
   and `deps_factory=` together are refused (the deps seam section
   below). `priority=` is the per-call claim-order
-  override (the `create_flow` face above).
+  override (the `create_flow` face above); `prefer_sql=None` (default)
+  keeps the PG 18 floor render safe behind a transaction-mode pooler (pass
+  `prefer_sql=False` on a known direct PG 19 pool to use `ON CONFLICT DO SELECT`).
 - `retry_workflow_node(pool, *, schema, flow_id, node_key, reason=None,
   principal=None) → int` — the ID-ADDRESSED manual resume (the
   ExitOps' own CAS statements for the caller holding no compiled

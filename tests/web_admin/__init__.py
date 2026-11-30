@@ -26,7 +26,31 @@ __all__ = [
     "StubRecord",
     "StubRedisPipeline",
     "_stub_job_row",
+    "bounded",
+    "revision_memo",
 ]
+
+
+def bounded(pool: Any) -> Any:
+    """Wrap a raw pool the way every admin handler receives it.
+
+    Handlers take a :class:`taskq.web._pool.BoundedPool` (every checkout is
+    bounded), so a test driving a handler that checks out - or that keys
+    stream state on the pool behind the wrapper - must hand it the same
+    shape production does, not the raw pool.
+    """
+    from taskq.web._pool import BoundedPool
+
+    return BoundedPool(pool, acquire_timeout=5.0, role="test")
+
+
+def revision_memo() -> Any:
+    """A fresh run-stream revision memo, as ``register_actions`` builds one."""
+    import time
+
+    from taskq.web.admin._wf_actions import _REVISION_MEMO_TTL_S, _RevisionMemo
+
+    return _RevisionMemo(ttl=_REVISION_MEMO_TTL_S, clock=time.monotonic)
 
 
 class StubRecord(dict[str, object]):

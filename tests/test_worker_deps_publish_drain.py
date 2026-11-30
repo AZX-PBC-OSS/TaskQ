@@ -21,13 +21,14 @@ coverage of ``open_worker_deps`` lifecycle/teardown ordering).
 """
 
 import asyncio
-from typing import Self
+from typing import Any, Self
 
 import pytest
 
 from taskq.testing.settings import make_integration_settings
 from taskq.worker import deps as deps_mod
 from taskq.worker.deps import open_worker_deps
+from tests._pg_capability_stub import pg_capability_checkout
 
 
 class _FakeConn:
@@ -42,17 +43,6 @@ class _FakeConn:
 
     def is_closed(self) -> bool:
         return self.closed
-
-
-class _FakeAcquireCtx:
-    def __init__(self, conn: _FakeConn) -> None:
-        self._conn = conn
-
-    async def __aenter__(self) -> _FakeConn:
-        return self._conn
-
-    async def __aexit__(self, *exc: object) -> None:
-        return None
 
 
 class _FakePool:
@@ -74,8 +64,10 @@ class _FakePool:
     def is_closing(self) -> bool:
         return self.closing
 
-    def acquire(self, timeout: float | None = None) -> _FakeAcquireCtx:
-        return _FakeAcquireCtx(_FakeConn())
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub); nothing else acquires these pools.
+        return pg_capability_checkout()
 
 
 class _FakeRedisClient:
@@ -97,6 +89,8 @@ def _patch_pg_and_dedicated_conns(monkeypatch: pytest.MonkeyPatch) -> None:
         label: str,
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> _FakeConn:
         return _FakeConn()
 

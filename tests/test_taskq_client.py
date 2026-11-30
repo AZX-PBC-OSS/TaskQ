@@ -16,7 +16,7 @@ Test plan IDs map to the spec in the task description:
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
@@ -38,6 +38,7 @@ from taskq.exceptions import IdempotencyKeyLockTimeoutError
 from taskq.migrate import apply_pending
 from taskq.testing.jobs import make_enqueue_args
 from taskq.types import CancelResult
+from tests._pg_capability_stub import pg_capability_checkout
 
 pytestmark = pytest.mark.integration
 
@@ -311,6 +312,14 @@ class _FakeHungClosePool:
         self.close_wait.set()
 
 
+class _StubPool:
+    """Duck-typed pool for the open() seam: its one checkout serves the
+    capability probe (see tests/_pg_capability_stub)."""
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        return pg_capability_checkout()
+
+
 class TestCloseBounded:
     """TaskQ.close() bounds the owned-pool close - a dead PG cannot wedge it."""
 
@@ -378,8 +387,8 @@ class TestRedisUrlWiring:
             opened_with.append(settings)
 
         monkeypatch.setattr(JobsClient, "_open_redis", _fake_open_redis)
-        fake_pool = MagicMock(spec=asyncpg.Pool)
-        tq = TaskQ(pool=fake_pool, redis_url="redis://localhost:6379/0", schema=_SCHEMA_LABEL)
+        fake_pool = _StubPool()
+        tq = TaskQ(pool=fake_pool, redis_url="redis://localhost:6379/0", schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: duck-typed pool at open(); the fake's acquire() serves the capability probe.
         await tq.open()
         try:
             assert tq._client is not None

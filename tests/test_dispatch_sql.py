@@ -522,9 +522,11 @@ class TestDispatchRoundRobinSql:
         """The cohort enumeration must be the recursive row-compare walk,
         never a DISTINCT over the pending rows.
 
-        Postgres 18 has no native skip scan (no enable_indexskipscan GUC),
-        so `SELECT DISTINCT fairness_key` over a pair's pending rows is a
-        full scan of them - the depth-proportional read the depth pin
+        PostgreSQL 18's B-tree Skip Scan does not replace this recursion:
+        it serves equality/range quals that omit leading index columns,
+        while `SELECT DISTINCT fairness_key` carries no such qual on that
+        trailing key, so its DISTINCT node still reads every pending row
+        of the pair - the depth-proportional read the depth pin
         (tests/test_dispatch_backlog_depth_bound.py) forbids. The
         recursion enumerates one cohort key per bounded index seek, so
         its work is proportional to the cohort COUNT, never to any

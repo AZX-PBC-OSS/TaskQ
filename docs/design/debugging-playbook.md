@@ -362,8 +362,8 @@ itself was unchanged and correct.
 1. **Plan-shape pins instead of wall-clock gates** (best): if the
    invariant is structural, assert the structure. The count-query pin
    asserts the
-   EXPLAIN plan (Index and Index Only Scan on
-   `jobs_actor_pending_idx`, never a Seq Scan) and merely RECORDS the
+   EXPLAIN plan (an `actor` Index Cond through an actor-leading partial
+   index over pending/scheduled rows, never a Seq Scan) and merely RECORDS the
    execution time for the perf-evidence record. A plan cannot flake.
 2. **Self-calibrating control (ratio-of-ratios)**: compare the
    suspect's growth against a known-linear builtin measured in the

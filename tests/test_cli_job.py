@@ -61,7 +61,7 @@ def _patch_db(
 
         async def close(self) -> None: ...
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         return _FakeConn()
 
     monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
@@ -148,7 +148,8 @@ def test_show_neutralises_terminal_escapes_in_error_message(
     assert result.exit_code == 0, f"stderr: {result.stderr}"
     assert "\x1b" not in result.output, result.output
     assert "\x07" not in result.output, result.output
-    assert "error_message: okRED]0;pwntail" in plain_cli_output(result.output)
+    assert "]0;pwn" not in result.output, result.output
+    assert "error_message: okREDtail" in plain_cli_output(result.output)
 
 
 def test_show_unknown_job_exits_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:

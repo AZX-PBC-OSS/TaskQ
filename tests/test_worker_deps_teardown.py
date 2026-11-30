@@ -33,6 +33,7 @@ from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for
 from taskq.worker import deps as deps_mod
 from taskq.worker.deps import open_worker_deps, reload_credentials
+from tests._pg_capability_stub import pg_capability_checkout
 
 # ── Test helpers ───────────────────────────────────────────────────────
 
@@ -71,6 +72,11 @@ class _FakePool:
         # "drained" can await this instead of sleeping a fixed interval
         # that races the drain under load.
         self.closed_event = asyncio.Event()
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub).
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         self.close_calls += 1
@@ -295,6 +301,25 @@ async def test_teardown_never_closes_caller_owned_resources() -> None:
         assert conn.closed is False
         assert conn.terminated is False
     assert redis_client.aclose_calls == 0
+
+
+async def test_teardown_unregisters_caller_owned_pools_from_occupancy() -> None:
+    """Leaving a caller pool open must not leave it registered as a live worker role."""
+    from taskq.obs._otel import _pool_occupancy_sources  # pyright: ignore[reportPrivateUsage]
+
+    settings = _make_settings()
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dispatcher"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("heartbeat"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("worker"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn("notify"),  # type: ignore[arg-type]
+        leader_conn=_FakeConn("leader"),  # type: ignore[arg-type]
+    )
+
+    async with open_worker_deps(settings, connections=conns):
+        assert "dispatcher" in _pool_occupancy_sources
+
+    assert "dispatcher" not in _pool_occupancy_sources
 
 
 async def test_teardown_lifo_order_conns_before_pools() -> None:

@@ -4,7 +4,7 @@
 that rejects unknown startup parameters (PgBouncer: ``unsupported startup
 parameter: jit``) fails every connect through it: with a single
 ``TASKQ_PG_DSN`` pointed at the pooler, the worker's eagerly-opened boot
-pools (``min_size=1``) never come up. The dispatcher pool carried
+pools (``init_size=1``) never come up. The dispatcher pool carried
 ``server_settings={"jit": "off"}`` for exactly that reason's opposite: a
 JIT guard whose measured win had already moved into the statement itself
 (perf-evidence-dispatch.md: the depth oracle passes with JIT enabled on
@@ -39,6 +39,7 @@ import pytest
 from taskq.connections import WorkerConnections
 from taskq.settings import WorkerSettings
 from taskq.worker.deps import open_worker_deps
+from tests._pg_capability_stub import pg_capability_checkout
 
 
 class _FakePool:
@@ -46,6 +47,11 @@ class _FakePool:
 
     def __init__(self) -> None:
         self.closed = False
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub).
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         self.closed = True
@@ -70,17 +76,17 @@ class _FakeConn:
         return False
 
 
-def _make_settings() -> WorkerSettings:
+def _make_settings(**overrides: str) -> WorkerSettings:
     """WorkerSettings for the DSN bootstrap path, bypassing .env discovery."""
-    return WorkerSettings.load_from_dict(
-        {
-            "TASKQ_PG_DSN": "postgresql://fake:fake@fake:5432/fake",
-            "TASKQ_PG_DSN_DIRECT": "postgresql://fake:fake@fake:5432/fake",
-            "TASKQ_PG_DSN_POOLED": "postgresql://fake:fake@fake:5432/fake",
-            "TASKQ_HEALTH_ENABLED": "false",
-            "TASKQ_NOTIFY_ENABLED": "true",
-        }
-    )
+    data = {
+        "TASKQ_PG_DSN": "postgresql://fake:fake@fake:5432/fake",
+        "TASKQ_PG_DSN_DIRECT": "postgresql://fake:fake@fake:5432/fake",
+        "TASKQ_PG_DSN_POOLED": "postgresql://fake:fake@fake:5432/fake",
+        "TASKQ_HEALTH_ENABLED": "false",
+        "TASKQ_NOTIFY_ENABLED": "true",
+    }
+    data.update(overrides)
+    return WorkerSettings.load_from_dict(data)
 
 
 async def test_worker_dsn_pools_boot_without_any_startup_params(
@@ -132,3 +138,54 @@ async def test_worker_dsn_pools_boot_without_any_startup_params(
             "(ALTER ROLE ... SET / DSN options); see "
             "docs/guides/ops.md §'Database performance knobs'."
         )
+
+
+async def test_worker_dsn_pools_and_dedicated_conns_carry_the_tls_mode_and_sizing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every DSN-built worker resource uses the sizing seam and the TLS mode.
+
+    The three role pools and the two boot dedicated connections each build
+    their own ``create_pool`` / ``connect`` kwargs; a site that forgot the
+    sizing seam or the TLS kwarg would leave one role pinning idle
+    connections (asyncpg 0.32 maintains ``min_size``) or negotiating STARTTLS
+    while the rest of the fleet uses direct TLS.
+    """
+    from taskq.worker import deps as deps_mod
+
+    pool_calls: list[dict[str, Any]] = []
+    conn_calls: list[dict[str, Any]] = []
+
+    async def _recording_create_pool(*args: Any, **kwargs: Any) -> _FakePool:
+        pool_calls.append(kwargs)
+        return _FakePool()
+
+    async def _recording_open_dedicated_conn(dsn: str, **kwargs: Any) -> _FakeConn:
+        conn_calls.append({"dsn": dsn, **kwargs})
+        return _FakeConn()
+
+    monkeypatch.setattr(asyncpg, "create_pool", _recording_create_pool)
+    monkeypatch.setattr(deps_mod, "open_dedicated_conn", _recording_open_dedicated_conn)
+
+    dsn = "postgresql://fake:fake@fake:5432/fake?sslmode=require"
+    settings = _make_settings(
+        TASKQ_PG_DSN=dsn,
+        TASKQ_PG_DSN_DIRECT=dsn,
+        TASKQ_PG_DSN_POOLED=dsn,
+        TASKQ_PG_DIRECT_TLS="true",
+    )
+
+    async with open_worker_deps(settings):
+        pass
+
+    assert len(pool_calls) == 3, f"expected the three DSN role pools; got {len(pool_calls)}"
+    for kwargs in pool_calls:
+        assert kwargs["direct_tls"] is True
+        assert kwargs["init_size"] == 1
+        # 'auto' on these static-DSN pools: one warm connection is kept as
+        # the maintained floor (TASKQ_POOL_MIN_SIZE=0 restores full
+        # idle recycling).
+        assert kwargs["min_size"] == 1
+    assert len(conn_calls) == 2, f"expected notify + leader; got {len(conn_calls)}"
+    for kwargs in conn_calls:
+        assert kwargs["direct_tls"] is True

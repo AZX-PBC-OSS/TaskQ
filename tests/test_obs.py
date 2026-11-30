@@ -8,6 +8,7 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoi
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
 from taskq.testing.otel import (
+    attribute_str,
     collect_metrics,
     counter_data_points,
     counter_value,
@@ -79,6 +80,13 @@ def _patch_instruments(monkeypatch: pytest.MonkeyPatch, meter: Meter) -> None:
                 callbacks=[otel_mod._observe_slot_pool_occupancy],
             ),
         ),
+        (
+            "_pool_occupancy_gauge",
+            lambda: m.create_observable_gauge(
+                "taskq.pool.connections_in_use", callbacks=[otel_mod._observe_pool_occupancy]
+            ),
+        ),
+        ("_pool_reconnects", lambda: m.create_counter("taskq.pool.reconnects_total")),
         ("_leader_election_attempts", lambda: m.create_counter("taskq.leader.election_attempts")),
         ("_leader_election_failures", lambda: m.create_counter("taskq.leader.election_failures")),
         (
@@ -326,6 +334,126 @@ def test_record_slot_pool_acquire_failure_disabled(
 
     obs_mod.record_slot_pool_acquire_failure()
     assert counter_value(otel_reader, "taskq.worker.slot_pool.acquire_failures") == 1
+
+
+def _labelled_role_values(reader: InMemoryMetricReader, name: str) -> dict[str, float]:
+    """Per-role values of a role-labelled instrument."""
+    return {
+        attribute_str(point.attributes["role"]): float(point.value)  # type: ignore[arg-type]  # Why: NumberDataPoint.value is int|float; both are numbers here.
+        for point in counter_data_points(reader, name)
+    }
+
+
+def test_role_pool_occupancy_gauge_reports_each_role(
+    otel_reader: InMemoryMetricReader,
+) -> None:
+    """``taskq.pool.connections_in_use`` reports one series per role pool.
+
+    The role pools had no occupancy telemetry: a dispatcher pool pinned at
+    its ceiling looked identical to an idle one until callers began to time
+    out. The label is the closed role vocabulary, so cardinality is bounded
+    by the code rather than by the fleet.
+    """
+
+    class _Pool:
+        def __init__(self, size: int, idle: int) -> None:
+            self._size = size
+            self._idle = idle
+
+        def get_size(self) -> int:
+            return self._size
+
+        def get_idle_size(self) -> int:
+            return self._idle
+
+    # The registry is process-global; this module owns the roles it asserts.
+    for role in ("dispatcher", "heartbeat", "worker"):
+        obs_mod.set_pool_occupancy_source(role, None)
+    obs_mod.set_pool_occupancy_source("dispatcher", _Pool(4, 1))
+    obs_mod.set_pool_occupancy_source("worker", _Pool(6, 6))
+    try:
+        assert _labelled_role_values(otel_reader, "taskq.pool.connections_in_use") == {
+            "dispatcher": 3,
+            "worker": 0,
+        }
+    finally:
+        obs_mod.set_pool_occupancy_source("dispatcher", None)
+        obs_mod.set_pool_occupancy_source("worker", None)
+
+
+def test_clearing_one_role_leaves_another_role_alone() -> None:
+    """Teardown clears the role it owns, never a swapped-in replacement.
+
+    A credential reload points the role at a newer pool and closes the old
+    one; the close must not unregister the live pool.
+    """
+
+    class _Pool:
+        def get_size(self) -> int:
+            return 1
+
+        def get_idle_size(self) -> int:
+            return 0
+
+    def _observations() -> list[tuple[float, dict[str, object]]]:
+        return [
+            (float(obs.value), dict(obs.attributes or {}))
+            for obs in otel_mod._observe_pool_occupancy(None)  # pyright: ignore[reportPrivateUsage, reportArgumentType]  # Why: the callback ignores its options argument.
+        ]
+
+    live, retired = _Pool(), _Pool()
+    obs_mod.set_pool_occupancy_source("worker", live)
+    try:
+        assert _observations() == [(1.0, {"role": "worker"})]
+        obs_mod.clear_pool_occupancy_source("worker", retired)
+        assert _observations() == [(1.0, {"role": "worker"})], (
+            "closing a retired pool must not unregister the live one"
+        )
+        obs_mod.clear_pool_occupancy_source("worker", live)
+        assert _observations() == []
+    finally:
+        obs_mod.set_pool_occupancy_source("worker", None)
+
+
+def test_role_pool_occupancy_gauge_drops_a_closed_pool() -> None:
+    """A role whose pool raises on read (teardown raced a scrape) reports
+    nothing rather than breaking the export."""
+
+    class _ClosedPool:
+        def get_size(self) -> int:
+            raise RuntimeError("pool is closed")
+
+        def get_idle_size(self) -> int:
+            return 0
+
+    obs_mod.set_pool_occupancy_source("heartbeat", _ClosedPool())
+    try:
+        assert (
+            list(
+                otel_mod._observe_pool_occupancy(None)  # pyright: ignore[reportPrivateUsage, reportArgumentType]  # Why: the callback ignores its options argument; asserting the no-raise/no-observation contract directly is what discriminates the defensive branch.
+            )
+            == []
+        )
+    finally:
+        obs_mod.set_pool_occupancy_source("heartbeat", None)
+
+
+def test_pool_reconnect_counter_is_labelled_by_role(
+    otel_reader: InMemoryMetricReader,
+) -> None:
+    """``taskq.pool.reconnects_total`` counts physical reconnects per role.
+
+    The counter is incremented from the pool's per-connection init hook, so a
+    role reconnecting far more often than its configured recycling explains
+    is visible as a rate instead of as generic latency.
+    """
+    obs_mod.record_pool_reconnect("dispatcher")
+    obs_mod.record_pool_reconnect("dispatcher")
+    obs_mod.record_pool_reconnect("worker")
+    assert _labelled_role_values(otel_reader, "taskq.pool.reconnects_total") == {
+        "dispatcher": 2,
+        "worker": 1,
+    }
 
 
 def test_slot_pool_occupancy_gauge_reads_held_connections(

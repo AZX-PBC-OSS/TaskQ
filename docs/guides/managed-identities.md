@@ -91,6 +91,7 @@ Three consequences:
 | CLI: `taskq worker` | n/a | `--pg-credential-provider` / `--redis-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER` / `TASKQ_REDIS_CREDENTIAL_PROVIDER`) | Builds **every** worker role: all four pools (dispatcher, heartbeat, worker, and the conditional per-slot transaction pool), `notify_conn`, `leader_conn`, Redis |
 | CLI: `taskq workgroup start` | n/a | same env vars | Children are `taskq worker` subprocesses and inherit the environment |
 | CLI: `taskq migrate up` / `status` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot connection through the provider |
+| CLI: `taskq doctor` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot direct-role connection through the provider, with the report's statement and connect budgets |
 
 ---
 
@@ -139,6 +140,13 @@ The factories are zero-arg async callables matching the `PoolFactory` /
 invocation fetches a fresh credential and calls `asyncpg.create_pool` /
 `asyncpg.connect` / `redis.from_url`. Redis reconnects re-fetch
 automatically via the redis-py `CredentialProvider` adapter.
+
+TaskQ's role-aware worker/client builders pass the raised statement-cacheable
+cap and install the direct dispatcher's `force_custom_plan` protection. The
+standalone `make_pg_pool_factory` deliberately retains asyncpg's 15 KiB cap by
+default because it has no role or pooler-topology argument. If a standalone
+factory is used for a dispatcher, do not raise that cap without installing the
+same plan protection; `build_worker_connections` is the role-aware alternative.
 
 > **Resilience kwargs are the factory's job.** Clients TaskQ builds itself
 > (from `TASKQ_REDIS_URL`) come from `taskq._redis_client.build_redis_client`,
@@ -224,7 +232,7 @@ environment-specific (a private CA needs its own PEM).
 
 ## From the CLI (no custom entrypoint)
 
-`taskq worker`, `taskq workgroup start`, `taskq ui serve` and
+`taskq worker`, `taskq workgroup start`, `taskq ui serve`, `taskq doctor` and
 `taskq migrate` resolve a credential provider from a `module:attr`
 reference (the same syntax `--actors` uses):
 
@@ -720,7 +728,8 @@ async def pg_pool_factory() -> asyncpg.Pool:
     return await asyncpg.create_pool(
         dsn=settings.pg_dsn_direct,
         ssl=sslctx,
-        min_size=1,
+        init_size=1,
+        min_size=0,
         max_size=4,
     )
 
@@ -904,7 +913,7 @@ from taskq.aad import EntraIdProvider
 provider = EntraIdProvider()
 
 # Sugar: dsn + provider. Exactly make_pg_pool_factory(dsn, provider,
-# min_size=min_pool_size, max_size=max_pool_size) under the hood.
+# init_size=min_pool_size, max_size=max_pool_size) under the hood.
 tq = TaskQ(dsn=dsn, pg_provider=provider, max_pool_size=5)
 await tq.open()
 

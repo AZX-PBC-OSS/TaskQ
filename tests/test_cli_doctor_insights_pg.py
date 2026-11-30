@@ -5,14 +5,16 @@ The four finding families are built on the already-merged
 :mod:`taskq.insights` read layer (``fetch_queue_imbalance``,
 ``fetch_wait_distribution``'s p95 baseline, ``fetch_overprovisioning``,
 ``fetch_drain_estimates``, ``fetch_cron_ledger``).  The unit tier
-(``test_cli_doctor.py``) fakes those reads at the ``taskq.cli`` boundary;
-this tier seeds each family's PATHOLOGICAL shape and its HEALTHY control
-in a real Postgres 18 container, runs the actual ``taskq doctor`` command
-against the seeded schema, and pins the two things that make the report
-usable: the pathological shape renders the finding WITH its actionable
-remedy, and the healthy shape renders NOTHING (``no findings``).  A
-finding that fires on health is noise an operator stops reading; the
-no-finding pin is as important as the finding.
+(``test_cli_doctor.py``) fakes those reads at the ``taskq.doctor.fetchers``
+boundary; this tier seeds each family's PATHOLOGICAL shape and its HEALTHY
+control in a real Postgres 18 container, runs the actual ``taskq doctor``
+command against the seeded schema, and pins the two things that make the
+report usable: the pathological shape renders the finding WITH its actionable
+remedy, and the healthy shape fires NO CONDITION family.  A finding that
+fires on health is noise an operator stops reading; the no-finding pin is as
+important as the finding.  (The storage-mode and PostgreSQL-engine families
+are informational lines in every report, so the control pins the ABSENCE of
+the condition families' phrases rather than a line count.)
 
 The read-only contract is re-proven on this tier against the REAL
 statement set: every statement the command executes - the new insights
@@ -443,14 +445,14 @@ async def test_doctor_renders_every_insight_finding_for_the_pathological_fleet(
     assert "max_concurrent" in output
 
 
-async def test_doctor_renders_nothing_for_the_healthy_fleet(
+async def test_doctor_renders_no_condition_findings_for_the_healthy_fleet(
     monkeypatch: pytest.MonkeyPatch,
     doctor_env: tuple[asyncpg.Connection, str, str],
 ) -> None:
     """Control: a queue earning its worker (real throughput, no depth), a
-    schedule clearing every fire in both windows - the report prints
-    ``no findings`` and none of the family phrases.  Without this pin a
-    command that flagged every queue would pass the finding tests above."""
+    schedule clearing every fire in both windows - no condition family
+    fires and none of their phrases appear.  Without this pin a command
+    that flagged every queue would pass the finding preconditions above."""
     conn, schema, dsn = doctor_env
     # Every registered actor gets its stored row (a worker startup seeds
     # one) — the healthy deployment's premise.
@@ -487,11 +489,13 @@ async def test_doctor_renders_nothing_for_the_healthy_fleet(
     exit_code, output = await _run_doctor(monkeypatch, dsn, schema)
 
     assert exit_code == 0, output
-    # The storage-mode family (main's #574) is an informational line in
-    # every report — the healthy fleet's only finding. Any other family
-    # phrase firing here is a false positive an operator stops reading.
-    assert "findings (1):" in output, output
+    # The storage-mode and PostgreSQL-engine families are informational lines
+    # in every report — a healthy fleet's only findings. The exact count is not
+    # pinned: those families report the detected state, and pinning how many
+    # lines they take would red on an added check rather than on a false
+    # positive. What must hold is that no CONDITION family fires.
     assert "storage mode: " in output
+    assert "database engine: PostgreSQL " in output
     for phrase in ("STARVED", "STRANDED WORK", "OVERPROVISIONED", "SLOW DRAIN", "CRON LAG"):
         assert phrase not in output
 
@@ -616,13 +620,16 @@ async def test_doctor_issues_only_reads_against_the_real_statement_set(
     real_connect = asyncpg.connect
     recorders: list[_RecordingConn] = []
 
-    async def recording_connect(dsn: str) -> Any:
-        inner = await real_connect(dsn)
+    async def recording_connect(dsn: str, **kwargs: Any) -> Any:
+        # The doctor's own budget kwargs (timeout/command_timeout) are
+        # forwarded: the recording proxy records statements, not driver
+        # options, so the connection's real behaviour is unchanged.
+        inner = await real_connect(dsn, **kwargs)
         recorder = _RecordingConn(inner)
         recorders.append(recorder)
         return recorder
 
-    monkeypatch.setattr("taskq.cli.asyncpg.connect", recording_connect)
+    monkeypatch.setattr("taskq.doctor.fetchers.asyncpg.connect", recording_connect)
 
     exit_code, output = await _run_doctor(monkeypatch, dsn, schema)
 

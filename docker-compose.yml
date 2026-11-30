@@ -11,9 +11,13 @@ services:
     # PG JIT measurably degrades dispatch during enqueue/claim churn: the
     # planner's cost model crosses jit_above_cost on a busy jobs table and
     # JIT compilation made dispatch up to 45x slower (see docs/guides/ops.md,
-    # "Database performance knobs"). To disable it here, append to `command`:
-    #   - -c
-    #   - jit=off
+    # "Database performance knobs"), so this dev service pins it off below.
+    #
+    # `io_method` is deliberately left unset: PostgreSQL 18's default is
+    # `worker`, the portable default on Azure Flexible Server, AWS RDS, and
+    # Docker's default seccomp profile. Do not add
+    # `io_method=io_uring` here (see docs/guides/ops.md, "Database
+    # performance knobs").
     command:
       - postgres
       - -c
@@ -24,6 +28,8 @@ services:
       - log_min_duration_statement=200ms
       - -c
       - track_io_timing=on
+      - -c
+      - jit=off
     ports:
       - "5432:5432"
     volumes:
@@ -49,9 +55,9 @@ services:
       retries: 10
 
   admin:
-    # uv version-pinned to match pyproject's required-version (>=0.12.7,<0.13)
-    # and the root Dockerfile's builder — a floating uv tag would let the
-    # admin container resolve on any future release.
+    # uv version-pinned to a release satisfying pyproject's required-version
+    # (>=0.13.0) and to the root Dockerfile's builder — a floating uv tag
+    # would let the admin container resolve on any future release.
     image: ghcr.io/astral-sh/uv:0.13.10-python3.13-trixie-slim
     container_name: taskq-admin
     working_dir: /app

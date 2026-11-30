@@ -19,6 +19,7 @@ signals, NOTIFY, and schedule CRUD wiring.
 import asyncio
 from collections.abc import Awaitable, Callable, Collection, Iterable
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import ClassVar, Literal
 from uuid import UUID
@@ -95,6 +96,12 @@ from taskq.backend._enqueue import (
     _enqueue_with_conn,
 )
 from taskq.backend._notify import _SubscriberContext
+from taskq.backend._pg_capabilities import (
+    FLOOR_CAPABILITIES,
+    PgCapabilities,
+    probe_pg_capabilities,
+    require_supported_pg,
+)
 from taskq.backend._protocol import (
     BACKEND_PROTOCOL_VERSION,
     AttemptRow,
@@ -339,7 +346,8 @@ class PostgresBackend:
         self._wf_emit_capacity_subscribers: set[asyncio.Event] = set()
         self._wf_emit_capacity_lock: asyncio.Lock = asyncio.Lock()
 
-        self._sql: SqlTemplates = render(self._schema_name)
+        self._sql_bundles: dict[tuple[str, bool, bool], SqlTemplates] = {}
+        self._sql_override: SqlTemplates | None = None
         self._schedule_sql = ScheduleSql.build(self._schema_name)
         self._batch_sql: BatchSql = render_batch_sql(self._schema_name)
         # Rendered once here, not per heartbeat tick: the schema is fixed
@@ -374,6 +382,56 @@ class PostgresBackend:
         # dispatch round, so a settings change applies without rebuilding.
         self._claim_cursor = ClaimCursor(clock=self._clock.monotonic)
 
+        deps_capabilities = getattr(deps, "pg_capabilities", None)
+        self._capabilities: PgCapabilities | None = (
+            deps_capabilities if isinstance(deps_capabilities, PgCapabilities) else None
+        )
+
+    @property
+    def _sql(self) -> SqlTemplates:
+        """Statement bundle keyed by ``(schema, supports_on_conflict_do_select)``."""
+        if self._sql_override is not None:
+            return self._sql_override
+        use_do_select = (
+            not self._pool_is_pooled
+            and self.pg_capabilities_snapshot().supports_on_conflict_do_select
+        )
+        key = (self._schema_name, use_do_select, False)
+        bundle = self._sql_bundles.get(key)
+        if bundle is None:
+            bundle = replace(
+                render(self._schema_name), supports_on_conflict_do_select=use_do_select
+            )
+            self._sql_bundles[key] = bundle
+        return bundle
+
+    @_sql.setter
+    def _sql(self, bundle: SqlTemplates) -> None:
+        self._sql_override = bundle
+
+    def pg_capabilities_snapshot(self) -> PgCapabilities:
+        """Return known server capabilities synchronously, defaulting to PG 18 floor."""
+        deps_caps = getattr(self._deps, "pg_capabilities", None)
+        if isinstance(deps_caps, PgCapabilities):
+            return deps_caps
+        return self._capabilities or FLOOR_CAPABILITIES
+
+    async def pg_capabilities(self) -> PgCapabilities:
+        """Return server capabilities, probing ``worker_pool`` once if startup did not."""
+        deps_caps = getattr(self._deps, "pg_capabilities", None)
+        if isinstance(deps_caps, PgCapabilities):
+            return require_supported_pg(deps_caps)
+        if self._capabilities is None:
+            async with _bounded_checkout(self._deps.worker_pool, "pg-capabilities") as conn:
+                self._capabilities = require_supported_pg(
+                    await probe_pg_capabilities(conn, prefer_sql=self._pool_is_pooled)
+                )
+        return require_supported_pg(self._capabilities)
+
+    @property
+    def _pool_is_pooled(self) -> bool:
+        return bool(getattr(self._deps.settings, "pg_is_pooled", False))
+
     # ── Pool accessors (dynamic via self._deps for hot-reload) ────────
 
     @property
@@ -397,6 +455,10 @@ class PostgresBackend:
 
     supports_transactional_simulation: ClassVar[bool] = False
     supports_progress_stream: ClassVar[bool] = True
+    # Why: sweep_scheduled_to_pending issues pg_notify inside the promotion's
+    # own transaction, so the leader must not repeat the NOTIFY (see
+    # taskq.worker.leader._emits_scheduled_wake).
+    scheduled_to_pending_emits_wake: ClassVar[bool] = True
 
     def _enqueue_lock_budgets(self) -> tuple[float, float, float]:
         """The three single-enqueue advisory-lock wait budgets, read off the
@@ -906,10 +968,10 @@ class PostgresBackend:
 
         async with _bounded_checkout(self._worker_pool, "write_cancel_request") as conn:
             async with conn.transaction():
-                # ONE statement decides: the prev CTE's FOR UPDATE holds the
-                # row from probe through UPDATE, so a consumer re-queue
-                # cannot slip between the pending/scheduled arm and the
-                # running arm and escape both (the two-statement form's
+                # ONE statement decides: the UPDATE's row lock and EPQ
+                # re-check choose the arm from the locked row, so a consumer
+                # re-queue cannot slip between the pending/scheduled arm and
+                # the running arm and escape both (the two-statement form's
                 # vanished-request race; see cancel_request's template
                 # comment). Both arms' events are written by the same
                 # statement, so the report and the state can never disagree.
@@ -1121,11 +1183,12 @@ class PostgresBackend:
         The size the sweep actually uses (the sizer's effective tier, or
         an explicit ``batch_size`` override) is recorded before the call
         so the gauge reports reality rather than configuration.  An
-        aborted batch, server-side ``statement_timeout`` arriving as
-        ``asyncpg.QueryCanceledError`` (SQLSTATE 57014), or a client
-        ``command_timeout`` arriving as ``TimeoutError``; the two shapes
-        an aborted batch produces, counts against the breaker and
-        re-raises for the caller's transient-error handling.
+        aborted batch -- server-side ``statement_timeout`` arriving as
+        ``asyncpg.QueryCanceledError`` (SQLSTATE 57014), a client
+        ``command_timeout`` arriving as ``TimeoutError``, or cumulative
+        ``transaction_timeout`` arriving as a FATAL 25P04 socket death --
+        counts against the breaker and re-raises for the caller's
+        transient-error handling.
         """
         sizer = self._sweep_sizer(sweep_name)
         size = batch_size if batch_size is not None else sizer.effective_size()

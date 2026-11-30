@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import asyncpg
 import pytest
@@ -25,6 +26,7 @@ from taskq.worker._watchdog import (
 from taskq.worker.deps import WorkerDeps
 from tests._leader_stub_deps import stub_deps
 from tests._ns_patch import module_ns_proxy
+from tests._pg_capability_stub import pg_capability_checkout
 
 
 class _ExitSentinelError(Exception):
@@ -1160,6 +1162,8 @@ async def test_leader_dedicated_conn_uses_dispatcher_command_timeout(
         label: str = "",
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> object:
         captured["command_timeout"] = command_timeout
         return object()
@@ -1171,7 +1175,10 @@ async def test_leader_dedicated_conn_uses_dispatcher_command_timeout(
             leader_conn_factory=None,
             settings=SimpleNamespace(
                 pg_dsn_direct="postgresql://x:x@localhost/x",
+                pg_direct_tls=False,
+                pg_tcp_keepalive=True,
                 dispatcher_command_timeout=3.25,
+                pg_connect_timeout=10.0,
             ),
         ),
     )
@@ -1212,6 +1219,8 @@ async def test_open_leader_conn_dsn_fallback_applies_command_timeout(
         label: str = "",
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> object:
         captured["command_timeout"] = command_timeout
         return object()
@@ -1223,7 +1232,10 @@ async def test_open_leader_conn_dsn_fallback_applies_command_timeout(
             leader_conn_factory=None,
             settings=SimpleNamespace(
                 pg_dsn_direct="postgresql://x:x@localhost/x",
+                pg_direct_tls=False,
+                pg_tcp_keepalive=True,
                 dispatcher_command_timeout=3.25,
+                pg_connect_timeout=10.0,
             ),
         ),
     )
@@ -1290,6 +1302,8 @@ async def test_open_worker_deps_leader_factory_applies_dispatcher_command_timeou
         label: str,
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> _FakeConn:
         captured.append({"label": label, "command_timeout": command_timeout})
         return _FakeConn()
@@ -1298,6 +1312,11 @@ async def test_open_worker_deps_leader_factory_applies_dispatcher_command_timeou
 
     class _FakePool:
         """Caller-owned pool: open_worker_deps never closes it."""
+
+        def acquire(self, timeout: float | None = None) -> Any:
+            # The startup capability probe's one checkout (see
+            # tests/_pg_capability_stub).
+            return pg_capability_checkout()
 
     connections = WorkerConnections(
         dispatcher_pool=cast(asyncpg.Pool, _FakePool()),
@@ -1523,6 +1542,10 @@ class _QueryCanceledConn:
         self.calls += 1
         raise asyncpg.QueryCanceledError("canceling statement due to user request")
 
+    async def fetchrow(self, *args: object, **kwargs: object) -> object:
+        self.calls += 1
+        raise asyncpg.QueryCanceledError("canceling statement due to user request")
+
     def is_closed(self) -> bool:
         return False
 
@@ -1537,6 +1560,9 @@ def _leader_deps(**settings_overrides: object) -> WorkerDeps:
         schema_name="taskq",
         heartbeat_interval=0.05,
         dispatcher_command_timeout=2.5,
+        resolved_leader_lease=40.0,
+        pg_dsn_direct=None,
+        pg_connect_timeout=10.0,
         **settings_overrides,
     )
     return stub_deps(
@@ -1565,8 +1591,8 @@ async def test_election_loop_survives_query_canceled_probe() -> None:
     from taskq.worker.leader import MaintenanceLeader
 
     deps = _leader_deps()
-    deps.is_leader.set()
-    deps.leader_conn = cast(asyncpg.Connection, _QueryCanceledConn())
+    conn = _QueryCanceledConn()
+    deps.leader_conn = cast(asyncpg.Connection, conn)
     leader = MaintenanceLeader(
         deps, new_uuid(), cast(Backend, SimpleNamespace()), clock=SystemClock()
     )
@@ -1582,6 +1608,10 @@ async def test_election_loop_survives_query_canceled_probe() -> None:
         )
         assert deps.leader_conn is None, (
             "the wedged conn must be dropped so a later attempt rebuilds it"
+        )
+        assert conn.calls > 0, (
+            "the election statement never raised QueryCanceledError; the loop "
+            "failed on the test double's missing driver method instead"
         )
     finally:
         shutdown.set()
@@ -2233,6 +2263,9 @@ async def test_election_probe_cleanup_runs_before_guard_raises(
         async def fetchval(self, *a: object, **k: object) -> object:
             raise ValueError("unexpected bug")
 
+        async def fetchrow(self, *a: object, **k: object) -> object:
+            raise ValueError("unexpected bug")
+
         def is_closed(self) -> bool:
             return False
 
@@ -2566,6 +2599,8 @@ async def test_notify_dsn_factory_passes_command_timeout(
         label: str,
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> _FakeConn:
         captured.append({"label": label, "command_timeout": command_timeout})
         return _FakeConn()
@@ -2573,7 +2608,10 @@ async def test_notify_dsn_factory_passes_command_timeout(
     monkeypatch.setattr(deps_mod, "open_dedicated_conn", _fake_open)
 
     class _FakePool:
-        pass
+        def acquire(self, timeout: float | None = None) -> Any:
+            # The startup capability probe's one checkout (see
+            # tests/_pg_capability_stub).
+            return pg_capability_checkout()
 
     connections = WorkerConnections(
         dispatcher_pool=cast(asyncpg.Pool, _FakePool()),
@@ -2613,11 +2651,12 @@ async def test_open_dedicated_conn_passes_connection_timeout(
     monkeypatch.setattr(deps_mod, "apply_keepalive_to_conn", lambda *a, **k: False)
 
     await deps_mod.open_dedicated_conn(
-        "postgresql://x:x@localhost/x", label="cron", command_timeout=7.5
+        "postgresql://x:x@localhost/x", label="cron", connect_timeout=7.5
     )
 
     assert captured.get("timeout") == 7.5, (
-        f"open_dedicated_conn must pass timeout= to asyncpg.connect: {captured}"
+        "open_dedicated_conn must pass the operator's handshake bound as "
+        f"timeout= to asyncpg.connect: {captured}"
     )
 
 

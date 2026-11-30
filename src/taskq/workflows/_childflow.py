@@ -873,7 +873,16 @@ class CtxSpawnOps(_SpawnHost):
         # ``execute_flow_job``, the dev drive's ``_runner_for_flow``) —
         # each threads the worker's default deadline itself (the wf
         # start_to_close fix's own resolution chain).
-        child_runner = FlowRunner(compiled_obj, self._pool, self._wsql.schema)
+        child_runner = FlowRunner(
+            compiled_obj,
+            self._pool,
+            self._wsql.schema,
+            # the descendant's bundle inherits its parent's topology (the same
+            # way the worker default deadline threads): a child-flow spawn
+            # rides this pool, so its run-key claim must settle the server the
+            # same way the parent's does.
+            prefer_sql=self._wsql.prefer_sql,
+        )
         claim = await child_runner.create_flow(
             input=input,
             run_key=spawn_key,

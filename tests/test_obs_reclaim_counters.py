@@ -310,11 +310,24 @@ class _FabricatedTx:
         self._conn = conn
 
     async def __aenter__(self) -> "_FabricatedReturningConn":
+        await self.start()
         return self._conn
 
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
-        self._conn.tx_outcome = "ROLLBACK" if exc_type is not None else "COMMIT"
+        if exc_type is None:
+            await self.commit()
+        else:
+            await self.rollback()
         return False
+
+    async def start(self) -> None:
+        self._conn.tx_outcome = None
+
+    async def commit(self) -> None:
+        self._conn.tx_outcome = "COMMIT"
+
+    async def rollback(self) -> None:
+        self._conn.tx_outcome = "ROLLBACK"
 
 
 class _FabricatedReturningConn:
@@ -345,9 +358,23 @@ class _FabricatedReturningConn:
     def transaction(self) -> _FabricatedTx:
         return _FabricatedTx(self)
 
+    def is_in_transaction(self) -> bool:
+        return False
+
+    def is_closed(self) -> bool:
+        return False
+
     async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         if "current_setting" in sql:
-            return [{"current_setting": "0"}]
+            return [
+                {
+                    "prev_statement_timeout": "0",
+                    "prev_transaction_timeout": "0",
+                    "prev_transaction_timeout_ms": 0,
+                    "applied_statement_timeout_ms": 0,
+                    "prev_plan_cache_mode": "auto",
+                }
+            ]
         if "RETURNING" in sql:
             # The claim statement: the sweep's row loop reads these.
             return self._rows
@@ -370,8 +397,8 @@ def _fabricated_row(status: str, actor: str = "actor_alpha") -> dict[str, object
         "locked_by_worker": new_uuid(),
         "reclaim_reason": "lock_expired",
         "now_ts": now,
-        # The snap's RETURNING now carries the claim-time due time
-        # (``scheduled_at as due_at``, the attempt ledger's due stamp -
+        # The reclaim UPDATE's RETURNING carries the claim-time due time
+        # (``OLD.scheduled_at AS due_at``, the attempt ledger's due stamp -
         # 01.00.20_04_pre_attempt_due_at.sql). None is the honest legacy
         # value: the column is nullable and the batched attempt INSERT
         # accepts it, a row migrated from before the stamp has no due

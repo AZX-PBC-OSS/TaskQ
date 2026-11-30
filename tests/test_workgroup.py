@@ -32,6 +32,7 @@ from taskq.worker.workgroup import (
     _validate_config,
     load_workgroup_config,
 )
+from tests._pg_capability_stub import pg_capability_checkout, server_version_metadata
 
 
 class FakeStreamReader:
@@ -343,7 +344,9 @@ async def test_run_forever_health_kill() -> None:
     ):
         mock_loop.return_value.add_signal_handler = MagicMock()
         mock_health.return_value = False
-        mock_pool.return_value = MagicMock()
+        # A real-shaped pool: its acquire answers the open-time capability
+        # probe from startup metadata (the health check itself is mocked).
+        mock_pool.return_value = _FakeHealthPool()
 
         from taskq.worker.workgroup import run_forever
 
@@ -489,6 +492,7 @@ max_concurrency = 4
 [supervisor]
 shutdown_grace = 45.0
 burst_limit = 5
+health_pg_direct_tls = true
 
 [[workers]]
 name = "api"
@@ -508,6 +512,7 @@ stale_after = 30
     assert cfg.actors == "wg_actors_valid_config:registry"
     assert cfg.supervisor.shutdown_grace == 45.0
     assert cfg.supervisor.burst_limit == 5
+    assert cfg.supervisor.health_pg_direct_tls is True  # explicit
     assert cfg.supervisor.backoff_initial == 0.5  # default
     assert len(cfg.workers) == 2
     assert cfg.workers[0].name == "api"
@@ -1645,6 +1650,12 @@ class _FakeHealthPool:
         self.closed = False
         self.terminated = False
 
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The pool's open-time capability probe checkout (see
+        # tests/_pg_capability_stub): the health query itself is not reached
+        # by these lifecycle tests.
+        return pg_capability_checkout()
+
     async def close(self) -> None:
         self.close_calls += 1
         await self.close_wait.wait()
@@ -1811,6 +1822,154 @@ async def test_run_forever_fast_health_pool_close_not_terminated() -> None:
 
 
 @pytest.mark.asyncio
+async def test_run_forever_bounds_the_health_capability_probe_and_closes_the_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged startup probe refuses boot and releases the fresh pool.
+
+    The probe runs before the supervisor's ordinary shutdown lifecycle exists,
+    so its own timeout and refusal-path close are the only things that can keep
+    a dead server from parking startup with the pool's sockets left open.
+    """
+    import taskq.worker.workgroup as workgroup_mod
+
+    monkeypatch.setattr(workgroup_mod, "_HEALTH_POOL_COMMAND_TIMEOUT_SECS", 0.05)
+    fake_proc = FakeProcess(returncode=None)
+    fake_pool = _FakeHealthPool()
+    signal_handlers: dict[int, Any] = {}
+
+    async def hanging_probe(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(workgroup_mod, "probe_pg_capabilities", hanging_probe)
+    patches, _sigterm_registered, _health_pool_created = _install_run_forever_patches(
+        _make_health_enabled_config(), fake_proc, fake_pool, signal_handlers
+    )
+    with (
+        patches,
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(SystemExit) as refusal,
+    ):
+        await asyncio.wait_for(
+            workgroup_mod.run_forever(Path("/tmp/fake_wg_hung_capability_probe.toml")),
+            timeout=1,
+        )
+
+    assert refusal.value.code == 1
+    failure = next(event for event in captured if event["event"] == "workgroup.health_pool_failed")
+    assert "0.05s" in failure["error"]
+    assert fake_pool.closed is True
+    assert fake_pool.close_calls == 1
+    assert fake_pool.terminated is False
+
+
+@pytest.mark.asyncio
+async def test_run_forever_closes_the_health_pool_on_a_below_floor_refusal() -> None:
+    """The non-timeout refusal arm releases the pool before exiting too."""
+    import taskq.worker.workgroup as workgroup_mod
+
+    class _BelowFloorPool(_FakeHealthPool):
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout(170004)
+
+    fake_proc = FakeProcess(returncode=None)
+    fake_pool = _BelowFloorPool()
+    signal_handlers: dict[int, Any] = {}
+    patches, _sigterm_registered, _health_pool_created = _install_run_forever_patches(
+        _make_health_enabled_config(), fake_proc, fake_pool, signal_handlers
+    )
+    with patches, pytest.raises(SystemExit) as refusal:
+        await asyncio.wait_for(
+            workgroup_mod.run_forever(Path("/tmp/fake_wg_below_floor_capability_probe.toml")),
+            timeout=1,
+        )
+
+    assert refusal.value.code == 1
+    assert fake_pool.closed is True
+    assert fake_pool.close_calls == 1
+    assert fake_pool.terminated is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured_tls", "env_tls"),
+    [(True, None), (None, "true"), (False, "true")],
+    ids=["endpoint-override", "environment-fallback", "explicit-endpoint-disable"],
+)
+async def test_run_forever_health_pool_carries_the_tls_mode_of_its_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    configured_tls: bool | None,
+    env_tls: str | None,
+) -> None:
+    """An explicit health DSN takes its endpoint override, then the global env.
+
+    The supervisor still does not load all of ``WorkerSettings`` for an
+    explicit health DSN. It resolves just ``TASKQ_PG_DIRECT_TLS`` when the
+    TOML endpoint has no override, so the health pool cannot silently split
+    from the workers' TLS mode.
+    """
+    config = _make_health_enabled_config()
+    # An endpoint-level disable must also work when the global mode could not
+    # dial this endpoint: validation belongs to the effective override, not
+    # the environment value it replaces.
+    sslmode = "" if configured_tls is False and env_tls == "true" else "?sslmode=require"
+    config.supervisor.health_pg_dsn = f"postgresql://fake:fake@fake:5432/fake{sslmode}"
+    config.supervisor.health_pg_direct_tls = configured_tls
+    if env_tls is not None:
+        monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", env_tls)
+
+    fake_proc = FakeProcess(returncode=None)
+    signal_handlers: dict[int, Any] = {}
+    sigterm_registered = asyncio.Event()
+    health_pool_created = asyncio.Event()
+    captured: dict[str, Any] = {}
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> FakeProcess:
+        return fake_proc
+
+    async def capturing_create_pool(*args: Any, **kwargs: Any) -> _FakeHealthPool:
+        captured.update(kwargs)
+        health_pool_created.set()
+        return _FakeHealthPool()
+
+    def capture_handler(sig: int, handler: Any) -> None:
+        signal_handlers[sig] = handler
+        if sig == signal.SIGTERM:
+            sigterm_registered.set()
+
+    with (
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        patch("asyncio.get_running_loop") as loop_mock,
+        patch("taskq.worker.workgroup._child_health_check", new_callable=AsyncMock) as health_mock,
+        patch("taskq.worker.workgroup.asyncpg.create_pool", new=capturing_create_pool),
+    ):
+        loop_mock.return_value.add_signal_handler = capture_handler
+        health_mock.return_value = True
+
+        from taskq.worker.workgroup import run_forever
+
+        task = asyncio.create_task(run_forever(Path("/tmp/fake_wg_health_tls.toml")))
+        await _wait_for_run_forever_startup(sigterm_registered, health_pool_created)
+        signal_handlers[signal.SIGTERM]()
+        await asyncio.wait_for(task, timeout=5)
+
+    expected_tls = configured_tls if configured_tls is not None else env_tls == "true"
+    if expected_tls:
+        assert captured["direct_tls"] is True
+    else:
+        assert "direct_tls" not in captured
+    assert captured["init_size"] == 1
+    assert captured["command_timeout"] == 5.0, (
+        "the supervisor's health queries need the same per-statement bound as the other CLI pools"
+    )
+    # 'auto' on a static-DSN pool: one warm connection kept as the floor so a
+    # quiet health pool never drains to zero between probes.
+    assert captured["min_size"] == 1
+
+
+@pytest.mark.asyncio
 async def test_run_forever_liveness_restarts_crashed_child() -> None:
     """Liveness monitor detects a crashed child and restarts it."""
     config = WorkgroupConfig(
@@ -1955,6 +2114,11 @@ class _BlackHoleConn:
         self.hang_entered = asyncio.Event()
         self.hang_cancelled = asyncio.Event()
         self.answered = asyncio.Event()
+
+    def get_server_version(self) -> object:
+        # The pool's open-time capability probe reads startup metadata, as a
+        # real connection answers it; only the health query is black-holed.
+        return server_version_metadata()
 
     async def fetchrow(self, sql: str, *args: object) -> dict[str, Any] | None:
         if args[1] == self._hang_label:

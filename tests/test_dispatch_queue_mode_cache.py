@@ -290,6 +290,10 @@ async def test_backend_instances_cache_independently(
     def _deps(proxy: _RecordingDispatchPool) -> object:
         class _Deps:
             dispatcher_pool = proxy
+            # The backend reads the capability probe's pool from worker_pool
+            # (the role every BackendDeps carries); dispatch is what this
+            # test measures, so the same proxy stands in for it.
+            worker_pool = proxy
 
         deps = _Deps()
         deps.settings = _settings_for(module_pg_schema)  # type: ignore[reportAttributeAccessIssue]  # Why: the stub deps satisfies BackendDeps structurally at runtime.

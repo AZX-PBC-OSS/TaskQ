@@ -212,13 +212,11 @@ async def sweep_join_rederive(
         firable = summary["firable"]
         fired: tuple[FiredJoin, ...] = ()
         if firable:
-            # Ids minted app-side (uuid7 via the seam); the fire
-            # statement re-derives the firable set under the row locks
-            # this transaction still holds — deterministic — and
-            # refuses rows beyond the minted pool (they stay firable
-            # next pass, never NULL-id fired).
-            fire_ids = [new_uuid() for _ in range(firable)]
-            winners = await conn.fetch(wsql.sweep_fire, fire_ids, batch_size)
+            # The fire statement re-derives the firable set under the row
+            # locks this transaction still holds — deterministic — and the
+            # fire row's id is minted server-side by wf_join_fire's column
+            # default, so nothing but the batch bound crosses the wire.
+            winners = await conn.fetch(wsql.sweep_fire, batch_size)
             fired_joins: list[FiredJoin] = []
             for w in winners:
                 # The winner's reducer runs inside this tx (the

@@ -21,6 +21,7 @@ converges (no re-conversion, no duplicate policies).
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
@@ -36,7 +37,11 @@ from taskq.migrate import (
     list_invalid_indexes,
 )
 from taskq.settings import WorkerSettings
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.testing.pg import create_pending_job
 from taskq.timescale import enable_hypertables
 from taskq.worker._leader_shared import prune_terminal_jobs
@@ -44,7 +49,7 @@ from taskq.worker._leader_shared import prune_terminal_jobs
 pytestmark = pytest.mark.integration
 
 _TIMESCALE_IMAGE = (
-    os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.30.1-pg18"
+    os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.32.1-pg18"
 )
 _AGED = datetime.now(UTC) - timedelta(hours=6)
 
@@ -54,12 +59,14 @@ def flip_dsn() -> Iterator[str]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE,
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
 
 
@@ -223,6 +230,389 @@ async def test_flag_flip_cycle_with_work_in_the_middle(
         "pruned jobs' events ride the cascade away; none may be orphaned"
     )
     await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+async def test_preconverted_job_events_receives_storage_tuning_on_parent_and_chunks(
+    flip_dsn: str, flip_conn: asyncpg.Connection
+) -> None:
+    """An existing hypertable must take 01.00.44_04 on its parent AND chunks.
+
+    Fresh deploys tune ``job_events`` before conversion. The production
+    upgrade order is the reverse: a schema already converted by an earlier
+    release applies the tuning to an existing hypertable with existing
+    chunks. Tuning only the parent would leave the actual event storage on
+    the old autovacuum and truncation behavior.
+    """
+    conn = flip_conn
+    schema = "atk_flip_pg18_storage"
+    await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    try:
+        await apply_pending(conn, schema=schema, target="01.00.43_01")
+        await enable_hypertables(
+            conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
+        )
+        job_id = await create_pending_job(conn, schema)
+        await conn.execute(
+            f'INSERT INTO "{schema}".job_events (job_id, kind, detail) '
+            "VALUES ($1, 'progress', '{}'::jsonb)",
+            job_id,
+        )
+        chunks_before = await conn.fetchval(
+            "SELECT count(*) FROM timescaledb_information.chunks "
+            "WHERE hypertable_schema = $1 AND hypertable_name = 'job_events'",
+            schema,
+        )
+        assert chunks_before > 0, "the upgrade fixture must own a pre-existing event chunk"
+
+        applied = await apply_pending(conn, schema=schema, target="01.00.44_04")
+
+        assert [m.key for m in applied] == [
+            "01.00.44_01:pre",
+            "01.00.44_02:pre",
+            "01.00.44_03:pre",
+            "01.00.44_04:pre",
+        ]
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1', job_id
+            )
+            == 1
+        )
+        rows = await conn.fetch(
+            """
+            SELECT c.relname, c.reloptions
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.oid = $1::regclass
+               OR c.oid IN (
+                   SELECT chunk.oid
+                   FROM timescaledb_information.chunks info
+                   JOIN pg_namespace chunk_ns ON chunk_ns.nspname = info.chunk_schema
+                   JOIN pg_class chunk
+                     ON chunk.relnamespace = chunk_ns.oid
+                    AND chunk.relname = info.chunk_name
+                   WHERE info.hypertable_schema = $2
+                     AND info.hypertable_name = 'job_events'
+               )
+            """,
+            f'"{schema}".job_events',
+            schema,
+        )
+        expected = {
+            "autovacuum_vacuum_insert_scale_factor=0.05",
+            "autovacuum_vacuum_max_threshold=500000",
+            "vacuum_truncate=false",
+        }
+        assert len(rows) == chunks_before + 1
+        for row in rows:
+            assert expected <= set(row["reloptions"] or ()), (
+                f"{row['relname']} did not inherit the event-table tuning: {row['reloptions']}"
+            )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+async def test_converted_chunks_inherit_the_tuning_applied_before_conversion(
+    flip_dsn: str, flip_conn: asyncpg.Connection
+) -> None:
+    """The fresh-deploy order: migrations first, hypertable conversion after.
+
+    TimescaleDB propagates a hypertable's reloptions to chunks it creates, so
+    ``01.00.44_04`` applied before ``enable_hypertables`` must reach the chunks
+    the conversion then makes - not only the parent. The other order (a
+    pre-converted hypertable taking the tuning) is pinned by
+    ``test_preconverted_job_events_receives_storage_tuning_on_parent_and_chunks``;
+    together they prove the propagation in both directions.
+    """
+    conn = flip_conn
+    schema = "atk_flip_pg18_fresh_order"
+    await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    try:
+        await apply_pending(conn, schema=schema)
+        job_id = await create_pending_job(conn, schema)
+        await conn.execute(
+            f'INSERT INTO "{schema}".job_events (job_id, kind, detail) '
+            "VALUES ($1, 'progress', '{}'::jsonb)",
+            job_id,
+        )
+        await enable_hypertables(
+            conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
+        )
+        chunks = await conn.fetchval(
+            "SELECT count(*) FROM timescaledb_information.chunks "
+            "WHERE hypertable_schema = $1 AND hypertable_name = 'job_events'",
+            schema,
+        )
+        assert chunks > 0, "the conversion must have created at least one chunk"
+
+        rows = await conn.fetch(
+            """
+            SELECT chunk.relname, chunk.reloptions
+            FROM timescaledb_information.chunks info
+            JOIN pg_namespace chunk_ns ON chunk_ns.nspname = info.chunk_schema
+            JOIN pg_class chunk
+              ON chunk.relnamespace = chunk_ns.oid
+             AND chunk.relname = info.chunk_name
+            WHERE info.hypertable_schema = $1 AND info.hypertable_name = 'job_events'
+            """,
+            schema,
+        )
+        expected = {
+            "autovacuum_vacuum_insert_scale_factor=0.05",
+            "autovacuum_vacuum_max_threshold=500000",
+            "vacuum_truncate=false",
+        }
+        assert len(rows) == chunks
+        for row in rows:
+            assert expected <= set(row["reloptions"] or ()), (
+                f"{row['relname']} did not inherit the tuning the parent carried "
+                f"before conversion: {row['reloptions']}"
+            )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+async def test_preconverted_hypertables_take_the_pg18_tuning_lz4_and_index_drop(
+    flip_dsn: str, flip_conn: asyncpg.Connection
+) -> None:
+    """The production upgrade order for the pg18 round: already-hypertabled
+    archive/event tables, then 01.00.44_05..12.
+
+    The chunk-walking files must reach parent AND chunks on an existing
+    hypertable: 01.00.44_06's archive reloptions, 01.00.44_09's lz4 columns,
+    and 01.00.44_11's index drop. A file that only touched the parent would
+    leave the actual storage on the old behaviour (or leave every chunk's
+    copy of the dropped index paying write amplification).
+    """
+    conn = flip_conn
+    schema = "atk_flip_pg18_round"
+    await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    try:
+        await apply_pending(conn, schema=schema, target="01.00.43_01")
+        await enable_hypertables(
+            conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
+        )
+        # One chunk per hypertable so the chunk-walking files have work to do.
+        job_id = await create_pending_job(conn, schema)
+        await conn.execute(
+            f'INSERT INTO "{schema}".job_events (job_id, kind, detail) '
+            "VALUES ($1, 'progress', '{}'::jsonb)",
+            job_id,
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs_archive '
+            "(id, actor, queue, payload, max_attempts, retry_kind, status, "
+            "scheduled_at, finished_at, expire_at) "
+            "VALUES ($1, 'ops', 'default', '{}'::jsonb, 3, 'transient', "
+            "'succeeded', clock_timestamp() - interval '2 hours', "
+            "clock_timestamp() - interval '1 hour', clock_timestamp() + interval '1 day')",
+            job_id,
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".job_attempts_archive '
+            "(job_id, attempt, started_at, finished_at) "
+            "VALUES ($1, 1, clock_timestamp() - interval '2 hours', "
+            "clock_timestamp() - interval '1 hour')",
+            job_id,
+        )
+
+        applied = await apply_pending(conn, schema=schema)
+        # The whole round applies on the pre-converted shape. The chain's exact
+        # inventory is pinned by the capability guard; here the claim is that
+        # these files run at all on an existing hypertable schema.
+        applied_keys = {m.key for m in applied}
+        assert {
+            "01.00.44_06:pre",
+            "01.00.44_09:pre",
+            "01.00.44_10:pre",
+            "01.00.44_11:pre",
+        } <= applied_keys, sorted(applied_keys)
+
+        chunk_relations = await conn.fetch(
+            """
+            SELECT info.hypertable_name, chunk.relname AS chunk_name, chunk.oid AS chunk_oid
+            FROM timescaledb_information.chunks info
+            JOIN pg_namespace chunk_ns ON chunk_ns.nspname = info.chunk_schema
+            JOIN pg_class chunk
+              ON chunk.relnamespace = chunk_ns.oid
+             AND chunk.relname = info.chunk_name
+            WHERE info.hypertable_schema = $1
+            """,
+            schema,
+        )
+        assert {r["hypertable_name"] for r in chunk_relations} == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+
+        # 01.00.44_06: the archive tuning reached every chunk.
+        archive_expected = {
+            "autovacuum_vacuum_insert_scale_factor=0.05",
+            "autovacuum_vacuum_threshold=500",
+            "autovacuum_vacuum_max_threshold=200000",
+            "vacuum_truncate=false",
+        }
+        for hypertable in ("jobs_archive", "job_attempts_archive"):
+            rows = await conn.fetch(
+                """
+                SELECT c.relname, c.reloptions
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.oid = $1::regclass
+                   OR c.oid IN (
+                       SELECT chunk.oid
+                       FROM timescaledb_information.chunks info
+                       JOIN pg_namespace chunk_ns ON chunk_ns.nspname = info.chunk_schema
+                       JOIN pg_class chunk
+                         ON chunk.relnamespace = chunk_ns.oid
+                        AND chunk.relname = info.chunk_name
+                       WHERE info.hypertable_schema = $2
+                         AND info.hypertable_name = $3
+                   )
+                """,
+                f'"{schema}".{hypertable}',
+                schema,
+                hypertable,
+            )
+            assert rows, hypertable
+            for row in rows:
+                assert archive_expected <= set(row["reloptions"] or ()), (
+                    f"{hypertable}.{row['relname']} did not take the archive tuning: "
+                    f"{row['reloptions']}"
+                )
+
+        # 01.00.44_11: the per-job archive index is gone from parent AND chunks.
+        surviving = await conn.fetchval(
+            """
+            SELECT count(*)
+            FROM pg_index i
+            JOIN pg_class idx ON idx.oid = i.indexrelid
+            JOIN pg_namespace n ON n.oid = idx.relnamespace
+            WHERE idx.relname LIKE 'job_attempts_archive_job_id_idx%%'
+              AND (
+                  n.nspname = $1
+                  OR i.indrelid IN (
+                      SELECT chunk.oid
+                      FROM timescaledb_information.chunks info
+                      JOIN pg_namespace chunk_ns ON chunk_ns.nspname = info.chunk_schema
+                      JOIN pg_class chunk
+                        ON chunk.relnamespace = chunk_ns.oid
+                       AND chunk.relname = info.chunk_name
+                      WHERE info.hypertable_schema = $1
+                        AND info.hypertable_name = 'job_attempts_archive'
+                  )
+              )
+            """,
+            schema,
+        )
+        assert surviving == 0, "a chunk still carries the dropped per-job archive index"
+
+        # 01.00.44_09: lz4 reached the hypertable columns on parent and chunks.
+        lz4_available = await conn.fetchval(
+            "SELECT 'lz4' = ANY(enumvals) FROM pg_catalog.pg_settings "
+            "WHERE name = 'default_toast_compression'"
+        )
+        if lz4_available:
+            lz4_columns = {
+                "jobs_archive": (
+                    "payload",
+                    "result",
+                    "progress_state",
+                    "error_traceback",
+                    "metadata",
+                ),
+                "job_attempts_archive": ("error_traceback", "error_message", "metadata"),
+                "job_events": ("detail",),
+            }
+            for hypertable, columns in lz4_columns.items():
+                compressed = await conn.fetch(
+                    """
+                    SELECT c.relname, a.attname, a.attcompression
+                    FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    WHERE a.attnum > 0
+                      AND NOT a.attisdropped
+                      AND a.attname = ANY($4::text[])
+                      AND (
+                          c.oid = $1::regclass
+                          OR c.oid IN (
+                              SELECT chunk.oid
+                              FROM timescaledb_information.chunks info
+                              JOIN pg_namespace chunk_ns
+                                ON chunk_ns.nspname = info.chunk_schema
+                              JOIN pg_class chunk
+                                ON chunk.relnamespace = chunk_ns.oid
+                               AND chunk.relname = info.chunk_name
+                              WHERE info.hypertable_schema = $2
+                                AND info.hypertable_name = $3
+                          )
+                      )
+                    """,
+                    f'"{schema}".{hypertable}',
+                    schema,
+                    hypertable,
+                    list(columns),
+                )
+                relation_names = {hypertable} | {
+                    str(row["chunk_name"])
+                    for row in chunk_relations
+                    if row["hypertable_name"] == hypertable
+                }
+                expected = {(relation, column) for relation in relation_names for column in columns}
+                actual = {
+                    (str(row["relname"]), str(row["attname"])): row["attcompression"]
+                    for row in compressed
+                }
+                assert set(actual) == expected, (
+                    f"{hypertable}'s parent/chunk LZ4 column set differs: "
+                    f"missing={sorted(expected - set(actual))}, "
+                    f"unexpected={sorted(set(actual) - expected)}"
+                )
+                for (relation, column), compression in actual.items():
+                    # ``attcompression`` is a "char" column: asyncpg hands it
+                    # back as one byte; 'l' = lz4, 'p' = pglz, '' = default.
+                    assert compression == b"l", (
+                        f"{relation}.{column} is {compression!r}, not lz4 ('l')"
+                    )
+
+        # The TimescaleDB unique key (job_id, attempt, started_at) must serve
+        # the same per-job read after the parent/chunk index drop. Execute the
+        # production read with buffer accounting: a parent-only proof would
+        # miss a chunk that fell back to a sequential scan. A bitmap scan may
+        # still sort the small per-job result; the dropped key's required
+        # property is the unique-key seek, not order preservation.
+        from taskq.backend._sql_templates import render as render_backend_sql
+
+        plan_rows = await conn.fetch(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+            + render_backend_sql(schema).get_archived_attempts,
+            job_id,
+        )
+        document = plan_rows[0][0]
+        parsed = json.loads(document) if isinstance(document, str) else document
+        stack = [parsed[0]["Plan"]]
+        nodes = []
+        while stack:
+            node = stack.pop()
+            nodes.append(node)
+            stack.extend(node.get("Plans", []))
+        archive_nodes = [
+            node
+            for node in nodes
+            if node.get("Relation Name") == "job_attempts_archive"
+            or str(node.get("Relation Name", "")).startswith("_hyper_")
+        ]
+        assert archive_nodes, f"the archive read touched no hypertable relation: {nodes!r}"
+        assert all(node.get("Node Type") != "Seq Scan" for node in archive_nodes), nodes
+        assert any(
+            str(node.get("Index Name", "")).endswith(
+                "job_attempts_archive_job_attempt_started_at_uniq"
+            )
+            for node in nodes
+        ), f"the TimescaleDB unique key did not serve the archive read: {nodes!r}"
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
 
 async def test_flip_cycle_checksum_ledger_survives_a_fresh_cycle(flip_dsn: str) -> None:

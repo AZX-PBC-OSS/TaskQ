@@ -55,6 +55,7 @@ from taskq.testing._shared_containers import (
     DRAGONFLY_RESOURCE_FLAGS,
     creator_labels,
     skip_test_without_docker,
+    with_ephemeral_data,
 )
 from tests.conftest import free_host_port
 from tests.system_e2e._harness import WorkerProc, reap, spawn_worker, wait_worker_ready
@@ -102,12 +103,11 @@ def kill9_redis() -> Iterator[RedisContainer]:
     from testcontainers.community.redis import RedisContainer
 
     port = free_host_port()
-    with (
+    with with_ephemeral_data(
         RedisContainer(image=DRAGONFLY_IMAGE)
         .with_command(DRAGONFLY_RESOURCE_FLAGS)
         .with_kwargs(labels=creator_labels())
-        .with_bind_ports(6379, port)
-    ) as rc:
+    ).with_bind_ports(6379, port) as rc:
         yield rc
 
 

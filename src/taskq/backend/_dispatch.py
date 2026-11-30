@@ -15,9 +15,10 @@ import asyncio
 import sys
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID
 
 import asyncpg
@@ -32,6 +33,9 @@ from taskq.backend._records import (
     _job_row_from_record,
 )
 from taskq.backend._sql_templates import SqlTemplates
+from taskq.connections import (
+    _bounded_release,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded pool release (bounded reset, never raises); the dispatch round acquires explicitly to time its wait, so it borrows only the release half.
+)
 from taskq.constants import (
     require_schema,
 )
@@ -265,8 +269,19 @@ async def _dispatch_batch(
     # resolve, the probe, and the claim.
     acquire_started = time.monotonic()
     pool_ctx = dispatcher_pool.acquire(timeout=acquire_timeout)
+    # asyncpg's acquire() is both awaitable and an async context manager, and the
+    # two release through different paths. Pick the release path from the shape
+    # actually returned, matching _bounded_checkout.
+    awaitable_acquire = isinstance(pool_ctx, Awaitable)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the stubs type acquire() as always-awaitable; the else arm exists for stand-in pools that model only the context-manager half.
+    pool_cm: AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy] | None = (
+        None
+        if awaitable_acquire
+        else cast("AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy]", pool_ctx)
+    )
     try:
-        conn = await pool_ctx.__aenter__()
+        conn: asyncpg.pool.PoolConnectionProxy = (
+            await pool_ctx if pool_cm is None else await pool_cm.__aenter__()
+        )
     except asyncio.CancelledError:
         record_pool_acquire_duration(queue_attr, time.monotonic() - acquire_started)
         raise
@@ -420,11 +435,12 @@ async def _dispatch_batch(
         except asyncpg.exceptions.InternalClientError:
             # A server-side abort (a 1ms statement_timeout is the sharpest
             # case) can land in the driver's own protocol handling instead
-            # of the statement's: the connection's state machine is then
-            # mid-operation and every later acquire on it wedges the pool
-            # (observed as "cannot switch to state 12; another operation
-            # is in progress" repeating every round until the worker
-            # stalls). This round is autocommit, so asyncpg's release
+            # of the statement's: the connection is then left mid-operation
+            # (asyncpg reports it as a protocol desync, an
+            # InternalClientError whose message numbers an internal state)
+            # and every later acquire on it wedges the pool: the same
+            # opaque error repeats every round until the worker stalls.
+            # This round is autocommit, so asyncpg's release
             # taint logic never discards the connection on our exit:
             # terminate it explicitly; the pool's release drops a closed
             # connection and grows a replacement on the next acquire. The
@@ -434,10 +450,17 @@ async def _dispatch_batch(
             raise
     finally:
         # Release the checked-out connection on every body exit, normal or
-        # exceptional. The in-flight exception info is forwarded so
-        # __aexit__ sees exactly what the async-with form would have
-        # passed it.
-        await pool_ctx.__aexit__(*sys.exc_info())
+        # exceptional. The acquire is explicit because its wait is metered;
+        # the release goes through the bounded release so a release that hangs
+        # on a parked/dead connection cannot turn an already-committed claim
+        # into a round error whose retry duplicates the claimed rows. A
+        # context-manager-only stand-in pool has no release to bound; the
+        # context's own exit is used verbatim (the same arm _bounded_checkout
+        # documents - unreachable for a real asyncpg pool).
+        if pool_cm is None:
+            await _bounded_release(dispatcher_pool, conn, "dispatch")
+        else:
+            await pool_cm.__aexit__(*sys.exc_info())
     return rows
 
 

@@ -46,8 +46,9 @@ import pytest_asyncio
 
 from taskq._ids import new_uuid
 from taskq.constants import schema_lock_name
-from taskq.testing.fixtures import ModulePgSchema, _create_worker
-from taskq.worker.leader import build_leader_lease_sql
+from taskq.testing.fixtures import ModulePgSchema
+from taskq.testing.pg import _create_worker
+from taskq.worker.leader import LeaderElection, build_leader_lease_sql
 
 pytestmark = pytest.mark.integration
 
@@ -93,6 +94,20 @@ async def _elect(
     """
     elect_sql, _, _ = build_leader_lease_sql(schema)
     return await conn.fetchval(elect_sql, worker_id, lease_secs, stale_after_secs)
+
+
+async def _elect_result(
+    conn: asyncpg.Connection,
+    schema: str,
+    worker_id: UUID,
+    *,
+    lease_secs: float = _LEASE_SECS,
+    stale_after_secs: float = _STALE_AFTER_SECS,
+) -> LeaderElection | None:
+    """Run the production elect statement; the classified win, or ``None``."""
+    elect_sql, _, _ = build_leader_lease_sql(schema)
+    row = await conn.fetchrow(elect_sql, worker_id, lease_secs, stale_after_secs)
+    return None if row is None else LeaderElection.from_row(row, worker_id)
 
 
 async def _renew(
@@ -464,6 +479,46 @@ async def test_the_recorded_holder_can_re_elect_its_own_live_row(
     assert took is None
     row = await _leader_row(lease_conn, schema)
     assert row is not None and row["worker_id"] == holder
+
+
+async def test_the_elect_reports_how_the_row_changed_hands(
+    module_pg_schema: ModulePgSchema, lease_conn: asyncpg.Connection
+) -> None:
+    """The elect's own ``RETURNING`` classifies the win: a row that did not
+    exist is ``elected``, the recorded holder re-winning its own row is
+    ``refreshed``, and taking a lapsed predecessor's row is ``took_over``
+    naming that predecessor.
+
+    Read off the statement that performed the write, so a peer's election
+    landing between any caller's read and its own write cannot mislabel the
+    handover - which is the whole reason the classification is not a second
+    query.
+    """
+    schema = module_pg_schema.schema_name
+    holder, taker = new_uuid(), new_uuid()
+    await _create_worker(lease_conn, schema, holder)
+    await _create_worker(lease_conn, schema, taker)
+
+    first = await _elect_result(lease_conn, schema, holder)
+    assert first is not None
+    assert first.transition == "elected", f"a fresh row must read as elected: {first!r}"
+    assert first.previous_worker_id is None
+
+    again = await _elect_result(lease_conn, schema, holder)
+    assert again is not None
+    assert again.transition == "refreshed", (
+        f"the recorded holder re-winning its own row must read as a refresh: {again!r}"
+    )
+    assert again.previous_worker_id == holder
+
+    await _backdate_holder(lease_conn, schema, stale_after_secs=_STALE_AFTER_SECS)
+    taken = await _elect_result(lease_conn, schema, taker)
+    assert taken is not None
+    assert taken.transition == "took_over", (
+        f"taking a lapsed predecessor's row must read as a takeover: {taken!r}"
+    )
+    assert taken.previous_worker_id == holder, "a takeover must name the holder it displaced"
+    assert taken.elected_at != again.elected_at, "a takeover begins a new term"
 
 
 async def test_a_holder_can_extend_its_own_row_repeatedly(

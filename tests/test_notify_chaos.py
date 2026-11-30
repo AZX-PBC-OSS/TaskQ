@@ -30,7 +30,11 @@ from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import wake_channel
 from taskq.settings import WorkerSettings
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    persistent_test_volume,
+    skip_test_without_docker,
+)
 from taskq.testing.fixtures import _create_worker
 from taskq.testing.settings import make_integration_settings
 from taskq.worker.notify import (
@@ -104,7 +108,9 @@ def pg_container_function_scoped() -> Iterator[PostgresContainer]:
         dbname="taskq",
     ).with_kwargs(labels=creator_labels())
     container.with_bind_ports(5432, free_host_port())
-    with container:
+    # This restart fixture's cluster state must survive `docker stop`+`start`,
+    # so it uses a labelled named volume rather than an ephemeral tmpfs.
+    with persistent_test_volume(container, purpose="notify-chaos"), container:
         yield container
 
 

@@ -218,6 +218,53 @@ def uuid7_of(value: str) -> Any:
     return _uuid.UUID(value)
 
 
+def _packing_basis(record: dict[str, Any], fillfactor: int) -> dict[str, Any]:
+    """The recorded derivation basis for the fixture table's page packing.
+
+    The envelope law (``newest_fit_buffers = 2 x park_heap_pages + 18``,
+    ceiling = that + the record's 24-buffer margin) is universal; the page
+    count it multiplies is a property of how the table packs, which is a
+    shipped storage setting (``jobs`` reserves HOT room since 01.00.44_01).
+    The record carries one measured basis per fillfactor so a packing change
+    cannot be absorbed silently by a stale ceiling.
+    """
+    bases = record["packing_basis"]["by_fillfactor"]
+    basis = bases.get(str(fillfactor))
+    assert basis is not None, (
+        f"the control has no derivation basis for jobs fillfactor {fillfactor} "
+        f"(recorded: {sorted(bases)}). The envelope's park_heap_pages moves with "
+        "page packing: measure this fixture's arm at that packing and check the "
+        "basis in BEFORE adopting it as the threshold."
+    )
+    # The basis must obey the record's law, not merely be a number.
+    assert basis["measured_execution_node_buffers_newest_fit"] == (
+        2 * basis["park_heap_pages"] + 18
+    ), basis
+    assert basis["derived_ceiling"] == (basis["measured_execution_node_buffers_newest_fit"] + 24), (
+        basis
+    )
+    return basis
+
+
+async def _jobs_fillfactor(conn: asyncpg.Connection, schema: str) -> int:
+    options = await conn.fetchval(
+        "SELECT coalesce(reloptions, '{}') FROM pg_class WHERE oid = $1::regclass",
+        f'"{schema}".jobs',
+    )
+    for option in options or ():
+        if option.startswith("fillfactor="):
+            return int(option.partition("=")[2])
+    return 100
+
+
+async def _jobs_relpages(conn: asyncpg.Connection, schema: str) -> int:
+    pages = await conn.fetchval(
+        "SELECT relpages FROM pg_class WHERE oid = $1::regclass",
+        f'"{schema}".jobs',
+    )
+    return int(pages or 0)
+
+
 @pytest.mark.integration
 async def test_newest_fit_and_oldest_fit_envelopes_and_declaration_mapping(
     wf_conn: asyncpg.Connection,
@@ -294,10 +341,13 @@ async def test_newest_fit_and_oldest_fit_envelopes_and_declaration_mapping(
         f"the declared chain sources' own keys must be exactly S=1000; got {len(declared_keys)}"
     )
 
-    # The derivation record binds the fixture (checked in BEFORE first run).
+    # The derivation record binds the fixture (checked in BEFORE first run),
+    # per page packing: the fixture table's own fillfactor picks the basis.
     record = json.loads((Path(__file__).parent / "data" / "wf_emit_park_envelope.json").read_text())
     assert record["derivation_facts"]["park_heap_pages"] == 91
     assert record["derivation_facts"]["derived_ceiling"] == 224
+    basis = _packing_basis(record, await _jobs_fillfactor(wf_conn, wf_schema))
+    ceiling = basis["derived_ceiling"]
 
     schema = wf_schema
     flow_id = str(new_uuid())
@@ -309,6 +359,15 @@ async def test_newest_fit_and_oldest_fit_envelopes_and_declaration_mapping(
     await arm.seed(
         [(jid, 100) for jid in arm.ids[:999]] + [(arm.ids[999], 1)],
         step_keys=mapping_keys,
+    )
+    # The basis is the fixture's OWN page count: if the packing moves, the
+    # recorded page count stops matching and the ceiling's provenance is
+    # stale — fail loudly instead of grading against it.
+    pages = await _jobs_relpages(wf_conn, schema)
+    assert abs(pages - basis["park_heap_pages"]) <= 2, (
+        f"the fixture's jobs table spans {pages} pages but the recorded "
+        f"{basis['derived_ceiling']}-buffer basis assumed "
+        f"{basis['park_heap_pages']}: re-measure the arm and check in a new basis"
     )
     # THE MAPPING (declared key → its own durable row): exactly one
     # current exact-park row per declared source, BEFORE the plan checks.
@@ -333,9 +392,9 @@ async def test_newest_fit_and_oldest_fit_envelopes_and_declaration_mapping(
     assert removed == 999, (
         f"the newest-fit scan examines the whole parked prefix: 999 removals, got {removed}"
     )
-    assert execution <= record["derivation_facts"]["derived_ceiling"], (
+    assert execution <= ceiling, (
         f"the newest-fit envelope: {execution} execution-node buffers over "
-        f"the ceiling 224 (checked-in basis: {record['derivation_facts']})"
+        f"the ceiling {ceiling} (basis: {basis})"
     )
 
     # ── OLDEST-FIT (parks-only, pinned contiguous order) ──
@@ -355,7 +414,7 @@ async def test_newest_fit_and_oldest_fit_envelopes_and_declaration_mapping(
     park_nodes = [n for n in nodes if n.get("Index Name") == "jobs_wf_emit_park_idx"]
     assert len(park_nodes) == 1
     assert int(park_nodes[0].get("Rows Removed by Filter", 0)) == 0
-    assert execution <= record["derivation_facts"]["derived_ceiling"]
+    assert execution <= ceiling
 
     # ── THE INTERLEAVED RED (the pinned order is part of the fixture) ──
     # The SAME logical rows as the newest-fit arm, physically interleaved.
@@ -369,9 +428,9 @@ async def test_newest_fit_and_oldest_fit_envelopes_and_declaration_mapping(
     # The interleaved layout destroys the park-index page locality (the
     # round-7 build measured 1004 against the pinned 200); any legal-plan
     # run over it must exceed the envelope — the detection-power proof.
-    assert execution > record["derivation_facts"]["derived_ceiling"], (
+    assert execution > ceiling, (
         f"the interleaved layout must exceed the envelope (the recorded "
-        f"1,004-vs-200 separation); measured {execution}"
+        f"1,004-vs-200 separation); measured {execution} against {ceiling}"
     )
 
 

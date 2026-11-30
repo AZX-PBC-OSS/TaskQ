@@ -59,20 +59,41 @@ async def test_rate_limit_window_entries_primary_key(
     assert pk_cols == {"bucket_name", "ts", "request_id"}
 
 
-async def test_rate_limit_window_entries_lookup_index(
+async def test_rate_limit_window_entries_lookup_is_served_by_the_primary_key(
     pg_conn: asyncpg.Connection, settings: TaskQSettings
 ) -> None:
+    """The per-bucket window read is served by the primary key alone.
+
+    ``rate_limit_window_entries_lookup (bucket_name, ts)`` was a strict
+    prefix of the PK ``(bucket_name, ts, request_id)``: every read of the
+    sliding-window log fixes the bucket and a time bound, which the PK's
+    leading columns answer as an index cond. 01.00.44_10 drops it, so the
+    index must be gone and the PK must carry those leading columns; the plan
+    that proves the seek is pinned in tests/test_index_audit.py.
+    """
     await migrate_mod.apply_pending(pg_conn, schema=settings.schema_name)
 
-    row = await pg_conn.fetchrow(
+    dropped = await pg_conn.fetchval(
         """
-        SELECT indexdef
-        FROM pg_indexes
+        SELECT indexname FROM pg_indexes
         WHERE schemaname = $1 AND indexname = 'rate_limit_window_entries_lookup'
         """,
         settings.schema_name,
     )
-    assert row is not None
-    idx_def: str = row["indexdef"]
-    assert "bucket_name" in idx_def
-    assert "ts" in idx_def
+    assert dropped is None
+
+    pk_columns = await pg_conn.fetch(
+        """
+        SELECT a.attname
+        FROM pg_index i
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+        JOIN pg_class c ON c.oid = i.indrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1
+          AND c.relname = 'rate_limit_window_entries'
+          AND i.indisprimary
+        ORDER BY array_position(i.indkey::int[], a.attnum)
+        """,
+        settings.schema_name,
+    )
+    assert [r["attname"] for r in pk_columns][:2] == ["bucket_name", "ts"]

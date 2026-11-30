@@ -9,12 +9,14 @@ import asyncio
 import math
 from collections.abc import Callable
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
 
+from taskq.backend._pg_capabilities import PgCapabilities
 from taskq.backend._protocol import JobRow
 from taskq.backend.clock import Clock
 from taskq.backend.postgres import PostgresBackend
@@ -56,6 +58,13 @@ class _MarkingFakePool:
         self.acquire_timeouts.append(timeout)
         return _MarkingFakeConn(self._fetch_fn)
 
+    async def release(
+        self,
+        conn: "_MarkingFakeConn",
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg Pool.release's bound.
+    ) -> None:
+        await conn.__aexit__(None, None, None)
+
     async def __aenter__(self) -> "_MarkingFakePool":
         return self
 
@@ -83,6 +92,14 @@ class _MarkingFakeConn:
 
     async def execute(self, sql: str, *args: object) -> str:
         return "UPDATE 0"
+
+    async def fetchval(self, sql: str, *args: object) -> int:
+        return 180006
+
+    def get_server_version(self) -> SimpleNamespace:
+        # The backend's checkout guard enforces the PG floor on the first
+        # checkout; the zero-RTT metadata read answers it.
+        return SimpleNamespace(major=18, minor=0, micro=6)
 
     def transaction(self) -> "_FakeTransaction":
         return _FakeTransaction()
@@ -124,6 +141,8 @@ def _backend_with_dispatcher_pool(
     mock_deps.settings.dispatcher_command_timeout = command_timeout
     mock_deps.worker_pool = Mock()
     mock_deps.dispatcher_pool = pool
+    mock_deps.settings.pg_is_pooled = False
+    mock_deps.pg_capabilities = PgCapabilities.from_server_version_num(180006)
 
     mock_clock = Mock(spec=Clock)
     mock_clock.now.return_value = NotImplemented
@@ -196,6 +215,38 @@ class TestDispatchBatchDecoding:
     """
 
 
+class TestDispatchBatchRelease:
+    """A post-round release failure is pool hygiene, not the round's outcome."""
+
+    def test_a_failing_release_does_not_turn_the_round_into_an_error(self) -> None:
+        """A release reset that fails must not discard the round's result.
+
+        The acquire is explicit (its wait is metered) and the release is the
+        bounded one: on a live round whose work already committed, a release
+        error would otherwise surface as a dispatch failure whose retry
+        duplicates the claimed rows. The bounded release swallows it (the
+        holder already terminates the connection on reset failure).
+        """
+
+        class _FailingReleasePool(_MarkingFakePool):
+            async def release(
+                self,
+                conn: "_MarkingFakeConn",
+                timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg Pool.release's bound.
+            ) -> None:
+                raise RuntimeError("reset failed")
+
+        marker: list[str] = []
+        backend = _backend_with_dispatcher_pool(_FailingReleasePool(marker))
+
+        records: list[JobRow] = asyncio.run(
+            backend.dispatch_batch(_FIXED_UUID, ["default"], 10, _GRACE)
+        )
+
+        assert records == []
+        assert marker == ["acquire"]
+
+
 class TestDispatchBatchPoolSelection:
     """The dispatcher pool is used, not any other pool."""
 
@@ -236,6 +287,13 @@ class TestDispatchBatchCancellation:
                 self._marker.append("acquire")
                 return _SlowFakeConn()
 
+            async def release(
+                self,
+                conn: "_SlowFakeConn",
+                timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg Pool.release's bound.
+            ) -> None:
+                await conn.__aexit__(None, None, None)
+
             async def __aenter__(self) -> "_SlowFakePool":
                 return self
 
@@ -249,6 +307,12 @@ class TestDispatchBatchCancellation:
 
             async def execute(self, sql: str, *args: object) -> str:
                 return "UPDATE 0"
+
+            async def fetchval(self, sql: str, *args: object) -> int:
+                return 180006
+
+            def get_server_version(self) -> SimpleNamespace:
+                return SimpleNamespace(major=18, minor=0, micro=6)
 
             def transaction(self) -> "_FakeTransaction":
                 return _FakeTransaction()

@@ -1440,6 +1440,12 @@ class _RaceBetweenStatementsConn:
     def transaction(self) -> object:
         return self._inner.transaction()
 
+    def is_in_transaction(self) -> bool:
+        return self._inner.is_in_transaction()
+
+    def is_closed(self) -> bool:
+        return self._inner.is_closed()
+
     async def fetchval(self, sql: str, *args: object) -> object:
         return await self._inner.fetchval(sql, *args)
 

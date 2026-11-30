@@ -10,6 +10,11 @@ permissions:
   pull-requests: write
   id-token: write
   issues: write
+  # publish.yml's verify-ci-green job needs these to read the tagged commit's
+  # ci.yaml run; a reusable workflow's job permissions can only narrow what the
+  # caller grants, so the caller has to grant them.
+  checks: read
+  actions: read
 
 jobs:
   release-please:

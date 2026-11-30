@@ -5,6 +5,7 @@ Internal module, the leading underscore on the module name itself signals
 the explicit public surface of this module within the backend package.
 """
 
+import re
 from datetime import timedelta
 from typing import Final
 
@@ -20,7 +21,6 @@ __all__ = [
     "CANCEL_ESCALATION_SQL",
     "CANCEL_RECORD_ALIASES",
     "CANCEL_RECORD_FIELDS",
-    "INSERT_ATTEMPT_SQL",
     "INSERT_EVENT_SQL",
     "POLL_CANCEL_FLAGS_SQL",
     "READ_CANCEL_RECORD_SQL",
@@ -32,6 +32,7 @@ __all__ = [
     "WORKER_REREGISTRATION_SQL_TEMPLATE",
     "build_heartbeat_sql",
     "parse_rowcount",
+    "strip_sql_comments",
 ]
 
 # job_attempts.worker_id FK-references workers(id) on DELETE set NULL. That
@@ -48,38 +49,22 @@ __all__ = [
 # NULL) one records NULL, mirroring the column's on DELETE set NULL
 # semantics. Constraint violations are deliberately non-transient (see
 # taskq.worker._transient), so an unmitigated FK hit would tear down the
-# writing loop; every job_attempts INSERT that can carry a worker id uses
-# this idiom (_sql_templates.insert_attempt_explicit, _sweeps.py's
-# _SWEEP_1_ATTEMPTS_BATCH_SQL). _SWEEP_2_ATTEMPTS_BATCH_SQL stays plain:
+# writing loop; every job_attempts INSERT that can carry a worker id resolves
+# it through this idiom: _sql_templates.insert_attempt_explicit (bound by
+# _terminal.py's _write_attempt, which takes finished_at from its caller) and
+# the reclaim batch in _sweeps.py's _RECLAIM_ATTEMPTS_BATCH_SQL, which both the
+# crash sweep and isolate_self write. _SWEEP_2_ATTEMPTS_BATCH_SQL stays plain:
 # its worker_id is NULL by construction (never dispatched).
-INSERT_ATTEMPT_SQL = """\
-WITH holder AS (
-    SELECT id FROM "{schema}".workers WHERE id = $9 FOR KEY SHARE
-)
-INSERT INTO "{schema}".job_attempts
-(job_id, attempt, started_at, finished_at, outcome,
- error_class, error_message, error_traceback, duration_ms, worker_id, metadata, due_at)
-VALUES ($1, $2, $3, clock_timestamp(), $4, $5, $6, $7, $8,
-        (SELECT id FROM holder), $10::jsonb, $11::timestamptz)
--- A claim-clamped attempt number repeats at the smallint ceiling (the
--- dispatch claim saturates its increment there): keep the first record
--- of the number, never raise a PK collision on the hot path (the
--- deadline sweep's insert carries the same doctrine).
-ON CONFLICT (job_id, attempt) DO NOTHING"""
-# Note: finished_at uses server-side clock_timestamp(), this template
-# (INSERT_ATTEMPT_SQL, formatted by worker/heartbeat.py for its
-# isolate-self attempt write) runs on a caller's existing transaction or
-# dedicated connection, where clock_timestamp() is the actual wall-clock
-# time of execution (not transaction start time like now()). $11 is the
-# attempt's due time (the job row's claim-time scheduled_at, read by the
-# caller's snapshot SELECT - see 01.00.20_04_pre_attempt_due_at.sql).
-# The explicit-finished_at variant is _sql_templates.insert_attempt_explicit,
-# bound by _terminal.py's _write_attempt (the write_attempt path): it takes
-# $4 for finished_at from the caller instead of stamping clock_timestamp().
-# The mark_* terminal writes do not consume this template: they fuse the
+#
+# The mark_* terminal writes do not consume either template: they fuse the
 # jobs UPDATE with their attempt/event INSERTs into one statement (see
 # _terminal.py's module docstring), carrying the same holder-CTE idiom
-# inline.
+# inline. finished_at is server-side clock_timestamp() throughout, evaluated
+# on the caller's own transaction or dedicated connection, where it is the
+# actual wall-clock instant of execution rather than transaction-start now().
+# Each attempt's due time is the job row's claim-time scheduled_at, carried
+# out of its writer's own pre-transition row (see
+# 01.00.20_04_pre_attempt_due_at.sql).
 
 INSERT_EVENT_SQL = """\
 INSERT INTO "{schema}".job_events
@@ -224,6 +209,132 @@ WORKER_REGISTRATION_SQL_TEMPLATE = (
 WORKER_REREGISTRATION_SQL_TEMPLATE = (
     WORKER_REGISTRATION_SQL_TEMPLATE + " ON CONFLICT (id) DO NOTHING"
 )
+
+
+#: A dollar-quote opener: ``$$`` or ``$tag$`` with an identifier tag. ``$1``
+#: and friends are bind parameters, never delimiters, because a tag cannot
+#: start with a digit.
+_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def strip_sql_comments(sql: str) -> str:
+    """Remove ``--`` line comments from *sql*, leaving every literal intact.
+
+    SQL comments are maintainability notes for the reader of the Python
+    module, not payload: they inflate every wire round trip that sends a
+    rendered statement, and a multi-kilobyte statement's comment block is
+    what pushes it past ``max_cacheable_statement_size`` and leaves it
+    re-parsed and re-planned on every execution. Templates therefore keep
+    their comments in source and render them out here, at the one boundary
+    where the text becomes wire payload.
+
+    Literals are preserved byte for byte, which is what makes this safe to
+    apply to arbitrary SQL: a ``--`` inside a single-quoted string, a
+    double-quoted identifier, a dollar-quoted block (function bodies) or a
+    ``/* */`` block comment is data, not a comment. Doubled quotes
+    (``''`` and ``""``) are honoured, and a backslash escape is honoured only in an
+    ``E'...'`` escape string (under the default ``standard_conforming_strings``
+    a backslash is ordinary data in a plain literal). Block comments are
+    copied verbatim, nesting included, so an operator hint comment survives.
+
+    Line structure is kept: a stripped comment leaves its line break in
+    place and the resulting whitespace-only lines are emptied (leading and
+    trailing blank lines are dropped), so a server error's line position
+    still points at the same clause.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            escape = (
+                i > 0
+                and sql[i - 1] in "Ee"
+                and (i < 2 or not (sql[i - 2].isalnum() or sql[i - 2] == "_"))
+            )
+            out.append(ch)
+            i += 1
+            while i < n:
+                if escape and sql[i] == "\\" and i + 1 < n:
+                    out.append(sql[i : i + 2])
+                    i += 2
+                    continue
+                out.append(sql[i])
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        out.append(sql[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(sql[i])
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        out.append(sql[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "$":
+            opener = _DOLLAR_TAG_RE.match(sql, i)
+            if opener is not None:
+                tag = opener.group(0)
+                close = sql.find(tag, opener.end())
+                if close == -1:
+                    # An unterminated dollar quote cannot be closed, so the
+                    # rest of the text is literal as far as the server is
+                    # concerned: copy it verbatim rather than risk eating
+                    # what looks like a comment inside it.
+                    out.append(sql[i:])
+                    break
+                out.append(sql[i : close + len(tag)])
+                i = close + len(tag)
+                continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            newline = sql.find("\n", i)
+            if newline == -1:
+                break
+            i = newline
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 0
+            start = i
+            while i < n:
+                if sql.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                    continue
+                if sql.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                    if depth == 0:
+                        break
+                    continue
+                i += 1
+            out.append(sql[start:i])
+            continue
+        out.append(ch)
+        i += 1
+    return _rstrip_lines("".join(out)).strip("\n")
+
+
+def _rstrip_lines(sql: str) -> str:
+    """Trim trailing spaces per line without changing the line count.
+
+    Removed comments leave indentation behind; dropping only the trailing
+    whitespace keeps the statement's line numbering (what a server error's
+    position points at) intact.
+    """
+    return "\n".join(line.rstrip() for line in sql.split("\n"))
 
 
 def parse_rowcount(tag: str) -> int:

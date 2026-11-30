@@ -63,17 +63,14 @@ from taskq.backend._protocol import (
 )
 from taskq.backend._records import jsonb_param
 from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL
-from taskq.backend._sweeps import (
-    _apply_batch_statement_timeout,  # pyright: ignore[reportPrivateUsage]  # Why: the batch statement_timeout capture/restore is shared verbatim by every event-writer batch path; re-defining it here would let the two disciplines drift.
-    _restore_statement_timeout,  # pyright: ignore[reportPrivateUsage]  # Why: same shared-discipline rationale as _apply_batch_statement_timeout.
-    _validate_positive,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical pre-SQL bound validation, shared with the sweeps and the bulk cancel.
-)
+from taskq.backend._txn_gucs import bounded_batch_gucs
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import (
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     ERROR_CLASS_ACTOR_DEREGISTERED,
     require_schema,
+    validate_positive,
 )
 from taskq.exceptions import (
     ActorHasActiveJobsError,
@@ -539,8 +536,8 @@ async def move_actor_queue(
     _validate_queue_name(new_queue)
     # LIMIT 0 would stall the drain forever; a zero statement_timeout
     # disables the batch's safety net outright (deregister's guards).
-    _validate_positive("batch_size", batch_size)
-    _validate_positive("statement_timeout_ms", statement_timeout_ms)
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
 
     # Preflight, no lock: error precedence before any work, an unknown
     # actor must not drain zero rows and then fail confusingly at the flip.
@@ -567,8 +564,9 @@ async def move_actor_queue(
     try:
         # Phase 1, the bounded backlog drain.
         while True:
-            async with conn.transaction():
-                prev_timeout = await _apply_batch_statement_timeout(conn, statement_timeout_ms)
+            async with bounded_batch_gucs(
+                conn, statement_timeout_ms=statement_timeout_ms, statement_count=1
+            ):
                 row = await conn.fetchrow(
                     _MOVE_BACKLOG_BATCH_SQL.format(schema=schema),
                     actor,
@@ -576,10 +574,6 @@ async def move_actor_queue(
                     new_queue,
                     batch_size,
                 )
-                # Success path only: restore the caller's timeout inside the
-                # still-open transaction; on error the rollback has already
-                # discarded the SET LOCAL.
-                await _restore_statement_timeout(conn, prev_timeout)
             matched = int(row["matched_count"]) if row is not None else 0
             # Affected rows only, an epq-dropped row is never reported as moved.
             jobs_moved += int(row["moved_count"]) if row is not None else 0
@@ -678,25 +672,37 @@ SELECT id::text FROM "{schema}".cron_schedules
  WHERE actor = $1 AND enabled = true
 """.strip()
 
-# The FROM-CTE snapshot pattern (same as backend/_cancel_bulk.py): the CTE
-# captures each row's pre-cancel status, UPDATE ... RETURNING can only see
-# the new value, and the repeated status predicate on the target
-# re-evaluates rows concurrently modified since the snapshot (epq-safe).
-# materialized is essential: without it the planner may inline the
-# LIMIT-ed matching CTE into the UPDATE as a nested loop and update more
-# rows than the LIMIT admits. The final SELECT aggregates from both CTEs
-# so the same statement returns the window count (``matched_count``) as
-# well as the affected rows, the drain terminates on the window count,
-# never the affected count, which an epq drop shorts while matching rows
-# remain beyond the window.
+# The window CTE plus an id-restricted UPDATE over it (the same shape
+# backend/_cancel_bulk.py's two drains use, and for the same reason): the CTE
+# fixes which batch-sized set of rows this pass may touch, the repeated status
+# predicate on the target re-evaluates rows concurrently modified since the
+# snapshot (epq-safe), and the pre-cancel status comes out of the UPDATE's own
+# OLD row, the row version the lock actually handed the write. materialized is
+# essential: without it the planner may inline the LIMIT-ed matching CTE into
+# the UPDATE as a nested loop and update more rows than the LIMIT admits.
+# `j.id = ANY (<array>)` is a RESTRICTION clause on jobs alone, which the
+# planner answers with one primary-key probe per id (measured on a 50k-row
+# jobs table with a 1000-row batch: 9.7 ms); spelling the id correspondence as
+# `FROM matching WHERE j.id = matching.id` makes it a JOIN qualifier instead,
+# and at that size the planner picks a Seq Scan of jobs hash-joined against the
+# batch (16.8 ms, and the scan cost tracks the table rather than the batch), so
+# every batch re-visits the whole table. The final SELECT aggregates from both
+# CTEs so the same statement returns the window count (``matched_count``) as
+# well as the affected rows, the drain terminates on the window count, never
+# the affected count, which an epq drop shorts while matching rows remain
+# beyond the window.
 _DEREGISTER_CANCEL_PENDING_SQL = """
 WITH matching AS MATERIALIZED (
-    SELECT id, status AS prev_status
+    SELECT id
       FROM "{schema}".jobs
      WHERE actor = $1
        AND status IN ('pending', 'scheduled')
      ORDER BY id
      LIMIT $2
+),
+batch_ids AS MATERIALIZED (
+    SELECT array_agg(id) AS ids
+    FROM matching
 ),
 cancelled AS (
     UPDATE "{schema}".jobs AS j
@@ -708,10 +714,14 @@ cancelled AS (
            -- deregistration's terminal removes any held page-width
            -- reservation in the same winning statement.
            metadata = j.metadata - 'wf_emit_reservation'
-      FROM matching AS prev
-     WHERE j.id = prev.id
+     WHERE j.id = ANY ((SELECT ids FROM batch_ids)::uuid[])
        AND j.status IN ('pending', 'scheduled')
-    RETURNING j.id, prev.prev_status
+    -- OLD is the locked row as the UPDATE found it, so prev_status is the
+    -- status the deregistration actually replaced. Reading it off the
+    -- matching CTE's snapshot would report the status the row carried before
+    -- a concurrent wake/re-pend committed, until the row lock is re-read
+    -- under READ COMMITTED.
+    RETURNING j.id, OLD.status AS prev_status
 )
 SELECT
     (SELECT count(*)::int FROM matching) AS matched_count,
@@ -897,8 +907,8 @@ async def deregister_actor(
     # LIMIT 0 is a legal rowless query that would otherwise stall the
     # force drain forever (an empty window never falls below it); a zero
     # statement_timeout disables the batch's safety net outright.
-    _validate_positive("batch_size", batch_size)
-    _validate_positive("statement_timeout_ms", statement_timeout_ms)
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
 
     # Actor-exists check first, as its own statement on the caller's
     # connection, ActorNotFoundError takes precedence over all other
@@ -969,8 +979,11 @@ async def deregister_actor(
         event_batch_sql = INSERT_EVENTS_DETAIL_BATCH_SQL.format(schema=schema)
         jobs_cancelled = 0
         while True:
-            async with conn.transaction():
-                prev_timeout = await _apply_batch_statement_timeout(conn, statement_timeout_ms)
+            # The driving UPDATE plus one batched event INSERT size the
+            # batch's cumulative transaction_timeout.
+            async with bounded_batch_gucs(
+                conn, statement_timeout_ms=statement_timeout_ms, statement_count=2
+            ):
                 row = await conn.fetchrow(
                     _DEREGISTER_CANCEL_PENDING_SQL.format(schema=schema),
                     actor,
@@ -1004,10 +1017,6 @@ async def deregister_actor(
                     # succeeded: an aborted batch contributes no phantom
                     # cancellations.
                     jobs_cancelled += count
-                # Success path only: restore the caller's timeout inside
-                # the still-open transaction; on error the rollback has
-                # already discarded the SET LOCAL.
-                await _restore_statement_timeout(conn, prev_timeout)
             matched_count = int(row["matched_count"]) if row is not None else 0
             if matched_count < batch_size:
                 break

@@ -35,15 +35,25 @@ class _FakeMigrateConn:
     """asyncpg connection stand-in for apply_pending.
 
     Reports schema_migrations as existing, serves the given applied keys,
-    and records executed SQL so tests can assert what actually ran.
+    answers the capability probe's ``server_version_num`` read, and
+    records executed SQL so tests can assert what actually ran.
     """
 
-    def __init__(self, applied: set[str]) -> None:
+    def __init__(self, applied: set[str], *, server_version_num: int = 180006) -> None:
         self._applied = applied
+        self._server_version_num = server_version_num
         self.executed: list[str] = []
 
-    async def fetchval(self, sql: str, *args: object) -> bool:
-        return True  # schema_migrations table exists
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if "server_version_num" in sql:
+            # The probe's fallback: this stand-in models a connection whose
+            # version metadata is unusable (a pooler shape), so the version
+            # has to come from the server. See tests/test_pg_capabilities.py
+            # for the metadata path and the zero-round-trip guarantee.
+            return self._server_version_num
+        if "information_schema.tables" in sql:
+            return True  # schema_migrations table exists
+        raise AssertionError(f"unmatched fetchval: {sql}")
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, str]]:
         # Checksums are computed over the schema-rendered SQL, so the
@@ -408,15 +418,13 @@ async def test_migration_advisory_lock_widens_statement_timeout_before_the_apply
     assert body_ran
     executed = conn.executed
     assert "pg_advisory_lock" in " ".join(executed)
-    assert executed.count("SET statement_timeout = 0") == 1, (
-        "the widening must run exactly once for the whole apply phase, not per migration"
-    )
-    assert executed.index("SET statement_timeout = 0") > next(
-        i for i, sql in enumerate(executed) if "pg_advisory_lock" in sql
-    ), "the widening must happen only AFTER the lock is acquired"
-    assert executed.index("SET statement_timeout = 0") < next(
-        i for i, sql in enumerate(executed) if "apply_phase_marker" in sql
-    ), "the widening must precede the apply phase's first statement"
+    lock_idx = next(i for i, sql in enumerate(executed) if "pg_advisory_lock" in sql)
+    apply_idx = next(i for i, sql in enumerate(executed) if "apply_phase_marker" in sql)
+    for widen in ("SET statement_timeout = 0", "SET transaction_timeout = 0"):
+        assert executed.count(widen) == 1, f"{widen} must run once for the whole apply phase"
+        assert lock_idx < executed.index(widen) < apply_idx, (
+            f"{widen} must run after acquiring the lock and before applying migrations: {executed}"
+        )
 
 
 class _ContendedLockConn(_FakeMigrateConn):
@@ -454,8 +462,10 @@ async def test_migration_advisory_lock_contention_does_not_widen_statement_timeo
             pytest.fail("the body must never run when the lock is not acquired")
 
     assert conn.acquire_attempts == 1
-    assert not any("statement_timeout" in sql for sql in conn.executed), (
-        "a contention exit widened statement_timeout on a caller-owned "
+    assert not any(
+        "statement_timeout" in sql or "transaction_timeout" in sql for sql in conn.executed
+    ), (
+        "a contention exit widened session timeouts on a caller-owned "
         f"connection that merely lost the lock race: {conn.executed}"
     )
 

@@ -91,8 +91,11 @@ dominate and its reads are windowed — there was nothing to gain.
 One server prerequisite is probed and WARNED about loudly:
 ``timescaledb.max_tuples_decompressed_per_dml_transaction`` defaults to
 100000, and at that default the archive-expiry sweep hard-errors on
-compressed chunks with ``ConfigurationLimitExceededError`` (measured:
-a single 10k-row expiry batch decompressed 356633 tuples). Raise it
+compressed chunks with ``ConfigurationLimitExceededError`` (a single
+10k-row expiry batch decompressed 356633 tuples at the default; the exact
+run is recorded in ``benchmarks/results/timescale-compression.json``'s
+``expiry_drain.default_decompression_limit_probe``, whose ``meta.image``
+names the image it ran on). Raise it
 (or set 0 = unlimited) server-wide before relying on the columnstore;
 the report and the log name the setting when the probe sees the default.
 
@@ -190,10 +193,12 @@ _MAX_CHUNK_INTERVAL = timedelta(days=30)
 
 # The decompression budget the extension ships as its default. At this
 # budget the archive-expiry sweep's first batch on compressed chunks
-# hard-errors (measured on the 2.30.1 image: one 10k-row expiry batch
-# decompressed 356633 tuples -> ConfigurationLimitExceededError), so a
-# deployment adopting the columnstore must raise the GUC — the probe
-# below turns the default into a loud warning, never a silent trap.
+# hard-errors (one 10k-row expiry batch decompressed 356633 tuples ->
+# ConfigurationLimitExceededError at the 100000 default; the recorded run is
+# ``benchmarks/results/timescale-compression.json``'s
+# ``expiry_drain.default_decompression_limit_probe``), so a deployment
+# adopting the columnstore must raise the GUC — the probe below turns the
+# default into a loud warning, never a silent trap.
 _DECOMPRESSION_GUC = "timescaledb.max_tuples_decompressed_per_dml_transaction"
 _DEFAULT_DECOMPRESSION_BUDGET = 100_000
 
@@ -229,11 +234,12 @@ class StorageMode(StrEnum):
       ``apache`` (either an Apache-2-edition build, or a TSL-capable build
       configured down to Apache features). Hypertables convert, but both
       the chunk-drop policies and the columnstore are Timescale-license
-      features and are refused by the server — measured on 2.30.1:
-      ``add_retention_policy`` and any ``timescaledb.compress*`` option
-      raise ``FeatureNotSupportedError`` under this license. Retention
-      stays with the row-level sweeps; :func:`enable_hypertables` skips
-      the policy arms and says so loudly.
+      features and are refused by the server — measured on the pinned
+      ``timescale/timescaledb:2.32.1-pg18`` image: ``add_retention_policy``,
+      ``add_columnstore_policy`` and the columnstore ``ALTER TABLE ... SET``
+      options all raise under this license. Retention stays with the
+      row-level sweeps; :func:`enable_hypertables` skips the policy arms and
+      says so loudly.
     """
 
     VANILLA = "vanilla"
@@ -380,7 +386,7 @@ async def probe_timescale_capability(conn: asyncpg.Connection) -> TimescaleCapab
     try:
         preload = await conn.fetchval("SELECT current_setting('shared_preload_libraries', true)")
     except asyncpg.InsufficientPrivilegeError:
-        # Measured on PG18 (the 2.30.1 image): examining this GUC is
+        # Measured on PG 18: examining this GUC is
         # restricted to the pg_read_all_settings role - a restricted
         # role's read raises, missing_ok or not, because the setting
         # EXISTS. The preload fact is then unknown, and the guard it
@@ -447,36 +453,42 @@ async def _classify_storage_mode(
     return StorageMode.TIMESCALE_TSL if compress is not None else StorageMode.TIMESCALE_APACHE
 
 
-async def probe_registered_policy_jobs(conn: asyncpg.Connection, schema: str) -> tuple[str, ...]:
-    """The ``"proc:table"`` strings of every TimescaleDB policy job
-    registered in *schema*, fail-open to ``()``.
+async def _read_registered_policy_jobs(conn: asyncpg.Connection, schema: str) -> tuple[str, ...]:
+    """Read the conversion-era policy jobs, preserving any catalog error.
 
-    The license-downgrade probe behind ``taskq doctor``'s second storage-
-    mode drift arm: on a server whose ``timescaledb.license`` was
-    downgraded to apache after an earlier timescale-license deployment,
-    the conversion-era policies are still registered - measured on 2.30.1
-    they now FAIL on every background run (``sqlerrcode 0A000``, retried
-    forever), and the row-level sweeps defer the aged end to them (the
-    retention-policy floor), so rows older than their horizon strand. The
-    healthy apache mode registers nothing, so any answer here on an
-    apache-licensed server is downgrade debris. Never raises: a probe or
-    permission failure degrades to ``()`` - the doctor is a diagnostic
-    and must not crash for it (the disable path's own loud check, which
-    DOES raise, is the backstop when the schema is disabled).
+    ``taskq doctor`` uses this strict arm so a permission or missing-catalog
+    failure becomes an explicit visibility caveat rather than a healthy empty
+    answer. The public fail-open wrapper below retains its existing contract
+    for other callers.
+    """
+    rows = await conn.fetch(
+        """
+        SELECT proc_name, hypertable_name FROM timescaledb_information.jobs
+        WHERE hypertable_schema = $1
+          AND proc_name IN ('policy_retention', 'policy_compression', 'policy_columnstore')
+        """,
+        schema,
+    )
+    return tuple(sorted(f"{r['proc_name']}:{r['hypertable_name']}" for r in rows))
+
+
+async def probe_registered_policy_jobs(conn: asyncpg.Connection, schema: str) -> tuple[str, ...]:
+    """The ``"proc:table"`` strings of registered policy jobs, fail-open to ``()``.
+
+    On a server whose ``timescaledb.license`` was downgraded to apache after
+    an earlier timescale-license deployment, the conversion-era policies are
+    still registered and fail on every background run, while the row-level
+    sweeps defer the aged end to them. The healthy apache mode registers
+    nothing. This compatibility wrapper maps a probe or permission failure to
+    an empty tuple; doctor instead uses ``_read_registered_policy_jobs`` and
+    reports the error explicitly, because an unreadable catalog is not proof
+    that no downgrade debris exists.
     """
     try:
-        rows = await conn.fetch(
-            """
-            SELECT proc_name, hypertable_name FROM timescaledb_information.jobs
-            WHERE hypertable_schema = $1
-              AND proc_name IN ('policy_retention', 'policy_compression', 'policy_columnstore')
-            """,
-            schema,
-        )
-    except Exception as exc:  # Why: fail-open - a diagnostic probe may never break the doctor; the information views' absence or a permission gap reads as "nothing registered".
+        return await _read_registered_policy_jobs(conn, schema)
+    except Exception as exc:  # Why: preserve this public probe's fail-open contract; doctor uses the strict read above so its report cannot confuse an error with a healthy empty answer.
         logger.debug("registered-policy-jobs-probe-failed", schema=schema, error=repr(exc))
         return ()
-    return tuple(sorted(f"{r['proc_name']}:{r['hypertable_name']}" for r in rows))
 
 
 def _chunk_interval(retention: timedelta) -> timedelta:
@@ -546,8 +558,10 @@ async def enable_hypertables(
     A compression policy is remove-then-add registered like its
     retention sibling, so a settings change takes effect on the next
     deploy; a segmentby/orderby CHANGE with compressed chunks already on
-    disk fails loudly (decompress first — the policy can only re-shape
-    what is still rowstore). Because compression puts chunks in the
+    disk is ACCEPTED by the server with a NOTICE (the new shape applies to
+    future compressions, the already-compressed chunks keep their old
+    segmentation until decompressed and recompressed by hand), matching
+    :func:`_register_compression_policies`. Because compression puts chunks in the
     expiry sweep's DML path, this function probes
     ``timescaledb.max_tuples_decompressed_per_dml_transaction`` and —
     when it is at or under its 100000 default — logs a loud WARNING and
@@ -633,7 +647,8 @@ async def enable_hypertables(
     # The mode decides the policy arms, not the other way round. The
     # full tsl mode adopts the chunk-drop retention and the columnstore;
     # the apache mode cannot adopt either (the server refuses every
-    # policy/compression API under its license — measured on 2.30.1),
+    # policy/compression API under its license — measured on the pinned
+    # `timescale/timescaledb:2.32.1-pg18` image),
     # so its hypertables convert bare and retention stays with the
     # row-level sweeps. Skipped, not failed: the conversion itself is
     # Apache-licensed and succeeds, and the skip is a documented mode
@@ -983,20 +998,19 @@ async def _register_compression_policies(
 
     Per table, mirroring :func:`_register_retention_policies`'s
     remove-then-add convergence: the old policy is removed first (either
-    removal API the server offers — the new-style columnstore name is a
-    procedure on some versions, the legacy compression name a function —
-    so both are probed and at least one lands), then the segmentby/
-    orderby settings are set (new-style columnstore options, legacy
-    compress aliases as the fallback — the house probe pattern; the
-    2.30.1 image accepts the new settings and errors on the new policy
-    function), then the compression policy is registered at one chunk
-    interval — a chunk compresses once it has stopped receiving rows.
+    removal API the server offers — the columnstore name is a procedure,
+    the legacy compression name a function — so both are probed and at
+    least one lands), then the segmentby/orderby settings are set
+    (new-style columnstore options, legacy compress aliases as the
+    fallback — the house probe pattern), then the compression policy is
+    registered at one chunk interval — a chunk compresses once it has
+    stopped receiving rows.
     Remove-then-add means a changed ``archive_retention_period`` moves
     the compress_after on the next deploy. A segmentby/orderby CHANGE
     with compressed chunks already on disk is ACCEPTED by the server —
     with a NOTICE ("updated compression settings will only apply to
     future compressions; existing compressed chunks will not be
-    recompressed", measured on 2.30.1), not an error: the new shape is
+    recompressed"), not an error: the new shape is
     the future chunks' shape and the compressed ones keep their old
     segmentation until decompressed and recompressed by hand. The
     deploy-side convergence is therefore silent by design; the docs (and
@@ -1047,11 +1061,14 @@ async def _register_compression_policies(
                 "neither the columnstore nor the legacy compression options "
                 "were accepted by this server"
             ) from last_error
-        # The policy: try the new name first, fall back to the legacy one
-        # (the 2.30.1 image errors on the new name — measured — and the
-        # try/fallback mirrors the house probe pattern).
+        # The policy: the columnstore name is a PROCEDURE and the legacy
+        # compression name a function, hence the CALL/SELECT split — a SELECT
+        # spelling of the procedure never parses on any release. Try the
+        # columnstore path first (it is the name TimescaleDB documents for
+        # this policy) and fall back to the legacy function, the same
+        # probe-and-fallback pattern as the settings above.
         for adder in (
-            "SELECT add_columnstore_policy($1::regclass, $2::interval)",
+            "CALL add_columnstore_policy($1::regclass, $2::interval)",
             "SELECT add_compression_policy($1::regclass, $2::interval)",
         ):
             try:
@@ -1076,9 +1093,12 @@ async def _probe_decompression_budget(conn: asyncpg.Connection) -> str | None:
 
     Reads ``timescaledb.max_tuples_decompressed_per_dml_transaction`` off
     the connected server; at or under the 100000 default the archive-
-    expiry sweep hard-errors on compressed chunks (measured
-    ``ConfigurationLimitExceededError`` — one 10k-row batch decompressed
-    356633 tuples), so the default is never allowed to pass silently:
+    expiry sweep hard-errors on compressed chunks
+    (``ConfigurationLimitExceededError``; one 10k-row batch decompressed
+    356633 tuples in the recorded run
+    ``benchmarks/results/timescale-compression.json``'s
+    ``expiry_drain.default_decompression_limit_probe``), so the default is
+    never allowed to pass silently:
     the warning names the setting, the number, and the fix, and rides
     both the report and the log. A probe failure (the GUC missing from
     an unexpected server, a permission gap) fails OPEN to None — the
@@ -1200,7 +1220,8 @@ async def _remove_registered_policies(
     nothing of either kind may survive this function.
 
     ``mode`` is the detected storage mode: the ``timescale-apache`` mode
-    refuses every policy API under its license (measured on 2.30.1 —
+    refuses every policy API under its license (measured on the pinned
+    ``timescale/timescaledb:2.32.1-pg18`` image —
     both the retention and the compression removals raise
     ``FeatureNotSupportedError``), which also means NOTHING can have been
     registered there, so the removal calls are skipped outright and only
@@ -1276,7 +1297,8 @@ async def _remove_registered_policies(
         if mode is StorageMode.TIMESCALE_APACHE:
             # The apache-mode arm: the removals above were skipped, never
             # attempted - under this license every removal API refuses
-            # (measured on 2.30.1), which is also why nothing could have
+            # (the pinned `timescale/timescaledb:2.32.1-pg18` image),
+            # which is also why nothing could have
             # been removed here. The surviving policies are a license
             # downgrade's debris (converted under the full tsl license,
             # then downgraded), and the honest refusal names that: the
@@ -1926,7 +1948,15 @@ async def disable_hypertables(
     # live in the trash/heap/live tables of this schema). The migrations
     # rebuild the staging schema from zero below.
     await conn.execute(f'DROP SCHEMA IF EXISTS "{staging}" CASCADE')
-    await apply_pending(conn, schema=staging)
+    await apply_pending(
+        conn,
+        schema=staging,
+        prefer_sql=settings.pg_is_pooled,
+        # Inside a caller-owned transaction the CONCURRENTLY index drops cannot
+        # run; the scratch schema is private and empty, so the plain form is
+        # equivalent and a savepoint keeps the caller's transaction intact.
+        _transactional_scratch=conn.is_in_transaction(),
+    )
     # The staged tables' foreign keys point at the staging schema's own
     # jobs / jobs_archive; dropped here so the moved-in tables carry no
     # reference into a schema that is about to be dropped. The real ones

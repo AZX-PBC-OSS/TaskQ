@@ -34,6 +34,7 @@ from taskq._close import CLOSE_TIMEOUT_SECS
 from taskq.connections import WorkerConnections
 from taskq.settings import WorkerSettings
 from taskq.worker.deps import open_worker_deps
+from tests._pg_capability_stub import pg_capability_checkout
 
 # ── Test helpers ───────────────────────────────────────────────────────
 
@@ -72,6 +73,11 @@ class _FakePool:
         self.closed = False
         self.terminated = False
         self.close_calls = 0
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub).
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         self.close_calls += 1

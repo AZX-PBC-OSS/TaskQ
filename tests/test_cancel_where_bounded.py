@@ -154,22 +154,8 @@ class _CountingConn:
 
     # -- transaction boundary ------------------------------------------
 
-    def transaction(self, **kwargs: object) -> Any:
-        outer = self
-
-        @asynccontextmanager
-        async def _tx() -> AsyncGenerator[None]:
-            if outer._depth == 0:
-                outer.tx_rows_updated.append(0)
-                outer.tx_event_rows.append(0)
-            outer._depth += 1
-            try:
-                async with outer._conn.transaction(**kwargs):
-                    yield
-            finally:
-                outer._depth -= 1
-
-        return _tx()
+    def transaction(self, **kwargs: object) -> _CountingTx:
+        return _CountingTx(self, kwargs)
 
     def _note_rows(self, n: int) -> None:
         if self.tx_rows_updated:
@@ -228,6 +214,40 @@ def _uuid_array_len(args: Sequence[object]) -> int:
         if isinstance(arg, list | tuple) and all(isinstance(v, UUID) for v in arg) and arg:
             return len(arg)
     return 1
+
+
+class _CountingTx:
+    """Transaction stand-in that opens the real one and records the frame.
+
+    The per-transaction volume the assertions below read is recorded on the
+    outermost frame entered on one connection, the same shape the async-context
+    version recorded.
+    """
+
+    def __init__(self, outer: _CountingConn, kwargs: dict[str, object]) -> None:
+        self._outer = outer
+        self._kwargs = kwargs
+        self._tx: Any = None
+
+    async def start(self) -> None:
+        if self._outer._depth == 0:
+            self._outer.tx_rows_updated.append(0)
+            self._outer.tx_event_rows.append(0)
+        self._outer._depth += 1
+        self._tx = self._outer._conn.transaction(**self._kwargs)
+        await self._tx.start()
+
+    async def commit(self) -> None:
+        try:
+            await self._tx.commit()
+        finally:
+            self._outer._depth -= 1
+
+    async def rollback(self) -> None:
+        try:
+            await self._tx.rollback()
+        finally:
+            self._outer._depth -= 1
 
 
 class _CountingPool:

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 import asyncpg
 import pytest
+from asyncpg.serverversion import split_server_version_string
 
 from taskq.migrate import apply_pending_locked
 
@@ -23,6 +24,9 @@ class _FakeConn:
     def __init__(self) -> None:
         self.closed = False
         self.executed: list[tuple[str, tuple[object, ...]]] = []
+
+    def get_server_version(self) -> object:
+        return split_server_version_string("18.6")
 
     async def execute(self, sql: str, *args: object) -> str:
         self.executed.append((sql, args))
@@ -141,6 +145,23 @@ async def test_dsn_conn_closed_on_completion() -> None:
     ):
         await apply_pending_locked(dsn="postgresql://fake/fake", schema="taskq")
 
+    assert conn.closed
+
+
+async def test_dsn_conn_forwards_direct_tls() -> None:
+    """Migrate-on-start's own DSN connection uses the requested direct-TLS mode."""
+    conn = _FakeConn()
+    connect = AsyncMock(return_value=conn)
+    with (
+        patch("asyncpg.connect", new=connect),
+        patch("taskq.migrate.apply_pending", new=AsyncMock(return_value=[])),
+    ):
+        await apply_pending_locked(
+            dsn="postgresql://fake/fake?sslmode=require", schema="taskq", direct_tls=True
+        )
+
+    assert connect.await_args is not None
+    assert connect.await_args.kwargs["direct_tls"] is True
     assert conn.closed
 
 

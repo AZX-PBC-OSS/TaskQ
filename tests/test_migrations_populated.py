@@ -801,6 +801,12 @@ def test_bundled_migrations_apply_stepwise_onto_populated_database(
                     f"ledger use_transaction mismatch for {migration.key}"
                 )
                 await _MIGRATION_SPECIFIC_CHECKS.get(migration.key, _noop_check)(conn, schema)
+                # A migration may ALTER COLUMN TYPE (01.00.20_03 widens
+                # jobs.progress_seq to bigint). asyncpg caches type
+                # introspection per connection, so without a reload the next
+                # copy_records_to_table encodes against the stale type and the
+                # server answers "insufficient data left in message".
+                await conn.reload_schema_state()
                 await _seed_slice(conn, schema, slice_id=slice_id, counts=counts)
                 await _assert_table_counts(conn, schema, counts)
         finally:

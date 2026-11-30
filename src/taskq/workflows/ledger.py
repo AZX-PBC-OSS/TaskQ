@@ -70,6 +70,7 @@ __all__ = [
     "RunClaim",
     "RunClaimKind",
     "claim_step_ledger",
+    "claim_step_ledger_if_live",
     "claim_substep_ledger",
     "insert_flow_run",
     "memoized_step_result",
@@ -233,7 +234,38 @@ async def _claim_ledger_row(
 ) -> LedgerClaim:
     """One claim statement's round trip and decode: every claim statement
     shares the parameter list and the RETURNING shape, so the row becomes a
-    :class:`LedgerClaim` in ONE place."""
+    :class:`LedgerClaim` in ONE place. The unconditional claims always return
+    a row (``ON CONFLICT DO UPDATE`` upgrades every conflicting insert); the
+    live-gated one may not, and reads through
+    :func:`_maybe_claim_ledger_row`."""
+    claim = await _maybe_claim_ledger_row(
+        conn,
+        sql,
+        flow_id=flow_id,
+        job_id=job_id,
+        step_key=step_key,
+        map_index=map_index,
+        attempt=attempt,
+        claim_epoch=claim_epoch,
+    )
+    assert claim is not None  # ON CONFLICT DO UPDATE always returns the row
+    return claim
+
+
+async def _maybe_claim_ledger_row(
+    conn: ConnLike,
+    sql: str,
+    *,
+    flow_id: JobId,
+    job_id: JobId,
+    step_key: str,
+    map_index: int | None,
+    attempt: int,
+    claim_epoch: int,
+) -> LedgerClaim | None:
+    """The claim's round trip, tolerating NO ROW: a live-gated claim inserts
+    nothing once the job is no longer the caller's own claim, which is a
+    verdict ("the right to run is gone"), not a missing write."""
     row_id = new_uuid()
     rec = await conn.fetchrow(
         sql,
@@ -245,7 +277,8 @@ async def _claim_ledger_row(
         attempt,
         claim_epoch,
     )
-    assert rec is not None  # ON CONFLICT DO UPDATE always returns the row
+    if rec is None:
+        return None
     return LedgerClaim(
         ledger_id=JobId(rec["id"]),
         flow_id=JobId(rec["flow_id"]),
@@ -286,10 +319,59 @@ async def claim_step_ledger(
     park's 1 -> 0 -> 1 cycle) records its own ledger row instead of
     overwriting the parked attempt's 'awaited' record. The dispatch
     claim's granted epoch binds here; a synthetic caller with no
-    dispatch claim behind it stamps 0."""
+    dispatch claim behind it stamps 0.
+
+    THIS is the REITERATION claim (a loop iteration's own ledger row, a
+    `ctx.substep` record): it inserts unconditionally, because it runs inside
+    an attempt whose entry already proved the job live, and a cancel mid-body
+    is answered by the terminal CAS. An attempt's ENTRY uses
+    :func:`claim_step_ledger_if_live`, which is gated on the job still being
+    the caller's own live claim."""
     return await _claim_ledger_row(
         conn,
         wsql.ledger_claim,
+        flow_id=flow_id,
+        job_id=job_id,
+        step_key=step_key,
+        map_index=map_index,
+        attempt=attempt,
+        claim_epoch=claim_epoch,
+    )
+
+
+async def claim_step_ledger_if_live(
+    conn: ConnLike,
+    wsql: WorkflowSql,
+    *,
+    flow_id: JobId,
+    job_id: JobId,
+    step_key: str,
+    map_index: int | None,
+    attempt: int,
+    claim_epoch: int,
+) -> LedgerClaim | None:
+    """The ATTEMPT-ENTRY claim: :func:`claim_step_ledger` gated on the job
+    still being the caller's own live claim (same row, ``running``, this
+    attempt, this ``claim_epoch``) — the guard rides the INSERT's own row
+    source, so the liveness verdict and the recorded claim are ONE statement
+    (a separate pre-read would race the terminal write it exists to notice).
+
+    ``None`` is the refusal: the caller no longer holds the right to run this
+    step — the row left ``running`` (cancel, fail-closed cascade, lease lapse)
+    or a peer re-claimed it (a new attempt or epoch). The caller must execute
+    NOTHING on that verdict: recording a fresh ``running`` claim would put a
+    live ledger row, and the body's external effects, beside an
+    already-terminal job, and no later fence can retract an effect.
+
+    The entry doors use THIS claim (a dispatch grant or a dev CAS is the right
+    to run, and the right is checked where it is spent); the reiteration
+    claims — a loop iteration's own row, ``ctx.substep`` — keep
+    :func:`claim_step_ledger`, whose insert is unconditional: they run inside
+    an attempt whose entry already proved the job live, and a cancel mid-body
+    is answered by the terminal CAS, never by refusing the record."""
+    return await _maybe_claim_ledger_row(
+        conn,
+        wsql.ledger_claim_if_live,
         flow_id=flow_id,
         job_id=job_id,
         step_key=step_key,
@@ -447,24 +529,32 @@ async def insert_flow_run(
         root_metadata["workflow"] = entry.name
     if extra_metadata:
         root_metadata.update(extra_metadata)
-    inserted = await conn.fetchrow(
-        wsql.flow_run_insert,
-        flow_id,
-        entry.actor,
-        entry.queue,
-        entry.payload if isinstance(entry.payload, str) else dumps_jsonb_str(entry.payload or {}),
-        entry.max_attempts,
-        retry_kind,
-        entry.trace_id,
-        dumps_jsonb_str(root_metadata),
-        run_idempotency_scope(entry.name),
-        run_key,
-        required_worker_schema,
+    inserted = await wsql.claim_flow_run(
+        conn,
+        (
+            flow_id,
+            entry.actor,
+            entry.queue,
+            entry.payload
+            if isinstance(entry.payload, str)
+            else dumps_jsonb_str(entry.payload or {}),
+            entry.max_attempts,
+            retry_kind,
+            entry.trace_id,
+            dumps_jsonb_str(root_metadata),
+            run_idempotency_scope(entry.name),
+            run_key,
+            required_worker_schema,
+        ),
     )
     if inserted is not None:
+        # ``existed`` is the arbiter's own verdict in both renders: a
+        # PostgreSQL 19 conflict returns the existing run's row in the same
+        # round trip, so the read below runs only on the PostgreSQL 18 render,
+        # whose DO NOTHING returns nothing for a conflict.
         return RunClaim(
             flow_id=JobId(inserted["id"]),
-            created=True,
+            created=not inserted["existed"],
             status=inserted["status"],
             required_worker_schema=inserted["required_worker_schema"],
         )

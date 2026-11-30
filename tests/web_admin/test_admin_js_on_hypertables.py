@@ -88,6 +88,7 @@ from taskq.settings import WorkerSettings
 from taskq.testing._shared_containers import (
     creator_labels,
     skip_test_without_docker,
+    with_ephemeral_data,
 )
 from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
 from taskq.timescale import enable_hypertables
@@ -103,7 +104,7 @@ REALTIME_JS = (
 )
 
 _TIMESCALE_IMAGE = (
-    os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.30.1-pg18"
+    os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.32.1-pg18"
 )
 # Same pin as test_admin_on_hypertables.py: the current compose-stack Redis.
 _REDIS_IMAGE = "redis:8.10.3"
@@ -306,12 +307,14 @@ def timescale_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE,
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 
@@ -328,7 +331,9 @@ def redis_broker() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.redis import RedisContainer
 
-    with RedisContainer(image=_REDIS_IMAGE).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        RedisContainer(image=_REDIS_IMAGE).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 

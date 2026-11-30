@@ -2,10 +2,8 @@
 #
 # Base is the 3.14/trixie canary — one interpreter ahead of the production
 # Dockerfile's 3.13/trixie pair, so the example stack exercises the next
-# Python before production adopts it (3.15 waits on asyncpg 0.32+ adoption,
-# as asyncpg 0.31.x publishes wheels through cp314); uv pinned to the repo's
-# validated 0.13.x line (pyproject required-version is >=0.13.0,<0.14), so
-# the sync below cannot run on an unvetted uv release.
+# Python before production adopts it. uv is pinned exactly below, while
+# pyproject's required-version floor is >=0.13.0.
 FROM python:3.14-slim-trixie
 
 # UV_PYTHON_PREFERENCE=only-system: build the venv on THIS image's

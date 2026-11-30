@@ -24,7 +24,7 @@ Every worker process holds up to four pools plus dedicated connections ([ops.md 
 | `leader_conn` | 1 | **direct** | fixed (advisory-lock election, every worker) |
 | leader-only monitor + cron | +2 | **direct** | only on the elected leader |
 
-Two non-worker counts finish the budget: each per-`TaskQ` client (a web/API pod) holds one pool of at most **5** connections, and a workgroup supervisor with child health checks holds `health_workers + 1`. Idle, the pools open at `min_size=1`, so an idle worker holds 5 sessions (7 as leader) and grows to the maxima under load.
+Two non-worker counts finish the budget: each per-`TaskQ` client (a web/API pod) holds one pool of at most **5** connections, and a workgroup supervisor with child health checks holds `health_workers + 1`. Pools open one warm connection (`init_size=1`, `min_size=0`), so a worker starts with 5 sessions (7 as leader); pool sessions recycle through `TASKQ_POOL_MAX_INACTIVE_LIFETIME` and reopen on demand, while the dedicated connections remain.
 
 The only scaling-sensitive term is `max_concurrency`: raising it raises the derived `worker_pool` (`int(max_concurrency × 1.5)`), the conditional slot pool (`max_concurrency + 1`), and - restart-only, see [ops.md §4](ops.md#4-sizing-workers-and-postgres-connections) - nothing else. The 1.5 factor is burst headroom for terminal writes that land just after a job finishes ([Derived Values](configuration.md#derived-values)).
 
@@ -110,6 +110,44 @@ See §1 - the short version: split `TASKQ_PG_DSN_DIRECT` (session mode; dispatch
 ### Sweep and archival throughput
 
 Every repair loop writes in bounded, individually committed batches: sweeps 1-2 transition at most **2 × `event_writer_batch_size`** rows per call (each arm LIMITs at the batch size), drained across at most `TASKQ_SWEEP_DRAIN_BATCHES` (default 8) batches per 30 s tick. That bound is the fleet's crash-recovery throughput ceiling - the full derivation, the ratchet and watermark failure modes it prevents, and the worked 50 000-row backlog example are in [maintenance-sweeps.md §1](maintenance-sweeps.md#1-what-the-sweeps-are). Do not scale out a fleet to escape a stalled sweep: extra workers consume `pending` jobs faster but promote and reclaim nothing.
+
+### PostgreSQL 19 at scale: parallel index vacuum and the lock budget
+
+Three PG 19 server changes matter specifically once the archive tables are big (the
+verified GUC names and the full server-improvement list are in
+[ops.md: PostgreSQL 19 on the server](ops.md#postgresql-19-on-the-server-what-changed-under-taskq)):
+
+- **Parallel index autovacuum** is the archival tables' friend: `jobs_archive`'s index
+  vacuums are the largest regular maintenance work a scaled fleet does. The server-level
+  `autovacuum_max_parallel_workers` (default **0**, so the capability is off until you
+  set it; reloadable via `pg_reload_conf()`; further limited by `max_parallel_workers`
+  and available worker processes — raise that ceiling too when the target exceeds it)
+  turns it on fleet-wide; the per-table
+  `autovacuum_parallel_workers` storage parameter can only lower or disable that cap for
+  one table (its default `-1` inherits the server value), never enable a table while the
+  server cap is zero. For example,
+  `ALTER TABLE taskq.jobs_archive SET (autovacuum_parallel_workers = 4);` requests four
+  on the archive, while `0` on `taskq.jobs` protects the hot table from parallel vacuum.
+  A storage parameter is per relation: in hypertable mode `jobs_archive` is partitioned,
+  so the value has to land on its chunks — TimescaleDB propagates a hypertable
+  `ALTER TABLE ... SET` to them, while plain PostgreSQL refuses storage parameters on a
+  partitioned parent outright. `jobs` is never a hypertable, so that half of the example
+  is a plain-table `ALTER` in every mode.
+- **`max_locks_per_transaction` doubled to 128** (default, up from 64) accompanies a
+  lock-allocation change: double an explicitly tuned pre-19 value to approximate its old
+  shared-table capacity rather than expecting a free capacity doubling. Eligible
+  relation locks, including partitioned-table access, get twice as many fast-path groups
+  at the default; TaskQ's advisory locks do not use that relation-only mechanism.
+  `pg_stat_lock.fastpath_exceeded` (see [ops.md](ops.md#postgresql-19-on-the-server-what-changed-under-taskq))
+  is the per-lock-type counter that says whether relation fast-path slots are still
+  being exceeded; it does not measure advisory-lock capacity.
+- **Read queries mark pages all-visible**, so the admin/insight scans of hot `jobs`
+  pages reduce the vacuum work those pages owe afterwards — one reason archive-heavy
+  fleets on 19 see flatter autovacuum load without any tuning change.
+
+Do not treat these as substitutes for the retention sizing above: a parallel vacuum
+still walks the same dead tuples, just with more workers — the batch bounds and
+retention defaults remain the primary levers.
 
 ### Retention defaults
 

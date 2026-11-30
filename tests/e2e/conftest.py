@@ -33,9 +33,12 @@ import pytest_asyncio
 
 from taskq._ids import new_uuid
 from taskq.testing._shared_containers import (
+    _pg_max_wal_size,
+    _validated_pg_image,
     cleanup_stale_testcontainers,
     creator_labels,
     skip_test_without_docker,
+    with_ephemeral_data,
 )
 
 from ._assertions import fresh_worker_ids, poll_until, wait_for_worker_ready
@@ -59,7 +62,13 @@ if TYPE_CHECKING:
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-_PG_IMAGE = "postgres:18-alpine"
+# The tier's own Postgres image default (the e2e lane is not the version matrix;
+# that is the system-e2e tier's job). ``TASKQ_TEST_PG_IMAGE`` still wins when a
+# developer or a lane sets it, so this container is never silently a different
+# server from the rest of the run. Validated through the shared harness's own
+# image check, so a bad override fails at collection with the same message the
+# main suite gives.
+_PG_IMAGE = _validated_pg_image(os.environ.get("TASKQ_TEST_PG_IMAGE", "postgres:18-alpine"))
 _PG_USER = "taskq"
 _PG_PASSWORD = "taskq"
 _PG_DB = "taskq"
@@ -224,17 +233,21 @@ def e2e_pg(e2e_network: Network) -> Iterator[E2EPg]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    container = PostgresContainer(
-        image=_PG_IMAGE,
-        username=_PG_USER,
-        password=_PG_PASSWORD,
-        dbname=_PG_DB,
-        # Same headroom as the main suite's pg_container (tests/conftest.py):
-        # per-module worker containers plus their pools and the test-side
-        # asyncpg pools would otherwise approach PG's default of 100.
-        command="-c max_connections=1000",
+    container = with_ephemeral_data(
+        PostgresContainer(
+            image=_PG_IMAGE,
+            username=_PG_USER,
+            password=_PG_PASSWORD,
+            dbname=_PG_DB,
+            # Same headroom as the main suite's pg_container (tests/conftest.py):
+            # per-module worker containers plus their pools and the test-side
+            # asyncpg pools would otherwise approach PG's default of 100.
+            # max_wal_size tracks the data directory's tmpfs size and is capped
+            # at 512MB (and at an eighth of the Docker VM's RAM): a write burst
+            # must not fill the mount with WAL before a checkpoint can retire it.
+            command=f"-c max_connections=1000 -c max_wal_size={_pg_max_wal_size()}",
+        ).with_kwargs(labels=creator_labels(), shm_size="512m")
     )
-    container.with_kwargs(labels=creator_labels())
     container.with_network(e2e_network).with_network_aliases("pg")
     with container:
         host_dsn = container.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
@@ -262,8 +275,11 @@ def e2e_dragonfly(e2e_network: Network) -> Iterator[E2EDragonfly]:
     skip_test_without_docker()
     from testcontainers.community.redis import RedisContainer
 
-    container = RedisContainer(image=_DRAGONFLY_IMAGE).with_command(f"--dbnum {_DRAGONFLY_DBNUM}")
-    container.with_kwargs(labels=creator_labels())
+    container = with_ephemeral_data(
+        RedisContainer(image=_DRAGONFLY_IMAGE)
+        .with_command(f"--dbnum {_DRAGONFLY_DBNUM}")
+        .with_kwargs(labels=creator_labels())
+    )
     container.with_network(e2e_network).with_network_aliases("dragonfly")
     with container:
         client = container.get_client()
@@ -607,11 +623,17 @@ def _container_logs(container: DockerContainer) -> str:
 
 
 def _stop_container(container: DockerContainer) -> None:
-    """Stop/remove the container; tolerate an already-removed container."""
+    """Stop/remove the container; tolerate an already-removed container.
+
+    The flags are testcontainers' own defaults, spelled out because they are the
+    contract this teardown needs: ``delete_volume`` is what removes the anonymous
+    volume Docker created for the image's declared data directory, and a future
+    default change must not turn every e2e run into a disk leak.
+    """
     import docker.errors
 
     with contextlib.suppress(docker.errors.NotFound):
-        container.stop()
+        container.stop(force=True, delete_volume=True)
 
 
 def _raise_if_worker_crashed(worker: E2EWorker) -> None:

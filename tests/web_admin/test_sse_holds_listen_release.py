@@ -42,7 +42,7 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from typing import cast
+from typing import Any, cast
 
 import asyncpg
 import pytest
@@ -522,10 +522,8 @@ class _RealListenerCapture:
         real_cls = hitl_mod.HitlListener
         capture = self
 
-        def factory(
-            pool: asyncpg.Pool, schema: str, *, keepalive_interval: float = 30.0
-        ) -> HitlListener:
-            listener = real_cls(pool, schema=schema, keepalive_interval=keepalive_interval)
+        def factory(pool: asyncpg.Pool, schema: str, **kwargs: Any) -> HitlListener:
+            listener = real_cls(pool, schema=schema, **kwargs)
             capture.listeners.append(listener)
             if gated:
                 wrapper = _RealFramesGate(listener.frames())

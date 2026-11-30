@@ -224,8 +224,12 @@ avoided by structure, not by estimates.
   rows and ranks, so fairness contracts and the in-memory twin's
   per-partition model are untouched (the differential harness stays
   green without a twin change). Cohort enumeration is a
-  `WITH RECURSIVE` row-compare loose index scan (Postgres 18 has no
-  native skip scan), one bounded seek per distinct cohort; the
+  `WITH RECURSIVE` row-compare loose index scan, one bounded seek per
+  distinct cohort; PostgreSQL 18's B-tree Skip Scan does not supersede
+  it — skip scan is an index-scan alternative for a query whose
+  equality/range qual omits leading index columns, and a
+  `SELECT DISTINCT` over a pair's pending rows carries no such qual, so
+  its DISTINCT node still reads every one of those rows. The
   superseded `jobs_actor_fairness_dispatch_idx` is dropped by
   01.00.09_01_post.
 
@@ -387,52 +391,73 @@ too aggressive; the update pattern needs HOT headroom, not 50%.
 Transactional-safe: `ALTER TABLE ... SET (...)` is a catalog-only change
 (`SHARE UPDATE EXCLUSIVE`, momentary), rewrites nothing, and needs no
 `CONCURRENTLY` carve-out: it runs in the runner's default transaction
-wrapper. Place after the retention index so a single version ships both
-(see §4 for sequencing):
+wrapper. The tuning shipped as **two** migrations — one for the five in-place
+hot tables, one for the append-only event table — so a TimescaleDB chunk walk
+on `job_events` cannot hold the other tables' metadata locks (see §4 for
+sequencing). The reloptions below are the shipped values:
 
 ```sql
--- 01.00.07_02_pre_jobs_storage_tuning.sql
--- Per-table autovacuum overrides + HOT headroom for the two high-churn
--- tables. Catalog-only (no rewrite); safe to apply online. Forward-only.
-
--- jobs: UPDATE-hot (dispatch / heartbeat / terminal writes). fillfactor 80
--- leaves HOT-update headroom (~20% free page space) at ~25% heap growth;
--- the churn probe measured FF50 flat-heap/+50%-seed-footprint, too big a
--- footprint for the same benefit. Vacuum at 2% dead tuples (vs global 20%)
--- keeps the cycle tight at 100 jobs/s (4k dead rows at 200k ≈ ~20 s of
--- churn); analyze at 2% keeps the dispatch planner's stats fresh (the
--- estimate cascade in §1 is an argument for fresh stats, not stale ones).
--- insert_scale_factor keeps VM/visibility maintenance moving during
--- append-heavy backlog growth (index-only scan eligibility + anti-wraparound).
+-- 01.00.44_01_pre_pg18_storage_tuning.sql (five in-place tables)
 ALTER TABLE "{schema}".jobs SET (
-    fillfactor                            = 80,
-    autovacuum_vacuum_scale_factor        = 0.02,
-    autovacuum_vacuum_threshold           = 200,
-    autovacuum_vacuum_insert_scale_factor = 0.02,
-    autovacuum_analyze_scale_factor       = 0.02
+    fillfactor = 80,
+    autovacuum_vacuum_scale_factor = 0.02,
+    autovacuum_vacuum_threshold = 500,
+    autovacuum_vacuum_max_threshold = 200000,
+    autovacuum_analyze_scale_factor = 0.01,
+    autovacuum_analyze_threshold = 500,
+    vacuum_truncate = false
 );
 
--- job_events: append-only inserts + ON DELETE CASCADE churn. 1% vacuum
--- scale factor recycles cascade-dead tuples promptly and keeps the
--- visibility map fresh for job_events_occurred_at_idx (the retention
--- sweep's index) and job_events_job_id_idx (the event tailing path).
+ALTER TABLE "{schema}".rate_limit_buckets SET (
+    fillfactor = 70,
+    autovacuum_vacuum_scale_factor = 0.01,
+    autovacuum_vacuum_threshold = 50,
+    autovacuum_vacuum_max_threshold = 50000,
+    vacuum_truncate = false
+);
+
+ALTER TABLE "{schema}".reservation_slots SET (
+    fillfactor = 70,
+    autovacuum_vacuum_scale_factor = 0.01,
+    autovacuum_vacuum_threshold = 50,
+    autovacuum_vacuum_max_threshold = 50000,
+    vacuum_truncate = false
+);
+
+ALTER TABLE "{schema}".wf_step_ledger SET (
+    fillfactor = 85,
+    autovacuum_vacuum_scale_factor = 0.02,
+    autovacuum_vacuum_max_threshold = 200000,
+    vacuum_truncate = false
+);
+
+ALTER TABLE "{schema}".wf_signals SET (
+    fillfactor = 85,
+    autovacuum_vacuum_scale_factor = 0.02,
+    autovacuum_vacuum_max_threshold = 200000,
+    vacuum_truncate = false
+);
+
+-- 01.00.44_04_pre_pg18_event_storage_tuning.sql (append-only events)
 ALTER TABLE "{schema}".job_events SET (
-    autovacuum_vacuum_scale_factor        = 0.01,
-    autovacuum_vacuum_threshold           = 1000,
-    autovacuum_vacuum_insert_scale_factor = 0.01,
-    autovacuum_analyze_scale_factor       = 0.01
+    autovacuum_vacuum_insert_scale_factor = 0.05,
+    autovacuum_vacuum_max_threshold = 500000,
+    vacuum_truncate = false
 );
 ```
 
-Setting rationale:
+Setting rationale (shipped values):
 
-| setting | jobs | job_events | why |
-|---|---:|---:|---|
-| `fillfactor` | 80 | (default 100) | HOT headroom on the UPDATE-hot table; append-only table needs none |
-| `autovacuum_vacuum_scale_factor` | 0.02 | 0.01 | trigger on churn volume, not table fraction |
-| `autovacuum_vacuum_threshold` | 200 | 1000 | floor so tiny tables still vacuum |
-| `autovacuum_vacuum_insert_scale_factor` | 0.02 | 0.01 | PG13+: insert-driven vacuum during backlog growth (VM freshness, wraparound) |
-| `autovacuum_analyze_scale_factor` | 0.02 | 0.01 | fresh stats for the dispatch planner |
+| setting | `jobs` | `rate_limit_buckets` / `reservation_slots` | `wf_step_ledger` / `wf_signals` | `job_events` | why |
+|---|---:|---:|---:|---:|---|
+| `fillfactor` | 80 | 70 | 85 | (default 100) | HOT headroom on the tables rewritten in place; the append-only table needs none |
+| `autovacuum_vacuum_scale_factor` | 0.02 | 0.01 | 0.02 | (insert arm only) | trigger on churn volume, not table fraction |
+| `autovacuum_vacuum_threshold` | 500 | 50 | (unset) | (unset) | floor so a small table still vacuums |
+| `autovacuum_vacuum_max_threshold` | 200 000 | 50 000 | 200 000 | 500 000 | PG 18's ceiling on the scale-factor arm |
+| `autovacuum_vacuum_insert_scale_factor` | (unset) | (unset) | (unset) | 0.05 | insert-driven vacuum for the event stream, whose rows are never updated in place |
+| `autovacuum_analyze_scale_factor` | 0.01 | (default) | (default) | (default) | fresh stats for the dispatch planner |
+| `vacuum_truncate` | false | false | false | false | the tail of a hot table is transient; truncation's ACCESS EXCLUSIVE lock stalls the queue for pages the next write wave re-allocates |
+
 
 ### Sequencing
 
@@ -447,7 +472,10 @@ on them ships, cheap to apply online):
    (EXCLUSIVE lock for the build; on a large `job_events` table, apply
    during a window or let `IF NOT EXISTS` no-op after a manual
    `CREATE INDEX CONCURRENTLY`).
-2. `01.00.07_02_pre_jobs_storage_tuning.sql`: the ALTERs above.
+2. `01.00.44_01_pre_pg18_storage_tuning.sql`: the ALTERs above (shipped;
+   `01.00.44_02` drops the redundant indexes named in that file, and
+   `01.00.44_04` carries the append-only `job_events` arm of this tuning
+   separately so its TimescaleDB chunk walk holds no other table's locks).
 
 ---
 

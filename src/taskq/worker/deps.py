@@ -9,14 +9,12 @@ AsyncExitStack pattern.
 from __future__ import annotations
 
 import asyncio
-import socket
-import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 import asyncpg
@@ -33,17 +31,37 @@ from taskq._close import (
 from taskq._dsn import dsn_host as _dsn_host
 from taskq._forkguard import guarded_connection_class
 from taskq.auth import credential_provider_of
+from taskq.backend._pg_capabilities import (
+    PgCapabilities,
+    probe_pg_capabilities,
+    require_supported_pg,
+)
 from taskq.connections import (
+    DEFAULT_PG_CONNECT_TIMEOUT,
     ConnFactory,
     PoolFactory,
     RedisFactory,
     WorkerConnections,
-    lock_budget_command_timeout_secs,
-    lock_budget_pairs,
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
+    direct_tls_kwargs,
+    dispatch_connection_class,
+    dispatcher_command_timeout_secs,
+    force_custom_plan,
+    keepalive_conn,
+    pool_connection_init,
+    pool_lifecycle_kwargs,
+    pool_size_kwargs,
+    resolve_pool_min_size,
+    role_reaches_pooler,
     statement_cache_kwargs,
 )
 from taskq.constants import wake_channel
-from taskq.obs import get_logger, set_slot_pool_occupancy_source
+from taskq.obs import (
+    clear_pool_occupancy_source,
+    get_logger,
+    set_pool_occupancy_source,
+    set_slot_pool_occupancy_source,
+)
 from taskq.progress._buffer import _ProgressBuffer
 from taskq.settings import WorkerSettings
 from taskq.worker._stall_tally import LoopIdleWindow, StallAttributionTally
@@ -95,10 +113,9 @@ is logged at its raise site.
 # before completing. Cleared as each task finishes via done-callbacks.
 _drain_tasks: set[asyncio.Task[None]] = set()
 
-# TCP keepalive parameters
-_TCP_KEEPIDLE = 30
-_TCP_KEEPINTVL = 5
-_TCP_KEEPCNT = 3
+# TCP keepalive is applied by ``connections.keepalive_conn``; the three
+# option values (30 s idle, 5 s interval, 3 probes) live there, beside the
+# setsockopt calls, so a dedicated connection and a pooled one cannot drift.
 
 # No ``server_settings=`` on any TaskQ-built pool, deliberately. asyncpg
 # rides every ``server_settings`` entry in the startup packet, and a pooler
@@ -116,10 +133,15 @@ _TCP_KEEPCNT = 3
 # a plain connection), and that oracle
 # (tests/test_dispatch_backlog_depth_bound.py) keeps re-proving it. The
 # slot pool's inherited ``search_path``/``role`` (worker/_bootstrap.py) are
-# the one deliberate exception: they are session state a loop-scope
-# connection declared, must survive the release-time ``reset all`` (which
+# the deliberate exception: they are session state a loop-scope connection
+# declared, must survive the release-time ``reset all`` (which
 # startup-packet values do; a post-connect ``set`` does not), and ride the
-# direct DSN only.
+# direct DSN only. A direct dispatcher pins plan_cache_mode at connect and
+# in the same batch as each release reset: no startup packet and no added
+# statement or round trip in the claim round. A dispatcher behind a
+# transaction pooler uses the ordinary reset class and leaves the claim below
+# asyncpg's cacheable cap, so it stays unnamed and custom-planned without
+# relying on session state across a server-connection remap.
 
 # ── Transaction-mode pooler hygiene (TASKQ_PG_IS_POOLED) ───────────────
 #
@@ -152,50 +174,6 @@ _TCP_KEEPCNT = 3
 # there, and 26000 stays a loud bug.
 
 
-_ADMISSION_LOCK_BUDGET_FIELDS: Final[tuple[str, ...]] = (
-    "token_bucket_lock_timeout_ms",
-    "sliding_window_lock_timeout_ms",
-)
-"""The ``WorkerSettings`` field names of the two admission-path lock budgets
-, listed once so the dispatcher pool's bound derivation cannot drift onto a
-different spelling (the same listing doctrine as
-``taskq.client._taskq._ENQUEUE_LOCK_BUDGET_FIELDS``)."""
-
-
-def _admission_lock_budget_pairs(settings: WorkerSettings) -> list[tuple[float, float]]:
-    """``(configured, shipped default)`` per admission lock budget, the
-    input :func:`taskq.connections.lock_budget_command_timeout_secs`
-    derives the dispatcher pool's per-query bound from. Delegates to
-    :func:`taskq.connections.lock_budget_pairs` (the one derivation both
-    pool families share); the admission field names are the only
-    family-specific part."""
-    return lock_budget_pairs(settings, _ADMISSION_LOCK_BUDGET_FIELDS)
-
-
-def _apply_keepalive(sock: socket.socket) -> None:
-    """Set TCP keepalive on a socket.
-
-    Linux uses ``socket.TCP_KEEPIDLE``; macOS uses ``socket.TCP_KEEPALIVE``.
-    Both platforms support ``TCP_KEEPINTVL`` and ``TCP_KEEPCNT``.
-    """
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-    if sys.platform == "linux":
-        if hasattr(socket, "TCP_KEEPIDLE"):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, _TCP_KEEPIDLE)
-    elif sys.platform == "darwin":
-        if hasattr(socket, "TCP_KEEPALIVE"):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, _TCP_KEEPIDLE)
-    else:
-        # Other POSIX: try TCP_KEEPIDLE if available
-        if hasattr(socket, "TCP_KEEPIDLE"):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, _TCP_KEEPIDLE)
-
-    if hasattr(socket, "TCP_KEEPINTVL"):
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, _TCP_KEEPINTVL)
-    if hasattr(socket, "TCP_KEEPCNT"):
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, _TCP_KEEPCNT)
-
-
 def apply_keepalive_to_conn(conn: asyncpg.Connection, *, label: str) -> bool:
     """Set TCP keepalive on an established connection's socket.
 
@@ -203,25 +181,14 @@ def apply_keepalive_to_conn(conn: asyncpg.Connection, *, label: str) -> bool:
     connections (credential-provider ``ConnFactory`` results) get the same
     keepalive policy as DSN-built ones, the worker owns this policy, not
     the user's factory. Returns True when keepalive was applied.
+
+    The socket work lives in :func:`taskq.connections.keepalive_conn`:
+    pools apply the same policy through their per-connection ``init`` hook
+    (:func:`taskq.connections.pool_connection_init`), and one
+    implementation is what keeps a pooled connection and a dedicated one
+    from disagreeing about which options a connection carries.
     """
-    transport = getattr(
-        conn, "_transport", None
-    )  # Why: asyncpg exposes _transport for socket access; no public API for keepalive. getattr: fake/wrapped connections may not have one.
-    sock: socket.socket | None = (
-        transport.get_extra_info("socket") if transport is not None else None
-    )
-    if sock is None:
-        logger.info("keepalive-skipped", label=label, reason="socket-not-available")
-        return False
-    _apply_keepalive(sock)
-    logger.info(
-        "keepalive-applied",
-        label=label,
-        keepidle=_TCP_KEEPIDLE,
-        keepintvl=_TCP_KEEPINTVL,
-        keepcnt=_TCP_KEEPCNT,
-    )
-    return True
+    return keepalive_conn(conn, label=label)
 
 
 async def open_dedicated_conn(
@@ -230,23 +197,37 @@ async def open_dedicated_conn(
     label: str,
     apply_keepalive: bool = True,
     command_timeout: float | None = None,
+    connect_timeout: float = DEFAULT_PG_CONNECT_TIMEOUT,
+    direct_tls: bool = False,
 ) -> asyncpg.Connection:
     """Open a dedicated (non-pooled) asyncpg connection.
 
     If ``apply_keepalive`` is True, sets TCP keepalive
     on the underlying socket after the connection is established.
     If ``command_timeout`` is set, applies it so a stalled PG cannot
-    hang the caller indefinitely.
+    hang the caller indefinitely. ``connect_timeout`` bounds the per-host
+    TCP/TLS handshake independently (``TASKQ_PG_CONNECT_TIMEOUT``); a
+    black-holed endpoint must not cost asyncpg's 60 s default per host
+    just because the caller has no per-query bound. ``direct_tls`` opts
+    into PostgreSQL direct TLS and validates the DSN's sslmode; disabled
+    it adds no keyword.
     """
+    tls_kwargs = direct_tls_kwargs(direct_tls, dsn=dsn)
     if command_timeout is not None:
         conn = await asyncpg.connect(
             dsn,
             command_timeout=command_timeout,
-            timeout=command_timeout,
+            timeout=connect_timeout,
             connection_class=guarded_connection_class(),
+            **tls_kwargs,
         )
     else:
-        conn = await asyncpg.connect(dsn, connection_class=guarded_connection_class())
+        conn = await asyncpg.connect(
+            dsn,
+            timeout=connect_timeout,
+            connection_class=guarded_connection_class(),
+            **tls_kwargs,
+        )
     applied = apply_keepalive_to_conn(conn, label=label) if apply_keepalive else False
     logger.info(
         "dedicated-connection-opened",
@@ -621,6 +602,7 @@ class WorkerDeps:
     Read by the drain monitor to determine the exit code. The counter is
     incremented unconditionally in all modes, but is only read in
     until-idle mode, in non-idle mode it is never consulted."""
+    pg_capabilities: PgCapabilities | None = None
 
     def lead(self, term: LeaderTerm) -> None:
         """Take the leader role for *term*.
@@ -679,8 +661,9 @@ async def open_worker_deps(
     """Async context manager that constructs :class:`WorkerDeps`.
 
     Startup ordering: validate settings → open dispatcher_pool →
-    open heartbeat_pool → open worker_pool → open notify_conn → open
-    leader_conn → open redis_client.  Uses two
+    open heartbeat_pool → open worker_pool → probe capabilities and enforce
+    the PostgreSQL floor → open notify_conn → open leader_conn → open
+    redis_client.  Uses two
     :class:`~contextlib.AsyncExitStack` instances so that a failure
     during step N closes steps 1..N-1 before the exception propagates:
     the base stack owns the role pools (their lifecycle is this
@@ -805,15 +788,27 @@ async def open_worker_deps(
             )
         # DSN-fallback factories, built inline with explicit kwargs so pyright
         # can trace types through ``asyncpg.create_pool`` (a ``**dict`` splat
-        # would erase them). ``None`` when the DSN is unused (every role for
-        # that DSN is overridden) or when the role itself is overridden.
+        # would erase them; the two TypedDict splats below are traced, since
+        # their key names and value types are literal). ``None`` when the DSN
+        # is unused (every role for that DSN is overridden) or when the role
+        # itself is overridden.
         # Statement-cache values resolve through statement_cache_kwargs so
         # TASKQ_STATEMENT_CACHE_SIZE / TASKQ_MAX_CACHED_STATEMENT_LIFETIME
         # apply; the pair is still forwarded as explicit kwargs. Under
         # TASKQ_PG_IS_POOLED the resolver overrides the pair to 0/0 - the
         # transaction-mode pooler hygiene documented at the top of the
         # module.
-        _stmt_kwargs = statement_cache_kwargs(settings)
+        _stmt_kwargs = statement_cache_kwargs(settings, direct_role=False)
+        _direct_reaches_pooler = role_reaches_pooler(settings, direct_role=True)
+        _pooled_reaches_pooler = role_reaches_pooler(settings, direct_role=False)
+        _direct_stmt_kwargs = statement_cache_kwargs(settings, direct_role=True, dispatch_role=True)
+        # The heartbeat pool runs no large statement family, so it keeps the
+        # direct role's full cacheable cap rather than the dispatcher's
+        # deliberate driver-default clamp.
+        _direct_cache_kwargs = statement_cache_kwargs(settings, direct_role=True)
+        # Each pool below is built from a static DSN, so 'auto' keeps one
+        # warm connection instead of draining a quiet pool to zero.
+        _pool_floor = resolve_pool_min_size(settings.pool_min_size, provider_backed=False)
         dispatcher_dsn_factory: PoolFactory | None = None
         heartbeat_dsn_factory: PoolFactory | None = None
         worker_dsn_factory: PoolFactory | None = None
@@ -830,34 +825,60 @@ async def open_worker_deps(
         # _acquire_for_actor_with_denial_retry rides that pool), whose
         # pool carries no command_timeout - a stalled admission acquire
         # is bounded by the server-side budget alone, which is the
-        # fail-visible shape. lock_budget_command_timeout_secs re-derives
-        # the dispatcher bound as max(floor, widest_widened_budget /
-        # share), the same reconciliation the client pool applies to the
-        # enqueue budgets (client/_taskq.py): at the shipped defaults
-        # (5000 ms budgets, 5.0 s floor) the bound is exactly the
-        # configured value, so a deployment that sets nothing keeps
-        # byte-identical behavior. The leader/notify dedicated
+        # fail-visible shape. dispatcher_command_timeout_secs re-derives the
+        # dispatcher bound as max(floor, widest_widened budget / share, the
+        # batch statement budget / share) - the same reconciliation
+        # auth.build_worker_connections applies, so the DSN and
+        # credential-provider paths cannot disagree about the pool's client
+        # timer. At the shipped defaults (5000 ms budgets, 1750 ms batch
+        # statement budget, 5.0 s floor) the bound is exactly the configured
+        # value, so a deployment that sets nothing keeps byte-identical
+        # behavior. The leader/notify dedicated
         # connections keep the configured value: no admission acquire
         # runs on them, and the leader-loop staleness invariant is
         # defined against the configured timeout.
-        dispatcher_pool_command_timeout = lock_budget_command_timeout_secs(
-            _admission_lock_budget_pairs(settings),
-            floor_secs=settings.dispatcher_command_timeout,
-        )
+        dispatcher_pool_command_timeout = dispatcher_command_timeout_secs(settings)
         if direct_dsn is not None:
             _direct = direct_dsn
-            _lifetime = settings.pool_max_inactive_lifetime
+            # Validated once per role family, before any pool is built: a
+            # direct_tls/sslmode conflict is a configuration error and must
+            # fail the boot naming the remedy, not the first query.
+            _direct_tls = direct_tls_kwargs(settings.pg_direct_tls, dsn=_direct)
 
             async def _dispatcher_dsn_factory() -> asyncpg.Pool:
                 pool = await asyncpg.create_pool(
                     dsn=_direct,
-                    min_size=1,
-                    max_size=settings.dispatcher_pool_size,
-                    max_inactive_connection_lifetime=_lifetime,
                     command_timeout=dispatcher_pool_command_timeout,
-                    statement_cache_size=_stmt_kwargs["statement_cache_size"],
-                    max_cached_statement_lifetime=_stmt_kwargs["max_cached_statement_lifetime"],
-                    connection_class=guarded_connection_class(),
+                    statement_cache_size=_direct_stmt_kwargs["statement_cache_size"],
+                    max_cached_statement_lifetime=_direct_stmt_kwargs[
+                        "max_cached_statement_lifetime"
+                    ],
+                    max_cacheable_statement_size=_direct_stmt_kwargs[
+                        "max_cacheable_statement_size"
+                    ],
+                    init=pool_connection_init(
+                        label="dispatcher",
+                        keepalive=settings.pg_tcp_keepalive,
+                        reconnect_role="dispatcher",
+                        first_generation_connections=settings.dispatcher_pool_size,
+                        pooler=_direct_reaches_pooler,
+                        probe_timeout=settings.pg_connect_timeout,
+                        inner=(
+                            force_custom_plan
+                            if not _direct_reaches_pooler
+                            and _direct_stmt_kwargs["statement_cache_size"] > 0
+                            else None
+                        ),
+                    ),
+                    connection_class=(
+                        dispatch_connection_class()
+                        if not _direct_reaches_pooler
+                        and _direct_stmt_kwargs["statement_cache_size"] > 0
+                        else guarded_connection_class()
+                    ),
+                    **pool_lifecycle_kwargs(settings),
+                    **pool_size_kwargs(1, settings.dispatcher_pool_size, min_size=_pool_floor),
+                    **_direct_tls,
                 )
                 assert pool is not None
                 return pool
@@ -865,13 +886,26 @@ async def open_worker_deps(
             async def _heartbeat_dsn_factory() -> asyncpg.Pool:
                 pool = await asyncpg.create_pool(
                     dsn=_direct,
-                    min_size=1,
-                    max_size=settings.heartbeat_pool_size,
-                    max_inactive_connection_lifetime=_lifetime,
                     command_timeout=settings.heartbeat_command_timeout,
-                    statement_cache_size=_stmt_kwargs["statement_cache_size"],
-                    max_cached_statement_lifetime=_stmt_kwargs["max_cached_statement_lifetime"],
+                    statement_cache_size=_direct_cache_kwargs["statement_cache_size"],
+                    max_cached_statement_lifetime=_direct_cache_kwargs[
+                        "max_cached_statement_lifetime"
+                    ],
+                    max_cacheable_statement_size=_direct_cache_kwargs[
+                        "max_cacheable_statement_size"
+                    ],
+                    init=pool_connection_init(
+                        label="heartbeat",
+                        keepalive=settings.pg_tcp_keepalive,
+                        reconnect_role="heartbeat",
+                        first_generation_connections=settings.heartbeat_pool_size,
+                        pooler=_direct_reaches_pooler,
+                        probe_timeout=settings.pg_connect_timeout,
+                    ),
                     connection_class=guarded_connection_class(),
+                    **pool_lifecycle_kwargs(settings),
+                    **pool_size_kwargs(1, settings.heartbeat_pool_size, min_size=_pool_floor),
+                    **_direct_tls,
                 )
                 assert pool is not None
                 return pool
@@ -880,17 +914,26 @@ async def open_worker_deps(
             heartbeat_dsn_factory = _heartbeat_dsn_factory
         if pooled_dsn is not None:
             _pooled = pooled_dsn
-            _lifetime = settings.pool_max_inactive_lifetime
+            _pooled_tls = direct_tls_kwargs(settings.pg_direct_tls, dsn=_pooled)
 
             async def _worker_dsn_factory() -> asyncpg.Pool:
                 pool = await asyncpg.create_pool(
                     dsn=_pooled,
-                    min_size=1,
-                    max_size=settings.worker_pool_size,
-                    max_inactive_connection_lifetime=_lifetime,
                     statement_cache_size=_stmt_kwargs["statement_cache_size"],
                     max_cached_statement_lifetime=_stmt_kwargs["max_cached_statement_lifetime"],
+                    max_cacheable_statement_size=_stmt_kwargs["max_cacheable_statement_size"],
+                    init=pool_connection_init(
+                        label="worker",
+                        keepalive=settings.pg_tcp_keepalive,
+                        reconnect_role="worker",
+                        first_generation_connections=settings.worker_pool_size,
+                        pooler=_pooled_reaches_pooler,
+                        probe_timeout=settings.pg_connect_timeout,
+                    ),
                     connection_class=guarded_connection_class(),
+                    **pool_lifecycle_kwargs(settings),
+                    **pool_size_kwargs(1, settings.worker_pool_size, min_size=_pool_floor),
+                    **_pooled_tls,
                 )
                 assert pool is not None
                 return pool
@@ -930,21 +973,41 @@ async def open_worker_deps(
             host=_dsn_host(pooled_dsn) if pooled_dsn else None,
         )
 
-        # WorkerDeps is built before the dedicated connections open, with
-        # the conn/redis fields filled in as each open step completes:
-        # each TaskQ-owned dedicated conn registers its lifo teardown
-        # guard at the moment it is opened, the pools' push-at-open
-        # discipline, so a failure in any later open step (the LISTEN
-        # execute, the leader factory, the redis factory) unwinds the
-        # stack with the guard already registered instead of leaking the
-        # session. The guards read through ``deps`` at teardown time
-        # (never a captured instance), which is why deps must exist this
-        # early.
+        # The PostgreSQL floor, refused before this deps is handed to
+        # anything that could write: every boot step after this point
+        # assumes PG 18+ SQL, so an older server must fail as the version
+        # problem it is, naming the upgrade path, not as the first
+        # statement's syntax error. The role pools are open, so the
+        # failure unwinds them through the exit stacks above. Every role pool
+        # is probed and recorded, not just the worker pool: a split topology
+        # can point the roles at different endpoints, and each pool's
+        # checkouts must be answered by the server it actually reaches.
+        # Probe each role pool once at startup: direct roles keep the zero-RTT
+        # metadata read while pooled roles query server_version_num over SQL.
+        pg_capabilities: PgCapabilities | None = None
+        for _label, _pool in (
+            ("dispatcher", dispatcher_pool),
+            ("heartbeat", heartbeat_pool),
+            ("worker", worker_pool),
+        ):
+            caps = await _probe_pool_capabilities(
+                _pool,
+                settings,
+                prefer_sql=(
+                    _pooled_reaches_pooler if _label == "worker" else _direct_reaches_pooler
+                ),
+                context=f"during worker startup ({_label} pool)",
+            )
+            if _label == "worker":
+                pg_capabilities = caps
+        assert pg_capabilities is not None
+
         deps = WorkerDeps(
             settings=settings,
             dispatcher_pool=dispatcher_pool,
             heartbeat_pool=heartbeat_pool,
             worker_pool=worker_pool,
+            pg_capabilities=pg_capabilities,
             notify_conn=None,
             leader_conn=None,
             redis_client=None,
@@ -1000,7 +1063,8 @@ async def open_worker_deps(
                     "not boot. Check the credential provider behind "
                     "WorkerConnections.notify_conn_factory."
                 ) from exc
-            apply_keepalive_to_conn(notify_conn, label="notify")
+            if settings.pg_tcp_keepalive:
+                apply_keepalive_to_conn(notify_conn, label="notify")
         else:
             assert direct_dsn is not None  # guarded by _needs_pg_dsn
             _direct_notify = direct_dsn
@@ -1009,8 +1073,10 @@ async def open_worker_deps(
                 return await open_dedicated_conn(
                     _direct_notify,
                     label="notify",
-                    apply_keepalive=True,
+                    apply_keepalive=settings.pg_tcp_keepalive,
                     command_timeout=settings.dispatcher_command_timeout,
+                    connect_timeout=settings.pg_connect_timeout,
+                    direct_tls=settings.pg_direct_tls,
                 )
 
             resolved_notify_factory = _notify_dsn_factory
@@ -1090,7 +1156,8 @@ async def open_worker_deps(
                     "must not boot. Check the credential provider behind "
                     "WorkerConnections.leader_conn_factory."
                 ) from exc
-            apply_keepalive_to_conn(leader_conn, label="leader")
+            if settings.pg_tcp_keepalive:
+                apply_keepalive_to_conn(leader_conn, label="leader")
         else:
             assert direct_dsn is not None  # guarded by _needs_pg_dsn
             _direct_leader = direct_dsn
@@ -1104,8 +1171,10 @@ async def open_worker_deps(
                 return await open_dedicated_conn(
                     _direct_leader,
                     label="leader",
-                    apply_keepalive=True,
+                    apply_keepalive=settings.pg_tcp_keepalive,
                     command_timeout=_leader_command_timeout,
+                    connect_timeout=settings.pg_connect_timeout,
+                    direct_tls=settings.pg_direct_tls,
                 )
 
             resolved_leader_factory = _leader_dsn_factory
@@ -1265,6 +1334,43 @@ def _needs_pg_dsn(conns: WorkerConnections, *, for_direct: bool) -> bool:
     return conns.worker_pool is None and conns.worker_pool_factory is None
 
 
+async def _probe_pool_capabilities(
+    pool: asyncpg.Pool,
+    settings: WorkerSettings,
+    *,
+    prefer_sql: bool,
+    context: str,
+) -> PgCapabilities:
+    """Probe *pool* for TaskQ's PostgreSQL floor before anything is built on it.
+
+    The bounded checkout and the probe share the dispatcher command bound:
+    the probe runs before any watchdog, so a saturated caller pool and a
+    fallback query that stops answering are the same startup hang to bound.
+
+    *prefer_sql* is the caller's per-role pooler answer (from
+    :func:`~taskq.connections.role_reaches_pooler`): under a transaction-mode
+    pooler the startup ``server_version`` is the pooler's answer, not evidence
+    about the server behind it, while a direct role keeps the zero-RTT metadata
+    read.
+
+    :param context: the clause the timeout message names the wait as (e.g.
+        ``during worker startup``), so a caller can tell a boot refusal from
+        a rotation refusal.
+    """
+    try:
+        async with asyncio.timeout(settings.dispatcher_command_timeout):
+            async with _bounded_checkout(pool, "pg-capabilities") as caps_conn:
+                return require_supported_pg(
+                    await probe_pg_capabilities(caps_conn, prefer_sql=prefer_sql)
+                )
+    except TimeoutError as exc:
+        raise TimeoutError(
+            "PostgreSQL capability probe timed out after "
+            f"{settings.dispatcher_command_timeout}s {context}; "
+            "check the server or pooler connection, then retry."
+        ) from exc
+
+
 async def _resolve_pool(
     concrete: asyncpg.Pool | None,
     factory: PoolFactory | None,
@@ -1294,6 +1400,11 @@ async def _resolve_pool(
     """
     if concrete is not None:
         logger.info("pool-using-provided", pool=label, ownership="caller")
+        # The role's occupancy gauge follows whichever pool serves the role,
+        # caller-owned included: what it reports is the role's pressure, not
+        # the pool's provenance. Teardown unregisters without closing it.
+        set_pool_occupancy_source(label, concrete)
+        stack.callback(clear_pool_occupancy_source, label, concrete)
         return concrete
     if factory is not None:
         try:
@@ -1319,6 +1430,9 @@ async def _resolve_pool(
         # Why default-arg binding: keeps this closure loop-safe, matching the
         # reload_credentials registration site (a late-bound capture inside
         # that loop would close the wrong pool).
+        # The role's occupancy gauge must stop reading a pool nothing serves;
+        # the identity check makes that a no-op once a reload has re-pointed it.
+        clear_pool_occupancy_source(lbl, p)
         # Why module-global reads at call time: tests monkeypatch
         # close_pool_bounded / CLOSE_TIMEOUT_SECS as observation
         # and timeout-shrink seams.
@@ -1328,6 +1442,7 @@ async def _resolve_pool(
     # Pool.__aexit__ closes unbounded; the bounded helper above terminates
     # on timeout so a dead PG cannot wedge final teardown.
     stack.push_async_callback(_close_pool)
+    set_pool_occupancy_source(label, pool)
     logger.info(
         "pool-opened",
         pool=label,
@@ -1374,6 +1489,15 @@ async def reload_credentials(
        timeout, in-flight queries on old pool connections are given
        ``drain_timeout`` seconds to finish before the old pool is
        terminated.
+
+    The replacement for every role pool is probed for TaskQ's PostgreSQL
+    floor before step 2, and its capabilities are published with it: a
+    rotation can land on a different server (a failover target, a cluster
+    rolled back a major), and a below-floor one is refused as a failed
+    resource - logged, closed, and the serving pool left in place - rather
+    than taking the place of a healthy pool. Probing every role (not only the
+    worker pool) is what keeps a partial rotation from leaving a role's
+    checkouts answered by the server the previous pool reached.
 
     Resources that are caller-owned (no factory stored on ``deps``) are
     skipped, the caller is responsible for their lifecycle.
@@ -1459,24 +1583,62 @@ async def reload_credentials(
             factory: PoolFactory | None = getattr(deps, factory_attr)
             if factory is None:
                 continue
+            new_pool: asyncpg.Pool | None = None
+            capabilities: PgCapabilities | None = None
+            published = False
             try:
                 old_pool: asyncpg.Pool = getattr(deps, pool_attr)
                 new_pool = await asyncio.wait_for(factory(), timeout=factory_timeout)
+                # A rotation can land on another server (a failover target, or
+                # a cluster rolled back a major), and this replacement is what
+                # every checkout of this role will run against. Probe it BEFORE
+                # publishing: a server below the floor must be refused while the
+                # healthy pool keeps serving, not after it has taken the old
+                # pool's place and that pool is draining. Every role is probed,
+                # not just the worker pool: a partial rotation that swapped only
+                # the dispatcher's pool must not leave that role's checkouts
+                # answered by the previous server.
+                capabilities = await _probe_pool_capabilities(
+                    new_pool,
+                    deps.settings,
+                    prefer_sql=role_reaches_pooler(deps.settings, direct_role=label != "worker"),
+                    context=f"before accepting the rotated {label} pool",
+                )
 
                 async def _close_pool(p: asyncpg.Pool = new_pool, lbl: str = label) -> None:
                     # Why default-arg binding: this closure is defined inside
                     # the pool loop, a late-bound capture of new_pool/label
                     # would close the last iteration's pool N times and leak
                     # the rest.
+                    clear_pool_occupancy_source(lbl, p)
                     await close_pool_bounded(p, lbl, CLOSE_TIMEOUT_SECS)
 
                 # Same bounded-teardown contract as _resolve_pool: never an
                 # unbounded enter_async_context close.
                 stack.push_async_callback(_close_pool)
                 setattr(deps, pool_attr, new_pool)
+                if label == "slot":
+                    set_slot_pool_occupancy_source(new_pool)
+                else:
+                    set_pool_occupancy_source(label, new_pool)
+                if label == "worker":
+                    deps.pg_capabilities = capabilities
+                published = True
                 _drain_old_pool(old_pool, label, drain_timeout, gate=deps.reload_gate)
                 reloaded.append(label)
+            except asyncio.CancelledError:
+                # Cancellation is not a per-resource reload failure: propagate
+                # it, but still release a factory-built pool whose capability
+                # probe was interrupted before publication.
+                if new_pool is not None and not published:
+                    await close_pool_bounded(new_pool, f"{label}-rejected", CLOSE_TIMEOUT_SECS)
+                raise
             except Exception as exc:
+                # A replacement this function built but never published is
+                # TaskQ-owned (the factory's), so it must not leak when the
+                # probe refuses it or the publish below fails.
+                if new_pool is not None and not published:
+                    await close_pool_bounded(new_pool, f"{label}-rejected", CLOSE_TIMEOUT_SECS)
                 logger.warning(
                     "credential-reload-resource-failed",
                     kind="credential_reload_resource_failed",
@@ -1484,12 +1646,6 @@ async def reload_credentials(
                     error=repr(exc),
                 )
                 failed.append(label)
-
-        # The slot-pool occupancy gauge reads a module-level source that
-        # bootstrap pointed at the boot-time pool; a swap (or a skipped
-        # slot reload) must leave it aimed at whatever pool is current.
-        if deps.slot_pool is not None:
-            set_slot_pool_occupancy_source(deps.slot_pool)
 
         # ── notify_conn ────────────────────────────────────────────
         # Caller-owned notify_conn has no factory, nothing to rotate, so
@@ -1500,6 +1656,7 @@ async def reload_credentials(
         if deps.notify_conn_factory is None:
             pass
         else:
+            new_notify: asyncpg.Connection | None = None
             try:
                 if deps.notify_reconnect_fn is not None:
                     await asyncio.wait_for(deps.notify_reconnect_fn(), timeout=factory_timeout)
@@ -1510,7 +1667,8 @@ async def reload_credentials(
                     new_notify = await asyncio.wait_for(
                         deps.notify_conn_factory(), timeout=factory_timeout
                     )
-                    apply_keepalive_to_conn(new_notify, label="notify")
+                    if deps.settings.pg_tcp_keepalive:
+                        apply_keepalive_to_conn(new_notify, label="notify")
                     channel = wake_channel(deps.settings.schema_name)
                     # Why bounded: a freshly built conn can complete the
                     # factory handshake and still black-hole on the LISTEN
@@ -1528,7 +1686,15 @@ async def reload_credentials(
                     if old_notify is not None and old_notify is not new_notify:
                         _drain_old_conn(old_notify, "notify", drain_timeout)
                     reloaded.append("notify_conn")
+            except asyncio.CancelledError:
+                # The factory's connection is TaskQ-owned until publication.
+                # A cancelled LISTEN must not strand it beside the live one.
+                if new_notify is not None and deps.notify_conn is not new_notify:
+                    await close_conn_bounded(new_notify, "notify-rejected", CLOSE_TIMEOUT_SECS)
+                raise
             except Exception as exc:
+                if new_notify is not None and deps.notify_conn is not new_notify:
+                    await close_conn_bounded(new_notify, "notify-rejected", CLOSE_TIMEOUT_SECS)
                 logger.warning(
                     "credential-reload-resource-failed",
                     kind="credential_reload_resource_failed",

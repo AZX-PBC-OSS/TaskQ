@@ -129,8 +129,11 @@ async def test_no_transaction_migration_runs_create_index_concurrently(
         assert await _index_validity(conn, schema, "nt_jobs_queue_idx") is True
         ledger = await _ledger_transactions(conn, schema)
         assert ledger[m.key] is False
-        # Bundled migrations applied through the default path record True.
-        assert all(ledger[x.key] is True for x in real)
+        # Every bundled migration records the transaction state its own file
+        # declares (transactional ones True; the bundle's allowlisted
+        # no-transaction drop is recorded False, exactly as it ran).
+        bundled = {x.key: x.use_transaction for x in real}
+        assert {key: ledger[key] for key in bundled} == bundled
     finally:
         await _drop_schema(conn, schema)
         await close_conn_bounded(conn, "migrate-no-tx", 5.0)

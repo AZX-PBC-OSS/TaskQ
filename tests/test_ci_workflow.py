@@ -29,6 +29,8 @@ without someone writing down why.
 from __future__ import annotations
 
 import ast
+import json
+import os
 import re
 import shlex
 import subprocess
@@ -45,6 +47,13 @@ _SETUP_ACTION = "./.github/actions/setup-uv-env"
 
 _WORKFLOWS = sorted(_WORKFLOW_DIR.glob("*.y*ml"))
 _ACTIONS = sorted(_ACTION_DIR.glob("*/action.y*ml"))
+# The repository's image definitions: the production worker image and the shipped
+# example image. Their `RUN uv sync` lines build the venv an image ships, so they
+# are held to the same lock discipline as a CI job - a `--frozen` sync there
+# ships an image silently missing a dependency that pyproject gained.
+_DOCKERFILES = sorted(
+    {*(_REPO_ROOT).glob("Dockerfile*"), *(_REPO_ROOT / "examples").glob("Dockerfile*")}
+)
 
 # uv flags that consume the following token as their value. Needed to tell a flag's value apart
 # from the command being run: in `uv run --python 3.12 pytest`, the flag list ends at `pytest`,
@@ -179,11 +188,14 @@ def _makefile_text() -> str:
 def _sources() -> list[tuple[str, str]]:
     """(location label, shell code) for every place in the repo that can invoke uv.
 
-    Only real shell: a workflow's and a composite action's ``run:`` scripts, plus the expanded
-    Makefile. Nothing else in a YAML file can execute a command, and everything else in these
-    particular files is prose explaining the very rules being checked.
+    Only real shell: a workflow's and a composite action's ``run:`` scripts, the image
+    definitions' ``RUN`` lines, plus the expanded Makefile. Nothing else in a YAML file
+    can execute a command, and everything else in these particular files is prose
+    explaining the very rules being checked.
     """
     sources: list[tuple[str, str]] = []
+    for path in _DOCKERFILES:
+        sources.append((path.relative_to(_REPO_ROOT).as_posix(), path.read_text(encoding="utf-8")))
     for path in _WORKFLOWS:
         for job_name, job in _jobs(path).items():
             for step in _steps(job):
@@ -242,6 +254,13 @@ def test_the_scanner_finds_real_invocations() -> None:
     assert any(name.startswith("ci.yaml:") for name, _ in runs), "no `uv run` seen in ci.yaml"
     assert any(name.startswith("setup-uv-env/") for name, _ in syncs), (
         "no `uv sync` seen in the shared setup action; the action scan has regressed"
+    )
+    assert any(name == "Dockerfile" for name, _ in syncs), (
+        "no `uv sync` seen in the production Dockerfile; the image scan has regressed and "
+        "its lock flags are unchecked"
+    )
+    assert any(name == "examples/Dockerfile" for name, _ in syncs), (
+        "no `uv sync` seen in the shipped example Dockerfile; the image scan has regressed"
     )
 
 
@@ -493,6 +512,298 @@ def test_a_postgres_version_matrix_job_feeds_the_matrix_into_the_test_harness() 
     )
 
 
+# --- the PostgreSQL support window's lanes ------------------------------------------------------
+#
+# The `cloud major - 1` support window is a CI property before it is a documented one: the majors
+# the lanes run ARE the versions the project supports, and each seam is silent when it rots. A
+# matrix leg that narrows leaves a documented major untested; a capability lane whose image drifts
+# off the major it claims tests a different server under the right name; and the host-provisioned
+# probes cluster falling back to Ubuntu's own `postgresql` package silently drops a major below the
+# floor the probes assume.
+
+_PG19_LANE = "pg19-capabilities"
+_PG186_LANE = "pg18-6-regression"
+_TIMESCALE_PREFIX = "timescale/timescaledb:"
+
+
+def _ci_job(name: str) -> _YamlMap:
+    ci = next(wf for wf in _WORKFLOWS if wf.name == "ci.yaml")
+    jobs = _jobs(ci)
+    assert name in jobs, f"ci.yaml no longer has a `{name}` job"
+    return jobs[name]
+
+
+def test_the_system_e2e_matrix_is_the_supported_postgres_window() -> None:
+    """The system-e2e matrix is the version-support claim in executable form: readme/docs point a
+    reader at it, and it is the tier that applies the full migration chain and drives real
+    subprocess workers per major. A leg for a retired major claims support the bundled migrations
+    no longer provide (they refuse below 18.6), and a missing 19 leg leaves the newest supported
+    major unproven at the one tier that exercises the whole SQL lifecycle."""
+    strategy = cast(_YamlMap, _ci_job("system-e2e").get("strategy") or {})
+    matrix = cast(_YamlMap, strategy.get("matrix") or {})
+    assert matrix.get("postgres-version") == ["18", "19"], (
+        "the system-e2e matrix must be exactly the supported majors (18 and 19), or the "
+        f"README/SUPPORT.md support window and the tested window disagree: {matrix!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("job_name", "image", "modules"),
+    [
+        pytest.param(
+            _PG19_LANE,
+            "postgres:19-alpine",
+            (
+                "tests/test_pg_capabilities.py",
+                "tests/test_pg19_capabilities.py",
+                "tests/test_wf_capability_exact_preflight.py",
+                "tests/test_pg18_returning_old_new.py",
+                "tests/test_pg18_uuidv7_and_max_uuid.py",
+                "tests/test_pg18_storage_and_skip_scan.py",
+                "tests/test_pg18_transaction_timeout.py",
+                "tests/test_pg18_copy_ddl_recovery.py",
+                "tests/test_enterprise_dsn_surfaces.py",
+                "tests/test_pg_modernization_assembled.py",
+                "tests/test_doctor_pg_engine.py",
+                "tests/test_dispatch_statement_cache_pg.py",
+                "tests/test_slot_pool.py",
+                "tests/test_ratelimit_reservation_pg.py",
+            ),
+            id="pg19",
+        ),
+        pytest.param(
+            _PG186_LANE,
+            "postgres:18.6-alpine",
+            (
+                "tests/test_pg_capabilities.py",
+                "tests/test_pg18_returning_old_new.py",
+                "tests/test_pg18_uuidv7_and_max_uuid.py",
+                "tests/test_pg18_storage_and_skip_scan.py",
+                "tests/test_pg18_transaction_timeout.py",
+                "tests/test_pg18_copy_ddl_recovery.py",
+                "tests/test_wf_capability_exact_preflight.py",
+                "tests/test_enterprise_dsn_surfaces.py",
+                "tests/test_pg_modernization_assembled.py",
+                "tests/test_doctor_pg_engine.py",
+                "tests/test_dispatch_statement_cache_pg.py",
+                "tests/test_slot_pool.py",
+                "tests/test_ratelimit_reservation_pg.py",
+            ),
+            id="pg18.6",
+        ),
+    ],
+)
+def test_a_postgres_capability_lane_pins_its_image_and_runs_outside_system_e2e(
+    job_name: str, image: str, modules: tuple[str, ...]
+) -> None:
+    """The two lanes the `system-e2e` matrix cannot serve.
+
+    ``system-e2e`` selects only ``tests/system_e2e``, so widening its matrix to 19 never executes
+    the capability modules: the PG 19 flags would be asserted nowhere but a version-override seam
+    on a PG 18 container. Each lane therefore pins its own image through the shared harness seam
+    and names its modules as explicit paths.
+    """
+    job = _ci_job(job_name)
+    env = cast(_YamlMap, job.get("env") or {})
+    assert env.get("TASKQ_TEST_PG_IMAGE") == image, (
+        f"ci.yaml:{job_name} must pin TASKQ_TEST_PG_IMAGE to {image!r} (the shared-container "
+        f"harness's image seam); it sets {env.get('TASKQ_TEST_PG_IMAGE')!r}"
+    )
+    assert job.get("timeout-minutes"), (
+        f"ci.yaml:{job_name} declares no explicit timeout-minutes: an unbounded job hangs the "
+        "required-checks set instead of failing it"
+    )
+    assert any("actions/setup-node" in str(step.get("uses", "")) for step in _steps(job)), (
+        f"ci.yaml:{job_name} runs pytest without the repository's Node 22 setup; every new "
+        "pytest lane must preserve the same runtime availability as the existing lanes"
+    )
+    scripts = _run_scripts(job)
+    assert "tests/system_e2e" not in scripts, (
+        f"ci.yaml:{job_name} selects tests/system_e2e, which is system-e2e's tier: it needs "
+        "--system-e2e to import its app and would collect nothing here"
+    )
+    for module in modules:
+        assert module in scripts, (
+            f"ci.yaml:{job_name} no longer runs {module}, so the major it exists to verify "
+            "goes unchecked"
+        )
+
+
+def test_the_full_suite_runs_enterprise_tls_on_the_floating_pg18() -> None:
+    """The third TLS version is the floating 18 line, not another 18.6 run.
+
+    The enterprise module defaults its dedicated containers to 18.6 when the
+    variable is absent. The full suite is where integration tests run on the
+    floating 18 image, so its step must make that image explicit; otherwise
+    18.6 and 19 are covered in their capability lanes but 18.7+ TLS is never
+    exercised anywhere in CI.
+    """
+    step = next(
+        step
+        for step in _steps(_ci_job("test"))
+        if str(step.get("name", "")).startswith("Run the suite")
+    )
+    env = cast(_YamlMap, step.get("env") or {})
+    assert env.get("TASKQ_TEST_PG_IMAGE") == "postgres:18-alpine", env
+
+
+def test_the_timescaledb_lane_image_matches_the_suite_default() -> None:
+    """An operative TimescaleDB pin must mean one thing. The CI lane's
+    ``TASKQ_TEST_TIMESCALEDB_IMAGE`` and the modules' own defaults are the same tag by
+    construction; a lane pinned ahead of (or behind) the default makes CI prove a different server
+    than a developer runs, and the docs then point at whichever one someone last read.
+
+    ``benchmarks/`` is deliberately outside this law: its image is the provenance of committed
+    result artifacts, so it moves only with a re-measurement."""
+    job = _ci_job("test-timescale")
+    declared: list[object] = [
+        cast(_YamlMap, job.get("env") or {}).get("TASKQ_TEST_TIMESCALEDB_IMAGE")
+    ]
+    declared += [
+        cast(_YamlMap, step.get("env") or {}).get("TASKQ_TEST_TIMESCALEDB_IMAGE")
+        for step in _steps(job)
+    ]
+    lane_images = {value for value in declared if value is not None}
+    assert len(lane_images) == 1, (
+        "the test-timescale lane must pin exactly one TimescaleDB image: "
+        f"{sorted(map(str, lane_images))}"
+    )
+    lane_image = lane_images.pop()
+    assert isinstance(lane_image, str) and lane_image.startswith(_TIMESCALE_PREFIX), (
+        f"the test-timescale lane no longer pins a TimescaleDB image: {lane_image!r}"
+    )
+    offenders: list[str] = []
+    for path in sorted((_REPO_ROOT / "tests").rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for tag in re.findall(_TIMESCALE_PREFIX + r"[\w.\-]+", text):
+            if tag != lane_image:
+                offenders.append(f"{path.relative_to(_REPO_ROOT).as_posix()}: {tag}")
+    assert not offenders, (
+        f"these test modules default to a TimescaleDB image other than the lane's {lane_image!r}:"
+        "\n" + "\n".join(offenders)
+    )
+
+
+def test_the_docs_job_executes_the_migrating_graph_guide_harness() -> None:
+    """The standalone harness is the regression gate for its documented flow calls.
+
+    It is not a pytest module and the fence runner does not import it, so an explicit CI call is
+    the only thing that can red when its ``create_flow`` / ``RunClaim`` usage or PostgreSQL image
+    drifts away from the built API it claims to verify.
+    """
+    scripts = _run_scripts(_ci_job("docs-examples"))
+    assert "uv run --no-sync python docs/guides/verify_guide.py" in scripts, (
+        "docs-examples no longer executes docs/guides/verify_guide.py; its 11 verdicts are the "
+        "only end-to-end regression coverage for the migrating-graph guide's own harness"
+    )
+
+
+def test_the_adversarial_probes_install_postgresql_18_from_pgdg() -> None:
+    """The probes provision their own cluster on the runner host. Ubuntu's own ``postgresql``
+    package is an older major, so installing it by name silently runs the probes against a server
+    below the product's floor: the probe outcomes would be judged on a version the migrations
+    refuse. The install is pinned to the PGDG repository's 18 and the binary path is asserted."""
+    probe_steps = [
+        str(step.get("run", ""))
+        for step in _steps(_ci_job("test"))
+        if "ATTACK4_PG_DATA" in str(step.get("run", ""))
+    ]
+    assert probe_steps, "the adversarial-probes step is gone from the test job"
+    script = "\n".join(probe_steps)
+    assert "apt.postgresql.org" in script, (
+        "the adversarial-probes step no longer adds the PGDG repository, so it provisions "
+        "whatever PostgreSQL Ubuntu ships rather than the product's baseline"
+    )
+    assert "postgresql-18" in script, (
+        "the adversarial-probes step no longer installs postgresql-18 by name"
+    )
+    assert "/usr/lib/postgresql/18/bin" in script, (
+        "the adversarial-probes step no longer selects the 18 binary directory, so a host that "
+        "already has another major on PATH wins"
+    )
+    assert re.search(r"apt-get install[^\n]*\bpostgresql\s*(?:$|\n)", script) is None, (
+        "the adversarial-probes step installs Ubuntu's bare `postgresql` package again"
+    )
+    # The install is on the critical path of a required check, against an external
+    # repository, and it decides which key the runner trusts for root-installed
+    # packages: bounded retries for the transient failures, and the key's own
+    # fingerprint for the one failure a retry must not paper over.
+    assert "--retry 3" in script and "--max-time 30" in script, (
+        "the PGDG key download must bound its retries and total time: an apt mirror "
+        "that stalls must fail this check quickly instead of holding the lane open"
+    )
+    assert "Acquire::Retries=3" in script, (
+        "apt-get update/install must retry a transient repository failure instead of "
+        "reding a required lane with nothing behind it"
+    )
+    assert "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8" in script, (
+        "the downloaded PGDG key is installed without checking its fingerprint, so an "
+        "intercepted download becomes a trusted root-repository key"
+    )
+    assert "gpg --show-keys" in script, (
+        "the key fingerprint check must read the downloaded key file itself"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "accepted"),
+    [
+        pytest.param("expected", True, id="expected-key"),
+        pytest.param("wrong", False, id="wrong-key"),
+        pytest.param("extra", False, id="additional-key-is-not-trusted"),
+    ],
+)
+def test_the_pgdg_key_check_covers_the_whole_downloaded_keyring(
+    mode: str, accepted: bool, tmp_path: Path
+) -> None:
+    """A valid first key must not whitewash a second key apt would also trust.
+
+    The workflow installs the whole file as apt's signed-by keyring. Checking
+    only the first fingerprint lets a valid PGDG key plus an attacker's key
+    through, making the later package signature check meaningless for that
+    second key. Execute the checked-in comparison against all three shapes.
+    """
+    import textwrap
+
+    probe_steps = [
+        str(step.get("run", ""))
+        for step in _steps(_ci_job("test"))
+        if "ATTACK4_PG_DATA" in str(step.get("run", ""))
+    ]
+    script = "\n".join(probe_steps)
+    match = re.search(
+        r"^\s*pgdg_key_fingerprint=.*?^\s*if \[ .*?^\s*fi$",
+        script,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, "the PGDG fingerprint-verification block is gone"
+    verification = textwrap.dedent(match.group(0))
+    expected = "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8"
+    wrong = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    fake_gpg = f"""
+gpg() {{
+  case "${{KEY_MODE}}" in
+    expected) printf 'fpr:::::::::%s:\\n' '{expected}' ;;
+    wrong) printf 'fpr:::::::::%s:\\n' '{wrong}' ;;
+    extra) printf 'fpr:::::::::%s:\\nfpr:::::::::%s:\\n' '{expected}' '{wrong}' ;;
+  esac
+}}
+"""
+    proc = subprocess.run(  # noqa: S603  # Why: execute the checked-in key comparison with a fixed gpg double.
+        ["bash", "-c", "set -euo pipefail\n" + fake_gpg + verification],  # noqa: S607  # Why: CI and the test host resolve bash on PATH.
+        cwd=tmp_path,
+        env={**os.environ, "KEY_MODE": mode},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert (proc.returncode == 0) is accepted, (
+        f"the {mode} keyring was {'accepted' if proc.returncode == 0 else 'refused'}: "
+        f"{proc.stdout}{proc.stderr}"
+    )
+
+
 # --- publish attestations gating ---------------------------------------------------------------
 #
 # `github.event_name` inside a called reusable workflow reflects the caller's triggering event,
@@ -526,6 +837,10 @@ def test_publish_step_gates_on_the_attestations_input_not_the_caller_s_event_nam
         for step in _steps(publish_job)
         if "pypi-publish" in str(step.get("uses", ""))
         or "gh-action-pypi-publish" in str(step.get("uses", ""))
+    )
+    assert re.search(r"@[0-9a-f]{40}$", str(step.get("uses", ""))), (
+        "the PyPI publisher runs with id-token: write; a mutable action ref can "
+        "replace the code that publishes the release"
     )
     expression = str(cast(_YamlMap, step.get("with") or {}).get("attestations", ""))
     assert "inputs.attestations" in expression, (
@@ -1177,4 +1492,597 @@ def test_the_shard_partition_covers_the_default_tier_but_not_the_optin_lanes() -
         "default tier plus load-sensitive system-e2e modules: "
         f"missing={sorted(expected_with_sys - discovered_with_sys)}, "
         f"unexpected={sorted(discovered_with_sys - expected_with_sys)}"
+    )
+
+
+# --- release supply chain: SBOM artifact and container image scan ------------------------------
+
+
+def test_publish_generates_the_sbom_from_the_lockfile_outside_dist() -> None:
+    """The release SBOM must (a) come from the locked dependency set, (b) never land in
+    dist/ (that directory is fed straight to pypa/gh-action-pypi-publish, which must
+    see only the wheel and sdist), and (c) be uploaded as its own artifact."""
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    build_job = _jobs(publish)["build"]
+    scripts = [str(step.get("run", "")) for step in _steps(build_job)]
+    sbom_scripts = [s for s in scripts if "uv export" in s]
+    assert sbom_scripts, "publish.yml no longer generates a CycloneDX SBOM"
+    script = sbom_scripts[0]
+    assert "--format cyclonedx1.5" in script, "the SBOM is no longer CycloneDX 1.5"
+    assert "--locked" in script, (
+        "the SBOM export must be --locked: an unlocked export can describe a dependency "
+        "set uv.lock never resolved"
+    )
+    assert "--all-extras" in script, (
+        "the release SBOM must cover every runtime extra (`--all-extras`): `--no-dev` alone "
+        "describes a core-only install, so an adopter's otel/redis/fastapi install has no "
+        "bill of materials"
+    )
+    assert "--no-dev" in script, (
+        "uv export includes the default development group unless --no-dev disables it; "
+        "--all-extras controls optional runtime dependencies independently"
+    )
+    assert "sbom/" in script, "the SBOM must be written under sbom/, not dist/"
+
+    uploads = {
+        str(cast(_YamlMap, step.get("with") or {}).get("name", "")): str(
+            cast(_YamlMap, step.get("with") or {}).get("path", "")
+        )
+        for step in _steps(build_job)
+        if "upload-artifact" in str(step.get("uses", ""))
+    }
+    assert uploads.get("release-sbom") == "sbom/", (
+        f"the SBOM must ride its own release-sbom artifact; uploads={uploads!r}"
+    )
+    assert uploads.get("release-dist") == "dist/", (
+        f"release-dist must stay strictly dist/ for the PyPI publisher; uploads={uploads!r}"
+    )
+
+    retention = {
+        str(cast(_YamlMap, step.get("with") or {}).get("name", "")): cast(
+            _YamlMap, step.get("with") or {}
+        ).get("retention-days")
+        for step in _steps(build_job)
+        if "upload-artifact" in str(step.get("uses", ""))
+    }
+    assert retention.get("release-sbom") == 90, (
+        "the release SBOM must outlive the run that produced it (90 days): an operator "
+        f"auditing an installed release months later needs it; got {retention.get('release-sbom')!r}"
+    )
+
+
+def test_release_sbom_excludes_development_dependencies_and_includes_extras(
+    tmp_path: Path,
+) -> None:
+    """Inspect the exporter's output, not assumptions about independent uv flags.
+
+    The release bill of materials must cover every installable extra without listing
+    pytest, MkDocs, type checkers, and the rest of the development environment as
+    release runtime components.
+    """
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    script = next(
+        str(step.get("run", ""))
+        for step in _steps(_jobs(publish)["build"])
+        if "uv export" in str(step.get("run", ""))
+    )
+    command = next(
+        line.strip() for line in script.splitlines() if line.strip().startswith("uv export ")
+    )
+    output = tmp_path / "release.cdx.json"
+    command = command.replace("sbom/sbom.cdx.json", shlex.quote(str(output)))
+
+    proc = subprocess.run(  # noqa: S603  # Why: execute the checked-in export command against the locked project.
+        ["bash", "-c", command],  # noqa: S607  # Why: the workflow runs this shell on PATH.
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    document = json.loads(output.read_text(encoding="utf-8"))
+    components = {
+        str(component.get("name"))
+        for component in document.get("components", [])
+        if isinstance(component, dict)
+    }
+    assert {"asyncpg", "redis", "fastapi", "hvac"} <= components
+    assert components.isdisjoint({"pytest", "mkdocs", "pyright", "testcontainers", "ruff"}), (
+        "the release SBOM includes development-only components; --all-extras does not "
+        "disable uv's default dev group"
+    )
+
+
+def test_publish_attaches_the_sbom_to_the_github_release() -> None:
+    """An artifact nobody can find is not a released bill of materials.
+
+    The publish job downloads the release-sbom artifact and attaches it to the GitHub
+    release before publishing, so the SBOM sits beside the files an operator installed.
+    A tag push has no GitHub release yet (release-please owns creating it), so the step
+    reports that case rather than failing: the release-sbom artifact is the durable
+    copy there.
+    """
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    job = _jobs(publish)["publish"]
+    downloaded = {
+        str(cast(_YamlMap, step.get("with") or {}).get("name", ""))
+        for step in _steps(job)
+        if "download-artifact" in str(step.get("uses", ""))
+    }
+    assert "release-sbom" in downloaded, (
+        "the publish job never downloads the release SBOM, so it cannot attach it: "
+        f"downloads={sorted(downloaded)}"
+    )
+    attach_steps = [step for step in _steps(job) if "gh release upload" in str(step.get("run", ""))]
+    assert attach_steps, "publish.yml no longer attaches the SBOM to the GitHub release"
+    attach = str(attach_steps[0].get("run", ""))
+    assert "sbom/sbom.cdx.json" in attach, attach
+    assert "gh release view" in attach, (
+        "the attachment must tolerate a tag with no GitHub release yet (gh release "
+        "view), instead of failing the publish step or fabricating a release"
+    )
+    attach_env = cast(_YamlMap, attach_steps[0].get("env") or {})
+    assert attach_env.get("GH_REPO") == "${{ github.repository }}", (
+        "the publish job has no checkout, so gh cannot infer a repository from a git "
+        "remote; without GH_REPO the release lookup fails and the SBOM is never attached"
+    )
+    permissions = cast(_YamlMap, job.get("permissions") or {})
+    assert permissions.get("contents") == "write", (
+        "attaching a release asset needs contents: write on the publish job"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_returncode", "expected_uploads"),
+    [
+        pytest.param("exists", 0, 1, id="existing-release-is-attached"),
+        pytest.param("missing", 0, 0, id="absent-release-is-tolerated"),
+        pytest.param("lookup-error", 1, 0, id="lookup-error-stops-publish"),
+    ],
+)
+def test_sbom_attachment_distinguishes_a_missing_release_from_a_lookup_failure(
+    mode: str, expected_returncode: int, expected_uploads: int, tmp_path: Path
+) -> None:
+    """Only a genuinely absent release may take the artifact-only path.
+
+    A network error, an auth failure, or gh's inability to resolve a repository is
+    not evidence that the release is absent. The checked-in shell runs against a
+    fixed gh double so those outcomes cannot all collapse into a successful skip.
+    """
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    step = next(
+        step
+        for step in _steps(_jobs(publish)["publish"])
+        if "gh release upload" in str(step.get("run", ""))
+    )
+    calls = tmp_path / "gh-calls.txt"
+    gh = """
+gh() {
+  printf '%s\\n' "$*" >> "${GH_CALL_LOG}"
+  if [ "${1:-} ${2:-}" = "release view" ]; then
+    if [ "${GH_MODE}" = "exists" ]; then
+      return 0
+    fi
+    if [ "${GH_MODE}" = "missing" ]; then
+      echo "release not found" >&2
+    else
+      echo "error connecting to api.github.com" >&2
+    fi
+    return 1
+  fi
+  if [ "${1:-} ${2:-}" = "release upload" ]; then
+    return 0
+  fi
+  return 99
+}
+"""
+    proc = subprocess.run(  # noqa: S603  # Why: execute the reviewed release shell with a fixed gh double.
+        ["bash", "-c", gh + str(step.get("run", ""))],  # noqa: S607  # Why: the workflow itself runs this script with bash on PATH.
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "GH_CALL_LOG": str(calls),
+            "GH_MODE": mode,
+            "GH_REPO": "owner/repo",
+            "TAG_NAME": "v1.2.3",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == expected_returncode, proc.stdout + proc.stderr
+    recorded = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+    uploads = [call for call in recorded if call.startswith("release upload ")]
+    assert len(uploads) == expected_uploads, recorded
+    if mode == "exists":
+        assert uploads == ["release upload v1.2.3 sbom/sbom.cdx.json --clobber"]
+    if mode == "lookup-error":
+        assert "error connecting to api.github.com" in proc.stderr
+
+
+def test_publish_scans_the_container_image_in_a_job_that_never_sees_the_artifacts() -> None:
+    """The image vulnerability scan must run on the image the build produced, and the
+    third-party scanner action must not run in the job that produced the wheel and
+    sdist: a compromised scanner step would otherwise sit one step away from
+    ``upload-artifact dist/``, and a green scan would say nothing about the wheel that
+    was actually published."""
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    jobs = _jobs(publish)
+    assert "container-scan" in jobs, "publish.yml no longer builds and scans the release image"
+    assert jobs["container-scan"].get("timeout-minutes") is not None, (
+        "a wedged image build or scanner must not hold the release open for GitHub's "
+        "six-hour default"
+    )
+    scan_steps = _steps(jobs["container-scan"])
+    build_index = next(
+        i for i, step in enumerate(scan_steps) if "docker build" in str(step.get("run", ""))
+    )
+    scan_index = next(
+        (
+            i
+            for i, step in enumerate(scan_steps)
+            if "aquasecurity/trivy-action" in str(step.get("uses", ""))
+        ),
+        None,
+    )
+    assert scan_index is not None, "publish.yml no longer scans the release image"
+    assert scan_index > build_index, "the image scan must run after docker build"
+    scan = scan_steps[scan_index]
+    uses = str(scan.get("uses", ""))
+    assert re.search(r"@[0-9a-f]{40}$", uses), (
+        f"the scanner action is {uses!r}: a third-party action that can fail a release must "
+        "be pinned by commit SHA, not a mutable tag"
+    )
+    scan_with = cast(_YamlMap, scan.get("with") or {})
+    assert scan_with.get("version"), (
+        "the Trivy binary version must be pinned explicitly; the action otherwise installs "
+        "whatever its own release defaulted to, so the scanner can change under a fixed pin"
+    )
+    image_ref = str(scan_with.get("image-ref", ""))
+    assert image_ref == "taskq-worker:${{ github.sha }}", (
+        f"the scan targets {image_ref!r}, not the image docker build produces"
+    )
+    assert scan_with.get("exit-code") == "1", (
+        "a vulnerability scan without exit-code=1 is informational, not a release gate"
+    )
+    assert scan_with.get("severity") == "CRITICAL,HIGH"
+    assert scan_with.get("ignore-unfixed") is True
+
+    # The isolation itself: no step in the scan job touches the release artifacts.
+    for step in scan_steps:
+        run = str(step.get("run", ""))
+        assert "upload-artifact" not in str(step.get("uses", "")), step
+        assert "dist/" not in run, (
+            "the container-scan job must not read or write dist/: it exists so a "
+            f"third-party scanner cannot touch the artifacts the release publishes: {run!r}"
+        )
+    needs = jobs["publish"].get("needs")
+    assert isinstance(needs, list) and {
+        "build",
+        "container-scan",
+        "verify-ci-green",
+    } <= set(map(str, needs)), (
+        "publish must wait for the build, the container scan and the CI-green gate; "
+        f"needs={needs!r}"
+    )
+
+
+# --- the release gate -------------------------------------------------------------------------
+
+#: The lanes `ci.yaml`'s `build` job must wait for. The release path publishes an
+#: artifact only after `build` is green, so a lane outside this set can be red
+#: while a release ships.
+_REQUIRED_BUILD_NEEDS = frozenset(
+    {
+        "lint",
+        "typecheck",
+        "type-probes",
+        "test",
+        "security",
+        "coverage",
+        "load-sensitive",
+        "migrations",
+        "test-timescale",
+        "system-e2e",
+        "pg19-capabilities",
+        "pg18-6-regression",
+        "docs-examples",
+        "admin-css-drift",
+    }
+)
+
+
+def test_the_build_job_gates_on_every_modernization_lane() -> None:
+    """`build` is the check the release gate reads, so its `needs` IS the gate.
+
+    A lane left out of `needs` keeps its own red checkmark while `build` stays
+    green, and `verify-ci-green` then authorises a release whose modernized
+    surfaces are broken. Every declared lane must also still exist as a job -
+    a renamed job would otherwise silently stop gating anything.
+    """
+    ci = next(wf for wf in _WORKFLOWS if wf.name == "ci.yaml")
+    jobs = _jobs(ci)
+    needs = jobs["build"].get("needs")
+    assert isinstance(needs, list), f"ci.yaml:build no longer declares needs: {needs!r}"
+    declared = set(map(str, needs))
+    assert declared >= _REQUIRED_BUILD_NEEDS, (
+        "ci.yaml:build no longer waits for these modernization/regression lanes: "
+        f"{sorted(_REQUIRED_BUILD_NEEDS - declared)}"
+    )
+    missing = declared - set(jobs)
+    assert not missing, f"ci.yaml:build needs jobs that do not exist: {sorted(missing)}"
+
+
+def _verify_ci_green_step() -> _YamlMap:
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    jobs = _jobs(publish)
+    assert "verify-ci-green" in jobs, "publish.yml no longer verifies the tagged commit's CI run"
+    return next(
+        step
+        for step in _steps(jobs["verify-ci-green"])
+        if "Verify the tagged commit" in str(step.get("name", ""))
+    )
+
+
+def test_the_release_gate_reads_its_permissions_and_fails_closed_by_construction() -> None:
+    """The gate's shape: the APIs it reads, and the workflow it reads them for.
+
+    By workflow FILE, not by check-run name: publish.yml has its own ``build``
+    job on the same commit, so a name match could read the other job's verdict.
+    """
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    job = _jobs(publish)["verify-ci-green"]
+    permissions = cast(_YamlMap, job.get("permissions") or {})
+    assert permissions.get("checks") == "read", permissions
+    assert permissions.get("actions") == "read", permissions
+    assert permissions.get("contents") == "read", permissions
+    release_please = next(wf for wf in _WORKFLOWS if wf.name == "release-please.yml")
+    caller_permissions = cast(_YamlMap, _load_yaml(release_please).get("permissions") or {})
+    assert caller_permissions.get("actions") == "read", caller_permissions
+    assert caller_permissions.get("checks") == "read", caller_permissions
+    script = str(_verify_ci_green_step().get("run", ""))
+    assert "actions/workflows/ci.yaml/runs" in script, script
+    assert 'select(.head_sha == $sha and .event == "push")' in script, script
+    assert "actions/runs/${run_id}/jobs" in script, script
+    assert 'select(.name == "build")' in script, (
+        "the gate must identify ci.yaml's build job by name inside the run it resolved"
+    )
+    assert 'select(.name == "build" and .app.slug' not in script, (
+        "a check-run name match cannot tell ci.yaml's build job from publish.yml's"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_returncode"),
+    [
+        pytest.param("green", 0, id="green-run-publishes"),
+        pytest.param(
+            "green-then-cancelled",
+            0,
+            id="earlier-green-run-survives-newer-cancelled-rerun",
+        ),
+        pytest.param("no-run", 1, id="missing-run-fails-closed"),
+        pytest.param("run-red", 1, id="red-workflow-fails-closed"),
+        pytest.param("run-cancelled", 1, id="cancelled-workflow-fails-closed"),
+        pytest.param("build-red", 1, id="red-build-job-fails-closed"),
+        pytest.param("build-missing", 1, id="missing-build-job-fails-closed"),
+        pytest.param("other-sha-green", 1, id="another-commits-green-run-is-not-evidence"),
+        pytest.param("pull-request-green", 1, id="a-pr-merge-check-is-not-the-tagged-tree"),
+        pytest.param("stuck", 1, id="in-progress-run-fails-closed"),
+        pytest.param("api-error", 1, id="unreadable-api-fails-closed"),
+        pytest.param("jobs-api-error", 1, id="unreadable-jobs-api-fails-closed"),
+    ],
+)
+def test_the_release_gate_only_authorises_a_green_ci_build(
+    mode: str, expected_returncode: int, tmp_path: Path
+) -> None:
+    """Run the checked-in shell against a fixed gh double and a real tagged repo.
+
+    Every non-success outcome must stop the release: a failure, a cancellation,
+    a green workflow whose ``build`` job failed, no run at all, a run that never
+    finishes inside the polling window, an unreadable API, and a pull-request
+    run (whose head_sha names the PR head while checkout tests the merge commit).
+    An in-progress push run is the one case that must wait and then pass, which
+    the double models with a call counter.
+    """
+    step = _verify_ci_green_step()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def _git(*args: str) -> None:
+        proc = subprocess.run(  # noqa: S603  # Why: fixed argv against a throwaway repo this test created.
+            ["git", "-C", str(repo), *args],  # noqa: S607  # Why: git from PATH, as the workflow's own checkout uses it.
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    _git("init", "-q")
+    (repo / "file.txt").write_text("x", encoding="utf-8")
+    _git("add", "file.txt")
+    _git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "c")
+    _git("tag", "v1.2.3")
+    sha = subprocess.run(  # noqa: S603  # Why: fixed argv against the test's own repo.
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],  # noqa: S607  # Why: git from PATH.
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    def _run(status: str, conclusion: str, *, event: str = "push") -> str:
+        return json.dumps(
+            {
+                "workflow_runs": [
+                    {
+                        "id": 77,
+                        "head_sha": sha,
+                        "event": event,
+                        "status": status,
+                        "conclusion": conclusion,
+                        "created_at": "2026-01-01T00:00:00Z",
+                    }
+                ]
+            }
+        )
+
+    empty = json.dumps({"workflow_runs": []})
+    counter = tmp_path / "poll-count"
+    gh = """
+gh() {
+  printf '%s\\n' "$*" >> "${GH_CALL_LOG}"
+  case "$*" in
+    *"/actions/workflows/ci.yaml/runs"*)
+      case "${GH_MODE}" in
+        no-run) printf '%s' "${GH_EMPTY_RUNS}" ;;
+        run-red) printf '%s' "${GH_RED_RUNS}" ;;
+        run-cancelled) printf '%s' "${GH_CANCELLED_RUNS}" ;;
+        other-sha-green) printf '%s' "${GH_OTHER_SHA_RUNS}" ;;
+        pull-request-green) printf '%s' "${GH_PR_GREEN_RUNS}" ;;
+        green-then-cancelled) printf '%s' "${GH_GREEN_THEN_CANCELLED_RUNS}" ;;
+        build-red|build-missing|jobs-api-error|green) printf '%s' "${GH_GREEN_RUNS}" ;;
+        stuck) printf '%s' "${GH_STUCK_RUNS}" ;;
+        poll-then-green)
+          if [ -f "${GH_COUNTER}" ]; then printf '%s' "${GH_GREEN_RUNS}"; else : > "${GH_COUNTER}"; printf '%s' "${GH_STUCK_RUNS}"; fi ;;
+        api-error) echo "error connecting to api.github.com" >&2; return 1 ;;
+      esac
+      return 0 ;;
+    *)
+      if [ "${GH_MODE}" = "jobs-api-error" ]; then
+        echo "error connecting to api.github.com" >&2
+        return 1
+      fi
+      printf '%s' "${GH_JOBS_JSON}"
+      return 0 ;;
+  esac
+}
+"""
+    facts = {
+        "GH_EMPTY_RUNS": empty,
+        "GH_RED_RUNS": _run("completed", "failure"),
+        "GH_CANCELLED_RUNS": _run("completed", "cancelled"),
+        "GH_GREEN_RUNS": _run("completed", "success"),
+        # A later cancelled re-run for the same commit must not hide the older
+        # green run that already proved it.
+        "GH_GREEN_THEN_CANCELLED_RUNS": json.dumps(
+            {
+                "workflow_runs": [
+                    {
+                        "id": 77,
+                        "head_sha": sha,
+                        "event": "push",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "created_at": "2026-01-01T00:00:00Z",
+                    },
+                    {
+                        "id": 78,
+                        "head_sha": sha,
+                        "event": "push",
+                        "status": "completed",
+                        "conclusion": "cancelled",
+                        "created_at": "2026-01-02T00:00:00Z",
+                    },
+                ]
+            }
+        ),
+        "GH_OTHER_SHA_RUNS": _run("completed", "success").replace(sha, "0" * 40),
+        # A pull_request run's head_sha is the PR head, but this workflow's
+        # default actions/checkout tests the ephemeral merge commit instead.
+        "GH_PR_GREEN_RUNS": _run("completed", "success", event="pull_request"),
+        "GH_STUCK_RUNS": _run("in_progress", "none"),
+        "GH_JOBS_JSON": json.dumps(
+            {
+                "jobs": []
+                if mode == "build-missing"
+                else [
+                    {
+                        "name": "build",
+                        "status": "completed",
+                        "conclusion": "failure" if mode == "build-red" else "success",
+                    }
+                ]
+            }
+        ),
+        "GH_COUNTER": str(counter),
+    }
+    env = {
+        **os.environ,
+        "GH_CALL_LOG": str(tmp_path / "gh-calls.txt"),
+        "GH_MODE": mode,
+        "GH_REPO": "owner/repo",
+        "TAG_NAME": "v1.2.3",
+        # A two-second window (`date +%s` truncates, so a one-second window can
+        # expire between the first poll and its deadline check) with a short
+        # interval: the poll-then-green case gets several polls, and the
+        # fail-closed cases finish in ~2s.
+        "CI_GREEN_POLL_SECONDS": "2",
+        "CI_GREEN_POLL_INTERVAL_SECONDS": "0.2",
+        **facts,
+    }
+    proc = subprocess.run(  # noqa: S603  # Why: execute the reviewed release shell with a fixed gh double.
+        ["bash", "-c", gh + str(step.get("run", ""))],  # noqa: S607  # Why: the workflow runs this script with bash on PATH.
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert proc.returncode == expected_returncode, proc.stdout + proc.stderr
+    if expected_returncode == 0:
+        assert "refusing to publish" not in proc.stdout
+        calls = (tmp_path / "gh-calls.txt").read_text(encoding="utf-8")
+        assert "actions/runs/77/jobs?filter=latest&per_page=100" in calls
+        assert "api --paginate repos/owner/repo/actions/workflows/ci.yaml/runs" in calls
+    else:
+        assert "::error::" in proc.stdout, proc.stdout
+
+
+# --- one uv across CI and the images ------------------------------------------------------------
+
+
+def test_ci_and_the_images_pin_the_same_uv_release() -> None:
+    """The uv the release path resolves with must be the uv the images build with.
+
+    A floating `astral-sh/setup-uv` installs whatever uv is newest at run time,
+    while the production Dockerfile, the shipped example image and the compose
+    admin service pin `0.13.10`. A resolution difference between those two
+    clients is invisible until a lock or a flag is interpreted differently, and
+    the job that would notice is on the release path. Both sides are read here,
+    in one place, so a bump has to move all of them together.
+    """
+    action = _ACTION_DIR / "setup-uv-env" / "action.yml"
+    install = next(
+        step
+        for step in _steps(cast(_YamlMap, _load_yaml(action).get("runs") or {}))
+        if "astral-sh/setup-uv" in str(step.get("uses", ""))
+    )
+    assert re.search(r"@[0-9a-f]{40}$", str(install.get("uses", ""))), (
+        "setup-uv itself must be pinned by commit: pinning only the uv binary "
+        "still lets a mutable action tag replace the installer"
+    )
+    pinned = str(cast(_YamlMap, install.get("with") or {}).get("version", ""))
+    assert re.fullmatch(r"\d+\.\d+\.\d+", pinned), (
+        "the shared setup action must pin a uv release through `version:`; without it "
+        f"setup-uv installs the newest release at run time (got {pinned!r})"
+    )
+
+    version_claim = re.compile(r"(?:astral-sh/uv:|uv==)\s*(\d+\.\d+\.\d+)")
+    claimed: dict[str, set[str]] = {}
+    for relative in ("Dockerfile", "examples/Dockerfile", "docker-compose.yml"):
+        text = (_REPO_ROOT / relative).read_text(encoding="utf-8")
+        found = set(version_claim.findall(text))
+        assert found, f"{relative} no longer pins a uv release this guard can read"
+        claimed[relative] = found
+    mismatched = {
+        relative: sorted(versions) for relative, versions in claimed.items() if versions != {pinned}
+    }
+    assert not mismatched, (
+        f"CI's uv ({pinned}) and the images disagree, so the release path and the shipped "
+        f"image build with different clients: {mismatched}"
     )

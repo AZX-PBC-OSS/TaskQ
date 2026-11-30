@@ -3,9 +3,11 @@
 
 Runs the guide's code blocks against the BUILT TaskQflow surface (the
 carrying tree itself, branch feat/taskqflow — the consolidation head) on
-a FRESH container (its own port — no other agent's container touched).
-Each block = a named verdict; the captured output accompanies the
-guide's record.
+a FRESH container (its own port — no other run's container is touched).
+The container is PostgreSQL 18, the support floor the migrations and the
+startup probe enforce, so the harness exercises the same major a fresh
+deployment runs. Each block = a named verdict; the captured output
+accompanies the guide's record.
 
 Usage: python docs/guides/verify_guide.py
 """
@@ -16,9 +18,13 @@ import asyncio
 from typing import Any
 
 from pydantic import BaseModel
-from testcontainers.postgres import PostgresContainer
+from testcontainers.community.postgres import PostgresContainer
 
 import taskq.migrate
+from taskq._close import CLOSE_TIMEOUT_SECS, close_pool_bounded
+from taskq.testing._shared_containers import (
+    with_ephemeral_data,  # pyright: ignore[reportPrivateUsage]  # Why: the suite's one tmpfs-over-VOLUME helper, so this guide's container writes nothing to the Docker VM disk either.
+)
 from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, map_source, step
 
 VERDICTS: list[tuple[str, bool, str]] = []
@@ -103,32 +109,23 @@ def batch_build() -> Promise[object]:
 
 
 async def main() -> None:
-    async def pool_holder(dsn: str):
-        from asyncpg import create_pool as _cp
-
-        conn = await _cp(dsn)
-        return conn
-
-    pg = PostgresContainer("postgres:17-alpine")
+    pg = with_ephemeral_data(PostgresContainer("postgres:18-alpine"))
     pg.start()
+    pool = None
     try:
         dsn = pg.get_connection_url().replace("+psycopg2", "")
         schema = "guide_verify"
-        # readiness retry (the container's first-second race)
+        # readiness retry (the container's first-second race). Both phases in
+        # one apply: the guide shows the deployed state, so the run must leave
+        # what `taskq migrate up` leaves.
         for attempt in range(10):
             try:
-                await taskq.migrate.apply_pending_locked(dsn, schema=schema)
+                await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
                 break
             except Exception:
                 if attempt == 9:
                     raise
                 await asyncio.sleep(1)
-        # mirror the deployed state: the idempotency post-phase drops the
-        # legacy single-column uniq (01.00.03_01_post) — the verify run's
-        # apply left it behind, and it conflicts with the per-run step keys.
-        conn0 = await pool_holder(dsn)
-        await conn0.execute(f'DROP INDEX IF EXISTS "{schema}".jobs_idempotency_key_uniq')
-        await conn0.close()
         from asyncpg import create_pool
 
         pool = await create_pool(dsn)
@@ -144,7 +141,8 @@ async def main() -> None:
         verdict("A1 validate", True, "no findings on the ported graph")
 
         runner = FlowRunner(app.get("doc_ingest"), pool, schema)
-        flow_id = await runner.create_flow(input={"doc_id": "d1"})
+        claim = await runner.create_flow(input={"doc_id": "d1"})
+        flow_id = claim.flow_id
         await runner.drive(flow_id, until="held")
         verdict(
             "A2 held-not-crashed",
@@ -203,7 +201,8 @@ async def main() -> None:
 
         # ── BLOCK B: the map-reduce port — dynamic cardinality + the join ──
         runner_b = FlowRunner(app.get("batch_ingest"), pool, schema)
-        flow_b = await runner_b.create_flow(input={"doc_ids": [f"d{i}" for i in range(7)]})
+        claim_b = await runner_b.create_flow(input={"doc_ids": [f"d{i}" for i in range(7)]})
+        flow_b = claim_b.flow_id
         await runner_b.drive(flow_b, until="terminal")
         verdict(
             "B1 fan-out cardinality",
@@ -221,15 +220,18 @@ async def main() -> None:
         )
 
         # the run-key arbiter: the same key → the SAME run (no second run)
-        flow_c = await runner_b.create_flow(input={"doc_ids": []}, run_key="batch:slot-1")
-        flow_d = await runner_b.create_flow(input={"doc_ids": []}, run_key="batch:slot-1")
+        claim_c = await runner_b.create_flow(input={"doc_ids": []}, run_key="batch:slot-1")
+        claim_d = await runner_b.create_flow(input={"doc_ids": []}, run_key="batch:slot-1")
+        flow_c, flow_d = claim_c.flow_id, claim_d.flow_id
         verdict(
             "B3 run-key arbiter",
             flow_c == flow_d,
             f"same slot twice → one run: {flow_c} == {flow_d}",
         )
     finally:
-        pg.stop()
+        if pool is not None:
+            await close_pool_bounded(pool, "guide-verify", CLOSE_TIMEOUT_SECS)
+        pg.stop(delete_volume=True)
 
     print("\n── VERDICTS ──")
     ok = all(ok for _, ok, _ in VERDICTS)

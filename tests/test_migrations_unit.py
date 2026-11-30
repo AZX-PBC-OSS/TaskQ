@@ -295,14 +295,32 @@ def test_migration_use_transaction_defaults_to_true() -> None:
     assert m.use_transaction is True
 
 
-def test_bundled_migrations_are_all_transactional() -> None:
-    """No bundled migration uses the no-transaction directive yet.
+#: The bundled migrations allowed to run outside a transaction, by key.
+#: Each entry needs a reason the transactional form cannot serve:
+#: 01.00.44_02 and 01.00.44_10 drop redundant indexes CONCURRENTLY so the
+#: system's hottest tables keep no ACCESS EXCLUSIVE lock - the migrations'
+#: headers carry the measured evidence that a concurrent DROP, unlike a
+#: concurrent CREATE, does not deadlock against the migration advisory lock's
+#: waiter.
+_NO_TRANSACTION_ALLOWLIST: frozenset[str] = frozenset({"01.00.44_02:pre", "01.00.44_10:pre"})
+
+
+def test_bundled_migrations_are_transactional_except_the_allowlist() -> None:
+    """No bundled migration rides the no-transaction directive unlisted.
 
     Guards against accidentally retrofitting the mechanism onto existing
-    migrations, which the framework requires to stay transactional.
+    migrations, which the framework requires to stay transactional: an old
+    file that gains the directive appears here as a key outside the
+    allowlist, and so does any new one.
     """
-    assert migrate.discover(), "expected bundled migrations"
-    assert all(m.use_transaction for m in migrate.discover())
+    discovered = migrate.discover()
+    assert discovered, "expected bundled migrations"
+    outside_a_transaction = {m.key for m in discovered if not m.use_transaction}
+    assert outside_a_transaction == _NO_TRANSACTION_ALLOWLIST, (
+        "the bundled set's no-transaction migrations drifted from the "
+        f"allowlist (unexpected: {outside_a_transaction - _NO_TRANSACTION_ALLOWLIST}, "
+        f"stale: {_NO_TRANSACTION_ALLOWLIST - outside_a_transaction})"
+    )
 
 
 def test_discover_marks_directive_in_leading_comment_block(

@@ -1,0 +1,77 @@
+-- Drop the strictly redundant per-actor pending index. Forward-only; there
+-- is no down migration. To revert, recreate it with the definition below.
+-- The literal "{schema}" token is substituted at apply time by the
+-- migration runner.
+--
+-- WHY. 01.00.00_01 created jobs_actor_pending_idx (actor) partial on
+-- status IN ('pending', 'scheduled') for the max_pending backpressure
+-- count. 01.00.06_01 then created jobs_actor_active_id_idx with a SUPERSET
+-- of that key over the IDENTICAL partial predicate - (actor, id) - for the
+-- cancel_where(actor=...) / deregister_actor drains, whose ORDER BY id the
+-- (actor)-only key could not provide. Every read the (actor) index serves
+-- is served equally by the (actor, id) key: an equality on the leading
+-- column with no id restriction is an index condition on a prefix, so the
+-- count is an index-only scan over the same entries. What the redundant
+-- index adds is a second index entry written on every enqueue, claim and
+-- cancel of a pending/scheduled row - pure write amplification on the
+-- system's hottest table. 01.00.06_01 anticipated this consolidation
+-- explicitly and deferred it; this file performs it.
+--
+-- Its readers, all served by the consolidated (actor, id) key after this
+-- file: the max_pending count (taskq.backend._sql_templates), the per-actor
+-- backlog arm in taskq.insights, cancel_where(actor=...) in
+-- taskq.backend._cancel_bulk, and _DEREGISTER_CANCEL_PENDING_SQL in
+-- taskq.actor_config_ops. Which index the backlog arm's aggregate picks
+-- stays a cost decision over the live population: measured on 60k live rows
+-- behind 400k terminal ones it is an index-only scan of this (actor, id)
+-- key (cost 2939 vs the old key's 1104 - the wider tuples carry a uuid per
+-- entry - and 5.3 ms), while at a shallow history it prefers
+-- jobs_identity_status_idx's skip scan; either way it reads the live
+-- population only, never the history. To revert:
+--
+--   CREATE INDEX IF NOT EXISTS jobs_actor_pending_idx
+--       ON "{schema}".jobs (actor)
+--       WHERE status IN ('pending', 'scheduled');
+--
+-- ── Why CONCURRENTLY, uniquely in the bundled set ──
+-- Every other index change in the bundle is a transactional plain
+-- DROP/CREATE INDEX because the no-transaction CONCURRENTLY form deadlocks
+-- against the migration advisory lock's waiter (01.00.06_01 and
+-- 01.00.35_01 carry the derivation: the waiting applier is an open
+-- transaction, and CREATE INDEX CONCURRENTLY waits for every transaction
+-- that started before it, so the cycle is structural). A plain DROP INDEX
+-- here would instead take ACCESS EXCLUSIVE on jobs - the table every
+-- worker and producer writes - to reclaim a structure that costs a few
+-- bytes per live row, and would wait behind every in-flight statement on
+-- the queue to take it.
+--
+-- DROP INDEX CONCURRENTLY does not pay that price and does not carry that
+-- deadlock: its lock wait is over the table's and index's own lock holders,
+-- not over old snapshots. Measured on PG 18.6 in the shipped shape: with a
+-- session parked on pg_advisory_lock (the migrator's own waiter),
+-- CREATE INDEX CONCURRENTLY on the same table blocked until killed at an
+-- 8 s statement timeout, while DROP INDEX CONCURRENTLY completed in 94 ms.
+-- The bundle's own concurrency harnesses agree:
+-- tests/test_migrate_lock_integration.py::
+-- test_concurrent_migrations_serialize_rather_than_racing and
+-- tests/test_attack_lifecycle_edges.py::test_boot_race_8_appliers_fresh_schema
+-- both stay green with this file in the chain.
+--
+-- The no-transaction contract still holds: the file is a single statement,
+-- so a failure leaves nothing half-applied, and a concurrent drop that was
+-- interrupted leaves an INVALID index in place - which the IF EXISTS
+-- re-run drops cleanly (measured on PG 18.6; an INVALID index is still a
+-- droppable one). Nothing is rolled back and nothing needs to be.
+--
+-- OPS NOTE (locks): DROP INDEX CONCURRENTLY waits for every transaction
+-- holding a lock on jobs or on the index (long-running actors, an idle
+-- session that just read the queue). The runner deliberately applies no
+-- lock_timeout to no-transaction files, so that wait is unbounded - it
+-- ends when whoever holds the lock does. It never blocks writers; it only
+-- delays this migration's own completion, and a restart re-executes it.
+-- The lock mode is ShareUpdateExclusive on both the table and the index
+-- (measured), so the drop cannot run concurrently with another DDL on the
+-- same object; nothing else in the bundle touches either.
+-- taskq:no-transaction
+
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_actor_pending_idx;

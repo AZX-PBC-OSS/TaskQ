@@ -55,7 +55,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeGuard, cast
 from uuid import UUID
 
 import asyncpg
@@ -65,7 +65,18 @@ from taskq._close import CLOSE_TIMEOUT_SECS, close_pool_bounded
 from taskq._forkguard import guarded_connection_class
 from taskq._ids import new_uuid
 from taskq._reaper import reap_cancelled_child
-from taskq.connections import statement_cache_kwargs
+from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
+from taskq.connections import (
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the one implementation of the bounded pool checkout (release carries the reset timeout and never raises); a copy here would drift from the discipline it documents.
+    clamp_pool_min_size,
+    direct_tls_kwargs,
+    pool_connection_init,
+    pool_lifecycle_kwargs,
+    pool_size_kwargs,
+    resolve_pool_min_size,
+    role_reaches_pooler,
+    statement_cache_kwargs,
+)
 from taskq.constants import (
     _IDENT_RE as _SCHEMA_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining; same pattern as run.py.
 )
@@ -188,6 +199,9 @@ class SupervisorConfig:
     health_pg_schema: str | None = (
         None  # override PG schema for health checks (falls back to TASKQ_SCHEMA_NAME)
     )
+    health_pg_direct_tls: bool | None = (
+        None  # explicit health_pg_dsn override; unset follows TASKQ_PG_DIRECT_TLS
+    )
 
 
 @dataclass(slots=True)
@@ -268,6 +282,9 @@ class WorkgroupConfig:
             burst_window=float(sup_raw.get("burst_window", 60.0)),
             health_pg_dsn=sup_raw.get("health_pg_dsn"),
             health_pg_schema=sup_raw.get("health_pg_schema"),
+            health_pg_direct_tls=(
+                bool(sup_raw["health_pg_direct_tls"]) if "health_pg_direct_tls" in sup_raw else None
+            ),
         )
 
         raw_workers: list[dict[str, Any]] = raw.get("workers", [])
@@ -1085,6 +1102,51 @@ async def _forward_sighup_to_children(children: Mapping[str, _ChildState]) -> No
                 proc.send_signal(signal.SIGHUP)
 
 
+_HEALTH_POOL_COMMAND_TIMEOUT_SECS: Final[float] = 5.0
+"""Default health-query bound when an explicit endpoint loads no worker knobs."""
+
+
+_HEALTH_POOL_FIELDS: Final[tuple[str, ...]] = (
+    "pg_direct_tls",
+    "pg_tcp_keepalive",
+    "pg_is_pooled",
+    "pg_pooler_prepared_statements",
+    "pool_min_size",
+    "pool_max_inactive_lifetime",
+    "pool_max_queries",
+    "pg_connect_timeout",
+    "statement_cache_size",
+    "max_cached_statement_lifetime",
+    "max_cacheable_statement_size",
+)
+"""The ``TaskQSettings`` fields the supervisor's health pool is built from.
+
+A supervisor with its own health endpoint deliberately does not load
+``WorkerSettings`` (a worker-only field it never reads must not fail the
+supervisor), so this is the narrow set the pool itself needs: the
+TLS/pooler declarations, the statement cache, the connection lifecycle and
+keepalive. Everything else keeps the model default. Field names, not env
+names, so the resolution derives the env spelling the same way the client's
+overlay does and a renamed alias cannot silently miss this pool.
+"""
+
+
+def _health_pool_overlay() -> dict[str, str]:
+    """The env/.env-resolved health-pool knobs, as a ``load_from_dict``
+    overlay (the resolution ``WorkerSettings.load()`` applies, one layer of
+    it, in one dotfile pass for the whole listing)."""
+    from dotenvmodel.loading import get_env_var_name
+
+    from taskq.settings import TaskQSettings
+
+    fields = TaskQSettings.get_fields()
+    env_names = [
+        get_env_var_name(field_name, fields[field_name][1].alias, TaskQSettings.env_prefix)
+        for field_name in _HEALTH_POOL_FIELDS
+    ]
+    return TaskQSettings.resolve_cascade_values(env_names)
+
+
 async def run_forever(config_path: Path) -> None:
     """Load config, spawn children, manage lifecycle until a signal arrives.
 
@@ -1107,7 +1169,7 @@ async def run_forever(config_path: Path) -> None:
     )
 
     # ── Resolve health-check PG pool (only when needed) ───────────────
-    from taskq.settings import WorkerSettings
+    from taskq.settings import TaskQSettings, WorkerSettings
 
     pg_pool: asyncpg.Pool | None = None
     pg_schema: str = "taskq"
@@ -1118,22 +1180,88 @@ async def run_forever(config_path: Path) -> None:
             if scfg.health_pg_dsn:
                 pg_dsn = scfg.health_pg_dsn
                 pg_schema = scfg.health_pg_schema or "taskq"
-                # No WorkerSettings for an explicit health DSN, the module
-                # constants (statement_cache_kwargs' fallback) apply.
-                stmt_kwargs = statement_cache_kwargs()
+                # No full WorkerSettings load for an explicit health DSN: the
+                # supervisor must not fail on a worker-only field it never
+                # reads (tests/test_workgroup.py pins that). Only the pool's
+                # own knobs are resolved, through the same env/.env cascade,
+                # so this pool cannot silently split its cache, lifecycle or
+                # keepalive policy from the worker fleet. The endpoint is
+                # folded in as the DSN, so the load validates the direct-TLS
+                # mode against the DSN this pool actually dials rather than
+                # against an unset default.
+                overlay = _health_pool_overlay()
+                overlay["TASKQ_PG_DSN"] = pg_dsn
+                if scfg.health_pg_direct_tls is not None:
+                    # Apply the endpoint override before validation too: the
+                    # global mode it replaces need not fit this endpoint.
+                    overlay["TASKQ_PG_DIRECT_TLS"] = str(scfg.health_pg_direct_tls).lower()
+                settings = TaskQSettings.load_from_dict(overlay)
+                pg_direct_tls = settings.pg_direct_tls
             else:
                 settings = WorkerSettings.load()
                 pg_schema = settings.schema_name
                 pg_dsn = str(settings.resolved_pg_dsn_direct)
-                stmt_kwargs = statement_cache_kwargs(settings)
+                pg_direct_tls = settings.pg_direct_tls
+            stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
+            command_timeout = (
+                settings.dispatcher_command_timeout
+                if isinstance(settings, WorkerSettings)
+                else _HEALTH_POOL_COMMAND_TIMEOUT_SECS
+            )
             pg_pool = await asyncpg.create_pool(
                 pg_dsn,
-                min_size=1,
-                max_size=len(health_workers) + 1,
+                command_timeout=command_timeout,
                 statement_cache_size=stmt_kwargs["statement_cache_size"],
                 max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+                max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
+                init=pool_connection_init(
+                    label="workgroup",
+                    keepalive=settings.pg_tcp_keepalive,
+                    pooler=role_reaches_pooler(settings, direct_role=True),
+                    probe_timeout=settings.pg_connect_timeout,
+                ),
                 connection_class=guarded_connection_class(),
+                **pool_lifecycle_kwargs(settings),
+                **pool_size_kwargs(
+                    1,
+                    len(health_workers) + 1,
+                    min_size=clamp_pool_min_size(
+                        resolve_pool_min_size(settings.pool_min_size, provider_backed=False),
+                        len(health_workers) + 1,
+                        pool_name="health",
+                    ),
+                ),
+                **direct_tls_kwargs(pg_direct_tls, dsn=pg_dsn),
             )
+            # The supervisor's health queries assume PG 18+ SQL, and this pool
+            # is its own session family (an explicit health DSN can point
+            # somewhere else entirely), so it gets the same floor check as the
+            # worker pools before the first health tick reads it. The probe is
+            # a startup wait on a pooled connection, so it runs inside the
+            # pool's own per-command budget: a wedged server fails the
+            # supervisor's boot instead of parking it with no signal.
+            try:
+                async with asyncio.timeout(command_timeout):
+                    async with _bounded_checkout(pg_pool, "pg-capabilities") as caps_conn:
+                        require_supported_pg(
+                            await probe_pg_capabilities(
+                                caps_conn,
+                                prefer_sql=role_reaches_pooler(settings, direct_role=True),
+                            )
+                        )
+            except BaseException as exc:
+                # The refusal below exits the whole supervisor, so this fresh
+                # pool's sockets must not outlive it: close it on the way out
+                # (bounded, never raises). Re-raised with the budget named when
+                # the budget is what tripped - str(TimeoutError) is empty, and
+                # the outer handler logs only str(exc).
+                await close_pool_bounded(pg_pool, "workgroup-health", CLOSE_TIMEOUT_SECS)
+                if isinstance(exc, TimeoutError):
+                    raise TimeoutError(
+                        f"the health pool's capability probe did not finish inside "
+                        f"{command_timeout:g}s; the server did not answer"
+                    ) from exc
+                raise
             logger.info(
                 "workgroup.health_pool_ready",
                 schema=pg_schema,

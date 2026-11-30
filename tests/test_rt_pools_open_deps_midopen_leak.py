@@ -37,6 +37,7 @@ import pytest
 from taskq.connections import WorkerConnections
 from taskq.settings import WorkerSettings
 from taskq.worker.deps import open_worker_deps
+from tests._pg_capability_stub import pg_capability_checkout
 
 _DSN = "postgresql://u:p@h:5432/db"
 
@@ -63,6 +64,11 @@ class _FakeDedicatedConn:
 
 class _CallerPool:
     """Caller-owned pool double - must never be closed by TaskQ."""
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub).
+        return pg_capability_checkout()
 
 
 def _settings() -> WorkerSettings:

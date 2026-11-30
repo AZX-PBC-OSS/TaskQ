@@ -13,10 +13,16 @@ row counts (not wall time) as the assertion medium.
 Pins, one per hot path:
 
 * **claim** — the dispatch CTE (both queue modes) at a 100k due backlog:
-  no node may Seq Scan ``jobs``, and the widest node's row work stays
-  bounded (the depth-bound pin's contract, re-stated at campaign depth).
+  the widest node's row work stays bounded (the depth-bound pin's contract,
+  re-stated at campaign depth), the round's PostgreSQL 18 ``Index Searches``
+  say it really sought, and the plan PostgreSQL builds under
+  ``EXPLAIN (GENERIC_PLAN)`` — a separate statement, because PostgreSQL
+  forbids combining it with ``ANALYZE`` — keeps its index shape and estimates
+  a top-node output inside the round's own admission bound.
 * **poll** — the claimable probe (the dispatch loop's every-tick
-  existence probe): bounded row work at depth, no ``jobs`` scan.
+  existence probe): bounded row work at depth. A bounded Seq Scan under the
+  probe's existence LIMIT is legitimate here (the row-work oracle counts what
+  the LIMIT let it touch), so this pin is the touched count, not a node type.
 * **admin archive page** — the archive tab's keyset walk at archive
   depth: page 1 and a deep value-cursor page must both run on
   ``jobs_archive_page_idx`` (migration 01.00.21_01) as Index Scan seeks,
@@ -229,10 +235,89 @@ def _widest_row_touches(plan: dict[str, Any]) -> tuple[float, str]:
 
 
 async def _explain(conn: asyncpg.Connection, sql: str, *params: object) -> dict[str, Any]:
-    """EXPLAIN (ANALYZE, FORMAT JSON) with bound params; returns the top Plan."""
-    raw = await conn.fetchval(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}", *params)
+    """EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) with bound params; the top Plan.
+
+    ``BUFFERS`` is what turns on PostgreSQL 18's ``Index Searches`` counter on
+    index nodes: the one metric that separates "the plan has an index node"
+    from "the round actually SOUGHT through it", without reading a single
+    timing number.
+    """
+    raw = await conn.fetchval(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}", *params)
     document: Any = json.loads(raw) if isinstance(raw, str) else raw
     return document[0]["Plan"]
+
+
+async def _generic_plan(conn: asyncpg.Connection, sql: str, *params: object) -> dict[str, Any]:
+    """EXPLAIN (GENERIC_PLAN, FORMAT JSON) — the plan, never executed.
+
+    The shape half of the pin, kept separate from the ``ANALYZE, BUFFERS``
+    half because PostgreSQL forbids combining the two options: ``ANALYZE``
+    executes the statement (here a claim UPDATE), while this asks only what
+    the planner would do, so it leaves the seeded backlog untouched and can be
+    checked independently of any measured row work.
+
+    The one measured caveat, stated so this helper is not read as more than it
+    is: through the extended protocol the parameter values ARE bound, and
+    PostgreSQL folds them into a plan built under this option, so the plan is
+    the generic-plan code path (`CURSOR_OPT_GENERIC_PLAN`) with the campaign's
+    values folded — not a value-blind estimate. The genuinely value-independent
+    behaviour (a round admitting its full ``limit_n`` with ``plan_cache_mode =
+    force_generic_plan``) is pinned where it can be observed, by executing the
+    round: ``tests/test_dispatch_fleet_scope_bound.py``.
+    """
+    raw = await conn.fetchval(f"EXPLAIN (GENERIC_PLAN, FORMAT JSON) {sql}", *params)
+    document: Any = json.loads(raw) if isinstance(raw, str) else raw
+    return document[0]["Plan"]
+
+
+def _output_row_estimate(plan: dict[str, Any]) -> tuple[float, str]:
+    """(the top node's ``Plan Rows`` estimate, its node type) — the PLAN-time
+    output oracle for a statement nothing runs.
+
+    The statement's own admission bound is what the top node estimates: the
+    claim's ``ModifyTable`` admits at most ``limit_n * oversample`` rows per
+    round whatever the backlog behind it. A top-node estimate proportional to
+    the backlog is the shape that floods a round.
+    """
+    return float(plan.get("Plan Rows", 0) or 0), str(plan.get("Node Type", "unknown"))
+
+
+def _index_searches(plan: dict[str, Any]) -> int:
+    """PostgreSQL 18's ``Index Searches`` summed over the plan's nodes.
+
+    The counter is reported on the index-scan family nodes (an index probe is a
+    search; a scan of a btree is not), so the sum is the round's actual seek
+    count — the metric that says the index was USED rather than merely
+    present in the plan output.
+    """
+    total = 0
+    for node in _walk(plan):
+        total += int(node.get("Index Searches", 0) or 0)
+    return total
+
+
+def _assert_seeks_are_bounded(plan: dict[str, Any], label: str, bound: int) -> None:
+    """PG 18's ``Index Searches``: the round really sought, and stayed bounded.
+
+    A plan can carry index nodes it never probes (a zero-loop nested-loop
+    inner side), so the plan's shape alone does not prove the seek happened.
+    PostgreSQL 18 reports ``Index Searches`` per index node under
+    ``EXPLAIN (ANALYZE, BUFFERS)`` — the count of actual index probes — which
+    is both the proof the statement sought instead of walking, and a second
+    bounded-work metric beside the row count: one probe per admitted row at
+    most, never one per backlog row.
+    """
+    searches = _index_searches(plan)
+    assert searches >= 1, (
+        f"{label}: no node reports an Index Search — the statement walked its indexes "
+        f"instead of seeking (plan: "
+        f"{[(n['Node Type'], n.get('Relation Name'), n.get('Index Searches')) for n in _walk(plan)]})"
+    )
+    assert searches <= bound, (
+        f"{label}: the round performed {searches} index search(es), past the {bound} the "
+        f"row-work bound allows — a seek count proportional to the backlog is a scan "
+        f"wearing an index node's name"
+    )
 
 
 def _assert_no_scan_on(plan: dict[str, Any], relation: str) -> None:
@@ -258,8 +343,8 @@ def _assert_no_scan_on(plan: dict[str, Any], relation: str) -> None:
 async def test_claim_plan_is_index_served_at_depth(
     pg_dsn: str, scan_schema: str, variant: str, sql: str
 ) -> None:
-    """The dispatch CTE at a 100k due backlog: no Seq Scan of ``jobs``, and
-    the widest node's row work at the sibling depth-bound pin's bound."""
+    """The dispatch CTE at a 100k due backlog: bounded row work and real
+    index searches at the sibling depth-bound pin's bound."""
     rendered = sql.format(schema=scan_schema)
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -275,14 +360,62 @@ async def test_claim_plan_is_index_served_at_depth(
             f"rows (bound {_NODE_ROW_BOUND}, the depth-bound pin's arithmetic). "
             f"Nodes: {[(n['Node Type'], n.get('Relation Name')) for n in _walk(plan)]}"
         )
+        _assert_seeks_are_bounded(plan, f"{variant} claim", _NODE_ROW_BOUND)
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("variant", "sql"),
+    (
+        ("strict_fifo", DISPATCH_STRICT_FIFO_SQL),
+        ("round_robin", DISPATCH_ROUND_ROBIN_SQL),
+    ),
+)
+async def test_claim_generic_plan_keeps_the_index_shape_at_depth(
+    pg_dsn: str, scan_schema: str, variant: str, sql: str
+) -> None:
+    """The generic-plan shape, decided by the planner alone — no execution.
+
+    ``EXPLAIN (GENERIC_PLAN)`` cannot be combined with ``ANALYZE`` (PostgreSQL
+    refuses the pair), and that separation is the point: this leg asks only
+    what the generic-plan code path chooses at campaign depth, so no claim
+    UPDATE runs and the seeded backlog survives untouched for the executed
+    leg. The shape's two claims: no Seq Scan of ``jobs`` (the depth-
+    proportional scan the executed pin catches only after seeding), and a top
+    node whose estimated OUTPUT stays at the round's own admission bound.
+
+    Node estimates deeper in the plan legitimately grow with depth (a bitmap
+    heap scan estimating the due population is the population probe the
+    LIMIT then caps); the admitted work is what the top node estimates.
+    """
+    rendered = sql.format(schema=scan_schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _seed_pending_backlog(conn, scan_schema, _DEPTH)
+        plan = await _generic_plan(
+            conn, rendered, [_QUEUE], _LIMIT_N, new_uuid(), _LOCK_LEASE, _OVERSAMPLE
+        )
+        _assert_no_scan_on(plan, "jobs")
+        estimated, node_type = _output_row_estimate(plan)
+        assert estimated > 0, (
+            f"{variant}: the {node_type} node has no positive output estimate; "
+            "an upper bound on zero cannot pin the admission shape"
+        )
+        assert estimated <= _LIMIT_N * _OVERSAMPLE, (
+            f"{variant}: the generic-plan shape estimates {estimated:.0f} admitted rows at "
+            f"its top node ({node_type}) against a {_DEPTH:,}-row backlog — past the round's "
+            f"own admission bound of {_LIMIT_N * _OVERSAMPLE} (limit x oversample). The "
+            "round's output must be capped by its LIMIT, never by how deep the queue is."
+        )
     finally:
         await conn.close()
 
 
 async def test_poll_probe_plan_is_index_served_at_depth(pg_dsn: str, scan_schema: str) -> None:
     """The claimable probe — the dispatch loop's every-tick existence
-    probe — stays bounded at depth: no Seq Scan of ``jobs``, widest node
-    at the row-work bound. The probe is what a poll-only worker executes
+    probe — stays bounded at depth: its widest node stays at the row-work
+    bound (a LIMIT-bounded Seq Scan is legitimate here). The probe is what a poll-only worker executes
     every tick against the backlog; a scan here is a per-tick tax at
     every poll interval."""
     rendered = DISPATCH_CLAIMABLE_PROBE_SQL.format(schema=scan_schema)
@@ -296,6 +429,11 @@ async def test_poll_probe_plan_is_index_served_at_depth(pg_dsn: str, scan_schema
             f"{_DEPTH:,}-row due backlog — backlog-proportional (bound {_NODE_ROW_BOUND}). "
             f"Nodes: {[(n['Node Type'], n.get('Relation Name')) for n in _walk(plan)]}"
         )
+        # No seek-count pin for the probe: its plan legitimately contains index
+        # nodes that never run (a zero-outer-row nested loop reports
+        # ``Index Searches`` 0), and the existence LIMIT is free to stop a
+        # bounded seq scan early. The touched-row bound above is this pin's
+        # whole contract.
     finally:
         await conn.close()
 
@@ -377,6 +515,18 @@ async def test_archive_first_page_is_index_served(
         assert "jobs_archive_page_idx" in index_names, (
             f"the archive tab's first page does not run on jobs_archive_page_idx: {index_names}"
         )
+        # PG 18's own seek counter: the page index node performed a real probe
+        # (an index node that never searched is an index the page did not use).
+        page_seeks = [
+            int(n.get("Index Searches", 0) or 0)
+            for n in _walk(plan)
+            if n.get("Index Name") == "jobs_archive_page_idx"
+        ]
+        assert page_seeks and min(page_seeks) >= 1, (
+            "the archive tab's first page reports Index Searches=0 on "
+            f"jobs_archive_page_idx — the index is named in the plan but was never sought "
+            f"(counts: {page_seeks})"
+        )
     finally:
         await conn.close()
 
@@ -424,6 +574,12 @@ async def test_archive_cursor_page_seeks_not_filters(
             "the archive tab's cursor page lost its row-wise index seek — the OR-wrapped "
             "predicate shape is back (the pre-UNION regression): "
             f"nodes={[(n['Node Type'], n.get('Relation Name'), n.get('Index Cond'), n.get('Filter')) for n in _walk(plan)]}"
+        )
+        # The seek that shape implies actually happened, per PG 18's counter.
+        assert min(int(n.get("Index Searches", 0) or 0) for n in seeks) >= 1, (
+            "the archive tab's cursor page carries the row-wise Index Cond but reports "
+            "Index Searches=0 — the key-set predicate never probed the index: "
+            f"nodes={[(n['Node Type'], n.get('Index Name'), n.get('Index Searches')) for n in seeks]}"
         )
         removed = sum(int(n.get("Rows Removed by Filter", 0) or 0) for n in _walk(plan))
         assert removed <= _PAGE_FILTER_BOUND, (
@@ -482,6 +638,7 @@ async def test_archive_prev_page_seeks_not_filters(
         assert "jobs_archive_page_idx" in index_names, (
             f"the archive tab's prev page does not run on jobs_archive_page_idx: {index_names}"
         )
+        _assert_seeks_are_bounded(plan, "archive prev page (value cursor)", _NODE_ROW_BOUND)
         assert removed <= _PAGE_FILTER_BOUND, (
             f"the prev page from a value cursor filtered {removed} rows at a "
             f"{_ARCHIVE_ROWS:,}-row archive — a filter scan, not a seek "
@@ -505,6 +662,7 @@ async def test_archive_prev_page_seeks_not_filters(
             f"the prev page from a NULL-seam cursor does not run on "
             f"jobs_archive_page_idx: {index_names}"
         )
+        _assert_seeks_are_bounded(plan, "archive prev page (NULL-seam cursor)", _NODE_ROW_BOUND)
         assert removed <= _prev_bound(null_count), (
             f"the prev page from a NULL-seam cursor filtered {removed} rows at a "
             f"{_ARCHIVE_ROWS:,}-row archive with a {null_count}-row NULL tail — "

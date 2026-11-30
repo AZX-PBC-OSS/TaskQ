@@ -341,6 +341,14 @@ async def width_schemas(pg_dsn: str) -> AsyncIterator[dict[str, str]]:
         # columns + three boolean padding columns (forced attribute
         # headers - the misalignment the bound must catch).
         await _apply_selected(conn, padded, pre_round)
+        # The control and mutation shapes stop before the storage tuning
+        # migration (it is later than the round they reproduce), so they
+        # would pack their pages at the server default while the extended
+        # shape reserves room for HOT updates. Row width is what pin 1
+        # compares, so all three shapes are packed at the default density -
+        # the tables are empty here, so the setting governs the load.
+        for target in (extended, control, padded):
+            await conn.execute(f'ALTER TABLE "{target}".jobs SET (fillfactor = 100)')
         column_types = {
             "parent_id": "uuid",
             "deps_pending": "smallint NOT NULL DEFAULT 0",
@@ -399,7 +407,9 @@ async def test_pin_1_row_width_residual(width_schemas: dict[str, str]) -> None:
     """The row-width pin: heap-bytes/row delta ≤ 8 and avg-tuple delta ≤ 8
     (the five NULL/0 columns must ride MAXALIGN padding — the measured
     residuals are +3.0 B tuple / 0.0 B heap; re-measured here, never
-    assumed)."""
+    assumed). All three shapes are loaded at the default page density (the
+    fixture clears the storage tuning's fillfactor on the empty tables), so
+    the heap comparison reads row width rather than page density."""
     conn = await asyncpg.connect(width_schemas["dsn"])
     try:
         vanilla = await _shape_stats(conn, width_schemas["control"], _SEED_ROWS)

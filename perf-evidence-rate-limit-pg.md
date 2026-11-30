@@ -27,9 +27,11 @@ The fused shapes (this change):
   arm re-fetches the row's latest committed version under the row lock it
   takes, so concurrent first acquires and concurrent spends serialize
   exactly as preseed + `FOR UPDATE` did). The decision rides home as a
-  transient `granted` key in the state document (RETURNING sees only the
-  final row; `allowed` is not derivable from the token count alone).
-  Bounded mode wraps the statement in the enqueue path's pinned
+  `granted` column computed in `RETURNING` over the pre-update row
+  (`RETURNING OLD`, all-NULL on the insert arm, which evaluates to the
+  cold-start capacity) — the durable state document stays exactly
+  `{tokens, ts, capacity, refill}`, with no per-acquire outcome written
+  into it. Bounded mode wraps the statement in the enqueue path's pinned
   BEGIN + `set_config` + statement + COMMIT shape (no savepoint — a
   refusal aborts the transaction and the SET LOCAL bound dies with it);
   indefinite mode is the bare statement on autocommit. **4 round trips**

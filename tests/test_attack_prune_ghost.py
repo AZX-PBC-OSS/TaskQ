@@ -338,6 +338,12 @@ class _RetryAtWriteReturnConn:
     async def execute(self, sql: str, *args: object) -> str:
         return await self._inner.execute(sql, *args)
 
+    def is_in_transaction(self) -> bool:
+        return self._inner.is_in_transaction()
+
+    def is_closed(self) -> bool:
+        return self._inner.is_closed()
+
     async def finish(self) -> None:
         assert self._retry_task is not None, "the write statement never ran"
         row = await self._retry_task
@@ -516,6 +522,12 @@ class _WriteSetRecordingConn:
 
     async def execute(self, sql: str, *args: object) -> str:
         return await self._inner.execute(sql, *args)
+
+    def is_in_transaction(self) -> bool:
+        return self._inner.is_in_transaction()
+
+    def is_closed(self) -> bool:
+        return self._inner.is_closed()
 
 
 async def test_prune_write_set_is_bounded_by_the_batch_size(

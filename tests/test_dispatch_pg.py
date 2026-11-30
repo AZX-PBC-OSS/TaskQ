@@ -858,6 +858,11 @@ class _FailingDispatcherConn:
     succeeds and dispatches the backlog the scenario needs intact.
     """
 
+    def get_server_version(self) -> object:
+        from tests._pg_capability_stub import server_version_metadata
+
+        return server_version_metadata(180007)
+
     async def fetch(self, *args: object, **kwargs: object) -> list[object]:
         raise RuntimeError("injected dispatch failure")
 
@@ -1140,23 +1145,30 @@ async def test_backlog_still_dispatches_with_a_job_at_the_attempt_ceiling(
     )
 
 
+#: asyncpg's own wording for a driver-internal protocol desync - the state
+#: number is internal to the driver and means nothing to an operator, which
+#: is why the code names the condition and only the tests reproduce the text
+#: verbatim: matching the driver's real message is what proves the
+#: classification catches the reachable shape.
+_PROTOCOL_DESYNC_MESSAGE = "cannot switch to state 12; another operation (2) is in progress"
+
+
 class _PoisonConn:
-    """A connection whose protocol state machine is wedged: every statement
-    raises asyncpg's InternalClientError (the "cannot switch to state" class
-    a server-side abort can leave behind), and terminate() records the call."""
+    """A connection the driver can no longer drive: every statement raises
+    asyncpg's protocol-desync ``InternalClientError`` (the shape a
+    server-side abort can leave behind), and terminate() records the call."""
 
     def __init__(self) -> None:
         self.terminated = False
 
     async def fetchval(self, *args: object, **kwargs: object) -> object:
-        raise _asyncpg.exceptions.InternalClientError(
-            "cannot switch to state 12; another operation (2) is in progress"
-        )
+        raise _asyncpg.exceptions.InternalClientError(_PROTOCOL_DESYNC_MESSAGE)
 
     async def fetch(self, *args: object, **kwargs: object) -> object:
-        raise _asyncpg.exceptions.InternalClientError(
-            "cannot switch to state 12; another operation (2) is in progress"
-        )
+        raise _asyncpg.exceptions.InternalClientError(_PROTOCOL_DESYNC_MESSAGE)
+
+    async def execute(self, *args: object, **kwargs: object) -> object:
+        raise _asyncpg.exceptions.InternalClientError(_PROTOCOL_DESYNC_MESSAGE)
 
     def terminate(self) -> None:
         self.terminated = True
@@ -1190,9 +1202,8 @@ async def test_a_protocol_poisoned_round_discards_its_connection() -> None:
     cannot reset: a server-side abort landing in asyncpg's own protocol
     handling raises InternalClientError with the connection mid-operation;
     this round is autocommit, so asyncpg's release taint logic returns it
-    to the pool clean and every later acquire on it wedges (observed as
-    "cannot switch to state 12" repeating every round until the worker
-    stalls). The round must terminate the connection before propagating:
+    to the pool clean and every later acquire on it wedges (the driver's
+    protocol-desync error repeating every round until the worker stalls). The round must terminate the connection before propagating:
     the pool's release then discards it and the next round starts fresh."""
     conn = _PoisonConn()
     with pytest.raises(_asyncpg.exceptions.InternalClientError):

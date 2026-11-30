@@ -1163,30 +1163,13 @@ def collect_workflow_reservations(
 
 # ── the execution door ───────────────────────────────────────────────────
 
-type _RunnerKey = tuple[str, str, str, str, str]
-"""``(schema, workflow name, worker id, worker default, checkout bound)``."""
+type _RunnerKey = tuple[str, str, str, str, str, bool]
+"""``(schema, workflow name, worker id, worker default, checkout bound, prefer_sql)``."""
 
 _RunnerEntry = tuple[Any, DepsResolution | None, Any]
-"""``(pool, deps resolution, runner)`` — the pool and the resolution ride the
-value because their identity decides whether the cached runner still serves:
-a swapped pool or a rotation's fresh resolution rebuilds it."""
-
 type _RunnerBucket = dict[_RunnerKey, _RunnerEntry]
 _RUNNER_BUCKET_ATTR: Final[str] = "_taskq_workflow_runners"
 _runner_loops: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
-"""Loops with a worker-hosted runner bucket, weakly tracked for test reset.
-
-The worker's pool and identity are process-stable, so the cache holds ONE
-runner per workflow per loop (the construction validates the graph once);
-the loop is the scope because a runner's pool and deps resolution are bound
-to the loop that made them — two loops never share one. The bucket belongs to
-the loop itself: a cached runner retains its pool, and asyncpg pools retain
-their loop, so a module-level weak-key map with a strong bucket value would
-pin its own key. Loop ownership leaves only a collectable cycle when the host
-abandons the loop. The worker default is part of the KEY — two callers naming
-different defaults (a test's 300s, another's ``None``, a fleet's per-tenant
-settings) must never share a runner (the second would inherit the first's
-deadline)."""
 
 
 def _cached_runner_bucket(loop: asyncio.AbstractEventLoop) -> _RunnerBucket | None:
@@ -1204,17 +1187,12 @@ def _reset_runner_cache_for_tests() -> None:
 
 
 _unbound_runners: dict[_RunnerKey, _RunnerEntry] = {}
-"""The runners a caller built with NO running loop — the dev/test seam
-``_runner_for`` keeps for callers that own the runner's lifetime themselves
-(``execute_flow_job`` always runs on a loop and lands in the loop's bucket)."""
 
 
 def _runner_bucket() -> dict[_RunnerKey, _RunnerEntry]:
-    """The cache bucket for the RUNNING loop (the unbound one when no loop is
-    running)."""
     try:
         loop = asyncio.get_running_loop()
-    except RuntimeError:  # no running loop: the caller owns the runner's lifetime
+    except RuntimeError:
         return _unbound_runners
     bucket = _cached_runner_bucket(loop)
     if bucket is None:
@@ -1233,12 +1211,13 @@ def _runner_for(
     *,
     deps_resolution: DepsResolution | None = None,
     acquire_timeout: float | None = None,
+    prefer_sql: bool = False,
 ) -> Any:
     from taskq.workflows.api._runner import FlowRunner
 
     default_key = "" if default_start_to_close is None else repr(default_start_to_close)
     timeout_key = "" if acquire_timeout is None else repr(acquire_timeout)
-    key: _RunnerKey = (schema, name, str(worker_id), default_key, timeout_key)
+    key: _RunnerKey = (schema, name, str(worker_id), default_key, timeout_key, prefer_sql)
     bucket = _runner_bucket()
     cached = bucket.get(key)
     if cached is not None and cached[0] is pool and cached[1] is deps_resolution:
@@ -1269,10 +1248,8 @@ def _runner_for(
         # Process-stable (the settings load once at boot), and part of the
         # cache key — a changed default builds its own runner, never inherits.
         default_start_to_close=default_start_to_close,
-        # the attempt's own pool-checkout bound, threaded the same way and
-        # keyed the same way: the runner's out-of-band operator-cancel
-        # terminal must not outlive the bound its attempt was dispatched under.
         acquire_timeout=acquire_timeout,
+        prefer_sql=prefer_sql,
     )
     bucket[key] = (pool, deps_resolution, runner)
     return runner
@@ -1689,6 +1666,7 @@ async def execute_flow_job(
     cancel_state: CancelCarrier | None = None,
     acquire_timeout: float | None = None,
     on_node_classification: Callable[[bool], None] | None = None,
+    prefer_sql: bool = False,
 ) -> FlowExecution:
     """Execute one claimed workflow row on THIS worker.
 
@@ -1709,24 +1687,10 @@ async def execute_flow_job(
     ``_effective_start_to_close`` chain's own order. ``None`` = no
     default — an undeclared row's body runs unbounded.
 
-    ``cancel_state`` is the attempt's LIVE cancel carrier: the dispatch's
-    own ``JobContext``, registered in ``deps.active_jobs`` before this
-    door runs, so the shutdown orchestrator, the isolate path and the
-    cancel controller mutate the very state the flow bodies observe
-    through ``ctx.cancel_event`` / ``ctx.cancel_origin``. ``None`` = a
-    caller with no worker behind it (each context gets a fresh unset
-    event at ``CancelOrigin.NONE``).
-
-    ``acquire_timeout`` is the caller's pool-checkout bound for this
-    attempt's own operator-cancel terminal (the worker's
-    ``dispatcher_command_timeout``). ``None`` = no worker settings behind
-    the call, so the write stays unbounded as it always was.
-
-    ``on_node_classification`` is an optional dispatch hook invoked with
-    whether the claimed row is a genuine workflow node (a non-root
-    ``step_key``). The dispatch uses it to open the operator-record gate only
-    after this read; a vanilla row carrying a coincidental ``flow_id`` must
-    not consume a same-named ``wf_cancel`` document.
+    ``cancel_state`` is the attempt's live cancel carrier. ``acquire_timeout``
+    bounds out-of-band operator-cancel terminal checkouts. ``on_node_classification``
+    reports whether the claimed row is a workflow node. ``prefer_sql`` declares
+    whether *pool* sits behind a transaction-mode pooler.
 
     Returns the execution record (:class:`FlowExecution`) — the outcome
     label (``succeeded`` / ``laddered`` / ``held`` / ``deferred`` /
@@ -1835,6 +1799,7 @@ async def execute_flow_job(
         default_start_to_close=default_start_to_close,
         deps_resolution=deps_resolution,
         acquire_timeout=acquire_timeout,
+        prefer_sql=prefer_sql,
     )
     try:
         outcome = await runner.run_fleet_claimed_step(

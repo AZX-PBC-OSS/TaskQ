@@ -43,17 +43,20 @@ No ``pytestmark`` - must run under ``pytest -m "not integration"``.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator
-from typing import Any, Final, Self
+from collections.abc import Awaitable, Callable, Generator
+from typing import Any, Final, Self, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import asyncpg
 import pytest
+from dotenvmodel import ValidationError
 from typer.testing import CliRunner
 
 from taskq._json import loads
 from taskq.cli import app
 from taskq.client._taskq import TaskQ
 from taskq.constants import DEFAULT_MAX_RETRY_BACKOFF
+from tests._pg_capability_stub import pg_capability_checkout, server_version_metadata
 
 runner = CliRunner()
 
@@ -83,6 +86,11 @@ class _FakePool:
         self.close_calls = 0
         self.closed = False
         self.terminated = False
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The open-time capability probe's one checkout (see
+        # tests/_pg_capability_stub).
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         self.close_calls += 1
@@ -348,8 +356,6 @@ async def test_taskq_open_redis_initialize_is_bounded(
     forever. The codebase bounds redis operations with ``asyncio.wait_for``
     (the worker bounds its redis factory that way); redis-py socket kwargs
     are configured nowhere in src/taskq."""
-    from unittest.mock import MagicMock
-
     import redis.asyncio as redis_async
 
     import taskq.client._jobs as jobs_mod
@@ -361,7 +367,7 @@ async def test_taskq_open_redis_initialize_is_bounded(
     monkeypatch.setattr(redis_async, "from_url", lambda *a, **kw: fake)
 
     tq = TaskQ(
-        pool=MagicMock(spec=asyncpg.Pool),
+        pool=_FakePool("caller"),  # type: ignore[arg-type]  # Why: duck-typed pool at open(); the fake's acquire() serves the capability probe, the redis bound is what this test measures.
         redis_url="redis://localhost:6379/0",
         schema="taskq",
     )
@@ -389,6 +395,38 @@ async def test_taskq_open_redis_initialize_is_bounded(
         assert fake.aclose_calls == 1
         return
     pytest.fail("open() returned against a broker that never completes initialize()")
+
+
+async def test_taskq_open_redis_timeout_redacts_the_broker_password(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bounded-open failure names the broker, never its password.
+
+    ``RedisDsn`` masks the password in ``repr`` only - ``str`` stays the real
+    connection string so the client library can dial it. Interpolating that
+    string into the timeout message shipped the credential to stderr, the
+    log store, and every span that records the exception.
+    """
+    import redis.asyncio as redis_async
+
+    import taskq.client._jobs as jobs_mod
+
+    monkeypatch.setattr(
+        jobs_mod.JobsClient, "_OPEN_REDIS_TIMEOUT_SECS", _PROD_BOUND_SECS, raising=False
+    )
+    monkeypatch.setattr(redis_async, "from_url", lambda *a, **kw: _FakeRedisHangingInitialize())
+
+    tq = TaskQ(
+        pool=_FakePool("caller"),  # type: ignore[arg-type]  # Why: duck-typed pool at open(); the fake's acquire() serves the capability probe, the redis bound is what this test measures.
+        redis_url="redis://:s3cret-broker-pw@cache.internal:6379/0",
+        schema="taskq",
+    )
+    with pytest.raises(TimeoutError) as exc_info:
+        async with asyncio.timeout(_TEST_BUDGET_SECS):
+            await tq.open()
+
+    assert "s3cret-broker-pw" not in str(exc_info.value)
+    assert "cache.internal" in str(exc_info.value)
 
 
 # ── TaskQ-built pools carry the per-query command_timeout ──────────────
@@ -465,6 +503,129 @@ def test_taskq_pg_provider_pool_factory_carries_command_timeout(
         f"{sorted(captured_kwargs)}"
     )
     assert taskq_mod._CLIENT_POOL_COMMAND_TIMEOUT_SECS == 10.0
+
+
+async def test_taskq_pg_provider_pool_factory_redraws_idle_lifetime_per_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A credential reload must not replay the client factory's startup jitter."""
+    from taskq.auth import PgCredential
+
+    class _PgProvider:
+        async def get_pg_credential(self) -> PgCredential:
+            return PgCredential(password="taskq")
+
+    captured: list[dict[str, object]] = []
+
+    async def _fake_create_pool(*_args: object, **kwargs: object) -> object:
+        captured.append(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(asyncpg, "create_pool", _fake_create_pool)
+    draws = iter((0.0, 0.25))
+    monkeypatch.setattr("taskq.connections.random.uniform", lambda _low, _high: next(draws))
+    tq = TaskQ(
+        dsn="postgresql://u@h/db",
+        pg_provider=_PgProvider(),  # type: ignore[arg-type]  # Why: structural provider protocol.
+        schema="taskq",
+    )
+    factory = tq._pool_factory  # pyright: ignore[reportPrivateUsage]  # Why: the production reload path invokes this exact factory.
+    assert factory is not None
+
+    await factory()
+    await factory()
+
+    assert [kwargs["max_inactive_connection_lifetime"] for kwargs in captured] == [300.0, 375.0]
+
+
+async def test_taskq_pg_provider_pool_applies_the_configured_keepalive_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider-built client pool gets the same socket init as the DSN pool."""
+    import taskq.auth as auth_mod
+
+    captured_kwargs: dict[str, Any] = {}
+
+    def _recording_factory(*a: Any, **kw: Any) -> Any:
+        captured_kwargs.update(kw)
+        return _black_hole_pool_factory(asyncio.Event())
+
+    monkeypatch.setattr(auth_mod, "make_pg_pool_factory", _recording_factory)
+    TaskQ(dsn="postgresql://u@h/db", pg_provider=_Provider(), schema="taskq")
+
+    pool_init = cast(
+        "Callable[[Any], Awaitable[None]]",
+        captured_kwargs.get("init"),
+    )
+    assert callable(pool_init), "provider-backed client pools must install the keepalive hook"
+    transport = MagicMock()
+    socket_mock = MagicMock()
+    transport.get_extra_info.return_value = socket_mock
+    await pool_init(
+        MagicMock(
+            _transport=transport,
+            get_server_version=lambda: MagicMock(major=18, minor=0, micro=6),
+            fetchval=AsyncMock(return_value=180006),
+        )
+    )
+    assert socket_mock.setsockopt.called
+
+
+async def test_taskq_pg_provider_direct_tls_validates_the_supplied_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A verifying provider DSN must not be rejected for the model's default DSN."""
+    import taskq.auth as auth_mod
+
+    captured_kwargs: dict[str, Any] = {}
+
+    def _working_factory(*a: Any, **kw: Any) -> Any:
+        captured_kwargs.update(kw)
+
+        async def _open() -> _FakePool:
+            return _FakePool("provider")
+
+        return _open
+
+    monkeypatch.setattr(auth_mod, "make_pg_pool_factory", _working_factory)
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    tq = TaskQ(
+        dsn="postgresql://u@h/db?sslmode=verify-full",
+        pg_provider=_Provider(),
+        schema="taskq",
+    )
+
+    async with asyncio.timeout(_TEST_BUDGET_SECS):
+        await tq.open()
+    async with asyncio.timeout(_TEST_BUDGET_SECS):
+        await tq.close()
+
+    assert captured_kwargs["direct_tls"] is True
+
+
+async def test_taskq_direct_tls_default_schema_resolution_uses_the_supplied_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Schema-only resolution must not validate an unrelated default DSN."""
+    import taskq.auth as auth_mod
+
+    def _working_factory(*a: Any, **kw: Any) -> Any:
+        async def _open() -> _FakePool:
+            return _FakePool("provider")
+
+        return _open
+
+    monkeypatch.setattr(auth_mod, "make_pg_pool_factory", _working_factory)
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    tq = TaskQ(
+        dsn="postgresql://u@h/db?sslmode=verify-full",
+        pg_provider=_Provider(),
+    )
+
+    async with asyncio.timeout(_TEST_BUDGET_SECS):
+        await tq.open()
+    async with asyncio.timeout(_TEST_BUDGET_SECS):
+        await tq.close()
 
 
 # ── Enqueue lock budgets vs the client pool's per-query bound ──────────
@@ -593,6 +754,67 @@ def test_taskq_pg_provider_pool_factory_derives_the_bound_from_a_widened_budget(
         "a 20000 ms budget needs a 25 s pool bound to keep its 80% share; "
         f"got {captured_kwargs.get('command_timeout')!r}"
     )
+
+
+# ── direct TLS on the client's own pool and LISTEN connection ─────────
+
+
+async def test_taskq_open_forwards_direct_tls_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TASKQ_PG_DIRECT_TLS reaches the client pool's create_pool kwargs.
+
+    The client owns its pool and LISTEN connection, so it must negotiate
+    the same TLS mode as the worker fleet: the env value is folded into
+    the settings load open() performs, and the sizing stays
+    ``init_size``/``min_size=0`` on the same call.
+    """
+    import asyncpg as asyncpg_mod
+
+    captured_kwargs: dict[str, Any] = {}
+
+    def _recording_create_pool(*a: Any, **kw: Any) -> _FakePool:
+        captured_kwargs.update(kw)
+        return _FakePool("dsn")
+
+    monkeypatch.setattr(asyncpg_mod, "create_pool", _recording_create_pool)
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    tq = TaskQ(dsn="postgresql://x:x@localhost/x?sslmode=require", schema="taskq")
+    async with asyncio.timeout(_TEST_BUDGET_SECS):
+        await tq.open()
+    async with asyncio.timeout(_TEST_BUDGET_SECS):
+        await tq.close()
+
+    assert captured_kwargs.get("direct_tls") is True
+    assert captured_kwargs.get("init_size") == 1
+    # 'auto' on a static-DSN client pool: one warm connection as the floor.
+    assert captured_kwargs.get("min_size") == 1
+
+
+async def test_taskq_open_rejects_direct_tls_on_a_starttls_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A DSN that cannot do direct TLS fails the open, before any socket.
+
+    Silent fallback to STARTTLS is the failure mode this guards: the
+    operator asked for direct TLS, the DSN says ``sslmode=disable``, and
+    the open must name the conflict instead of connecting without it.
+    """
+    import asyncpg as asyncpg_mod
+
+    def _never_called(*a: Any, **kw: Any) -> _FakePool:
+        raise AssertionError("create_pool must not run: the TLS conflict is a config error")
+
+    monkeypatch.setattr(asyncpg_mod, "create_pool", _never_called)
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    tq = TaskQ(dsn="postgresql://x:x@localhost/x?sslmode=disable", schema="taskq")
+
+    # A ValidationError (dotenvmodel's uniform config-failure type), not the
+    # pool builder's bare ValueError: the open resolves the TLS mode through
+    # load_from_dict, so the verdict arrives on the settings contract.
+    with pytest.raises(ValidationError, match="TASKQ_PG_DIRECT_TLS"):
+        async with asyncio.timeout(_TEST_BUDGET_SECS):
+            await tq.open()
 
 
 # ── The lock-budget overlay / schema default vs the .env cascade ──
@@ -857,6 +1079,77 @@ def test_taskq_constructor_schema_env_beats_dotenv_and_explicit_wins_all(
     assert explicit._schema == "explicit"
 
 
+async def test_taskq_open_delivers_the_client_behaviour_knobs_from_the_dotenv_cascade(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The key-length cap a client enforces is the operator's, from `.env`.
+
+    ``JobsClient`` reads ``idempotency_key_max_bytes`` off the settings object
+    ``TaskQ.open()`` hands it, and ``open()`` builds that object from the env
+    overlay - so a cap configured only in `.env` must reach the enqueue
+    boundary. Under the shipped default a 65-byte key is legal, so the
+    refusal below can only come from the operator's 64.
+    """
+    import asyncpg as asyncpg_mod
+    from pydantic import BaseModel
+
+    from taskq.actor import ActorRef
+    from taskq.retry import RetryPolicy
+
+    _dotenv_dir(tmp_path, monkeypatch, "TASKQ_IDEMPOTENCY_KEY_MAX_BYTES=64\n")
+    monkeypatch.delenv("TASKQ_IDEMPOTENCY_KEY_MAX_BYTES", raising=False)
+    monkeypatch.setattr(asyncpg_mod, "create_pool", lambda *a, **kw: _FakePool("dsn"))
+
+    class _Payload(BaseModel):
+        value: int = 0
+
+    ref = ActorRef(
+        name="knob_probe",
+        queue="default",
+        fn=lambda p: None,
+        wants_ctx=False,
+        dependencies={},
+        payload_type=_Payload,
+        result_adapter=MagicMock(),
+        retry=RetryPolicy(),
+        result_ttl=None,
+        max_pending=3,
+    )
+    tq = TaskQ(dsn="postgresql://x:x@localhost/x", schema="taskq")
+    async with asyncio.timeout(_TEST_BUDGET_SECS):
+        await tq.open()
+    try:
+        with pytest.raises(ValueError, match="64 UTF-8 bytes"):
+            async with asyncio.timeout(_TEST_BUDGET_SECS):
+                await tq.enqueue(ref, _Payload(), idempotency_key="x" * 65)
+    finally:
+        async with asyncio.timeout(_TEST_BUDGET_SECS):
+            await tq.close()
+
+
+def test_settings_env_overlay_folds_the_client_behaviour_knobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both client-behaviour knobs reach a loaded ``TaskQSettings``.
+
+    ``queues_strict``'s only client-side effect is a strict-queue refusal that
+    needs a live ``actor_config`` snapshot, which the fake-pool level this file
+    works at cannot produce; the overlay's contract is the other end of the
+    wire, and this pins it: what the overlay resolves is what ``open()`` loads
+    and hands the client.
+    """
+    from taskq.client._taskq import _settings_env_overlay
+    from taskq.settings import TaskQSettings
+
+    monkeypatch.setenv("TASKQ_IDEMPOTENCY_KEY_MAX_BYTES", "64")
+    monkeypatch.setenv("TASKQ_QUEUES_STRICT", "true")
+
+    settings = TaskQSettings.load_from_dict(_settings_env_overlay())
+
+    assert settings.idempotency_key_max_bytes == 64
+    assert settings.queues_strict is True
+
+
 def test_taskq_constructor_still_raises_on_a_malformed_schema_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -994,16 +1287,23 @@ async def test_ui_serve_lifespan_redis_initialize_is_bounded(
 
 
 class _HangOnAcquirePool:
-    """Fake asyncpg.Pool honouring the acquire contract: with no timeout
-    kwarg the acquire parks forever (the unguarded unbounded shape); with
-    one, it waits the bound then raises TimeoutError (asyncpg's own
-    acquire-timeout shape). close() completes instantly so lifespan
-    teardown never eats the test budget."""
+    """A pool that starts healthy enough to attest, then wedges on acquire.
+
+    The first checkout answers the startup capability probe. Later checkouts
+    honour the readiness test's acquire contract: with no timeout kwarg the
+    acquire parks forever (the unguarded unbounded shape); with one, it waits
+    the bound then raises TimeoutError (asyncpg's own acquire-timeout shape).
+    close() completes instantly so lifespan teardown never eats the budget.
+    """
 
     def __init__(self) -> None:
         self.close_calls = 0
+        self.acquire_calls = 0
 
-    def acquire(self, *, timeout: float | None = None) -> _HangOnAcquire:
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self.acquire_calls += 1
+        if self.acquire_calls == 1:
+            return pg_capability_checkout()
         return _HangOnAcquire(timeout)
 
     async def close(self) -> None:
@@ -1044,7 +1344,16 @@ class _HangOnAcquire:
 
 class _HangOnExecuteConn:
     """Fake asyncpg.Connection whose SELECT parks forever (black-holed PG:
-    the connection completed but the query never returns)."""
+    the connection completed but the query never returns).
+
+    ``get_server_version`` answers the open-time capability probe from startup
+    metadata, as a real connection does, so the probe settles without a
+    statement and the hanging statement under test is the readiness ping's
+    own.
+    """
+
+    def get_server_version(self) -> object:
+        return server_version_metadata()
 
     async def execute(self, sql: str, *args: object) -> str:
         await asyncio.Event().wait()

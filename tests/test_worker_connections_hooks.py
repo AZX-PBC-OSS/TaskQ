@@ -16,6 +16,7 @@ import pytest
 from taskq.connections import WorkerConnections
 from taskq.settings import WorkerSettings
 from taskq.worker.deps import open_worker_deps
+from tests._pg_capability_stub import pg_capability_checkout
 
 # ── Test helpers ───────────────────────────────────────────────────────
 
@@ -38,12 +39,11 @@ class _FakePool:
 
     def __init__(self) -> None:
         self.closed = False
-        self._acquire_mock = AsyncMock()
-        self._acquire_mock.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
-        self._acquire_mock.return_value.__aexit__ = AsyncMock(return_value=None)
 
-    async def acquire(self, **_kw: object) -> object:
-        return self._acquire_mock()
+    def acquire(self, timeout: float | None = None) -> object:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub).
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         self.closed = True

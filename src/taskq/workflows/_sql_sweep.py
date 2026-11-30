@@ -278,13 +278,14 @@ SELECT
 # The sweep's fire arm: set-based (never one round trip per join — the
 # crime), computing the firable set itself inside the caller's
 # still-open transaction (the rederive statement's row locks are held by
-# the same connection, so the re-derivation is deterministic). Fire ids are
-# minted app-side (uuid7 via the seam, never DB-side generation) as a bound
-# array, matched by the firable row's ordinal — a row beyond the minted
-# pool (a parent terminalized between the count and this statement, whose
-# tx2 blocks on the held child lock) stays firable next pass, never NULL-id
-# fired. The flow-status leg rides inside the fire statement (pin 5): a
-# flow that cancelled refuses here, in the sweep's own fire statement.
+# the same connection, so the re-derivation is deterministic). The fire
+# row's id is minted server-side by the column default (01.00.44_03's
+# `DEFAULT uuidv7()`), so the statement carries no id pool beside it:
+# every inserted row gets its own time-ordered id, and a row that stops
+# being firable between the rederive and this statement simply is not
+# inserted (it stays firable next pass — there is no pool to run dry).
+# The flow-status leg rides inside the fire statement (pin 5): a flow
+# that cancelled refuses here, in the sweep's own fire statement.
 SWEEP_FIRE_SQL = """\
 WITH locked AS (
     SELECT c.id, c.step_key,
@@ -306,7 +307,7 @@ WITH locked AS (
       -- (the signal deadline) is the only live timer on it.
       AND c.scheduled_at <= statement_timestamp()
     ORDER BY c.id
-    LIMIT $2
+    LIMIT $1
     FOR UPDATE SKIP LOCKED
 ),
 counts AS (
@@ -337,32 +338,26 @@ counts AS (
     GROUP BY l.id
 ),
 firable AS (
-    SELECT f.id, f.flow_id, f.step_key,
-           row_number() OVER (ORDER BY f.id) AS rn
-    FROM (
-        SELECT l.id, l.flow_id, l.step_key
-        FROM locked l
-        JOIN counts c ON c.child_id = l.id
-        WHERE c.edge_count > 0
-          AND c.missing_parents = 0
-          AND c.unterminal = 0
-          AND c.failed_required = 0
-    ) f
+    SELECT l.id, l.flow_id, l.step_key
+    FROM locked l
+    JOIN counts c ON c.child_id = l.id
+    WHERE c.edge_count > 0
+      AND c.missing_parents = 0
+      AND c.unterminal = 0
+      AND c.failed_required = 0
 ),
 wins AS (
-    INSERT INTO {schema}.wf_join_fire (id, join_job_id, flow_id, step_key, fired_by)
-    SELECT fire_ids[f.rn], f.id, f.flow_id, f.step_key, 'sweep'
+    INSERT INTO {schema}.wf_join_fire (join_job_id, flow_id, step_key, fired_by)
+    SELECT f.id, f.flow_id, f.step_key, 'sweep'
     FROM firable f
-    CROSS JOIN (SELECT $1::uuid[] AS fire_ids) pool
-    WHERE f.rn <= COALESCE(array_length(pool.fire_ids, 1), 0)
-      AND EXISTS (
+    WHERE EXISTS (
           SELECT 1 FROM {schema}.jobs fl
           WHERE fl.id = f.flow_id
             AND fl.status NOT IN {terminal}
       )
     ON CONFLICT (join_job_id) DO NOTHING
-    -- The inserted row's OWN id IS the fire id (fire_ids[f.rn] — the
-    -- RETURNING list cannot reference the statement's source relations).
+    -- The inserted row's OWN id (the column default's uuidv7()) IS the fire
+    -- id; the RETURNING list cannot read the statement's source relations.
     RETURNING id AS fire_id, join_job_id, flow_id, step_key
 )
 SELECT w.join_job_id, w.step_key, w.flow_id, w.fire_id, j.trace_id,

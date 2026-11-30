@@ -43,7 +43,7 @@ def _patch_db(monkeypatch: pytest.MonkeyPatch, rows: list[ActorConfigRow]) -> No
     class _FakeConn:
         async def close(self) -> None: ...
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         return _FakeConn()
 
     async def fake_list(conn: Any, **kwargs: Any) -> list[ActorConfigRow]:

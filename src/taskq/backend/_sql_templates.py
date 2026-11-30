@@ -9,7 +9,7 @@ The schema identifier is validated against ``_IDENT_RE`` before formatting
 validated string constant).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from typing import Final
 
 from taskq.backend._dispatch_sql import (
@@ -19,11 +19,16 @@ from taskq.backend._dispatch_sql import (
     DISPATCH_STRICT_FIFO_CURSOR_SQL,
     DISPATCH_STRICT_FIFO_SQL,
 )
+from taskq.backend._pg_capabilities import (
+    VersionSource,
+    conn_supports_on_conflict_do_select,
+)
 from taskq.backend._sql import (
     CANCEL_ESCALATION_SQL,
     INSERT_EVENT_SQL,
     POLL_CANCEL_FLAGS_SQL,
     WAKE_NOTIFY_SQL,
+    strip_sql_comments,
 )
 from taskq.backend._sql_fragments import (
     ATTEMPT_REFUND_SQL,
@@ -223,12 +228,18 @@ class SqlTemplates:
 
     # ── Enqueue SQL templates ──────────────────────────────────────
     enqueue: str
+    #: The PG 19 render of the same get-or-create INSERT (an unlocked
+    #: ``ON CONFLICT ... DO SELECT``), which answers a fresh insert and a
+    #: conflicting one in one round trip with no heap update. Never submitted
+    #: to a server below PG 19 - see :meth:`SqlTemplates.uses_on_conflict_do_select`.
+    enqueue_do_select: str
     enqueue_unique_for_preflight: str
     singleton_preflight: str
     enqueue_max_pending_count: str
     enqueue_select_by_key: str
     wake_notify: str
     enqueue_batch: str
+    enqueue_batch_do_select: str
     enqueue_batch_fetch_existing: str
     enqueue_batch_fetch_singleton_blockers: str
     enqueue_batch_fast_fixup: str
@@ -270,6 +281,133 @@ class SqlTemplates:
     # ── COPY FROM column lists ─────────────────────────────────────
     copy_from_columns: tuple[str, ...]
     copy_enqueue_columns: tuple[str, ...]
+    supports_on_conflict_do_select: bool = False
+
+    def uses_on_conflict_do_select(self, conn: VersionSource | None = None) -> bool:
+        """Return whether to issue the PG 19 ``ON CONFLICT DO SELECT`` render."""
+        if self.supports_on_conflict_do_select:
+            return True
+        return conn is not None and conn_supports_on_conflict_do_select(conn)
+
+
+def _strip_rendered_comments(templates: SqlTemplates) -> SqlTemplates:
+    """Render-time comment strip: comments stay in source, not on the wire.
+
+    Every rendered statement is sent to the server on each execution it is
+    not served from the prepared-statement cache, and a statement's comment
+    block is dead payload there. The strip runs after every placeholder is
+    interpolated (so it also covers the dispatch and sweep constants the
+    bundle embeds); literals are preserved by
+    :func:`taskq.backend._sql.strip_sql_comments`.
+    """
+    stripped = {
+        field.name: strip_sql_comments(getattr(templates, field.name))
+        for field in fields(templates)
+        if isinstance(getattr(templates, field.name), str)
+    }
+    return replace(templates, **stripped)
+
+
+def _enqueue_insert_sql(s: str, on_conflict: str) -> str:
+    """The single-row get-or-create INSERT core, with *on_conflict* appended.
+
+    schedule_to_close is single-domain server-side on this arm: the interval
+    form anchors to clock_timestamp() (matching the previous
+    enqueue_with_interval behaviour), and a raw absolute datetime (the
+    deprecated caller-domain form) only applies when the interval is NULL,
+    clock_timestamp() + NULL::interval is NULL, so COALESCE falls through to
+    $22.  $22 is a new trailing slot (bound after $21::text[]): $12 is
+    start_to_close and must not be displaced.
+    """
+    return f"""\
+INSERT INTO "{s}".jobs
+(id, actor, queue, identity_key, fairness_key,
+ payload, payload_schema_ver, status, priority,
+ max_attempts, retry_kind,
+ schedule_to_close, start_to_close, heartbeat_timeout,
+ scheduled_at,
+ idempotency_scope, idempotency_key, trace_id, span_id, metadata, result_expires_at, tags,
+ retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, parent_id)
+VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, CASE WHEN COALESCE($14, clock_timestamp()) > clock_timestamp() THEN 'scheduled'::"{s}".job_status ELSE 'pending'::"{s}".job_status END, $8, $9, $10, COALESCE(clock_timestamp() + $11::interval, $22), $12, $13, COALESCE($14, clock_timestamp()), $15, $16, $17, $18, $19::jsonb, clock_timestamp() + $20::interval, $21::text[], $23, $24, $25, $26, $27)
+{on_conflict}"""
+
+
+def _enqueue_batch_insert_sql(s: str, on_conflict: str) -> str:
+    """The multi-row get-or-create INSERT core, with *on_conflict* appended.
+
+    One statement per batch (the parallel arrays ride ``unnest``), and the
+    same server-side scheduling, clock and tag-decoding rules as the
+    single-row core above.
+    """
+    return f"""\
+INSERT INTO "{s}".jobs (
+    id, actor, queue, identity_key, fairness_key,
+    payload, payload_schema_ver,
+    status, priority, attempt, max_attempts, retry_kind,
+    schedule_to_close, start_to_close, heartbeat_timeout,
+    scheduled_at, metadata, idempotency_scope, idempotency_key, trace_id, span_id,
+    result_expires_at, tags,
+    retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, parent_id
+)
+SELECT
+    t.id,
+    t.actor,
+    t.queue,
+    t.identity_key,
+    t.fairness_key,
+    t.payload,
+    t.payload_schema_ver,
+    CASE WHEN COALESCE(t.scheduled_at, clock_timestamp()) > clock_timestamp() THEN 'scheduled'::"{s}".job_status ELSE 'pending'::"{s}".job_status END,
+    t.priority,
+    0,
+    t.max_attempts,
+    t.retry_kind,
+    -- Same single-domain shape as the single-row enqueue template: the
+    -- interval form anchors to clock_timestamp(); a raw absolute datetime
+    -- (deprecated caller-domain form) applies only when the interval is
+    -- NULL (clock_timestamp() + NULL::interval is NULL).
+    COALESCE(clock_timestamp() + t.stc_interval, t.stc_raw),
+    t.start_to_close,
+    t.heartbeat_timeout,
+    -- Immediate rows are stamped with the STATEMENT-time clock, matching
+    -- the single-row enqueue template and the COPY fixup, not now(),
+    -- which on the caller-supplied-connection path is the caller's
+    -- transaction start.
+    COALESCE(t.scheduled_at, clock_timestamp()),
+    t.metadata,
+    t.idempotency_scope,
+    t.idempotency_key,
+    t.trace_id,
+    t.span_id,
+    -- result_expires_at is anchored to the server clock (the TTL sweep
+    -- compares clock_timestamp() server-side); NULL ttl → NULL (PG:
+    -- clock_timestamp() + NULL::interval is NULL).
+    clock_timestamp() + t.result_ttl,
+    -- Pg text[][] does not support jagged arrays (empty sub-array () has different
+    -- dimensionality from ('a','b')).  We pass tags via jsonb[] transit ($21::jsonb[])
+    -- and unpack each element into text[] with jsonb_array_elements_text(…)::text[].
+    (SELECT COALESCE(array_agg(elem::text), '{{}}'::text[]) FROM jsonb_array_elements_text(t.tags_jsonb) AS elem),
+    t.retry_base,
+    t.retry_cap,
+    t.retry_backoff,
+    t.retry_jitter,
+    t.parent_id
+FROM unnest(
+    $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
+    $6::jsonb[], $7::int[],
+    $8::int[], $9::int[], $10::text[],
+    $11::interval[], $12::interval[], $13::interval[],
+    $14::timestamptz[], $15::jsonb[], $16::text[], $17::text[], $18::text[], $19::text[],
+    $20::interval[], $21::jsonb[], $22::timestamptz[],
+    $23::float[], $24::float[], $25::text[], $26::float[], $27::uuid[]
+) AS t(id, actor, queue, identity_key, fairness_key,
+    payload, payload_schema_ver,
+    priority, max_attempts, retry_kind,
+    stc_interval, start_to_close, heartbeat_timeout,
+    scheduled_at, metadata, idempotency_scope, idempotency_key, trace_id, span_id,
+    result_ttl, tags_jsonb, stc_raw,
+    retry_base, retry_cap, retry_backoff, retry_jitter, parent_id)
+{on_conflict}"""
 
 
 def render(schema: str) -> SqlTemplates:
@@ -282,81 +420,108 @@ def render(schema: str) -> SqlTemplates:
 
     s = schema
 
-    return SqlTemplates(
-        # ── Terminal-write statements ──────────────────────────────
-        # Every mark_* statement below is one self-contained
-        # data-modifying-CTE statement: the fenced jobs UPDATE, the
-        # job_attempts INSERT, and the job_events INSERT are
-        # fused into a single statement where three awaited round trips
-        # inside one transaction would otherwise run
-        # (see _terminal.py's module
-        # docstring for the measured rationale and the preserved
-        # invariants).  The fencing predicate, the clock_timestamp()
-        # time base, the holder-CTE worker_id resolution, the per-arm
-        # outcome_branch arbitration, and the $N parameter positions are
-        # exactly the contracts the three-statement versions had, only
-        # the round trips collapsed.
-        #
-        # All terminal writes use clock_timestamp(), not now(), for
-        # every timestamp computed in the set clause. now() is frozen at
-        # transaction start; clock_timestamp() is the wall-clock time the
-        # statement executes. In the loop-scope transactional path
-        # (mark_succeeded_with_conn, and any future _with_conn variant)
-        # now() would be the actor's start, not completion, the same
-        # bug class as queue-time expiry pinning. Even terminal writes
-        # that currently only run through the pool's own short
-        # transaction (where now() ≈ clock_timestamp()) use
-        # clock_timestamp() for consistency: a future _with_conn variant
-        # would inherit the correct time base without a migration.
-        #
-        # result_expires_at resolution, first non-NULL wins: the stored
-        # (operator-owned) result_ttl applied at completion; then the
-        # caller-supplied fallback ($7, the @actor literal the SQL cannot
-        # see, also applied at completion, so a long-queued job does not
-        # complete already expired); then the enqueue-time value.
-        #
-        # attempt-epoch fencing: every worker-fenced terminal template
-        # carries one conjunct deeper than the worker fence ,
-        # ``attempt = $k`` (here and in mark_failed / mark_cancelled;
-        # ``j.attempt = (SELECT attempt FROM params)`` in the multi-arm
-        # arbiters). The worker fence alone cannot distinguish attempt
-        # N's stale handler from attempt N+1's live one on the same
-        # worker after a stall → sweep reclaim → same-worker redispatch:
-        # the stale handler's write matches (id, running, worker) and
-        # falsely terminalises the redispatched attempt. Fence the
-        # redispatched attempt with an attempt-identity epoch on every
-        # terminal write so a stale attempt's terminal write cannot land
-        # on the row it no longer owns. The epoch is the handler's
-        # dispatch-time job-row attempt snapshot, threaded from every
-        # call site; a mismatched epoch, a stale handler, or a caller
-        # that cannot present one ($k is NULL never satisfies the
-        # equality), makes the UPDATE match no row and the write no-ops
-        # through the same machinery as the worker fence (rowcount 0 →
-        # False / WorkerOwnershipMismatch / "noop", no publish).
-        #
-        # claim-epoch fencing: every fenced template carries one conjunct
-        # deeper still, ``claim_epoch = $m``, the writer's own claim view
-        # (JobRow.claim_epoch, threaded beside attempt from every call
-        # site). Attempt saturates at the smallint ceiling (the claim's
-        # least clamp, _dispatch_sql.py); the epoch does not, so a stale
-        # handler and the live one can never share a fence. NULL never
-        # satisfies the equality, the same cannot-prove-it doctrine the
-        # attempt conjunct applies. See 01.00.18_02_pre_claim_epoch.sql
-        # for the invariant.
-        #
-        # duration_ms is computed in the statement from the same
-        # database-written timestamp pair Python would otherwise receive
-        # and multiply back, but server-side, with exact numeric arithmetic
-        # instead of Python's float path: values can differ from Python's
-        # float computation by 1ms on exactly-whole-millisecond
-        # boundaries (where the float product drifted just below the
-        # integer), and the server-side values are the strictly more
-        # accurate ones.  trunc() keeps the same
-        # truncation-toward-zero Python's int() had (a bare ::int cast
-        # rounds to nearest, a silent off-by-one against every
-        # historically stored value), and NULL operands propagate to
-        # NULL exactly like compute_duration_ms's None return.
-        mark_succeeded=f"""\
+    # ── The get-or-create conflict clauses ─────────────────────────────
+    # One core INSERT per shape below, two conflict clauses. On PG 18 the
+    # only way to learn that a conflict fired is to ask again (DO NOTHING
+    # returns no row), so that clause projects the table's own columns and the
+    # caller reads the holder back. On PG 19 an unlocked ``DO SELECT`` returns
+    # the stored row itself and reports which arm served it, so one statement
+    # and one decode cover both the fresh and the conflicting case.
+    #
+    # The arbiter is the exact partial unique index, predicate included: a
+    # bare column list would not infer the partial index and the statement
+    # would fail to plan.
+    #
+    # NO locking clause ever joins DO SELECT (no FOR UPDATE / FOR SHARE / FOR
+    # KEY SHARE / FOR NO KEY UPDATE): in PostgreSQL 19 any of them raises
+    # ``cardinality_violation`` on an in-batch duplicate, adds a tuple-lock
+    # heap write to a statement whose point is writing nothing, requires
+    # UPDATE privilege, and blocks on running workers' row locks.
+    enqueue_conflict_floor = """\
+ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL
+DO NOTHING
+RETURNING *"""
+    enqueue_conflict_do_select = """\
+ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL
+DO SELECT
+RETURNING (OLD.id IS NOT NULL) AS existed, NEW.*"""
+
+    return _strip_rendered_comments(
+        SqlTemplates(
+            # ── Terminal-write statements ──────────────────────────────
+            # Every mark_* statement below is one self-contained
+            # data-modifying-CTE statement: the fenced jobs UPDATE, the
+            # job_attempts INSERT, and the job_events INSERT are
+            # fused into a single statement where three awaited round trips
+            # inside one transaction would otherwise run
+            # (see _terminal.py's module
+            # docstring for the measured rationale and the preserved
+            # invariants).  The fencing predicate, the clock_timestamp()
+            # time base, the holder-CTE worker_id resolution, the per-arm
+            # outcome_branch arbitration, and the $N parameter positions are
+            # exactly the contracts the three-statement versions had, only
+            # the round trips collapsed.
+            #
+            # All terminal writes use clock_timestamp(), not now(), for
+            # every timestamp computed in the set clause. now() is frozen at
+            # transaction start; clock_timestamp() is the wall-clock time the
+            # statement executes. In the loop-scope transactional path
+            # (mark_succeeded_with_conn, and any future _with_conn variant)
+            # now() would be the actor's start, not completion, the same
+            # bug class as queue-time expiry pinning. Even terminal writes
+            # that currently only run through the pool's own short
+            # transaction (where now() ≈ clock_timestamp()) use
+            # clock_timestamp() for consistency: a future _with_conn variant
+            # would inherit the correct time base without a migration.
+            #
+            # result_expires_at resolution, first non-NULL wins: the stored
+            # (operator-owned) result_ttl applied at completion; then the
+            # caller-supplied fallback ($7, the @actor literal the SQL cannot
+            # see, also applied at completion, so a long-queued job does not
+            # complete already expired); then the enqueue-time value.
+            #
+            # attempt-epoch fencing: every worker-fenced terminal template
+            # carries one conjunct deeper than the worker fence ,
+            # ``attempt = $k`` (here and in mark_failed / mark_cancelled;
+            # ``j.attempt = (SELECT attempt FROM params)`` in the multi-arm
+            # arbiters). The worker fence alone cannot distinguish attempt
+            # N's stale handler from attempt N+1's live one on the same
+            # worker after a stall → sweep reclaim → same-worker redispatch:
+            # the stale handler's write matches (id, running, worker) and
+            # falsely terminalises the redispatched attempt. Fence the
+            # redispatched attempt with an attempt-identity epoch on every
+            # terminal write so a stale attempt's terminal write cannot land
+            # on the row it no longer owns. The epoch is the handler's
+            # dispatch-time job-row attempt snapshot, threaded from every
+            # call site; a mismatched epoch, a stale handler, or a caller
+            # that cannot present one ($k is NULL never satisfies the
+            # equality), makes the UPDATE match no row and the write no-ops
+            # through the same machinery as the worker fence (rowcount 0 →
+            # False / WorkerOwnershipMismatch / "noop", no publish).
+            #
+            # claim-epoch fencing: every fenced template carries one conjunct
+            # deeper still, ``claim_epoch = $m``, the writer's own claim view
+            # (JobRow.claim_epoch, threaded beside attempt from every call
+            # site). Attempt saturates at the smallint ceiling (the claim's
+            # least clamp, _dispatch_sql.py); the epoch does not, so a stale
+            # handler and the live one can never share a fence. NULL never
+            # satisfies the equality, the same cannot-prove-it doctrine the
+            # attempt conjunct applies. See 01.00.18_02_pre_claim_epoch.sql
+            # for the invariant.
+            #
+            # duration_ms is computed in the statement from the same
+            # database-written timestamp pair Python would otherwise receive
+            # and multiply back, but server-side, with exact numeric arithmetic
+            # instead of Python's float path: values can differ from Python's
+            # float computation by 1ms on exactly-whole-millisecond
+            # boundaries (where the float product drifted just below the
+            # integer), and the server-side values are the strictly more
+            # accurate ones.  trunc() keeps the same
+            # truncation-toward-zero Python's int() had (a bare ::int cast
+            # rounds to nearest, a silent off-by-one against every
+            # historically stored value), and NULL operands propagate to
+            # NULL exactly like compute_duration_ms's None return.
+            mark_succeeded=f"""\
 WITH upd AS (
     UPDATE "{s}".jobs
     SET status = 'succeeded',
@@ -406,7 +571,7 @@ WITH upd AS (
 )
 -- the caller reads the attempt (the state-change log's field), nothing else
 SELECT upd.attempt FROM upd""",
-        mark_failed=f"""\
+            mark_failed=f"""\
 WITH upd AS (
     UPDATE "{s}".jobs
     SET status = 'failed',
@@ -451,62 +616,62 @@ WITH upd AS (
     FROM upd
 )
 SELECT * FROM upd""",
-        # mark_retry is a two-CTE single-arbiter statement, structurally
-        # mirroring mark_snoozed / mark_retry_after: the delay ($3::interval,
-        # floored at MIN_DEFERRAL_INTERVAL via the params CTE's GREATEST ,
-        # see mark_snoozed's params comment for the monopolisation hazard
-        # an unfloored requeue arm is: a failure-retry decision must never
-        # requeue below the deferral floor, the same bound the deferral
-        # arms and the in-memory twin's _mark_failed_or_retry apply) is
-        # applied by the SERVER clock (scheduled_at = clock_timestamp() +
-        # effective_delay; the status derives from the effective delay
-        # alone), and the schedule_to_close deadline is arbitrated in the
-        # same statement, clock_timestamp() + effective_delay <=
-        # schedule_to_close retries; past it, the deadline_failed CTE
-        # lands 'failed' with error_class='DeadlineExceeded'.  The caller
-        # never passes a Python-domain timestamp (a skewed caller could
-        # otherwise void the backoff or kill a live job).
-        #
-        # Every arm that hands the job back for another dispatch (this
-        # template's `retried` CTE, and the `snoozed` CTEs of mark_snoozed /
-        # mark_retry_after_consume_*) also RESETS cancel_phase and
-        # cancel_requested_at, byte-for-byte as _sweeps.py's _SWEEP_1_SQL and
-        # heartbeat.py's _ISOLATE_JOB_SQL_TEMPLATE do on their retry arm.
-        # Retries reuse the SAME job row, so a cancel that escalated to
-        # phase 2 in the same instant the actor raised a retryable exception
-        # would otherwise be inherited by the next attempt: the cancel
-        # controller's PG-observation fast-advance sees db_phase=FORCED,
-        # jumps the local phase straight to FORCED without ever calling
-        # task.cancel(), and the attempt becomes uncancellable.  The
-        # TERMINAL arms deliberately keep the cancel columns, they are the
-        # audit trail of why the job ended, and mark_abandoned's
-        # `cancel_phase = 2` guard reads them.
-        #
-        # stated once here; the arm comments below only point back. both arms
-        # carry `cancel_phase = 0` because both reset or overwrite state a
-        # cancel in flight owns - the retried arm resets the cancel columns,
-        # the deadline_failed arm stamps the DeadlineExceeded marker whose
-        # hooks must not fire on a cancel in flight (the three deferral
-        # templates route this exact shape to a deadline_cancelled arm; a retry
-        # has no cancelled row of its own to write). A phase-carrying row
-        # therefore matches no arm: the write no-ops, the caller's
-        # WorkerOwnershipMismatch reads back as the handler's no-op, and the
-        # row stays 'running' carrying its phase for the cancel ladder to
-        # terminalise - the same routing every fenced-out deferral takes. On a
-        # clean row both conjuncts are trivially true and the retry semantics
-        # are unchanged. Two consequences of that no-op routing, stated once: -
-        # Evidence: the fenced-out retryable failure is recorded nowhere on the
-        # row - no job_attempts insert, no error_class stamp - the same gap the
-        # sibling deferral fences' noop carries. While fenced, the failure
-        # evidence lives only in the worker's logs; the cancel ladder's
-        # terminal write is the row's only record of why it ended. - Liveness:
-        # a fenced-out row past its schedule_to_close survives 'running' past
-        # its deadline. Correctness depends on the cancel ladder
-        # (POLL_CANCEL_FLAGS_SQL selects status='running' rows by
-        # locked_by_worker) firing while the worker renews the lease; if the
-        # worker dies first, the crash-reclaim sweep's cancel branch
-        # terminalises the row instead.
-        mark_retry=f"""\
+            # mark_retry is a two-CTE single-arbiter statement, structurally
+            # mirroring mark_snoozed / mark_retry_after: the delay ($3::interval,
+            # floored at MIN_DEFERRAL_INTERVAL via the params CTE's GREATEST ,
+            # see mark_snoozed's params comment for the monopolisation hazard
+            # an unfloored requeue arm is: a failure-retry decision must never
+            # requeue below the deferral floor, the same bound the deferral
+            # arms and the in-memory twin's _mark_failed_or_retry apply) is
+            # applied by the SERVER clock (scheduled_at = clock_timestamp() +
+            # effective_delay; the status derives from the effective delay
+            # alone), and the schedule_to_close deadline is arbitrated in the
+            # same statement, clock_timestamp() + effective_delay <=
+            # schedule_to_close retries; past it, the deadline_failed CTE
+            # lands 'failed' with error_class='DeadlineExceeded'.  The caller
+            # never passes a Python-domain timestamp (a skewed caller could
+            # otherwise void the backoff or kill a live job).
+            #
+            # Every arm that hands the job back for another dispatch (this
+            # template's `retried` CTE, and the `snoozed` CTEs of mark_snoozed /
+            # mark_retry_after_consume_*) also RESETS cancel_phase and
+            # cancel_requested_at, byte-for-byte as _sweeps.py's _SWEEP_1_SQL and
+            # heartbeat.py's _ISOLATE_JOBS_SQL_TEMPLATE do on their retry arm.
+            # Retries reuse the SAME job row, so a cancel that escalated to
+            # phase 2 in the same instant the actor raised a retryable exception
+            # would otherwise be inherited by the next attempt: the cancel
+            # controller's PG-observation fast-advance sees db_phase=FORCED,
+            # jumps the local phase straight to FORCED without ever calling
+            # task.cancel(), and the attempt becomes uncancellable.  The
+            # TERMINAL arms deliberately keep the cancel columns, they are the
+            # audit trail of why the job ended, and mark_abandoned's
+            # `cancel_phase = 2` guard reads them.
+            #
+            # stated once here; the arm comments below only point back. both arms
+            # carry `cancel_phase = 0` because both reset or overwrite state a
+            # cancel in flight owns - the retried arm resets the cancel columns,
+            # the deadline_failed arm stamps the DeadlineExceeded marker whose
+            # hooks must not fire on a cancel in flight (the three deferral
+            # templates route this exact shape to a deadline_cancelled arm; a retry
+            # has no cancelled row of its own to write). A phase-carrying row
+            # therefore matches no arm: the write no-ops, the caller's
+            # WorkerOwnershipMismatch reads back as the handler's no-op, and the
+            # row stays 'running' carrying its phase for the cancel ladder to
+            # terminalise - the same routing every fenced-out deferral takes. On a
+            # clean row both conjuncts are trivially true and the retry semantics
+            # are unchanged. Two consequences of that no-op routing, stated once: -
+            # Evidence: the fenced-out retryable failure is recorded nowhere on the
+            # row - no job_attempts insert, no error_class stamp - the same gap the
+            # sibling deferral fences' noop carries. While fenced, the failure
+            # evidence lives only in the worker's logs; the cancel ladder's
+            # terminal write is the row's only record of why it ended. - Liveness:
+            # a fenced-out row past its schedule_to_close survives 'running' past
+            # its deadline. Correctness depends on the cancel ladder
+            # (POLL_CANCEL_FLAGS_SQL selects status='running' rows by
+            # locked_by_worker) firing while the worker renews the lease; if the
+            # worker dies first, the crash-reclaim sweep's cancel branch
+            # terminalises the row instead.
+            mark_retry=f"""\
 WITH params AS (
     SELECT $1::uuid AS job_id,
            $2::uuid AS worker_id,
@@ -520,18 +685,6 @@ WITH params AS (
            GREATEST($3::interval, {MIN_DEFERRAL_INTERVAL_SQL}) AS effective_delay,
            $9::int AS attempt,
            $10::bigint AS claim_epoch
-),
--- The claim-time due time, read BEFORE the retried arm overwrites
--- scheduled_at. Every part of one statement shares one snapshot, so this
--- read sees the pre-statement scheduled_at (the value the claim took the
--- row against) even though the retried arm's RETURNING exposes the NEW
--- reschedule. A fenced-out write matches no row here either way: the
--- attempt insert joins `retried`, so a fence failure leaves no attempt
--- row and no due_at (see 01.00.20_04_pre_attempt_due_at.sql).
-claimed_due AS (
-    SELECT j.id, j.scheduled_at AS due_at
-    FROM "{s}".jobs j
-    WHERE j.id = (SELECT job_id FROM params)
 ),
 retried AS (
     UPDATE "{s}".jobs j
@@ -561,7 +714,13 @@ retried AS (
       AND j.cancel_phase = 0
       AND (j.schedule_to_close IS NULL
            OR clock_timestamp() + (SELECT effective_delay FROM params) <= j.schedule_to_close)
-    RETURNING j.*, 'retried'::text AS outcome_branch, clock_timestamp() AS now_ts
+    -- OLD is the row as the locked UPDATE found it, so OLD.scheduled_at
+    -- is the claim-time due time (the value the claim took the row
+    -- against) while ``j.*`` above exposes the NEW reschedule. A pre-read
+    -- CTE sees only the statement's snapshot, which a concurrent writer
+    -- committing against the same row leaves stale under READ COMMITTED.
+    RETURNING j.*, 'retried'::text AS outcome_branch, clock_timestamp() AS now_ts,
+              OLD.scheduled_at AS due_at
 ),
 deadline_failed AS (
     UPDATE "{s}".jobs j
@@ -586,7 +745,11 @@ deadline_failed AS (
       AND j.schedule_to_close IS NOT NULL
       AND clock_timestamp() + (SELECT effective_delay FROM params) > j.schedule_to_close
       AND NOT EXISTS (SELECT 1 FROM retried)
-    RETURNING j.*, 'deadline_failed'::text AS outcome_branch, clock_timestamp() AS now_ts
+    -- This arm does not reschedule, so OLD.scheduled_at is also the NEW
+    -- value; it is projected anyway to keep the two arms' column lists
+    -- identical for the UNION at the tail.
+    RETURNING j.*, 'deadline_failed'::text AS outcome_branch, clock_timestamp() AS now_ts,
+              OLD.scheduled_at AS due_at
 ),
 holder AS (
     SELECT id FROM "{s}".workers WHERE id = $2 FOR KEY SHARE
@@ -602,12 +765,13 @@ retried_att AS (
            -- Python that read rec["now_ts"] off the same RETURNING.
            trunc(EXTRACT(EPOCH FROM (r.now_ts - r.started_at)) * 1000)::int,
            (SELECT id FROM holder), '{{}}'::jsonb,
-           -- The claim-time due time from the pre-reschedule read (see
-           -- the claimed_due CTE): this arm reschedules, so r.scheduled_at
-           -- is already the NEXT attempt's due time and must not be read.
-           c.due_at
+           -- The claim-time due time (the retried arm's OLD.scheduled_at):
+           -- this arm reschedules, so r.scheduled_at is already the NEXT
+           -- attempt's due time and must not be read. A fenced-out write
+           -- matches no row in `retried`, so it writes no attempt row and
+           -- no due_at either.
+           r.due_at
     FROM retried r
-    JOIN claimed_due c ON c.id = r.id
     -- A claim-clamped attempt number repeats at the smallint ceiling:
     -- keep the first record, never roll the transition back (see the
     -- mark_succeeded insert's comment).
@@ -650,32 +814,32 @@ deadline_evt AS (
     FROM deadline_failed d
 )
 SELECT * FROM retried UNION ALL SELECT * FROM deadline_failed""",
-        # Every terminal cancel path records its origin the way every
-        # terminal failure path records its reason: error_class on the
-        # row, on the attempt, and in the state_change detail. Three
-        # cancelled rows read side by side then say which actor yielded,
-        # which had to be taken away, which never ran, and which the
-        # worker's runtime cancelled on its own. mark_cancelled splits
-        # its marker on the row's evidence: an actor that stopped while
-        # still only asked (phase 1, a request on the row) stopped
-        # cooperatively; one that had to be interrupted at phase 2 was
-        # forced; and a row carrying neither evidence (phase 0, no
-        # request) was cancelled by the worker's runtime itself, a
-        # sibling crash or an actor self cancel: stamping it
-        # cooperatively would forge an operator request that never
-        # existed. mark_abandoned and cancel_pending_scheduled stamp
-        # their own origins. The set clause owns the choice; the attempt
-        # row and event detail read it back off upd so the three writes
-        # can never disagree. The phase-0/no-request arm is reachable
-        # from two writers, neither of which stamps a request: the
-        # consumer's CancelledError handler for a cancellation no
-        # controller stamped, and the stub consumer loop's terminal
-        # write (worker/run.py's _stub_terminal_write, which cancels
-        # without a request by construction). Every request-carrying
-        # writer (cancel_running) stamps cancel_requested_at and phase 1
-        # together, so ``cancel_requested_at is not NULL`` is exactly the
-        # operator-request evidence.
-        mark_cancelled=f"""\
+            # Every terminal cancel path records its origin the way every
+            # terminal failure path records its reason: error_class on the
+            # row, on the attempt, and in the state_change detail. Three
+            # cancelled rows read side by side then say which actor yielded,
+            # which had to be taken away, which never ran, and which the
+            # worker's runtime cancelled on its own. mark_cancelled splits
+            # its marker on the row's evidence: an actor that stopped while
+            # still only asked (phase 1, a request on the row) stopped
+            # cooperatively; one that had to be interrupted at phase 2 was
+            # forced; and a row carrying neither evidence (phase 0, no
+            # request) was cancelled by the worker's runtime itself, a
+            # sibling crash or an actor self cancel: stamping it
+            # cooperatively would forge an operator request that never
+            # existed. mark_abandoned and cancel_pending_scheduled stamp
+            # their own origins. The set clause owns the choice; the attempt
+            # row and event detail read it back off upd so the three writes
+            # can never disagree. The phase-0/no-request arm is reachable
+            # from two writers, neither of which stamps a request: the
+            # consumer's CancelledError handler for a cancellation no
+            # controller stamped, and the stub consumer loop's terminal
+            # write (worker/run.py's _stub_terminal_write, which cancels
+            # without a request by construction). Every request-carrying
+            # writer (cancel_running) stamps cancel_requested_at and phase 1
+            # together, so ``cancel_requested_at is not NULL`` is exactly the
+            # operator-request evidence.
+            mark_cancelled=f"""\
 WITH upd AS (
     UPDATE "{s}".jobs
     SET status = 'cancelled',
@@ -721,7 +885,7 @@ WITH upd AS (
 )
 -- the caller reads the attempt (the state-change log's field), nothing else
 SELECT upd.attempt FROM upd""",
-        mark_abandoned=f"""\
+            mark_abandoned=f"""\
 WITH upd AS (
     UPDATE "{s}".jobs
     SET status = 'abandoned',
@@ -799,86 +963,86 @@ WITH upd AS (
 )
 -- the caller reads the attempt, the holder, the lease and the actor
 SELECT upd.attempt, upd.locked_by_worker, upd.lock_expires_at, upd.actor FROM upd""",
-        # A non-consuming deferral never spends retry budget, and the
-        # ceiling is never a counter, no arm here raises max_attempts.
-        # Every deferral shape refunds the claim's attempt increment:
-        # attempt - 1, floored at 0.  Dispatch stamped attempt = attempt
-        # + 1 when it claimed the row; no actor ran, so the increment is
-        # returned and the gap `max_attempts - attempt` is exactly what
-        # it was before the claim.  A job can therefore defer
-        # indefinitely: attempt oscillates between N and N+1 and never
-        # walks toward the smallint ceiling.  The ceiling itself is
-        # immutable here, a deferral restores the attempt it borrowed
-        # rather than widening `max_attempts`, so the budget an operator
-        # configured is the budget the job gets, and only an explicit
-        # admin retry raises the ceiling.
-        #
-        # This covers the admission denials ($7 = 'reservation_denied' /
-        # 'rate_limit_denied') exactly as it covers the actor-requested
-        # deferral ($7 = 'snoozed').  A denial carries the semantics of
-        # an HTTP 429 with Retry-After: it reports that the fleet had no
-        # slot, which is a statement about capacity and never about the
-        # work.  So it may neither spend the budget nor decide the
-        # outcome.  Charging it would make how many real retries a job
-        # gets depend on how saturated a bucket happened to be while the
-        # job waited, a load-dependent, unreproducible retry policy ,
-        # and would let a queue or rate-limit misconfiguration terminate
-        # work that never ran.  A denied job reschedules until capacity
-        # frees; its only terminal exit is its own schedule_to_close,
-        # reached through the ordinary deadline arm below.  Unbounded
-        # rescheduling stays affordable precisely because a deferral
-        # mints no per-occurrence rows: contention is carried by the
-        # aggregated counters on the row (snooze_count /
-        # rate_limit_blocked_count, keyed by $7) and by otel, so
-        # sustained saturation costs one counter bump per cycle instead
-        # of a table's worth of history (measured under an earlier
-        # per-denial shape: one job denied 1,014 times, 6.5M job_events
-        # rows).
-        #
-        # Two arms, exhaustive and mutually exclusive over every fenced
-        # row:
-        #   snoozed        , the reschedule point still fits inside
-        #                     schedule_to_close, or there is none;
-        #   deadline_failed, the reschedule point passes
-        #                     schedule_to_close.
-        # denial_reason never branches this statement: 'capacity' (the
-        # store answered "full") and 'unavailable' (the store could not
-        # answer) are both admission backpressure about a job whose actor
-        # never ran, and take the identical non-consuming shape. It rides
-        # the $9 bind only so the deadline arm's terminal event can name
-        # which starvation ended a perpetually-denied job (the params CTE
-        # comment); a non-denial deferral's event detail is unchanged.
-        #
-        # The refund revisits attempt numbers, which is collision-safe:
-        # a non-terminal snooze/denial writes no job_attempts/job_events
-        # rows, it is admission control, not an execution, so no writer
-        # ever lands on a revisited pk (job_id, attempt).  The deadline
-        # arm writes its rows uniformly with every other terminal
-        # transition, at the attempt number dispatch stamped and no
-        # refund has returned.  There is deliberately no budget arm: the
-        # retry ceiling has exactly one enforcement point, a real
-        # execution's terminal write, because only an execution spends
-        # budget; admission control never does.
-        #
-        # job_attempts pk hazard for the deadline arm: it inserts at
-        # (job_id, attempt) without dispatch having advanced attempt, so
-        # the insert is safe only if no row at that key can already
-        # exist.  The fence (status='running' and locked_by_worker=$2 and
-        # attempt=$8) guarantees the job has been running-owned by this
-        # worker at this attempt epoch since dispatch stamped attempt=N.
-        # Every writer at (job, N) ends that running window first: the
-        # terminal mark_* writes transition the row out of 'running', and
-        # sweep-1's reclaim, the only writer that acts on a running row
-        # this worker no longer owns, either terminalises or hands the
-        # job back, whose row at N is followed by a dispatch increment to
-        # N+1 before any snooze caller can run again.  Two statements
-        # racing on the same running row serialise on the row lock and
-        # the loser's fence re-check finds status no longer 'running', so
-        # exactly one writer per (job, N) can ever commit.  The one
-        # cross-epoch revisitor is gone: retry_job keeps attempt
-        # monotonic (it raises the max_attempts ceiling instead of
-        # resetting the counter, see the retry_job template's comment).
-        mark_snoozed=f"""\
+            # A non-consuming deferral never spends retry budget, and the
+            # ceiling is never a counter, no arm here raises max_attempts.
+            # Every deferral shape refunds the claim's attempt increment:
+            # attempt - 1, floored at 0.  Dispatch stamped attempt = attempt
+            # + 1 when it claimed the row; no actor ran, so the increment is
+            # returned and the gap `max_attempts - attempt` is exactly what
+            # it was before the claim.  A job can therefore defer
+            # indefinitely: attempt oscillates between N and N+1 and never
+            # walks toward the smallint ceiling.  The ceiling itself is
+            # immutable here, a deferral restores the attempt it borrowed
+            # rather than widening `max_attempts`, so the budget an operator
+            # configured is the budget the job gets, and only an explicit
+            # admin retry raises the ceiling.
+            #
+            # This covers the admission denials ($7 = 'reservation_denied' /
+            # 'rate_limit_denied') exactly as it covers the actor-requested
+            # deferral ($7 = 'snoozed').  A denial carries the semantics of
+            # an HTTP 429 with Retry-After: it reports that the fleet had no
+            # slot, which is a statement about capacity and never about the
+            # work.  So it may neither spend the budget nor decide the
+            # outcome.  Charging it would make how many real retries a job
+            # gets depend on how saturated a bucket happened to be while the
+            # job waited, a load-dependent, unreproducible retry policy ,
+            # and would let a queue or rate-limit misconfiguration terminate
+            # work that never ran.  A denied job reschedules until capacity
+            # frees; its only terminal exit is its own schedule_to_close,
+            # reached through the ordinary deadline arm below.  Unbounded
+            # rescheduling stays affordable precisely because a deferral
+            # mints no per-occurrence rows: contention is carried by the
+            # aggregated counters on the row (snooze_count /
+            # rate_limit_blocked_count, keyed by $7) and by otel, so
+            # sustained saturation costs one counter bump per cycle instead
+            # of a table's worth of history (measured under an earlier
+            # per-denial shape: one job denied 1,014 times, 6.5M job_events
+            # rows).
+            #
+            # Two arms, exhaustive and mutually exclusive over every fenced
+            # row:
+            #   snoozed        , the reschedule point still fits inside
+            #                     schedule_to_close, or there is none;
+            #   deadline_failed, the reschedule point passes
+            #                     schedule_to_close.
+            # denial_reason never branches this statement: 'capacity' (the
+            # store answered "full") and 'unavailable' (the store could not
+            # answer) are both admission backpressure about a job whose actor
+            # never ran, and take the identical non-consuming shape. It rides
+            # the $9 bind only so the deadline arm's terminal event can name
+            # which starvation ended a perpetually-denied job (the params CTE
+            # comment); a non-denial deferral's event detail is unchanged.
+            #
+            # The refund revisits attempt numbers, which is collision-safe:
+            # a non-terminal snooze/denial writes no job_attempts/job_events
+            # rows, it is admission control, not an execution, so no writer
+            # ever lands on a revisited pk (job_id, attempt).  The deadline
+            # arm writes its rows uniformly with every other terminal
+            # transition, at the attempt number dispatch stamped and no
+            # refund has returned.  There is deliberately no budget arm: the
+            # retry ceiling has exactly one enforcement point, a real
+            # execution's terminal write, because only an execution spends
+            # budget; admission control never does.
+            #
+            # job_attempts pk hazard for the deadline arm: it inserts at
+            # (job_id, attempt) without dispatch having advanced attempt, so
+            # the insert is safe only if no row at that key can already
+            # exist.  The fence (status='running' and locked_by_worker=$2 and
+            # attempt=$8) guarantees the job has been running-owned by this
+            # worker at this attempt epoch since dispatch stamped attempt=N.
+            # Every writer at (job, N) ends that running window first: the
+            # terminal mark_* writes transition the row out of 'running', and
+            # sweep-1's reclaim, the only writer that acts on a running row
+            # this worker no longer owns, either terminalises or hands the
+            # job back, whose row at N is followed by a dispatch increment to
+            # N+1 before any snooze caller can run again.  Two statements
+            # racing on the same running row serialise on the row lock and
+            # the loser's fence re-check finds status no longer 'running', so
+            # exactly one writer per (job, N) can ever commit.  The one
+            # cross-epoch revisitor is gone: retry_job keeps attempt
+            # monotonic (it raises the max_attempts ceiling instead of
+            # resetting the counter, see the retry_job template's comment).
+            mark_snoozed=f"""\
 WITH params AS (
     SELECT $1::uuid AS job_id,
            $2::uuid AS worker_id,
@@ -1114,7 +1278,7 @@ deadline_evt AS (
 SELECT * FROM snoozed
 UNION ALL SELECT * FROM deadline_cancelled
  UNION ALL SELECT * FROM deadline_failed""",
-        mark_retry_after_consume_true=f"""\
+            mark_retry_after_consume_true=f"""\
 WITH params AS (
     SELECT $1::uuid AS job_id,
            $2::uuid AS worker_id,
@@ -1123,18 +1287,6 @@ WITH params AS (
            $5::jsonb AS progress_state,
            $6::int AS attempt,
            $7::bigint AS claim_epoch
-),
--- The claim-time due time, read BEFORE the snoozed arm overwrites
--- scheduled_at. Every part of one statement shares one snapshot, so this
--- read sees the pre-statement scheduled_at (the value the claim took the
--- row against) even though the snoozed arm's RETURNING exposes the NEW
--- reschedule. A fenced-out write matches no row here either way: the
--- attempt insert joins `snoozed`, so a fence failure leaves no attempt
--- row and no due_at (see 01.00.20_04_pre_attempt_due_at.sql).
-claimed_due AS (
-    SELECT j.id, j.scheduled_at AS due_at
-    FROM "{s}".jobs j
-    WHERE j.id = (SELECT job_id FROM params)
 ),
         snoozed AS (
     UPDATE "{s}".jobs j
@@ -1165,7 +1317,13 @@ claimed_due AS (
            OR clock_timestamp() + (SELECT delay FROM params) <= j.schedule_to_close)
       AND (j.retry_kind = 'indefinite'
            OR j.attempt < j.max_attempts)
-    RETURNING j.*, j.attempt AS running_attempt, 'snoozed'::text AS outcome_branch, clock_timestamp() AS now_ts
+    -- OLD is the row as the locked UPDATE found it, so OLD.scheduled_at
+    -- is the claim-time due time (the value the claim took the row
+    -- against) while ``j.*`` above exposes the NEW reschedule. A pre-read
+    -- CTE sees only the statement's snapshot, which a concurrent writer
+    -- committing against the same row leaves stale under READ COMMITTED.
+    RETURNING j.*, j.attempt AS running_attempt, 'snoozed'::text AS outcome_branch, clock_timestamp() AS now_ts,
+              OLD.scheduled_at AS due_at
 ),
 deadline_cancelled AS (
     -- Operator intent outranks the deadline AND the budget, the same
@@ -1200,7 +1358,11 @@ deadline_cancelled AS (
       AND j.schedule_to_close IS NOT NULL
       AND clock_timestamp() + (SELECT delay FROM params) > j.schedule_to_close
       AND NOT EXISTS (SELECT 1 FROM snoozed)
-    RETURNING j.*, j.attempt AS running_attempt, 'cancelled'::text AS outcome_branch, clock_timestamp() AS now_ts
+    -- This arm does not reschedule, so OLD.scheduled_at is also the NEW
+    -- value; it is projected anyway to keep every arm's column list
+    -- identical for the UNION at the tail.
+    RETURNING j.*, j.attempt AS running_attempt, 'cancelled'::text AS outcome_branch, clock_timestamp() AS now_ts,
+              OLD.scheduled_at AS due_at
 ),
 max_attempts_failed AS (
     UPDATE "{s}".jobs j
@@ -1230,7 +1392,9 @@ max_attempts_failed AS (
       AND (j.schedule_to_close IS NULL
            OR clock_timestamp() + (SELECT delay FROM params) <= j.schedule_to_close)
       AND NOT EXISTS (SELECT 1 FROM snoozed)
-    RETURNING j.*, j.attempt AS running_attempt, 'max_attempts_failed'::text AS outcome_branch, clock_timestamp() AS now_ts
+    -- This arm does not reschedule; see the cancelled arm's projection note.
+    RETURNING j.*, j.attempt AS running_attempt, 'max_attempts_failed'::text AS outcome_branch, clock_timestamp() AS now_ts,
+              OLD.scheduled_at AS due_at
 ),
 deadline_failed AS (
     UPDATE "{s}".jobs j
@@ -1255,7 +1419,9 @@ deadline_failed AS (
       AND NOT EXISTS (SELECT 1 FROM deadline_cancelled)
       AND NOT EXISTS (SELECT 1 FROM snoozed)
       AND NOT EXISTS (SELECT 1 FROM max_attempts_failed)
-    RETURNING j.*, j.attempt AS running_attempt, 'deadline_failed'::text AS outcome_branch, clock_timestamp() AS now_ts
+    -- This arm does not reschedule; see the cancelled arm's projection note.
+    RETURNING j.*, j.attempt AS running_attempt, 'deadline_failed'::text AS outcome_branch, clock_timestamp() AS now_ts,
+              OLD.scheduled_at AS due_at
 ),
 holder AS (
     SELECT id FROM "{s}".workers WHERE id = $2 FOR KEY SHARE
@@ -1298,12 +1464,12 @@ snoozed_att AS (
            'RetryAfter', NULL, NULL,
            trunc(EXTRACT(EPOCH FROM (sn.now_ts - sn.started_at)) * 1000)::int,
            (SELECT id FROM holder), '{{}}'::jsonb,
-           -- The claim-time due time from the pre-reschedule read (the
-           -- claimed_due CTE above): this arm reschedules, so
-           -- sn.scheduled_at is already the NEXT attempt's due time.
-           c.due_at
+           -- The claim-time due time (the snoozed arm's OLD.scheduled_at):
+           -- this arm reschedules, so sn.scheduled_at is already the NEXT
+           -- attempt's due time. A fenced-out write matches no row in
+           -- `snoozed`, so it writes no attempt row and no due_at either.
+           sn.due_at
     FROM snoozed sn
-    JOIN claimed_due c ON c.id = sn.id
     -- A claim-clamped attempt number repeats at the smallint ceiling:
     -- keep the first record, never roll the transition back (see the
     -- mark_succeeded insert's comment).
@@ -1373,17 +1539,17 @@ SELECT * FROM snoozed
 UNION ALL SELECT * FROM deadline_cancelled
  UNION ALL SELECT * FROM max_attempts_failed
  UNION ALL SELECT * FROM deadline_failed""",
-        # The RetryAfter(consume_budget=False) arm is an actor-requested
-        # deferral, a server Retry-After honoured without spending
-        # budget, so it carries the mark_snoozed 'snoozed' contract in
-        # full: the claim's attempt increment is refunded (attempt - 1,
-        # floored at 0), the ceiling is never touched, the deferral is
-        # unbounded (downstream may be unready for hours; attempt
-        # oscillates and never walks the smallint column), and the only
-        # terminal exit is the schedule_to_close deadline.  See the
-        # mark_snoozed comment for the corpus convention.  The outcome
-        # here is always a plain snooze, so only snooze_count increments.
-        mark_retry_after_consume_false=f"""\
+            # The RetryAfter(consume_budget=False) arm is an actor-requested
+            # deferral, a server Retry-After honoured without spending
+            # budget, so it carries the mark_snoozed 'snoozed' contract in
+            # full: the claim's attempt increment is refunded (attempt - 1,
+            # floored at 0), the ceiling is never touched, the deferral is
+            # unbounded (downstream may be unready for hours; attempt
+            # oscillates and never walks the smallint column), and the only
+            # terminal exit is the schedule_to_close deadline.  See the
+            # mark_snoozed comment for the corpus convention.  The outcome
+            # here is always a plain snooze, so only snooze_count increments.
+            mark_retry_after_consume_false=f"""\
 WITH params AS (
     SELECT $1::uuid AS job_id,
            $2::uuid AS worker_id,
@@ -1548,58 +1714,58 @@ deadline_evt AS (
 SELECT * FROM snoozed
 UNION ALL SELECT * FROM deadline_cancelled
  UNION ALL SELECT * FROM deadline_failed""",
-        # mark_interrupted releases a running attempt the worker cannot
-        # finish because the process is going away (graceful shutdown past
-        # its graces). It is the non-terminal release of a *started*
-        # attempt: the claim's increment is not refunded (an interruption
-        # charges the attempt it ran; refunding it would re-create the
-        # exact epoch the interrupted handler still holds, and its later
-        # terminal write would land on the re-dispatched attempt; see the
-        # ATTEMPT_REFUND_SQL module header), no job_attempts row is
-        # written (an interruption is not an execution outcome; the same
-        # reasoning as the snooze/denial arms above), one job_events
-        # state_change with reason 'interrupted' records the transition,
-        # and interrupt_count bumps on the row (the same row-counter
-        # doctrine as snooze_count / rate_limit_blocked_count, 01.00.08_01).
-        # The release is a soft stop: the stop is recognised by the
-        # context's cancellation cause rather than by the error type, and
-        # the interrupted row lands back 'available' with reason
-        # 'interrupted' at the attempt it already spent.
-        #
-        # Two arms, exhaustive over every fenced row:
-        #   released       , the release itself. hold > 0 parks the row
-        #                     'scheduled' until the releasing process is
-        #                     provably gone (a row released while its
-        #                     coroutine may still be alive in this process
-        #                     must not be claimable elsewhere until then);
-        #                     hold = 0 lands 'pending' at the head of the
-        #                     order, the row is genuinely free and the
-        #                     actor is gone, so the non-consuming deferral
-        #                     floor applies only to a real hold, never to
-        #                     the zero case (an interrupted job is
-        #                     claimable immediately).
-        #   deadline_failed, the hold would push the row past its
-        #                     schedule_to_close: the job fails on the
-        #                     deadline like every deferral arm's deadline
-        #                     exit, never parked past it into a state
-        #                     nothing terminalises.
-        #
-        # The fence carries `cancel_phase = 0` beside the ownership and
-        # attempt-epoch conjuncts: an operator cancel in flight wins over
-        # the infrastructure interruption (the call returns no row and the
-        # caller routes to the cancel ladder). A row carrying
-        # cancel_attempted_at terminalises as 'cancelled', never
-        # 'available'; the fence is what keeps the infrastructure release
-        # from laundering the operator's request. The cancel columns are reset on
-        # release exactly as mark_retry's arm does (the next attempt must
-        # not inherit a phase); the fence guarantees they were already 0,
-        # so an operator's audit columns are never wiped.
-        #
-        # progress_seq is greatest-merged, not assigned: the release can
-        # race the still-running actor's last flush, and a caller without
-        # the coalesced buffer (the shutdown orchestrator passes 0) must
-        # never regress the row's progress epoch.
-        mark_interrupted=f"""\
+            # mark_interrupted releases a running attempt the worker cannot
+            # finish because the process is going away (graceful shutdown past
+            # its graces). It is the non-terminal release of a *started*
+            # attempt: the claim's increment is not refunded (an interruption
+            # charges the attempt it ran; refunding it would re-create the
+            # exact epoch the interrupted handler still holds, and its later
+            # terminal write would land on the re-dispatched attempt; see the
+            # ATTEMPT_REFUND_SQL module header), no job_attempts row is
+            # written (an interruption is not an execution outcome; the same
+            # reasoning as the snooze/denial arms above), one job_events
+            # state_change with reason 'interrupted' records the transition,
+            # and interrupt_count bumps on the row (the same row-counter
+            # doctrine as snooze_count / rate_limit_blocked_count, 01.00.08_01).
+            # The release is a soft stop: the stop is recognised by the
+            # context's cancellation cause rather than by the error type, and
+            # the interrupted row lands back 'available' with reason
+            # 'interrupted' at the attempt it already spent.
+            #
+            # Two arms, exhaustive over every fenced row:
+            #   released       , the release itself. hold > 0 parks the row
+            #                     'scheduled' until the releasing process is
+            #                     provably gone (a row released while its
+            #                     coroutine may still be alive in this process
+            #                     must not be claimable elsewhere until then);
+            #                     hold = 0 lands 'pending' at the head of the
+            #                     order, the row is genuinely free and the
+            #                     actor is gone, so the non-consuming deferral
+            #                     floor applies only to a real hold, never to
+            #                     the zero case (an interrupted job is
+            #                     claimable immediately).
+            #   deadline_failed, the hold would push the row past its
+            #                     schedule_to_close: the job fails on the
+            #                     deadline like every deferral arm's deadline
+            #                     exit, never parked past it into a state
+            #                     nothing terminalises.
+            #
+            # The fence carries `cancel_phase = 0` beside the ownership and
+            # attempt-epoch conjuncts: an operator cancel in flight wins over
+            # the infrastructure interruption (the call returns no row and the
+            # caller routes to the cancel ladder). A row carrying
+            # cancel_attempted_at terminalises as 'cancelled', never
+            # 'available'; the fence is what keeps the infrastructure release
+            # from laundering the operator's request. The cancel columns are reset on
+            # release exactly as mark_retry's arm does (the next attempt must
+            # not inherit a phase); the fence guarantees they were already 0,
+            # so an operator's audit columns are never wiped.
+            #
+            # progress_seq is greatest-merged, not assigned: the release can
+            # race the still-running actor's last flush, and a caller without
+            # the coalesced buffer (the shutdown orchestrator passes 0) must
+            # never regress the row's progress epoch.
+            mark_interrupted=f"""\
 WITH params AS (
     SELECT $1::uuid AS job_id,
            $2::uuid AS worker_id,
@@ -1710,11 +1876,12 @@ deadline_evt AS (
 )
 SELECT * FROM released
 UNION ALL SELECT * FROM deadline_failed""",
-        # ── Shared INSERT templates ────────────────────────────────
-        # Same holder-CTE idiom as INSERT_ATTEMPT_SQL (see _sql.py for the
-        # rationale): resolve worker_id against workers under for key share
-        # so a deleted worker records NULL instead of FK-violating.
-        insert_attempt_explicit=f"""\
+            # ── Shared INSERT templates ────────────────────────────────
+            # Same holder-CTE idiom as the reclaim attempt batch (see _sql.py's
+            # job_attempts holder-CTE comment for the rationale): resolve worker_id
+            # against workers under for key share so a deleted worker records NULL
+            # instead of FK-violating.
+            insert_attempt_explicit=f"""\
 WITH holder AS (
     SELECT id FROM "{s}".workers WHERE id = $10 FOR KEY SHARE
 )
@@ -1727,15 +1894,12 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
 -- the first record, never raise a PK collision (see the mark_succeeded
 -- insert's comment).
 ON CONFLICT (job_id, attempt) DO NOTHING""",
-        insert_event=INSERT_EVENT_SQL.format(schema=s),
-        # ── Owner check ────────────────────────────────────────────
-        select_owner=f"""\
+            insert_event=INSERT_EVENT_SQL.format(schema=s),
+            # ── Owner check ────────────────────────────────────────────
+            select_owner=f"""\
 SELECT locked_by_worker FROM "{s}".jobs WHERE id = $1""",
-        # ── Cancel-path UPDATE statements ──────────────────────────
-        cancel_pending_scheduled=f"""\
-WITH prev AS (
-    SELECT status AS prev_status FROM "{s}".jobs WHERE id = $1 FOR UPDATE
-)
+            # ── Cancel-path UPDATE statements ──────────────────────────
+            cancel_pending_scheduled=f"""\
 UPDATE "{s}".jobs
 -- The cancel-origin marker goes on the ROW only: the pending→cancelled
 -- state_change event detail keeps its {{from_state, to_state}} shape ,
@@ -1748,73 +1912,17 @@ SET status = 'cancelled', finished_at = clock_timestamp(),
     -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
     metadata = metadata - 'wf_emit_reservation',
     error_class = '{CANCEL_ORIGIN_PENDING}'
-FROM prev
 WHERE "{s}".jobs.id = $1 AND "{s}".jobs.status IN ('pending', 'scheduled')
   AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
-RETURNING prev.prev_status""",
-        cancel_running=f"""\
--- Same ownership partition as `cancel_pending_scheduled`: a running
--- workflow node is settled by `write_cancel_request`'s typed refusal and
--- the run's own cancel door, never by this generic stamp.
+RETURNING OLD.status AS prev_status""",
+            cancel_running=f"""\
 UPDATE "{s}".jobs
 SET cancel_requested_at = clock_timestamp(), cancel_phase = 1
 WHERE id = $1 AND status = 'running' AND cancel_phase = 0
   AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
 RETURNING locked_by_worker""",
-        # write_cancel_request's single arbiter statement, fused for the
-        # same reason every mark_* here is one statement. Its two-statement
-        # predecessor — probe pending/scheduled, then arm the running
-        # stamp — held no row lock between the probe and the second
-        # UPDATE, so a consumer re-queue (a deferral arm's snoozed CTE, a
-        # failure retry's retried CTE) committing in that window escaped
-        # both arms: the probe read 'running' and matched nothing, the
-        # running arm re-read 'scheduled' under read committed and matched
-        # nothing, and write_cancel_request returned False on a job the
-        # operator had asked to cancel — no phase on the row, no
-        # cancel_request event, nothing for the cancel ladder to see. The
-        # operator's request vanished, the mirror image of the launder the
-        # deferral fences close (there the same id is reported twice; here
-        # it is reported never). The in-memory twin is a single-pass check
-        # with no await between the arms and never had the window.
-        #
-        # The fusion closes it the way the terminal writes close theirs:
-        # ONE statement, the row locked by the prev CTE's FOR UPDATE from
-        # probe through UPDATE, the arm chosen by case on the locked
-        # observation. A re-queue either commits entirely before the probe
-        # (the pending/scheduled arm sees it and terminalises with the
-        # CancelledBeforeStart origin) or blocks on the lock and commits
-        # entirely after the stamp (the row carries phase 1; the deferral
-        # fence routes it to noop). No third ordering exists.
-        #
-        # Arms and their exact legacy shapes:
-        # - pending/scheduled: terminalise 'cancelled', finished_at stamped,
-        #   the cancel-origin marker on the row only (the state_change
-        #   detail keeps its {from_state, to_state} shape, the
-        #   differential corpus pins it), then one cancel_request event;
-        # - running at phase 0: stamp cancel_requested_at + phase 1, one
-        #   cancel_request event; the NOTIFY still fires from Python, off
-        #   the RETURNING holder (pg_notify lives in the caller's
-        #   transaction there, unchanged);
-        # - terminal rows, abandoned rows, and rows already carrying a
-        #   phase match nothing: the False contract is unchanged, and a
-        #   False now means only "there was nothing left to cancel".
-        # - workflow graph nodes and `__flow__` roots match nothing either:
-        #   those rows belong to the workflow cancel door, which settles them
-        #   against their ledger. `write_cancel_request` turns the unmatched
-        #   observation into a typed refusal (see its docstring) rather than
-        #   the False a no-op vanilla row returns.
-        cancel_request=f"""\
+            cancel_request=f"""\
 WITH prev AS (
-    -- One reading of the target row, locked from probe through UPDATE.
-    -- The ownership partition is decided here, in the single-relation
-    -- subquery: `upd` cannot splice the exclusion fragment itself because
-    -- `prev` also exposes `step_key`, and the outer statement carries two
-    -- relations. Deciding it inside `prev` keeps the answer atomic with the
-    -- row lock (no second round trip, no TOCTOU between a check and the
-    -- write) and keeps every outer reference unambiguous. The projection
-    -- also carries what the refusal needs to be actionable: which step this
-    -- is, and which run owns it (a `__flow__` root owns itself, so the
-    -- root's own id is the run when metadata does not say).
     SELECT status AS prev_status, cancel_phase,
            {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL} AS is_workflow_excluded,
            step_key,
@@ -1829,11 +1937,6 @@ upd AS (
                            THEN clock_timestamp() ELSE j.finished_at END,
         error_class = CASE WHEN p.prev_status IN ('pending', 'scheduled')
                            THEN '{CANCEL_ORIGIN_PENDING}' ELSE j.error_class END,
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY, the same removal
-        -- every other cancel terminal performs (_cancel_where's batch arm,
-        -- cancel_pending_scheduled): no held page-width reservation may
-        -- survive a cancelled row for re-arm. Gated on the arm because the
-        -- running arm writes no terminal state and owns no reservation.
         metadata = CASE WHEN p.prev_status IN ('pending', 'scheduled')
                         THEN j.metadata - 'wf_emit_reservation' ELSE j.metadata END,
         cancel_requested_at = CASE WHEN p.prev_status = 'running' AND j.cancel_phase = 0
@@ -1845,7 +1948,7 @@ upd AS (
       AND NOT p.is_workflow_excluded
       AND (p.prev_status IN ('pending', 'scheduled')
            OR (p.prev_status = 'running' AND p.cancel_phase = 0))
-    RETURNING j.*, p.prev_status AS prev_status
+    RETURNING j.*, OLD.status AS prev_status
 ),
 evt_ts AS (
     -- ONE clock_timestamp() evaluation for both event rows, so the
@@ -1879,29 +1982,11 @@ events AS (
 SELECT p.prev_status, p.is_workflow_excluded, p.step_key, p.flow_ref,
        u.prev_status AS applied_status, u.locked_by_worker
 FROM prev p LEFT JOIN upd u ON TRUE""",
-        cancel_escalation=CANCEL_ESCALATION_SQL.format(schema=s),
-        # ── Enqueue SQL templates ──────────────────────────────────
-        # schedule_to_close is single-domain server-side on this arm: the
-        # interval form anchors to clock_timestamp() (matching the previous
-        # enqueue_with_interval behaviour), and a raw absolute datetime (the
-        # deprecated caller-domain form) only applies when the interval is
-        # NULL, clock_timestamp() + NULL::interval is NULL, so COALESCE
-        # falls through to $22.  $22 is a new trailing slot (bound after
-        # $21::text[]): $12 is start_to_close and must not be displaced.
-        enqueue=f"""\
-INSERT INTO "{s}".jobs
-(id, actor, queue, identity_key, fairness_key,
- payload, payload_schema_ver, status, priority,
- max_attempts, retry_kind,
- schedule_to_close, start_to_close, heartbeat_timeout,
- scheduled_at,
- idempotency_scope, idempotency_key, trace_id, span_id, metadata, result_expires_at, tags,
- retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, parent_id)
-VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, CASE WHEN COALESCE($14, clock_timestamp()) > clock_timestamp() THEN 'scheduled'::"{s}".job_status ELSE 'pending'::"{s}".job_status END, $8, $9, $10, COALESCE(clock_timestamp() + $11::interval, $22), $12, $13, COALESCE($14, clock_timestamp()), $15, $16, $17, $18, $19::jsonb, clock_timestamp() + $20::interval, $21::text[], $23, $24, $25, $26, $27)
-ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL
-DO NOTHING
-RETURNING *""",
-        enqueue_unique_for_preflight=f"""\
+            cancel_escalation=CANCEL_ESCALATION_SQL.format(schema=s),
+            # ── Enqueue SQL templates ──────────────────────────────────
+            enqueue=_enqueue_insert_sql(s, enqueue_conflict_floor),
+            enqueue_do_select=_enqueue_insert_sql(s, enqueue_conflict_do_select),
+            enqueue_unique_for_preflight=f"""\
 SELECT * FROM "{s}".jobs
 WHERE actor = $1
   AND identity_key = $2
@@ -1909,116 +1994,48 @@ WHERE actor = $1
   AND created_at > clock_timestamp() - $4::interval
 ORDER BY created_at DESC
 LIMIT 1""",
-        singleton_preflight=f"""\
+            singleton_preflight=f"""\
 SELECT id, schedule_to_close FROM "{s}".jobs
 WHERE actor = $1 AND status IN ('pending', 'scheduled', 'running')
 AND metadata @> '{{"singleton": true}}'::jsonb
 LIMIT 1""",
-        enqueue_max_pending_count=f"""\
+            enqueue_max_pending_count=f"""\
 SELECT count(*) FROM "{s}".jobs
 WHERE actor = $1 AND status IN ('pending', 'scheduled')""",
-        enqueue_select_by_key=f"""\
+            enqueue_select_by_key=f"""\
 SELECT * FROM "{s}".jobs WHERE idempotency_scope = $1 AND idempotency_key = $2""",
-        # The wake for paths that re-pend a row by UPDATE (admin retry):
-        # the jobs INSERT trigger covers every insert path, so no enqueue
-        # path issues this.
-        wake_notify=WAKE_NOTIFY_SQL,
-        enqueue_batch=f"""\
-INSERT INTO "{s}".jobs (
-    id, actor, queue, identity_key, fairness_key,
-    payload, payload_schema_ver,
-    status, priority, attempt, max_attempts, retry_kind,
-    schedule_to_close, start_to_close, heartbeat_timeout,
-    scheduled_at, metadata, idempotency_scope, idempotency_key, trace_id, span_id,
-    result_expires_at, tags,
-    retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, parent_id
-)
-SELECT
-    t.id,
-    t.actor,
-    t.queue,
-    t.identity_key,
-    t.fairness_key,
-    t.payload,
-    t.payload_schema_ver,
-    CASE WHEN COALESCE(t.scheduled_at, clock_timestamp()) > clock_timestamp() THEN 'scheduled'::"{s}".job_status ELSE 'pending'::"{s}".job_status END,
-    t.priority,
-    0,
-    t.max_attempts,
-    t.retry_kind,
-    -- Same single-domain shape as the single-row enqueue template: the
-    -- interval form anchors to clock_timestamp(); a raw absolute datetime
-    -- (deprecated caller-domain form) applies only when the interval is
-    -- NULL (clock_timestamp() + NULL::interval is NULL).
-    COALESCE(clock_timestamp() + t.stc_interval, t.stc_raw),
-    t.start_to_close,
-    t.heartbeat_timeout,
-    -- Immediate rows are stamped with the STATEMENT-time clock, matching
-    -- the single-row enqueue template and the COPY fixup, not now(),
-    -- which on the caller-supplied-connection path is the caller's
-    -- transaction start.
-    COALESCE(t.scheduled_at, clock_timestamp()),
-    t.metadata,
-    t.idempotency_scope,
-    t.idempotency_key,
-    t.trace_id,
-    t.span_id,
-    -- result_expires_at is anchored to the server clock (the TTL sweep
-    -- compares clock_timestamp() server-side); NULL ttl → NULL (PG:
-    -- clock_timestamp() + NULL::interval is NULL).
-    clock_timestamp() + t.result_ttl,
-    -- Pg text[][] does not support jagged arrays (empty sub-array () has different
-    -- dimensionality from ('a','b')).  We pass tags via jsonb[] transit ($21::jsonb[])
-    -- and unpack each element into text[] with jsonb_array_elements_text(…)::text[].
-    (SELECT COALESCE(array_agg(elem::text), '{{}}'::text[]) FROM jsonb_array_elements_text(t.tags_jsonb) AS elem),
-    t.retry_base,
-    t.retry_cap,
-    t.retry_backoff,
-    t.retry_jitter,
-    t.parent_id
-FROM unnest(
-    $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
-    $6::jsonb[], $7::int[],
-    $8::int[], $9::int[], $10::text[],
-    $11::interval[], $12::interval[], $13::interval[],
-    $14::timestamptz[], $15::jsonb[], $16::text[], $17::text[], $18::text[], $19::text[],
-    $20::interval[], $21::jsonb[], $22::timestamptz[],
-    $23::float[], $24::float[], $25::text[], $26::float[], $27::uuid[]
-) AS t(id, actor, queue, identity_key, fairness_key,
-    payload, payload_schema_ver,
-    priority, max_attempts, retry_kind,
-    stc_interval, start_to_close, heartbeat_timeout,
-    scheduled_at, metadata, idempotency_scope, idempotency_key, trace_id, span_id,
-    result_ttl, tags_jsonb, stc_raw,
-    retry_base, retry_cap, retry_backoff, retry_jitter, parent_id)
-ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
-RETURNING *""",
-        enqueue_batch_fetch_existing=f"""\
+            # The wake for paths that re-pend a row by UPDATE (admin retry):
+            # the jobs INSERT trigger covers every insert path, so no enqueue
+            # path issues this.
+            wake_notify=WAKE_NOTIFY_SQL,
+            enqueue_batch=_enqueue_batch_insert_sql(s, enqueue_conflict_floor),
+            enqueue_batch_do_select=_enqueue_batch_insert_sql(s, enqueue_conflict_do_select),
+            enqueue_batch_fetch_existing=f"""\
 SELECT j.* FROM "{s}".jobs j
 JOIN unnest($1::text[], $2::text[]) AS pairs(scope, key)
   ON j.idempotency_scope = pairs.scope AND j.idempotency_key = pairs.key""",
-        # The singleton_preflight predicate over an any-array: the post-abort
-        # lookup the batch tiers' jobs_singleton_uniq conversion uses to name
-        # the colliding actor (see _attribute_singleton_collision).
-        enqueue_batch_fetch_singleton_blockers=f"""\
+            # The singleton_preflight predicate over an any-array: the post-abort
+            # lookup the batch tiers' jobs_singleton_uniq conversion uses to name
+            # the colliding actor (see _attribute_singleton_collision).
+            enqueue_batch_fetch_singleton_blockers=f"""\
 SELECT actor FROM "{s}".jobs
 WHERE actor = ANY($1::text[])
   AND status IN ('pending', 'scheduled', 'running')
   AND metadata @> '{{"singleton": true}}'::jsonb""",
-        # Post-COPY corrective UPDATE for enqueue_batch_fast.  COPY cannot
-        # compute/decide anything, so it writes only domain-insensitive
-        # columns (COPY_ENQUEUE_COLUMNS, status landing as
-        # COPY_ENQUEUE_STATUS) and this UPDATE, executed inside the same
-        # transaction, stamps status, scheduled_at, schedule_to_close and
-        # result_expires_at from the server clock.  The status case is
-        # byte-for-byte the INSERT arms' semantics (enqueue / enqueue_batch
-        # above), which is what makes a NULL ("immediate") scheduled_at
-        # safe on this path too.  An UPDATE never fires the INSERT trigger,
-        # so the wake for the rows this statement makes runnable is its
-        # own: one pg_notify on $6 (the wake channel), issued only when at
-        # least one row landed 'pending', the notify folded into the write
-        # and gated on the row being due.
-        enqueue_batch_fast_fixup=f"""\
+            # Post-COPY corrective UPDATE for enqueue_batch_fast.  COPY cannot
+            # compute/decide anything, so it writes only domain-insensitive
+            # columns (COPY_ENQUEUE_COLUMNS, status landing as
+            # COPY_ENQUEUE_STATUS) and this UPDATE, executed inside the same
+            # transaction, stamps status, scheduled_at, schedule_to_close and
+            # result_expires_at from the server clock.  The status case is
+            # byte-for-byte the INSERT arms' semantics (enqueue / enqueue_batch
+            # above), which is what makes a NULL ("immediate") scheduled_at
+            # safe on this path too.  An UPDATE never fires the INSERT trigger,
+            # so the wake for the rows this statement makes runnable is its
+            # own: one pg_notify on $6 (the wake channel), issued only when at
+            # least one row landed 'pending', the notify folded into the write
+            # and gated on the row being due.
+            enqueue_batch_fast_fixup=f"""\
 WITH params AS (
     SELECT * FROM unnest(
         $1::uuid[], $2::timestamptz[], $3::interval[], $4::timestamptz[], $5::interval[]
@@ -2039,43 +2056,43 @@ fixed AS (
 )
 SELECT pg_notify($6, '')
 WHERE EXISTS (SELECT 1 FROM fixed WHERE status = 'pending')""",
-        # ── Read SQL templates ─────────────────────────────────────
-        get_job=f"""\
+            # ── Read SQL templates ─────────────────────────────────────
+            get_job=f"""\
 SELECT * FROM "{s}".jobs WHERE id = $1""",
-        # Same shape as get_job against the archive tier: the client
-        # read's jobs-then-archive fallback probes this only
-        # when the hot read misses, so an archived id answers instead of
-        # reading as missing. jobs_archive mirrors every jobs column plus
-        # the archive-only archived_at/expire_at stamps (see
-        # _JOBS_COLUMNS_CSV in worker/_leader_shared.py), so the row ->
-        # JobRow conversion is the hot table's.
-        get_archived_job=f"""\
+            # Same shape as get_job against the archive tier: the client
+            # read's jobs-then-archive fallback probes this only
+            # when the hot read misses, so an archived id answers instead of
+            # reading as missing. jobs_archive mirrors every jobs column plus
+            # the archive-only archived_at/expire_at stamps (see
+            # _JOBS_COLUMNS_CSV in worker/_leader_shared.py), so the row ->
+            # JobRow conversion is the hot table's.
+            get_archived_job=f"""\
 SELECT * FROM "{s}".jobs_archive WHERE id = $1""",
-        get_attempts=f"""\
+            get_attempts=f"""\
 SELECT * FROM "{s}".job_attempts WHERE job_id = $1 ORDER BY attempt""",
-        # Same shape as get_attempts against the archive tier: the client
-        # read's hot-then-archive fallback probes this only
-        # when the hot read comes back empty, so an archived job's moved
-        # attempt history answers instead of reading as never-happened.
-        # job_attempts_archive mirrors every job_attempts column (the
-        # prune CTE's _JOB_ATTEMPTS_COLUMNS_CSV), so the row ->
-        # AttemptRow conversion is the hot table's.
-        get_archived_attempts=f"""\
+            # Same shape as get_attempts against the archive tier: the client
+            # read's hot-then-archive fallback probes this only
+            # when the hot read comes back empty, so an archived job's moved
+            # attempt history answers instead of reading as never-happened.
+            # job_attempts_archive mirrors every job_attempts column (the
+            # prune CTE's _JOB_ATTEMPTS_COLUMNS_CSV), so the row ->
+            # AttemptRow conversion is the hot table's.
+            get_archived_attempts=f"""\
 SELECT * FROM "{s}".job_attempts_archive WHERE job_id = $1 ORDER BY attempt""",
-        poll_cancel_flags=POLL_CANCEL_FLAGS_SQL.format(schema=s),
-        # ── Dispatch SQL templates ─────────────────────────────────
-        dispatch_strict_fifo=DISPATCH_STRICT_FIFO_SQL.format(schema=s),
-        dispatch_round_robin=DISPATCH_ROUND_ROBIN_SQL.format(schema=s),
-        dispatch_claimable_probe=DISPATCH_CLAIMABLE_PROBE_SQL.format(schema=s),
-        dispatch_strict_fifo_cursor=DISPATCH_STRICT_FIFO_CURSOR_SQL.format(schema=s),
-        dispatch_claimable_probe_cursor=DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL.format(schema=s),
-        # ── Static read SQL ────────────────────────────────────────
-        get_events=f"""\
+            poll_cancel_flags=POLL_CANCEL_FLAGS_SQL.format(schema=s),
+            # ── Dispatch SQL templates ─────────────────────────────────
+            dispatch_strict_fifo=DISPATCH_STRICT_FIFO_SQL.format(schema=s),
+            dispatch_round_robin=DISPATCH_ROUND_ROBIN_SQL.format(schema=s),
+            dispatch_claimable_probe=DISPATCH_CLAIMABLE_PROBE_SQL.format(schema=s),
+            dispatch_strict_fifo_cursor=DISPATCH_STRICT_FIFO_CURSOR_SQL.format(schema=s),
+            dispatch_claimable_probe_cursor=DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL.format(schema=s),
+            # ── Static read SQL ────────────────────────────────────────
+            get_events=f"""\
 SELECT id AS event_id, job_id, occurred_at, kind, detail
 FROM "{s}".job_events
 WHERE job_id = $1
 ORDER BY occurred_at, event_id""",
-        poll_reclaim_events=f"""\
+            poll_reclaim_events=f"""\
 -- Trailing-watermark filter, NOT a snapshot/xact-id predicate.
 -- A per-row transaction-id check against pg_snapshot_xmin() is
 -- insufficient: an uncommitted sibling row is invisible under MVCC to
@@ -2140,7 +2157,7 @@ WHERE kind = 'state_change'
       ), 9223372036854775807::bigint)
 ORDER BY id ASC
 LIMIT $2""",
-        check_reclaim_visibility_risk=f"""\
+            check_reclaim_visibility_risk=f"""\
 -- Diagnostic only (see LongRunningJobEventsWriter): a proxy signal for
 -- "poll_reclaim_events' visibility-delay assumption may currently be
 -- violated", any transaction holding a lock on job_events for longer
@@ -2161,103 +2178,103 @@ WHERE l.relation = '"{s}".job_events'::regclass
   AND l.locktype = 'relation'
   AND a.pid != pg_backend_pid()
   AND a.xact_start < clock_timestamp() - $1::interval""",
-        # The event-prune watermark (migration 01.00.20_02): the highest
-        # job_events id any retention deleter has committed a delete below-or-at.
-        # watch_reclaims' transports compare the consumer's persisted cursor
-        # against this on every poll and fail visible (EventRetentionGapError)
-        # when the cursor sits strictly behind it, instead of silently skipping
-        # to live over events retention deleted before they were delivered. The
-        # row ships at 0 from the migration, so a fleet that never pruned reads
-        # 0 and no cursor can sit behind it: the signal arms itself with the
-        # first delete, never before.
-        event_prune_watermark=f"""\
+            # The event-prune watermark (migration 01.00.20_02): the highest
+            # job_events id any retention deleter has committed a delete below-or-at.
+            # watch_reclaims' transports compare the consumer's persisted cursor
+            # against this on every poll and fail visible (EventRetentionGapError)
+            # when the cursor sits strictly behind it, instead of silently skipping
+            # to live over events retention deleted before they were delivered. The
+            # row ships at 0 from the migration, so a fleet that never pruned reads
+            # 0 and no cursor can sit behind it: the signal arms itself with the
+            # first delete, never before.
+            event_prune_watermark=f"""\
 SELECT pruned_through_id FROM "{s}".job_events_prune_state WHERE singleton = true""",
-        count_pending_jobs=(
-            f'SELECT actor, count(*)::int AS cnt FROM "{s}".jobs '
-            f"WHERE actor = ANY($1::text[]) "
-            f"AND status IN ('pending', 'scheduled') "
-            f"GROUP BY actor"
-        ),
-        count_active_jobs=(
-            f'SELECT count(*)::int FROM "{s}".jobs '
-            f"WHERE queue = ANY($1::text[]) "
-            f"AND status IN ('pending', 'scheduled', 'running')"
-        ),
-        # ── the backpressure read ───────────────────────────
-        # The depth half: grouped by queue over exactly the statuses the
-        # admission cap counts (enqueue_max_pending_count's
-        # pending+scheduled), so the snapshot's "over" compares the cap
-        # against the number that cap actually governs. One indexed
-        # aggregate per call (the queue index serves the any match), a
-        # missing queue reads 0 client-side.
-        count_pending_jobs_by_queue=(
-            f'SELECT queue, count(*)::int AS cnt FROM "{s}".jobs '
-            f"WHERE queue = ANY($1::text[]) "
-            f"AND status IN ('pending', 'scheduled') "
-            f"GROUP BY queue"
-        ),
-        # The fan-out half: the parent's pending children, exact (the
-        # parent_id ledger, 01.00.23_01) — grouped by queue so the
-        # snapshot can attribute each queue's own children to its depth
-        # and only the outside children to the fan-out inflow. Served by
-        # the partial index jobs_parent_pending_idx (the count's quals
-        # repeat its predicate verbatim); the walk grows with the child
-        # population only, never with the hot table. no join to the
-        # parent row: a purged parent's pending children are a defined,
-        # harmless state (plain column, no FK).
-        count_pending_children_by_queue=(
-            f'SELECT queue, count(*)::int AS cnt FROM "{s}".jobs '
-            f"WHERE parent_id = $1 "
-            f"AND status IN ('pending', 'scheduled') "
-            f"GROUP BY queue"
-        ),
-        # One row per actor, the client-side capacity cache reads the
-        # whole table at most once per TTL window per process.
-        list_actor_max_pending=f'SELECT actor, max_pending FROM "{s}".actor_config',
-        list_actor_queues=f'SELECT actor, queue FROM "{s}".actor_config',
-        # ── Admin operations ───────────────────────────────────────
-        # Monotonic attempt: admin-retry must leave the attempt counter at
-        # its spent value and raise the ceiling instead. Resetting to 0
-        # made the re-dispatch revisit the spent epoch's numbers (dispatch
-        # claims at attempt + 1, so a reset row climbs back through every
-        # spent number), and the next attempt-row INSERT collided on
-        # job_attempts_pkey (job_id, attempt), a data defect the
-        # consumer's terminal-write infra family misclassified as transient,
-        # stranding the row running with every reclaim cycle dying on the
-        # same spent key. attempt is therefore not assigned here: the re-run
-        # climbs to fresh numbers and every attempt-row write lands on a
-        # fresh key. The ceiling raise
-        # opens the budget gates (the reclaim sweep's re-pend branch,
-        # the terminal arms) for at least one fresh execution, while a
-        # mid-budget re-run keeps its remaining budget (greatest is a
-        # no-op there); the least cap is the smallint max_attempts
-        # discipline, and when the cap binds (attempt already at
-        # 32767) the gate cannot open, so the retry is refused and the
-        # row stays terminal instead of re-pending a row whose next
-        # claim would overflow the smallint attempt column and poison
-        # the whole claim batch.
-        #
-        # The reopened CTE is the batch-status reconciliation for the
-        # completed-batch membership lie: retry_job re-pends a failed/
-        # crashed/cancelled member with no batch awareness, and every
-        # batch-status writer guards on status = 'active' (complete_batch,
-        # abort_batch, the leader's complete_stale_batches), so a
-        # terminal batch row sitting over re-pended membership was
-        # unreconcilable by any of them -- the row claimed an outcome its
-        # membership contradicted, and wait_for_batch snoozed on it
-        # forever. The reopen runs in the retry's own transaction: the
-        # moment a member becomes non-terminal again, a terminal
-        # ('complete'/'aborted') batch row returns to 'active' with its
-        # completed_at cleared, so the ordinary guards re-engage (a later
-        # complete_batch or the stale-batch sweep re-arbitrates against
-        # the live membership, and an operator abort can again be
-        # recorded). metadata.batch_id marks membership only -- the
-        # finalizer is deliberately not stamped (enqueue_batch_atomic's
-        # deadlock-prevention doctrine) -- so a finalizer retry reopens
-        # nothing. Guarded on the terminal statuses, the reopen is
-        # idempotent: a second retry of an already-'active' batch's member
-        # is a no-op here.
-        retry_job=f"""\
+            count_pending_jobs=(
+                f'SELECT actor, count(*)::int AS cnt FROM "{s}".jobs '
+                f"WHERE actor = ANY($1::text[]) "
+                f"AND status IN ('pending', 'scheduled') "
+                f"GROUP BY actor"
+            ),
+            count_active_jobs=(
+                f'SELECT count(*)::int FROM "{s}".jobs '
+                f"WHERE queue = ANY($1::text[]) "
+                f"AND status IN ('pending', 'scheduled', 'running')"
+            ),
+            # ── the backpressure read ───────────────────────────
+            # The depth half: grouped by queue over exactly the statuses the
+            # admission cap counts (enqueue_max_pending_count's
+            # pending+scheduled), so the snapshot's "over" compares the cap
+            # against the number that cap actually governs. One indexed
+            # aggregate per call (the queue index serves the any match), a
+            # missing queue reads 0 client-side.
+            count_pending_jobs_by_queue=(
+                f'SELECT queue, count(*)::int AS cnt FROM "{s}".jobs '
+                f"WHERE queue = ANY($1::text[]) "
+                f"AND status IN ('pending', 'scheduled') "
+                f"GROUP BY queue"
+            ),
+            # The fan-out half: the parent's pending children, exact (the
+            # parent_id ledger, 01.00.23_01) — grouped by queue so the
+            # snapshot can attribute each queue's own children to its depth
+            # and only the outside children to the fan-out inflow. Served by
+            # the partial index jobs_parent_pending_idx (the count's quals
+            # repeat its predicate verbatim); the walk grows with the child
+            # population only, never with the hot table. no join to the
+            # parent row: a purged parent's pending children are a defined,
+            # harmless state (plain column, no FK).
+            count_pending_children_by_queue=(
+                f'SELECT queue, count(*)::int AS cnt FROM "{s}".jobs '
+                f"WHERE parent_id = $1 "
+                f"AND status IN ('pending', 'scheduled') "
+                f"GROUP BY queue"
+            ),
+            # One row per actor, the client-side capacity cache reads the
+            # whole table at most once per TTL window per process.
+            list_actor_max_pending=f'SELECT actor, max_pending FROM "{s}".actor_config',
+            list_actor_queues=f'SELECT actor, queue FROM "{s}".actor_config',
+            # ── Admin operations ───────────────────────────────────────
+            # Monotonic attempt: admin-retry must leave the attempt counter at
+            # its spent value and raise the ceiling instead. Resetting to 0
+            # made the re-dispatch revisit the spent epoch's numbers (dispatch
+            # claims at attempt + 1, so a reset row climbs back through every
+            # spent number), and the next attempt-row INSERT collided on
+            # job_attempts_pkey (job_id, attempt), a data defect the
+            # consumer's terminal-write infra family misclassified as transient,
+            # stranding the row running with every reclaim cycle dying on the
+            # same spent key. attempt is therefore not assigned here: the re-run
+            # climbs to fresh numbers and every attempt-row write lands on a
+            # fresh key. The ceiling raise
+            # opens the budget gates (the reclaim sweep's re-pend branch,
+            # the terminal arms) for at least one fresh execution, while a
+            # mid-budget re-run keeps its remaining budget (greatest is a
+            # no-op there); the least cap is the smallint max_attempts
+            # discipline, and when the cap binds (attempt already at
+            # 32767) the gate cannot open, so the retry is refused and the
+            # row stays terminal instead of re-pending a row whose next
+            # claim would overflow the smallint attempt column and poison
+            # the whole claim batch.
+            #
+            # The reopened CTE is the batch-status reconciliation for the
+            # completed-batch membership lie: retry_job re-pends a failed/
+            # crashed/cancelled member with no batch awareness, and every
+            # batch-status writer guards on status = 'active' (complete_batch,
+            # abort_batch, the leader's complete_stale_batches), so a
+            # terminal batch row sitting over re-pended membership was
+            # unreconcilable by any of them -- the row claimed an outcome its
+            # membership contradicted, and wait_for_batch snoozed on it
+            # forever. The reopen runs in the retry's own transaction: the
+            # moment a member becomes non-terminal again, a terminal
+            # ('complete'/'aborted') batch row returns to 'active' with its
+            # completed_at cleared, so the ordinary guards re-engage (a later
+            # complete_batch or the stale-batch sweep re-arbitrates against
+            # the live membership, and an operator abort can again be
+            # recorded). metadata.batch_id marks membership only -- the
+            # finalizer is deliberately not stamped (enqueue_batch_atomic's
+            # deadlock-prevention doctrine) -- so a finalizer retry reopens
+            # nothing. Guarded on the terminal statuses, the reopen is
+            # idempotent: a second retry of an already-'active' batch's member
+            # is a no-op here.
+            retry_job=f"""\
 WITH retried AS (
     UPDATE "{s}".jobs
     SET status = 'pending',
@@ -2340,7 +2357,9 @@ reopened AS (
     RETURNING id
 )
 SELECT id, batch_id, EXISTS (SELECT 1 FROM reopened) AS reopened_batch FROM retried""",
-        # ── COPY FROM column lists ─────────────────────────────────
-        copy_from_columns=COPY_FROM_COLUMNS,
-        copy_enqueue_columns=COPY_ENQUEUE_COLUMNS,
+            # ── COPY FROM column lists ─────────────────────────────────
+            copy_from_columns=COPY_FROM_COLUMNS,
+            copy_enqueue_columns=COPY_ENQUEUE_COLUMNS,
+            supports_on_conflict_do_select=False,
+        )
     )

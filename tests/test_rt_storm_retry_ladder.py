@@ -7,7 +7,7 @@ failure (PG restart, deploy, dependency outage) crashes N running jobs,
 does the fleet's crash→reclaim→redispatch→crash cycle damp or amplify?
 
 Model (from ``backend/_sweeps.py`` ``_SWEEP_1_SQL``, ``heartbeat.py``
-``_ISOLATE_JOB_SQL_TEMPLATE``, and ``backend/_dispatch_sql.py``):
+``_ISOLATE_JOBS_SQL_TEMPLATE``, and ``backend/_dispatch_sql.py``):
 
 * The consumer-side failure ladder (``retry.py`` ``compute_backoff``) IS
   exponential, jittered and doubly capped (``min(policy.cap,

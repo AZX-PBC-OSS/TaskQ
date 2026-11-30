@@ -117,7 +117,7 @@ BodyFn = Callable[..., Awaitable[object]]
 #: for routing an element by what it is.
 SkipPredicate = Callable[[dict[str, object]], bool]
 
-#: the authoring union for the per-step admission terms ````````: a primitive
+#: the authoring union for the per-step admission terms: a primitive
 #: instance, a plain name (resolved against the worker's registry — W2's
 #: warning register when nothing registers it), or a keyed ref. The keyed ref's
 #: concrete bucket is resolved per child — ``key_fn`` runs against each child's
@@ -693,7 +693,7 @@ class NodeDecl:
     #: registry, the same denial-snooze path. The fork's children carry the
     #: map's (``map_rate_limits``) / the arm's (``RouteArm.rate_limits``).
     rate_limits: tuple[RateLimitDecl, ...] = ()
-    #: the node's capacity terms ````````````````. The projection carries them
+    #: the node's capacity terms. The projection carries them
     #: into the cohort's ``ActorConfig`` (seed-only, operator-owned
     #: thereafter); the fork's children inherit the source's terms unless the
     #: arm overrides. NB: ``max_pending`` is deliberately not on this surface

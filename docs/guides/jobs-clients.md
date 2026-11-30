@@ -102,9 +102,9 @@ this table consolidates the constructor surface in one place.
 | `dsn` | `str \| None` | `None` | Postgres DSN string. Mutually exclusive with `pool` and `pool_factory` (exactly one of the three is required). |
 | `pool` | `asyncpg.Pool \| None` | `None` | An already-open pool. Caller-owned: `close()` will not close it. |
 | `pool_factory` | `PoolFactory \| None` | `None` | Zero-arg async factory returning an `asyncpg.Pool`, invoked and **owned** by TaskQ at `open()`; `reload_credentials()` re-invokes it to rotate the pool in place. Pair with `taskq.auth.make_pg_pool_factory` for rotating-credential deployments. |
-| `pg_provider` | `PgCredentialProvider \| None` | `None` | Sugar for `pool_factory=make_pg_pool_factory(dsn, pg_provider, min_size=..., max_size=...)` — requires `dsn`, mutually exclusive with `pool_factory`. |
+| `pg_provider` | `PgCredentialProvider \| None` | `None` | Sugar for `pool_factory=make_pg_pool_factory(dsn, pg_provider, init_size=..., max_size=...)` — requires `dsn`, mutually exclusive with `pool_factory`. |
 | `schema` | `str \| None` | `None` | TaskQ schema name. When omitted, resolved the way the worker and CLI resolve it: `TASKQ_SCHEMA_NAME` from the environment / `.env` cascade, final default `"taskq"`. An explicit value always wins. |
-| `min_pool_size` | `int` | `1` | Minimum pool connections. Only used when `dsn` or `pg_provider` is provided. |
+| `min_pool_size` | `int` | `1` | Connections opened up front (asyncpg `init_size`), not a maintained floor; TaskQ-built pools keep `min_size=0` so idle connections can expire. Only used when `dsn` or `pg_provider` is provided. |
 | `max_pool_size` | `int` | `5` | Maximum pool connections. Only used when `dsn` or `pg_provider` is provided. |
 | `redis_url` | `str \| None` | `None` | Redis URL for real-time progress fanout. TaskQ creates and owns the client; `close()` closes it. Mutually exclusive with `redis_client`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | An already-open Redis client. Caller-owned; `close()` will not close it. |

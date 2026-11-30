@@ -80,11 +80,18 @@ import asyncpg
 import structlog
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
+from taskq.backend._pg_capabilities import (
+    PgCapabilities,
+    probe_pg_capabilities,
+    require_supported_pg,
+)
+from taskq.connections import DEFAULT_PG_CONNECT_TIMEOUT, direct_tls_kwargs
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it.
     require_schema,
     schema_lock_name,
 )
+from taskq.exceptions import UnsupportedPostgresVersionError
 
 __all__ = [
     "ApplyFailureDiagnosis",
@@ -110,6 +117,11 @@ __all__ = [
 
 logger = structlog.get_logger("taskq.migrate")
 
+
+class _CapabilityProbeTimeoutError(TimeoutError):
+    """The bounded pre-lock PostgreSQL capability probe expired."""
+
+
 Phase: TypeAlias = Literal["pre", "post"]  # noqa: UP040  # Why: typer's CliRunner does not support PEP 695 type aliases; traditional TypeAlias form is required for CLI testability.
 
 _NAME_RE = re.compile(
@@ -122,6 +134,16 @@ _NAME_RE = re.compile(
 # "-- taskq:no-transactional" does not match, but see the near-miss warning
 # in _uses_transaction, which keeps such typos from failing silently.
 _NO_TRANSACTION_DIRECTIVE_RE = re.compile(r"--\s*taskq:no-transaction\b", re.IGNORECASE)
+
+# The only statements in the bundled set that cannot run inside a transaction
+# block. The scratch-schema rebuild in ``taskq.timescale.disable_hypertables``
+# runs the migration chain on a private, empty schema inside the caller's
+# transaction; there the plain form of the same index DDL is byte-for-byte
+# equivalent, and anything PostgreSQL still refuses (a future no-transaction
+# statement that is not index DDL) aborts loudly instead of being rewritten.
+_INDEX_CONCURRENTLY_RE = re.compile(
+    r"\b(CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+CONCURRENTLY\b", re.IGNORECASE
+)
 
 _DOLLAR_TAG_RE = re.compile(
     r"\$[^\W\d][\w]*\$|\$\$"
@@ -637,6 +659,19 @@ def _skip_sql_trivia(sql: str, i: int) -> int:
     return i
 
 
+def _strip_concurrently_for_scratch(statement: str) -> str:
+    """Drop ``CONCURRENTLY`` from an index statement for the scratch rebuild.
+
+    Only ``CREATE [UNIQUE] INDEX CONCURRENTLY`` and ``DROP INDEX CONCURRENTLY``
+    are rewritten, and only after the statement's leading comments, which are
+    left untouched. That is the whole non-transactional surface of the bundled
+    migrations (``01.00.44_02`` and ``01.00.44_10``, all ``DROP INDEX
+    CONCURRENTLY IF EXISTS`` on a private schema).
+    """
+    head = _skip_sql_trivia(statement, 0)
+    return statement[:head] + _INDEX_CONCURRENTLY_RE.sub(r"\1", statement[head:])
+
+
 def _read_sql_word(sql: str, i: int) -> tuple[str, int]:
     """Read one keyword-shaped word (identifier chars) starting at ``i``,
     lowercased, plus the index just past it."""
@@ -856,6 +891,9 @@ async def apply_pending(
     max_steps: int | None = None,
     ddl_lock_timeout: float = DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT,
     allow_checksum_drift: bool = False,
+    _pg_capabilities: PgCapabilities | None = None,
+    prefer_sql: bool = False,
+    _transactional_scratch: bool = False,
 ) -> list[Migration]:
     """Apply pending migrations.
 
@@ -890,18 +928,33 @@ async def apply_pending(
         (stated explicitly, so a session-level ``lock_timeout`` default
         cannot bound the wait either); negative, non-finite, and
         sub-millisecond values are refused with ``ValueError``.
+    :param _transactional_scratch: internal seam for
+        :func:`taskq.timescale.disable_hypertables`. When true, a
+        ``-- taskq:no-transaction`` file's statements run inside one
+        caller-transaction savepoint instead of autocommit, with
+        ``CONCURRENTLY`` dropped from index DDL (the private scratch schema the
+        caller rebuilds is empty, so the plain form is equivalent). PostgreSQL
+        still refuses any other non-transactional statement, loudly.
     :param allow_checksum_drift: proceed past :class:`ChecksumDriftError`
         when an APPLIED migration's ledger checksum differs from the
         bundled file. The drift is still logged as a warning. not-YET-
         APPLIED files cannot drift (nothing is recorded for them yet), so
         this flag never changes which migrations run, only whether a
         drifted ledger refuses the run.
+    :param prefer_sql: ask the server for its version instead of trusting the
+        connection's startup metadata (see ``probe_pg_capabilities``). Set it
+        when this connection's DSN may sit behind a transaction-mode pooler,
+        whose startup answer is not evidence about the server behind it.
     :returns: migrations that were applied (in order).
     :raises ChecksumDriftError: when an applied migration's stored checksum
         differs from the file and ``allow_checksum_drift`` is False.
         Raised before anything is applied: a ledger that no longer matches
         the files means the schema's provenance is unverified, and further
         migrations must not build on it.
+    :raises UnsupportedPostgresVersionError: when the server is older than
+        TaskQ's PostgreSQL floor. Raised before anything is applied, so an
+        unsupported major fails here, naming the detected version and the
+        upgrade remedy, instead of on the first PG 18-only statement.
     """
     _validate_timeout_bound(ddl_lock_timeout, "ddl_lock_timeout")
     if not _IDENT_RE.match(schema):
@@ -911,6 +964,16 @@ async def apply_pending(
         # (the Pool has no transaction()) — refuse it by name instead, the
         # remedy in the message.
         raise MigrationConnectionError(type(conn))
+
+    # The floor check runs before the ledger is read: the migrations about
+    # to run are written for PG 18+, and an older server must be refused as
+    # a version problem rather than as whatever the first statement's
+    # syntax error happens to say. Locked callers supply the answer their
+    # advisory-lock boundary probed before waiting; direct callers probe here.
+    capabilities = _pg_capabilities
+    if capabilities is None:
+        capabilities = await probe_pg_capabilities(conn, prefer_sql=prefer_sql)
+    require_supported_pg(capabilities)
 
     exists = await conn.fetchval(
         """
@@ -1053,6 +1116,21 @@ async def apply_pending(
                 )
                 statements = split_statements(migration.render(schema))
                 _reject_transaction_control(migration, statements)
+                if _transactional_scratch:
+                    # The caller's transaction cannot host CONCURRENTLY. The
+                    # scratch schema is private and empty, so the plain form of
+                    # the same index DDL is equivalent; the savepoint keeps the
+                    # caller's transaction intact and PostgreSQL still refuses
+                    # any statement that genuinely requires its own transaction.
+                    async with _lock_bounded_transaction(conn, ddl_lock_timeout):
+                        for statement in statements:
+                            await conn.execute(_strip_concurrently_for_scratch(statement))
+                        if not ledger_ready:
+                            await _ensure_ledger_use_transaction_column(conn, schema)
+                            ledger_ready = True
+                        await _record_applied(conn, schema, migration)
+                    applied_now.append(migration)
+                    continue
                 for statement in statements:
                     await conn.execute(statement)
                 if not ledger_ready:
@@ -1366,7 +1444,30 @@ async def migration_advisory_lock(
     lock_timeout: float = DEFAULT_MIGRATION_LOCK_TIMEOUT,
     *,
     schema: str,
+    prefer_sql: bool = False,
 ) -> AsyncGenerator[None]:
+    """Hold *schema*'s migration advisory lock and yield ``None``.
+
+    The PostgreSQL floor is checked before session state changes or the lock
+    wait. The lock/reset/release protocol is shared with the internal migration
+    runners, which additionally reuse the probe's capability answer.
+    *prefer_sql* asks the server for its version when the connection reaches
+    it through a pooler whose startup metadata cannot be trusted.
+    """
+    async with _migration_advisory_lock_with_capabilities(
+        conn, lock_timeout, schema=schema, prefer_sql=prefer_sql
+    ):
+        yield
+
+
+@contextlib.asynccontextmanager
+async def _migration_advisory_lock_with_capabilities(
+    conn: asyncpg.Connection,
+    lock_timeout: float = DEFAULT_MIGRATION_LOCK_TIMEOUT,
+    *,
+    schema: str,
+    prefer_sql: bool = False,
+) -> AsyncGenerator[PgCapabilities]:
     """Hold *schema*'s migration advisory lock on *conn*, with a bounded wait.
 
     Extracted so the CLI and :func:`apply_pending_locked` serialize on the same
@@ -1384,25 +1485,35 @@ async def migration_advisory_lock(
     one fixed schema while the caller's settings name another, the same
     defect class the qualification itself fixes.
 
-    ``lock_timeout`` bounds only the WAIT for the advisory lock, via
-    Postgres' ``lock_timeout`` GUC. It is reset to unlimited before the body
+    A caller-owned transaction is not refused: assigning ``0`` *disables* a
+    running ``transaction_timeout`` timer rather than retargeting it, so the
+    widening below still protects the apply body when the caller arrived with
+    one. What it cannot protect is the probe and the lock wait that precede
+    that widening: a caller timer shorter than those is the caller's own
+    FATAL, and it surfaces as a closed connection rather than as the
+    contention ``SystemExit`` below.
+
+    ``lock_timeout`` bounds the capability probe and the WAIT for the
+    advisory lock, the latter via Postgres' ``lock_timeout`` GUC. That GUC is
+    reset to unlimited before the body
     runs: the session-wide value must not bound the ``-- taskq:no-transaction``
     files, whose ``CONCURRENTLY`` phases wait on heavyweight locks by design,
     while each transactional migration bounds its own table-lock wait with
     ``SET LOCAL`` (see :func:`apply_pending`'s ``ddl_lock_timeout``). Neither
     bound can interrupt a statement that already holds its lock, a long
-    index build is governed by ``statement_timeout``, widened below. ``0``
-    waits indefinitely (stated explicitly, so a session-level
-    ``lock_timeout`` default cannot bound the acquire either); negative,
+    index build is governed by the two timeout GUCs, widened below. ``0``
+    waits indefinitely for both the probe and lock (stated explicitly, so a
+    session-level ``lock_timeout`` default cannot bound the acquire either); negative,
     non-finite, and sub-millisecond values are refused with ``ValueError``,
     the same rule ``ddl_lock_timeout`` follows. If the reset fails (a
     wedged caller-owned connection), the failure is logged as a warning
     naming the connection and the lock flow proceeds, that connection keeps
     the wait bound as its session-wide ``lock_timeout`` until it is closed.
 
-    ``statement_timeout`` is widened to unlimited immediately after the
-    lock is acquired, once, for the whole apply phase, and never on the
-    contention path: a caller-owned connection that merely lost the race
+    ``statement_timeout`` and PostgreSQL 17's ``transaction_timeout`` are widened to
+    unlimited immediately after the lock is acquired, once, for the whole
+    apply phase, and never on the contention path: a caller-owned connection
+    that merely lost the race
     gets ``SystemExit`` above and returns to its owner, which must not
     silently gain a session-wide unlimited statement_timeout from losing
     a lock race. A session statement_timeout (server_settings on the
@@ -1410,8 +1521,8 @@ async def migration_advisory_lock(
     abort a long DDL statement, an index build over a large table ,
     mid-statement, and identically on every retry, since the runner
     re-executes the same migration after a failure. Like the
-    ``lock_timeout`` doctrine, the widened state is deliberately not
-    restored on exit: the unlock must not trade a GUC restore for a
+    ``lock_timeout`` doctrine, the widened state of both GUCs is deliberately
+    not restored on exit: the unlock must not trade a GUC restore for a
     failed migration run, and a failed widening is logged as a warning
     naming the connection while the apply proceeds, that connection
     keeps its session ``statement_timeout``.
@@ -1421,6 +1532,27 @@ async def migration_advisory_lock(
     """
     lock_name = migration_lock_name(schema)
     _validate_timeout_bound(lock_timeout, "lock_timeout")
+    # Refuse an unsupported server before changing session state or waiting
+    # behind another migrator. Otherwise lock contention masks the actionable
+    # version refusal with a misleading timeout. Yield the answer so the apply
+    # does not repeat the pooler fallback query. The existing lock bound also
+    # covers the probe; zero is the caller's explicit unlimited-wait choice.
+    try:
+        if lock_timeout > 0:
+            async with asyncio.timeout(lock_timeout):
+                capabilities = require_supported_pg(
+                    await probe_pg_capabilities(conn, prefer_sql=prefer_sql)
+                )
+        else:
+            capabilities = require_supported_pg(
+                await probe_pg_capabilities(conn, prefer_sql=prefer_sql)
+            )
+    except TimeoutError as exc:
+        timing = f" after {lock_timeout}s" if lock_timeout > 0 else ""
+        raise _CapabilityProbeTimeoutError(
+            f"PostgreSQL capability probe timed out before migration lock "
+            f"acquisition{timing}; check the server or pooler connection, then retry."
+        ) from exc
     if lock_timeout > 0:
         # Milliseconds; applies to the advisory-lock acquire below.
         await conn.execute(f"SET lock_timeout = {int(lock_timeout * 1000)}")
@@ -1485,8 +1617,22 @@ async def migration_advisory_lock(
             conn=repr(conn),
             error=repr(exc),
         )
+    # PostgreSQL 17+ roles may carry a default transaction_timeout. Unlike
+    # statement_timeout's 57014 cancel, 25P04 is FATAL: it kills a long DDL
+    # migration outright and closes the socket before diagnose_apply_failure
+    # can read anything, so the failure would be undiagnosable. Widen it with
+    # the same warn-not-raise contract as statement_timeout: the migration
+    # still runs even if the server refuses to widen.
     try:
-        yield
+        await conn.execute("SET transaction_timeout = 0")
+    except Exception as exc:
+        logger.warning(
+            "migration-transaction-timeout-widen-failed",
+            conn=repr(conn),
+            error=repr(exc),
+        )
+    try:
+        yield capabilities
     finally:
         # Why bounded: contextlib.suppress catches errors but cannot stop a
         # call that never returns; a dead PG wedges the unlock indefinitely.
@@ -1509,22 +1655,37 @@ async def apply_pending_locked(
     lock_timeout: float = DEFAULT_MIGRATION_LOCK_TIMEOUT,
     ddl_lock_timeout: float = DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT,
     allow_checksum_drift: bool = False,
+    direct_tls: bool = False,
+    prefer_sql: bool = False,
+    connect_timeout: float = DEFAULT_PG_CONNECT_TIMEOUT,
 ) -> list[Migration]:
     """Apply pending migrations under a session-level advisory lock.
 
     Acquires ``pg_advisory_lock`` to prevent concurrent startup races,
     applies pending migrations, and releases the lock.
 
-    ``lock_timeout`` bounds only the **wait** for the advisory lock, via
-    Postgres' ``lock_timeout`` GUC. It is reset to unlimited before the
-    migrations run; each transactional migration then bounds its own
-    table-lock waits with ``ddl_lock_timeout`` (see :func:`apply_pending`),
-    which cannot interrupt a statement that already holds its lock. Pass
-    ``0`` to wait indefinitely (the old behaviour).
-    The session's ``statement_timeout`` is widened to unlimited for the
-    apply phase for the same reason, a caller-supplied session default
-    must not abort a long DDL statement mid-build (it would fail
-    identically on every retry).
+    *connect_timeout* bounds the ``dsn`` source's TCP/TLS handshake per host
+    (``TASKQ_PG_CONNECT_TIMEOUT``); the other two sources bring their own
+    connection. Without it a black-holed endpoint costs asyncpg's 60 s
+    default before startup gives up, on the very path a rollout waits on.
+
+    *prefer_sql* asks the server for its version instead of trusting the
+    startup packet's (see ``probe_pg_capabilities``): the one-shot CLI/UI
+    connection dials the configured DSN, which the operator's ``pg_is_pooled``
+    declaration says may be a transaction-mode pooler whose startup answer is
+    not evidence about the server behind it.
+
+    ``lock_timeout`` bounds the capability probe and the **wait** for the
+    advisory lock, the latter via Postgres' ``lock_timeout`` GUC. The GUC is
+    reset to unlimited before the migrations run; each transactional migration
+    then bounds its own table-lock waits with ``ddl_lock_timeout`` (see
+    :func:`apply_pending`), which cannot interrupt a statement that already
+    holds its lock. Pass ``0`` to wait indefinitely for both the probe and lock
+    (the old behaviour).
+    The session's ``statement_timeout`` and ``transaction_timeout`` are
+    widened to unlimited for the apply phase for the same reason: caller-
+    or role-supplied defaults must not abort a long DDL statement or kill
+    its session mid-build (either would fail identically on every retry).
     Losing the race raises :class:`SystemExit` naming the contention, rather
     than hanging until the platform kills the container.
 
@@ -1541,9 +1702,22 @@ async def apply_pending_locked(
     * ``conn_factory``, zero-arg async factory; closed in ``finally``.
     * ``dsn``, ``asyncpg.connect(dsn)``; closed in ``finally``.
 
+    ``direct_tls`` applies to the ``dsn`` source only (the caller owns the
+    credential and transport of the other two): it opts the migration
+    connection into PostgreSQL direct TLS and validates the DSN's sslmode
+    through :func:`taskq.connections.direct_tls_kwargs`, so a migrate-on-start
+    path never negotiates a different TLS mode than the pools it precedes.
+
     Raises :class:`SystemExit` on failure so the calling process aborts
     cleanly.  This is the recommended entry point for CLI ``--migrate``
     and admin sidecar ``TASKQ_MIGRATE_ON_START`` paths.
+
+    One failure keeps its typed form: a server below TaskQ's PostgreSQL
+    floor raises :class:`UnsupportedPostgresVersionError` out of this
+    wrapper rather than being converted. The diagnosis machinery below
+    reports schema state, which says nothing useful about a server that
+    is merely too old, and the typed error already carries the actionable
+    remedy.
 
     ``phase`` defaults to ``"pre"`` because this entry point fires on
     process lifecycle events nobody sequences, a pod restart, a rollout,
@@ -1578,8 +1752,12 @@ async def apply_pending_locked(
             c = await conn_factory()
         else:
             assert dsn is not None  # guarded by validation above
-            c = await asyncpg.connect(dsn)
-        async with migration_advisory_lock(c, lock_timeout, schema=schema):
+            c = await asyncpg.connect(
+                dsn, timeout=connect_timeout, **direct_tls_kwargs(direct_tls, dsn=dsn)
+            )
+        async with _migration_advisory_lock_with_capabilities(
+            c, lock_timeout, schema=schema, prefer_sql=prefer_sql
+        ) as capabilities:
             applied = await apply_pending(
                 c,
                 schema=schema,
@@ -1588,6 +1766,7 @@ async def apply_pending_locked(
                 max_steps=max_steps,
                 ddl_lock_timeout=ddl_lock_timeout,
                 allow_checksum_drift=allow_checksum_drift,
+                _pg_capabilities=capabilities,
             )
         if applied:
             logger.info("migrations-applied-before-startup", count=len(applied))
@@ -1598,6 +1777,15 @@ async def apply_pending_locked(
         # Lock-contention exit above is already precise; do not re-wrap it as
         # "migration failed", which would misreport a queueing problem as a
         # broken migration.
+        raise
+    except _CapabilityProbeTimeoutError as exc:
+        # The probe connection is wedged, not merely a migration in a failed
+        # state. Running diagnostics on it would hang past the probe's bound.
+        raise SystemExit(str(exc)) from exc
+    except UnsupportedPostgresVersionError:
+        # Same reasoning, for the server-version refusal: the message names
+        # the detected version, the floor, and the upgrade path, and the
+        # diagnosis below would staple unrelated schema state onto it.
         raise
     except Exception as exc:
         if c is None:

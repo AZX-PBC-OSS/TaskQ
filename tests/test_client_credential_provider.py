@@ -163,6 +163,47 @@ async def test_pg_provider_authenticates_through_the_credential_path(pg_dsn: str
     assert provider.calls >= 1
 
 
+async def test_pg_provider_pool_honours_the_pooled_cache_declaration(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``TASKQ_PG_IS_POOLED`` zeroes the statement cache on the client's pool.
+
+    The ``pg_provider`` sugar builds its pool through the same
+    ``make_pg_pool_factory`` the worker uses, and that call used to omit the
+    statement-cache kwargs entirely - so a client behind a transaction-mode
+    pooler kept the tuned 512-entry cache while every worker pool had it
+    disabled, and asyncpg's prepared statements were remapped onto server
+    connections that never saw their Parse (SQLSTATE 26000). The declaration
+    now reaches this pool, and the connection lifecycle knobs come from the
+    same settings flow.
+
+    Why private access: asyncpg seals the resolved connect kwargs on the
+    pool's ``_connect_kwargs`` with no public read-back (the same pinning
+    convention as tests/test_slot_pool.py).
+    """
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    await _prepare_schema(pg_dsn)
+    provider = _StaticProvider(_CONTAINER_PASSWORD)
+
+    tq = TaskQ(dsn=_disable_ssl(pg_dsn), pg_provider=provider, schema=_SCHEMA_LABEL)
+    async with tq:
+        assert tq._pool is not None  # pyright: ignore[reportPrivateUsage]  # Why: the opened pool is the subject here.
+        connect_kwargs: dict[str, object] = dict(
+            tq._pool._connect_kwargs  # pyright: ignore[reportPrivateUsage,reportAttributeAccessIssue]  # Why: see the docstring - no public accessor exists.
+        )
+        assert connect_kwargs["statement_cache_size"] == 0
+        assert connect_kwargs["max_cached_statement_lifetime"] == 0
+        assert connect_kwargs["max_cacheable_statement_size"] == 131072
+        # The lifecycle knobs travel with it: the per-host connect timeout
+        # (a connect kwarg) and the pool-level recycling/floor settings.
+        assert connect_kwargs["timeout"] == 10.0
+        pool = tq._pool
+        assert pool._max_queries == 1_000_000  # pyright: ignore[reportPrivateUsage]  # Why: asyncpg keeps the pool-level knobs private; see the docstring.
+        lifetime = float(pool._max_inactive_connection_lifetime)  # pyright: ignore[reportPrivateUsage]  # Why: same.
+        assert 0.75 * 300.0 <= lifetime <= 1.25 * 300.0
+        assert pool._minsize == 0  # pyright: ignore[reportPrivateUsage]  # Why: provider-backed pool, so 'auto' keeps the floor at 0 (#1323).
+
+
 # ── Rotation without private access ───────────────────────────────────
 
 
@@ -177,7 +218,7 @@ async def test_reload_credentials_swaps_the_pool_everywhere(pg_dsn: str) -> None
     await _prepare_schema(pg_dsn)
     stripped = _disable_ssl(pg_dsn).replace(f":{_CONTAINER_PASSWORD}@", "@")
     provider = _StaticProvider(_CONTAINER_PASSWORD)
-    factory = make_pg_pool_factory(stripped, provider, min_size=1, max_size=2)
+    factory = make_pg_pool_factory(stripped, provider, init_size=1, max_size=2)
 
     built: list[asyncpg.Pool] = []
 

@@ -29,7 +29,7 @@ def _patch_deregister(
     class _FakeConn:
         async def close(self) -> None: ...
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         return _FakeConn()
 
     async def fake_deregister(conn: Any, actor: str, **kwargs: Any) -> Any:

@@ -23,6 +23,7 @@ import json
 from typing import Any
 
 import asyncpg
+import pytest
 from pydantic import BaseModel
 
 from taskq.backend._protocol import JobId
@@ -514,3 +515,132 @@ class TestCrashMidWait:
         assert cleared >= 1
         row = await _node_row(wf_conn, wf_schema, flow_id, "spawn_join")
         assert "hold" not in row["metadata"]
+
+
+class TestChildWakeBatch:
+    """The child-terminal wake arm's batch contract: the terminal filter is
+    part of the window, not a post-LIMIT filter, and a hold a cancel already
+    resolved is never delivered.
+
+    Runs on a schema of its own: these tests seed child-flow rows whose only
+    job is to give the wake arm something to select, so they must not sit in
+    the module schema where the file's other pins walk every real run.
+    """
+
+    @pytest.fixture
+    async def wake_schema(self, pg_dsn: str) -> Any:
+        from taskq.testing.fixtures import pg_backend_on_throwaway_schema
+
+        async with pg_backend_on_throwaway_schema(pg_dsn, prefix="childwake") as app:
+            conn = await asyncpg.connect(pg_dsn)
+            try:
+                yield conn, app
+            finally:
+                await conn.close()
+
+    async def _seed_child_flow(
+        self,
+        conn: asyncpg.Connection,
+        schema: str,
+        status: str,
+    ) -> JobId:
+        from taskq._ids import new_uuid
+
+        child_id = JobId(new_uuid())
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '
+            "(id, actor, queue, payload, status, max_attempts, retry_kind, step_key, "
+            "metadata, fairness_key) "
+            "VALUES ($1, 'wf-child', 'default', '{}'::jsonb, $2, 3, 'transient', "
+            "'__flow__', $3::jsonb, $4)",
+            child_id,
+            status,
+            json.dumps({"flow_id": str(child_id), "workflow": "child_wake_batch"}),
+            str(child_id),
+        )
+        return child_id
+
+    async def _seed_join_hold(
+        self,
+        conn: asyncpg.Connection,
+        schema: str,
+        child_id: JobId,
+    ) -> JobId:
+        from taskq._ids import new_uuid
+        from taskq.workflows.api._hitl import CHILD_JOIN_SIGNAL_PREFIX
+
+        hold_id = JobId(new_uuid())
+        await conn.execute(
+            f'INSERT INTO "{schema}".wf_signals '
+            "(id, workflow_id, node_key, signal_name, hold_epoch, call_id, status) "
+            "VALUES ($1, $2, 'spawn_join', $3, 1, 'call:5:0', 'held')",
+            hold_id,
+            new_uuid(),
+            f"{CHILD_JOIN_SIGNAL_PREFIX}{child_id}",
+        )
+        return hold_id
+
+    async def test_a_terminal_child_is_woken_past_still_running_ones(
+        self, wake_schema: Any
+    ) -> None:
+        """A batch of one must still find the terminal child behind a queue of
+        still-running children. The window admits only joins whose child is
+        already terminal, so the LIMIT can never be spent on a hold that is
+        not ready - the starvation the post-LIMIT filter produced (the
+        lowest-id running child's hold filled every batch and the completed
+        child behind it was never delivered)."""
+        from taskq.workflows.api._hitl import sweep_child_joins
+
+        conn, app = wake_schema
+        schema = app.deps.settings.schema_name
+        running_holds = []
+        for _ in range(3):
+            child = await self._seed_child_flow(conn, schema, "running")
+            running_holds.append(await self._seed_join_hold(conn, schema, child))
+        terminal_child = await self._seed_child_flow(conn, schema, "succeeded")
+        terminal_hold = await self._seed_join_hold(conn, schema, terminal_child)
+
+        delivered = await sweep_child_joins(
+            app.deps.heartbeat_pool, render_workflow_sql(schema), batch_size=1
+        )
+
+        assert delivered == 1, (
+            f"the batch of one delivered {delivered} holds with a completed "
+            "child waiting behind still-running ones"
+        )
+        status = await conn.fetchval(
+            f'SELECT status FROM "{schema}".wf_signals WHERE id = $1',
+            terminal_hold,
+        )
+        assert status == "delivered", status
+        still_held = [
+            await conn.fetchval(f'SELECT status FROM "{schema}".wf_signals WHERE id = $1', hold)
+            for hold in running_holds
+        ]
+        assert still_held == ["held", "held", "held"], still_held
+
+    async def test_a_cancelled_hold_is_never_delivered(self, wake_schema: Any) -> None:
+        """An operator cancel that resolves the hold before the wake arm reaches
+        it wins: the hold keeps ``cancelled`` and the arm delivers nothing (a
+        delivery over a resolved hold would push a wake the request
+        retracted)."""
+        from taskq.workflows.api._hitl import cancel_run_signals, sweep_child_joins
+
+        conn, app = wake_schema
+        schema = app.deps.settings.schema_name
+        child = await self._seed_child_flow(conn, schema, "succeeded")
+        hold = await self._seed_join_hold(conn, schema, child)
+        cancelled = await cancel_run_signals(
+            conn,
+            schema=schema,
+            workflow_id=await conn.fetchval(
+                f'SELECT workflow_id FROM "{schema}".wf_signals WHERE id = $1', hold
+            ),
+        )
+        assert cancelled == 1
+
+        assert await sweep_child_joins(app.deps.heartbeat_pool, render_workflow_sql(schema)) == 0
+        status = await conn.fetchval(
+            f'SELECT status FROM "{schema}".wf_signals WHERE id = $1', hold
+        )
+        assert status == "cancelled", status

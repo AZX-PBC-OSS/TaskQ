@@ -573,8 +573,8 @@ async def test_isolate_self_fences_the_refund_commit_inside_the_select_update_wi
             await _age_started_at(conn, schema, job_id)
 
             # 2. The snapshot, taken exactly as _inner takes it (the real
-            #    rendered SELECT): attempt 1, stamp present - the stale view
-            #    the unguarded INSERT bound.
+            #    rendered SELECT): the row is stamped, its charge standing -
+            #    the view the arbiter has yet to replace.
             snapshot = await conn.fetch(
                 _SELECT_RUNNING_JOBS_SQL_TEMPLATE.format(schema=schema),
                 worker_id,
@@ -582,14 +582,18 @@ async def test_isolate_self_fences_the_refund_commit_inside_the_select_update_wi
                 [],
             )
             assert [r["id"] for r in snapshot] == [job_id]
-            assert snapshot[0]["attempt"] == 1
-            assert snapshot[0]["started_at"] is not None, (
+            standing = await conn.fetchrow(
+                f'SELECT attempt, started_at FROM "{schema}".jobs WHERE id = $1', job_id
+            )
+            assert standing is not None
+            assert standing["attempt"] == 1
+            assert standing["started_at"] is not None, (
                 "fixture broken: the snapshot must predate the refund"
             )
 
             # 3. Freeze the window: the holder parks the job row's lock
-            #    uncommitted, the real isolate_self runs - its SELECT sees
-            #    the stamped row, its arbiter parks on the holder's lock.
+            #    uncommitted, the real isolate_self runs - its candidate SELECT
+            #    sees the row id, its arbiter parks on the holder's lock.
             await holder.execute("BEGIN")
             await holder.execute(f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE', job_id)
             # The holder's own xid, read inside the locking transaction:
@@ -604,9 +608,8 @@ async def test_isolate_self_fences_the_refund_commit_inside_the_select_update_wi
                 await _wait_for_lock_waiter(conn, holder_xid)
 
                 # 4. THE REFUND, committed INSIDE the SELECT->UPDATE window:
-                #    the counter rolls 1 -> 0 and the stamp is un-stamped
-                #    while the isolate's snapshot already says attempt 1,
-                #    stamped.
+                #    the counter rolls 1 -> 0 and the stamp is un-stamped after
+                #    the pre-refund read above proved attempt 1 was standing.
                 refunded = await holder.fetch(
                     _RECONCILE_LOST_CLAIMS_SQL_TEMPLATE.format(schema=schema),
                     worker_id,

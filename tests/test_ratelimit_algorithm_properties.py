@@ -904,15 +904,19 @@ async def test_lost_redis_reply_charges_both_ledgers_within_a_bound(
 
         # ...and the PG fallback also granted: both stores hold a charge
         # for this one logical acquire (the double-admission, bounded).
+        # The spend is the durable evidence; the acquire's verdict is
+        # returned to its caller and never persisted into the state.
         row = await module_pg_pool.fetchrow(
             "SELECT (state->>'tokens')::float8 AS tokens, "  # noqa: S608  # Why: schema_name is pre-validated against _IDENT_RE at settings load time; the value is $1-bound
-            "(state->>'granted')::bool AS granted "
+            "state ? 'granted' AS has_decision_key "
             f'FROM "{module_pg_schema.schema_name}".rate_limit_buckets '
             "WHERE bucket_name=$1",
             tb.name,
         )
         assert row is not None
-        assert row["granted"] is True
+        assert row["has_decision_key"] is False, (
+            "the PG acquire persisted its verdict into rate_limit_buckets.state"
+        )
         assert row["tokens"] == pytest.approx(capacity - 1.0)
     finally:
         await real_client.aclose()

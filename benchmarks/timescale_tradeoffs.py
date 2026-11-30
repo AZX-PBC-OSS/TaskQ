@@ -113,6 +113,10 @@ from taskq.worker._leader_shared import (  # pyright: ignore[reportPrivateUsage]
 
 # ── Benchmark configuration ──────────────────────────────────────────────
 
+# The version the committed results were measured on. Deliberately not the tag
+# the test suite pins: a benchmark number is only comparable to the artifact it
+# was recorded in, so this moves with a re-measurement, never with a dependency
+# bump.
 IMAGE = "timescale/timescaledb:2.30.1-pg18"
 CONTAINER_PLAIN = "tq-tsbench-plain"
 CONTAINER_TS = "tq-tsbench-ts"

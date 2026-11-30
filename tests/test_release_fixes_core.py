@@ -322,9 +322,24 @@ def test_no_rendered_sql_template_uses_now() -> None:
     offenders: list[str] = []
     for field in dataclasses.fields(sql):
         value: object = getattr(sql, field.name)
-        # A couple of fields are column-name tuples, not SQL text; they are
-        # checked too so a future template field of either shape is covered.
-        parts = [value] if isinstance(value, str) else list(cast(tuple[str, ...], value))
+        # SqlTemplates carries three shapes of field, and only two are SQL:
+        # template text (str) and column-name tuples (checked too, so a future
+        # template field of either shape is covered). The rest are the
+        # get-or-create capability attestations that SELECT which conflict
+        # clause to render - ``on_conflict_do_select_pinned`` (bool | None),
+        # ``on_conflict_do_select_reprobe`` (Callable | None) and
+        # ``on_conflict_do_select_force_floor`` (bool). They carry no SQL text,
+        # so there is nothing here to police; the DO SELECT arms they select
+        # between are real str fields (``enqueue_do_select``,
+        # ``enqueue_batch_do_select``) and ARE walked below. Skipping them is
+        # not a coverage gap - it is the difference between a template and the
+        # switch that picks one.
+        if isinstance(value, str):
+            parts: list[str] = [value]
+        elif isinstance(value, tuple):
+            parts = list(cast(tuple[str, ...], value))
+        else:
+            continue
         if any("now()" in re.sub(r"--[^\n]*", "", part) for part in parts):
             offenders.append(field.name)
     assert offenders == [], (

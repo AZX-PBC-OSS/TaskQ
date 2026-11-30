@@ -307,14 +307,16 @@ def test_widened_budget_rederives_the_pool_bound_above_it() -> None:
 
 
 def test_deadline_family_is_the_exact_type_discipline() -> None:
-    """The deadline family -- the two shapes a bounded statement's
-    deadline can arrive as -- is ``TimeoutError`` EXACTLY (an
-    ``asyncio.timeout``/command-timeout firing or a cancelled await) or
-    the server's ``QueryCanceledError``. The exact-type check exists so
-    the classifier never mislabels a raw ``OSError`` (socket death,
-    reachable through ``TimeoutError``'s class hierarchy in neither
-    direction) as a deadline: the first-class-outcome contract depends
-    on this precision."""
+    """The deadline family -- the shapes a bounded statement's deadline can
+    arrive as -- is ``TimeoutError`` EXACTLY (an ``asyncio.timeout``/command-
+    timeout firing or a cancelled await), the server's ``QueryCanceledError``,
+    or a PostgreSQL ``transaction_timeout`` (FATAL 25P04, which reaches the
+    caller as the cause of the socket death it causes). The exact-type check
+    exists so the classifier never mislabels a raw ``OSError`` (socket death,
+    reachable through ``TimeoutError``'s class hierarchy in neither direction)
+    as a deadline: the first-class-outcome contract depends on this precision.
+    A bare connection error stays OUT of the family -- only one whose cause
+    chain carries the 25P04 is the batch's own bound firing."""
     assert _is_deadline_family(TimeoutError()) is True
     assert _is_deadline_family(asyncpg.QueryCanceledError("pin")) is True
     assert _is_deadline_family(OSError("socket died")) is False, (
@@ -323,6 +325,24 @@ def test_deadline_family_is_the_exact_type_discipline() -> None:
         "deadline family"
     )
     assert _is_deadline_family(asyncpg.InterfaceError("pool closed")) is False
+    assert _is_deadline_family(asyncpg.ConnectionDoesNotExistError("socket died")) is False, (
+        "an ordinary connection loss is infrastructure, not a deadline"
+    )
+    assert _is_deadline_family(_transaction_timeout_shape("rolled back")) is True, (
+        "a batch killed by its cumulative transaction_timeout is the bound "
+        "firing, whatever wrapper the driver raises"
+    )
+
+
+def _transaction_timeout_shape(message: str) -> BaseException:
+    """The exception chain asyncpg raises when 25P04 fires mid-statement."""
+    try:
+        raise asyncpg.TransactionTimeoutError("terminating connection due to transaction timeout")
+    except asyncpg.TransactionTimeoutError as timeout:
+        try:
+            raise asyncpg.ConnectionDoesNotExistError(message) from timeout
+        except asyncpg.ConnectionDoesNotExistError as chained:
+            return chained
 
 
 class _DeadlineFamilyBackend:

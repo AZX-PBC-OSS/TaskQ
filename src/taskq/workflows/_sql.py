@@ -22,16 +22,25 @@ Multi-row writes (fork fan-out, sweep fires, drain consumers) bind PARALLEL
 ARRAYS through ``unnest`` — one statement per table per batch, never one
 round trip per row (the 1000-child fan-out tx band's shape). Every ``id``
 column is minted APP-SIDE through the ``taskq._ids`` seam (uuid7) and bound
-as a parameter — DB-side and random-UUID generation are checker-banned
-(TID251), and the seam-only generation pin greps this package.
+as a parameter — random-UUID generation is checker-banned (TID251), and the
+seam-only generation pin greps this package — with one exception: the
+sweep's ``wf_join_fire`` row omits the column and takes the server-side
+``DEFAULT uuidv7()`` (01.00.44_03), because that id carries no meaning
+before the row exists.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 from taskq._sql_render import render as shared_render
+from taskq.backend._pg_capabilities import (
+    VersionSource,
+    conn_supports_on_conflict_do_select,
+)
+from taskq.backend._protocol import ConnLike
 from taskq.backend._sql_fragments import MIN_DEFERRAL_INTERVAL_SQL
 from taskq.constants import (
     PRIORITY_STAMP_INT_PATTERN,
@@ -39,6 +48,7 @@ from taskq.constants import (
     SMALLINT_MIN,
     require_schema,
 )
+from taskq.workflows._sql_claim import fence_current_claim_sql
 from taskq.workflows._sql_finalize import (
     COLLECT_FAN_IN_APPEND_SQL,
     COLLECT_FAN_IN_SQL,
@@ -69,6 +79,7 @@ from taskq.workflows._sql_finalize import (
     WF_EMIT_INTENT_GENERATION_SQL,
     WF_EMIT_INTENT_HANDLED_SQL,
     WF_EMIT_INTENT_LOCK_SQL,
+    WF_EMIT_INTENT_STAMP_DO_SELECT_SQL,
     WF_EMIT_INTENT_STAMP_SQL,
     WF_EMIT_MARKER_FLOW_BOUND_SQL,
     WF_EMIT_MARKER_SWEEP_SQL,
@@ -80,8 +91,10 @@ from taskq.workflows._sql_finalize import (
     WF_NOT_DRAINING_FENCE_SQL,
 )
 from taskq.workflows._sql_ledger import (
+    FLOW_RUN_INSERT_DO_SELECT_SQL,
     FLOW_RUN_INSERT_SQL,
     FLOW_RUN_READ_SQL,
+    LEDGER_CLAIM_IF_LIVE_SQL,
     LEDGER_CLAIM_SQL,
     LEDGER_FENCE_BY_ID_SQL,
     LEDGER_MEMOIZED_SQL,
@@ -183,13 +196,26 @@ _CANONICAL_SUBS: Final[tuple[tuple[str, str], ...]] = (
 
 @dataclass(frozen=True, slots=True)
 class WorkflowSql:
-    """The workflow statement bundle, rendered for one validated schema."""
+    """The workflow statement bundle, rendered for one validated schema.
+
+    Statements whose shape depends on the server are carried twice — the floor
+    render and the PostgreSQL 19 render — and chosen per checked-out connection
+    (:meth:`uses_on_conflict_do_select`, and the execution methods that act on
+    it: :meth:`claim_flow_run`, :meth:`stamp_emit_intent`). The bundle itself is
+    schema-scoped and knows nothing about which server it will meet.
+    """
 
     schema: str
     terminal_mark: str
     decrement: str
     decrement_absorbed: str
     fail_closed_cascade: str
+    #: The post-win current-claim fence (`_sql_claim.fence_current_claim_sql`,
+    #: each disposition's second statement): ``$1`` won ids, ``$2`` error
+    #: class. A separate statement because its snapshot must follow the
+    #: disposition's write — see the renderer's module docstring.
+    fence_cancelled_claims: str
+    fence_failed_claims: str
     flow_failed_gated: str
     collect_fan_in: str
     collect_fan_in_append: str
@@ -212,6 +238,10 @@ class WorkflowSql:
     emit_backpressure_wake: str
     emit_intent_lock: str
     emit_intent_stamp: str
+    #: The PG 19 render of the stamp: the conflicting arm returns the existing
+    #: record's own row instead of a second read (see
+    #: :meth:`WorkflowSql.stamp_emit_intent`).
+    emit_intent_stamp_do_select: str
     emit_intent_bound: str
     emit_intent_generation: str
     emit_intent_handled: str
@@ -236,6 +266,7 @@ class WorkflowSql:
     signals_retention: str
     node_progress_retention: str
     ledger_claim: str
+    ledger_claim_if_live: str
     ledger_substep_claim: str
     ledger_memoized: str
     ledger_substep_memoized: str
@@ -249,7 +280,12 @@ class WorkflowSql:
     node_edge: str
     node_defer: str
     flow_status: str
+    #: The run-key arbiter's two renders: PG 18 learns the existing run from a
+    #: follow-up read, PG 19's unlocked ``DO SELECT`` returns it in the same
+    #: round trip. Both project ``existed``; see
+    #: :meth:`WorkflowSql.claim_flow_run`.
     flow_run_insert: str
+    flow_run_insert_do_select: str
     flow_run_read: str
     workflow_rollup: str
     workflow_nodes: str
@@ -268,15 +304,59 @@ class WorkflowSql:
     progress_state_read_run: str
     progress_child_results: str
 
+    #: Whether this deployment's pool reaches a transaction-mode pooler
+    #: (``TASKQ_PG_IS_POOLED``). When ``True``, the floor ``ON CONFLICT DO NOTHING``
+    #: render is used so a pooler routing across PG 18/19 backends never emits
+    #: PG 19-only syntax onto an older server. When ``False`` (direct pool),
+    #: PG 19 connections use ``ON CONFLICT DO SELECT``.
+    prefer_sql: bool = False
+
+    def uses_on_conflict_do_select(self, conn: VersionSource) -> bool:
+        """Return True when *conn* is direct (not pooled) and on PostgreSQL 19+."""
+        return not self.prefer_sql and conn_supports_on_conflict_do_select(conn)
+
+    async def claim_flow_run(self, conn: ConnLike, params: Sequence[object]) -> Any:
+        statement = (
+            self.flow_run_insert_do_select
+            if self.uses_on_conflict_do_select(conn)
+            else self.flow_run_insert
+        )
+        return await conn.fetchrow(statement, *params)
+
+    async def stamp_emit_intent(self, conn: ConnLike, params: Sequence[object]) -> Any:
+        statement = (
+            self.emit_intent_stamp_do_select
+            if self.uses_on_conflict_do_select(conn)
+            else self.emit_intent_stamp
+        )
+        return await conn.fetchrow(statement, *params)
+
     @staticmethod
-    def build(schema: str) -> WorkflowSql:
+    def build(schema: str, *, prefer_sql: bool = False) -> WorkflowSql:
         """Render every constant for *schema* (validated via
         ``taskq.constants.require_schema``).
+
+        *prefer_sql* declares that this bundle's pool reaches a transaction-mode
+        pooler: the startup packet is then answered by the pooler, so the
+        statements that vary settle the server's version before a caller-owned
+        transaction writes (see :attr:`prefer_sql`). The default describes a
+        direct pool, where the metadata is the connection's own evidence and the
+        statements cost no round trip to select.
 
         All user-supplied values use ``$N`` parameter binding — only the
         schema identifier is interpolated, and it is validated here before
         any statement renders (the S608 rationale, the same discipline as
         ``backend/_sql_templates.render``).
+
+        Deliberately NOT memoised at the bundle level. The expensive half —
+        each statement's substitution — is already memoised by the shared
+        render (``taskq._sql_render``), so a rebuild is a few dozen dict
+        lookups and one frozen-dataclass construction. A schema-keyed bundle
+        cache WOULD change behaviour in-process: the suite's mutation pins
+        patch a statement constant and rebuild the bundle to prove the
+        mutated arm reds (``tests/test_wf_finalize_pins.py`` and its
+        siblings), and a cache would silently hand them the pre-mutation
+        bundle - a vacuous green where the pin exists to fail.
         """
         require_schema(schema)
 
@@ -291,6 +371,10 @@ class WorkflowSql:
             decrement=render(DECREMENT_SQL),
             decrement_absorbed=render(DECREMENT_ABSORBED_SQL),
             fail_closed_cascade=render(FAIL_CLOSED_CASCADE_SQL),
+            fence_cancelled_claims=render(
+                fence_current_claim_sql(("running", "awaited", "crashed"))
+            ),
+            fence_failed_claims=render(fence_current_claim_sql(("awaited",), won_status="failed")),
             flow_failed_gated=render(WF_FLOW_FAILED_GATED_SQL),
             collect_fan_in=render(COLLECT_FAN_IN_SQL),
             collect_fan_in_append=render(COLLECT_FAN_IN_APPEND_SQL),
@@ -313,6 +397,7 @@ class WorkflowSql:
             emit_backpressure_wake=render(EMIT_BACKPRESSURE_WAKE_SQL),
             emit_intent_lock=render(WF_EMIT_INTENT_LOCK_SQL),
             emit_intent_stamp=render(WF_EMIT_INTENT_STAMP_SQL),
+            emit_intent_stamp_do_select=render(WF_EMIT_INTENT_STAMP_DO_SELECT_SQL),
             emit_intent_bound=render(WF_EMIT_INTENT_BOUND_SQL),
             emit_intent_generation=render(WF_EMIT_INTENT_GENERATION_SQL),
             emit_intent_handled=render(WF_EMIT_INTENT_HANDLED_SQL),
@@ -337,6 +422,7 @@ class WorkflowSql:
             signals_retention=render(SIGNALS_RETENTION_SQL),
             node_progress_retention=render(NODE_PROGRESS_RETENTION_SQL),
             ledger_claim=render(LEDGER_CLAIM_SQL),
+            ledger_claim_if_live=render(LEDGER_CLAIM_IF_LIVE_SQL),
             ledger_substep_claim=render(LEDGER_SUBSTEP_CLAIM_SQL),
             ledger_memoized=render(LEDGER_MEMOIZED_SQL),
             ledger_substep_memoized=render(LEDGER_SUBSTEP_MEMOIZED_SQL),
@@ -351,6 +437,7 @@ class WorkflowSql:
             node_defer=render(NODE_DEFER_SQL),
             flow_status=render(FLOW_STATUS_SQL),
             flow_run_insert=render(FLOW_RUN_INSERT_SQL),
+            flow_run_insert_do_select=render(FLOW_RUN_INSERT_DO_SELECT_SQL),
             flow_run_read=render(FLOW_RUN_READ_SQL),
             workflow_rollup=render(WORKFLOW_ROLLUP_SQL),
             workflow_nodes=render(WORKFLOW_NODES_SQL),
@@ -367,4 +454,5 @@ class WorkflowSql:
             progress_state_read_node=render(PROGRESS_STATE_READ_NODE_SQL),
             progress_state_read_run=render(PROGRESS_STATE_READ_RUN_SQL),
             progress_child_results=render(PROGRESS_CHILD_RESULTS_SQL),
+            prefer_sql=prefer_sql,
         )

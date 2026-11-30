@@ -21,8 +21,7 @@ inside the same transaction as its driving UPDATE.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
@@ -112,22 +111,8 @@ class _CountingConn:
 
     # -- transaction boundary ------------------------------------------
 
-    def transaction(self, **kwargs: object) -> Any:
-        outer = self
-
-        @asynccontextmanager
-        async def _tx() -> AsyncGenerator[None]:
-            if outer._depth == 0:
-                outer.tx_rows_updated.append(0)
-                outer.tx_event_rows.append(0)
-            outer._depth += 1
-            try:
-                async with outer._conn.transaction(**kwargs):
-                    yield
-            finally:
-                outer._depth -= 1
-
-        return _tx()
+    def transaction(self, **kwargs: object) -> _CountingTx:
+        return _CountingTx(self, kwargs)
 
     def _note_rows(self, n: int) -> None:
         if self.tx_rows_updated:
@@ -177,6 +162,46 @@ class _CountingConn:
 def _is_event_insert(sql: str) -> bool:
     upper = sql.lstrip().upper()
     return upper.startswith("INSERT INTO") and ".JOB_EVENTS" in upper
+
+
+class _CountingTx:
+    """Transaction stand-in that opens the real one and records the frame."""
+
+    def __init__(self, outer: _CountingConn, kwargs: dict[str, object]) -> None:
+        self._outer = outer
+        self._kwargs = kwargs
+        self._tx: Any = None
+
+    async def start(self) -> None:
+        if self._outer._depth == 0:
+            self._outer.tx_rows_updated.append(0)
+            self._outer.tx_event_rows.append(0)
+        self._outer._depth += 1
+        self._tx = self._outer._conn.transaction(**self._kwargs)
+        await self._tx.start()
+
+    async def commit(self) -> None:
+        try:
+            await self._tx.commit()
+        finally:
+            self._outer._depth -= 1
+
+    async def rollback(self) -> None:
+        try:
+            await self._tx.rollback()
+        finally:
+            self._outer._depth -= 1
+
+    async def __aenter__(self) -> None:
+        await self.start()
+
+    async def __aexit__(self, exc_type: object, *args: object) -> None:
+        # asyncpg's Transaction supports both shapes; the double keeps both so
+        # the code under test can use either.
+        if exc_type is None:
+            await self.commit()
+        else:
+            await self.rollback()
 
 
 def _uuid_array_len(args: Sequence[object]) -> int:

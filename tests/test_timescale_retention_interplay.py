@@ -96,7 +96,11 @@ from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Wh
 from taskq.constants import RECLAIM_OUTBOX_RETENTION_MULTIPLIER
 from taskq.migrate import apply_pending
 from taskq.settings import WorkerSettings
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.timescale import enable_hypertables
 from taskq.worker.leader import archive_expiry_sweep, prune_terminal_jobs
 
@@ -116,7 +120,7 @@ _TEST_EVENT_RETENTION = timedelta(days=1)
 _AGED_ARCHIVE_FINISHED_AT = timedelta(days=3.5)  # boundary: 2 days
 _AGED_EVENT_OCCURRENCE = timedelta(days=2.5)  # boundary: 1 day
 
-_TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.30.1-pg18"
+_TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.32.1-pg18"
 _TIMESCALE_IMAGE = os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or _TIMESCALE_IMAGE_DEFAULT
 
 
@@ -129,12 +133,14 @@ def timescale_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE,
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 

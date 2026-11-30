@@ -509,8 +509,12 @@ async def ensure_emit_capacity(
     from taskq.workflows._capability import verify_emit_capacity_objects
 
     await verify_emit_capacity_objects(conn, wsql.schema)
-    await conn.execute(wsql.emit_intent_stamp, flow_id, bound)
-    row = await conn.fetchrow(wsql.emit_intent_bound, flow_id)
+    row = await wsql.stamp_emit_intent(conn, (flow_id, bound))
+    if row is None:
+        # Only the PostgreSQL 18 render returns nothing here: its DO NOTHING
+        # cannot answer a conflicting stamp, so the stored record is read back.
+        # (The PostgreSQL 19 render returns the existing record itself.)
+        row = await conn.fetchrow(wsql.emit_intent_bound, flow_id)
     if row is None or row["bound"] is None:
         raise EmitCapacityCorruptionError(
             f"the bounded run {flow_id} has no capacity record after its stamp"
@@ -1546,7 +1550,20 @@ async def fence_not_draining_parked_sources(
         child_id,
     )
     fenced = int(row["fenced_count"]) if row is not None else 0
-    if fenced:
+    if fenced and row is not None:
+        # THE POST-WIN FENCE (the same law as the cancel and cascade seats):
+        # this statement's own ledger CTE decided from a snapshot taken
+        # before it waited for the park rows' locks, so a claim committed
+        # mid-wait is invisible to it. The next statement's snapshot follows
+        # the write, so the parked source's current claim is fenced there —
+        # one statement for the whole winner set, in the caller's tx.
+        fenced_ids: list[JobId] = list(row["fenced_ids"] or ())
+        if fenced_ids:
+            await conn.execute(
+                wsql.fence_failed_claims,
+                fenced_ids,
+                WORKFLOW_NOT_DRAINING_CLASS,
+            )
         # THE ONE ATTRIBUTE CONTRACT (M-3's correction): both seats (this
         # cascade seat and the maintenance seat) emit exactly
         # ``error_class`` — the same constant — so an error_class

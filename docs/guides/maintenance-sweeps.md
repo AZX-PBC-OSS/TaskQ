@@ -122,20 +122,44 @@ ratchet and the watermark violation in one shape. If a known-large recovery is
 coming (planned fleet restart), raise `TASKQ_SWEEP_DRAIN_BATCHES` for the
 duration rather than removing the bound.
 
-### Two supporting choices
+### Supporting choices
 
-- **`SET LOCAL`, with capture and restore.** The batch timeout is applied via
-  `set_config('statement_timeout', ..., true)`: `SET LOCAL` semantics with a
-  bindable value. The previous value is captured first and restored on the
-  success path *inside the still-open transaction*, because `SET LOCAL`'s
-  scope is the whole transaction: a sweep nested in a caller's open
-  transaction (asyncpg runs it as a savepoint) would otherwise leak its bound
-  past the savepoint release onto the caller's subsequent statements. On the
-  error path no restore is needed; the savepoint rollback restores the
-  setting via the server's subtransaction stack. A session-level `SET` would
-  be simpler and wrong: it outlives the pooled connection's checkout and
-  silently caps unrelated borrowers (dispatch, archive) at a timeout they
-  never asked for.
+- **`SET LOCAL`, with capture and apply in one round trip.** The batch's
+  bounds are applied by one statement carrying `set_config('statement_timeout',
+  ..., true)` and `set_config('transaction_timeout', ..., true)`: `SET LOCAL`
+  semantics with bindable values, and no extra latency per batch from the
+  second bound. The previous `statement_timeout` is captured in that same
+  statement and restored on the success path *inside the still-open
+  transaction*, because `SET LOCAL`'s scope is the whole transaction: a sweep
+  nested in a caller's open transaction (asyncpg runs it as a savepoint) would
+  otherwise leak its bound past the savepoint release onto the caller's
+  subsequent statements. On the error path no restore is needed; the savepoint
+  rollback restores the setting via the server's subtransaction stack. A
+  session-level `SET` would be simpler and wrong: it outlives the pooled
+  connection's checkout and silently caps unrelated borrowers (dispatch,
+  archive) at a timeout they never asked for.
+  `src/taskq/backend/_txn_gucs.py` owns this lifecycle for every batch writer,
+  including the two cases that must not be got wrong: a batch killed by the
+  cumulative bound (FATAL, SQLSTATE 25P04) never attempts its restore or its
+  transaction exit on the closed socket, and a batch running inside a
+  caller-owned transaction never arms a cumulative bound it would then outlive.
+- **The cumulative `transaction_timeout` (the backstop).** Per-statement
+  bounds cannot see the total: several statements each inside their own
+  `statement_timeout`, plus the client-side work between them, can still hold
+  one transaction open for a long time. Each TaskQ-owned batch therefore also
+  arms `transaction_timeout` at `statement_timeout × (statements in the batch
+  + 1) + 5 s` (the extra statement is the capture/bound statement; the margin
+  covers the commit round trip and the work between statements). It is a net
+  for the batch that is stuck, not a second tuning knob: nothing legitimate
+  reaches it, and reaching it is FATAL - the server terminates the backend, so
+  the failure arrives as a connection error caused by the timeout
+  (`TransactionTimeoutError`, `is_transaction_timeout`), counts as the deadline
+  family for the sweep breaker and `sweep_timeouts`, and takes the batch's
+  socket with it. A server- or session-level `transaction_timeout` an operator
+  set is *not* overridden (PostgreSQL only arms the timer while none is
+  running): the timeout event then reports `derived_bound_armed=false` with the
+  operator bound's value, and an idle kill past that bound is still tagged as
+  the deadline family.
 - **The two-clock split and the microsecond ladder.** Row-*selection* bounds
   use `statement_timestamp()` (STABLE, so the planner can use it as a btree
   index condition: a `clock_timestamp()` bound degrades every snap to a

@@ -7,7 +7,7 @@
 wrappers that delegate.
 """
 
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -19,6 +19,7 @@ import structlog
 from asyncpg.exceptions import (
     InternalClientError,
     LockNotAvailableError,
+    ProtocolViolationError,
     UniqueViolationError,
 )
 
@@ -85,6 +86,73 @@ __all__ = [
 ]
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+
+class _StaleCopySchemaError(Exception):
+    """Unwind one attempt after the COPY itself reports a stale descriptor.
+
+    ``copy_records_to_table`` prepares its ``SELECT <cols> FROM <table>
+    LIMIT 1`` introspection (and caches it with the rest of the statement
+    cache) to learn the binary codec of every copied column. A migration
+    that changes a copied column's binary layout leaves that descriptor
+    encoding the old width, and the next COPY raises
+    :class:`asyncpg.exceptions.ProtocolViolationError` until the driver's
+    cache is dropped.
+
+    This marker exists so the retry boundary catches that failure only at
+    the COPY call. Catching ``ProtocolViolationError`` around the whole
+    batch would also catch a later fixup failure; on a bare connection the
+    COPY has already committed by then, so re-driving it would be wrong.
+    """
+
+    def __init__(self, error: ProtocolViolationError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
+async def _recovering_from_stale_copy_schema[T](
+    conn: ConnLike,
+    run: Callable[[], Awaitable[T]],
+) -> T:
+    """Run *run*, reloading asyncpg's schema cache and retrying once when a
+    COPY fails against stale cached table introspection.
+
+    *run* performs the whole copy attempt (its own transaction, when it
+    owns one) so the retry starts from a clean transaction: a failed COPY
+    poisons whatever transaction it ran in, and the caller's retry has to
+    begin after that rollback.
+
+    A stale-descriptor COPY that fails inside a transaction this code does
+    not own cannot be recovered here: PostgreSQL has already aborted the
+    caller's transaction, and only its owner may roll it back (or retry
+    through a savepoint it owns). The same goes for a connection the driver
+    has already closed (a protocol violation severe enough to kill it): the
+    original error propagates unchanged either way, so the caller sees the
+    real cause rather than a swallowed retry.
+    """
+    try:
+        return await run()
+    except _StaleCopySchemaError as exc:
+        error = exc.error
+        if conn.is_in_transaction() or conn.is_closed():
+            raise error from None
+        logger.info(
+            "enqueue-batch-fast-stale-copy-schema",
+            kind="enqueue_batch_fast_stale_copy_schema",
+            error=repr(error),
+        )
+        # asyncpg's native remedy: drop this physical connection's
+        # statement/type caches so the retry re-prepares the introspection
+        # against the migrated table. Other pool members recover on their own
+        # first stale COPY.
+        await conn.reload_schema_state()
+        try:
+            return await run()
+        except _StaleCopySchemaError as retry_exc:
+            # Keep the driver's public exception contract on a genuine
+            # protocol fault or a permanent post-DDL failure.
+            raise retry_exc.error from None
+
 
 _SINGLETON_CONSTRAINT_NAME = "jobs_singleton_uniq"
 
@@ -190,27 +258,22 @@ _UNATTRIBUTED_SINGLETON_ACTOR: Final[str] = "<unattributed>"
 
 @asynccontextmanager
 async def _optional_savepoint(conn: ConnLike, *, enabled: bool) -> AsyncGenerator[None, None]:
-    """Enter a transaction scope on *conn* when *enabled*, else a no-op scope.
-
-    Nested inside an open transaction asyncpg opens a SAVEPOINT; on a
-    bare connection it opens a real short transaction. Either way an
-    exception raised inside rolls the scope back before propagating, so
-    a statement error can be converted to a typed error without aborting
-    the surrounding scope, the caller-owned-transaction discipline the
-    bounded advisory acquire (``taskq._advisory``) and the token-bucket
-    lock read already follow.
-
-    Why a flag-gated context manager instead of an ``if`` at the call
-    site: the guarded statement stays a single literal call, the
-    twenty-plus-parameter enqueue INSERT must not exist as two copies
-    that can drift, while each arm opts in explicitly, keeping the
-    arms that need no savepoint on their zero-extra-round-trip path.
-    """
     if enabled:
         async with conn.transaction():
             yield
     else:
         yield
+
+
+def _row_existed(rec: Any) -> bool:
+    """Whether one get-or-create RETURNING row reports an existing row.
+
+    Only the PG 19 render projects the flag (``RETURNING (OLD.id IS NOT NULL) AS
+    existed``): the PG 18 render's ``DO NOTHING`` can only ever return a fresh
+    insert's row, so an absent column IS the fresh-insert answer. That keeps one
+    decode - and one row shape - for every call site.
+    """
+    return bool(rec["existed"]) if "existed" in rec else False
 
 
 _DEDUP_WARN_PER_HIT_LIMIT: Final[int] = 3
@@ -1156,8 +1219,7 @@ async def _enqueue_on_conn(
                 # command_timeout, which owns the network-black-hole
                 # regime; the GUC owns the lock-wait regime.
                 await conn.execute(_LOCK_TIMEOUT_SET_SQL, f"{round(idempotency_lock_timeout_ms)}ms")
-            rec = await conn.fetchrow(
-                sql.enqueue,
+            insert_params = (
                 args.id,
                 args.actor,
                 args.queue,
@@ -1186,6 +1248,11 @@ async def _enqueue_on_conn(
                 args.retry_jitter,
                 args.parent_id,
             )
+
+            insert_sql = (
+                sql.enqueue_do_select if sql.uses_on_conflict_do_select(conn) else sql.enqueue
+            )
+            rec = await conn.fetchrow(insert_sql, *insert_params)
             if mark_wrote is not None:
                 # The INSERT is acknowledged: on the autocommit paths it is
                 # committed (a re-run would duplicate the row); on
@@ -1262,7 +1329,9 @@ async def _enqueue_on_conn(
             ) from exc
         raise
     if rec is not None:
-        is_new = True
+        # The row the statement returned says which arm served it (see
+        # _row_existed), so the version never reaches this decision.
+        is_new = not _row_existed(rec)
     else:
         rec = await conn.fetchrow(
             sql.enqueue_select_by_key,
@@ -1284,7 +1353,10 @@ async def _enqueue_on_conn(
             # never terminal, so it cannot re-enter the prune window
             # inside this call. The guard stops the recursion: a second
             # miss is a shape this argument cannot explain, the same
-            # loud RuntimeError as before.
+            # loud RuntimeError as before. (A server with
+            # ``ON CONFLICT DO SELECT`` never takes this arm: the statement
+            # returns the stored row itself, so the read-back race it
+            # describes does not exist there.)
             if args.idempotency_key is not None and not _pop_retry:
                 return await _enqueue_on_conn(
                     conn,
@@ -1439,7 +1511,7 @@ async def _enqueue(
     # an id across calls, which keeps its documented raise.
     zombie_possible = {"armed": False}
 
-    async def _attempt(guard: _RetryGuard) -> JobRow:
+    async def _attempt(guard: _RetryGuard, bundle: SqlTemplates) -> JobRow:
         # Retry-safety under the wrapper: the guard's flag is marked inside
         # _enqueue_on_conn at the INSERT's acknowledgement, so a retry only
         # runs when no write was acknowledged (the poisoned-connection
@@ -1449,7 +1521,7 @@ async def _enqueue(
             async with guard.checkout() as conn:
                 return await _enqueue_on_conn(
                     conn,
-                    sql,
+                    bundle,
                     schema,
                     clock,
                     args,
@@ -1466,13 +1538,8 @@ async def _enqueue(
         except UniqueViolationError as exc:
             if exc.constraint_name != _JOBS_PK_CONSTRAINT_NAME or not zombie_possible["armed"]:
                 raise
-            return await _read_back_landed_enqueue(guard, sql, args)
+            return await _read_back_landed_enqueue(guard, bundle, args)
 
-        # One retry on a fresh statement. If the violation was a same-pair
-        # race, the conflicting row is now committed (a unique-violation report
-        # means the other transaction committed) and the composite arbiter
-        # dedupes cleanly below. If it was genuine cross-scope reuse, the
-        # legacy index violates again and the public typed error is raised.
         try:
             return await _arm()
         except _LegacyIdempotencyKeyConflictError as exc:
@@ -1500,7 +1567,7 @@ async def _enqueue(
 
     async def _zombie_watching_attempt(guard: _RetryGuard) -> JobRow:
         try:
-            return await _attempt(guard)
+            return await _attempt(guard, sql)
         except InternalClientError:
             # The wrapper's retry family: if this call's write is the one
             # that committed unacknowledged, the wrapper's re-run may
@@ -1718,6 +1785,7 @@ async def _enqueue_batch(
         conn: ConnLike,
         *,
         owns_transaction: bool,
+        bundle: SqlTemplates,
     ) -> tuple[list[JobRow], list[MaxPendingExceededError], dict[str, list[int]]]:
         # owns_transaction: the transaction on *conn* (if any) is this
         # call's own and ends with it, a refusal may abort it outright.
@@ -1828,14 +1896,35 @@ async def _enqueue_batch(
             # The INSERT returns the full rows (RETURNING *), so the new
             # rows need no re-read by id. asyncpg's uuid codec already
             # returns stdlib uuid.UUID, so the ids key directly.
-            new_recs_by_id: dict[UUID, object] = {rec["id"]: rec for rec in returning_recs}
+            #
+            # The partition reads the statement's own ``existed`` verdict (see
+            # _row_existed). A PG 19 conflict therefore arrives WITH its stored
+            # row and needs no second statement, and an in-batch duplicate is
+            # just the second occurrence reporting the row the first wrote. The
+            # PG 18 render returns no conflict rows at all, so the read-back
+            # below fills that gap exactly as before.
+            new_recs_by_id: dict[UUID, object] = {
+                rec["id"]: rec for rec in returning_recs if not _row_existed(rec)
+            }
+            existing_by_idem: dict[tuple[str, str], object] = {
+                (rec["idempotency_scope"], str(rec["idempotency_key"])): rec
+                for rec in returning_recs
+                if _row_existed(rec)
+            }
 
             collision_pairs: list[tuple[str, str]] = []
+            fresh_ids = set(new_recs_by_id)
             for args in admitted_args:
-                if args.idempotency_key is not None and args.id not in new_recs_by_id:
-                    collision_pairs.append((args.idempotency_scope, str(args.idempotency_key)))
+                # One fresh row can answer only one occurrence of its id. A
+                # repeated id with the same idempotency pair is a conflict on
+                # the later occurrence, not another fresh copy of the first.
+                is_fresh = args.id in fresh_ids
+                fresh_ids.discard(args.id)
+                if args.idempotency_key is not None and not is_fresh:
+                    pair = (args.idempotency_scope, str(args.idempotency_key))
+                    if pair not in existing_by_idem:
+                        collision_pairs.append(pair)
 
-            existing_by_idem: dict[tuple[str, str], object] = {}
             if collision_pairs:
                 collision_scopes = [p[0] for p in collision_pairs]
                 collision_keys = [p[1] for p in collision_pairs]
@@ -1861,7 +1950,7 @@ async def _enqueue_batch(
             try:
                 result: list[JobRow] = []
                 for args in admitted_args:
-                    new_rec = new_recs_by_id.get(args.id)
+                    new_rec = new_recs_by_id.pop(args.id, None)
                     if new_rec is not None:
                         result.append(_job_row_from_record(new_rec))  # type: ignore[arg-type]  # Why: asyncpg Record is duck-typed; _job_row_from_record accepts asyncpg.Record at runtime
                     elif (
@@ -1912,12 +2001,15 @@ async def _enqueue_batch(
             singleton_batch = any(args.metadata.get("singleton") is True for args in admitted_args)
             keyed_batch = any(args.idempotency_key is not None for args in admitted_args)
             async with _optional_savepoint(
-                conn, enabled=singleton_batch or (keyed_batch and not owns_transaction)
+                conn,
+                enabled=singleton_batch or (keyed_batch and not owns_transaction),
             ):
-                returning_recs = await conn.fetch(
-                    sql.enqueue_batch,
-                    *insert_cols,
+                batch_sql = (
+                    bundle.enqueue_batch_do_select
+                    if bundle.uses_on_conflict_do_select(conn)
+                    else bundle.enqueue_batch
                 )
+                returning_recs = await conn.fetch(batch_sql, *insert_cols)
                 result = await _assemble(returning_recs)
         except UniqueViolationError as exc:
             if exc.constraint_name == _LEGACY_IDEMPOTENCY_KEY_CONSTRAINT_NAME:
@@ -1992,7 +2084,7 @@ async def _enqueue_batch(
         # for the lock above.
         async with connection.transaction():
             rows, refusals, refused_indices = await _insert_on_conn(
-                connection, owns_transaction=True
+                connection, owns_transaction=True, bundle=sql
             )
         if refusals:
             raise BatchMaxPendingExceededError(
@@ -2005,7 +2097,7 @@ async def _enqueue_batch(
     if connection is not None:
         try:
             rows, refusals, refused_indices = await _insert_on_conn(
-                connection, owns_transaction=False
+                connection, owns_transaction=False, bundle=sql
             )
         except _LegacyIdempotencyKeyConflictError as exc:
             # Caller owns the transaction scope -- a retry needs a fresh
@@ -2026,36 +2118,30 @@ async def _enqueue_batch(
 
     async def _attempt_pool(
         guard: _RetryGuard,
+        conn: ConnLike,
     ) -> tuple[list[JobRow], list[MaxPendingExceededError], dict[str, list[int]]]:
-        # Retry-safety under the wrapper: the flag is marked only after the
-        # transaction's COMMIT is acknowledged: a parked/dead connection
-        # failing any statement inside the transaction rolled the whole
-        # batch back server-side, so a retry re-runs it atomically and
-        # duplicates nothing; after the COMMIT (e.g. the release) the flag
-        # refuses the retry.
-        async with guard.checkout() as conn:
-            async with conn.transaction():
-                rows_out, refusals_out, refused_out = await _insert_on_conn(
-                    conn, owns_transaction=True
-                )
+        async with conn.transaction():
+            rows_out, refusals_out, refused_out = await _insert_on_conn(
+                conn, owns_transaction=True, bundle=sql
+            )
         guard.mark_wrote()
         return rows_out, refusals_out, refused_out
 
     async def _attempt_pool_with_legacy_retry(
         guard: _RetryGuard,
     ) -> tuple[list[JobRow], list[MaxPendingExceededError], dict[str, list[int]]]:
+        async def _attempt() -> tuple[
+            list[JobRow], list[MaxPendingExceededError], dict[str, list[int]]
+        ]:
+            async with guard.checkout() as conn:
+                return await _attempt_pool(guard, conn)
+
         try:
-            return await _attempt_pool(guard)
+            return await _attempt()
         except _LegacyIdempotencyKeyConflictError as exc:
             public = exc.to_public()
-            # One retry on a fresh transaction (see _enqueue for the rationale).
-            # The first attempt's statement failure aborted its transaction, so
-            # nothing from it persisted and the whole batch re-executes cleanly;
-            # same-pair-raced items now dedupe via the composite arbiter and the
-            # follow-up fetch, while genuine cross-scope reuse violates the legacy
-            # index again and surfaces as the public typed error.
             try:
-                return await _attempt_pool(guard)
+                return await _attempt()
             except _LegacyIdempotencyKeyConflictError as exc:
                 logger.warning("scoped-idempotency-migration-pending-batch")
                 raise public from exc.original or exc
@@ -2096,6 +2182,11 @@ async def _enqueue_batch_fast(
      the whole list, so the default ``0`` is the live behavior, the
      parameter exists so a future chunked COPY caller gets stream-global
      indices by construction instead of re-growing the local-index defect.
+
+     A COPY whose cached table introspection predates a migration (a copied
+     column's type changed between batches) is retried once after
+     ``Connection.reload_schema_state()``; see
+     :func:`_recovering_from_stale_copy_schema`.
     """
     if not args_list:
         raise ValueError("args_list must not be empty")
@@ -2254,12 +2345,19 @@ async def _enqueue_batch_fast(
             keyed_batch = any(args.idempotency_key is not None for args in admitted_args)
             singleton_batch = any(args.metadata.get("singleton") is True for args in admitted_args)
             async with _optional_savepoint(conn, enabled=keyed_batch or singleton_batch):
-                result = await conn.copy_records_to_table(
-                    "jobs",
-                    records=copy_records,
-                    columns=sql.copy_enqueue_columns,
-                    schema_name=schema,
-                )
+                try:
+                    result = await conn.copy_records_to_table(
+                        "jobs",
+                        records=copy_records,
+                        columns=sql.copy_enqueue_columns,
+                        schema_name=schema,
+                    )
+                except ProtocolViolationError as exc:
+                    # Mark only the COPY failure. The recovery wrapper outside
+                    # the transaction can then unwind and re-drive the whole
+                    # attempt without mistaking a later fixup error for a
+                    # stale descriptor.
+                    raise _StaleCopySchemaError(exc) from exc
         except UniqueViolationError as exc:
             if exc.constraint_name == _LEGACY_IDEMPOTENCY_KEY_CONSTRAINT_NAME:
                 # Rolling-deploy overlap window (see _enqueue_on_conn's
@@ -2380,6 +2478,14 @@ async def _enqueue_batch_fast(
             admitted_count=admitted_count,
         )
 
+    async def _copy_in_owned_transaction(
+        conn: ConnLike,
+    ) -> tuple[int, list[MaxPendingExceededError], dict[str, list[int]]]:
+        # One attempt's transaction, owned by this call: a failed COPY rolls
+        # it back before the stale-schema recovery can retry.
+        async with conn.transaction():
+            return await _copy_on_conn(conn)
+
     if (
         connection is not None
         and not connection.is_in_transaction()
@@ -2396,14 +2502,17 @@ async def _enqueue_batch_fast(
         # call returns its refusals instead of raising, the wrapper
         # commits the admitted rows, and the typed error raises only
         # after that commit (pool-path parity).
-        async with connection.transaction():
-            count, refusals, refused_indices = await _copy_on_conn(connection)
+        count, refusals, refused_indices = await _recovering_from_stale_copy_schema(
+            connection, lambda: _copy_in_owned_transaction(connection)
+        )
         if refusals:
             _raise_refusals(refusals, refused_indices, count)
         return count
 
     if connection is not None:
-        count, refusals, refused_indices = await _copy_on_conn(connection)
+        count, refusals, refused_indices = await _recovering_from_stale_copy_schema(
+            connection, lambda: _copy_on_conn(connection)
+        )
         if refusals:
             # Caller owns this open transaction; its commit/rollback
             # decides the admitted rows' durability (see the typed
@@ -2419,8 +2528,9 @@ async def _enqueue_batch_fast(
         # rolled the whole COPY back, so the retry re-runs it atomically;
         # past the COMMIT the flag refuses the retry.
         async with guard.checkout() as conn:
-            async with conn.transaction():
-                count_out, refusals_out, refused_out = await _copy_on_conn(conn)
+            count_out, refusals_out, refused_out = await _recovering_from_stale_copy_schema(
+                conn, lambda: _copy_in_owned_transaction(conn)
+            )
         guard.mark_wrote()
         return count_out, refusals_out, refused_out
 

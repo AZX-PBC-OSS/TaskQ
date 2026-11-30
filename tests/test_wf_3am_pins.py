@@ -228,7 +228,7 @@ def _patch_db(monkeypatch: pytest.MonkeyPatch, row: dict[str, Any] | None) -> No
 
         async def close(self) -> None: ...
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         return _FakeConn()
 
     monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)

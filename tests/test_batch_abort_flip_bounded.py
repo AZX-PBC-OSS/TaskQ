@@ -62,6 +62,15 @@ class _FakeTx:
     async def __aexit__(self, *args: object) -> None:
         return None
 
+    async def start(self) -> None:
+        self._conn.transactions_opened += 1
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
 
 class _AbortConn:
     """asyncpg connection stand-in recording every awaited statement.
@@ -89,6 +98,9 @@ class _AbortConn:
 
     def is_in_transaction(self) -> bool:
         return self._nested
+
+    def is_closed(self) -> bool:
+        return False
 
     def transaction(self) -> _FakeTx:
         # Real shape: a bare connection gets a real short transaction, a
@@ -120,10 +132,19 @@ class _AbortConn:
         return None
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
-        # The batch statement_timeout capture (a GUC read), the drain's
-        # only fetch use on this path.
+        # The one fetch shape this path makes: the batch's GUC capture (both
+        # previous values, and the transaction bound in milliseconds, in one
+        # row).
         self.executed.append(_squeezed(sql))
-        return [{"current_setting": "0"}]
+        return [
+            {
+                "prev_statement_timeout": "0",
+                "prev_transaction_timeout": "0",
+                "prev_transaction_timeout_ms": 0,
+                "applied_statement_timeout_ms": 0,
+                "prev_plan_cache_mode": "auto",
+            }
+        ]
 
 
 async def test_flip_under_a_held_row_times_out_bounded_and_writes_nothing() -> None:
@@ -203,3 +224,37 @@ async def test_uncontended_flip_on_an_owned_connection_sets_the_budget_once() ->
     assert len([s for s in conn.executed if _LOCK_TIMEOUT_SET in s]) == 1
     flips = [s for s in conn.executed if _FLIP_NEEDLE in s]
     assert len(flips) == 1
+
+
+async def test_an_owned_page_pins_the_plan_cache_in_one_statement_and_restores_nothing() -> None:
+    """The plan-cache pin costs one statement on a page that owns its
+    transaction, and no restore: the exit reverts the ``SET LOCAL``.
+
+    Regression caught: a separate capture and ``set_config`` (two round trips)
+    plus a restore (a third) on every page of every drain.
+    """
+    page = {"matched_count": 1, "aborted_count": 1, "last_id": UUID(int=1)}
+    conn = _AbortConn(nested=False, flip_raises=False, page_rows=[page, page])
+
+    assert await abort_batch(conn, _SQL, _BATCH_ID) == 1
+
+    plan_statements = [s for s in conn.executed if "plan_cache_mode" in s]
+    assert len(plan_statements) == 1, (
+        "one page must spend exactly one plan-cache statement (the capture and "
+        f"the pin fused), got {plan_statements!r}"
+    )
+
+
+async def test_a_nested_page_restores_the_callers_plan_cache_mode() -> None:
+    """A page inside the caller's transaction restores ``plan_cache_mode``:
+    its ``SET LOCAL`` outlives the savepoint's release."""
+    page = {"matched_count": 1, "aborted_count": 1, "last_id": UUID(int=1)}
+    conn = _AbortConn(nested=True, flip_raises=False, page_rows=[page, page])
+
+    assert await abort_batch(conn, _SQL, _BATCH_ID) == 1
+
+    plan_statements = [s for s in conn.executed if "plan_cache_mode" in s]
+    assert len(plan_statements) == 2, (
+        "the pin and one restore is the nested page's whole plan-cache cost, "
+        f"got {plan_statements!r}"
+    )

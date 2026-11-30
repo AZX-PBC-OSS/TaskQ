@@ -8,10 +8,12 @@ From a fresh install to a running worker dispatching its first job.
 
 - Python 3.12 or later
 - `uv` or `pip` for package management
-- Postgres **15 minimum; 15–18 covered by CI** (the bundled Docker Compose pins
-  the `postgres:18` image for dev) — see
+- Postgres **18.6 minimum; 18.6+ and 19 covered by CI** (TaskQ follows a
+  `cloud major - 1` support floor, and within PG 18 the enforced patch level is
+  18.6 — earlier 18.x releases are refused at startup; the bundled Docker
+  Compose pins the `postgres:18.7` image for dev) — see
   [Installation: prerequisites](installation.md#prerequisites) for the full
-  support matrix
+  support policy
 - Redis (optional; required only for real-time progress fanout and admin UI live updates)
 
 ---

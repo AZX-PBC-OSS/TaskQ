@@ -28,15 +28,15 @@ import structlog
 
 from taskq.backend._protocol import AttemptRow, CancelPhase, JobId, JobRow
 from taskq.backend._sql_fragments import DEADLINE_EXCEEDED_MESSAGE
-from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: the twins must enforce the identical contract the Postgres sweeps enforce: one validator, one message map, one disposition map and total lookup, one seam, no drift.
+from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: the twins must enforce the identical contract the Postgres sweeps enforce: one message map, one disposition map and total lookup, one seam, no drift.
     _ATTEMPT_MESSAGES,
     _reclaim_disposition,
-    _validate_positive,
 )
 from taskq.constants import (
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     ERROR_CLASS_DEADLINE_EXCEEDED,
     ERROR_CLASS_WORKER_CRASHED,
+    validate_positive,
 )
 from taskq.obs import record_deadline_exceeded_swept, record_reclaimed_jobs
 from taskq.retry import (  # pyright: ignore[reportPrivateUsage]  # Why: the twin must compute the identical reclaim delay the SQL fragment computes, one curve twin, one hash fraction, no drift surface.
@@ -64,7 +64,7 @@ async def _scheduled_to_pending(
     *,
     batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
 ) -> int:
-    _validate_positive("batch_size", batch_size)
+    validate_positive("batch_size", batch_size)
     now = self._clock.now()
     count = 0
     for job_id, row in list(self._jobs.items()):
@@ -96,7 +96,7 @@ async def _deadline_sweep(
     *,
     batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
 ) -> int:
-    _validate_positive("batch_size", batch_size)
+    validate_positive("batch_size", batch_size)
     now = self._clock.now()
     # A pending/scheduled row can legitimately sit at an attempt number that
     # already ran: the transient-retry arm, a crash reclaim, and an operator
@@ -220,7 +220,7 @@ async def _reclaim_expired_locks(
     #   _RECLAIM_DISPOSITIONS map), so the metric's label set cannot drift
     #   between backends and an unmapped status counts as "unknown"
     #   instead of dying mid-loop.
-    _validate_positive("batch_size", batch_size)
+    validate_positive("batch_size", batch_size)
     now = self._clock.now()
     deep_expiry_margin = cancel_grace + cleanup_grace + timedelta(seconds=60)
     arm_counts: dict[str, int] = {"lock_expired": 0, "heartbeat_timeout": 0}

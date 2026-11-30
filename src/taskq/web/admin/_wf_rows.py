@@ -10,8 +10,9 @@ Two pure derivations live here:
   row fact, not a definition import — the admin never imports the
   workflow's module);
 * :func:`run_revision`-equivalent — the SSE feed's monotonic revision
-  (the ledger's max ids; the rows are the durable ring the replay
-  reads).
+  (last-change clocks, exact status/derived-state totals, and the edge
+  census, read by ``_wf_actions``'s revision statement; the rows are the
+  durable ring the replay reads).
 
 The status derivation is the derivation (``workflows._status``) —
 one engine, three surfaces (backend, SSE, CLI), no mapping drift.

@@ -32,13 +32,13 @@ from taskq.obs import get_logger
 from taskq.workflows._types import FinalizeResult, _jsonb
 from taskq.workflows.api._runner_errors import WorkflowRunError
 from taskq.workflows.api._sql_runner import (
-    CANCEL_NODES_SQL_TEMPLATE,
     CANCEL_ROOT_SQL_TEMPLATE,
     EXIT_SKIP_SQL_TEMPLATE,
     RETRY_FLOW_REOPEN_SQL_TEMPLATE,
     RETRY_NODE_CAS_SQL_TEMPLATE,
     RETRY_REOPEN_CLOSURE_SQL_TEMPLATE,
     RETRY_SKIP_REARM_SQL_TEMPLATE,
+    cancel_run_nodes,
     render_sql,
 )
 from taskq.workflows.engine import finalize_node
@@ -256,9 +256,13 @@ async def _cancel_one_run(
             return 0  # already terminal — idempotent
         # only the rows this statement terminalised (the running row's
         # cooperative phase-1 keeps it running — its own terminal write carries
-        # its event); the rows it left running are the wake-up set.
-        notify_targets = await conn.fetch(
-            render_sql(CANCEL_NODES_SQL_TEMPLATE, schema), flow_id, cancel_record_param
+        # Flip non-terminal nodes, fence current claims for terminalised rows,
+        # and return the still-running rows for post-commit cancel NOTIFY.
+        notify_targets = await cancel_run_nodes(
+            conn,
+            schema=schema,
+            flow_id=flow_id,
+            cancel_record_param=cancel_record_param,
         )
         held = await cancel_run_signals(conn, schema=schema, workflow_id=flow_id)
         # the audit row (the caller owns the tx — the same-tx

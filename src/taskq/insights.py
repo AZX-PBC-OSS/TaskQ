@@ -89,6 +89,7 @@ the docs guide restate its own):
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -106,11 +107,13 @@ if TYPE_CHECKING:
 __all__ = [
     "INSIGHTS_CONTRACT_VERSION",
     "INSIGHTS_WINDOWS",
+    "StrandedActorJobs",
     "fetch_actor_backlog",
     "fetch_cron_ledger",
     "fetch_drain_estimates",
     "fetch_overprovisioning",
     "fetch_queue_imbalance",
+    "fetch_stranded_jobs",
     "fetch_wait_distribution",
     "fetch_worker_busy_ratio",
 ]
@@ -509,12 +512,14 @@ async def fetch_queue_imbalance(
     return [dict(r) for r in rows]
 
 
-# Per (actor, queue) backlog vs running vs capacity, each arm index-only
-# over its own partial index: jobs_actor_pending_idx (actor) WHERE
-# status in ('pending','scheduled') for the backlog,
-# jobs_actor_running_idx (actor) WHERE status = 'running' for the
-# in-flight count, actor_config for the per-actor ceiling and its
-# routed queue.  ``queue`` is the actor's routed queue
+# Per (actor, queue) backlog vs running vs capacity. The backlog arm reads
+# only pending/scheduled rows through an index; after 01.00.44_02 dropped the
+# redundant (actor)-only key, the actor-leading partial indexes
+# jobs_actor_active_id_idx (actor, id) and jobs_actor_queue_backlog_idx
+# (actor, queue, id) both serve it. Which live-population index wins is a
+# planner cost decision, not a fixed-name contract. The running arm has
+# jobs_actor_running_idx (actor) WHERE status = 'running'; actor_config
+# supplies the per-actor ceiling and routed queue. ``queue`` is the routed queue
 # (actor_config.queue): a re-pended row can carry a stale queue label,
 # and the routing discriminator — the same one the stranded-jobs
 # detector reads — is what capacity is enforced against.
@@ -1026,3 +1031,193 @@ async def fetch_cron_ledger(
     # PoolConnectionProxy, which forwards attributes dynamically to the wrapped
     # connection, so pyright cannot see fetch on the union.
     return [dict(r) for r in rows]
+
+
+# ── Stranded work: pending/scheduled rows no live path can progress ─────
+#
+# The one statement both consumers of the strand answer run: the leader's
+# ``_stranded_jobs_loop`` (every tick, feeding the gauge and the warning
+# events) and ``taskq doctor`` (on demand, mid-incident).  It classifies
+# each pending/scheduled row into exactly one strand shape, in the
+# statement's own precedence order, so a row is never double-counted and
+# the two surfaces cannot describe one fleet differently:
+#
+# * ``workflow_root_missing`` (claim-fenced) wins outright: a workflow node
+#   whose run's own ``__flow__`` root row is gone cannot resolve its body,
+#   so no fence admits it.  Repairing the routing would not help — this is
+#   control-plane corruption (restore the root, or quarantine the run).
+# * ``no_actor_config`` (dispatch-invisible): dispatch derives its
+#   candidate set from ``actor_config``, so a row whose actor has no config
+#   row is invisible to every dispatch round and no deadline sweep touches
+#   it.  Runner-up to the root-missing leg because that leg cannot progress
+#   even with a config row present.
+# * ``unserved_queue`` (dispatch-invisible): dispatch probes only the queues
+#   the dispatching worker subscribes, so a row routed to a queue no
+#   registered worker serves is invisible fleet-wide.  The queue tested is
+#   the one dispatch would route on: for a re-pended row (``pending`` with
+#   ``started_at`` set) that is the actor's stored assignment, not the label
+#   the row carries — the label survives only as an audit trail of where the
+#   row was first placed, and testing it reports healthy for exactly the
+#   strand a queue move leaves behind when the target queue's consumers were
+#   never started.  "Serves" means a LIVE worker subscribes the queue: a
+#   worker row whose heartbeat is past the liveness window is not
+#   dispatching, and until the stale-worker sweep removes it, counting it as
+#   serving would hide the strand behind a dead row.
+# * ``stamp_unresolved`` (dispatch-invisible, residual): the row carries a
+#   ``metadata.hold`` stamp whose ``wf_signals`` hold is no longer
+#   ``'held'``, so the dispatch fence refuses it until the leader's
+#   hold-stamp reconcile clears the stamp.  It is the residual shape — a row
+#   that would otherwise be routable — because the routing legs keep
+#   precedence: neither would dispatch after the heal either.
+#
+# ``statement_timestamp()`` (STABLE) is the two-clock rule every sampler
+# follows, and the liveness window is the admin UI's own setting, so the
+# sweep, doctor and the ``taskq.queue.live_workers`` gauge share one edge.
+#
+# Two shapes keep the statement cheap on a hot ``jobs`` population:
+# ``live_queues`` is computed ONCE per query (the ``MATERIALIZED`` directive
+# pins it, so the fleet's live subscription set is not re-derived under every
+# row the strand census scans), and the actor-config presence test reads the
+# ``LEFT JOIN`` the statement already carries instead of probing
+# ``actor_config`` a second time. ``actor`` is that table's primary key, so
+# the join yields at most one row per job and ``ac.actor IS NULL`` is exactly
+# the no-config-row case the ``NOT EXISTS`` arm tested.
+_STRANDED_JOBS_SQL = """\
+WITH live_queues AS MATERIALIZED (
+    SELECT DISTINCT served.queue
+    FROM "{schema}".workers w
+    CROSS JOIN LATERAL unnest(w.queues) AS served(queue)
+    WHERE w.last_seen_at > statement_timestamp() - make_interval(secs => $1)
+),
+rows AS MATERIALIZED (
+    SELECT j.actor,
+           CASE WHEN j.assignment_routed THEN ac.queue ELSE j.queue END
+             AS routing_queue,
+           ac.actor IS NULL AS no_actor_config_raw,
+           wf.flow_id IS NOT NULL AND root.id IS NULL AS workflow_root_missing,
+           j.step_key IS NOT NULL
+             AND j.step_key <> '__flow__'
+             AND j.metadata ? 'hold'
+             AND live.id IS NULL AS stamp_unresolved_raw,
+           wf.flow_id
+    FROM "{schema}".jobs j
+    CROSS JOIN LATERAL (
+        SELECT CASE
+                 WHEN j.step_key IS NOT NULL
+                  AND j.step_key <> '__flow__'
+                  AND j.metadata ? 'flow_id'
+                  AND j.metadata->>'flow_id' ~*
+                      '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
+                 THEN j.metadata->>'flow_id'
+               END AS flow_id
+    ) wf
+    LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor
+    LEFT JOIN "{schema}".jobs root
+           ON root.step_key = '__flow__'
+          AND root.id = wf.flow_id::uuid
+    LEFT JOIN "{schema}".wf_signals live
+           ON live.status = 'held'
+          AND live.id::text = j.metadata->>'hold'
+    WHERE j.status IN ('pending', 'scheduled')
+),
+classified AS MATERIALIZED (
+    SELECT r.actor,
+           r.routing_queue,
+           r.no_actor_config_raw AND NOT r.workflow_root_missing
+             AS no_actor_config,
+           NOT r.no_actor_config_raw
+             AND NOT r.workflow_root_missing
+             AND lq.queue IS NULL AS unserved_queue,
+           r.stamp_unresolved_raw
+             AND NOT r.workflow_root_missing
+             AND NOT r.no_actor_config_raw
+             AND lq.queue IS NOT NULL AS stamp_unresolved,
+           r.workflow_root_missing,
+           r.flow_id
+    FROM rows r
+    LEFT JOIN live_queues lq ON lq.queue = r.routing_queue
+)
+SELECT s.actor,
+       count(*) AS cnt,
+       count(*) FILTER (WHERE s.no_actor_config) AS no_actor_config_cnt,
+       count(*) FILTER (WHERE s.unserved_queue) AS unserved_queue_cnt,
+       coalesce(
+         array_agg(DISTINCT s.routing_queue) FILTER (WHERE s.unserved_queue),
+         ARRAY[]::text[]
+       ) AS unserved_queues,
+       count(*) FILTER (WHERE s.workflow_root_missing) AS workflow_root_missing_cnt,
+       coalesce(
+         (array_agg(DISTINCT s.flow_id ORDER BY s.flow_id)
+            FILTER (WHERE s.workflow_root_missing AND s.flow_id IS NOT NULL))[1:10],
+         ARRAY[]::text[]
+       ) AS root_missing_flow_ids,
+       count(*) FILTER (WHERE s.stamp_unresolved) AS stamp_unresolved_cnt,
+       coalesce(
+         (array_agg(DISTINCT s.flow_id ORDER BY s.flow_id)
+            FILTER (WHERE s.stamp_unresolved AND s.flow_id IS NOT NULL))[1:10],
+         ARRAY[]::text[]
+       ) AS stamp_unresolved_flow_ids
+FROM classified s
+WHERE s.no_actor_config
+   OR s.unserved_queue
+   OR s.stamp_unresolved
+   OR s.workflow_root_missing
+GROUP BY s.actor"""
+
+
+@dataclass(frozen=True, slots=True)
+class StrandedActorJobs:
+    """One actor's stranded pending/scheduled rows, by strand shape.
+
+    ``total`` counts every stranded row the actor owns (the per-shape
+    counts partition it: the statement's precedence gives each row one
+    reason).  ``unserved_queues`` names the queues the unserved rows route
+    to — the actionable payload of that shape — and the two flow-id tuples
+    are the bounded (at most ten, lexicographic) ids of the runs behind the
+    workflow shapes, log detail rather than metric labels.
+    """
+
+    actor: str
+    total: int
+    no_actor_config: int
+    unserved_queue: int
+    unserved_queues: tuple[str, ...]
+    workflow_root_missing: int
+    root_missing_flow_ids: tuple[str, ...]
+    stamp_unresolved: int
+    stamp_unresolved_flow_ids: tuple[str, ...]
+
+
+async def fetch_stranded_jobs(
+    conn: ConnLike,
+    *,
+    schema: str,
+    worker_liveness_seconds: int,
+) -> list[StrandedActorJobs]:
+    """Pending/scheduled jobs no live path can progress, per actor.
+
+    The result is per ACTOR, bounded by the distinct-actor count, never by
+    backlog depth: one row answers "how much of this actor's work is
+    stranded, and which shape strands it".  The shapes and their
+    precedence are the module comment above the statement; the liveness
+    window is the caller's (``admin_worker_liveness_seconds`` in the
+    worker and doctor).
+    """
+    sql = _STRANDED_JOBS_SQL.format(schema=_require_ident(schema))
+    rows = await conn.fetch(sql, worker_liveness_seconds)  # type: ignore[attr-defined]  # Why: ConnLike unions asyncpg.Connection with
+    # PoolConnectionProxy, which forwards attributes dynamically to the wrapped
+    # connection, so pyright cannot see fetch on the union.
+    return [
+        StrandedActorJobs(
+            actor=str(r["actor"]),
+            total=int(r["cnt"]),
+            no_actor_config=int(r["no_actor_config_cnt"]),
+            unserved_queue=int(r["unserved_queue_cnt"]),
+            unserved_queues=tuple(str(q) for q in r["unserved_queues"]),
+            workflow_root_missing=int(r["workflow_root_missing_cnt"]),
+            root_missing_flow_ids=tuple(str(f) for f in r["root_missing_flow_ids"]),
+            stamp_unresolved=int(r["stamp_unresolved_cnt"]),
+            stamp_unresolved_flow_ids=tuple(str(f) for f in r["stamp_unresolved_flow_ids"]),
+        )
+        for r in rows
+    ]

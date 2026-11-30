@@ -19,7 +19,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -35,8 +35,8 @@ if TYPE_CHECKING:
     from _pytest.monkeypatch import MonkeyPatch
 
 _NOW = datetime(2026, 9, 1, 12, 0, 0, tzinfo=UTC)
-# The harness's configured image, not a literal: the sweep prefixes are derived
-# from ``_shared_containers._PG_IMAGE`` (``TASKQ_TEST_PG_IMAGE``-overridable, the
+# The harness's configured image, not a literal: the exact-image sweep set is
+# derived from ``_shared_containers._PG_IMAGE`` (``TASKQ_TEST_PG_IMAGE``-overridable, the
 # CI version matrix's seam), so a pinned literal here would disagree with the
 # module under test on every overridden run. Under the default env this is
 # ``postgres:18-alpine``, which is the value these tests pin.
@@ -103,14 +103,82 @@ def _holders(state_dir: Path) -> dict[str, list[int]]:
 # ── Ownership labels ────────────────────────────────────────────────────────
 
 
-def test_creator_labels_record_this_process_and_its_parent() -> None:
+def test_an_outer_environment_cannot_reenable_ryuk() -> None:
+    """Ryuk is keyed to the creating process, so it can reap a shared pair while
+    sibling xdist workers still use it. An inherited opt-out of the harness's
+    disable setting must not restore that unsafe lifecycle."""
+    code = (
+        "from testcontainers.core.config import testcontainers_config\n"
+        "import taskq.testing._shared_containers\n"
+        "print(testcontainers_config.ryuk_disabled)\n"
+    )
+    proc = subprocess.run(  # noqa: S603  # Why: fixed argv, project interpreter, and a literal probe; no shell or untrusted input.
+        [sys.executable, "-c", code],
+        capture_output=True,
+        env={**os.environ, "TESTCONTAINERS_RYUK_DISABLED": "false"},
+        check=True,
+        timeout=120,
+        text=True,
+    )
+    assert proc.stdout.strip() == "True"
+
+
+def test_creator_labels_record_an_xdist_worker_and_its_controller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Two pids because the creating xdist WORKER can exit before sibling workers
-    finish; the parent (the xdist controller, or the shell under -n0) outlives
-    every worker, so its pid keeps proving the owning run is alive."""
+    finish; its pytest controller outlives every worker and keeps proving the
+    owning invocation is alive."""
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
     labels = sc.creator_labels()
-    assert set(labels) == {sc.CREATOR_PID_LABEL, sc.CONTROLLER_PID_LABEL}
+    assert set(labels) == {sc.CREATOR_PID_LABEL, sc.CONTROLLER_PID_LABEL, sc.MANAGED_LABEL}
+    assert labels[sc.MANAGED_LABEL] == "true"
     assert int(labels[sc.CREATOR_PID_LABEL]) == os.getpid()
     assert int(labels[sc.CONTROLLER_PID_LABEL]) == os.getppid()
+
+
+def test_a_crashed_serial_run_is_not_kept_alive_by_its_shell() -> None:
+    """Under ``-n0`` the parent is the invoking shell, not a pytest controller.
+    Once the pytest creator has crashed, a still-running terminal must not shield
+    its containers and restart volumes from every later sweep."""
+    code = (
+        "import json\n"
+        "from taskq.testing._shared_containers import creator_labels\n"
+        "print(json.dumps(creator_labels()))\n"
+    )
+    env = {key: value for key, value in os.environ.items() if key != "PYTEST_XDIST_WORKER"}
+    proc = subprocess.run(  # noqa: S603  # Why: fixed argv, project interpreter, and a literal probe; no shell or untrusted input.
+        [sys.executable, "-c", code],
+        capture_output=True,
+        env=env,
+        check=True,
+        timeout=120,
+        text=True,
+    )
+    labels = json.loads(proc.stdout)
+    creator_pid = int(labels[sc.CREATOR_PID_LABEL])
+    assert sc.pid_alive(creator_pid) is False
+
+    assert (
+        sc.should_sweep_stale_container(
+            image=sc._PG_IMAGE,
+            name="crashed-serial-run",
+            labels=labels,
+            running=True,
+            created=_NOW,
+            now=_NOW,
+        )
+        is True
+    )
+    assert (
+        sc.should_sweep_stale_volume(
+            name=f"{sc.VOLUME_NAME_PREFIX}notify-chaos-{creator_pid}-abcd",
+            labels=labels,
+            created=_NOW,
+            now=_NOW,
+        )
+        is True
+    )
 
 
 def test_owner_pid_label_re_matches_any_project_shape() -> None:
@@ -209,6 +277,63 @@ def test_skip_test_without_docker_is_a_no_op_when_reachable(
     sc.skip_test_without_docker()
 
 
+def test_docker_shares_host_kernel_when_the_releases_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A native daemon reports the host's own kernel release; that is the shape in
+    which a bind-mounted Unix socket is reachable from the test process."""
+    import platform
+
+    monkeypatch.setattr(
+        sc,
+        "_docker_client",
+        lambda: SimpleNamespace(info=lambda: {"KernelVersion": platform.release()}),
+    )
+    assert sc.docker_shares_host_kernel() is True
+
+
+def test_docker_shares_no_host_kernel_when_the_daemon_runs_in_a_vm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Docker Desktop (and a remote or VM-hosted daemon) reports the VM's kernel."""
+    monkeypatch.setattr(
+        sc,
+        "_docker_client",
+        lambda: SimpleNamespace(info=lambda: {"KernelVersion": "0.0.0-not-this-host"}),
+    )
+    assert sc.docker_shares_host_kernel() is False
+
+
+def test_docker_shares_host_kernel_is_unknown_when_the_daemon_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unanswerable probe stays unknown, so the caller runs its test rather than
+    hiding it behind a skip."""
+    from docker.errors import DockerException
+
+    def _info() -> dict[str, object]:
+        raise DockerException("daemon down")
+
+    monkeypatch.setattr(sc, "_docker_client", lambda: SimpleNamespace(info=_info))
+    assert sc.docker_shares_host_kernel() is None
+
+
+def test_skip_without_shared_kernel_skips_only_on_a_definite_no(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unknown (None) runs the test: an inconclusive probe must never suppress a
+    real assertion. ``False`` skips with a reason naming the environment limit."""
+    monkeypatch.setattr(sc, "docker_shares_host_kernel", lambda: None)
+    sc.skip_test_without_shared_kernel(feature="a socket")
+
+    monkeypatch.setattr(sc, "docker_shares_host_kernel", lambda: False)
+    with pytest.raises(pytest.skip.Exception, match="share this host's kernel"):
+        sc.skip_test_without_shared_kernel(feature="a bind-mounted socket")
+
+    monkeypatch.setattr(sc, "docker_shares_host_kernel", lambda: True)
+    sc.skip_test_without_shared_kernel(feature="a socket")
+
+
 # ── Sweep decision ──────────────────────────────────────────────────────────
 
 
@@ -232,17 +357,21 @@ def test_a_container_with_a_live_creator_but_a_dead_controller_is_kept() -> None
 
 def test_a_container_is_swept_once_every_labeled_owner_is_dead() -> None:
     labels = {
+        sc.MANAGED_LABEL: "true",
         sc.CREATOR_PID_LABEL: str(_dead_pid()),
         sc.CONTROLLER_PID_LABEL: str(_dead_pid()),
     }
     assert _decide(labels=labels) is True
 
 
-def test_an_ancient_labeled_container_is_swept_even_with_a_live_owner_pid() -> None:
-    """Age backstop: over days a dead run's pid can be recycled by an unrelated
-    live process - liveness alone would shield the leftover forever."""
+def test_an_ancient_labeled_container_with_a_live_owner_is_kept() -> None:
+    """Owner liveness is evaluated BEFORE the age backstop: a soak or a long-running
+    local session legitimately owns containers older than 24h, and removing them
+    kills a live run. The backstop therefore only reaches containers whose pid
+    signals are absent (rule 4); a recycled pid shielding a dead run's leftover is
+    the accepted cost of never killing a live one."""
     labels = {sc.CREATOR_PID_LABEL: str(os.getpid())}
-    assert _decide(labels=labels, created=_NOW - sc.SWEEP_AGE_LIMIT - timedelta(seconds=1)) is True
+    assert _decide(labels=labels, created=_NOW - sc.SWEEP_AGE_LIMIT - timedelta(seconds=1)) is False
 
 
 def test_a_labeled_container_exactly_at_the_age_limit_with_a_live_owner_is_kept() -> None:
@@ -253,21 +382,32 @@ def test_a_labeled_container_exactly_at_the_age_limit_with_a_live_owner_is_kept(
 def test_an_unparseable_creator_pid_label_is_treated_as_stale() -> None:
     """Real labeling sites only ever write ``str(pid)``, so a non-integer value
     protects nobody and is swept."""
-    assert _decide(labels={sc.CREATOR_PID_LABEL: "not-a-pid"}) is True
+    assert _decide(labels={sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: "not-a-pid"}) is True
 
 
 def test_a_running_unlabeled_container_is_kept() -> None:
-    """A live unlabeled container may belong to a live run of pre-label code, so
-    it is left alone; only the 24h backstop clears it."""
+    """An unlabeled container is never provably ours and is never swept."""
     assert _decide() is False
 
 
-def test_an_exited_unlabeled_container_is_swept() -> None:
-    assert _decide(running=False) is True
+def test_an_exited_unlabeled_container_is_not_swept() -> None:
+    """An unlabeled co-tenant container is never swept, even when stopped."""
+    assert _decide(running=False) is False
+    assert _decide(image=_DRAGONFLY_IMAGE, running=False) is False
+    assert _decide(image="timescale/timescaledb:2.32.1-pg18", running=False) is False
 
 
-def test_an_ancient_unlabeled_container_is_swept_even_when_running() -> None:
-    assert _decide(running=True, created=_NOW - sc.SWEEP_AGE_LIMIT - timedelta(seconds=1)) is True
+def test_an_ancient_unlabeled_container_is_not_swept_by_the_age_backstop() -> None:
+    """The 24h backstop applies only to managed containers, never unlabeled co-tenants."""
+    assert _decide(running=True, created=_NOW - sc.SWEEP_AGE_LIMIT - timedelta(seconds=1)) is False
+    assert (
+        _decide(
+            labels={sc.MANAGED_LABEL: "true"},
+            running=True,
+            created=_NOW - sc.SWEEP_AGE_LIMIT - timedelta(seconds=1),
+        )
+        is True
+    )
 
 
 def test_a_running_unlabeled_container_exactly_at_the_age_limit_is_kept() -> None:
@@ -300,6 +440,7 @@ def test_a_foreign_repo_label_whose_pids_are_all_dead_is_swept() -> None:
     assert (
         _decide(
             labels={
+                sc.MANAGED_LABEL: "true",
                 "otherproject.test.creator-pid": str(_dead_pid()),
                 "myapp.test.controller-pid": str(_dead_pid()),
             }
@@ -315,7 +456,10 @@ def test_the_compose_dev_stack_is_never_swept() -> None:
         assert (
             _decide(
                 name=name,
-                labels={sc.CREATOR_PID_LABEL: str(_dead_pid())},
+                labels={
+                    sc.CREATOR_PID_LABEL: str(_dead_pid()),
+                    sc.MANAGED_LABEL: "true",
+                },
                 running=False,
             )
             is False
@@ -324,7 +468,7 @@ def test_the_compose_dev_stack_is_never_swept() -> None:
 
 def test_images_outside_the_sweep_prefixes_are_ignored() -> None:
     """Only TaskQ's own test images are managed: none of the images the
-    compose dev stack runs may match the sweep prefixes, so the sweep cannot
+    compose dev stack runs may match the exact-image/family rules, so the sweep cannot
     touch the dev stack even by image. The images are read live from
     docker-compose.yml (see ``_compose_images``) so the next Dependabot tag
     bump cannot silently strand this guard the way 18.4→18.6 did."""
@@ -333,44 +477,130 @@ def test_images_outside_the_sweep_prefixes_are_ignored() -> None:
     assert _decide(image="hello-world", running=False) is False
 
 
-def test_taskq_test_images_match_the_sweep_prefixes() -> None:
-    """Both the shared pair and the disposable chaos containers run these exact
-    images, so a crashed run's leftovers are sweepable once their owners die."""
-    assert _decide(image=_PG_IMAGE, running=False) is True
-    assert _decide(image=_DRAGONFLY_IMAGE, running=False) is True
+def test_owned_non_default_image_is_swept_only_after_its_owner_dies() -> None:
+    """An explicit suite-managed marker admits a non-prefix image without
+    widening the image allowlist to co-tenants. Owner liveness still decides
+    removal."""
+    managed = {"taskq.test.managed": "true"}
+    live = {**managed, sc.CREATOR_PID_LABEL: str(os.getpid())}
+    dead = {**managed, sc.CREATOR_PID_LABEL: str(_dead_pid())}
+
+    assert _decide(image="redis:8.10.3", labels=live) is False
+    assert _decide(image="redis:8.10.3", labels=dead) is True
 
 
-def test_under_the_image_override_the_default_image_stays_sweepable() -> None:
-    """``TASKQ_TEST_PG_IMAGE`` changes what STARTS, not what the sweep may
-    clean: a developer flipping between the default and an override major (the
-    seam's stated purpose, a CI matrix leg on a dev box) must not strand the
-    OTHER image's crashed-run leftovers - the prefix check precedes the 24h
-    age backstop, so a missed prefix is an eternal leak, not a delayed sweep.
-    The override is read at module import, so the proof needs a fresh
-    interpreter with the env set (the shape every CI matrix leg runs in)."""
-    override = "postgres:15-alpine" if _PG_IMAGE != "postgres:15-alpine" else "postgres:16-alpine"
-    code = (
-        "from datetime import UTC, datetime, timedelta\n"
-        "from taskq.testing import _shared_containers as sc\n"
-        "now = datetime.now(UTC)\n"
-        "decided = {\n"
-        "    image: sc.should_sweep_stale_container(\n"
-        "        image=image, name='nostalgic_turing', labels={},\n"
-        "        running=False, created=now - timedelta(hours=1), now=now)\n"
-        "    for image in (sc._PG_IMAGE, sc._PG_IMAGE_DEFAULT)\n"
-        "}\n"
-        "print(repr(decided))\n"
+def test_managed_taskq_test_images_are_swept_when_exited() -> None:
+    """Managed containers for the shared pair images are swept once stopped."""
+    managed = {sc.MANAGED_LABEL: "true"}
+    assert _decide(image=_PG_IMAGE, labels=managed, running=False) is True
+    assert _decide(image=_DRAGONFLY_IMAGE, labels=managed, running=False) is True
+    assert _decide(image="taskq-e2e-worker-r1:sha-abc", running=False) is True
+
+
+def test_a_near_miss_postgres_tag_is_not_a_sweep_candidate() -> None:
+    """The PG entry is matched by EXACT reference, not by repository prefix.
+
+    The compose dev stack runs versioned ``postgres:*`` tags on the same daemon, so
+    a prefix match on the configured image would make a near-miss tag
+    (``postgres:18-alpine3.22``, or a future ``postgres:18-alpine-slim``) something
+    this suite believes it started and may delete. Only the reference the harness
+    actually starts is a candidate; anything else needs ``MANAGED_LABEL``.
+    """
+    assert _decide(image=f"{_PG_IMAGE}-slim", running=False) is False
+    assert (
+        _decide(image=f"{_PG_IMAGE}-slim", labels={sc.MANAGED_LABEL: "true"}, running=False) is True
     )
-    proc = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness and script paths are this file's own constants.
-        [sys.executable, "-c", code],
+
+
+def test_an_unparseable_image_override_is_refused_at_import() -> None:
+    """``TASKQ_TEST_PG_IMAGE`` is validated where it enters the module.
+
+    An unparseable override (a bare repository, a shell fragment) would otherwise
+    reach Docker as a confusing daemon error and, worse, become a sweep image no
+    container can carry - so this suite's own leftovers would be an eternal leak.
+    Fail closed, loudly, at import.
+    """
+    proc = subprocess.run(  # Why: fixed argv, project interpreter, and a literal probe; no shell or untrusted input.
+        [sys.executable, "-c", "import taskq.testing._shared_containers"],
+        capture_output=True,
+        env={**os.environ, "TASKQ_TEST_PG_IMAGE": "postgres"},
+        check=False,
+        timeout=120,
+        text=True,
+    )
+    assert proc.returncode != 0, "a tagless image override was accepted"
+    assert "invalid TASKQ_TEST_PG_IMAGE" in proc.stderr, proc.stderr
+
+
+def test_the_image_override_accepts_registry_ports_and_digest_pins() -> None:
+    """The validator refuses floating references, not these pinned forms.
+
+    A developer pointing the suite at a local registry mirror
+    (``localhost:5000/...``) or a digest-pinned image must not be turned away at
+    import: the guard exists so an unparseable value cannot become a sweep image
+    no container can carry, not to narrow those supported overrides.
+    """
+    digest = "a" * 64
+    for reference in (
+        "postgres:18-alpine",
+        "localhost:5000/postgres:18.6",
+        "ghcr.io/org/postgres:1.2.3-rc1",
+        f"postgres@sha256:{digest}",
+    ):
+        assert sc._validated_pg_image(reference) == reference  # pyright: ignore[reportPrivateUsage]  # Why: the boundary validator is the contract under test.
+
+    for floating in ("postgres", "localhost:5000/postgres", "Postgres:18", ""):
+        with pytest.raises(ValueError, match="invalid TASKQ_TEST_PG_IMAGE"):
+            sc._validated_pg_image(floating)  # pyright: ignore[reportPrivateUsage]  # Why: the boundary validator is the contract under test.
+
+
+def test_the_e2e_tier_honours_the_shared_postgres_image_override() -> None:
+    """The e2e container must not silently stay on its default major.
+
+    Import the real conftest in a fresh interpreter, where the environment boundary
+    and module-level selection behave exactly as they do in the e2e lane.
+    """
+    override = "postgres:19-alpine"
+    proc = subprocess.run(  # Why: fixed argv, project interpreter, and a literal import probe.
+        [
+            sys.executable,
+            "-c",
+            "import tests.e2e.conftest as c; print(c._PG_IMAGE)",
+        ],
         capture_output=True,
         env={**os.environ, "TASKQ_TEST_PG_IMAGE": override},
         check=True,
         timeout=120,
         text=True,
     )
-    assert f"'{override}': True" in proc.stdout, proc.stdout
-    assert f"'{sc._PG_IMAGE_DEFAULT}': True" in proc.stdout, proc.stdout
+    assert proc.stdout.strip() == override
+
+
+def test_the_wal_budget_never_exceeds_an_eighth_of_the_docker_vm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tmpfs ceiling and the daemon's ``MemTotal`` are two independent bounds.
+
+    A 4 GiB tmpfs allows the 512 MiB ceiling, but a 2 GiB Docker Desktop VM cannot
+    hold a 512 MiB WAL target plus the shared buffers and 1000 connection backends:
+    the mount size is a ceiling, not a reservation, so the daemon's own memory
+    answer has to bound it too.
+    """
+    monkeypatch.setenv(sc.TMPFS_SIZE_ENV_VAR, "4g")
+    monkeypatch.setattr(sc, "_docker_daemon_memory_bytes", lambda: 2 * 1024**3)
+    assert sc._pg_max_wal_size() == "256MB"  # pyright: ignore[reportPrivateUsage]  # Why: the pure budget computation is the contract under test.
+
+    monkeypatch.setattr(sc, "_docker_daemon_memory_bytes", lambda: None)
+    assert sc._pg_max_wal_size() == "512MB"  # pyright: ignore[reportPrivateUsage]  # Why: an unreachable daemon leaves the tmpfs rule alone.
+
+
+def test_under_the_image_override_managed_containers_stay_sweepable() -> None:
+    """``TASKQ_TEST_PG_IMAGE`` changes what starts, not what the sweep may clean:
+    managed leftovers from either image remain sweepable."""
+    override = "postgres:15-alpine" if _PG_IMAGE != "postgres:15-alpine" else "postgres:16-alpine"
+    managed = {sc.MANAGED_LABEL: "true"}
+    assert _decide(image=override, labels=managed, running=False) is True
+    assert _decide(image=sc._PG_IMAGE_DEFAULT, labels=managed, running=False) is True
 
 
 # ── Per-invocation state-dir resolution ─────────────────────────────────────
@@ -696,7 +926,7 @@ def test_e2e_worker_image_is_a_sweep_candidate() -> None:
     since per-session teardown; the legacy ``taskq-e2e-worker:sha-<hash>``
     shape used below still matches - the sweep keys on the repository
     prefix) matches the sweep prefixes: exited leftovers are swept, labeled
-    ones go by owner liveness (rule 4), and a live owner's are kept."""
+    ones go by owner liveness (rule 3), and a live owner's are kept."""
     image = "taskq-e2e-worker:sha-4f2a91c0b7"
     assert _decide(image=image, running=False) is True
     dead_owner = {
@@ -819,11 +1049,13 @@ class _FakeSweepContainer:
             "Created": created.isoformat(),
         }
         self.removed = False
+        self.remove_kwargs: dict[str, object] = {}
 
     def remove(
-        self, force: bool = False
+        self, *, force: bool = False, v: bool = False
     ) -> None:  # Why: mirrors the docker-sdk signature the sweep calls.
         self.removed = True
+        self.remove_kwargs = {"force": force, "v": v}
 
 
 class _FakeSweepNetwork:
@@ -843,6 +1075,61 @@ class _FakeSweepNetwork:
         self.removed = True
 
 
+class _FakeSweepVolume:
+    """The docker-sdk volume surface the sweep and the persistent-volume helper
+    read (name/labels/attrs/remove). ``in_use`` reproduces the daemon's own refusal
+    to remove a volume a container still mounts, which is the guard that keeps a
+    live fixture's volume even when its owner pids look dead."""
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        labels: dict[str, str] | None = None,
+        created: datetime | None = None,
+        in_use: bool = False,
+    ) -> None:
+        # Real clock, for the same reason as _FakeSweepContainer above.
+        created = datetime.now(UTC) - timedelta(hours=1) if created is None else created
+        self.name = name
+        # No ``labels`` shortcut: docker-py's ``Volume`` model exposes labels only
+        # through ``attrs``, so a fake with one would let production read an
+        # attribute the real object does not have (and pass).
+        self.attrs = {"Name": name, "Labels": labels or {}, "CreatedAt": created.isoformat()}
+        self.in_use = in_use
+        self.removed = False
+        self.remove_kwargs: dict[str, object] = {}
+
+    def remove(self, *, force: bool = False) -> None:
+        if self.in_use:
+            from docker.errors import APIError
+
+            raise APIError(f"remove {self.name}: volume is in use")
+        self.removed = True
+        self.remove_kwargs = {"force": force}
+
+
+class _FakeSweepVolumes:
+    def __init__(self, volumes: list[_FakeSweepVolume]) -> None:
+        self._volumes = volumes
+        self.created: list[str] = []
+
+    def list(self) -> list[_FakeSweepVolume]:
+        return self._volumes
+
+    def get(self, name: str) -> _FakeSweepVolume:
+        for volume in self._volumes:
+            if volume.name == name:
+                return volume
+        raise KeyError(name)
+
+    def create(self, *, name: str, labels: Mapping[str, str]) -> _FakeSweepVolume:
+        volume = _FakeSweepVolume(name=name, labels=labels)
+        self._volumes.append(volume)
+        self.created.append(name)
+        return volume
+
+
 class _FakeSweepContainers:
     def __init__(self, containers: list[_FakeSweepContainer]) -> None:
         self._containers = containers
@@ -851,6 +1138,12 @@ class _FakeSweepContainers:
         self, *, all: bool = True
     ) -> list[_FakeSweepContainer]:  # Why: mirrors the docker-sdk keyword the sweep passes.
         return self._containers
+
+    def get(self, container_id: str) -> _FakeSweepContainer:
+        for container in self._containers:
+            if container.id == container_id:
+                return container
+        raise KeyError(container_id)
 
 
 class _FakeSweepNetworks:
@@ -866,9 +1159,11 @@ class _FakeSweepClient:
         self,
         containers: list[_FakeSweepContainer],
         networks: list[_FakeSweepNetwork],
+        volumes: list[_FakeSweepVolume] | None = None,
     ) -> None:
         self.containers = _FakeSweepContainers(containers)
         self.networks = _FakeSweepNetworks(networks)
+        self.volumes = _FakeSweepVolumes(volumes or [])
 
 
 def test_sweep_removes_stale_containers_and_networks_and_logs_counts(
@@ -879,6 +1174,7 @@ def test_sweep_removes_stale_containers_and_networks_and_logs_counts(
     the counts."""
     stale_container = _FakeSweepContainer(
         labels={
+            sc.MANAGED_LABEL: "true",
             sc.CREATOR_PID_LABEL: str(_dead_pid()),
             sc.CONTROLLER_PID_LABEL: str(_dead_pid()),
         }
@@ -906,6 +1202,50 @@ def test_sweep_removes_stale_containers_and_networks_and_logs_counts(
     assert foreign_network.removed is False
     out = capsys.readouterr().out
     assert "event=swept containers=1 networks=1" in out
+
+
+def test_swept_containers_take_their_anonymous_volumes_with_them(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A swept container is removed with ``v=True``: ``v=False`` (docker-py's
+    default) would orphan one unattributable data volume per swept container -
+    the disk-filling leak this sweep exists to prevent."""
+    stale = _FakeSweepContainer(
+        labels={
+            sc.MANAGED_LABEL: "true",
+            sc.CREATOR_PID_LABEL: str(_dead_pid()),
+            sc.CONTROLLER_PID_LABEL: str(_dead_pid()),
+        }
+    )
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([stale], []))
+
+    sc.cleanup_stale_testcontainers()
+
+    assert stale.remove_kwargs == {"force": True, "v": True}
+
+
+def test_pair_teardown_removes_both_containers_with_their_volumes(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The last holder's teardown removes both containers of the pair, each with
+    ``v=True`` - the same volume contract the sweep keeps (a per-invocation
+    teardown that dropped them would leak a Postgres data volume every run)."""
+    pg = _FakeSweepContainer(container_id="pg-id", status="running")
+    redis = _FakeSweepContainer(container_id="redis-id", status="running")
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([pg, redis], []))
+
+    sc.stop_shared_services(
+        sc.SharedServices(
+            pg_dsn="postgresql://taskq:taskq@127.0.0.1:5432/taskq",
+            pg_container_id="pg-id",
+            redis_host="127.0.0.1",
+            redis_port=6379,
+            redis_container_id="redis-id",
+        )
+    )
+
+    assert pg.remove_kwargs == {"force": True, "v": True}
+    assert redis.remove_kwargs == {"force": True, "v": True}
 
 
 def test_sweep_leaves_everything_when_nothing_is_stale_but_still_logs(
@@ -940,6 +1280,7 @@ def test_the_sweep_never_consults_the_holder_registry(monkeypatch: MonkeyPatch) 
     monkeypatch.setattr(sc, "claim_container_holders", _no_registry)
     monkeypatch.setattr(sc, "release_container_holders", _no_registry)
     dead_labels = {
+        sc.MANAGED_LABEL: "true",
         sc.CREATOR_PID_LABEL: str(_dead_pid()),
         sc.CONTROLLER_PID_LABEL: str(_dead_pid()),
     }
@@ -1040,3 +1381,547 @@ def test_pair_fresh_start_after_an_unheld_pair_logs_the_reason(
 
     assert "event=pair-fresh-started" in out
     assert "reason=recorded-pair-unheld" in out
+
+
+# ── Data directories: tmpfs for ephemeral containers, named volumes for restarts ──
+#
+# Every ephemeral test container writes its data directories to RAM (a dynamic
+# tmpfs over whatever the image declares as VOLUME) unless the fixture must keep
+# that data across `docker stop`/`kill` + `start`, in which case it mounts a
+# labelled named volume. These pins cover the decisions and the mount wiring
+# without Docker; the canary at the end of the section proves the property on a
+# real container.
+
+
+class _FakeContainer:
+    """The testcontainers surface the data-directory helpers drive."""
+
+    def __init__(self, image: str) -> None:
+        self.image = image
+        self.tmpfs: dict[str, str] = {}
+        self.mounts: dict[str, str] = {}
+
+    def with_tmpfs_mount(self, container_path: str, size: str | None = None) -> _FakeContainer:
+        self.tmpfs[container_path] = size or ""
+        return self
+
+    def with_volume_mapping(self, host: str, container: str, mode: str = "ro") -> _FakeContainer:
+        self.mounts[container] = f"{host}:{mode}"
+        return self
+
+
+class _FakeImage:
+    def __init__(self, volumes: dict[str, object] | None) -> None:
+        self.attrs: dict[str, object] = {
+            "Config": {"Volumes": volumes} if volumes is not None else {}
+        }
+
+
+class _FakeImages:
+    """``images.get``/``images.pull`` over a name → declared-volumes map; a name in
+    ``unfetched`` is an image Docker has not pulled yet (``get`` raises, ``pull``
+    records the fetch)."""
+
+    def __init__(
+        self, declared: dict[str, dict[str, object] | None], *, unfetched: tuple[str, ...] = ()
+    ) -> None:
+        self.declared = declared
+        self.unfetched = set(unfetched)
+        self.pulled: list[str] = []
+
+    def get(self, name: str) -> _FakeImage:
+        from docker.errors import ImageNotFound
+
+        if name in self.unfetched or name not in self.declared:
+            raise ImageNotFound(name)
+        return _FakeImage(self.declared[name])
+
+    def pull(self, name: str) -> _FakeImage:
+        self.pulled.append(name)
+        self.unfetched.discard(name)
+        return _FakeImage(self.declared.setdefault(name, {}))
+
+
+def _fake_docker(
+    monkeypatch: MonkeyPatch,
+    declared: dict[str, dict[str, object] | None],
+    *,
+    unfetched: tuple[str, ...] = (),
+) -> _FakeImages:
+    """Point the module's docker client at a fake whose only populated collection
+    is ``images`` (the data-directory helpers read nothing else)."""
+    images = _FakeImages(declared, unfetched=unfetched)
+    monkeypatch.setattr(sc, "_docker_client", lambda: SimpleNamespace(images=images))
+    return images
+
+
+def test_image_volume_paths_reads_the_volumes_the_image_declares(monkeypatch: MonkeyPatch) -> None:
+    """Read from the image config, not a version table: the path moved between
+    majors (``/var/lib/postgresql/data`` on pre-18, ``/var/lib/postgresql`` on 18+)
+    and Dragonfly declares ``/data``."""
+    _fake_docker(
+        monkeypatch,
+        {
+            "postgres:18-alpine": {"/var/lib/postgresql": {}},
+            "postgres:17-alpine": {"/var/lib/postgresql/data": {}},
+            "dragonfly:test": {"/data": {}},
+        },
+    )
+    assert sc.image_volume_paths("postgres:18-alpine") == ("/var/lib/postgresql",)
+    assert sc.image_volume_paths("postgres:17-alpine") == ("/var/lib/postgresql/data",)
+    assert sc.image_volume_paths("dragonfly:test") == ("/data",)
+
+
+def test_image_volume_paths_is_empty_for_an_image_declaring_none(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A worker/app image declares no data directory; the helper must say so
+    rather than invent one to mount."""
+    _fake_docker(monkeypatch, {"taskq-e2e-worker:sha-1": None})
+    assert sc.image_volume_paths("taskq-e2e-worker:sha-1") == ()
+
+
+def test_image_volume_paths_pulls_an_image_it_has_not_fetched(monkeypatch: MonkeyPatch) -> None:
+    """The helper runs before the container start that would pull the image, so an
+    absent image must be fetched, not reported as having no data directory."""
+    images = _fake_docker(
+        monkeypatch,
+        {"postgres:19-alpine": {"/var/lib/postgresql": {}}},
+        unfetched=("postgres:19-alpine",),
+    )
+    assert sc.image_volume_paths("postgres:19-alpine") == ("/var/lib/postgresql",)
+    assert images.pulled == ["postgres:19-alpine"]
+
+
+def test_with_ephemeral_data_mounts_a_sized_tmpfs_over_every_declared_path(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The options string is the whole mount spec Docker parses: a bare size is not
+    a tmpfs mount. Unbounded or disk-backed data directories are the leak this
+    closes."""
+    _fake_docker(monkeypatch, {"postgres:18-alpine": {"/var/lib/postgresql": {}}})
+    container = _FakeContainer("postgres:18-alpine")
+
+    assert sc.with_ephemeral_data(container) is container
+    assert container.tmpfs == {
+        "/var/lib/postgresql": f"rw,nosuid,nodev,size={sc.TMPFS_SIZE_DEFAULT}"
+    }
+
+
+def test_with_ephemeral_data_honours_the_size_override(monkeypatch: MonkeyPatch) -> None:
+    """``TASKQ_TEST_TMPFS_SIZE`` sizes the mount for a host whose Docker VM is short
+    of RAM; an explicit per-call size wins over it."""
+    _fake_docker(monkeypatch, {"postgres:18-alpine": {"/var/lib/postgresql": {}}})
+    monkeypatch.setenv(sc.TMPFS_SIZE_ENV_VAR, "512m")
+
+    sized_by_env = sc.with_ephemeral_data(_FakeContainer("postgres:18-alpine"))
+    assert sized_by_env.tmpfs == {"/var/lib/postgresql": "rw,nosuid,nodev,size=512m"}
+
+    sized_by_caller = sc.with_ephemeral_data(_FakeContainer("postgres:18-alpine"), size="3g")
+    assert sized_by_caller.tmpfs == {"/var/lib/postgresql": "rw,nosuid,nodev,size=3g"}
+
+
+def test_with_ephemeral_data_leaves_an_image_without_volumes_untouched(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    _fake_docker(monkeypatch, {"taskq-e2e-worker:sha-1": None})
+    container = _FakeContainer("taskq-e2e-worker:sha-1")
+    sc.with_ephemeral_data(container)
+    assert container.tmpfs == {}
+
+
+def test_restart_volume_mounts_a_labelled_named_volume_and_removes_it(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The restart/crash-recovery carve-out: a named volume at the image's data
+    directory, carrying this process's ownership labels and the purpose, removed
+    when the fixture ends (the container is stopped first, see the ordering note)."""
+    images = _FakeImages({"postgres:18-alpine": {"/var/lib/postgresql": {}}})
+    volumes = _FakeSweepVolumes([])
+    monkeypatch.setattr(
+        sc, "_docker_client", lambda: SimpleNamespace(images=images, volumes=volumes)
+    )
+    container = _FakeContainer("postgres:18-alpine")
+
+    with sc.persistent_test_volume(container, purpose="pg-restart"):
+        assert len(volumes.created) == 1
+        name = volumes.created[0]
+        assert name.startswith(f"{sc.VOLUME_NAME_PREFIX}pg-restart-{os.getpid()}-")
+        assert container.mounts == {"/var/lib/postgresql": f"{name}:rw"}
+        # The volume's labels are what make a crashed fixture's leftovers sweepable.
+        (labelled,) = [v for v in volumes.list() if v.name == name]
+        labels = labelled.attrs["Labels"]
+        assert isinstance(labels, dict)
+        assert labels[sc.MANAGED_LABEL] == "true"
+        assert labels[sc.CREATOR_PID_LABEL] == str(os.getpid())
+        assert labels[sc.VOLUME_PURPOSE_LABEL] == "pg-restart"
+
+    assert next(v for v in volumes.list() if v.name == name).removed is True
+
+
+def test_restart_volume_is_removed_when_the_fixture_body_raises(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Teardown is scoped, not success-path: a failing restart test must not strand
+    a data-carrying named volume on the daemon."""
+    images = _FakeImages({"postgres:18-alpine": {"/var/lib/postgresql": {}}})
+    volumes = _FakeSweepVolumes([])
+    monkeypatch.setattr(
+        sc, "_docker_client", lambda: SimpleNamespace(images=images, volumes=volumes)
+    )
+
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        sc.persistent_test_volume(_FakeContainer("postgres:18-alpine"), purpose="kill9-pg"),
+    ):
+        raise RuntimeError("boom")
+
+    assert len(volumes.created) == 1
+    assert volumes.list()[0].removed is True
+
+
+def test_restart_volume_refuses_an_image_with_no_data_directory(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A restart fixture on an image with no declared VOLUME cannot persist
+    anything; silently starting one would pass the test on lost data."""
+    _fake_docker(monkeypatch, {"app:1": None})
+    with (
+        pytest.raises(RuntimeError, match="declares no VOLUME path"),
+        sc.persistent_test_volume(_FakeContainer("app:1"), purpose="pg-restart"),
+    ):
+        pass
+
+
+def test_restart_volume_rejects_a_malformed_purpose(monkeypatch: MonkeyPatch) -> None:
+    """The purpose becomes a volume-name component the sweep attributes by; a value
+    that could change the name's shape must fail at fixture setup."""
+    _fake_docker(monkeypatch, {"postgres:18-alpine": {"/var/lib/postgresql": {}}})
+    with (
+        pytest.raises(ValueError, match="invalid persistent test-volume purpose"),
+        sc.persistent_test_volume(_FakeContainer("postgres:18-alpine"), purpose="../escape"),
+    ):
+        pass
+
+
+# ── Named test-volume sweep ─────────────────────────────────────────────────
+
+
+def _decide_volume(
+    *,
+    name: str = f"{sc.VOLUME_NAME_PREFIX}pg-restart-123-abcd",
+    labels: dict[str, str] | None = None,
+    created: datetime = _NOW - timedelta(hours=1),
+    now: datetime = _NOW,
+) -> bool:
+    return sc.should_sweep_stale_volume(
+        name=name,
+        labels=labels if labels is not None else {sc.MANAGED_LABEL: "true"},
+        created=created,
+        now=now,
+    )
+
+
+def test_a_test_volume_whose_owners_are_dead_is_swept() -> None:
+    labels = {
+        sc.MANAGED_LABEL: "true",
+        sc.CREATOR_PID_LABEL: str(_dead_pid()),
+        sc.CONTROLLER_PID_LABEL: str(_dead_pid()),
+    }
+    assert _decide_volume(labels=labels) is True
+
+
+def test_a_test_volume_whose_owner_is_alive_is_kept() -> None:
+    labels = {sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(os.getpid())}
+    assert _decide_volume(labels=labels) is False
+
+
+def test_a_test_volume_with_a_live_owner_is_kept_however_old_it_is() -> None:
+    """Liveness before age, as for containers: a multi-day soak owns its volumes."""
+    labels = {sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(os.getpid())}
+    assert _decide_volume(labels=labels, created=_NOW - sc.SWEEP_AGE_LIMIT * 2) is False
+
+
+def test_an_anonymous_volume_is_never_swept() -> None:
+    """Docker names anonymous volumes by a hex id; they are not this suite's to
+    attribute (and `remove_container_with_volumes` is what takes them)."""
+    assert _decide_volume(name="9f2c1b7d4e5a6f8091a2b3c4d5e6f708", labels={}) is False
+
+
+def test_another_projects_named_volume_is_never_swept() -> None:
+    labels = {sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(_dead_pid())}
+    assert _decide_volume(name="otherproject-cache-1", labels=labels) is False
+
+
+def test_a_prefixed_volume_without_the_managed_marker_is_never_swept() -> None:
+    """Both proofs are required: the name prefix AND the marker this suite's
+    creation path stamps. A hand-made volume that merely looks like ours is not."""
+    assert _decide_volume(labels={sc.CREATOR_PID_LABEL: str(_dead_pid())}) is False
+
+
+def test_an_unowned_test_volume_is_swept_only_past_the_age_backstop() -> None:
+    assert _decide_volume(labels={sc.MANAGED_LABEL: "true"}) is False
+    assert (
+        _decide_volume(
+            labels={sc.MANAGED_LABEL: "true"},
+            created=_NOW - sc.SWEEP_AGE_LIMIT - timedelta(seconds=1),
+        )
+        is True
+    )
+
+
+def test_volume_sweep_removes_only_this_suites_dead_volumes() -> None:
+    """The I/O arm: dead-owned swept, live/foreign/anonymous kept, and an in-use
+    volume tolerated (Docker's own refusal is the reference-count guard)."""
+    dead = _FakeSweepVolume(
+        name=f"{sc.VOLUME_NAME_PREFIX}kill9-pg-{_dead_pid()}-abcd",
+        labels={
+            sc.MANAGED_LABEL: "true",
+            sc.CREATOR_PID_LABEL: str(_dead_pid()),
+            sc.CONTROLLER_PID_LABEL: str(_dead_pid()),
+        },
+    )
+    live = _FakeSweepVolume(
+        name=f"{sc.VOLUME_NAME_PREFIX}notify-chaos-{os.getpid()}-ef01",
+        labels={sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(os.getpid())},
+    )
+    in_use = _FakeSweepVolume(
+        name=f"{sc.VOLUME_NAME_PREFIX}pg-restart-{_dead_pid()}-1234",
+        labels={sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(_dead_pid())},
+        in_use=True,
+    )
+    anonymous = _FakeSweepVolume(name="f2becfa12949d013cc8c4a7c7d5fe26690eb319a")
+    foreign = _FakeSweepVolume(
+        name="otherproject-data",
+        labels={sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(_dead_pid())},
+    )
+    client = _FakeSweepClient([], [], [dead, live, in_use, anonymous, foreign])
+
+    assert sc.cleanup_stale_test_volumes(client, datetime.now(tz=UTC)) == 1
+
+    assert dead.removed is True and dead.remove_kwargs == {"force": True}
+    assert live.removed is False
+    assert in_use.removed is False
+    assert anonymous.removed is False
+    assert foreign.removed is False
+
+
+def test_the_sweep_log_line_reports_volumes_too(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One line reports what the whole sweep removed, volumes included: the line's
+    presence is the evidence the sweep ran, its counts the evidence of what it saw."""
+    dead_volume = _FakeSweepVolume(
+        name=f"{sc.VOLUME_NAME_PREFIX}pg-restart-{_dead_pid()}-abcd",
+        labels={sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(_dead_pid())},
+    )
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([], [], [dead_volume]))
+
+    sc.cleanup_stale_testcontainers()
+
+    assert "event=swept containers=0 networks=0 volumes=1" in capsys.readouterr().out
+
+
+# ── Sweep coverage for every image family this suite starts ──────────────────
+
+
+def test_timescaledb_containers_require_managed_label_to_be_swept() -> None:
+    """Unlabeled TimescaleDB containers belong to co-tenants and are never swept;
+    managed ones are swept once their owner pid dies."""
+    assert _decide(image="timescale/timescaledb:2.32.1-pg18", running=False) is False
+    dead_owner = {sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(_dead_pid())}
+    assert _decide(image="timescale/timescaledb:2.32.1-pg18", labels=dead_owner) is True
+
+
+def test_the_compose_dev_stack_repositories_stay_out_of_the_sweep_prefixes() -> None:
+    """``postgres:``/``redis:`` are the repositories the generated dev stack runs on
+    other tags; adding either as a bare prefix would make the sweep a hazard to a
+    developer's stack. The suite's own tailor/redis fixtures are labeled instead
+    (``MANAGED_LABEL``), which is what admits them."""
+    assert _decide(image="postgres:18", running=False) is False
+    assert _decide(image="redis:8.10.3", running=False) is False
+    managed_dead = {sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(_dead_pid())}
+    assert _decide(image="redis:8.10.3", labels=managed_dead) is True
+
+
+# ── Teardown idempotency ────────────────────────────────────────────────────
+
+
+def test_removing_an_already_removed_container_is_a_no_op() -> None:
+    """A duplicate teardown (or a sweep racing the owning run's last release) must
+    not surface ``NotFound`` out of a best-effort cleanup path."""
+
+    class _Gone:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def remove(self, *, force: bool = False, v: bool = False) -> None:
+            from docker.errors import NotFound
+
+            self.calls.append({"force": force, "v": v})
+            raise NotFound("No such container")
+
+    container = _Gone()
+    sc.remove_container_with_volumes(cast("Any", container))
+    assert container.calls == [{"force": True, "v": True}]
+
+
+# ── Behavioural canary: zero anonymous volumes on a real daemon ─────────────
+#
+# The unit pins above prove the wiring; this proves the outcome on real images,
+# which is where the declared VOLUME path actually decides whether Docker creates
+# an anonymous volume. Both images are the ones the ticket names: Postgres 18
+# (``VOLUME /var/lib/postgresql``) and Dragonfly (``VOLUME /data``).
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("tmpfs_size", "tmpfs_wal_cap_mb"),
+    [(None, 256), ("512m", 64)],
+    ids=["default-size", "ram-constrained-size"],
+)
+def test_ephemeral_test_containers_run_without_any_docker_volume(
+    monkeypatch: pytest.MonkeyPatch, tmpfs_size: str | None, tmpfs_wal_cap_mb: int
+) -> None:
+    """A container started through ``with_ephemeral_data`` mounts NO Docker volume
+    (``Mounts=[]``: its data directory is tmpfs), so there is no anonymous volume
+    for a teardown to orphan.
+
+    This is the contract the AST-sniffing removal-checks could not prove: reading
+    ``Config.Volumes`` off the image and mounting tmpfs there is the only thing that
+    stops Docker materialising the anonymous volume, and ``Mounts`` is the daemon's
+    own answer.
+
+    Why the assertion stops there instead of also diffing the daemon's volume list:
+    an anonymous volume carries no creator record (that is exactly why it is the
+    unreclaimable leak class), so a global before/after census cannot attribute a
+    new name to this container and turns red on any other process using the same
+    daemon. ``Mounts`` plus ``Tmpfs`` covering every declared path IS the attributable
+    statement: Docker creates the volume only for a declared path left uncovered.
+    The removal side is pinned separately (``v=True`` at both teardown seams) and on
+    a real container by the restart fixture below, whose volume name is ours alone.
+    """
+    sc.skip_test_without_docker()
+    if tmpfs_size is None:
+        monkeypatch.delenv(sc.TMPFS_SIZE_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(sc.TMPFS_SIZE_ENV_VAR, tmpfs_size)
+    import asyncio
+
+    import asyncpg
+    import docker
+
+    # The expected bound follows this host's real Docker VM, not a CI-machine
+    # assumption that every daemon has at least 2 GiB.
+    daemon_bytes = sc._docker_daemon_memory_bytes()  # pyright: ignore[reportPrivateUsage]  # Why: the integration expectation reads the same external boundary as the harness.
+    daemon_wal_cap_mb = 512 if daemon_bytes is None else max(2, daemon_bytes // (8 * 1024**2))
+    expected_max_wal_size = f"{min(tmpfs_wal_cap_mb, daemon_wal_cap_mb)}MB"
+    info = sc.start_shared_services()
+    try:
+        client = docker.from_env()
+        for image, container_id in (
+            (sc._PG_IMAGE, info.pg_container_id),
+            (sc.DRAGONFLY_IMAGE, info.redis_container_id),
+        ):
+            attrs = client.containers.get(container_id).attrs
+            mounts = attrs.get("Mounts")
+            assert mounts == [], (
+                f"{image} mounted {mounts!r}: an ephemeral test container must "
+                "mount no Docker volume at all (its data directory is tmpfs)"
+            )
+            host_config = attrs.get("HostConfig") or {}
+            # The data directory really is RAM-backed, not merely unmounted: every
+            # path the image declares as a VOLUME is a tmpfs mount.
+            declared = set(sc.image_volume_paths(image))
+            assert declared, f"{image} declares no VOLUME path for this pin"
+            tmpfs = host_config.get("Tmpfs") or {}
+            assert set(tmpfs) == declared
+            for options in tmpfs.values():
+                assert str(options).startswith("rw,"), options
+                assert "size=" in str(options), options
+            # Nothing else (a bind or named volume) can be attached either.
+            assert not host_config.get("Binds")
+
+        pg_host_config = client.containers.get(info.pg_container_id).attrs["HostConfig"]
+        assert pg_host_config["ShmSize"] == 512 * 1024 * 1024
+
+        async def _max_wal_size() -> str:
+            conn = await asyncpg.connect(info.pg_dsn)
+            try:
+                return str(await conn.fetchval("SHOW max_wal_size"))
+            finally:
+                await conn.close()
+
+        assert asyncio.run(_max_wal_size()) == expected_max_wal_size
+    finally:
+        sc.stop_shared_services(info)
+
+
+@pytest.mark.integration
+def test_a_restart_fixture_volume_keeps_its_data_across_a_container_restart() -> None:
+    """The restart carve-out, end to end on a real container: the named volume IS the
+    data directory, so a row written before ``docker stop`` is still there after
+    ``start`` (tmpfs would come back empty), and the fixture removes the volume when
+    it ends.
+
+    This is the property the three restart/crash-recovery fixtures buy by not using
+    tmpfs; the wiring that matters is testcontainers' bind mapping of a volume NAME,
+    which only a real start proves.
+    """
+    sc.skip_test_without_docker()
+    import asyncio
+
+    import asyncpg
+    from testcontainers.community.postgres import PostgresContainer
+
+    from tests.conftest import free_host_port
+
+    container = PostgresContainer(
+        "postgres:18-alpine",
+        username="taskq",
+        password="taskq",
+        dbname="taskq",
+    ).with_kwargs(labels=sc.creator_labels())
+    # A pinned host port survives stop/start; a Docker-assigned one is re-drawn.
+    container.with_bind_ports(5432, free_host_port())
+
+    async def _write(url: str) -> None:
+        conn = await asyncpg.connect(url)
+        try:
+            await conn.execute("CREATE TABLE probe (x int)")
+            await conn.execute("INSERT INTO probe VALUES (42)")
+        finally:
+            await conn.close()
+
+    async def _read(url: str) -> int:
+        for _attempt in range(60):
+            try:
+                conn = await asyncpg.connect(url)
+            except (OSError, asyncpg.PostgresError):
+                await asyncio.sleep(0.5)
+                continue
+            try:
+                return int(await conn.fetchval("select x from probe"))
+            finally:
+                await conn.close()
+        raise AssertionError("restarted Postgres never came back")
+
+    with sc.persistent_test_volume(container, purpose="shared-containers-test"), container:
+        url = container.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
+        mounts = container.get_wrapped_container().attrs.get("Mounts") or []
+        volume_names = [m["Name"] for m in mounts if m.get("Type") == "volume"]
+        assert len(volume_names) == 1, mounts
+        assert volume_names[0].startswith(f"{sc.VOLUME_NAME_PREFIX}shared-containers-test-")
+
+        asyncio.run(_write(url))
+        wrapped = container.get_wrapped_container()
+        wrapped.stop()
+        wrapped.start()
+        assert asyncio.run(_read(url)) == 42
+
+    # The fixture takes its volume with it; a leaked one would be swept, but only
+    # after its owner pids die.
+    import docker
+
+    remaining = docker.from_env().volumes.list(filters={"name": volume_names[0]})
+    assert [v.name for v in remaining] == []

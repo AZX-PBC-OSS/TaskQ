@@ -1,7 +1,7 @@
 # Production image for the TaskQ worker.
 #
 # Multi-stage: a uv builder resolves the locked dependency set (uv.lock,
-# --frozen, dev group excluded) and a slim runtime ships only the resulting
+# --locked, dev group excluded) and a slim runtime ships only the resulting
 # virtualenv. Reference documentation lives in docs/guides/deployment.md
 # (Container); CI builds this image on every release tag, build only, no push.
 #
@@ -15,9 +15,9 @@
 # syntax=docker/dockerfile:1
 
 # ── builder ─────────────────────────────────────────────────────────────
-# uv version-pinned to match pyproject's required-version (>=0.13.0,<0.14);
-# its python3.13-trixie-slim image matches .python-version, so the sync
-# below never downloads a second interpreter.
+# uv version-pinned to a release satisfying pyproject's required-version
+# (>=0.13.0); its python3.13-trixie-slim image matches .python-version, so the
+# sync below never downloads a second interpreter.
 FROM ghcr.io/astral-sh/uv:0.13.10-python3.13-trixie-slim AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
@@ -28,13 +28,13 @@ WORKDIR /app
 # Dependency set first, so source edits do not bust the dependency layer.
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-install-project --extra otel --extra redis
+    uv sync --locked --no-dev --no-install-project --extra otel --extra redis
 
 # The project itself, installed non-editable so the runtime stage needs no
 # source tree.
 COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-editable --extra otel --extra redis
+    uv sync --locked --no-dev --no-editable --extra otel --extra redis
 
 # ── runtime ─────────────────────────────────────────────────────────────
 # Same trixie distro family as the builder, so the venv's compiled

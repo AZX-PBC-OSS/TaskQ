@@ -2,7 +2,7 @@
 """The operational-insights SQL layer against REAL containers, both modes.
 
 Every metric's statement runs against a seeded scenario on a plain
-Postgres 18 container and a TimescaleDB 2.30.1 (PG18) container with the
+Postgres 18 container and a TimescaleDB 2.32.1 (PG18) container with the
 retention tables converted to hypertables — the same test bodies
 parameterized over both, so a statement that drifts on either surface
 fails twice with the same name.  The scenarios are the operator shapes
@@ -50,13 +50,17 @@ from taskq.insights import (
 )
 from taskq.migrate import apply_pending
 from taskq.settings import WorkerSettings
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.timescale import enable_hypertables
 
 pytestmark = [pytest.mark.integration, pytest.mark.timescale]
 
 _PG_IMAGE = "postgres:18"
-_TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.30.1-pg18"
+_TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.32.1-pg18"
 _TIMESCALE_IMAGE = os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or _TIMESCALE_IMAGE_DEFAULT
 
 _NOW = datetime.now(UTC)
@@ -70,9 +74,11 @@ def plain_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq"
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq"
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 
@@ -81,9 +87,11 @@ def timescale_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE, username="taskq", password="taskq", dbname="taskq"
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE, username="taskq", password="taskq", dbname="taskq"
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 
@@ -954,6 +962,40 @@ async def test_explain_no_seq_scan_on_hot_paths(
         assert not bad, (
             f"Seq Scan on protected relation(s) {sorted(bad)} in plan:\n{json.dumps(root)[:4000]}"
         )
+
+
+async def test_actor_backlog_stays_index_served_after_redundant_index_drop(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """The insights backlog arm must not become a whole-jobs walk when
+    ``jobs_actor_pending_idx`` disappears.
+
+    The surviving actor-leading partial indexes are equivalent for this
+    aggregate, and PostgreSQL may also choose another live-population index
+    (a skip scan at shallow history). Pin the observable cost contract — an
+    index scan over ``jobs``, never a Seq Scan — rather than a cost-tied name.
+    """
+    conn, schema = matrix
+    rows = await conn.fetch(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+        + insights_mod._ACTOR_BACKLOG_SQL.format(schema=schema)
+    )
+    payload = rows[0][0]
+    plan = payload if isinstance(payload, list) else json.loads(payload)
+    root = plan[0]["Plan"]
+
+    assert "jobs" not in _seq_scan_relations(root), (
+        f"actor backlog regressed to a sequential jobs scan:\n{json.dumps(root)[:4000]}"
+    )
+    stack = [root]
+    index_served = False
+    while stack:
+        node = stack.pop()
+        if node.get("Relation Name") == "jobs" and "Index" in node.get("Node Type", ""):
+            index_served = True
+            break
+        stack.extend(node.get("Plans", []))
+    assert index_served, f"actor backlog has no index scan over jobs:\n{json.dumps(root)[:4000]}"
 
 
 # ── Attack wave: census seams, confound edges, drain honesty, hygiene ───

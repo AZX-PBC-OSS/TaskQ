@@ -223,13 +223,16 @@ class ScriptConn:
             # maintained, zero §5.4 fences (the double's world is empty).
             self.stream.append(("call", "wf_stmt"))
             return {"roots_updated": 0, "not_draining_fenced": 0}
-        return {
-            "blocked": 0,
-            "blocked_required": 0,
-            "flow_fenced": 0,
-            "reconciled": 0,
-            "firable": 0,
-        }
+        if "AS reconciled" in sql:
+            # The rederive arm's summary read: the ZERO summary.
+            return {
+                "blocked": 0,
+                "blocked_required": 0,
+                "flow_fenced": 0,
+                "reconciled": 0,
+                "firable": 0,
+            }
+        raise AssertionError(f"unexpected SQL: {sql[:120]}")
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         return []

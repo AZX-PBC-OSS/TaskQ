@@ -61,7 +61,7 @@ async def test_provider_is_called_for_every_physical_connection(pg_dsn: str) -> 
     factory = make_pg_pool_factory(
         f"{pg_dsn}?sslmode=disable",
         provider,
-        min_size=1,
+        init_size=1,
         max_size=2,
         max_inactive_connection_lifetime=0.5,
     )
@@ -69,7 +69,7 @@ async def test_provider_is_called_for_every_physical_connection(pg_dsn: str) -> 
     pool = await factory()
     try:
         # One fetch resolves `user=` at construction; the pool then opens
-        # min_size=1 physical connections, each of which calls the callable.
+        # init_size=1 physical connections, each of which calls the callable.
         after_construction = provider.calls
         assert after_construction >= 2, (
             "expected a construction fetch plus one per initial physical connection"
@@ -113,7 +113,7 @@ async def test_rotated_credential_is_used_by_new_connections(pg_dsn: str) -> Non
     factory = make_pg_pool_factory(
         f"{pg_dsn}?sslmode=disable",
         provider,
-        min_size=1,
+        init_size=1,
         max_size=1,
         max_inactive_connection_lifetime=0.5,
     )

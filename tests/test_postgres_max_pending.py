@@ -14,7 +14,7 @@ Scenarios:
 import asyncio
 import json
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from pydantic import BaseModel
@@ -55,6 +55,17 @@ async def _actor_5(payload: _Payload) -> None:
 @actor(name="_max_pending_1000_actor", max_pending=1000)
 async def _actor_1000(payload: _Payload) -> None:
     pass
+
+
+def _first_index_scan(node: dict[str, Any]) -> dict[str, Any] | None:
+    """The first Index/Bitmap scan node in an EXPLAIN plan tree."""
+    if node.get("Node Type") in ("Index Scan", "Index Only Scan", "Bitmap Index Scan"):
+        return node
+    for child in node.get("Plans") or ():
+        found = _first_index_scan(child)
+        if found is not None:
+            return found
+    return None
 
 
 # ── DoD test (max_pending enforcement) ─────────────────────────────
@@ -106,9 +117,15 @@ async def test_max_pending_eleventh_enqueue_raises(
 async def test_count_query_uses_partial_index(
     clean_jobs_app: tuple[WorkerDeps, PostgresBackend],
 ) -> None:
-    """Bulk-seed 100k pending jobs, VACUUM ANALYZE, EXPLAIN ANALYZE
-    shows the count served by jobs_actor_pending_idx (an Index Scan or
-    Index Only Scan on the partial index), never a Seq Scan.
+    """Bulk-seed 100k pending jobs, VACUUM ANALYZE, EXPLAIN ANALYZE shows
+    the count seeked on `actor` through an actor-leading PARTIAL index over
+    the active statuses - the shape the (actor)-only index dropped in
+    01.00.44_02 used to provide, now served by whichever of the equivalent
+    keys the planner costs cheapest (measured: jobs_actor_active_id_idx on
+    PG 18.6, jobs_actor_queue_backlog_idx on PG 18.7) - never a Seq Scan and
+    never a history-reading full index. The planner is left unforced: the
+    natural plan is the asserted one, so the Seq Scan guard is a real
+    regression guard rather than a consequence of disabling seq scans.
 
     The wall-clock gate this test once ran (``Execution Time < 1`` ms)
     was a lottery, not a gate: it failed at 3.294ms on a loaded CI
@@ -200,7 +217,6 @@ async def test_count_query_uses_partial_index(
         await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
 
     async with deps.worker_pool.acquire() as conn, conn.transaction():
-        await conn.execute("SET LOCAL enable_seqscan = off")
         rec = await conn.fetchrow(
             f"EXPLAIN (ANALYZE, FORMAT JSON) "
             f'SELECT count(*) FROM "{schema}".jobs '
@@ -208,17 +224,57 @@ async def test_count_query_uses_partial_index(
             target_actor,
         )
         assert rec is not None, "EXPLAIN ANALYZE returned no rows"
-        plan_text: str = rec[0]  # type: ignore[reportOptionalSubscript] # Why: guarded by assert above
+        plan = json.loads(rec[0])
+        scan = _first_index_scan(plan[0]["Plan"])
+        assert scan is not None, (
+            f"Expected an index scan over jobs, got: {json.dumps(plan, default=str)[:500]}"
+        )
+        index_name = scan.get("Index Name")
+        index_shape = await conn.fetchrow(
+            """
+            SELECT pg_get_expr(ix.indpred, ix.indrelid) AS predicate,
+                   (
+                       SELECT a.attname
+                       FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord)
+                       JOIN pg_attribute a
+                         ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+                       WHERE k.ord = 1
+                   ) AS leading_column
+            FROM pg_index ix
+            JOIN pg_class c ON c.oid = ix.indexrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = $2
+            """,
+            schema,
+            index_name,
+        )
+        assert index_shape is not None, f"{index_name} is not an index of this schema"
 
-    plan = json.loads(plan_text)[0]
     plan_json = json.dumps(plan, default=str)
-
-    assert "Index Scan" in plan_json or "Index Only Scan" in plan_json, (
-        f"Expected index scan, got plan: {plan_json[:500]}"
+    # The seek: the count's only restriction is this actor, so an actor
+    # equality must be the index condition (a post-scan Filter over a
+    # whole-index walk would be the regression).
+    assert "actor" in str(scan.get("Index Cond")), (
+        f"Expected actor as an Index Cond on {index_name}, got: {plan_json[:500]}"
     )
-    assert "jobs_actor_pending_idx" in plan_json, (
-        f"Expected jobs_actor_pending_idx in plan, got: {plan_json[:500]}"
+    # Which actor-leading active-population index wins is a cost tie among
+    # equivalent keys (measured: jobs_actor_active_id_idx on PG 18.6,
+    # jobs_actor_queue_backlog_idx on PG 18.7 - both (actor, ...) partial on
+    # the same statuses), so this pin asserts the shape rather than a name:
+    # a partial index LED by actor over the active statuses, which keeps the
+    # per-enqueue count bounded by the actor's live rows. A full index would
+    # make it read the actor's terminal history as well.
+    assert index_shape["leading_column"] == "actor", (
+        f"{index_name} is not led by actor (first key: {index_shape['leading_column']}): "
+        f"{plan_json[:500]}"
     )
+    predicate = index_shape["predicate"]
+    assert predicate is not None, (
+        f"{index_name} is not PARTIAL - the count would read the actor's terminal "
+        "history as well as its live rows"
+    )
+    for status in ("pending", "scheduled"):
+        assert status in predicate, f"{index_name}'s predicate does not cover {status}: {predicate}"
 
     # Recorded, never gated: a sub-ms single-shot execution time on a
     # shared runner is dominated by scheduler noise (the 3.294ms CI
@@ -226,9 +282,10 @@ async def test_count_query_uses_partial_index(
     # already catch the structural regressions deterministically.
     print(
         f"── count query plan @ 100k pending jobs ──\n"
-        f"  Execution Time: {plan.get('Execution Time', float('nan'))}ms "
+        f"  Index: {scan.get('Index Name')}\n"
+        f"  Execution Time: {plan[0].get('Execution Time', float('nan'))}ms "
         f"(recorded, not gated)\n"
-        f"  Planning Time:  {plan.get('Planning Time', float('nan'))}ms"
+        f"  Planning Time:  {plan[0].get('Planning Time', float('nan'))}ms"
     )
 
 

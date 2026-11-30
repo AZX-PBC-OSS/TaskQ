@@ -49,7 +49,7 @@ from taskq.constants import DEFAULT_MAX_RETRY_BACKOFF, MIN_DEFERRAL_INTERVAL
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.pg import create_worker
 from taskq.worker.heartbeat import (
-    _ISOLATE_JOB_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: the pin replays the isolate arbiter's guarded UPDATE verbatim; a copy would drift from the statement the worker actually runs.
+    _ISOLATE_JOBS_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: the pin replays the isolate arbiter's guarded UPDATE verbatim; a copy would drift from the statement the worker actually runs.
 )
 
 pytestmark = pytest.mark.integration
@@ -344,16 +344,21 @@ class TestLiveRenewalVsReclaim:
         for jid in job_ids:
             await _seed_running(clean_pg_conn, schema, jid, worker_id)
 
-        # The isolate's arbiter, replayed per row on a second connection,
-        # concurrent with the leader's sweep - the two reclaim writers.
-        isolate_sql = _ISOLATE_JOB_SQL_TEMPLATE.format(schema=schema)
+        # The isolate's arbiter, replayed one id at a time on a second
+        # connection, concurrent with the leader's sweep - the two reclaim
+        # writers, interleaved turn by turn so each row really is contested
+        # (the production statement takes the worker's whole snapshot in one
+        # statement; binding a single-id array keeps this pin's interleaving
+        # a stronger test than the batched write would be against a sweep
+        # that never gets a turn).
+        isolate_sql = _ISOLATE_JOBS_SQL_TEMPLATE.format(schema=schema)
         conn_b = await asyncpg.connect(pg_dsn)
 
         async def run_isolate() -> tuple[int, int]:
             won = 0
             lost = 0
             for jid in job_ids:
-                updated = await conn_b.fetchrow(isolate_sql, jid, worker_id, 86400.0)
+                updated = await conn_b.fetchrow(isolate_sql, [jid], worker_id, 86400.0)
                 if updated is None:
                     lost += 1
                 else:

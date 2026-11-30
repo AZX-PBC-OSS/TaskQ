@@ -42,8 +42,8 @@ whereas the seconds are RTT-dependent and would be flaky.
 Layer 2 pins the observable behaviour the bounding must not change. Sweep 2
 writes genuinely **per-row-distinct** values -- ``started_at``, ``attempt``,
 ``duration_ms``, and critically ``prev_status``, which is genuinely two-valued
-because the driving CTE filters ``status IN ('pending','scheduled')`` and
-carries the pre-UPDATE value out as ``snap.prev_status``. A careless rewrite
+because the statement admits ``status IN ('pending','scheduled')`` and its
+RETURNING carries the pre-UPDATE value as ``OLD.status``. A careless rewrite
 that batches the event INSERT over a bare ``uuid[]`` and hardcodes a single
 ``from_state`` would be silently wrong for half the corpus, so the Layer 2
 tests seed both source statuses and assert each row's event maps back to the
@@ -499,8 +499,8 @@ async def test_pins_event_from_state_matches_each_rows_actual_prior_status(
     """LAYER 2 - pins the behaviour the bounded sweep must preserve.
 
     **This is the invariant a careless multi-column-unnest rewrite would
-    break.** ``_SWEEP_2_SQL``'s CTE filters ``status IN ('pending','scheduled')``
-    and carries the pre-UPDATE value out as ``snap.prev_status``, so
+    break.** ``_SWEEP_2_SQL`` admits ``status IN ('pending','scheduled')`` and
+    its RETURNING carries the pre-UPDATE value as ``OLD.status``, so
     ``detail.from_state`` is genuinely two-valued across one batch. A fix that
     batches the event INSERT over a bare ``uuid[]`` and hardcodes a single
     ``from_state`` -- or that unnests ids and statuses as independently-ordered

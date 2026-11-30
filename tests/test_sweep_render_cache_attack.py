@@ -46,7 +46,7 @@ import pytest
 
 import taskq.constants as constants
 from taskq.backend import _sweeps as sweeps
-from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL
+from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL, strip_sql_comments
 from taskq.backend._sweeps import (
     _SWEEP_1_SQL,
     _SWEEP_2_SQL,
@@ -132,17 +132,17 @@ def test_render_serves_each_schema_its_own_bytes(
     direct_a: str
     direct_b: str
     if "outbox_multiplier" in fields:
-        direct_a = template.format(
-            schema=a, outbox_multiplier=sweeps.RECLAIM_OUTBOX_RETENTION_MULTIPLIER
+        direct_a = strip_sql_comments(
+            template.format(schema=a, outbox_multiplier=sweeps.RECLAIM_OUTBOX_RETENTION_MULTIPLIER)
         )
-        direct_b = template.format(
-            schema=b, outbox_multiplier=sweeps.RECLAIM_OUTBOX_RETENTION_MULTIPLIER
+        direct_b = strip_sql_comments(
+            template.format(schema=b, outbox_multiplier=sweeps.RECLAIM_OUTBOX_RETENTION_MULTIPLIER)
         )
         render_a = _render_event_ttl_base_sql(a)
         render_b = _render_event_ttl_base_sql(b)
     else:
-        direct_a = template.format(schema=a)
-        direct_b = template.format(schema=b)
+        direct_a = strip_sql_comments(template.format(schema=a))
+        direct_b = strip_sql_comments(template.format(schema=b))
         render_a = _render_sweep_sql(template, a)
         render_b = _render_sweep_sql(template, b)
     for _ in range(2):  # warm: the second pass must be served from the cache
@@ -164,9 +164,21 @@ def test_render_serves_each_schema_its_own_bytes(
 
 class _NullTransaction:
     async def __aenter__(self) -> None:
+        await self.start()
+
+    async def __aexit__(self, exc_type: object, *exc: object) -> None:
+        if exc_type is None:
+            await self.commit()
+        else:
+            await self.rollback()
+
+    async def start(self) -> None:
         return None
 
-    async def __aexit__(self, *exc: object) -> None:
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
         return None
 
 
@@ -174,9 +186,9 @@ class _RecordingConn:
     """Duck-typed ConnLike recording every SQL text it is handed.
         fail-closed-exempt: the render-cache ATTACK injection: a poisoned render seam (a statement shape no honest caller issues)
 
-    ``fetch`` answers the statement_timeout probe (a mapping row) and
-    returns no sweep rows; ``execute`` returns a zero-change tag, so
-    each sweep runs its full render path and stops.
+    ``fetch`` answers the batch GUC capture (a mapping row) and returns no
+    sweep rows; ``execute`` returns a zero-change tag, so each sweep runs its
+    full render path and stops.
     """
 
     def __init__(self) -> None:
@@ -185,7 +197,13 @@ class _RecordingConn:
     def transaction(self) -> _NullTransaction:
         return _NullTransaction()
 
-    async def fetch(self, sql: str, *args: object) -> list[dict[str, str]]:
+    def is_in_transaction(self) -> bool:
+        return False
+
+    def is_closed(self) -> bool:
+        return False
+
+    async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         if "pg_extension" in sql:
             # The availability gate's pre-check: not the sweep's rendered
             # SQL — answered (no extension) and left out of the recording
@@ -194,7 +212,15 @@ class _RecordingConn:
         if "current_setting" not in sql:
             self.sqls.append(sql)
         if "current_setting" in sql:
-            return [{"current_setting": "5s"}]
+            return [
+                {
+                    "prev_statement_timeout": "5s",
+                    "prev_transaction_timeout": "0",
+                    "prev_transaction_timeout_ms": 0,
+                    "applied_statement_timeout_ms": 0,
+                    "prev_plan_cache_mode": "auto",
+                }
+            ]
         return []
 
     async def execute(self, sql: str, *args: object) -> str:
@@ -272,8 +298,8 @@ def test_invalid_schema_raises_on_a_warm_cache() -> None:
     assert info_after.currsize == info_before.currsize
     assert info_after.misses == info_before.misses + 1
     # The valid entry still serves, byte-identical, after the rejection.
-    assert _render_sweep_sql(_SWEEP_3_SQL, "tq_warm_pin") == _SWEEP_3_SQL.format(
-        schema="tq_warm_pin"
+    assert _render_sweep_sql(_SWEEP_3_SQL, "tq_warm_pin") == strip_sql_comments(
+        _SWEEP_3_SQL.format(schema="tq_warm_pin")
     )
 
 
@@ -430,7 +456,7 @@ def test_concurrent_cold_misses_agree_on_bytes() -> None:
     mutable state riding the render would show up as a divergent copy.
     """
     schema = "tq_race_pin"
-    direct = _SWEEP_2_SQL.format(schema=schema)
+    direct = strip_sql_comments(_SWEEP_2_SQL.format(schema=schema))
     with ThreadPoolExecutor(max_workers=16) as pool:
         results = list(pool.map(lambda _: _render_sweep_sql(_SWEEP_2_SQL, schema), range(64)))
     assert all(r == direct for r in results)
@@ -445,7 +471,7 @@ def test_concurrent_misses_on_distinct_schemas_stay_disjoint() -> None:
         results = list(pool.map(lambda s: _render_sweep_sql(_SWEEP_2_SQL, s), schemas))
     for schema, render in zip(schemas, results, strict=True):
         assert schema in render
-        assert render == _SWEEP_2_SQL.format(schema=schema)
+        assert render == strip_sql_comments(_SWEEP_2_SQL.format(schema=schema))
 
 
 # ── The init-time heartbeat render ───────────────────────────────────

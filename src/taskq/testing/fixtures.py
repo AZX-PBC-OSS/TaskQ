@@ -112,6 +112,7 @@ from taskq.testing._shared_containers import (
     next_redis_logical_db,
     shared_service_pair,
     skip_test_without_docker,
+    with_ephemeral_data,
 )
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend, PassthroughPayload
@@ -179,6 +180,7 @@ __all__ = [
     "module_pg_pool",
     "module_pg_schema",
     "module_redis_url",
+    "pg_backend_on_throwaway_schema",
     "private_redis_url",
     "redis_container",
     "redis_url",
@@ -408,6 +410,50 @@ def actor_runner() -> ActorRunnerCallable:
 
 
 # ── PG helper (shared by jobs_app, clean_jobs_app, and backend_pair) ───
+
+
+@asynccontextmanager
+async def pg_backend_on_throwaway_schema(
+    pg_dsn: str,
+    *,
+    prefix: str,
+    settings_overrides: Mapping[str, str] | None = None,
+) -> AsyncGenerator[JobsApp]:
+    """A ``JobsApp`` on a schema of its own, dropped when the block exits.
+
+    For tests that mutate the SCHEMA rather than its rows (``ALTER COLUMN``,
+    ``ADD COLUMN``): a module-scoped schema carries that DDL into every later
+    test in the file, which is how a later test stops exercising the branch it
+    names and starts passing vacuously. The name is ``<prefix>_<base62>`` so the
+    migration ledger, the NOTIFY channel derivation and the drop's ``CASCADE``
+    stay short and unique; the drop runs even when the block raises.
+    """
+    import asyncpg
+
+    from taskq._ids import new_base62
+
+    schema_name = f"{prefix}_{new_base62()}".lower()
+    try:
+        stack, deps, backend = await _open_pg_backend(
+            pg_dsn, schema_name=schema_name, settings_overrides=settings_overrides
+        )
+        try:
+            yield JobsApp(deps=deps, backend=backend)
+        finally:
+            await stack.aclose()
+    finally:
+        # Setup can fail after migrations but before the block yields, and pool
+        # teardown can fail after it: neither path may strand the mutated schema.
+        try:
+            conn = await asyncpg.connect(pg_dsn)
+        except asyncpg.InvalidCatalogNameError:
+            # The database itself is gone (the ``pg_dsn`` fixture's teardown ran
+            # first): the schema went with it, so there is nothing to drop.
+            return
+        try:
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        finally:
+            await conn.close()
 
 
 async def _open_pg_backend(
@@ -764,12 +810,15 @@ def killable_redis_container() -> Iterator[RedisContainer]:
     sweepable, Ryuk is disabled process-wide by the shared-container machinery
     (see :mod:`taskq.testing._shared_containers`), so labeling is what lets the
     next run's stale sweep remove these once their owner pids are dead.
+    Its ``/data`` directory is a tmpfs (``with_ephemeral_data``), so a restart
+    comes back with an EMPTY data directory by design: a test that needs keys to
+    survive a broker restart is not a fit for this fixture.
     Skips with a reason (never errors) when the Docker daemon is unreachable.
     """
     skip_test_without_docker()
     from testcontainers.community.redis import RedisContainer
 
-    with (
+    with with_ephemeral_data(
         RedisContainer(image=DRAGONFLY_IMAGE)
         .with_command(DRAGONFLY_RESOURCE_FLAGS)
         .with_kwargs(labels=creator_labels())
@@ -1072,16 +1121,23 @@ async def module_pg_pool(module_pg_schema: ModulePgSchema) -> AsyncIterator[asyn
     import asyncpg
 
     from taskq.connections import (
+        DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,
         DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
         DEFAULT_STATEMENT_CACHE_SIZE,
+        pool_size_kwargs,
     )
 
+    # The cacheable cap is part of TaskQ's tuning, not optional: without it a
+    # multi-kilobyte statement (the dispatch claim, a reclaim sweep) is
+    # re-parsed and re-planned on every execution, and a test that measures
+    # statement execution through this pool would be measuring a different
+    # driver configuration than the production one.
     pool = await asyncpg.create_pool(
         module_pg_schema.pg_dsn,
-        min_size=1,
-        max_size=4,
         statement_cache_size=DEFAULT_STATEMENT_CACHE_SIZE,
         max_cached_statement_lifetime=DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
+        max_cacheable_statement_size=DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,
+        **pool_size_kwargs(1, 4),
     )
     try:
         yield pool

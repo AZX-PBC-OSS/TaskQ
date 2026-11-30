@@ -14,6 +14,7 @@ the file runs under ``pytest -m "not integration"``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import pytest
 import structlog.testing
@@ -31,7 +32,7 @@ from taskq._close import close_conn_bounded, close_pool_bounded, close_redis_bou
 class _FakePool:
     """Minimal asyncpg.Pool fake: close() that can raise; terminate tracking.
 
-    Real-semantics error path (asyncpg 0.31 ``Pool.close()``): on any close
+    Real-semantics error path (asyncpg 0.32 ``Pool.close()``): on any close
     error the pool calls ``self.terminate()`` and sets ``self._closed = True``
     in the ``finally`` before re-raising - so a raising close still leaves
     the pool terminated and closed. ``terminate_calls`` counts only EXTERNAL
@@ -45,9 +46,15 @@ class _FakePool:
         self.terminate_calls = 0
         self.close_calls = 0
         self.close_error: BaseException | None = None
+        self.close_wait = asyncio.Event()
+        self.close_wait.set()  # close() completes instantly by default
+        # asyncpg 0.32's maintain-min-size background task; terminate()
+        # cancels it but does not await it (see the fake's terminate()).
+        self._maintenance_task: asyncio.Task[None] | None = None
 
     async def close(self) -> None:
         self.close_calls += 1
+        await self.close_wait.wait()
         if self.close_error is not None:
             # Mirrors asyncpg Pool.close(): except -> terminate(); finally ->
             # _closed = True; then re-raise.
@@ -60,6 +67,8 @@ class _FakePool:
         self.terminate_calls += 1
         self.terminated = True
         self.closed = True
+        if self._maintenance_task is not None:
+            self._maintenance_task.cancel()
 
 
 class _FakeConn:
@@ -101,6 +110,67 @@ class _FakeRedisClient:
         self.aclose_calls += 1
         if self.aclose_error is not None:
             raise self.aclose_error
+
+
+# ── Maintenance-task drain ─────────────────────────────────────────────
+
+
+async def test_close_pool_bounded_awaits_the_cancelled_maintenance_task() -> None:
+    """A timed-out close's ``terminate()`` must not leave asyncpg's floor task pending.
+
+    asyncpg 0.32's ``Pool.terminate()`` cancels ``_maintain_min_size`` without
+    awaiting it, so on a ``min_size`` pool a bounded teardown that falls back
+    to terminate leaves a cancelled coroutine pending for the loop to complain
+    about (or, at process exit, to destroy while pending). The helper drains
+    it.
+    """
+
+    async def _maintain_forever() -> None:
+        await asyncio.Event().wait()
+
+    pool = _FakePool()
+    pool.close_wait = asyncio.Event()  # close() parks: the bound expires
+    pool._maintenance_task = asyncio.create_task(_maintain_forever())
+
+    await close_pool_bounded(pool, "pool", 0.05)  # must not raise
+
+    assert pool.terminated
+    assert pool._maintenance_task.done(), (
+        "the cancelled maintenance task outlived the bounded teardown"
+    )
+    assert pool._maintenance_task.cancelled()
+
+
+async def test_close_pool_bounded_bounds_a_maintenance_task_that_ignores_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A maintenance task that swallows cancellation cannot park teardown.
+
+    The drain has its own bound: an asyncpg task that (now or in a future
+    version) ignores ``CancelledError`` must still leave the bounded close
+    bounded.
+    """
+
+    release = asyncio.Event()
+
+    async def _stubborn() -> None:
+        while not release.is_set():
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                continue
+
+    monkeypatch.setattr("taskq._close._MAINTENANCE_DRAIN_TIMEOUT_SECS", 0.05)
+    pool = _FakePool()
+    pool.close_wait = asyncio.Event()
+    pool._maintenance_task = asyncio.create_task(_stubborn())
+    try:
+        await asyncio.wait_for(close_pool_bounded(pool, "pool", 0.05), timeout=2.0)
+    finally:
+        release.set()
+        pool._maintenance_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pool._maintenance_task
 
 
 # ── CancelledError propagation pins ────────────────────────────────────

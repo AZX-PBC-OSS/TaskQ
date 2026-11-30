@@ -70,7 +70,15 @@ class _ScriptedConn:
     async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
         self.fetch_calls.append((sql, args))
         if "current_setting(" in sql:
-            return [{"current_setting": "5s"}]
+            return [
+                {
+                    "prev_statement_timeout": "5s",
+                    "prev_transaction_timeout": "0",
+                    "prev_transaction_timeout_ms": 0,
+                    "applied_statement_timeout_ms": 0,
+                    "prev_plan_cache_mode": "auto",
+                }
+            ]
         if self._fail_other is not None and "ORDER BY finished_at" not in sql:
             raise self._fail_other
         status = str(args[0])
@@ -91,12 +99,27 @@ class _ScriptedConn:
     def transaction(self) -> "_ScriptedTransaction":
         return _ScriptedTransaction()
 
+    def is_in_transaction(self) -> bool:
+        return False
+
+    def is_closed(self) -> bool:
+        return False
+
 
 class _ScriptedTransaction:
     async def __aenter__(self) -> None:
         return None
 
     async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def start(self) -> None:
+        return None
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
         return None
 
 
@@ -435,6 +458,109 @@ async def test_a_non_deadline_archive_write_failure_counts_against_the_sizer() -
         "the archive variant must arm the same reduced tier on the same "
         "repeated non-deadline failure"
     )
+
+
+async def test_a_transaction_timeout_abort_lands_in_the_deadline_family(
+    unexpected_error_reader: InMemoryMetricReader,
+) -> None:
+    """A batch killed by its own cumulative ``transaction_timeout`` counts as a
+    deadline, not as an infrastructure surprise.
+
+    PostgreSQL makes 25P04 FATAL: the server closes the socket, so the batch
+    sees a connection error and the timeout only as its cause. Classifying by
+    raised type alone would put it on the unexpected-error counter (or nowhere,
+    for the backend sweeps) and leave ``sweep_timeouts`` blind to the one event
+    that says the batch outlived its own bound - so the class test follows the
+    cause chain, and this abort is accounted exactly like a 57014.
+    """
+    sizer = _RecordingSizer()
+
+    class _WriteTimesOut(_ScriptedConn):
+        async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
+            if "current_setting(" not in sql and "ORDER BY finished_at" not in sql:
+                # The shape asyncpg raises: the socket died with the server's
+                # FATAL error preserved as the cause of the connection error.
+                try:
+                    raise asyncpg.TransactionTimeoutError(
+                        "terminating connection due to transaction timeout"
+                    )
+                except asyncpg.TransactionTimeoutError as timeout:
+                    raise asyncpg.ConnectionDoesNotExistError(
+                        "connection was closed in the middle of operation"
+                    ) from timeout
+            return await super().fetch(sql, *args)
+
+    conn = _WriteTimesOut(candidate_windows={"succeeded": [[{"id": 1}]]})
+
+    with pytest.raises(asyncpg.ConnectionDoesNotExistError):
+        await prune_terminal_jobs(
+            conn,  # type: ignore[arg-type]
+            retention_per_status={"succeeded": timedelta(days=1)},
+            archive_retention=timedelta(days=30),
+            schema="taskq",
+            sizer=sizer,
+        )
+
+    assert sizer.timeouts == 1, (
+        "the batch's cumulative bound firing must count against the breaker "
+        "like every other aborted batch"
+    )
+    assert _unexpected_error_count(unexpected_error_reader, "prune") == 0, (
+        "a transaction-timeout abort is the deadline family; counting it as "
+        "unexpected hides it from sweep_timeouts and mismeasures one event twice"
+    )
+
+
+async def test_a_transaction_timeout_during_commit_counts_against_the_sizer(
+    unexpected_error_reader: InMemoryMetricReader,
+) -> None:
+    """The cumulative timer can fire after the body's last statement.
+
+    Restore and COMMIT are inside the bounded batch too. Their 25P04 must
+    reach the same breaker accounting as a body timeout; otherwise repeated
+    exit-path kills never latch the reduced batch tier.
+    """
+
+    class _CommitTimesOut(_ScriptedConn):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.closed = False
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        def transaction(self) -> _ScriptedTransaction:
+            outer = self
+
+            class _Tx(_ScriptedTransaction):
+                async def commit(self) -> None:
+                    outer.closed = True
+                    try:
+                        raise asyncpg.TransactionTimeoutError(
+                            "terminating connection due to transaction timeout"
+                        )
+                    except asyncpg.TransactionTimeoutError as timeout:
+                        raise asyncpg.ConnectionDoesNotExistError(
+                            "connection was closed during commit"
+                        ) from timeout
+
+            return _Tx()
+
+    conn = _CommitTimesOut(candidate_windows={"succeeded": [[{"id": 1}]]})
+    sizer = _RecordingSizer()
+
+    with pytest.raises(asyncpg.ConnectionDoesNotExistError):
+        await prune_terminal_jobs(
+            conn,  # type: ignore[arg-type]
+            retention_per_status={"succeeded": timedelta(days=1)},
+            archive_retention=timedelta(days=30),
+            schema="taskq",
+            sizer=sizer,
+        )
+
+    assert sizer.timeouts == 1
+    assert sizer.successes == 0
+    assert _unexpected_error_count(unexpected_error_reader, "prune") == 0
 
 
 async def test_a_deadline_failure_stays_off_the_unexpected_error_counter(

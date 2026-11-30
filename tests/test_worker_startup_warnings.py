@@ -168,6 +168,26 @@ class _FakeSlotPool:
     def get_idle_size(self) -> int:
         return 0
 
+    async def acquire(
+        self,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg Pool.acquire's bound.
+    ) -> "_FakeSlotConn":
+        return _FakeSlotConn()
+
+    async def release(
+        self,
+        conn: "_FakeSlotConn",
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg Pool.release's bound.
+    ) -> None:
+        pass
+
+
+class _FakeSlotConn:
+    """The slot pool's capability-probe connection (the zero-RTT metadata read)."""
+
+    def get_server_version(self) -> SimpleNamespace:
+        return SimpleNamespace(major=18, minor=0, micro=6)
+
 
 async def _maybe_open(
     loop_scope: LoopScope,

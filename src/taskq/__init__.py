@@ -118,6 +118,7 @@ from taskq.exceptions import (
     TaskQError,
     UniqueForLockTimeoutError,
     UnknownQueueError,
+    UnsupportedPostgresVersionError,
     WorkerOwnershipMismatch,
     WorkflowCancellationRequiredError,
 )
@@ -253,6 +254,7 @@ __all__ = [
     "TaskQSettings",
     "UniqueForLockTimeoutError",
     "UnknownQueueError",
+    "UnsupportedPostgresVersionError",
     "WorkerConnections",
     "WorkerOwnershipMismatch",
     "WorkerSettings",

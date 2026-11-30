@@ -75,6 +75,32 @@ This is a deliberate tradeoff, not a missing feature:
    started against a schema still missing a `pre`-phase migration refuses to
    boot rather than running against a schema behind its code.
 
+## PostgreSQL 18.6 is the floor
+
+TaskQ refuses to run against a PostgreSQL older than **18.6**. That is the
+[`cloud major - 1` support policy](ops.md#postgresql-support-policy-cloud-major-1)'s
+floor, and it is enforced at startup, not documented as advice:
+`taskq migrate`, worker startup and `TaskQ.open()` all probe the server and
+raise `UnsupportedPostgresVersionError` — naming the detected version, the
+floor, and the upgrade remedy — before any migration or queue statement runs.
+On a direct connection the probe reads the startup metadata and costs no
+statement; behind a declared transaction-mode pooler, whose startup packet
+cannot be trusted, it costs one `current_setting('server_version_num')` query.
+
+The patch level, not just the major, is load-bearing. TaskQ's cancel and
+terminal paths read pre-update values from the row a write actually locked
+(`RETURNING OLD`), and PostgreSQL only reports that version correctly under
+`BEFORE UPDATE` triggers — which `jobs` carries — from **18.6** on. Earlier
+18.x releases would report a stale row version, so they are refused rather
+than supported with quietly wrong audit records.
+
+Upgrade path: a PG 18 minor upgrade is a drop-in binary replacement, so a
+server on 18.0–18.5 needs the patch (managed clouds schedule it for you), not
+a migration. A server on PG 17 or older needs a major upgrade first. An
+existing TaskQ schema and its jobs survive that database upgrade; once the
+server is on 18.6 or newer, run `taskq migrate up` to apply this version's
+pending migrations before starting the new workers.
+
 ## Non-transactional migrations
 
 By default every migration file runs inside its own transaction, so a failure
@@ -114,8 +140,8 @@ three rules apply:
   line removes debris from an interrupted attempt before rebuilding. A plain
   `CREATE INDEX CONCURRENTLY IF NOT EXISTS` alone would silently skip the
   rebuild while the invalid index keeps its name. You never have to find
-  these by hand: when a run fails, `taskq migrate up` lists any INVALID
-  indexes in its failure report.
+  these by hand: when a non-transactional migration fails, `taskq migrate up`
+  lists any INVALID indexes in its failure report.
 - **No transaction-control statements.** `BEGIN`/`COMMIT`/`ROLLBACK` (and
   aliases) are rejected before anything executes: they would silently
   re-open a transaction, defeating the directive. The statement splitter
@@ -2750,11 +2776,11 @@ nothing was lost, the move is documented here).
   untyped deliver surface ships.
 * **CLI: `taskq flows`** — list/status/holds/signal/resolve/
   cancel/retry: one question, one command; the analysis lives in the
-  pure module (`workflows/_cli.py`, the `_doctor` seam — the shared
-  status derivation + the why-stuck arm); the typed door validates the
-  shell's JSON against the bound gates (the named pydantic refusal; the
-  hold survives); the write verbs ride the engine's audit rows with the
-  `cli:<user>` principal; the read verbs are read-only (pinned).
+  pure module (`workflows/_cli.py`, the same seam `taskq.doctor`'s package
+  draws — the shared status derivation + the why-stuck arm); the typed door
+  validates the shell's JSON against the bound gates (the named pydantic
+  refusal; the hold survives); the write verbs ride the engine's audit rows
+  with the `cli:<user>` principal; the read verbs are read-only (pinned).
 * **Examples: the doc-ingest pipeline** — the nine shapes
   (heterogeneous fork, batch collect with the partial failures, the
   typed HITL hold inside the budget-capped loop, the worked duality of
@@ -3464,9 +3490,10 @@ statements, the reclaim sweeps' batched INSERTs, the isolate write): each
 sources `due_at` from the job row's `scheduled_at` as it stood at that
 attempt's claim. On the arms that reschedule in the same statement that write
 an attempt row (`mark_retry`'s retried arm, `mark_retry_after`'s consuming
-snoozed arm), the statement pre-reads `scheduled_at` in a same-snapshot CTE —
-the pre-read is the claim-time value, the statement's RETURNING carries the
-NEXT attempt's. The chain therefore reconstructs from the ledger alone:
+snoozed arm), the UPDATE returns `OLD.scheduled_at AS due_at` for the attempt
+insert — the locked pre-update row carries the claim-time value, while the
+RETURNING new row carries the NEXT attempt's. The chain therefore reconstructs
+from the ledger alone:
 `due_at(k) → started_at(k) → due_at(k+1)` is attempt k's wait, execution, and
 the next attempt's wait. There is deliberately NO index on the column: its
 reads are per-job (served by the primary key) or archive-analytics scans that
@@ -3589,6 +3616,85 @@ practical; otherwise run `taskq migrate up --allow-checksum-drift` on it
 and keep that flag in its deploy pipeline — every run logs the drift as a
 warning, which is the honest state: that database's ledger refers to SQL
 that no longer exists anywhere.
+
+## The PG 18 baseline round (01.00.44) — storage, redundancy, compression, and server-minted ids
+
+Twelve forward files, none rewriting job data, but with different lock classes
+to plan for on a running fleet. Two rules shaped the split, and both matter
+when you schedule the upgrade:
+
+- **No file ever holds `ACCESS EXCLUSIVE` on a child/workflow table while it
+  queues for `ACCESS EXCLUSIVE` on `jobs`.** Every live transaction locks
+  `jobs` first and a child table second, so a file doing both would invert the
+  order and can deadlock (`40P01`) against a working finalize. That is why the
+  queue's DDL is isolated into single-table files of its own.
+- **A TimescaleDB chunk walk gets its own file.** A hypertable's reloptions and
+  column compression propagate to every chunk, locking each one; keeping those
+  walks out of the live tables' files keeps each lock window its own.
+
+The files, in order:
+
+1. `_01_pre_pg18_storage_tuning` — per-table storage and autovacuum reloptions
+   on the five high-churn in-place tables (`jobs`, `rate_limit_buckets`,
+   `reservation_slots`, `wf_step_ledger`, `wf_signals`): fillfactors that leave
+   room for HOT updates, and autovacuum thresholds bounded by PG 18's
+   `autovacuum_vacuum_max_threshold`. Catalog-only, `SHARE UPDATE EXCLUSIVE`.
+2. `_02_pre_drop_redundant_indexes` — drops `jobs_actor_pending_idx` with
+   `DROP INDEX CONCURRENTLY` (the file opts out of the transaction wrapper, so
+   it must be re-runnable and leaves an `INVALID` entry on interruption;
+   `taskq migrate up` reports it). Its readers are served by
+   `jobs_actor_active_id_idx`.
+3. `_03_pre_pg18_uuidv7_defaults` — `DEFAULT uuidv7()` on six child/workflow
+   tables' plain-`uuid` id columns. `jobs` is **not** in this file (see the
+   first rule): its default is file `_12`, alone, so its `ACCESS EXCLUSIVE` is
+   acquired with nothing else locked. The child tables follow the runtime's
+   own order too: ledger/signals before join-fire/outbox, so a finalize that
+   writes its ledger and then an outbox intent cannot invert against the DDL.
+4. `_04_pre_pg18_event_storage_tuning` — the append-only `job_events` table's
+   autovacuum reloptions, isolated because `job_events` may be a hypertable.
+5. `_05_pre_pg18_remaining_storage_tuning` — the same reloption vocabulary for
+   the remaining hot tables (`wf_node_progress`, `wf_emit_capacity`,
+   `wf_outbox`, `wf_edge`, `wf_join_fire`, `wf_node_stream`, `wf_step_cache`,
+   `job_attempts`, `rate_limit_window_entries`), plus PG 18's
+   `vacuum_max_eager_freeze_failure_rate = 0` on the three ultra-churn row sets.
+   `SHARE UPDATE EXCLUSIVE` only — no `ACCESS EXCLUSIVE` DDL shares the file.
+6. `_06_pre_pg18_archive_storage_tuning` — the same for `jobs_archive` and
+   `job_attempts_archive`, hypertable-isolated, and guarded: a compressed
+   TimescaleDB chunk that refuses reloption propagation is skipped with a
+   notice instead of failing the migration.
+7. `_07_pre_pg18_lz4_toast_compression` — `SET COMPRESSION lz4` on the
+   child/workflow tables' large columns (`wf_step_ledger`, `wf_signals`,
+   `wf_outbox`, `wf_node_stream`, `wf_step_cache`, `job_attempts`). Each
+   statement takes `ACCESS EXCLUSIVE` on its table; `jobs` is not in the file.
+   `job_attempts` is altered first, matching terminal's attempt → ledger →
+   outbox write order rather than inverting it.
+8. `_08_pre_pg18_jobs_lz4_toast` — the queue's five large columns, alone.
+9. `_09_pre_pg18_hypertable_lz4_toast` — `job_events.detail` and both archive
+   tables' large columns, hypertable-isolated and guarded per column, in the
+   archive writer's `jobs_archive` → `job_attempts_archive` → `job_events`
+   lock order.
+10. `_10_pre_drop_redundant_pk_subset_indexes` — `DROP INDEX CONCURRENTLY` on
+    the three indexes whose keys are prefixes of their primary keys
+    (`rate_limit_window_entries_lookup`, `wf_signals_id_status_idx`,
+    `reservation_slots_free_idx`), so the request-path tables keep no
+    `ACCESS EXCLUSIVE` lock. Re-runnable, like `_02`.
+11. `_11_pre_drop_archive_redundant_index` — the same for
+    `job_attempts_archive_job_id_idx`, as a plain transactional drop (a
+    TimescaleDB hypertable refuses the concurrent form).
+12. `_12_pre_pg18_jobs_uuidv7_default` — the queue's `DEFAULT uuidv7()`, alone.
+
+The id defaults are additive: every path that binds an id keeps binding it,
+`jobs.id` keeps its application-side mint, and `admin_audit.id` (a
+`bigserial`, so a `bigint` sequence default rather than a `uuid`) is
+deliberately unchanged. LZ4 applies to rows written from now on — existing
+large values are re-compressed by the next `UPDATE` of their row, and no table
+is rewritten. On a server built without LZ4 the compression files apply
+nothing and say so.
+
+The round requires the server floor above: the `uuidv7()` default is a PG 18
+function, and the rest of the round's SQL is written for PG 18 semantics.
+See [Operations](ops.md#database-performance-knobs) for the tuning rationale
+and the values' derivation.
 
 ## The workflow round's leader-sweep arms, on by default
 

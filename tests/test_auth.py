@@ -12,6 +12,7 @@ both) are exactly what this module relies on.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import inspect
 import logging as logging_module
@@ -23,7 +24,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import structlog.testing
 from asyncpg.connect_utils import (
-    _parse_connect_dsn_and_args,  # pyright: ignore[reportAttributeAccessIssue]  # Why: private resolver - the only way to verify DSN semantics through asyncpg's real precedence rules; pinned to asyncpg 0.31.
+    _parse_connect_dsn_and_args,  # pyright: ignore[reportAttributeAccessIssue]  # Why: private resolver - the only way to verify DSN semantics through asyncpg's real precedence rules; pinned to asyncpg 0.32.
 )
 
 from taskq.auth import (
@@ -331,10 +332,11 @@ async def test_make_pg_pool_factory_with_username_override() -> None:
 
 
 async def test_make_pg_pool_factory_forwards_statement_cache_defaults() -> None:
-    """Provider-backed pools get the same statement-cache treatment as the
-    DSN-built ones: the taskq.connections constants reach create_pool
-    without the caller asking (asyncpg's own 100/300 s defaults thrash on
-    TaskQ's read paths)."""
+    """Provider-backed pools get TaskQ's cache size/lifetime defaults.
+
+    The generic factory's cacheable cap is covered separately below: it stays
+    at asyncpg's safe default unless a role-aware caller explicitly raises it.
+    """
     provider = _FakePgProvider(password="tok")
     factory = make_pg_pool_factory("postgresql://user@host:5432/db", provider)
 
@@ -345,6 +347,24 @@ async def test_make_pg_pool_factory_forwards_statement_cache_defaults() -> None:
     call_kwargs = mock_create.call_args.kwargs
     assert call_kwargs["statement_cache_size"] == DEFAULT_STATEMENT_CACHE_SIZE
     assert call_kwargs["max_cached_statement_lifetime"] == DEFAULT_MAX_CACHED_STATEMENT_LIFETIME
+
+
+async def test_make_pg_pool_factory_keeps_large_statements_unprepared_by_default() -> None:
+    """The generic factory must not create an unguarded cached dispatch claim.
+
+    Role-aware TaskQ builders pass the raised cap together with the direct
+    dispatcher's plan pin. A standalone factory has no role/topology argument,
+    so its safe default is asyncpg's own cap: the ~20 KB rendered claim (still
+    above that 15 KiB cap) remains an unnamed, custom-planned statement instead
+    of reaching PostgreSQL's generic-plan cliff.
+    """
+    provider = _FakePgProvider(password="tok")
+    factory = make_pg_pool_factory("postgresql://user@host:5432/db", provider)
+
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create:
+        await factory()
+
+    assert mock_create.call_args.kwargs["max_cacheable_statement_size"] == 15360
 
 
 async def test_make_pg_pool_factory_forwards_statement_cache_overrides() -> None:
@@ -755,6 +775,191 @@ async def test_one_shot_dedicated_conn_factory_records_but_never_warns() -> None
 # ---- make_dedicated_conn_factory ------------------------------------------------------------------------------
 
 
+async def test_make_pg_pool_factory_forwards_direct_tls() -> None:
+    """``direct_tls=True`` reaches create_pool when the DSN asks for TLS."""
+    provider = _FakePgProvider(password="tok")
+    factory = make_pg_pool_factory(
+        "postgresql://user@host:5432/db?sslmode=verify-full", provider, direct_tls=True
+    )
+
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create:
+        await factory()
+
+    call_kwargs = mock_create.call_args.kwargs
+    assert call_kwargs["direct_tls"] is True
+    assert call_kwargs["init_size"] == 1
+    assert call_kwargs["min_size"] == 0
+    assert "sslmode=verify-full" in call_kwargs["dsn"]
+
+
+async def test_make_pg_pool_factory_refuses_direct_tls_on_a_bare_dsn() -> None:
+    """A DSN with no sslmode is refused, not silently upgraded to STARTTLS.
+
+    The factory rewrites a bare DSN to ``sslmode=require`` for its own
+    reasons (a provider credential must never travel in the clear). That
+    rewrite used to run FIRST, so validating direct TLS against the
+    rewritten DSN always passed and ``direct_tls=True`` silently downgraded
+    to unverified TLS on exactly the pools a managed-identity deployment
+    uses, while ``isolate_self`` and the direct connection paths refused
+    the same configuration. Validation now runs against the caller's DSN.
+    """
+    provider = _FakePgProvider(password="tok")
+
+    with pytest.raises(ValueError, match="TASKQ_PG_DIRECT_TLS"):
+        make_pg_pool_factory("postgresql://user@host:5432/db", provider, direct_tls=True)
+    with pytest.raises(ValueError, match="TASKQ_PG_DIRECT_TLS"):
+        make_dedicated_conn_factory("postgresql://user@host:5432/db", provider, direct_tls=True)
+
+
+async def test_make_pg_pool_factory_rejects_direct_tls_on_an_explicit_disable() -> None:
+    """An explicit ``sslmode=disable`` is refused at build time.
+
+    The conflict surfaces when the factory is built, naming the setting,
+    rather than at the first connection attempt.
+    """
+    provider = _FakePgProvider(password="tok")
+
+    with pytest.raises(ValueError, match="TASKQ_PG_DIRECT_TLS"):
+        make_pg_pool_factory(
+            "postgresql://user@host:5432/db?sslmode=disable", provider, direct_tls=True
+        )
+
+
+async def test_make_pg_pool_factory_deprecated_min_size_alias_still_warms_the_pool() -> None:
+    """``min_size=`` keeps working, warns, and means the warm-up size.
+
+    Before asyncpg 0.32 a pool's ``min_size`` *was* "connections opened at
+    build", so TaskQ's factory carried that name and callers still pass it.
+    The driver split the concepts, so the old keyword now forwards to
+    ``init_size`` - never to the maintained floor, which would silently pin
+    connections that must keep rotating.
+    """
+    provider = _FakePgProvider(password="tok")
+
+    with pytest.warns(DeprecationWarning, match="min_size"):
+        factory = make_pg_pool_factory("postgresql://user@host:5432/db", provider, min_size=3)
+
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create:
+        await factory()
+
+    kwargs = mock_create.call_args.kwargs
+    assert kwargs["init_size"] == 3
+    assert kwargs["min_size"] == 0
+
+
+def test_make_pg_pool_factory_refuses_a_maintained_provider_floor() -> None:
+    """The public provider factory cannot bypass the credential-rotation guard."""
+    provider = _FakePgProvider(password="tok")
+
+    with pytest.raises(ValueError, match="credential provider"):
+        make_pg_pool_factory("postgresql://user@host:5432/db", provider, pool_min_size=1)
+
+
+def test_make_pg_pool_factory_refuses_min_size_alongside_init_size() -> None:
+    """Two numbers for one concept is ambiguous, not a preference.
+
+    Including the case where ``init_size`` carries the shipped default: an
+    explicitly-passed 1 is still an explicit answer, so it is the caller's
+    to reconcile rather than the factory's to silently discard.
+    """
+    provider = _FakePgProvider(password="tok")
+    for init_size in (2, 1):
+        with pytest.raises(TypeError, match="init_size"):
+            make_pg_pool_factory(
+                "postgresql://user@host:5432/db", provider, init_size=init_size, min_size=3
+            )
+
+
+@pytest.mark.parametrize(
+    ("direct_tls", "expected_prefix", "expected_bytes"),
+    [
+        # A TLS ClientHello record: content type 0x16 (handshake), version 0x03.
+        (True, b"\x16\x03", "a TLS ClientHello"),
+        # PostgreSQL's SSLRequest: length 8, request code 80877103 (0x04d2162f).
+        (False, b"\x00\x00\x00\x08\x04\xd2\x16\x2f", "the SSLRequest preamble"),
+    ],
+    ids=["direct-tls", "starttls"],
+)
+async def test_direct_tls_reaches_the_wire_through_the_pool_factory(
+    direct_tls: bool, expected_prefix: bytes, expected_bytes: str
+) -> None:
+    """``direct_tls`` changes what the first bytes on the socket are.
+
+    A passthrough kwarg is only worth anything if it reaches the socket:
+    with direct TLS the client speaks TLS immediately, with STARTTLS it
+    first sends PostgreSQL's 8-byte SSLRequest and upgrades afterwards. The
+    listener below is not a Postgres server - it records the first bytes and
+    hangs up - so the assertion is on the wire, not on a driver attribute.
+    """
+    first_bytes: list[bytes] = []
+    connected = asyncio.Event()
+
+    async def _record(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            first_bytes.append(await reader.readexactly(len(expected_prefix)))
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            connected.set()
+            writer.close()
+
+    server = await asyncio.start_server(_record, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    provider = _FakePgProvider(password="tok")
+    factory = make_pg_pool_factory(
+        f"postgresql://user@127.0.0.1:{port}/db?sslmode=require",
+        provider,
+        direct_tls=direct_tls,
+    )
+    try:
+        with pytest.raises(Exception):  # noqa: B017  # Why: any failure means "the listener is not a server"; the wire bytes are the assertion.
+            await asyncio.wait_for(factory(), timeout=5.0)
+        await asyncio.wait_for(connected.wait(), timeout=5.0)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert first_bytes, "the factory never opened a socket"
+    assert first_bytes[0] == expected_prefix, (
+        f"expected {expected_bytes} as the first bytes, got {first_bytes[0]!r}"
+    )
+
+
+async def test_make_pg_pool_factory_omits_direct_tls_when_disabled() -> None:
+    """Disabled adds no keyword: existing callers and test doubles are untouched."""
+    provider = _FakePgProvider(password="tok")
+    factory = make_pg_pool_factory("postgresql://user@host:5432/db", provider)
+
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create:
+        await factory()
+
+    assert "direct_tls" not in mock_create.call_args.kwargs
+
+
+async def test_make_dedicated_conn_factory_forwards_direct_tls() -> None:
+    """The dedicated LISTEN / advisory-lock connection rides the same TLS mode."""
+    provider = _FakePgProvider(password="tok")
+    factory = make_dedicated_conn_factory(
+        "postgresql://user@host:5432/db?sslmode=require", provider, direct_tls=True
+    )
+
+    with patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())) as mock_connect:
+        await factory()
+
+    call_kwargs = mock_connect.call_args.kwargs
+    assert call_kwargs["direct_tls"] is True
+
+
+async def test_make_dedicated_conn_factory_omits_direct_tls_when_disabled() -> None:
+    provider = _FakePgProvider(password="tok")
+    factory = make_dedicated_conn_factory("postgresql://user@host:5432/db", provider)
+
+    with patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())) as mock_connect:
+        await factory()
+
+    assert "direct_tls" not in mock_connect.call_args.kwargs
+
+
 async def test_make_dedicated_conn_factory_fetches_credential_and_connects() -> None:
     """The factory fetches a credential then calls asyncpg.connect with kwargs."""
     provider = _FakePgProvider(password="conn-tok")
@@ -830,7 +1035,7 @@ async def test_make_dedicated_conn_factory_forwards_connection_class() -> None:
 
 async def test_make_dedicated_conn_factory_applies_setup_inside_the_factory() -> None:
     """setup is applied by the factory itself to the fresh connection -
-    asyncpg.connect has no setup parameter (0.31.0), so forwarding it
+    asyncpg.connect has no setup parameter (0.32.0), so forwarding it
     there raises TypeError on every open. The hook still runs once per
     (re)open, with the connection asyncpg.connect returned."""
     provider = _FakePgProvider(password="tok")

@@ -1,120 +1,30 @@
 """The ``taskq doctor`` analysis engine: the finding families.
 
-Every function here is pure analysis — fetched rows, a window, and an
-environment scan in; report lines out. Nothing in this module touches
-Typer, a connection, or any CLI state: the asyncpg fetchers and the
-``typer.echo`` rendering live in ``taskq.cli`` (``_doctor``), which is
-this module's only importer.
+Every function here is pure analysis — a :class:`DoctorContext` in, report
+lines out. Nothing in this module touches Typer, a connection, or any CLI
+state: the bounded asyncpg reads live in :mod:`taskq.doctor.fetchers`, the
+``typer.echo`` rendering in :mod:`taskq.doctor.render`, and
+:class:`DoctorContext` is the one structured input that replaces what used to
+be a fifteen-argument call.
 """
+
+from __future__ import annotations
 
 import difflib
 import os
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Final, cast
 
 from taskq.actor import ActorRef
 from taskq.actor_config_ops import ActorConfigRow
-from taskq.insights import INSIGHTS_WINDOWS
+from taskq.doctor.pg_engine import PgEngineSnapshot, pg_engine_findings
+from taskq.insights import INSIGHTS_WINDOWS, StrandedActorJobs
 from taskq.settings import OIDCSettings, SAMLSettings, TaskQSettings, WorkerSettings
 from taskq.timescale import STORAGE_MODE_SUMMARY, StorageMode
 from taskq.worker._stall_tally import remedy_for_kind
 from taskq.worker.queue_ops import QueueRow
-
-# The engine's consumer is taskq.cli (the ``_doctor`` orchestrator): these are
-# the names it imports (and the tests import through it). Declared here so the
-# cross-module seam is explicit without decorating the moved definitions.
-__all__ = [
-    "_DOCTOR_INSIGHTS_WINDOW",
-    "_StrandedActorJobs",
-    "_doctor_findings",
-    "_unknown_taskq_env_vars",
-]
-
-
-@dataclass(frozen=True, slots=True)
-class _StrandedActorJobs:
-    """One actor's stranded pending/scheduled rows, by strand shape.
-
-    Mirrors ONLY the two dispatch-invisible shapes the leader's
-    stranded-jobs sweep computes (``_stranded_jobs_loop`` in
-    ``taskq/worker/_leader_sweeps.py``): ``no_actor_config`` rows can
-    never become dispatch candidates, and ``unserved_queue`` rows route
-    to a queue no live worker serves. The sweep's dead-stamp leg
-    (``stamp_unresolved`` — the hold-stamp reconcile repairs it, not a
-    routing condition) and its run-scoped ``workflow_root_missing``
-    detector are not mirrored here — these two fields answer the dispatch
-    routing question only.
-    """
-
-    actor: str
-    no_actor_config: int
-    unserved_queue: int
-    unserved_queues: tuple[str, ...]
-
-
-def _taskq_env_var_names() -> frozenset[str]:
-    """Every ``TASKQ_*`` env-var name the settings models define.
-
-    Derived from the models' own field registries (``get_fields``) with the
-    same mapping ``WorkerSettings.post_load`` uses for its empty-env
-    messages: ``FieldInfo.alias`` when one is set, else
-    ``env_prefix + FIELD_NAME.upper()``. ``WorkerSettings``' registry
-    includes every inherited ``TaskQSettings`` field; the base model and
-    the SSO sub-configs are unioned in explicitly so a legitimate
-    ``TASKQ_OIDC_*`` / ``TASKQ_SAML_*`` variable is never flagged unknown.
-    """
-    names: set[str] = set()
-    for model in (TaskQSettings, WorkerSettings, OIDCSettings, SAMLSettings):
-        for field_name, (_field_type, field_info) in model.get_fields().items():
-            names.add(
-                field_info.alias if field_info.alias else f"{model.env_prefix}{field_name.upper()}"
-            )
-    return frozenset(names)
-
-
-def _unknown_taskq_env_vars(env: Mapping[str, str] | None = None) -> list[str]:
-    """The ``TASKQ_``-prefixed names in *env* (default ``os.environ``) that
-    match no settings field.
-
-    This is the config-drift trap the settings loader cannot catch: it
-    reads only the names it defines, so a typo'd variable
-    (``TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS``) loads nothing, raises nothing,
-    and the intended field applies its documented default. ``doctor`` is
-    the loud surface for it. Sorted for a deterministic report.
-    """
-    known = _taskq_env_var_names()
-    names = os.environ if env is None else env
-    return sorted(name for name in names if name.startswith("TASKQ_") and name not in known)
-
-
-def _unknown_env_findings(unknown_env_vars: Sequence[str]) -> list[str]:
-    """The report lines for the unknown-``TASKQ_-variable`` family.
-
-    Each line names the offender, states the silent-default consequence,
-    and offers the closest real setting name (``difflib``) as the remedy
-    hint - a typo is nearly always a one-character drift from its target.
-    The similarity cutoff is deliberately above ``difflib``'s default: a
-    name with no real setting behind it must get the "no similar name"
-    remedy, not a bogus suggestion.
-    """
-    known = _taskq_env_var_names()
-    findings: list[str] = []
-    for name in unknown_env_vars:
-        closest = difflib.get_close_matches(name, known, n=1, cutoff=0.75)
-        remedy = (
-            f"did you mean {closest[0]}?"
-            if closest
-            else "no similar setting name exists; check the field tables in "
-            "docs/guides/configuration.md"
-        )
-        findings.append(
-            f"unknown TASKQ_ setting: {name} - a typo applies defaults silently, "
-            f"the intended field loads its documented default. {remedy}"
-        )
-    return findings
-
 
 # ── Doctor's operational-insight families ──────────────────────────────
 #
@@ -132,7 +42,7 @@ def _unknown_env_findings(unknown_env_vars: Sequence[str]) -> list[str]:
 #: is a member of the insights layer's own closed window set
 #: (INSIGHTS_WINDOWS), not a doctor-private value the docs cannot
 #: reproduce.
-_DOCTOR_INSIGHTS_WINDOW: Final[timedelta] = INSIGHTS_WINDOWS["24h"]
+DOCTOR_INSIGHTS_WINDOW: Final[timedelta] = INSIGHTS_WINDOWS["24h"]
 
 #: starved: the utilization (due depth / effective capacity) above which
 #: the imbalance family reports.  Derivation: effective capacity is the
@@ -157,21 +67,14 @@ _IMBALANCE_UTILIZATION_HIGH: Final[float] = 2.0
 #: row's age, which no reading of the same window calls healthy.
 _IMBALANCE_STRAND_FACTOR: Final[float] = 4.0
 
-#: starved (strand arm) and the family-wide persistence floor: the oldest
-#: due job's age must exceed the queue's own p95 wait by this factor.  Derivation: the p95 wait is
-#: computed over the same window the pathological depth would inflate —
-#: a burst raises the p95 with the depth, so a factor arm is what
-#: survives that confound.  4x the tail means the row has outlived the
-#: entire observed distribution including its tail by a full factor: 95%
-#: of the queue's recent deliveries waited less than a quarter of this
-#: row's age, which no reading of the same window calls healthy.
-#: The floor also gates the utilization arm and the drain family's
-#: depth claim (measured against the imbalance read's own
-#: ``oldest_due_age_s``): a depth snapshot younger than the floor is a
-#: burst the dispatcher may absorb before the report is read — the same
-#: in-flight-claim logic the strand arm's derivation states — so no
-#: depth-derived verdict may rest on a snapshot younger than the
-#: claim-in-flight window.  (Measured: a healthy queue's 9-job burst
+#: The family-wide persistence floor: the oldest due job must have waited
+#: this long before any depth-derived verdict may rest on the snapshot.
+#: Derivation: the floor is twice the 30s ``admin_worker_liveness_seconds``
+#: default, the window in which a claim issued before the snapshot can still
+#: land — so a depth younger than the floor is a burst the fleet may clear
+#: before the report is read.  It gates the utilization arm and the drain
+#: family's depth claim (both measured against the imbalance read's own
+#: ``oldest_due_age_s``).  (Measured: a healthy queue's 9-job burst
 #: against capacity 4 read as a 2.2x utilization and a healthy idle-
 #: capacity fleet's 51-job burst read as a 1.0-day drain eta without
 #: this floor; both bursts were younger than the floor and gone before
@@ -184,7 +87,7 @@ _SECS_PER_HOUR: Final[int] = 3600
 _SECS_PER_MINUTE: Final[int] = 60
 
 
-def _insights_window_label(window: timedelta) -> str:
+def insights_window_label(window: timedelta) -> str:
     """The window as the findings quote it ("24h"), derived from the
     timedelta so the label cannot drift from the constant it names.
     Hours win below two days — the window's own docs quote 24h, not 1d."""
@@ -196,7 +99,7 @@ def _insights_window_label(window: timedelta) -> str:
     return f"{int(seconds)}s"
 
 
-def _format_eta(seconds: float) -> str:
+def format_eta(seconds: float) -> str:
     """An eta in the unit the operator would say it out loud in."""
     if seconds >= _SECS_PER_DAY:
         return f"{seconds / _SECS_PER_DAY:.1f} days"
@@ -205,6 +108,178 @@ def _format_eta(seconds: float) -> str:
     if seconds >= _SECS_PER_MINUTE:
         return f"{seconds / _SECS_PER_MINUTE:.0f} minutes"
     return f"{seconds:.0f}s"
+
+
+# ── The report's inputs and output ─────────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class DoctorReads:
+    """Everything one report reads from the database.
+
+    One field per read, in the shape the owning layer returns it, so the
+    unit tier can construct a report from values alone and the real tier
+    (``tests/test_doctor_pg_engine.py``, ``tests/test_cli_doctor_insights_pg.py``)
+    exercises the statements behind them.
+    """
+
+    actor_rows: Sequence[ActorConfigRow]
+    queues: Sequence[QueueRow]
+    stranded: Sequence[StrandedActorJobs]
+    worker_stalls: Sequence[tuple[str, Mapping[str, object]]]
+    imbalance_rows: Sequence[Mapping[str, Any]]
+    wait_rows: Sequence[Mapping[str, Any]]
+    overprovisioning_rows: Sequence[Mapping[str, Any]]
+    drain_rows: Sequence[Mapping[str, Any]]
+    cron_rows: Sequence[Mapping[str, Any]]
+    storage_mode: StorageMode | None
+    downgraded_policies: Sequence[str]
+    #: Why the Apache policy-job catalog could not be read. Required: an
+    #: omitted error must never make an unreadable probe look like a healthy
+    #: empty one. ``None`` when the read succeeded or was not needed.
+    downgraded_policies_error: str | None
+    engine: PgEngineSnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class DoctorContext:
+    """One immutable doctor run's whole input.
+
+    ``reads`` is the database snapshot; the rest is what only the caller
+    holds — the actor registry this process loaded, the environment it was
+    started with, the worker's modelled worst-case shutdown, and the
+    operator-supplied platform grace.
+    """
+
+    registry: Mapping[str, ActorRef[Any, Any]]
+    reads: DoctorReads
+    #: The worker's own modelled worst-case shutdown, from the settings the
+    #: fleet boots with. Required, not defaulted: a default of ``0`` would make
+    #: an omitted value confirm any platform grace as sufficient, which is the
+    #: one verdict this check exists to get right.
+    worst_case_shutdown_seconds: float
+    #: The ``TASKQ_*`` names in the caller's environment that match no setting,
+    #: and the ``TASKQ_TIMESCALEDB_HYPERTABLES`` flag the fleet boots with. Both
+    #: required for the same reason as the worst case: their families report a
+    #: CONDITION, so an omitted value would read as "no unknown variables, no
+    #: storage-mode drift" — a clean verdict on a check that never ran.
+    unknown_env_vars: Sequence[str]
+    timescaledb_flag: bool
+    platform_grace_seconds: float | None = None
+    insights_window: timedelta = DOCTOR_INSIGHTS_WINDOW
+
+
+@dataclass(frozen=True, slots=True)
+class DoctorReport:
+    """A rendered report: the findings, and the checks that came back green.
+
+    ``confirmations`` are the checks an operator asked a question of (the
+    platform stop grace) whose answer was healthy: they print above the
+    findings so the report states what it verified, not only what it found.
+    """
+
+    findings: tuple[str, ...] = field(default_factory=tuple)
+    confirmations: tuple[str, ...] = field(default_factory=tuple)
+
+
+# ── The environment family ─────────────────────────────────────────────
+
+
+_SHIPPED_TESTING_ENV_VARS = frozenset(
+    {
+        # Read by the shipped test harness and documented testing helpers, not by
+        # a settings model, so the field registries below cannot see them.
+        "TASKQ_TEST_DRAIN_CHUNK_PAUSE_S",
+        "TASKQ_TEST_PG_DSN",
+        "TASKQ_TEST_PG_IMAGE",
+        "TASKQ_TEST_RUN_TOKEN",
+        "TASKQ_TEST_TIMESCALEDB_IMAGE",
+        "TASKQ_TEST_TMPFS_SIZE",
+    }
+)
+"""``TASKQ_TEST_*`` names the package's own testing harness reads.
+
+An explicit allow-list, not the whole ``TASKQ_TEST_`` prefix: typo detection
+stays live on the names it does not define.
+"""
+
+
+def taskq_env_var_names() -> frozenset[str]:
+    """Every ``TASKQ_*`` env-var name this package reads.
+
+    Derived from the models' own field registries (``get_fields``) with the
+    same mapping ``WorkerSettings.post_load`` uses for its empty-env
+    messages: ``FieldInfo.alias`` when one is set, else
+    ``env_prefix + FIELD_NAME.upper()``. ``WorkerSettings``' registry
+    includes every inherited ``TaskQSettings`` field; the base model and
+    the SSO sub-configs are unioned in explicitly so a legitimate
+    ``TASKQ_OIDC_*`` / ``TASKQ_SAML_*`` variable is never flagged unknown.
+    The shipped testing harness's own names are unioned in for the same
+    reason: they are read by this package, just not by a settings model.
+    """
+    names: set[str] = set(_SHIPPED_TESTING_ENV_VARS)
+    for model in (TaskQSettings, WorkerSettings, OIDCSettings, SAMLSettings):
+        for field_name, (_field_type, field_info) in model.get_fields().items():
+            names.add(
+                field_info.alias if field_info.alias else f"{model.env_prefix}{field_name.upper()}"
+            )
+    return frozenset(names)
+
+
+def unknown_taskq_env_vars(env: Mapping[str, str] | None = None) -> list[str]:
+    """The ``TASKQ_``-prefixed names the operator configured that match no
+    settings field.
+
+    This is the config-drift trap the settings loader cannot catch: it
+    reads only the names it defines, so a typo'd variable
+    (``TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS``) loads nothing, raises nothing,
+    and the intended field applies its documented default. ``doctor`` is
+    the loud surface for it. Sorted for a deterministic report.
+
+    *env* defaults to every name the deployment actually configured: the
+    process environment plus the ``.env*`` cascade the loader also reads. A
+    typo in a ``.env`` file is the same silent-default trap as one exported
+    in the shell, so scanning only ``os.environ`` would clear the most common
+    way to configure a TaskQ deployment. An explicit *env* is taken verbatim -
+    it is the caller's whole picture, and mixing the cascade into it would
+    report names the caller deliberately did not supply.
+    """
+    known = taskq_env_var_names()
+    if env is None:
+        names: set[str] = set(os.environ) | TaskQSettings.cascade_env_var_names()
+    else:
+        names = set(env)
+    return sorted(name for name in names if name.startswith("TASKQ_") and name not in known)
+
+
+def _unknown_env_findings(unknown_env_vars: Sequence[str]) -> list[str]:
+    """The report lines for the unknown-``TASKQ_-variable`` family.
+
+    Each line names the offender, states the silent-default consequence,
+    and offers the closest real setting name (``difflib``) as the remedy
+    hint - a typo is nearly always a one-character drift from its target.
+    The similarity cutoff is deliberately above ``difflib``'s default: a
+    name with no real setting behind it must get the "no similar name"
+    remedy, not a bogus suggestion.
+    """
+    known = taskq_env_var_names()
+    findings: list[str] = []
+    for name in unknown_env_vars:
+        closest = difflib.get_close_matches(name, known, n=1, cutoff=0.75)
+        remedy = (
+            f"did you mean {closest[0]}?"
+            if closest
+            else "no similar setting name exists; check the field tables in "
+            "docs/guides/configuration.md"
+        )
+        findings.append(
+            f"unknown TASKQ_ setting: {name} - a typo applies defaults silently, "
+            f"the intended field loads its documented default. {remedy}"
+        )
+    return findings
+
+
+# ── The operational-insight families ───────────────────────────────────
 
 
 def _capacity_remedy(queue: str, stored_by_actor: Mapping[str, ActorConfigRow]) -> str:
@@ -255,7 +330,7 @@ def _imbalance_findings(
     own line names (``max_concurrent=0, DRAIN MODE``) — neither is
     reported twice.
     """
-    label = _insights_window_label(window)
+    label = insights_window_label(window)
     p95_by_queue = {
         str(r["queue"]): float(r["p95_wait_s"])
         for r in wait_rows
@@ -302,11 +377,11 @@ def _overprovisioning_findings(
     """The OVERPROVISIONING family, read from ``fetch_overprovisioning``:
     the statement's own verdict (live workers, ZERO due depth, fewer
     terminalisations across the whole window than workers — fewer than
-    one completion per worker).  The remedy is consolidation in the
+    one completion per worker). The remedy is consolidation in the
     workgroup config; a destructive suggestion (drop the queue, purge the
     rows) would destroy the very history that proves the verdict, so the
     finding says explicitly that nothing is deleted."""
-    label = _insights_window_label(window)
+    label = insights_window_label(window)
     return [
         f"queue {row['queue']!r}: OVERPROVISIONED, {row['live_workers']} live worker(s) with "
         f"{row['depth']} due job(s) and {row['terminalisations']} completion(s) in the last "
@@ -352,7 +427,7 @@ def _drain_findings(
     advice lives in docs/guides/insights.md, and the empty queue is what
     the overprovisioning family exists to catch.
     """
-    label = _insights_window_label(window)
+    label = insights_window_label(window)
     window_s = window.total_seconds()
     age_by_queue = {
         str(r["queue"]): r.get("oldest_due_age_s")
@@ -379,7 +454,7 @@ def _drain_findings(
         findings.append(
             f"queue {queue!r}: SLOW DRAIN, {row['depth']} due job(s) at the observed rate of "
             f"{float(row['completions_per_second']):.3g} completion(s)/s drains in "
-            f"~{_format_eta(float(eta))}, longer than the {label} window the rate was measured "
+            f"~{format_eta(float(eta))}, longer than the {label} window the rate was measured "
             "over (threshold: the eta exceeds the observation window — the depth exceeds "
             f"everything the entire window completed). Confidence caveat: a throughput "
             f"extrapolation resting on {row['terminalisations']} completion(s) of realised "
@@ -422,7 +497,7 @@ def _cron_lag_findings(
       clearance capacity to compare against, and its outstanding row is
       honest work in flight, not a lag.
     """
-    label = _insights_window_label(window)
+    label = insights_window_label(window)
     findings: list[str] = []
     for row in cron_rows:
         if not row.get("enabled"):
@@ -460,7 +535,8 @@ def _storage_mode_findings(
     mode: StorageMode,
     *,
     flag_on: bool,
-    downgraded_policies: Sequence[str] = (),
+    downgraded_policies: Sequence[str],
+    downgraded_policies_error: str | None,
 ) -> list[str]:
     """The report lines for the storage-mode family, the first family in
     every doctor report: the mode the connected server was DETECTED in
@@ -470,13 +546,14 @@ def _storage_mode_findings(
     ``taskq.timescale.STORAGE_MODE_SUMMARY``.
 
     Green line: every mode is a supported configuration — the line is
-    information, not a defect. The two red arms: the flag on in an
-    environment whose server detects vanilla, because that contradiction
-    is not workable — the next ``taskq migrate up`` refuses; and the
-    license DOWNGRADE — a server converted under the full TSL license
+    information, not a defect. The red arms: the flag on in an environment
+    whose server detects vanilla, because that contradiction is not workable
+    — the next ``taskq migrate up`` refuses; an unreadable Apache policy-job
+    catalog, which makes the downgrade question unknowable rather than healthy;
+    and the license DOWNGRADE — a server converted under the full TSL license
     whose license was later downgraded to apache: the conversion-era
-    policy jobs are still registered (measured on 2.30.1: they fail on
-    every background run under the downgraded license) and the row-level
+    policy jobs are still registered (they fail on every background run
+    under the downgraded license) and the row-level
     sweeps defer the aged end to them, so rows older than their horizon
     strand — a healthy apache summary alone would be a lie on that server.
     """
@@ -491,6 +568,15 @@ def _storage_mode_findings(
             "next `taskq migrate up` refuses with TimescaleDBUnavailableError. "
             "Unset the flag in this environment, or enable the extension on the "
             "server first (docs/guides/timescaledb.md)."
+        )
+    if mode is StorageMode.TIMESCALE_APACHE and downgraded_policies_error is not None:
+        findings.append(
+            "storage mode visibility: the TimescaleDB policy-job catalog could not be read "
+            f"({downgraded_policies_error}), so this report cannot tell a healthy apache "
+            "installation from a license downgrade with dead retention policies. Restore a "
+            "missing catalog, or grant the doctor role SELECT on timescaledb_information.jobs "
+            "when the named cause is permissions, then re-run doctor; the row-level sweep "
+            "summary is not proof that retention is healthy."
         )
     if mode is StorageMode.TIMESCALE_APACHE and downgraded_policies:
         findings.append(
@@ -507,98 +593,21 @@ def _storage_mode_findings(
     return findings
 
 
-def _doctor_findings(
+def _stranded_findings(
+    stranded: Sequence[StrandedActorJobs],
     registry: Mapping[str, ActorRef[Any, Any]],
-    rows: list[ActorConfigRow],
-    queues: list[QueueRow],
-    stranded: list[_StrandedActorJobs],
-    worker_stalls: list[tuple[str, dict[str, object]]] | None = None,
-    unknown_env_vars: Sequence[str] | None = None,
-    storage_mode: StorageMode | None = None,
-    timescaledb_flag: bool = False,
-    downgraded_policies: Sequence[str] = (),
-    *,
-    imbalance_rows: list[dict[str, Any]] | None = None,
-    wait_rows: list[dict[str, Any]] | None = None,
-    overprovisioning_rows: list[dict[str, Any]] | None = None,
-    drain_rows: list[dict[str, Any]] | None = None,
-    cron_rows: list[dict[str, Any]] | None = None,
-    insights_window: timedelta = _DOCTOR_INSIGHTS_WINDOW,
 ) -> list[str]:
-    """Every condition worth an operator's attention, as report lines.
+    """The stranded-work family: pending/scheduled rows no live path can progress.
 
-    Every family is a condition TaskQ has decided a worker keeps
-    running through, which is why they surface here rather than at boot:
-    each one produces no error anywhere, and its only symptom is work
-    that quietly does not happen.
-
-    ``worker_stalls`` carries each live worker's stall tally as read from
-    its ``workers`` row metadata (``(worker_id, loop_stalls)``): the
-    attributed event-loop stalls that worker's lag watchdog recorded.
-
-    ``unknown_env_vars`` carries the ``TASKQ_``-prefixed environment names
-    that match no settings field (``_unknown_taskq_env_vars``): each is a
-    configuration typo applying its intended setting's default silently.
-
-    ``storage_mode`` is the server's detected storage mode
-    (:func:`taskq.timescale.detect_storage_mode`, read while the report's
-    connection is open) — the first finding family, the mode and its
-    capability consequences in one glance. ``timescaledb_flag`` is the
-    flag as this environment loaded it, for the family's red arms: the
-    flag on against a vanilla-detected server, and the license downgrade
-    (``downgraded_policies`` — :func:`taskq.timescale.probe_registered_policy_jobs`,
-    read on the same connection when the mode detected apache) naming the
-    conversion-era policies a downgraded license strands.
-
-    The four ``*_rows`` insight parameters carry the operational-insight
-    families as the ``taskq.insights`` fetchers returned them
-    (``fetch_queue_imbalance`` / ``fetch_wait_distribution`` ->
-    ``imbalance_rows`` + ``wait_rows``, ``fetch_overprovisioning``,
-    ``fetch_drain_estimates``, ``fetch_cron_ledger``), all over
-    ``insights_window``: the IMBALANCE, OVERPROVISIONING, DRAIN and CRON
-    LAG families.  They are keyword-only and default to empty — the
-    healthy fleet — so a caller that cannot read the insights layer
-    still gets every stored-config family.
+    Read from :func:`taskq.insights.fetch_stranded_jobs` — the same
+    statement the leader's stranded-jobs sweep runs every tick, issued here
+    on demand, because ``doctor`` is the surface an operator reaches for
+    mid-incident and it cannot wait on a leader tick. The sweep's own
+    reason vocabulary and precedence (one row, one reason) are the
+    statement's, so the two surfaces describe one fleet identically; each
+    shape below carries the remedy its repair actually needs.
     """
-    stored_by_actor = {row.actor: row for row in rows}
     findings: list[str] = []
-
-    # The storage mode leads every report: it is the ground the rest of
-    # the report stands on (which retention mechanisms exist, what the
-    # sweeps own), it is detected from the server rather than read from
-    # settings, and its one contradiction (the flag on, the server
-    # vanilla) is upstream of the deploy step's own refusal.
-    if storage_mode is not None:
-        findings.extend(
-            _storage_mode_findings(
-                storage_mode,
-                flag_on=timescaledb_flag,
-                downgraded_policies=downgraded_policies,
-            )
-        )
-
-    # The environment family next: a typo'd TASKQ_ variable is upstream of
-    # every stored-row condition below - the wrong value was in force before
-    # any worker registered. Nothing errors at load (the loader reads only
-    # the names it defines), so this report is the only surface that names it.
-    findings.extend(_unknown_env_findings(unknown_env_vars or []))
-
-    # The dispatch capacity gate joins actor_config, so a registered actor
-    # with no row is not merely uncapped, it is never a candidate.
-    for name in sorted(set(registry) - set(stored_by_actor)):
-        findings.append(
-            f"{name}: no stored actor_config row, NEVER DISPATCHES. The dispatch "
-            "capacity gate reads only stored rows, so jobs accumulate pending "
-            "with no error anywhere. A worker startup seeds the row."
-        )
-
-    # The same gate seen from the jobs side: rows already pending/scheduled
-    # whose actor has no stored config row (a renamed or removed actor that
-    # old producers or old rows still reference) never dispatch either, and
-    # no registry walk can name them, the registry no longer knows the name.
-    # The unserved-queue arm is the fleet-liveness twin: the row's routing
-    # queue (its actor's stored assignment once re-pended) has no live
-    # worker subscribed, so every dispatch round annihilates the pair.
     for entry in sorted(stranded, key=lambda e: e.actor):
         if entry.no_actor_config:
             registry_note = (
@@ -619,12 +628,153 @@ def _doctor_findings(
                 "nothing consumes them. Start a worker subscribed to the queue or move "
                 "the actor onto a served one."
             )
+        if entry.workflow_root_missing:
+            runs = (
+                f" (runs: {', '.join(entry.root_missing_flow_ids)})"
+                if entry.root_missing_flow_ids
+                else ""
+            )
+            findings.append(
+                f"{entry.actor}: {entry.workflow_root_missing} pending/scheduled workflow "
+                f"job(s) whose run's own __flow__ root row is gone{runs}, STRANDED "
+                "WORKFLOW: no claim fence admits a node whose body resolves from the "
+                "missing run root, so every remaining node of the run is stranded. This is "
+                "control-plane data corruption, not a routing mistake - restore the exact "
+                "missing root, or quarantine the orphaned rows and recreate the run "
+                "(docs/guides/runbooks.md, TaskQStrandedJobs). Actor registration and queue "
+                "moves do not repair it."
+            )
+        if entry.stamp_unresolved:
+            runs = (
+                f" (runs: {', '.join(entry.stamp_unresolved_flow_ids)})"
+                if entry.stamp_unresolved_flow_ids
+                else ""
+            )
+            findings.append(
+                f"{entry.actor}: {entry.stamp_unresolved} pending/scheduled job(s) carry a "
+                f"hold stamp whose workflow hold is no longer live{runs}, WAITING ON A DEAD "
+                "HOLD: the dispatch fence refuses every stamped row, and only the leader's "
+                "hold-stamp reconcile clears the stamp. Check that a leader is elected and "
+                "running (the reconcile arm runs there), then watch for "
+                "wf-hold-stamp-reclaimed: the rows wait until it fires."
+            )
+    return findings
+
+
+def _worker_stall_findings(
+    worker_stalls: Sequence[tuple[str, Mapping[str, object]]],
+) -> list[str]:
+    """The attributed event-loop stall family, read from each worker's row
+    metadata (``loop_stalls``: actor -> kind -> count)."""
+    findings: list[str] = []
+    for worker_id, tally in sorted(worker_stalls, key=lambda w: w[0]):
+        for actor_name, kinds in sorted(tally.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(kinds, dict) or not kinds:
+                continue
+            kind_map = cast("dict[str, object]", kinds)
+            kind_counts: dict[str, int] = {}
+            for kind, count in kind_map.items():
+                if isinstance(count, (int, float)) and not isinstance(count, bool):
+                    kind_counts[str(kind)] = int(count)
+            if not kind_counts:
+                continue
+            total = sum(kind_counts.values())
+            dominant = max(kind_counts, key=lambda k: (kind_counts[k], k))
+            kind_desc = ", ".join(
+                f"{kind} x{count}"
+                for kind, count in sorted(kind_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            )
+            findings.append(
+                f"worker {worker_id}: actor {actor_name} has stalled the event loop "
+                f"{total} time(s) ({kind_desc}; {dominant} dominates), "
+                f"{remedy_for_kind(dominant)}. The worker's "
+                "`event-loop-stall-attributed` warnings name the file:line."
+            )
+    return findings
+
+
+def _platform_grace_check(
+    platform_grace_seconds: float | None,
+    worst_case_shutdown_seconds: float,
+) -> tuple[list[str], list[str]]:
+    """The one check that needs an operator-supplied number.
+
+    The platform's stop grace (Kubernetes ``terminationGracePeriodSeconds``,
+    an ACA/ECS stop timeout, compose ``stop_grace_period``, systemd
+    ``TimeoutStopSec``) is invisible to the running worker, and when it sits
+    below the worker's own modelled worst case the orchestrator SIGKILLs the
+    teardown mid-flight: shutdown degrades to crash reclaim (leases expire,
+    in-flight work re-runs) exactly when a deploy is already in progress.
+    The comparison runs on the settings the fleet boots with, so "below" is
+    this deployment's arithmetic, not a static number.
+    """
+    if platform_grace_seconds is None:
+        return [], []
+    if platform_grace_seconds < worst_case_shutdown_seconds:
+        return [
+            f"platform stop grace ({platform_grace_seconds:g}s) is below the worker's "
+            f"modelled worst-case shutdown ({worst_case_shutdown_seconds:.0f}s): the "
+            "orchestrator SIGKILLs the worker mid-teardown and shutdown degrades to crash "
+            "reclaim (leases expire, in-flight work re-runs). Raise the platform grace "
+            "above the worst case, or lower the shutdown budgets the worst case is computed "
+            "from (docs/guides/upgrading.md carries the arithmetic)."
+        ], []
+    return [], [
+        f"platform stop grace: {platform_grace_seconds:g}s covers the worker's modelled "
+        f"worst-case shutdown ({worst_case_shutdown_seconds:.0f}s)."
+    ]
+
+
+def doctor_report(ctx: DoctorContext) -> DoctorReport:
+    """Every condition worth an operator's attention, as one report.
+
+    Every family is a condition TaskQ has decided a worker keeps running
+    through, which is why they surface here rather than at boot: each one
+    produces no error anywhere, and its only symptom is work that quietly
+    does not happen.
+
+    Family order is the order the conditions become possible in. The
+    detected storage mode leads (the ground the rest of the report stands
+    on: which retention mechanisms exist, what the sweeps own); the
+    PostgreSQL engine family follows (the version and the capability it
+    selects, the hot tables' health, the MVCC horizon, the server settings);
+    then the environment (a typo'd ``TASKQ_`` variable was in force before
+    any worker registered); then the stored-config families, the
+    stranded-work family, the attributed stalls, the live-traffic insight
+    families, and finally the operator-supplied platform grace.
+    """
+    reads = ctx.reads
+    stored_by_actor = {row.actor: row for row in reads.actor_rows}
+    findings: list[str] = []
+
+    if reads.storage_mode is not None:
+        findings.extend(
+            _storage_mode_findings(
+                reads.storage_mode,
+                flag_on=ctx.timescaledb_flag,
+                downgraded_policies=reads.downgraded_policies,
+                downgraded_policies_error=reads.downgraded_policies_error,
+            )
+        )
+
+    findings.extend(pg_engine_findings(reads.engine))
+
+    findings.extend(_unknown_env_findings(ctx.unknown_env_vars))
+
+    # The dispatch capacity gate joins actor_config, so a registered actor
+    # with no row is not merely uncapped, it is never a candidate.
+    for name in sorted(set(ctx.registry) - set(stored_by_actor)):
+        findings.append(
+            f"{name}: no stored actor_config row, NEVER DISPATCHES. The dispatch "
+            "capacity gate reads only stored rows, so jobs accumulate pending "
+            "with no error anywhere. A worker startup seeds the row."
+        )
 
     # A queues row whose queue no actor is assigned to is inert until an
     # actor is moved onto that name and silently inherits its cap.
     assigned = {row.queue for row in stored_by_actor.values()}
     for queue in sorted(
-        (q for q in queues if q.name not in assigned and q.max_concurrent is not None),
+        (q for q in reads.queues if q.name not in assigned and q.max_concurrent is not None),
         key=lambda q: q.name,
     ):
         findings.append(
@@ -633,7 +783,7 @@ def _doctor_findings(
             "inert now and silently applies to the next actor moved onto this queue."
         )
 
-    queue_caps = {q.name: q.max_concurrent for q in queues}
+    queue_caps = {q.name: q.max_concurrent for q in reads.queues}
     for name in sorted(stored_by_actor):
         row = stored_by_actor[name]
         # Neither value is invalid alone: only the combination is
@@ -659,29 +809,9 @@ def _doctor_findings(
                 f"queue {row.queue!r}'s max_concurrent={queue_cap}, which binds first; "
                 "raising the actor cap alone changes nothing."
             )
-    for worker_id, tally in sorted(worker_stalls or [], key=lambda w: w[0]):
-        for actor_name, kinds in sorted(tally.items(), key=lambda kv: str(kv[0])):
-            if not isinstance(kinds, dict) or not kinds:
-                continue
-            kind_map = cast("dict[str, object]", kinds)
-            kind_counts: dict[str, int] = {}
-            for kind, count in kind_map.items():
-                if isinstance(count, (int, float)) and not isinstance(count, bool):
-                    kind_counts[str(kind)] = int(count)
-            if not kind_counts:
-                continue
-            total = sum(kind_counts.values())
-            dominant = max(kind_counts, key=lambda k: (kind_counts[k], k))
-            kind_desc = ", ".join(
-                f"{kind} x{count}"
-                for kind, count in sorted(kind_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-            )
-            findings.append(
-                f"worker {worker_id}: actor {actor_name} has stalled the event loop "
-                f"{total} time(s) ({kind_desc}; {dominant} dominates), "
-                f"{remedy_for_kind(dominant)}. The worker's "
-                "`event-loop-stall-attributed` warnings name the file:line."
-            )
+
+    findings.extend(_stranded_findings(reads.stranded, ctx.registry))
+    findings.extend(_worker_stall_findings(reads.worker_stalls))
 
     # The operational-insight families, read from the same statements the
     # docs guide documents (taskq/insights.py): the live-shape conditions
@@ -689,9 +819,16 @@ def _doctor_findings(
     # traffic, not config.  Every read is a SELECT — the read-only
     # contract holds here exactly as it holds above.
     findings.extend(
-        _imbalance_findings(imbalance_rows or [], wait_rows or [], stored_by_actor, insights_window)
+        _imbalance_findings(
+            reads.imbalance_rows, reads.wait_rows, stored_by_actor, ctx.insights_window
+        )
     )
-    findings.extend(_overprovisioning_findings(overprovisioning_rows or [], insights_window))
-    findings.extend(_drain_findings(drain_rows or [], imbalance_rows or [], insights_window))
-    findings.extend(_cron_lag_findings(cron_rows or [], insights_window))
-    return findings
+    findings.extend(_overprovisioning_findings(reads.overprovisioning_rows, ctx.insights_window))
+    findings.extend(_drain_findings(reads.drain_rows, reads.imbalance_rows, ctx.insights_window))
+    findings.extend(_cron_lag_findings(reads.cron_rows, ctx.insights_window))
+
+    grace_findings, confirmations = _platform_grace_check(
+        ctx.platform_grace_seconds, ctx.worst_case_shutdown_seconds
+    )
+    findings.extend(grace_findings)
+    return DoctorReport(findings=tuple(findings), confirmations=tuple(confirmations))

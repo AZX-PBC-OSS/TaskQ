@@ -821,7 +821,7 @@ def _register_bodies(
         if node.map_item is not None:
             bodies[f"{node.key}.item"] = node.map_item
             # the typed route's arms resolve under their own derived keys
-        # ````(``<source>.item:<type-tag>`` — the row's step_key names its
+        # (``<source>.item:<type-tag>`` - the row's step_key names its
         # arm): each arm's body registered under the key its child rows carry
         # (the same D1 doctrine, one arm per key — the arms' bodies are
         # distinct by the route's own totality).

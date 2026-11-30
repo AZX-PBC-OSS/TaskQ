@@ -13,9 +13,12 @@ timing side by side.
   (`git show b9d5a91:src/taskq/backend/_dispatch_sql.py`).
 - **NEW**: the working-tree `_dispatch_sql.py` (this change).
 - Engine: `postgres:18-alpine` testcontainer (PostgreSQL 18.6,
-  aarch64-unknown-linux-musl), the test suite's exact image and server tuning
-  (`fsync=off`, `synchronous_commit=off`, `full_page_writes=off`,
-  `max_wal_size=4GB`, `checkpoint_timeout=3600`, `max_connections=1000`).
+  aarch64-unknown-linux-musl), the test suite's image, with the server tuning
+  the suite ran under at the time (`fsync=off`, `synchronous_commit=off`,
+  `full_page_writes=off`, `max_wal_size=4GB`, `checkpoint_timeout=3600`,
+  `max_connections=1000`). The harness has since moved the shared cluster's data
+  directory onto tmpfs and caps `max_wal_size` at 512MB, so a rerun today measures
+  with that tuning instead; the numbers below are the 4GB run's.
   Host: macOS aarch64, Docker Desktop.
 - Every measured run is `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` of the
   production statement constants rendered into a migrated throwaway schema.

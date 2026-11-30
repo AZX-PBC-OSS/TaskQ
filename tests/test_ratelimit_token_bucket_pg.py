@@ -7,6 +7,7 @@ Exercises the full token-bucket arithmetic against PG (same scenarios as the
 Redis backend, but backend="postgres").
 """
 
+import asyncio
 import time
 from datetime import timedelta
 
@@ -298,35 +299,39 @@ async def test_pg_refund_fixed_quota_recovers(
     assert r.allowed is False
 
 
-# ── the state document's key set (the transient `granted` key) ────────────
+# ── the state document's key set (no decision bit is persisted) ────────────
 #
-# The fused acquire stamps a transient `granted` boolean into the state
-# document so the decision can ride the row home through RETURNING; every
-# reader reads named keys only, so the key is inert, but a future reader
+# The fused acquire derives its allow/deny verdict in RETURNING (from the
+# pre-update row's state) and writes the row without it; every reader reads
+# named keys only, so an extra key would be inert — but a future reader
 # that iterates the key set would silently inherit that assumption. This
-# pin makes the assumption loud: acquire -> the key set is the canonical
-# set plus `granted`; refund -> exactly the canonical set (the refund
-# rewrites the document through `_state_payload`, dropping the transient).
+# pin makes the shape loud on every write path: cold start, a granted
+# conflict arm, a denied conflict arm, and the refund all leave exactly
+# the canonical set behind, and the arms' verdict values are asserted
+# beside them. The verdict is observable here (the returned decision and
+# the stored row), so this module is the whole pin: no statement-shape
+# assertion elsewhere claims to prove it.
 
 
-async def test_state_key_set_acquire_adds_granted_refund_restores_canonical(
+async def test_state_document_keeps_the_canonical_key_set_on_every_arm(
     module_pg_schema: ModulePgSchema,
     module_pg_pool: asyncpg.Pool,
 ) -> None:
-    """The state document's key set is pinned per writer: the fused
-    acquire's row carries the canonical keys plus the transient ``granted``
-    decision bit, and a refund rewrites the document back to exactly the
-    canonical set, so any future key-iterating reader of the state
-    document trips here instead of assuming a fixed shape."""
+    """Cold start (granted and denied), a granted conflict arm, a denied
+    conflict arm and the refund all leave exactly
+    ``{tokens, ts, capacity, refill}``: the acquire writes state only, and
+    the verdict it returned for each of those arms is the truth about that
+    write."""
     from taskq.backend._records import jsonb_to_dict
 
     schema = module_pg_schema.schema_name
     settings = WorkerSettings.load_from_dict(
         {"pg_dsn": module_pg_schema.pg_dsn, "schema_name": schema},
     )
-    tb = _pg_bucket(capacity=10, refill=1)
+    tb = _pg_bucket(capacity=10, refill=0)
+    canonical = {"tokens", "ts", "capacity", "refill"}
 
-    async def _state_keys() -> set[str]:
+    async def _state() -> dict[str, object]:
         async with module_pg_pool.acquire() as conn:
             raw = await conn.fetchval(
                 f'SELECT state FROM "{schema}".rate_limit_buckets '  # noqa: S608  # Why: schema is fixture-derived; bucket_name is $1-bound.
@@ -334,24 +339,139 @@ async def test_state_key_set_acquire_adds_granted_refund_restores_canonical(
                 tb.name,
             )
         assert raw is not None, "fixture broken: the acquire must have written the row"
-        return set(jsonb_to_dict(raw))
+        state = jsonb_to_dict(raw)
+        assert state is not None
+        return state
 
-    decision = await tb.acquire(1.0, pg_pool=module_pg_pool, settings=settings)
-    assert decision.allowed
-    after_acquire = await _state_keys()
-    assert after_acquire == {"tokens", "ts", "capacity", "refill", "granted"}, (
-        f"the fused acquire's state document keys drifted: {sorted(after_acquire)}, "
-        "the canonical set is tokens/ts/capacity/refill and the acquire adds "
-        "exactly the transient 'granted' decision bit"
+    async def _assert_canonical(arm: str) -> None:
+        state = await _state()
+        assert set(state) == canonical, (
+            f"the {arm} left {sorted(state)} in the state document; "
+            "every writer persists exactly tokens/ts/capacity/refill"
+        )
+
+    cold = await tb.acquire(1.0, pg_pool=module_pg_pool, settings=settings)
+    assert cold.allowed is True
+    await _assert_canonical("cold start")
+
+    granted = await tb.acquire(1.0, pg_pool=module_pg_pool, settings=settings)
+    assert granted.allowed is True, "capacity 10 with 9 stored must admit a second token"
+    await _assert_canonical("granted conflict arm")
+
+    denied = await tb.acquire(100.0, pg_pool=module_pg_pool, settings=settings)
+    assert denied.allowed is False
+    assert denied.remaining == (await _state())["tokens"], (
+        "a denial reports the post-refill count it stored, not a spent one"
+    )
+    await _assert_canonical("denied conflict arm")
+
+    await tb.refund(granted, count=1.0, pg_pool=module_pg_pool, settings=settings)
+    await _assert_canonical("refund")
+
+    # The INSERT arm's denial: a cold start asking for more than the whole
+    # bucket is refused from the full capacity and spends nothing.
+    cold_denial = _pg_bucket(capacity=10, refill=0)
+    denied_cold = await cold_denial.acquire(20.0, pg_pool=module_pg_pool, settings=settings)
+    assert denied_cold.allowed is False
+    assert denied_cold.remaining == 10.0, "a refused cold start stores the untouched full capacity"
+    async with module_pg_pool.acquire() as conn:
+        raw = await conn.fetchval(
+            f'SELECT state FROM "{schema}".rate_limit_buckets '  # noqa: S608  # Why: schema is fixture-derived; bucket_name is $1-bound.
+            "WHERE bucket_name = $1",
+            cold_denial.name,
+        )
+    assert raw is not None
+    cold_state = jsonb_to_dict(raw)
+    assert cold_state is not None and set(cold_state) == canonical, (
+        "the refused cold start left a decision key in the state document"
     )
 
-    await tb.refund(decision, count=1.0, pg_pool=module_pg_pool, settings=settings)
-    after_refund = await _state_keys()
-    assert after_refund == {"tokens", "ts", "capacity", "refill"}, (
-        f"the refund's state document keys drifted: {sorted(after_refund)}, "
-        "the refund rewrites the document through _state_payload and must "
-        "drop the transient 'granted' key, restoring exactly the canonical set"
+
+@pytest.mark.parametrize(
+    ("count", "expected_allowed", "expected_remaining"),
+    [(1.0, True, 9.0), (20.0, False, 10.0)],
+    ids=["granted", "denied"],
+)
+async def test_published_empty_state_uses_cold_start_capacity_for_the_verdict(
+    count: float,
+    expected_allowed: bool,
+    expected_remaining: float,
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """The registry publishes ``state = '{}'`` before the first acquire.
+
+    That first acquire takes the conflict arm, not the INSERT arm. The
+    RETURNING verdict must use the same missing-key fallbacks as the state
+    write: full capacity and zero elapsed, never a NULL verdict coerced to a
+    denial after the write admitted the spend.
+    """
+    from taskq.backend._records import jsonb_to_dict
+
+    schema = module_pg_schema.schema_name
+    settings = _settings(module_pg_schema)
+    tb = _pg_bucket(capacity=10, refill=0)
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'INSERT INTO "{schema}".rate_limit_buckets '  # noqa: S608  # Why: schema is fixture-derived; bucket_name is $1-bound.
+            "(bucket_name, kind, state, updated_at) "
+            "VALUES ($1, 'token_bucket', '{}'::jsonb, clock_timestamp())",
+            tb.name,
+        )
+
+    decision = await tb.acquire(count, pg_pool=module_pg_pool, settings=settings)
+
+    assert decision.allowed is expected_allowed
+    assert decision.remaining == expected_remaining
+    async with module_pg_pool.acquire() as conn:
+        raw = await conn.fetchval(
+            f'SELECT state FROM "{schema}".rate_limit_buckets WHERE bucket_name = $1',  # noqa: S608  # Why: schema is fixture-derived; bucket_name is $1-bound.
+            tb.name,
+        )
+    state = jsonb_to_dict(raw)
+    assert state is not None
+    assert set(state) == {"tokens", "ts", "capacity", "refill"}
+    assert state["tokens"] == expected_remaining
+
+
+async def test_concurrent_cold_start_verdicts_match_the_serialized_spends(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """Concurrent first acquires serialize the INSERT and conflict arms.
+
+    Every allowed caller must report the distinct post-spend balance its own
+    locked write produced, every later caller must be denied at zero, and the
+    durable row must agree. A stale pre-conflict row in RETURNING can
+    over-admit or report a balance another racer wrote while still passing
+    serial cold/conflict tests.
+    """
+    from taskq.backend._records import jsonb_to_dict
+
+    settings = _settings(module_pg_schema)
+    tb = _pg_bucket(capacity=7, refill=0)
+
+    decisions = await asyncio.gather(
+        *(tb.acquire(1.0, pg_pool=module_pg_pool, settings=settings) for _ in range(32))
     )
+
+    allowed = [decision for decision in decisions if decision.allowed]
+    denied = [decision for decision in decisions if not decision.allowed]
+    assert len(allowed) == 7
+    assert len(denied) == 25
+    assert sorted(decision.remaining for decision in allowed) == [float(n) for n in range(7)]
+    assert {decision.remaining for decision in denied} == {0.0}
+
+    async with module_pg_pool.acquire() as conn:
+        raw = await conn.fetchval(
+            f'SELECT state FROM "{module_pg_schema.schema_name}".rate_limit_buckets '  # noqa: S608  # Why: schema is fixture-derived; bucket_name is $1-bound.
+            "WHERE bucket_name = $1",
+            tb.name,
+        )
+    state = jsonb_to_dict(raw)
+    assert state is not None
+    assert state["tokens"] == 0.0
+    assert set(state) == {"tokens", "ts", "capacity", "refill"}
 
 
 # ── The mock-subtraction conversions (the fake arms' survivors) ────────

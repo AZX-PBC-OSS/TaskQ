@@ -7,7 +7,8 @@ SQL renders are memoised per (template, schema) instead of re-running
 time). These pins hold the two contracts the change owes:
 
 * BYTE-EQUALITY: every cached render is identical to the direct
-  ``template.format(schema=...)`` it replaced, per schema.
+  ``strip_sql_comments(template.format(schema=...))`` it replaced, per
+  schema (comments are stripped at render time, never sent).
 * VALIDATION: the identifier check still runs before any interpolation -
   an invalid schema raises the same ValueError on every call (the cache
   never serves an unvalidated render), so no caller-supplied text can
@@ -16,7 +17,7 @@ time). These pins hold the two contracts the change owes:
 
 import pytest
 
-from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL
+from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL, strip_sql_comments
 from taskq.backend._sweeps import (
     _SWEEP_1_ATTEMPTS_BATCH_SQL,
     _SWEEP_1_SQL,
@@ -51,7 +52,7 @@ SCHEMAS = ["taskq", "tq_bench", "s", "worker_schema_12"]
 @pytest.mark.parametrize("template", CONVERTED_TEMPLATES)
 @pytest.mark.parametrize("schema", SCHEMAS)
 def test_cached_render_is_byte_identical(template: str, schema: str) -> None:
-    assert _render_sweep_sql(template, schema) == template.format(schema=schema)
+    assert _render_sweep_sql(template, schema) == strip_sql_comments(template.format(schema=schema))
 
 
 def test_cached_render_is_memoised_same_object() -> None:

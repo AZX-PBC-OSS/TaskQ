@@ -147,6 +147,13 @@ class _LeaderRecordingConn:
         self.fetchval_calls.append((sql, args))
         return await self._conn.fetchval(sql, *args)
 
+    async def fetchrow(self, sql: str, *args: object) -> object | None:
+        # Recorded in the same list: it is "the statements the loop issued",
+        # and the elect - the one lease statement that reads a row - is what
+        # the attempt counts below are made of.
+        self.fetchval_calls.append((sql, args))
+        return await self._conn.fetchrow(sql, *args)
+
     async def execute(self, sql: str, *args: object) -> str:
         self.execute_calls.append((sql, args))
         if self._on_execute is not None:
@@ -729,7 +736,8 @@ async def test_pin_row_gone_before_the_drain_write_and_successor_elects_during_i
     window is the successor's to take.
     """
     from taskq._ids import new_base62, new_uuid
-    from taskq.testing.fixtures import _create_worker, _open_pg_backend, _open_pg_backend_on_schema
+    from taskq.testing.fixtures import _open_pg_backend, _open_pg_backend_on_schema
+    from taskq.testing.pg import _create_worker
     from taskq.worker import shutdown as shutdown_mod
     from taskq.worker.leader import MaintenanceLeader as Leader
 
@@ -849,7 +857,8 @@ async def test_pin_drain_completes_with_a_different_worker_as_leader(pg_dsn: str
     lease: nothing in the shutdown assumes this pod remains leader.
     """
     from taskq._ids import new_base62, new_uuid
-    from taskq.testing.fixtures import _create_worker, _open_pg_backend, _open_pg_backend_on_schema
+    from taskq.testing.fixtures import _open_pg_backend, _open_pg_backend_on_schema
+    from taskq.testing.pg import _create_worker
     from taskq.worker import shutdown as shutdown_mod
     from taskq.worker.leader import MaintenanceLeader as Leader
 

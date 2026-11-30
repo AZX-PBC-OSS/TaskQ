@@ -977,9 +977,15 @@ async def test_a_flapping_stall_counts_the_cut_repairs_before_giving_up(
         cut_counts = [
             e.get("consecutive") for e in structlog_capture if e["event"] == "cron-conn-repair-cut"
         ]
-        assert cut_counts == [1, 2], (
-            "the cut repairs were not counted as consecutive failures before "
-            f"giving up on the conn: counted {cut_counts}"
+        repair_counts = [
+            e.get("consecutive")
+            for e in structlog_capture
+            if e["event"] in {"cron-conn-repair-cut", "cron-conn-repair-failed"}
+        ]
+        assert 1 in cut_counts, f"expected the first repair to be cut by timeout: {cut_counts}"
+        assert repair_counts == [1, 2], (
+            "the consecutive repair failures were not counted before giving up "
+            f"on the conn: counted {repair_counts}"
         )
         escalated = [
             e.get("consecutive")

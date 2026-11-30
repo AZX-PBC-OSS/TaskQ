@@ -31,8 +31,8 @@ real Postgres, real rows, real worker processes.
 ## Run it
 
 ```bash
-# the two-minute Postgres (any reachable PG works)
-docker run -d --name docshelf-pg -e POSTGRES_PASSWORD=taskq -e POSTGRES_DB=taskq -p 5804:5432 postgres:17
+# the two-minute Postgres (any reachable PG 18.6+ works; 18.0-18.5 is refused)
+docker run -d --name docshelf-pg -e POSTGRES_PASSWORD=taskq -e POSTGRES_DB=taskq -p 5804:5432 postgres:18.7
 
 export TASKQ_PG_DSN=postgresql://postgres:taskq@localhost:5804/taskq
 export TASKQ_SCHEMA_NAME=docshelf

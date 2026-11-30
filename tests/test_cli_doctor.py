@@ -18,8 +18,8 @@ people to stop running it, and `doctor` reports exactly the conditions
 TaskQ has decided are workable. The non-zero-on-drift gate is a
 different command (`actor-config diff`), which exists to be a CI gate.
 
-Unit tier: the database reads are faked at the ``taskq.cli`` boundary,
-following ``tests/test_cli_actor_config_diff_exit_code.py``.
+Unit tier: the database reads are faked at the ``taskq.doctor.fetchers``
+boundary, following ``tests/test_cli_actor_config_diff_exit_code.py``.
 """
 
 # ruff: noqa: S608  # Why: every schema interpolation is a fixture-derived test
@@ -107,15 +107,16 @@ def _patch_db(
     cron_rows: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Point `doctor` at the module's real schema; fake the insight reads
-    at the ``taskq.cli`` boundary.
+    at the ``taskq.doctor.fetchers`` boundary.
 
     Returns the list every statement the command executes is recorded
     into, so the read-only property can be asserted rather than assumed.
 
-    The command's raw-connection reads (the stranded-jobs scan, the
-    workers metadata read) answer from the REAL schema - the rows a test
-    needs are seeded as real rows, and the connection is a recording
-    proxy (COUNT, DON'T ANSWER, the house pattern of
+    The command's reads live in ``taskq.doctor.fetchers`` and are patched
+    there: the raw-connection reads (the stranded-jobs scan, the workers
+    metadata read) answer from the REAL schema - the rows a test needs are
+    seeded as real rows, and the connection is a recording proxy (COUNT,
+    DON'T ANSWER, the house pattern of
     tests/test_cancel_where_bounded.py::_StatementRecordingPool), so the
     read-only pin scans the statements the command really issued. The
     insights reads ride the ``taskq.insights`` fetchers, faked as
@@ -129,13 +130,13 @@ def _patch_db(
     pre-existing test's healthy fleet.
 
     ``storage_mode`` fakes the detected storage mode
-    (``taskq.cli.detect_storage_mode``, patched here) - the rendering
-    pins below inject each mode; the mode's DETECTION against real
+    (``taskq.doctor.fetchers.detect_storage_mode``, patched here) - the
+    rendering pins below inject each mode; the mode's DETECTION against real
     servers is pinned in ``test_storage_mode_detection.py`` and the
     three-mode lifecycle module.
 
     ``downgraded_policies`` fakes the license-downgrade probe
-    (``taskq.cli.probe_registered_policy_jobs``, patched here): the
+    (``taskq.doctor.fetchers._read_registered_policy_jobs``, patched here): the
     ``"proc:table"`` strings of the TimescaleDB policy jobs still
     registered on a server whose license was downgraded to apache after
     an earlier timescale-license deployment - the downgrade-drift arm's
@@ -176,12 +177,14 @@ def _patch_db(
         async def close(self) -> None:
             await self._conn.close()
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **kwargs: Any) -> Any:
         # The command dials the per-module database the env pins; the
         # proxy records what it really issues. The real connect is bound
-        # BEFORE the patch below replaces the ``taskq.cli.asyncpg.connect``
+        # BEFORE the patch below replaces the ``taskq.doctor.fetchers.asyncpg.connect``
         # attribute (which IS the global asyncpg module's attr - the fake
-        # must not call itself).
+        # must not call itself). The doctor's own budget kwargs
+        # (timeout/command_timeout) are accepted and dropped: the proxy
+        # records statements, not driver options.
         return _RecordingConn(await real_connect(pg_dsn))
 
     async def fake_detect_storage_mode(conn: Any) -> StorageMode | None:
@@ -220,16 +223,21 @@ def _patch_db(
     monkeypatch.setenv("TASKQ_PG_DSN", pg_dsn)
     monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
 
-    monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
-    monkeypatch.setattr("taskq.cli.list_actor_configs", fake_list_actor_configs)
-    monkeypatch.setattr("taskq.cli.list_queues", fake_list_queues)
-    monkeypatch.setattr("taskq.cli.fetch_queue_imbalance", fake_fetch_queue_imbalance)
-    monkeypatch.setattr("taskq.cli.fetch_wait_distribution", fake_fetch_wait_distribution)
-    monkeypatch.setattr("taskq.cli.fetch_overprovisioning", fake_fetch_overprovisioning)
-    monkeypatch.setattr("taskq.cli.fetch_drain_estimates", fake_fetch_drain_estimates)
-    monkeypatch.setattr("taskq.cli.fetch_cron_ledger", fake_fetch_cron_ledger)
-    monkeypatch.setattr("taskq.cli.detect_storage_mode", fake_detect_storage_mode)
-    monkeypatch.setattr("taskq.cli.probe_registered_policy_jobs", fake_probe_registered_policy_jobs)
+    monkeypatch.setattr("taskq.doctor.fetchers.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.doctor.fetchers.list_actor_configs", fake_list_actor_configs)
+    monkeypatch.setattr("taskq.doctor.fetchers.list_queues", fake_list_queues)
+    monkeypatch.setattr("taskq.doctor.fetchers.fetch_queue_imbalance", fake_fetch_queue_imbalance)
+    monkeypatch.setattr(
+        "taskq.doctor.fetchers.fetch_wait_distribution", fake_fetch_wait_distribution
+    )
+    monkeypatch.setattr("taskq.doctor.fetchers.fetch_overprovisioning", fake_fetch_overprovisioning)
+    monkeypatch.setattr("taskq.doctor.fetchers.fetch_drain_estimates", fake_fetch_drain_estimates)
+    monkeypatch.setattr("taskq.doctor.fetchers.fetch_cron_ledger", fake_fetch_cron_ledger)
+    monkeypatch.setattr("taskq.doctor.fetchers.detect_storage_mode", fake_detect_storage_mode)
+    monkeypatch.setattr(
+        "taskq.doctor.fetchers._read_registered_policy_jobs",
+        fake_probe_registered_policy_jobs,
+    )
     return executed
 
 
@@ -242,33 +250,72 @@ async def test_doctor_stranded_scan_applies_the_worker_liveness_window(
     clean_pg_conn: asyncpg.Connection,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Doctor's stranded-jobs scan must filter worker rows by the admin
-    liveness window, the same arm the leader sweep applies (a worker row
-    whose heartbeat went stale is not serving the queue until the
-    stale-worker sweep removes it). Without the filter, a ghost worker row
-    hides an unserved queue from the operator mid-incident - the false-green
-    the sweep's own comment forbids. Pinned on the issued SQL and its bound
-    parameter so the arm cannot silently drop out again; the end-to-end
-    walkthrough (tests/test_ops_flow_walkthroughs.py) proves the behavior
-    against a real stale row."""
-    executed = _patch_db(
+    """A stale worker row does not serve its queue, as doctor reports it.
+
+    The stranded-jobs scan filters worker rows by the admin liveness window -
+    the same arm the leader sweep applies - because a worker whose heartbeat
+    went stale is not dispatching: until the stale-worker sweep removes the
+    row, counting it as serving would hide an unserved queue from the operator
+    mid-incident, the false-green the sweep's own comment forbids.
+
+    Driven through the command against seeded REAL rows, in both directions:
+    a job routed to a queue whose only worker row is 120s stale must be
+    reported as stranded, and the same job must leave the report once that
+    row's heartbeat is fresh. A scan that dropped the liveness arm fails the
+    first half; one that ignored the window entirely fails the second.
+    """
+    schema = module_pg_schema.schema_name
+    ghost_queue = "ghost_q"
+    _patch_db(
         monkeypatch,
         pg_dsn=module_pg_schema.pg_dsn,
-        schema=module_pg_schema.schema_name,
+        schema=schema,
         actor_rows=[_row("doctor_alpha", queue="default")],
         queue_rows=[],
     )
-
-    result = await asyncio.to_thread(_invoke)
-
-    assert result.exit_code == 0
-    stranded_sql = [q for q in executed if ".jobs " in q]
-    assert len(stranded_sql) == 1, f"expected exactly one stranded scan, saw {len(stranded_sql)}"
-    assert "last_seen_at > statement_timestamp()" in stranded_sql[0], (
-        "the stranded scan lost the worker-liveness arm - a stale worker row "
-        "will again hide an unserved queue from doctor"
+    # A routable-looking row: its actor HAS a config row, its queue has a
+    # worker row - the only thing wrong is that the worker is dead.
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
+        "doctor_alpha",
+        "default",
     )
-    assert "make_interval" in stranded_sql[0]
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, scheduled_at) "
+        "VALUES ($1, $2, $3, '{}'::jsonb, 3, 'transient', 'pending', clock_timestamp())",
+        new_job_id(),
+        "doctor_alpha",
+        ghost_queue,
+    )
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues, last_seen_at) '
+        "VALUES ($1, 'h', 1, $2, clock_timestamp() - make_interval(secs => $3))",
+        new_job_id(),
+        [ghost_queue],
+        120.0,
+    )
+
+    stale_report = await asyncio.to_thread(_invoke)
+
+    assert stale_report.exit_code == 0, stale_report.output
+    assert f"queue(s) '{ghost_queue}' that no live worker serves" in plain_cli_output(
+        stale_report.output
+    ), (
+        "a stale worker row hid an unserved queue from doctor: the stranded scan "
+        f"lost its liveness arm. Report:\n{stale_report.output}"
+    )
+
+    # The same row, now inside the liveness window (the default is 30s).
+    await clean_pg_conn.execute(f'UPDATE "{schema}".workers SET last_seen_at = clock_timestamp()')
+
+    live_report = await asyncio.to_thread(_invoke)
+
+    assert live_report.exit_code == 0, live_report.output
+    assert ghost_queue not in plain_cli_output(live_report.output), (
+        "a live worker serves the queue, so nothing is stranded; doctor still "
+        f"reported it:\n{live_report.output}"
+    )
 
 
 async def test_doctor_reports_actor_with_no_stored_config_row_as_never_dispatching(
@@ -449,6 +496,221 @@ async def test_doctor_never_exits_non_zero_on_warnings(
     )
 
 
+# ── The credential-provider channel ───────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("argv", "env"),
+    [
+        (("--pg-credential-provider", "myapp.auth:make_provider"), None),
+        ((), "myapp.auth:from_settings"),
+    ],
+    ids=["flag", "settings"],
+)
+async def test_doctor_authenticates_through_the_credential_provider(
+    argv: tuple[str, ...],
+    env: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The report's connection can authenticate with a fetched credential.
+
+    A managed-identity deployment has no static password in its DSN, so
+    without this channel ``taskq doctor`` is the one command that cannot run
+    on the fleet it is meant to diagnose. Both sources are honoured - the
+    explicit flag and ``TASKQ_PG_CREDENTIAL_PROVIDER`` - and the resolved
+    provider is what the read layer is handed.
+    """
+    sentinel = object()
+    seen: dict[str, object] = {}
+    refs: list[tuple[str, str]] = []
+
+    def _fake_load(ref: str, *, option: str) -> object:
+        refs.append((ref, option))
+        return sentinel
+
+    async def _fake_run(
+        settings: Any,
+        registry: Any,
+        platform_grace_seconds: Any = None,
+        *,
+        pg_provider: Any = None,
+    ) -> None:
+        seen["provider"] = pg_provider
+
+    _clean_taskq_env(monkeypatch)
+    if env is not None:
+        monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", env)
+    monkeypatch.setattr("taskq.cli._load_pg_credential_provider", _fake_load)
+    monkeypatch.setattr("taskq.doctor.run", _fake_run)
+
+    result = await asyncio.to_thread(_invoke, *argv)
+
+    assert result.exit_code == 0, result.output
+    assert seen["provider"] is sentinel
+    assert refs == [(env or "myapp.auth:make_provider", "--pg-credential-provider")]
+
+
+async def test_doctor_closes_the_credential_provider_it_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The one-shot command releases provider-owned credential sessions.
+
+    Entra ID providers lazily own an aiohttp session. Loading one for a
+    report and then abandoning it leaves that session and its connector
+    alive in an in-process CLI host, and can emit unclosed-session warnings
+    on interpreter teardown. The command owns the provider it resolves, so
+    its bounded close belongs to the report's lifecycle, including a failed
+    report.
+    """
+
+    class _Provider:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        async def aclose(self) -> None:
+            self.close_calls += 1
+
+    provider = _Provider()
+
+    async def _fake_run(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("report failed after authentication")
+
+    _clean_taskq_env(monkeypatch)
+    monkeypatch.setattr("taskq.cli._load_pg_credential_provider", lambda *a, **kw: provider)
+    monkeypatch.setattr("taskq.doctor.run", _fake_run)
+
+    result = await asyncio.to_thread(_invoke, "--pg-credential-provider", "myapp.auth:provider")
+
+    assert result.exit_code == 1
+    assert "doctor failed:" in result.output
+    assert provider.close_calls == 1, "the provider's owned session was left open"
+
+
+async def test_doctor_without_a_provider_keeps_the_dsn_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No provider configured means no provider handed to the reads."""
+    seen: dict[str, object] = {}
+
+    async def _fake_run(
+        settings: Any,
+        registry: Any,
+        platform_grace_seconds: Any = None,
+        *,
+        pg_provider: Any = None,
+    ) -> None:
+        seen["provider"] = pg_provider
+
+    _clean_taskq_env(monkeypatch)
+    monkeypatch.setattr("taskq.doctor.run", _fake_run)
+
+    result = await asyncio.to_thread(_invoke)
+
+    assert result.exit_code == 0, result.output
+    assert seen["provider"] is None
+
+
+async def test_doctor_reports_a_read_that_exceeds_its_budget_as_a_failure(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged catalog must surface as the documented two-line failure, never
+    as a hang and never as a report with families silently missing.
+
+    The read set is wrapped in one wall-clock budget on top of each
+    statement's ``command_timeout``; this pins the outer net: a read that
+    overruns it aborts the command with the budget named, and the command's
+    failure contract (``doctor failed: <cause>`` + the action line, exit 1)
+    is what the operator sees.
+    """
+    _patch_db(
+        monkeypatch,
+        pg_dsn=module_pg_schema.pg_dsn,
+        schema=module_pg_schema.schema_name,
+        actor_rows=[_row("doctor_alpha", queue="default")],
+        queue_rows=[],
+    )
+
+    async def wedged_fetch(conn: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        await asyncio.sleep(5)
+        return []
+
+    monkeypatch.setattr("taskq.doctor.fetchers.DOCTOR_TOTAL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("taskq.doctor.fetchers.fetch_queue_imbalance", wedged_fetch)
+
+    result = await asyncio.to_thread(_invoke)
+
+    assert result.exit_code == 1, result.output
+    assert "doctor failed: " in result.output
+    assert "budget" in result.output, (
+        "the failure must name the budget that tripped - 'doctor failed: TimeoutError' "
+        f"alone sends the operator nowhere: {result.output}"
+    )
+    assert "findings (" not in result.output, (
+        "a report that timed out mid-read must not render as if it had every family"
+    )
+
+
+async def test_a_statement_parked_behind_a_lock_reports_the_per_statement_budget(
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A catalog read blocked inside the server trips the driver's budget.
+
+    The total-budget test above proves the outer net with a read that never
+    answers from Python. This one parks a statement where a mid-incident
+    production server parks it - behind a real lock - so the only thing that
+    can end the read is ``command_timeout``, the per-statement bound
+    ``collect()`` sets on the connection. Dropping that kwarg leaves doctor
+    blocked on the lock until the outer budget, which would name 10s for a
+    statement the operator's driver was told to abandon in a quarter of a
+    second.
+    """
+    _clean_taskq_env(monkeypatch)
+    monkeypatch.setenv("TASKQ_PG_DSN", module_pg_schema.pg_dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", module_pg_schema.schema_name)
+    monkeypatch.setattr("taskq.doctor.fetchers.DOCTOR_COMMAND_TIMEOUT_S", 0.25)
+    # The outer net is pushed far out of the way, so the only budget that can
+    # end the parked read inside this test's own gate is the per-statement one
+    # (which would still be 0.25s).
+    monkeypatch.setattr("taskq.doctor.fetchers.DOCTOR_TOTAL_TIMEOUT_S", 60.0)
+
+    # A pass-through that FORWARDS the doctor's driver bounds: the shared
+    # _patch_db proxy drops them (it exists to record statements), and the
+    # bound is exactly what this test is about.
+    real_connect = asyncpg.connect
+
+    async def forwarding_connect(dsn: str, **kwargs: Any) -> Any:
+        return await real_connect(dsn, **kwargs)
+
+    monkeypatch.setattr("taskq.doctor.fetchers.asyncpg.connect", forwarding_connect)
+
+    # The stranded-jobs scan reads {schema}.jobs, so an ACCESS EXCLUSIVE lock
+    # on it parks that statement in the server, not in the client.
+    locker = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await locker.execute("BEGIN")
+        await locker.execute(
+            f'LOCK TABLE "{module_pg_schema.schema_name}".jobs IN ACCESS EXCLUSIVE MODE'
+        )
+        # 5s is far above the 0.25s statement budget and far below the 60s
+        # total one: a doctor that dropped command_timeout parks here and
+        # fails this gate instead of quietly reporting the wrong budget.
+        async with asyncio.timeout(5):
+            result = await asyncio.to_thread(_invoke)
+    finally:
+        await locker.execute("ROLLBACK")
+        await locker.close()
+
+    assert result.exit_code == 1, result.output
+    assert "doctor failed: " in result.output
+    assert "per statement" in result.output, (
+        f"the failure must name the per-statement budget that tripped: {result.output}"
+    )
+    assert "findings (" not in result.output
+
+
 async def test_doctor_is_read_only(
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
@@ -476,15 +738,15 @@ async def test_doctor_is_read_only(
     assert offenders == [], f"doctor issued writing statements: {offenders}"
 
 
-async def test_doctor_on_a_healthy_deployment_exits_zero_and_reports_no_findings(
+async def test_doctor_on_a_healthy_deployment_exits_zero_without_condition_findings(
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Control: with every registered actor seeded and every queue row
-    matching a live assignment there is nothing to report. Without this,
-    a command that unconditionally printed every warning string would
-    pass every test above."""
+    matching a live assignment, no condition family fires. The storage-mode
+    and engine families still render their informational lines; this control
+    rejects false condition findings rather than requiring an empty report."""
     _patch_db(
         monkeypatch,
         pg_dsn=module_pg_schema.pg_dsn,
@@ -504,8 +766,9 @@ async def test_doctor_on_a_healthy_deployment_exits_zero_and_reports_no_findings
     assert result.exit_code == 0
     lowered = plain_cli_output(result.output).lower()
     assert "never dispatches" not in lowered
-    assert "stale" not in lowered
     assert "drain" not in lowered
+    assert "unserved" not in lowered
+    assert "unknown taskq_" not in lowered
 
 
 def test_doctor_does_not_gate_boot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -538,7 +801,7 @@ async def test_doctor_reports_pending_jobs_whose_actor_has_no_registry_or_config
 ) -> None:
     """`doctor`'s own stated purpose is to surface "an actor with no stored
     ``actor_config`` row [that] never dispatches" (module docstring, and
-    the previous test's assertion string). But `_doctor_findings` only
+    the previous test's assertion string). But the finding families only
     computes ``set(registry) - set(stored_by_actor)`` - actors the CURRENT
     process still declares. It never reads the ``jobs`` table, so a job
     already sitting ``pending``/``scheduled`` for an actor name that is in
@@ -611,11 +874,6 @@ async def test_doctor_reports_pending_jobs_whose_actor_has_no_registry_or_config
     result = await asyncio.to_thread(_invoke)
 
     output = plain_cli_output(result.output).lower()
-    assert "ghost_actor_not_registered" not in output or "no findings" not in output, (
-        "if doctor is ever fed the stranded actor name it must not still "
-        "print 'no findings' - that combination means the report and the "
-        "reality it should describe have diverged"
-    )
     # The behaviour this test pins: doctor must name an orphaned pending
     # job's actor even though that actor is in neither the registry nor
     # actor_config - the jobs-side scan is what makes the name knowable,
@@ -844,10 +1102,10 @@ async def test_doctor_unknown_env_finding_is_actionable_for_a_name_no_setting_re
 def test_unknown_env_scan_ignores_non_taskq_names() -> None:
     """The scan is scoped to the ``TASKQ_`` namespace: the process
     environment's other variables are not TaskQ's to report."""
-    from taskq.cli import _unknown_taskq_env_vars
+    from taskq.doctor import unknown_taskq_env_vars
 
     assert (
-        _unknown_taskq_env_vars(
+        unknown_taskq_env_vars(
             {
                 "PATH": "/usr/bin",
                 "TASKQ_PG_DSN": "postgresql://t:t@h/db",
@@ -856,6 +1114,27 @@ def test_unknown_env_scan_ignores_non_taskq_names() -> None:
         )
         == []
     )
+
+
+def test_unknown_env_scan_includes_typos_from_the_dotenv_cascade(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A typo in ``.env`` is reported even when it is not exported.
+
+    The settings loader and the scan must see the same file layer: a typo
+    that never reaches ``os.environ`` otherwise applies the default silently
+    while doctor's process-only scan reports a clean configuration.
+    """
+    from taskq.doctor import unknown_taskq_env_vars
+
+    typo = "TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS"
+    (tmp_path / ".env").write_text(
+        f"{typo}=5000\nTASKQ_PG_DSN=postgresql://t:t@h/db\n", encoding="utf-8"
+    )
+    _clean_taskq_env(monkeypatch)
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+
+    assert unknown_taskq_env_vars() == [typo]
 
 
 # ── The storage-mode family: the detected mode, first in every report ──
@@ -1561,3 +1840,21 @@ async def test_doctor_is_silent_on_a_first_in_flight_fire_with_no_clearance_hist
     result = await asyncio.to_thread(_invoke)
 
     assert "CRON LAG" not in result.output
+
+
+@pytest.mark.parametrize(
+    "env_var",
+    [
+        "TASKQ_TEST_PG_IMAGE",
+        "TASKQ_TEST_RUN_TOKEN",
+        "TASKQ_TEST_TMPFS_SIZE",
+        "TASKQ_TEST_DRAIN_CHUNK_PAUSE_S",
+        "TASKQ_TEST_TIMESCALEDB_IMAGE",
+        "TASKQ_TEST_PG_DSN",
+    ],
+)
+def test_doctor_does_not_report_a_shipped_testing_variable_as_a_typo(env_var: str) -> None:
+    from taskq.doctor.engine import unknown_taskq_env_vars
+
+    assert unknown_taskq_env_vars({env_var: "1"}) == []
+    assert unknown_taskq_env_vars({"TASKQ_TEST_TYPO_VAR": "1"}) == ["TASKQ_TEST_TYPO_VAR"]

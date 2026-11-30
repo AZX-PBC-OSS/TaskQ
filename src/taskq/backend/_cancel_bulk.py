@@ -4,10 +4,14 @@ Two-statement pattern, pending/scheduled first, then running, mirroring
 the single-job ``write_cancel_request`` path:
 
 1. ``cancel_pending_scheduled``, UPDATE pending/scheduled rows to
-   terminal ``cancelled`` with EPQ-safe predicates on the target table.
+   terminal ``cancelled`` with EPQ-safe predicates on the target table;
+   each row's pre-cancel status comes out of that UPDATE's own ``OLD``
+   row, the version the row lock handed the write, so the event detail
+   records the status the cancel actually replaced.
 2. ``cancel_running``, UPDATE running rows with ``cancel_phase=0`` to
    ``cancel_phase=1`` (cooperative cancel), using a fresh snapshot that
-   catches jobs dispatched between statements.
+   catches jobs dispatched between statements; the NOTIFY target is
+   likewise read from the stamp's ``OLD.locked_by_worker``.
 
 The two-statement approach eliminates the race where a job transitioning
 ``pending→running`` mid-statement escapes both CTEs in a single-shot
@@ -93,11 +97,7 @@ from taskq.backend._records import jsonb_param
 from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL
 from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
 from taskq.backend._sql_templates import SqlTemplates
-from taskq.backend._sweeps import (
-    _apply_batch_statement_timeout,  # pyright: ignore[reportPrivateUsage]  # Why: the batch statement_timeout capture/restore is shared verbatim by every event-writer batch path; re-defining it here would let the two disciplines drift.
-    _restore_statement_timeout,  # pyright: ignore[reportPrivateUsage]  # Why: same shared-discipline rationale as _apply_batch_statement_timeout.
-    _validate_positive,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical pre-SQL bound validation, shared with the sweeps and deregistration.
-)
+from taskq.backend._txn_gucs import bounded_batch_gucs
 from taskq.connections import (
     _RetryGuard,  # pyright: ignore[reportPrivateUsage]  # Why: the per-attempt pool discipline the dead-on-acquire retry hands to this drain's batch op: the annotation seam for _one_batch below; a local copy would drift from the discipline it documents.
     _with_fresh_connection_retry,  # pyright: ignore[reportPrivateUsage]  # Why: the one implementation of the dead-on-acquire retry, shared with the enqueue paths, a local copy would drift from the discipline it documents.
@@ -107,6 +107,7 @@ from taskq.constants import (
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     require_schema,
+    validate_positive,
 )
 
 __all__ = ["_cancel_where"]
@@ -164,44 +165,6 @@ class NotifyTarget(NamedTuple):
     worker_id: UUID
 
 
-async def _apply_batch_plan_mode(conn: ConnLike) -> str:
-    """Pin the batch's statements to custom plans; return the value to restore.
-
-    Each arm issues one fixed statement text per batch on a pooled
-    connection, so a deep drain crosses asyncpg's prepare threshold and
-    then the plancache's generic-plan threshold mid-drain. A generic plan
-    binds the keyset cursor as an unknown: the planner then prices a
-    whole-table scan below the cursor-bounded index walk, and the re-walk
-    the cursor exists to remove returns from that batch on (measured:
-    post-threshold batches discard (N-1) * batch_size rows again while
-    custom-plan batches discard none). ``force_custom_plan`` keeps every
-    batch on the plan its actual cursor value implies.
-
-    Same capture/restore discipline as the batch ``statement_timeout``
-    (``_apply_batch_statement_timeout``), and ``fetch``/``execute`` for
-    the same reason it documents: that is the complete duck-typing
-    surface every ConnLike wrapper in the suite proxies.
-    """
-    prev_rows = await conn.fetch("SELECT current_setting('plan_cache_mode')")
-    if not prev_rows:
-        # plan_cache_mode is a registered GUC with a value in every
-        # session; no row here means the server answered something the
-        # drain cannot restore, so failing loudly beats guessing.
-        raise RuntimeError("current_setting('plan_cache_mode') returned no value")
-    prev = str(prev_rows[0]["current_setting"])
-    await conn.execute("SELECT set_config('plan_cache_mode', 'force_custom_plan', true)")
-    return prev
-
-
-async def _restore_plan_mode(conn: ConnLike, prev: str) -> None:
-    """Restore the ``plan_cache_mode`` captured by :func:`_apply_batch_plan_mode`.
-
-    Success path only, inside the still-open transaction; on the error
-    path the rollback has already discarded the SET LOCAL.
-    """
-    await conn.execute("SELECT set_config('plan_cache_mode', $1, true)", prev)
-
-
 async def _drain_cancel_batches(
     pool: asyncpg.Pool,
     statement: str,
@@ -217,17 +180,20 @@ async def _drain_cancel_batches(
     to *batch_size* rows) plus whatever event writes *handle_batch* issues
     on the same connection, so a batch's events can never commit without
     the state change they describe. The transaction carries a server-side
-    ``statement_timeout`` bound via ``set_config(..., true)`` (``SET
-    LOCAL`` semantics with a bindable value) using the same
-    capture/restore discipline as the maintenance sweeps: the previous
-    value is restored on the success path inside the still-open
-    transaction, and the error path needs no restore because the
-    rollback discards a ``SET LOCAL``. The batch likewise pins
-    ``plan_cache_mode=force_custom_plan`` (same ``SET LOCAL``
-    discipline): the drain issues one statement text per arm, so past
-    asyncpg's prepare threshold the plancache would flip to a generic
-    plan that can no longer see the keyset cursor's selectivity, and the
-    re-walk the cursor exists to prevent returns mid-drain.
+    ``statement_timeout`` and a cumulative ``transaction_timeout`` derived
+    from it, through
+    :func:`taskq.backend._txn_gucs.bounded_batch_gucs` -- the same
+    ``SET LOCAL`` capture/apply discipline the maintenance sweeps use. A
+    batch that owns its transaction restores nothing (the exit reverts the
+    ``SET LOCAL``s); a nested one restores the caller's ``statement_timeout``
+    and ``plan_cache_mode`` on the success path (in one fused statement), and
+    on the error path discards them with the savepoint. The batch
+    likewise pins ``plan_cache_mode=force_custom_plan`` (same
+    ``SET LOCAL`` discipline, fused into the same statement): the
+    drain issues one statement text per arm, so past asyncpg's prepare
+    threshold the plancache would flip to a generic plan that can no longer
+    see the keyset cursor's selectivity, and the re-walk the cursor exists to
+    prevent returns mid-drain.
 
     Termination keys on the WINDOW count, the ``matched_count``
     aggregate the statement returns from its own MATERIALIZED
@@ -270,17 +236,19 @@ async def _drain_cancel_batches(
         the COMMIT the flag refuses the wrapper's retry.
         """
         async with guard.checkout() as conn:
-            async with conn.transaction():
-                prev_timeout = await _apply_batch_statement_timeout(conn, statement_timeout_ms)
-                prev_plan_mode = await _apply_batch_plan_mode(conn)
+            # statement_count=3 covers the driving statement and the handler's
+            # at-most-two batched event writes. The derivation separately
+            # charges the fused capture/bound (which also pins the plan cache);
+            # a nested batch's fused restore is excluded by the same contract.
+            async with bounded_batch_gucs(
+                conn,
+                statement_timeout_ms=statement_timeout_ms,
+                statement_count=3,
+                force_custom_plan=True,
+            ):
                 batch_row = await conn.fetchrow(statement, *params, batch_cursor, batch_size)
                 if batch_row is not None:
                     await handle_batch(conn, batch_row)
-                # Success path only: restore the caller's settings
-                # inside the still-open transaction; on error the
-                # rollback has already discarded the SET LOCALs.
-                await _restore_plan_mode(conn, prev_plan_mode)
-                await _restore_statement_timeout(conn, prev_timeout)
         guard.mark_wrote()
         return batch_row
 
@@ -340,8 +308,8 @@ async def _cancel_where(
     # LIMIT 0 is a legal rowless query that would otherwise stall the
     # drain forever (an empty window never falls below it); a zero
     # statement_timeout disables the batch's safety net outright.
-    _validate_positive("batch_size", batch_size)
-    _validate_positive("statement_timeout_ms", statement_timeout_ms)
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
 
     filter_sql = build_filter_conditions(filter)
     conditions_str = " AND ".join(filter_sql.conditions) if filter_sql.conditions else "TRUE"
@@ -367,7 +335,7 @@ async def _cancel_where(
     -- the drain's quadratic term), and at fleet scale the later batches
     -- trip their own statement_timeout and strand the tail.
     WITH matching AS MATERIALIZED (
-        SELECT id, status
+        SELECT id
         FROM "{schema}".jobs
         WHERE {conditions_str}
           AND status IN ('pending', 'scheduled')
@@ -402,13 +370,14 @@ async def _cancel_where(
     --   chosen, and the batch's plan pin keeps that choice being made
     --   with this batch's real cursor value rather than a generic one.
     batch_ids AS MATERIALIZED (
-        -- The last element is the greatest id this batch windowed, the
-        -- drain's next cursor. PostgreSQL has no max(uuid) aggregate, so
-        -- the ordered array carries it; the ORDER BY is stated explicitly
-        -- rather than assumed from `matching`'s scan order because the
-        -- cursor is the drain's only re-walk bound.
+        -- The last id this batch windowed is the drain's next cursor, and
+        -- the scalar tail read names it directly. NOT `max(id)`: PostgreSQL
+        -- 18 and 19 ship no max(uuid) aggregate (pg_proc has no uuid
+        -- min/max), and `max(id::text)` would walk and cast every windowed
+        -- row to avoid reading the one it wants. NULL on an empty window,
+        -- which ends the drain.
         SELECT array_agg(id ORDER BY id) AS ids,
-               (array_agg(id ORDER BY id))[count(*)] AS last_id
+               (SELECT id FROM matching ORDER BY id DESC LIMIT 1) AS last_id
         FROM matching
     ),
     cancelled AS (
@@ -428,28 +397,15 @@ async def _cancel_where(
             metadata = metadata - 'wf_emit_reservation'
         WHERE j.id = ANY ((SELECT ids FROM batch_ids)::uuid[])
           AND j.status IN ('pending', 'scheduled')
-          -- EPQ re-checked on the target: a row that became a workflow graph
-          -- node between the snapshot and this row lock must not be
-          -- terminalised here either.
           AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
-        RETURNING j.id
-    ),
-    -- prev_status is recovered by joining the affected ids back to the
-    -- snapshot `matching` already holds, rather than by carrying it out
-    -- of the UPDATE. Both sides are batch-sized CTEs, so this join costs
-    -- the batch and never touches `jobs`. A row that failed the EPQ
-    -- re-check is absent from `cancelled` and so drops out here too.
-    cancelled_prev AS (
-        SELECT c.id, m.status AS prev_status
-        FROM cancelled AS c
-        JOIN matching AS m ON m.id = c.id
+        RETURNING j.id, OLD.status AS prev_status
     )
     SELECT
         (SELECT count(*)::int FROM matching) AS matched_count,
         (SELECT last_id FROM batch_ids) AS last_id,
-        (SELECT count(*)::int FROM cancelled_prev) AS cancelled_directly,
-        (SELECT array_agg(id ORDER BY id) FROM cancelled_prev) AS cancelled_ids,
-        (SELECT array_agg(prev_status ORDER BY id) FROM cancelled_prev) AS cancelled_prev_statuses
+        (SELECT count(*)::int FROM cancelled) AS cancelled_directly,
+        (SELECT array_agg(id ORDER BY id) FROM cancelled) AS cancelled_ids,
+        (SELECT array_agg(prev_status ORDER BY id) FROM cancelled) AS cancelled_prev_statuses
     """
 
     # Statement 2: cooperative cancel for running jobs with cancel_phase=0
@@ -463,7 +419,7 @@ async def _cancel_where(
     -- worker owns the terminal write), so without `id > cursor` every
     -- pass re-walks the rows it already moved to cancel_phase = 1.
     WITH matching AS MATERIALIZED (
-        SELECT id, locked_by_worker
+        SELECT id
         FROM "{schema}".jobs
         WHERE {conditions_str}
           AND status = 'running'
@@ -484,10 +440,9 @@ async def _cancel_where(
     -- See that arm's comment for why `= ANY (<array>)` turns the id list
     -- into per-row index probes instead.
     batch_ids AS MATERIALIZED (
-        -- Last element is the greatest id windowed; see the other arm for
-        -- why the ordering is stated explicitly.
+        -- Same cursor contract as the pending/scheduled arm above.
         SELECT array_agg(id ORDER BY id) AS ids,
-               (array_agg(id ORDER BY id))[count(*)] AS last_id
+               (SELECT id FROM matching ORDER BY id DESC LIMIT 1) AS last_id
         FROM matching
     ),
     cancel_requested AS (
@@ -497,21 +452,14 @@ async def _cancel_where(
           AND j.status = 'running'
           AND j.cancel_phase = 0
           AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
-        RETURNING j.id
-    ),
-    -- locked_by_worker recovered from the batch-sized snapshot rather
-    -- than carried out of the UPDATE, exactly as prev_status is above.
-    cancel_requested_prev AS (
-        SELECT c.id, m.locked_by_worker
-        FROM cancel_requested AS c
-        JOIN matching AS m ON m.id = c.id
+        RETURNING j.id, OLD.locked_by_worker AS locked_by_worker
     )
     SELECT
         (SELECT count(*)::int FROM matching) AS matched_count,
         (SELECT last_id FROM batch_ids) AS last_id,
-        (SELECT count(*)::int FROM cancel_requested_prev) AS cancel_requested,
-        (SELECT array_agg(id ORDER BY id) FROM cancel_requested_prev) AS cancel_requested_ids,
-        (SELECT array_agg(locked_by_worker ORDER BY id) FROM cancel_requested_prev) AS cancel_requested_workers
+        (SELECT count(*)::int FROM cancel_requested) AS cancel_requested,
+        (SELECT array_agg(id ORDER BY id) FROM cancel_requested) AS cancel_requested_ids,
+        (SELECT array_agg(locked_by_worker ORDER BY id) FROM cancel_requested) AS cancel_requested_workers
     """
 
     event_batch_sql = INSERT_EVENTS_DETAIL_BATCH_SQL.format(schema=schema)

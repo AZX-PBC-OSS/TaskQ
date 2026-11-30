@@ -16,6 +16,7 @@ import asyncpg
 import pytest
 
 from taskq._ids import new_job_id, new_uuid
+from taskq.backend._pg_capabilities import PgCapabilities
 from taskq.backend.clock import Clock
 from taskq.backend.postgres import PostgresBackend
 
@@ -79,6 +80,9 @@ def _make_backend(worker_pool: Mock) -> PostgresBackend:
     mock_deps = Mock()
     mock_deps.settings.schema_name = "taskq_test"
     mock_deps.worker_pool = worker_pool
+    # Model startup-completed deps explicitly; a bare Mock's fabricated
+    # capability cache is not a valid server version.
+    mock_deps.pg_capabilities = PgCapabilities.from_server_version_num(180006)
     mock_clock = Mock(spec=Clock)
     mock_clock.now.return_value = NotImplemented
     mock_clock.monotonic.return_value = 0.0

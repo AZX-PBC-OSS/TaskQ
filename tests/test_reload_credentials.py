@@ -22,6 +22,7 @@ from taskq.obs import set_slot_pool_occupancy_source
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for
 from taskq.worker.deps import WorkerDeps, open_worker_deps, reload_credentials
+from tests._pg_capability_stub import pg_capability_checkout
 
 
 @pytest.fixture(autouse=True)
@@ -67,8 +68,10 @@ class _FakePool:
         # fixed interval that races the drain under load.
         self.closed_event = asyncio.Event()
 
-    async def acquire(self, **_kw: object) -> object:
-        return MagicMock()
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub).
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         self.close_calls += 1
@@ -219,6 +222,47 @@ async def test_reload_swaps_factory_backed_pools() -> None:
     assert new_worker.closed
 
 
+async def test_reload_cancellation_keeps_occupancy_on_each_published_pool() -> None:
+    """Cancelling a later role must not leave an earlier role gauging its drained pool."""
+    from taskq.obs._otel import (
+        _pool_occupancy_sources,  # pyright: ignore[reportPrivateUsage]  # Why: the registry is the production gauge's only reader; this pin observes the wiring cancellation leaves behind.
+    )
+
+    old_dispatcher = _FakePool("old-dispatcher")
+    new_dispatcher = _FakePool("new-dispatcher")
+    old_heartbeat = _FakePool("old-heartbeat")
+    old_worker = _FakePool("old-worker")
+    heartbeat_calls = 0
+    heartbeat_started = asyncio.Event()
+
+    async def heartbeat_factory() -> Any:
+        nonlocal heartbeat_calls
+        heartbeat_calls += 1
+        if heartbeat_calls == 1:
+            return old_heartbeat
+        heartbeat_started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    conns = WorkerConnections(
+        dispatcher_pool_factory=_make_pool_factory([old_dispatcher, new_dispatcher]),
+        heartbeat_pool_factory=heartbeat_factory,
+        worker_pool=old_worker,  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+    )
+    async with open_worker_deps(_make_settings(), connections=conns) as deps:
+        reload_task = asyncio.create_task(reload_credentials(deps, drain_timeout=0.05))
+        await asyncio.wait_for(heartbeat_started.wait(), timeout=1)
+        reload_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reload_task
+        await _wait_until_closed(old_dispatcher)
+
+        assert _pool_occupancy_sources["dispatcher"] is new_dispatcher
+        assert _pool_occupancy_sources["heartbeat"] is old_heartbeat
+
+
 async def test_reload_swaps_slot_pool_and_preserves_boot_time_sizing() -> None:
     """The per-slot transaction pool joins the rebuild set.
 
@@ -315,6 +359,26 @@ async def test_reload_skips_caller_owned_pools() -> None:
 
     # Caller-owned pool not closed by TaskQ
     assert not caller_pool.closed
+
+
+async def test_teardown_unregisters_a_reloaded_pool_from_occupancy() -> None:
+    """The gauge must not keep reading the closed replacement after teardown."""
+    from taskq.obs._otel import _pool_occupancy_sources  # pyright: ignore[reportPrivateUsage]
+
+    settings = _make_settings()
+    conns = WorkerConnections(
+        dispatcher_pool_factory=_make_pool_factory([_FakePool("old"), _FakePool("new")]),
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+    )
+
+    async with open_worker_deps(settings, connections=conns) as deps:
+        await reload_credentials(deps, drain_timeout=0.5)
+        assert _pool_occupancy_sources.get("dispatcher") is deps.dispatcher_pool
+
+    assert "dispatcher" not in _pool_occupancy_sources
 
 
 async def test_reload_continues_past_one_failed_pool_factory() -> None:
@@ -623,6 +687,35 @@ async def test_reload_skips_caller_owned_notify_conn() -> None:
         assert deps.notify_conn is caller_notify
 
 
+async def test_direct_notify_reload_honours_disabled_keepalive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A direct swap must not re-enable socket policy the operator disabled."""
+    from taskq.worker import deps as deps_mod
+
+    settings = _make_settings(TASKQ_PG_TCP_KEEPALIVE="false")
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn_factory=_make_conn_factory([_FakeConn(), _FakeConn()]),
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+    )
+    applied: list[str] = []
+    monkeypatch.setattr(
+        deps_mod,
+        "apply_keepalive_to_conn",
+        lambda _conn, *, label: applied.append(label),
+    )
+
+    async with open_worker_deps(settings, connections=conns) as deps:
+        reloaded, failed = await reload_credentials(deps, drain_timeout=0.5)
+
+    assert "notify_conn" in reloaded
+    assert failed == []
+    assert applied == []
+
+
 async def test_reload_records_notify_factory_failure() -> None:
     """A failing notify factory is recorded in failed; other resources reload."""
     settings = _make_settings()
@@ -647,6 +740,63 @@ async def test_reload_records_notify_factory_failure() -> None:
         # The old notify conn is still live (not drained)
         assert deps.notify_conn is old_notify
         assert not old_notify.closed
+
+
+async def test_reload_closes_a_new_notify_conn_whose_listen_fails() -> None:
+    """A rejected replacement must not accumulate beside the live listener."""
+    old_notify = _FakeConn()
+
+    class _ListenFailsConn(_FakeConn):
+        async def execute(self, sql: str, *_args: object) -> str:
+            raise RuntimeError("simulated LISTEN failure")
+
+    new_notify = _ListenFailsConn()
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn_factory=_make_conn_factory([old_notify, new_notify]),
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+    )
+    async with open_worker_deps(_make_settings(), connections=conns) as deps:
+        reloaded, failed = await reload_credentials(deps, drain_timeout=0.05)
+
+        assert "notify_conn" in failed
+        assert "notify_conn" not in reloaded
+        assert deps.notify_conn is old_notify
+        assert not old_notify.closed
+        assert new_notify.closed is True
+
+
+async def test_reload_cancellation_closes_a_new_notify_conn_during_listen() -> None:
+    """Cancellation during LISTEN gets the same rejected-connection cleanup."""
+    old_notify = _FakeConn()
+    listen_started = asyncio.Event()
+
+    class _BlockingListenConn(_FakeConn):
+        async def execute(self, sql: str, *_args: object) -> str:
+            listen_started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    new_notify = _BlockingListenConn()
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn_factory=_make_conn_factory([old_notify, new_notify]),
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+    )
+    async with open_worker_deps(_make_settings(), connections=conns) as deps:
+        reload_task = asyncio.create_task(reload_credentials(deps, drain_timeout=0.05))
+        await asyncio.wait_for(listen_started.wait(), timeout=1)
+        reload_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reload_task
+
+        assert deps.notify_conn is old_notify
+        assert not old_notify.closed
+        assert new_notify.closed is True
 
 
 async def test_reload_records_redis_factory_failure() -> None:

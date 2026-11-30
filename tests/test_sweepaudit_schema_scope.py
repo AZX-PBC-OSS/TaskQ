@@ -32,6 +32,7 @@ from pydantic import BaseModel
 
 from taskq import migrate as migrate_mod
 from taskq._ids import new_uuid
+from tests._pg_capability_stub import StubServerVersion, server_version_metadata
 
 pytestmark = pytest.mark.integration
 
@@ -46,6 +47,11 @@ class _RecordingConn:
 
     def __init__(self) -> None:
         self.executed: list[tuple[str, tuple[object, ...]]] = []
+
+    def get_server_version(self) -> StubServerVersion:
+        # The migration lock boundary probes the server's version first;
+        # answering from metadata keeps the probe off the recorded path.
+        return server_version_metadata()
 
     async def execute(self, sql: str, *args: object) -> str:
         self.executed.append((sql, args))
@@ -186,7 +192,9 @@ class _RecordingPgConn:
             }
         if "count(*)" in sql:
             return {"count": 3}
-        return {"inserted": 1}
+        if "AS inserted" in sql or "RETURNING" in sql:
+            return {"inserted": 1}
+        raise AssertionError(f"unexpected fetchrow: {sql[:120]}")
 
 
 class _RecordingPool:

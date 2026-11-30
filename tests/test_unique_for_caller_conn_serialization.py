@@ -39,13 +39,25 @@ _SQL = render_sql(_SCHEMA_LABEL)
 
 
 class _Record:
-    """Duck-typed asyncpg.Record - supports ``rec[key]``."""
+    """Duck-typed asyncpg.Record - supports ``rec[key]`` and ``key in rec``.
+
+    ``__contains__`` is not optional fidelity: ``_enqueue._row_existed`` asks
+    ``"existed" in rec`` to tell the PG 19 render (which projects the flag)
+    from the PG 18 one (which cannot). Without it, ``in`` falls back to the
+    legacy sequence protocol and probes ``rec[0]``, ``rec[1]``, ... - which
+    this name-keyed double answers with ``KeyError: 0`` instead of a membership
+    answer. The real ``asyncpg.Record`` implements ``__contains__``, so the
+    double must too or it stops modelling the value object it stands in for.
+    """
 
     def __init__(self, data: dict[str, object]) -> None:
         self._data = data
 
     def __getitem__(self, key: str) -> object:
         return self._data[key]
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._data
 
 
 class _Transaction:

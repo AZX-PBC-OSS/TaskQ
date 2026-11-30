@@ -177,6 +177,7 @@ from taskq.workflows.chain import (
 from taskq.workflows.definitions import FanInBoundExceededError, validate_fork
 from taskq.workflows.engine import fan_in_skip, finalize_node
 from taskq.workflows.ledger import (
+    LedgerClaim,
     RunClaim,
     insert_flow_run,
     step_idempotency_key,
@@ -357,6 +358,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         default_start_to_close: timedelta | None = None,
         cancel_state: CancelCarrier | None = None,
         acquire_timeout: float | None = None,
+        prefer_sql: bool = False,
     ) -> None:
         from taskq.workflows.api._deps_factory import DepsResolver, deps_factory_declaration
         from taskq.workflows.api._validate import validate_compiled
@@ -427,7 +429,15 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             compiled
         )
         self.pool = pool
-        self.wsql: WorkflowSql = WorkflowSql.build(schema)
+        # Whether this runner's pool reaches a transaction-mode pooler (the
+        # deployment's declaration - ``TASKQ_PG_IS_POOLED`` - in the capability
+        # module's own vocabulary). It rides the bundle because the statements
+        # that vary are chosen at execution time from the connection, and a
+        # pooler's startup packet is not evidence about the server behind it:
+        # the run-key claim and the capacity stamp settle the version before a
+        # caller-owned transaction writes (the ticket's one-statement writes
+        # hold on a direct pool, which is the default).
+        self.wsql: WorkflowSql = WorkflowSql.build(schema, prefer_sql=prefer_sql)
         self.schema = schema
         # the in-process driver mints its own (no worker behind it); a
         # worker-hosted runner passes the real worker's id — every fence (the
@@ -1165,14 +1175,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             self.pool,
             self.schema,
             default_start_to_close=self._default_start_to_close,
-            # an embedder's cancel carrier governs the whole run tree: a
-            # spawned flow's bodies are cancelled by the same signal.
             cancel_state=self._cancel_state,
-            # the parent's pool checkout bound governs the descendant's
-            # settlement writes too: without it a child runner silently falls
-            # back to DEFAULT_DISPATCHER_COMMAND_TIMEOUT while the worker that
-            # minted it was deliberately given a different bound.
             acquire_timeout=self._acquire_timeout,
+            prefer_sql=self.wsql.prefer_sql,
         )
         self._child_runners[str(flow_id)] = child
         return child
@@ -1219,6 +1224,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ledger_id: JobId | None = None
         ledger_claimed_at: Any = None
         claimed_row: asyncpg.Record | None = None
+        entry_claim: LedgerClaim | None = None
         async with self.pool.acquire() as conn:
             try:
                 claimed_row = await conn.fetchrow(
@@ -1232,13 +1238,16 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     raise mapped from claim_exc
                 raise
             if claimed_row is not None:
-                from taskq.workflows.ledger import claim_step_ledger
+                from taskq.workflows.ledger import claim_step_ledger_if_live
 
                 # THE CLAIM'S OWN IDENTITY: the CAS returned the attempt AND
                 # the epoch it granted — the ledger claim and every
                 # context/finalize fence carry the pair (never a hardcoded
-                # zero).
-                claim = await claim_step_ledger(
+                # zero). The ENTRY claim is gated on the row still being ours
+                # (`claim_step_ledger_if_live`): a terminal transition that
+                # landed between the CAS and this claim wins, and the attempt
+                # records nothing — the step is not run at all.
+                entry_claim = await claim_step_ledger_if_live(
                     conn,
                     self.wsql,
                     flow_id=flow_id,
@@ -1248,15 +1257,18 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     attempt=int(claimed_row["attempt"]),
                     claim_epoch=int(claimed_row["claim_epoch"]),
                 )
-                ledger_id = claim.ledger_id
-                ledger_claimed_at = claim.claimed_at
+                if entry_claim is not None:
+                    ledger_id = entry_claim.ledger_id
+                    ledger_claimed_at = entry_claim.claimed_at
         if claimed_row is None:
             return  # someone else claimed it (or the flow died) — no error
+        if entry_claim is None:
+            return  # the row left `running` between the CAS and the claim — its owner owns the verdict
         attempt = int(claimed_row["attempt"])
         claim_epoch_direct = int(claimed_row["claim_epoch"])
 
         # the tail is shared with the worker-hosted execution
-        # ````(``_worker_execution``'s fleet-claimed door): from the ledger
+        # (``_worker_execution``'s fleet-claimed door): from the ledger
         # claim on, the machinery is one machinery — the auto projection, the
         # emitter, the router, the ladder, the finalize — and the two drivers
         # differ only in who claimed (this driver's own CAS granted a fresh
@@ -1294,6 +1306,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ledger_id: JobId | None = None
         ledger_claimed_at: Any = None
         claimed_row: asyncpg.Record | None = None
+        entry_claim: LedgerClaim | None = None
         async with self.pool.acquire() as conn:
             try:
                 claimed_row = await conn.fetchrow(
@@ -1307,9 +1320,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     raise mapped from claim_exc
                 raise
             if claimed_row is not None:
-                from taskq.workflows.ledger import claim_step_ledger
+                from taskq.workflows.ledger import claim_step_ledger_if_live
 
-                claim = await claim_step_ledger(
+                entry_claim = await claim_step_ledger_if_live(
                     conn,
                     self.wsql,
                     flow_id=flow_id,
@@ -1319,10 +1332,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     attempt=int(claimed_row["attempt"]),
                     claim_epoch=int(claimed_row["claim_epoch"]),
                 )
-                ledger_id = claim.ledger_id
-                ledger_claimed_at = claim.claimed_at
+                if entry_claim is not None:
+                    ledger_id = entry_claim.ledger_id
+                    ledger_claimed_at = entry_claim.claimed_at
         if claimed_row is None:
             return  # someone else claimed it (or the flow died) — their drive owns the verdict
+        if entry_claim is None:
+            return  # the row left `running` between the CAS and the claim — their drive owns the verdict
         logger.warning(
             "node.vanished-from-registry",
             run_id=str(flow_id),
@@ -1534,7 +1550,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         attempt's terminal out (the CAS) — the same at-least-once
         boundary the ledger states everywhere else.
         """
-        from taskq.workflows.ledger import claim_step_ledger
+        from taskq.workflows.ledger import claim_step_ledger_if_live
 
         node_key = row["step_key"]
         node = self.compiled.nodes.get(node_key)
@@ -1549,7 +1565,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # never a zombie).
         body = self._resolve_body(node_key, node)
         async with self.pool.acquire() as conn:
-            claim = await claim_step_ledger(
+            claim = await claim_step_ledger_if_live(
                 conn,
                 self.wsql,
                 flow_id=flow_id,
@@ -1559,6 +1575,20 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 attempt=attempt,
                 claim_epoch=claim_epoch,
             )
+        if claim is None:
+            # THE ENTRY REFUSAL: the dispatch grant is not permission to run.
+            # The row left `running` (a cancel, the fail-closed cascade) or a
+            # peer re-claimed it while this worker was stalled before its
+            # ledger claim — that owner already has the disposition, and the
+            # body's effects could not be retracted by any later fence.
+            logger.info(
+                "node.claim-fenced",
+                run_id=str(flow_id),
+                node=node_key,
+                attempt=attempt,
+                claim_epoch=claim_epoch,
+            )
+            return "fenced"
         return await self._execute_claimed(
             flow_id,
             row,
@@ -1899,7 +1929,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             )
 
             # the cross-run cache's claim-path seam . Opt-in per step
-            # ````(``cache=``), the plain step face only: the address is the
+            # (``cache=``), the plain step face only: the address is the
             # Nix-style recursive hash — the body's §22.1 code-version canon +
             # the resolved input's canonical jsonb — computed here, on the
             # rows. A hit (the row's freshness leg, the DB clock) delivers the

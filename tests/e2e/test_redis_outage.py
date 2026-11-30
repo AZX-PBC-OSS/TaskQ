@@ -43,7 +43,11 @@ import pytest_asyncio
 from taskq._ids import new_uuid
 from taskq.constants import progress_channel
 from taskq.progress._events import ProgressEvent
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from tests.conftest import free_host_port
 
 from ._assertions import (
@@ -138,10 +142,12 @@ def chaos_df(e2e_network: Network) -> Iterator[ChaosDf]:
     from testcontainers.community.redis import RedisContainer
 
     alias = f"df-outage-{new_uuid().hex[:8]}"
-    container = RedisContainer(image=_DRAGONFLY_IMAGE).with_command("--dbnum 128")
-    container.with_kwargs(
-        labels=creator_labels()
-    )  # Ownership labels: sweepable under disabled Ryuk (see e2e_network's sweep).
+    container = with_ephemeral_data(
+        RedisContainer(image=_DRAGONFLY_IMAGE)
+        .with_command("--dbnum 128")
+        # Ownership labels: sweepable under disabled Ryuk (see e2e_network's sweep).
+        .with_kwargs(labels=creator_labels())
+    )
     container.with_network(e2e_network).with_network_aliases(alias)
     container.with_bind_ports(6379, free_host_port())
     with container:

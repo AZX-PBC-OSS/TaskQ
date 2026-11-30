@@ -27,12 +27,15 @@ from taskq.backend._sql_fragments import (
     WORKFLOW_NODE_ROW_SQL,
 )
 from taskq.backend._sweeps import SweepBatchSizer
+from taskq.backend._txn_gucs import is_transaction_timeout
 from taskq.backend.clock import SystemClock
 from taskq.backend.statemachine import ACTIVE_STATUSES
+from taskq.connections import role_reaches_pooler
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
     schema_lock_name,
 )
+from taskq.insights import StrandedActorJobs, fetch_stranded_jobs
 from taskq.obs import (
     StrandedReason,
     get_logger,
@@ -329,8 +332,18 @@ def _is_deadline_family(exc: BaseException) -> bool:
     ``OSError`` subclass, ``isinstance`` would also match a raw ``OSError``
     (socket death), which is a different failure family with different
     remediation.
+
+    A batch's cumulative ``transaction_timeout`` (FATAL 25P04) belongs to
+    this family too: it is the bound firing, not infrastructure breaking,
+    and it reaches the loop as the socket death it causes, so the class
+    test has to follow the cause chain
+    (:func:`taskq.backend._txn_gucs.is_transaction_timeout`).
     """
-    return type(exc) is TimeoutError or isinstance(exc, asyncpg.QueryCanceledError)
+    return (
+        type(exc) is TimeoutError
+        or isinstance(exc, asyncpg.QueryCanceledError)
+        or is_transaction_timeout(exc)
+    )
 
 
 def _sampler_read_failed(
@@ -716,7 +729,13 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
 
         return await sweep_emit_markers(
             ctx.deps.dispatcher_pool,
-            render_workflow_sql(ctx.deps.settings.schema_name),
+            render_workflow_sql(
+                ctx.deps.settings.schema_name,
+                # Capacity adoption rides per-flow transactions on this pool.
+                # Give its PG 19 render the same stale-pooler protection as the
+                # runner-owned create and emit paths.
+                prefer_sql=role_reaches_pooler(ctx.deps.settings, direct_role=True),
+            ),
         )
 
     async def wf_outbox_retention_call() -> int:
@@ -2950,170 +2969,11 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
 
     Off the hot dispatch path, runs every 60 s when this worker is leader.
     """
-    # One scan over the pending/scheduled set, each row's strand
-    # conditions computed once in the inner SELECTs and the outer WHERE
-    # admitting exactly the stranded rows. The per-condition filter
-    # counts (and the queue names on the unserved condition) exist so
-    # each warning event can say which condition held and, for the
-    # unserved shape, on which queues, an operator who sees a
-    # no-actor-config event and finds the actor_config row present
-    # concludes the detector lies, which is the exact failure a
-    # per-shape event prevents.
-    # A re-pended row (assignment_routed) is not dispatched by its own
-    # queue label -- it routes by its actor's current stored assignment
-    # (the routing contract in taskq/backend/_dispatch_sql.py). Testing
-    # such a row's label against `workers` asks the detector's question
-    # about the wrong queue: the label can name a queue the fleet serves
-    # while the row is only claimable by the assignment queue nobody
-    # runs. routing_queue is dispatch's own discriminator, the
-    # assignment for a re-pended row, the row's own label otherwise, so
-    # the queue the unserved arm tests and the queue the event names are
-    # one expression, never two that can drift.
-    # The two shapes are mutually exclusive: with no config row there is
-    # no assignment to route by (the case yields NULL, and NULL = any(...)
-    # would report the row unserved no matter what the fleet serves), so
-    # the unserved arm is evaluated only when the config row exists. A
-    # config-missing row counts once, in the config category, naming a
-    # queue for it would point the operator at a label dispatch never
-    # reads. "Serves" means a live worker subscribes to the queue: a
-    # dead-but-unswept worker row would otherwise hide an unserved queue
-    # for the whole stale-worker sweep window.
-    # THE THIRD LEG'S PRECEDENCE is the statement's own: a root-missing
-    # row classifies ONLY as workflow_root_missing (one row, one reason),
-    # so this exclusivity comment describes the THREE DISPATCH-INVISIBLE
-    # legs; the root-missing leg is the global precedence rule above
-    # them. Among those three, the routing legs keep precedence and the
-    # dead stamp is the residual (otherwise routable) shape: a no-config
-    # or unserved row would not dispatch after the heal either.
-    _stranded_sql = """\
-    SELECT s.actor,
-           count(*) AS cnt,
-           count(*) FILTER (WHERE s.no_actor_config) AS no_actor_config_cnt,
-           count(*) FILTER (WHERE s.unserved_queue) AS unserved_queue_cnt,
-           coalesce(
-             array_agg(DISTINCT s.routing_queue) FILTER (WHERE s.unserved_queue),
-             ARRAY[]::text[]
-           ) AS unserved_queues,
-           count(*) FILTER (WHERE s.workflow_root_missing) AS workflow_root_missing_cnt,
-           coalesce(
-             (array_agg(DISTINCT s.flow_id ORDER BY s.flow_id)
-                FILTER (WHERE s.workflow_root_missing AND s.flow_id IS NOT NULL))[1:10],
-             ARRAY[]::text[]
-           ) AS root_missing_flow_ids,
-           count(*) FILTER (WHERE s.stamp_unresolved) AS stamp_unresolved_cnt,
-           coalesce(
-             (array_agg(DISTINCT s.flow_id ORDER BY s.flow_id)
-                FILTER (WHERE s.stamp_unresolved AND s.flow_id IS NOT NULL))[1:10],
-             ARRAY[]::text[]
-           ) AS stamp_unresolved_flow_ids
-    FROM (
-        SELECT r.actor,
-               r.routing_queue,
-               -- THE PRECEDENCE (one row owns one reason): a
-               -- root-missing row classifies ONLY as workflow_root_missing
-               -- — the surviving flow can make no progress regardless of
-               -- its routing, so the row never double-counts in the
-               -- dispatch-invisible categories.
-               r.no_actor_config_raw AND NOT r.workflow_root_missing
-                 AS no_actor_config,
-               NOT r.no_actor_config_raw
-                 AND NOT r.workflow_root_missing
-                 AND NOT EXISTS (
-                   SELECT 1 FROM "{schema}".workers w
-                   WHERE r.routing_queue = ANY(w.queues)
-                     -- A worker row whose heartbeat has gone stale is not
-                     -- dispatching; until the stale-worker sweep removes
-                     -- it, it must not count as serving the queue.
-                     -- statement_timestamp() (STABLE), the two-clock rule
-                     -- every sampler follows; the window is the admin UI's
-                     -- own liveness setting.
-                     AND w.last_seen_at > statement_timestamp() - make_interval(secs => $1)
-                 ) AS unserved_queue,
-               -- A dead stamp is the residual dispatch-invisible shape: the
-               -- row is otherwise ROUTABLE (its actor has a config row and a
-               -- live worker serves its routing queue) yet the fence refuses
-               -- it until the reconcile clears the stamp. The routing legs
-               -- keep precedence: a no-config or unserved row would not
-               -- dispatch even after the heal, so its operator condition is
-               -- the more actionable reason (the reconcile clears the stamp
-               -- independently either way).
-               r.stamp_unresolved_raw
-                 AND NOT r.workflow_root_missing
-                 AND NOT r.no_actor_config_raw
-                 AND EXISTS (
-                   SELECT 1 FROM "{schema}".workers w
-                   WHERE r.routing_queue = ANY(w.queues)
-                     AND w.last_seen_at > statement_timestamp() - make_interval(secs => $1)
-                 ) AS stamp_unresolved,
-               r.workflow_root_missing,
-               r.flow_id
-        FROM (
-            SELECT j.actor,
-                   -- The queue dispatch routes on: the actor's stored
-                   -- assignment for a re-pended row, the row's own label
-                   -- otherwise, the assignment_routed marker is the
-                   -- single discriminator (the routing contract in
-                   -- taskq/backend/_dispatch_sql.py).
-                   CASE WHEN j.assignment_routed THEN ac.queue ELSE j.queue END
-                     AS routing_queue,
-                   NOT EXISTS (
-                     SELECT 1 FROM "{schema}".actor_config ac2 WHERE ac2.actor = j.actor
-                   ) AS no_actor_config_raw,
-                   -- THE ROOT-MISSING LEG (the third strand shape): a
-                   -- workflow node whose run's own __flow__ root row is
-                   -- GONE. The cast is fail-isolated (the guard precedes
-                   -- the cast, and malformed/absent data returns false
-                   -- for THIS leg only — it never aborts the tick nor
-                   -- hides the two dispatch legs): the flow_id must be
-                   -- present and a syntactic uuid BEFORE the ::uuid cast
-                   -- is attempted.
-                   CASE WHEN j.step_key IS NOT NULL
-                         AND j.step_key <> '__flow__'
-                         AND j.metadata ? 'flow_id'
-                         AND j.metadata->>'flow_id' ~*
-                             '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
-                        THEN NOT EXISTS (
-                            SELECT 1 FROM "{schema}".jobs AS root
-                            WHERE root.id = (j.metadata->>'flow_id')::uuid
-                              AND root.step_key = '__flow__'
-                        )
-                        ELSE false
-                   END AS workflow_root_missing,
-                   -- THE STAMP-UNRESOLVED LEG (the fourth strand shape,
-                   -- issue #748): the row is stamped `metadata.hold` but its
-                   -- hold is no longer 'held' — the row is dispatch-invisible
-                   -- by the fence until the hold-stamp reconcile clears it.
-                   -- A live hold is the legitimate held representation and
-                   -- never counts. The predicate is the reconcile's own
-                   -- (`_sql_sweep.HOLD_STAMP_RECONCILE_SQL`).
-                   CASE WHEN j.step_key IS NOT NULL
-                         AND j.step_key <> '__flow__'
-                         AND j.metadata ? 'hold'
-                        THEN NOT EXISTS (
-                            SELECT 1 FROM "{schema}".wf_signals live
-                            WHERE live.id::text = j.metadata->>'hold'
-                              AND live.status = 'held'
-                        )
-                        ELSE false
-                   END AS stamp_unresolved_raw,
-                   CASE WHEN j.step_key IS NOT NULL
-                         AND j.step_key <> '__flow__'
-                         AND j.metadata ? 'flow_id'
-                         AND j.metadata->>'flow_id' ~*
-                             '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
-                        THEN j.metadata->>'flow_id'
-                   END AS flow_id
-            FROM "{schema}".jobs j
-            LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor
-            WHERE j.status IN ('pending', 'scheduled')
-        ) r
-    ) s
-    WHERE s.no_actor_config
-       OR s.unserved_queue
-       OR s.stamp_unresolved
-       OR s.workflow_root_missing
-    GROUP BY s.actor
-    """
+    # The statement is taskq.insights' shared stranded-jobs read: the same
+    # statement doctor answers with on demand, so the tick's gauge, its
+    # per-shape warnings and the report can never describe one fleet
+    # differently. Its per-shape predicates, precedence and the routing
+    # discriminator are documented there.
 
     # actor -> (last warned count, monotonic timestamp of that warning).
     # not a plain set: a set that is only ever added to means the first tick
@@ -3133,7 +2993,6 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
             reason="schema name failed identifier validation",
         )
         return
-    sql = _stranded_sql.format(schema=schema)
     liveness_secs = ctx.deps.settings.admin_worker_liveness_seconds
 
     while not shutdown.is_set():
@@ -3147,7 +3006,9 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
             async with ctx.deps.worker_pool.acquire(
                 timeout=ctx.deps.settings.dispatcher_command_timeout
             ) as conn:
-                rows = await conn.fetch(sql, liveness_secs)
+                stranded_rows = await fetch_stranded_jobs(
+                    conn, schema=schema, worker_liveness_seconds=liveness_secs
+                )
         except Exception as exc:
             # error_class/error_message (not the shared helper's error=repr(exc))
             # and the stranded-jobs-query-failed name are a documented log
@@ -3164,36 +3025,25 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
             )
             continue
         current: dict[str, int] = {}
-        # actor -> (no-actor-config rows, unserved-queue rows, unserved
-        # queue names), the per-shape facts the warning events report.
-        shapes: dict[str, tuple[int, int, list[str]]] = {}
-        # actor -> (root-missing rows, the bounded lexicographic flow ids)
-        # — the third shape's own facts, read from the same row pass.
-        root_missing_shapes: dict[str, tuple[int, list[str]]] = {}
-        # actor -> (dead-stamp rows, the bounded lexicographic flow ids) —
-        # the fourth shape's own facts.
-        stamp_shapes: dict[str, tuple[int, list[str]]] = {}
+        # actor -> the stranded read's own record, the per-shape facts each
+        # warning event reports (the shared statement's typed row, so the
+        # tick's events and doctor's report read one shape).
+        shapes: dict[str, StrandedActorJobs] = {}
         # (actor, reason) -> rows: the gauge's own shape, so a series says
         # which condition held.
         by_reason: dict[tuple[str, StrandedReason], int] = {}
-        for row in rows:
-            actor = row["actor"]
-            current[actor] = row["cnt"]
-            no_config_cnt = int(row["no_actor_config_cnt"])
-            unserved_cnt = int(row["unserved_queue_cnt"])
-            shapes[actor] = (no_config_cnt, unserved_cnt, list(row["unserved_queues"]))
-            if no_config_cnt:
-                by_reason[(actor, "no_actor_config")] = no_config_cnt
-            if unserved_cnt:
-                by_reason[(actor, "unserved_queue")] = unserved_cnt
-            root_missing_cnt = int(row["workflow_root_missing_cnt"])
-            if root_missing_cnt:
-                by_reason[(actor, "workflow_root_missing")] = root_missing_cnt
-                root_missing_shapes[actor] = (root_missing_cnt, list(row["root_missing_flow_ids"]))
-            stamp_cnt = int(row["stamp_unresolved_cnt"])
-            if stamp_cnt:
-                by_reason[(actor, "stamp_unresolved")] = stamp_cnt
-                stamp_shapes[actor] = (stamp_cnt, list(row["stamp_unresolved_flow_ids"]))
+        for entry in stranded_rows:
+            actor = entry.actor
+            current[actor] = entry.total
+            shapes[actor] = entry
+            if entry.no_actor_config:
+                by_reason[(actor, "no_actor_config")] = entry.no_actor_config
+            if entry.unserved_queue:
+                by_reason[(actor, "unserved_queue")] = entry.unserved_queue
+            if entry.workflow_root_missing:
+                by_reason[(actor, "workflow_root_missing")] = entry.workflow_root_missing
+            if entry.stamp_unresolved:
+                by_reason[(actor, "stamp_unresolved")] = entry.stamp_unresolved
 
         # Always publish the gauge, including the empty case: an operator needs
         # to see the condition persist, grow, and clear. A log line at onset
@@ -3212,16 +3062,16 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
                 should_warn = cnt > last_count or (now - last_time) >= _STRANDED_REWARN_SECS
             if should_warn:
                 warned[actor] = (cnt, now)
-                no_config_cnt, unserved_cnt, unserved_queues = shapes[actor]
-                if no_config_cnt:
+                shape = shapes[actor]
+                if shape.no_actor_config:
                     log.warning(
                         "stranded-jobs-no-actor-config",
                         kind="stranded_jobs_no_actor_config",
                         actor=actor,
-                        pending_count=no_config_cnt,
+                        pending_count=shape.no_actor_config,
                         first_seen=previous is None,
                     )
-                if unserved_cnt:
+                if shape.unserved_queue:
                     # Why its own event (not the no-actor-config one): the
                     # remediation is different, subscribe a worker to the
                     # queue or re-route the enqueue, and the queue names are
@@ -3230,12 +3080,11 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
                         "stranded-jobs-unserved-queue",
                         kind="stranded_jobs_unserved_queue",
                         actor=actor,
-                        pending_count=unserved_cnt,
-                        queues=unserved_queues,
+                        pending_count=shape.unserved_queue,
+                        queues=list(shape.unserved_queues),
                         first_seen=previous is None,
                     )
-                root_missing_cnt, root_missing_flow_ids = root_missing_shapes.get(actor, (0, []))
-                if root_missing_cnt:
+                if shape.workflow_root_missing:
                     # Why its own event: the remediation is control-plane
                     # recovery (restore the missing root, or quarantine the
                     # orphans and recreate the run — the runbook's plan),
@@ -3247,12 +3096,11 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
                         "stranded-jobs-workflow-root-missing",
                         kind="stranded_jobs_workflow_root_missing",
                         actor=actor,
-                        pending_count=root_missing_cnt,
-                        flow_ids=root_missing_flow_ids,
+                        pending_count=shape.workflow_root_missing,
+                        flow_ids=list(shape.root_missing_flow_ids),
                         first_seen=previous is None,
                     )
-                stamp_cnt, stamp_flow_ids = stamp_shapes.get(actor, (0, []))
-                if stamp_cnt:
+                if shape.stamp_unresolved:
                     # Why its own event: the repair is the leader's
                     # hold-stamp reconcile arm (`wf_hold_stamp_reconcile`),
                     # not actor registration or a queue move. The bounded
@@ -3263,8 +3111,8 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
                         "stranded-jobs-stamp-unresolved",
                         kind="stranded_jobs_stamp_unresolved",
                         actor=actor,
-                        pending_count=stamp_cnt,
-                        flow_ids=stamp_flow_ids,
+                        pending_count=shape.stamp_unresolved,
+                        flow_ids=list(shape.stamp_unresolved_flow_ids),
                         first_seen=previous is None,
                     )
 

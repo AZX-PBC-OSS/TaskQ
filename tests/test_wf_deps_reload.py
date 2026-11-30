@@ -1636,6 +1636,17 @@ class _FakePool:
         self.closed_event = asyncio.Event()
         self._order = order
 
+    @contextlib.asynccontextmanager
+    async def acquire(
+        self,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire.
+    ) -> AsyncGenerator[Any, None]:
+        from types import SimpleNamespace
+
+        from tests._pg_capability_stub import server_version_metadata
+
+        yield SimpleNamespace(get_server_version=lambda: server_version_metadata(180007))
+
     async def close(self) -> None:
         if self.closed or self.terminated:
             return

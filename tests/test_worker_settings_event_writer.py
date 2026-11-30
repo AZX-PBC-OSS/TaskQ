@@ -89,6 +89,10 @@ def test_event_writer_knobs_env_plumbable() -> None:
         # layer of the batch design, not a tuning nicety.
         ("TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS", "0"),
         ("TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS", "49"),
+        # Beyond a day per statement the derived cumulative transaction bound
+        # (this value times the batch's statement count) outruns PostgreSQL's
+        # int4 GUC ceiling and every sweep dies on 22023.
+        ("TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS", "86400001"),
         # A divisor of 1 makes the breaker's reduced tier equal to the
         # normal tier: no degradation when the database is falling over.
         ("TASKQ_EVENT_WRITER_REDUCED_BATCH_DIVISOR", "1"),
@@ -125,3 +129,10 @@ def test_event_writer_knob_minimums_accepted() -> None:
     assert s.event_writer_batch_size == 1
     assert s.event_writer_statement_timeout_ms == 50.0
     assert s.cron_tick_limit == 1
+
+
+def test_event_writer_statement_timeout_ceiling_is_loadable() -> None:
+    """The upper bound's edge loads: a day per statement is the documented
+    ceiling, so an operator at it is not silently refused."""
+    s = _load(TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS="86400000")
+    assert s.event_writer_statement_timeout_ms == 86_400_000.0

@@ -315,12 +315,30 @@ class TestDeadlockRetry:
             conn.fetchrow = AsyncMock(return_value=None)
 
         conn.executemany = AsyncMock(return_value=None)
-        # The batched event INSERTs and the statement_timeout
-        # capture/restore (current_setting fetch + set_config executes)
-        # run via conn.fetch/conn.execute - bare MagicMock attributes
-        # would not be awaitable.
-        conn.fetch = AsyncMock(return_value=[{"current_setting": "0"}])
+
+        # The batched event INSERTs and the batch GUC capture/restore
+        # (current_setting fetch + set_config executes) run via
+        # conn.fetch/conn.execute - bare MagicMock attributes would not be
+        # awaitable. The fetch answers by statement shape: the batch's own
+        # GUC capture (both previous values in one row) and the drain's
+        # plan-cache probe.
+        async def _fetch(sql: str, *args: object) -> list[dict[str, object]]:
+            return [
+                {
+                    "prev_statement_timeout": "0",
+                    "prev_transaction_timeout": "0",
+                    "prev_transaction_timeout_ms": 0,
+                    "applied_statement_timeout_ms": 0,
+                    "prev_plan_cache_mode": "auto",
+                }
+            ]
+
+        conn.fetch = _fetch
         conn.execute = AsyncMock(return_value="INSERT 0 1")
+        # A live connection outside any caller transaction: the batch owns its
+        # transaction, so the GUC lifecycle takes the arm-and-restore path.
+        conn.is_in_transaction = MagicMock(return_value=False)
+        conn.is_closed = MagicMock(return_value=False)
 
         tx = AsyncMock()
         tx.__aenter__ = AsyncMock(return_value=tx)

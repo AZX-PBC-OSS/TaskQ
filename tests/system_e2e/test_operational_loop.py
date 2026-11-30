@@ -217,7 +217,7 @@ _PROBE_ATTEMPTS = 4 * math.ceil(TIER_LOAD_STRETCH)
 #: clock, so the exposure's length carries no tooth of its own.
 _DRAIN_EXPOSURE_S = 2 * _CLAIM_CYCLE_S * TIER_LOAD_STRETCH
 _TIMESCALE_IMAGE = (
-    os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.30.1-pg18"
+    os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.32.1-pg18"
 )
 
 _EFFECTS_DDL = """
@@ -577,14 +577,16 @@ async def loop_env(
 
     from testcontainers.community.postgres import PostgresContainer
 
-    from taskq.testing._shared_containers import creator_labels
+    from taskq.testing._shared_containers import creator_labels, with_ephemeral_data
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE,
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         ts_dsn = container.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
         ts_schema = "opsloop_" + new_uuid().hex[:12]
         up = await asyncio.to_thread(

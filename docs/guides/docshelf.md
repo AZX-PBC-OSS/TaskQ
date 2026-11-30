@@ -166,9 +166,16 @@ is exactly-once) — the design, not the dodge.
 
 ## The scenarios
 
+TaskQ's support floor applies here too: PostgreSQL 18.6 or newer (the
+`cloud major - 1` policy with the managed clouds' 18.6 patch level as the
+enforced floor — see
+[Installation: prerequisites](../getting-started/installation.md#prerequisites));
+an older server or an earlier 18.x patch is refused by `taskq migrate up`
+before any migration statement runs.
+
 ```bash
 docker run -d --name docshelf-pg -e POSTGRES_PASSWORD=taskq \
-  -e POSTGRES_DB=taskq -p 5804:5432 postgres:17 -c max_connections=1000 -c fsync=off
+  -e POSTGRES_DB=taskq -p 5804:5432 postgres:18.7 -c max_connections=1000 -c fsync=off
 export DOCSHELF_PG_DSN=postgresql://postgres:taskq@localhost:5804/taskq
 uv run pytest examples/docshelf/tests -q --timeout=1200
 ```

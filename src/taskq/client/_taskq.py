@@ -59,6 +59,11 @@ if TYPE_CHECKING:
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_pool_bounded
 from taskq._forkguard import guarded_connection_class, install_fork_guard
 from taskq.actor import ActorRef
+from taskq.backend._pg_capabilities import (
+    PgCapabilities,
+    probe_pg_capabilities,
+    require_supported_pg,
+)
 from taskq.backend._protocol import (
     Backend,
     BatchFilter,
@@ -82,9 +87,17 @@ from taskq.client._actors import ActorsClient
 from taskq.client._handle import JobHandle
 from taskq.client._jobs import JobsClient
 from taskq.connections import (
+    DEFAULT_PG_CONNECT_TIMEOUT,
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
     bounded_lock_budget_ms,
+    direct_tls_kwargs,
+    keepalive_conn,
     lock_budget_command_timeout_secs,
     lock_budget_pairs,
+    pool_connection_init,
+    pool_lifecycle_kwargs,
+    pool_size_kwargs,
+    resolve_pool_min_size,
     statement_cache_kwargs,
 )
 from taskq.constants import (
@@ -164,38 +177,78 @@ _ENQUEUE_LOCK_BUDGET_FIELDS: Final[tuple[str, ...]] = (
 budgets, listed once so the env overlay, the pool-bound derivation, and
 the clamp below cannot drift onto different spellings."""
 
+_POOL_SETTINGS_FIELDS: Final[tuple[str, ...]] = (
+    "pg_direct_tls",
+    "pg_is_pooled",
+    "pg_pooler_prepared_statements",
+    "statement_cache_size",
+    "max_cached_statement_lifetime",
+    "max_cacheable_statement_size",
+    "pool_max_inactive_lifetime",
+    "pool_max_queries",
+    "pg_connect_timeout",
+    "pool_min_size",
+    "pg_tcp_keepalive",
+)
+"""The ``TaskQSettings`` field names ``TaskQ.open()`` folds in from the
+environment: the TLS/pooler declarations, the statement-cache tuning, and
+the connection-lifecycle knobs. One listing, so a knob the client's own
+pool reads cannot be honoured by the worker and silently ignored here."""
 
-def _lock_budget_env_overlay() -> dict[str, str]:
-    """The operator's ``TASKQ_*_LOCK_TIMEOUT_MS`` values, as a
-    ``load_from_dict`` overlay.
+_CLIENT_BEHAVIOUR_FIELDS: Final[tuple[str, ...]] = (
+    "idempotency_key_max_bytes",
+    "queues_strict",
+)
+"""The ``TaskQSettings`` field names the client's own enqueue behaviour reads.
+
+``JobsClient`` takes both off the settings object it is handed, so a client
+built from ``TaskQ(dsn=...)`` honours only the values this overlay folds in:
+its key-length cap and the strict-queue gate are the same operator knobs the
+worker fleet reads, and a client that ignored them would accept a key length
+or an unserved-queue submit the fleet would refuse."""
+
+
+def _settings_env_overlay() -> dict[str, str]:
+    """The operator's env-resolved client knobs, as a ``load_from_dict``
+    overlay.
 
     ``TaskQ.open()`` resolves its settings through ``load_from_dict`` so
     the constructor's own arguments stay authoritative; that loader reads
-    the dict and nothing else, so the budget knobs' documented env channel
-    is probed here and folded in. The probe goes through
-    :meth:`TaskQSettings.resolve_cascade_value`: the same layer
+    the dict and nothing else, so the knobs' documented env channel is
+    folded in here. The probe goes through
+    :meth:`TaskQSettings.resolve_cascade_values`: the same layer
     resolution the worker's ``TaskQSettings.load()`` applies (process
     environment, then the ``.env`` cascade, per dotenvmodel's ``override``
-    knob), so a budget widened only in ``.env`` reaches the client pool's
-    derived ``command_timeout`` the way it always reached the worker's
-    server-side budgets (the previous ``os.environ``-only probe made
-    the two sides silently disagree). The env names come from the model's
-    own field metadata rather than restated literals, so a field rename
-    moves both sides at once.
+    knob), in one dotfile pass for the whole listing. A full
+    ``TaskQSettings.load()`` is not an option here: it would validate fields
+    the client never reads (a malformed ``TASKQ_ADMIN_PORT`` must not fail an
+    embedder's constructor, see ``_resolve_default_schema_name``).
+
+    Covered knobs: the enqueue lock budgets (they feed the derived
+    ``command_timeout`` of the client pool), the TLS/pooler declarations,
+    the statement-cache tuning, and the connection-lifecycle knobs
+    (:data:`_POOL_SETTINGS_FIELDS`), plus the client's own enqueue behaviour
+    (:data:`_CLIENT_BEHAVIOUR_FIELDS`). ``pg_direct_tls`` matters because the
+    client opens its own pool and LISTEN connection, so it must see the
+    same TLS mode the worker fleet does; ``pg_is_pooled`` because the same
+    declaration decides whether the capability probe may trust the startup
+    version answer and whether the client pool may keep its
+    prepared-statement cache.
     """
     from dotenvmodel.loading import get_env_var_name
 
     from taskq.settings import TaskQSettings
 
-    overlay: dict[str, str] = {}
     fields = TaskQSettings.get_fields()
-    for field_name in _ENQUEUE_LOCK_BUDGET_FIELDS:
-        _field_type, field_info = fields[field_name]
-        env_name = get_env_var_name(field_name, field_info.alias, TaskQSettings.env_prefix)
-        value = TaskQSettings.resolve_cascade_value(env_name)
-        if value is not None:
-            overlay[env_name] = value
-    return overlay
+    env_names = [
+        get_env_var_name(field_name, fields[field_name][1].alias, TaskQSettings.env_prefix)
+        for field_name in (
+            *_ENQUEUE_LOCK_BUDGET_FIELDS,
+            *_POOL_SETTINGS_FIELDS,
+            *_CLIENT_BEHAVIOUR_FIELDS,
+        )
+    ]
+    return TaskQSettings.resolve_cascade_values(env_names)
 
 
 def _resolve_default_schema_name() -> str:
@@ -238,15 +291,10 @@ def _lock_budget_pairs(settings: "TaskQSettings") -> list[tuple[float, float]]:
     return lock_budget_pairs(settings, _ENQUEUE_LOCK_BUDGET_FIELDS)
 
 
-def _client_pool_command_timeout_secs() -> float:
-    """The per-query bound every client-built pool carries: the floor at
-    the shipped defaults, re-derived upward when the operator's env widens
-    an enqueue lock budget past its default (see
-    :func:`taskq.connections.lock_budget_command_timeout_secs`)."""
-    from taskq.settings import TaskQSettings
-
+def _client_pool_command_timeout_secs(settings: "TaskQSettings") -> float:
+    """Derive the client pool's query bound from its validated settings."""
     return lock_budget_command_timeout_secs(
-        _lock_budget_pairs(TaskQSettings.load_from_dict(_lock_budget_env_overlay())),
+        _lock_budget_pairs(settings),
         floor_secs=_CLIENT_POOL_COMMAND_TIMEOUT_SECS,
     )
 
@@ -412,6 +460,11 @@ class _ClientSettings:
     # clamp's $N. The default mirrors WorkerSettings' (24 h), so a
     # client-built backend behaves exactly as an unconfigured worker would.
     max_retry_backoff: timedelta = DEFAULT_MAX_RETRY_BACKOFF
+    # Whether the operator declared the client's DSN to route through a
+    # transaction-mode pooler. Carried from the loaded TaskQSettings so the
+    # capability probe (open() and every rotation's re-probe) asks the
+    # server instead of trusting the pooler's own startup version answer.
+    pg_is_pooled: bool = False
 
 
 @dataclass(slots=True)
@@ -420,6 +473,7 @@ class _ClientDeps:
     worker_pool: "asyncpg.Pool"
     heartbeat_pool: "asyncpg.Pool"
     dispatcher_pool: "asyncpg.Pool | None" = None
+    pg_capabilities: PgCapabilities | None = None
 
 
 class TaskQ:
@@ -449,8 +503,9 @@ class TaskQ:
     pg_provider:
         A :class:`~taskq.auth.PgCredentialProvider`. Sugar for
         ``pool_factory=make_pg_pool_factory(dsn, pg_provider,
-        min_size=min_pool_size, max_size=max_pool_size)`` - it is exactly
-        that call and nothing more, so the two paths share one mechanism.
+        init_size=min_pool_size, max_size=max_pool_size,
+        direct_tls=<TASKQ_PG_DIRECT_TLS>)`` - it is exactly that call and
+        nothing more, so the two paths share one mechanism.
         Requires ``dsn``; use ``pool_factory`` directly when you need the
         factory's other hooks (``init``, ``server_settings``,
         ``command_timeout``).
@@ -461,9 +516,13 @@ class TaskQ:
         a client constructed with no opinion lands in the schema its worker
         fleet is listening on. An explicit value always wins.
     min_pool_size:
-        Minimum pool connections. Only used when ``dsn`` or ``pg_provider``
-        is provided (both build the pool through the same factory path;
-        a caller-supplied ``pool`` / ``pool_factory`` is used as-is).
+        Connections the pool opens up front (asyncpg ``init_size``). Only
+        used when ``dsn`` or ``pg_provider`` is provided (both build the
+        pool through the same factory path; a caller-supplied ``pool`` /
+        ``pool_factory`` is used as-is). ``TASKQ_POOL_MIN_SIZE`` resolves the
+        maintained floor (0 for provider-backed pools, 1 for static-DSN pools
+        in ``auto``), while idle connections above that floor recycle through
+        ``max_inactive_connection_lifetime``.
     max_pool_size:
         Maximum pool connections. Only used when ``dsn`` or
         ``pg_provider`` is provided.
@@ -542,6 +601,7 @@ class TaskQ:
         # caller-supplied pool or factory is caller-owned, its timeouts
         # are its choice, the same doctrine the worker applies.
         self._pool_bound_is_ours = pool is None and pool_factory is None
+        settings_dsn = dsn
         if pg_provider is not None:
             if dsn is None:
                 raise ValueError(
@@ -555,16 +615,44 @@ class TaskQ:
             # build_worker_connections uses); pg_provider is sugar that
             # collapses into it, so everything downstream sees one code path.
             from taskq.auth import ReloadSchedule, make_pg_pool_factory
+            from taskq.settings import TaskQSettings
 
+            # One overlay load for every knob this factory needs: the TLS
+            # mode, the statement cache the client pool inherits (the same
+            # resolver the DSN pool below uses, so TASKQ_PG_IS_POOLED zeroes
+            # it on the provider path too) and the lifecycle bounds.
+            overlay = _settings_env_overlay()
+            overlay["TASKQ_PG_DSN"] = dsn
+            overlay_settings = TaskQSettings.load_from_dict(overlay)
+            stmt_kwargs = statement_cache_kwargs(overlay_settings)
             pool_factory = make_pg_pool_factory(
                 dsn,
                 pg_provider,
-                min_size=min_pool_size,
+                init_size=min_pool_size,
                 max_size=max_pool_size,
+                # Provider-backed: 'auto' keeps the maintained floor at 0 so
+                # idle connections keep rotating onto fresh credentials.
+                pool_min_size=resolve_pool_min_size(
+                    overlay_settings.pool_min_size, provider_backed=True
+                ),
+                # Same env channel open() reads: the factory is built here,
+                # before any settings instance exists, and both sides must
+                # agree on the TLS mode.
+                direct_tls=overlay_settings.pg_direct_tls,
                 # Derived from the operator's lock budgets, not the bare
                 # floor: the budgets are env-configured, so the derivation
                 # reads the same values open()'s settings load will see.
-                command_timeout=_client_pool_command_timeout_secs(),
+                command_timeout=_client_pool_command_timeout_secs(overlay_settings),
+                statement_cache_size=stmt_kwargs["statement_cache_size"],
+                max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+                max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
+                lifecycle_kwargs=lambda: pool_lifecycle_kwargs(overlay_settings),
+                init=pool_connection_init(
+                    label="client",
+                    keepalive=overlay_settings.pg_tcp_keepalive,
+                    pooler=overlay_settings.pg_is_pooled,
+                    probe_timeout=overlay_settings.pg_connect_timeout,
+                ),
                 reload_schedule=ReloadSchedule(configured=reload_interval),
             )
             dsn = None
@@ -589,6 +677,9 @@ class TaskQ:
             raise ValueError("TaskQ accepts 'pg_conn_factory' or 'listen_conn', not both")
 
         self._dsn = dsn
+        # The endpoint whose TLS mode settings must validate even after the
+        # provider sugar replaces dsn with its factory.
+        self._settings_dsn = settings_dsn
         self._pool: "asyncpg.Pool | None" = pool  # noqa: UP037  # Why: asyncpg imported under TYPE_CHECKING; quotes required for runtime resolution.
         # Schema resolution keeps one source of truth with the worker and
         # CLI (the ``ui_serve`` idiom): an explicit argument wins, otherwise
@@ -606,6 +697,22 @@ class TaskQ:
         self._schema = schema
         self._min_pool_size = min_pool_size
         self._max_pool_size = max_pool_size
+        # Resolved at open() from the same settings load that sizes the
+        # pool: the LISTEN connection must ride the same TLS mode as the
+        # pool, never a split. False until open(); watch_reclaims runs
+        # only on an opened client.
+        self._pg_direct_tls = False
+        # Resolved at open() with the TLS mode; the LISTEN connection must
+        # carry the same socket policy as the pool.
+        self._pg_tcp_keepalive = True
+        # The LISTEN connection's per-host handshake bound, resolved at open
+        # from the same settings load that sizes the pool.
+        self._pg_connect_timeout = DEFAULT_PG_CONNECT_TIMEOUT
+        # The per-query bound open() resolved for the pool it built, reused
+        # by reload_credentials to bound the rotated pool's capability probe
+        # with the same budget the open applied. None for a caller-owned
+        # pool, whose timeout is its owner's choice.
+        self._pool_command_timeout: float | None = None
         self._redis_url = redis_url
         self._redis_client: "redis_async.Redis | None" = redis_client  # type: ignore[type-arg]  # noqa: UP037  # Why: erasure boundary, redis_async is under TYPE_CHECKING; string annotation avoids runtime import. type-arg: redis-py stubs expose Redis as an unparameterised generic. The caller-supplied client is stored here and forwarded to JobsClient without entering it on the exit stack.
         self._pg_conn_factory = pg_conn_factory
@@ -704,14 +811,34 @@ class TaskQ:
         # validation failure now fails fast, before a pool is opened). The
         # lock-budget overlay folds the operator's TASKQ_*_LOCK_TIMEOUT_MS
         # values, resolved through the same env/.env cascade the worker's
-        # load() reads (see _lock_budget_env_overlay), into the dict load:
+        # load() reads (see _settings_env_overlay), into the dict load:
         # that loader reads only the dict, and the constructor's own
         # arguments stay authoritative (they are written last).
-        load_data: dict[str, str] = _lock_budget_env_overlay()
+        load_data: dict[str, str] = _settings_env_overlay()
         load_data["TASKQ_SCHEMA_NAME"] = self._schema
+        if self._settings_dsn is not None:
+            # The endpoint this client dials, so the load validates the TLS
+            # mode against the DSN that will actually be opened (a bare DSN
+            # with TASKQ_PG_DIRECT_TLS set is refused here, not by a pool
+            # builder deeper in).
+            load_data["TASKQ_PG_DSN"] = self._settings_dsn
         if self._redis_url is not None:
             load_data["TASKQ_REDIS_URL"] = self._redis_url
-        settings = TaskQSettings.load_from_dict(load_data)
+        if self._settings_dsn is None:
+            # A caller-owned pool or pool factory: this process dials no
+            # TaskQ-built connection, so the direct-TLS rule has no endpoint
+            # to judge. See CallerOwnedPoolSettings.
+            from taskq.settings import CallerOwnedPoolSettings
+
+            settings = CallerOwnedPoolSettings.load_from_dict(load_data)
+        else:
+            settings = TaskQSettings.load_from_dict(load_data)
+        # The TLS mode this open resolved from the environment: the pool
+        # below and the LISTEN connection watch_reclaims opens must ride it
+        # identically, never a split negotiation.
+        self._pg_direct_tls = settings.pg_direct_tls
+        self._pg_tcp_keepalive = settings.pg_tcp_keepalive
+        self._pg_connect_timeout = settings.pg_connect_timeout
 
         # The per-query bound the enqueue lock budgets must fit inside,
         # derived before the pool is built: at the shipped defaults it is
@@ -757,18 +884,59 @@ class TaskQ:
                 stmt_kwargs = statement_cache_kwargs(settings)
                 created = await asyncpg.create_pool(
                     dsn=self._dsn,
-                    min_size=self._min_pool_size,
-                    max_size=self._max_pool_size,
                     command_timeout=pool_command_timeout,
                     statement_cache_size=stmt_kwargs["statement_cache_size"],
                     max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+                    max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
+                    init=pool_connection_init(
+                        label="client",
+                        keepalive=settings.pg_tcp_keepalive,
+                        pooler=settings.pg_is_pooled,
+                        probe_timeout=settings.pg_connect_timeout,
+                    ),
                     connection_class=guarded_connection_class(),
+                    **pool_lifecycle_kwargs(settings),
+                    **pool_size_kwargs(
+                        self._min_pool_size,
+                        self._max_pool_size,
+                        min_size=resolve_pool_min_size(
+                            settings.pool_min_size, provider_backed=False
+                        ),
+                    ),
+                    **direct_tls_kwargs(settings.pg_direct_tls, dsn=self._dsn),
                 )
                 assert created is not None  # asyncpg returns None only for record_class paths
                 self._pool = created
 
         pool = self._pool
         assert pool is not None
+        # The PostgreSQL floor, refused before anything is built on the
+        # pool: the client's own statements assume PG 18+ SQL, so an older
+        # server must fail the open as the version problem it is, naming
+        # the upgrade path, not as the first enqueue's syntax error. The
+        # probe costs no round-trip against a direct connection; a pooler
+        # either strips the version metadata (costing the fallback one) or,
+        # when the operator declared one, is asked outright. It is
+        # nevertheless a bounded startup wait, including for a saturated
+        # caller-owned pool.
+        probe_timeout = (
+            pool_command_timeout
+            if pool_command_timeout is not None
+            else _CLIENT_POOL_COMMAND_TIMEOUT_SECS
+        )
+        self._pool_command_timeout = pool_command_timeout
+        try:
+            pg_capabilities = await self._probe_pg_floor(
+                pool,
+                prefer_sql=settings.pg_is_pooled,
+                probe_timeout=probe_timeout,
+                operation="open",
+            )
+        except BaseException:
+            # __aexit__ never runs when __aenter__ fails here. Release an
+            # owned pool now; close() deliberately leaves caller pools alone.
+            await self.close()
+            raise
         deps = _ClientDeps(
             settings=_ClientSettings(
                 schema_name=self._schema,
@@ -789,9 +957,11 @@ class TaskQ:
                 idempotency_lock_timeout_ms=bounded_lock_budget_ms(
                     settings.idempotency_lock_timeout_ms, pool_command_timeout
                 ),
+                pg_is_pooled=settings.pg_is_pooled,
             ),
             worker_pool=pool,
             heartbeat_pool=pool,
+            pg_capabilities=pg_capabilities,
         )
         self._deps = deps
         backend = PostgresBackend(
@@ -888,9 +1058,11 @@ class TaskQ:
         is caller-owned (``pool=``) - TaskQ must never close a pool it does not
         own, so the caller rotates that one itself.
 
-        If the factory fails, the exception propagates and the **current pool
-        is left untouched and serving**: a transient token-endpoint outage
-        must not turn into a client outage.
+        If the factory fails, or the pool it returns stands in front of a
+        server below TaskQ's PostgreSQL floor, the exception propagates and
+        the **current pool is left untouched and serving**: a transient
+        token-endpoint outage, or a failover target the schema migrations
+        cannot run on, must not turn into a client outage.
         """
         if self._client is None or self._deps is None:
             raise RuntimeError("TaskQ is not open, call open() before reload_credentials()")
@@ -919,9 +1091,27 @@ class TaskQ:
                     "behind TaskQ 'pool_factory'."
                 ) from exc
 
+            # The rotated pool may reach a different server (a failover
+            # target, a cluster rolled back a major), so its capabilities
+            # are re-probed before it is published: the client's statements
+            # assume PG 18+ SQL, and the old answer describes the server the
+            # OLD pool reached. A refused replacement is closed here rather
+            # than leaked; the live pool keeps serving.
+            try:
+                capabilities = await self._probe_pg_floor(
+                    new_pool,
+                    prefer_sql=self._deps.settings.pg_is_pooled,
+                    probe_timeout=self._capability_probe_timeout(),
+                    operation="reload_credentials",
+                )
+            except BaseException:
+                await close_pool_bounded(new_pool, "client-reload", CLOSE_TIMEOUT_SECS)
+                raise
+
             self._pool = new_pool
             self._deps.worker_pool = new_pool
             self._deps.heartbeat_pool = new_pool
+            self._deps.pg_capabilities = capabilities
             # Rebuilt rather than mutated: ActorsClient takes its pool at
             # construction and is a cheap, stateless facade over it.
             self._actors_client = ActorsClient(new_pool, schema=self._schema)
@@ -939,6 +1129,47 @@ class TaskQ:
         await self.close()
 
     # ── Internal ───────────────────────────────────────────────────────────
+
+    def _capability_probe_timeout(self) -> float:
+        """The bound one capability probe waits for its checkout.
+
+        The same budget the pool was built with, so a widened operator
+        budget does not leave the probe capped below it; a caller-owned
+        pool states no timeout of its own, and the client's floor applies.
+        """
+        return (
+            self._pool_command_timeout
+            if self._pool_command_timeout is not None
+            else _CLIENT_POOL_COMMAND_TIMEOUT_SECS
+        )
+
+    async def _probe_pg_floor(
+        self,
+        pool: "asyncpg.Pool",
+        *,
+        prefer_sql: bool,
+        probe_timeout: float,
+        operation: str,
+    ) -> PgCapabilities:
+        """Check *pool* out once and refuse a server below TaskQ's floor.
+
+        :param prefer_sql: ask the server for its version instead of reading
+            the startup packet's (see ``probe_pg_capabilities``); set when the
+            operator declared the DSN to sit behind a pooler.
+        :param operation: the failing call's own name for the timeout message,
+            so a rotation timeout is not reported as an open failure.
+        """
+        try:
+            async with asyncio.timeout(probe_timeout):
+                async with _bounded_checkout(pool, "pg-capabilities") as caps_conn:
+                    return require_supported_pg(
+                        await probe_pg_capabilities(caps_conn, prefer_sql=prefer_sql)
+                    )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"TaskQ.{operation}(): PostgreSQL capability probe timed out after "
+                f"{probe_timeout}s; check the server or pooler connection, then retry."
+            ) from exc
 
     def _require_open(self) -> JobsClient:
         if self._client is None:
@@ -1507,6 +1738,9 @@ class TaskQ:
                 after_id=after_id,
                 pg_conn_factory=self._pg_conn_factory,
                 listen_conn=self._listen_conn,
+                direct_tls=self._pg_direct_tls,
+                connect_timeout=self._pg_connect_timeout,
+                keepalive=self._pg_tcp_keepalive,
                 visibility_delay=(
                     self._reclaim_event_visibility_delay
                     if self._reclaim_event_visibility_delay is not None
@@ -1833,6 +2067,9 @@ async def _watch_reclaims_pg(
     after_id: int = 0,
     pg_conn_factory: "ConnFactory | None" = None,
     listen_conn: "asyncpg.Connection | None" = None,
+    direct_tls: bool = False,
+    connect_timeout: float = DEFAULT_PG_CONNECT_TIMEOUT,
+    keepalive: bool = True,
     visibility_delay: timedelta = RECLAIM_EVENT_VISIBILITY_DELAY,
 ) -> AsyncGenerator[EventRow, None]:
     """PG LISTEN/NOTIFY transport for :meth:`TaskQ.watch_reclaims`.
@@ -1850,7 +2087,11 @@ async def _watch_reclaims_pg(
     Connection sources, in priority order:
     * ``listen_conn``, pre-constructed, caller-owned; not closed here.
     * ``pg_conn_factory``, zero-arg async factory; closed in ``finally``.
-    * ``dsn``, ``asyncpg.connect(dsn=...)``; closed in ``finally``.
+    * ``dsn``, ``asyncpg.connect(dsn=...)``; closed in ``finally``. It rides
+      the same ``direct_tls`` mode and TCP-keepalive policy (``keepalive``,
+      ``TASKQ_PG_TCP_KEEPALIVE``) the client's pool does: a LISTEN connection
+      is idle by nature, which is exactly the socket a load balancer or NAT
+      drops silently, ending notifications with no error.
 
     If none of the three is provided, falls back to pure polling via
     :func:`_watch_reclaims_poll` (does not raise, matching
@@ -1937,14 +2178,29 @@ async def _watch_reclaims_pg(
     async def _open_listen_conn() -> asyncpg.Connection:
         if pg_conn_factory is not None:
             return await pg_conn_factory()
-        return await asyncpg.connect(dsn=str(dsn), connection_class=guarded_connection_class())
+        opened = await asyncpg.connect(
+            dsn=str(dsn),
+            timeout=connect_timeout,
+            connection_class=guarded_connection_class(),
+            **direct_tls_kwargs(direct_tls, dsn=dsn),
+        )
+        if keepalive:
+            keepalive_conn(opened, label="listen")
+        return opened
 
     if listen_conn is not None:
         conn = listen_conn
     elif pg_conn_factory is not None:
         conn = await pg_conn_factory()
     else:
-        conn = await asyncpg.connect(dsn=str(dsn), connection_class=guarded_connection_class())
+        conn = await asyncpg.connect(
+            dsn=str(dsn),
+            timeout=connect_timeout,
+            connection_class=guarded_connection_class(),
+            **direct_tls_kwargs(direct_tls, dsn=dsn),
+        )
+        if keepalive:
+            keepalive_conn(conn, label="listen")
     try:
         await conn.add_listener(channel, _on_notify)  # pyright: ignore[reportArgumentType]  # Why: asyncpg stubs over-narrow the callback type, same pattern as _stream_pg
         conn.add_termination_listener(_on_terminate)  # pyright: ignore[reportArgumentType]  # Why: asyncpg stubs over-narrow the callback type, same pattern as add_listener above

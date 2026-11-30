@@ -17,10 +17,10 @@ import asyncio
 import os
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
@@ -35,6 +35,7 @@ from taskq.cli import app
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import plain_cli_output, wait_for
 from taskq.worker.deps import open_worker_deps, reload_credentials
+from tests._pg_capability_stub import pg_capability_checkout, server_version_metadata
 
 runner = CliRunner()
 
@@ -102,6 +103,11 @@ class _FakePool:
         # needs "drained" can await this instead of sleeping a fixed
         # interval that races the drain under load.
         self.closed_event = asyncio.Event()
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub); nothing else acquires these pools.
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         self.closed = True
@@ -431,23 +437,13 @@ def test_migrate_up_uses_credential_provider(monkeypatch: pytest.MonkeyPatch) ->
     async def _connect(**kwargs: Any) -> Any:
         connected.append(kwargs)
         conn = MagicMock()
+        conn.get_server_version = MagicMock(return_value=server_version_metadata())
+        conn.execute = AsyncMock(return_value="OK")
         conn.close = AsyncMock()
         return conn
 
     monkeypatch.setattr(asyncpg, "connect", _connect)
     monkeypatch.setattr("taskq.migrate.apply_pending", AsyncMock(return_value=[]))
-
-    class _NullLock:
-        async def __aenter__(self) -> None:
-            return None
-
-        async def __aexit__(self, *_: object) -> None:
-            return None
-
-    monkeypatch.setattr(
-        "taskq.migrate.migration_advisory_lock",
-        lambda _conn, **_kwargs: _NullLock(),
-    )
 
     result = runner.invoke(
         app, ["migrate", "up", "--pg-credential-provider", f"{_MODULE}:PROVIDER"]
@@ -474,6 +470,7 @@ async def test_ui_serve_uses_credential_provider(
         captured.update(kwargs)
 
     monkeypatch.setattr("taskq.cli._ui_serve", fake_ui_serve)
+    monkeypatch.setenv("TASKQ_PG_CONNECT_TIMEOUT", "3.5")
     result = runner.invoke(app, ["ui", "serve", "--pg-credential-provider", f"{_MODULE}:PROVIDER"])
     assert result.exit_code == 0, f"stderr: {result.stderr}"
 
@@ -483,6 +480,29 @@ async def test_ui_serve_uses_credential_provider(
     assert PROVIDER.pg_calls > 0
     token = await pool.kwargs["password"]()
     assert token == f"pg-token-{PROVIDER.pg_calls}"
+    pool_init = cast("Callable[[Any], Awaitable[None]]", pool.kwargs["init"])
+    assert callable(pool_init), "the provider-backed UI pool must apply TaskQ's keepalive policy"
+    transport = MagicMock()
+    socket_mock = MagicMock()
+    transport.get_extra_info.return_value = socket_mock
+    await pool_init(
+        MagicMock(
+            _transport=transport,
+            # The per-connection PG floor check (any checkout of this pool
+            # asks the server behind the pooler).
+            get_server_version=lambda: MagicMock(major=18, minor=0, micro=6),
+            fetchval=AsyncMock(return_value=180006),
+        )
+    )
+    assert socket_mock.setsockopt.called
+    assert pool.kwargs["timeout"] == 3.5
+    conn_factory = captured.get("conn_factory")
+    assert conn_factory is not None, "ui serve --migrate needs its provider connection factory"
+    migration_conn = await conn_factory()
+    assert migration_conn.kwargs["timeout"] == 3.5, (
+        "the provider-backed migration connection must use the operator's "
+        "TASKQ_PG_CONNECT_TIMEOUT, not asyncpg's/default factory bound"
+    )
     # The provider this process loaded is handed to the lifespan to be
     # released at shutdown.
     assert captured.get("providers") == [PROVIDER]

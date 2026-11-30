@@ -38,6 +38,8 @@ from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
 from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, step
 
+from . import bounded, revision_memo
+
 pytestmark = pytest.mark.integration
 
 MODULE_NAME = "wf_stc_admin_flows"
@@ -313,7 +315,9 @@ async def test_a_genuinely_running_row_reads_the_deadline_reality(
 
         pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=2)
         try:
-            gen = _stream_generator(pool, schema, _uuid.UUID(flow_id), 0)
+            gen = _stream_generator(
+                bounded(pool), schema, _uuid.UUID(flow_id), 0, memo=revision_memo()
+            )
             raw = await asyncio.wait_for(gen.__anext__(), timeout=10.0)
             await gen.aclose()
         finally:
@@ -354,7 +358,7 @@ async def test_sse_frame_carries_the_deadline_label(
 
     pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=2)
     try:
-        gen = _stream_generator(pool, schema, _uuid.UUID(flow_id), 0)
+        gen = _stream_generator(bounded(pool), schema, _uuid.UUID(flow_id), 0, memo=revision_memo())
         raw = await asyncio.wait_for(gen.__anext__(), timeout=10.0)
         await gen.aclose()
     finally:

@@ -229,7 +229,7 @@ def _run_flows_status(
     monkeypatch: pytest.MonkeyPatch,
     conn: _CountingConn,
 ) -> str:
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         return conn
 
     monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)

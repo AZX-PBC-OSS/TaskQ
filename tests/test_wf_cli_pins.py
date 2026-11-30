@@ -136,6 +136,150 @@ def test_surface_walk_one_question_one_command() -> None:
     }, verbs
 
 
+async def test_flows_pool_is_a_taskq_pool_without_a_maintained_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flows commands' pool carries the fork guard and no maintained floor.
+
+    A flows command is short-lived and often the first thing run against a
+    freshly cloned database, so it carries the same ``connection_class`` every
+    other TaskQ pool installs (the guard that turns a forked child's use of an
+    inherited pool socket into a typed refusal) and no maintained floor -
+    ``TASKQ_POOL_MIN_SIZE`` exists to keep a long-lived fleet warm, and a
+    floor here would only delay the close.
+    """
+    import asyncpg
+
+    import taskq.cli as cli_mod
+    from taskq._forkguard import guarded_connection_class
+    from taskq.settings import TaskQSettings
+    from tests._pg_capability_stub import pg_capability_checkout
+
+    captured: dict[str, Any] = {}
+
+    class _FakePool:
+        closed = False
+
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout()
+
+        async def close(self) -> None:
+            self.closed = True
+
+        def terminate(self) -> None:
+            self.closed = True
+
+    pool = _FakePool()
+
+    async def _fake_create_pool(dsn: str, **kwargs: Any) -> _FakePool:
+        captured.update(kwargs)
+        return pool
+
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _fake_create_pool)
+    settings = TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": "taskq"})
+
+    async with cli_mod._flows_pool(settings):  # pyright: ignore[reportPrivateUsage]  # Why: the pool's own kwargs are the unit under test; every flows command goes through this one construction site.
+        pass
+
+    connection_class = captured["connection_class"]
+    assert isinstance(connection_class, type) and issubclass(connection_class, asyncpg.Connection)
+    assert connection_class is guarded_connection_class()
+    assert captured["min_size"] == 0, "a one-shot CLI pool must not maintain a floor"
+    assert pool.closed, "the pool is closed on the way out"
+
+
+async def test_flows_pool_floor_probe_respects_a_split_direct_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pooled declaration must not force SQL probing on a direct role.
+
+    ``WorkerSettings`` is a valid settings subtype for this pool helper. In
+    a split topology the direct role bypasses the pooler, so its capability
+    answer can come from connection metadata; using the raw deployment flag
+    would needlessly put a statement on the direct connection instead.
+    """
+    import taskq.cli as cli_mod
+    from taskq.backend._pg_capabilities import PgCapabilities
+    from taskq.settings import WorkerSettings
+    from tests._pg_capability_stub import pg_capability_checkout
+
+    seen: dict[str, object] = {}
+
+    class _FakePool:
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout()
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_create_pool(dsn: str, **kwargs: Any) -> _FakePool:
+        seen["dsn"] = dsn
+        return _FakePool()
+
+    async def _fake_probe(
+        conn: object,
+        *,
+        version_override: int | None = None,
+        prefer_sql: bool = False,
+    ) -> PgCapabilities:
+        seen["prefer_sql"] = prefer_sql
+        return PgCapabilities.from_server_version_num(180006)
+
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _fake_create_pool)
+    monkeypatch.setattr(cli_mod, "probe_pg_capabilities", _fake_probe)
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_DSN": "postgresql://u:p@pooler/taskq",
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct/taskq",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler/taskq",
+        }
+    )
+
+    async with cli_mod._flows_pool(settings):  # pyright: ignore[reportPrivateUsage]  # Why: the pool's real construction/probe path is under test.
+        pass
+
+    assert seen["dsn"] == "postgresql://u:p@direct/taskq"
+    assert seen["prefer_sql"] is False
+
+
+async def test_flows_pool_refuses_a_below_floor_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A PG 17 server is refused with the named error, not the first syntax
+    error from an engine statement."""
+    import taskq.cli as cli_mod
+    from taskq.exceptions import UnsupportedPostgresVersionError
+    from taskq.settings import TaskQSettings
+    from tests._pg_capability_stub import pg_capability_checkout
+
+    class _FakePool:
+        closed = False
+
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout(170004)
+
+        async def close(self) -> None:
+            self.closed = True
+
+        def terminate(self) -> None:
+            self.closed = True
+
+    pool = _FakePool()
+
+    async def _fake_create_pool(dsn: str, **kwargs: Any) -> _FakePool:
+        return pool
+
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _fake_create_pool)
+    settings = TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": "taskq"})
+
+    with pytest.raises(UnsupportedPostgresVersionError, match="17"):
+        async with cli_mod._flows_pool(settings):  # pyright: ignore[reportPrivateUsage]  # Why: the refusal happens inside the pool's own context manager, before a command body can run.
+            pytest.fail("a below-floor server must not yield a usable pool")
+    assert pool.closed, "the refused pool is closed rather than leaked"
+
+
 async def test_status_of_an_unknown_run_is_the_honest_error(cli_settings: Any) -> None:
     """An unknown run id is 'no run', named + remedied — exit 1, never a
     blank report that reads as a healthy zero."""

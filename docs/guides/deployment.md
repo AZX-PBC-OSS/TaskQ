@@ -44,9 +44,16 @@ The repo carries a production image definition at
 [`Dockerfile`](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/Dockerfile) at
 the repository root; CI builds it on every release tag (build only, no push).
 It is a multi-stage build: a uv builder stage resolves the locked dependency
-set with `uv sync --frozen --no-dev` (dev group excluded, `otel` and `redis`
-extras installed), and a slim runtime stage ships only the resulting venv,
-run as a non-root `taskq` user. The image sets `TASKQ_HEALTH_PORT=8600` and
+set with `uv sync --locked --no-dev --no-install-project` (dev group excluded,
+`otel` and `redis` extras installed), and a slim runtime stage installs the
+project non-editably over that venv with
+`uv sync --locked --no-dev --no-editable`, then ships only the resulting venv,
+run as a non-root `taskq` user. Every release also publishes a CycloneDX bill
+of materials (`uv export --format cyclonedx1.5 --locked --all-extras --no-dev`,
+kept as the `release-sbom` workflow artifact for 90 days and attached to the
+GitHub release), and the release is blocked by a Trivy container scan of the
+image that fails on any fixable CRITICAL or HIGH finding. The image sets
+`TASKQ_HEALTH_PORT=8600` and
 `EXPOSE 8600` so orchestrators without exec probes can route HTTP probes at
 the TCP health listener, and its `HEALTHCHECK` runs `taskq health ready`
 against the in-container Unix socket, the same exec probe the Kubernetes and
@@ -233,7 +240,8 @@ What the deploy does with it:
 - **Flag off (the default):** zero new statements — no probe, no extension query, no DDL. Behavior is identical to plain Postgres.
 - **Flag on:** the conversion runs inside the migration advisory lock, after pending migrations apply, and refuses loudly with `TimescaleDBUnavailableError` when the server cannot honor the feature (no extension offered, no privilege to create it, or the extension installed but absent from `shared_preload_libraries`). It is idempotent converging DDL, re-run on every deploy, not a migration in the checksummed ledger — already-converted tables are skipped, changed retention settings are honored on the next deploy. The detected mode decides what "honored" means: on a `timescale-tsl` server the deploy registers the retention and compression policies; on a `timescale-apache` server (the license set to `apache`, whether by build or by configuration) it converts the hypertables and registers **nothing** — the policies and the columnstore are Timescale-license features the server refuses — and reports the skip in `HypertableReport.policies_skipped` while logging `hypertable-policy-registration-skipped`.
 
-**Mid-life license flips** (both measured on 2.30.1). *Upgrading* `apache` → `timescale` needs nothing special: the schema converted under apache is a plain rowstore hypertable set, and the next `taskq migrate up` under the restored license adopts the full policy set — the schema is not stuck bare. *Downgrading* `timescale` → `apache` is the hazardous direction: the conversion-era policies SURVIVE the downgrade (the license cannot remove them — every policy removal API refuses under apache too) and then fail on every background run, while the row-level sweeps defer the aged end to them — so rows older than the dead policies' horizon strand, silently. The doctor names that state as storage-mode drift with the license-restore remedy, and `taskq migrate disable-hypertables` refuses it loudly rather than swapping tables under a live policy: restore the timescale license (`ALTER SYSTEM SET timescaledb.license = 'timescale'` and reload), re-run `taskq migrate up` to converge, then flip and disable properly.
+**Mid-life license flips** (both directions are the pinned suite's behaviour on
+`timescale/timescaledb:2.32.1-pg18`). *Upgrading* `apache` → `timescale` needs nothing special: the schema converted under apache is a plain rowstore hypertable set, and the next `taskq migrate up` under the restored license adopts the full policy set — the schema is not stuck bare. *Downgrading* `timescale` → `apache` is the hazardous direction: the conversion-era policies SURVIVE the downgrade (the license cannot remove them — every policy removal API refuses under apache too) and then fail on every background run, while the row-level sweeps defer the aged end to them — so rows older than the dead policies' horizon strand, silently. The doctor names that state as storage-mode drift with the license-restore remedy, and `taskq migrate disable-hypertables` refuses it loudly rather than swapping tables under a live policy: restore the timescale license (`ALTER SYSTEM SET timescaledb.license = 'timescale'` and reload), re-run `taskq migrate up` to converge, then flip and disable properly.
 
 **Fresh vs mid-life.** A fresh or young schema converts in seconds. On a populated schema the same deploy rewrites what is already there, and the enabling deploy window has three parts to size (the full worksheet is [ops.md §13, "Planning the enabling deploy"](ops.md#planning-the-enabling-deploy)):
 
@@ -244,7 +252,7 @@ What the deploy does with it:
 Run the enabling deploy in a maintenance window when no worker archives: between a table's primary-key drop and its unique add, a duplicate insert lands unguarded and wedges every later deploy until the duplicates are removed by hand. The window is two adjacent statements — tiny and bounded, but not zero. And note bounded runs convert anyway: `migrate up --phase pre`, `--target`, and `--max-steps` all run the full hypertable work and re-register the policies when the flag is on; do not aim a bounded run at a fleet's schema casually.
 
 !!! tip "Local dev: the Compose service"
-    The suite pins `timescale/timescaledb:2.30.1-pg18` (the newest tagged
+    The suite pins `timescale/timescaledb:2.32.1-pg18` (the newest tagged
     release matching the suite's Postgres 18 image). Swap it in for the
     dev Compose file's `postgres` service — the image preloads the
     extension (`shared_preload_libraries=timescaledb`), and the explicit
@@ -252,7 +260,7 @@ Run the enabling deploy in a maintenance window when no worker archives: between
 
     ```yaml
       postgres:
-        image: timescale/timescaledb:2.30.1-pg18
+        image: timescale/timescaledb:2.32.1-pg18
         container_name: taskq-postgres
         restart: unless-stopped
         environment:
@@ -1102,7 +1110,7 @@ See [workers.md: Queue dispatch modes](workers.md#queue-dispatch-modes).
 | slot pool (conditional) | `max_concurrency + 1` (direct DSN) | `TASKQ_MAX_CONCURRENCY` |
 | `notify_conn` + `leader_conn` | 2 (dedicated) | Fixed |
 
-The slot pool exists only when a LOOP-scope `asyncpg.Connection` is registered and `max_concurrency > 1`, the per-slot transaction pool that carries every per-job transaction (the actor's own writes via its injected slot connection, the terminal write, transactional sub-enqueues). Total per worker ≈ `dispatcher + heartbeat + worker_pool + 2`, plus `max_concurrency + 1` direct connections on the per-slot path. For 10 workers at `max_concurrency=16`: ~10 × 34 = 340 connections, or ~10 × 51 = 510 on the per-slot path (each worker adds 17 direct). On that path `TASKQ_MAX_CONCURRENCY` is boot-blocking: the worker opens `max_concurrency + 1` direct connections at startup and fails to boot if it cannot, and a credential-rotation window peaks at `2 × (max_concurrency + 1)` slot connections per worker (old pool draining + new pool warm, bounded by the reload drain timeout), so plan `max_connections` against that peak whenever rotations can coincide across the fleet (a scheduled `TASKQ_RELOAD_INTERVAL` is exactly that), against the steady state only when rotations are staggered. Ensure Postgres `max_connections` accommodates this plus your application's connections. The full budget formula (idle floors, leader extras, client pods, PgBouncer compression) is in [ops.md: Sizing](ops.md#4-sizing-workers-and-postgres-connections).
+The slot pool exists only when a LOOP-scope `asyncpg.Connection` is registered and `max_concurrency > 1`, the per-slot transaction pool that carries every per-job transaction (the actor's own writes via its injected slot connection, the terminal write, transactional sub-enqueues). The counts above are the pool MAXIMA. The resting floor is separate and maintained: with `TASKQ_POOL_MIN_SIZE=auto` (the default) each pool holds one connection open, so a quiet worker without the conditional slot pool settles at 5 sessions (7 as leader), while the per-slot path settles at 6 sessions (8 as leader), instead of draining to the dedicated connections and paying a connect on the next job; a credential-provider deployment gets a floor of 0 there, because a pinned connection could never rotate onto a fresh credential. Total per worker ≈ `dispatcher + heartbeat + worker_pool + 2`, plus `max_concurrency + 1` direct connections on the per-slot path. For 10 workers at `max_concurrency=16`: ~10 × 34 = 340 connections, or ~10 × 51 = 510 on the per-slot path (each worker adds 17 direct). On that path `TASKQ_MAX_CONCURRENCY` is boot-blocking: the worker opens `max_concurrency + 1` direct connections at startup and fails to boot if it cannot, and a credential-rotation window peaks at `2 × (max_concurrency + 1)` slot connections per worker (old pool draining + new pool warm, bounded by the reload drain timeout), so plan `max_connections` against that peak whenever rotations can coincide across the fleet (a scheduled `TASKQ_RELOAD_INTERVAL` is exactly that), against the steady state only when rotations are staggered. Ensure Postgres `max_connections` accommodates this plus your application's connections. The full budget formula (idle floors, leader extras, client pods, PgBouncer compression) is in [ops.md: Sizing](ops.md#4-sizing-workers-and-postgres-connections).
 
 ---
 

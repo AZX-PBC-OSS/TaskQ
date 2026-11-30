@@ -144,8 +144,10 @@ class _FakePgConn:
         if "kind" in sql:
             # gcra denial follow-up read.
             return {"kind": "gcra", "tat": None, "now_s": 1767225600.0}
-        # The log-style peek's count row.
-        return {"count": 0}
+        if "count(*)" in sql:
+            # The log-style peek's count row.
+            return {"count": 0}
+        raise AssertionError(f"unexpected fetchrow: {sql[:120]}")
 
     def transaction(self) -> "_FakePgConn":
         return self
