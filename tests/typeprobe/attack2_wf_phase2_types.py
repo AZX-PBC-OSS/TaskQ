@@ -134,7 +134,7 @@ def probe_bound_is_an_int() -> None:
     _ = usage
     MAX_FAN_IN_PER_JOIN.join(
         ""
-    )  # MUST_ERROR(reportAttributeAccessIssue, unresolved-attribute): the bound is int, not str — a misuse the checker must name. A bare expression statement: the marked call's own diagnostics are the assertion.
+    )  # MUST_ERROR(reportAttributeAccessIssue, missing-attribute): the bound is int, not str — a misuse the checker must name. A bare expression statement: the marked call's own diagnostics are the assertion.
 
 
 async def probe_reconstruct_conn_door() -> None:

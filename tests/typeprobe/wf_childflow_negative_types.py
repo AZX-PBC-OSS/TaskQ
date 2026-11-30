@@ -38,13 +38,13 @@ async def probe_bare_unwrap_ignores_the_failed_arm(ctx: StepContext, params: Par
     handle = await ctx.spawn_flow("some_child", input=None, result=SubReport)
     outcome = await handle.wait()
     return SubReport(
-        findings=outcome.result.findings  # MUST_ERROR(reportAttributeAccessIssue, unresolved-attribute): the outcome is ChildOk | ChildFailed | ChildCancelled | Expired — the fail-close arms are forced
+        findings=outcome.result.findings  # MUST_ERROR(reportAttributeAccessIssue, missing-union-attribute): the outcome is ChildOk | ChildFailed | ChildCancelled | Expired — the fail-close arms are forced
     )
 
 
 async def probe_match_ignores_the_fail_close_arms(
     ctx: StepContext, params: Params
-) -> SubReport:  # MUST_ERROR(reportReturnType, invalid-return-type): the match below handles only the ChildOk arm — the fail-close arms fall through and the body implicitly returns None against the declared SubReport (the checker reports the fall-through at the signature's return annotation)
+) -> SubReport:  # MUST_ERROR(reportReturnType, invalid-implicit-return): the match below handles only the ChildOk arm — the fail-close arms fall through and the body implicitly returns None against the declared SubReport (the checker reports the fall-through at the signature's return annotation)
     _ = params
     handle = await ctx.spawn_flow("some_child", input=None, result=SubReport)
     outcome = await handle.wait()

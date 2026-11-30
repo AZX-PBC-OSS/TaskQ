@@ -68,13 +68,12 @@ async def test_reservation_invariant(
                 held_slots[idx] = ((job_id, worker_id), clock.now() + _LEASE)
             except ReservationUnavailable:
                 pass
-        elif op_type == "release":
-            if held_slots:
-                release_key = seed % len(held_slots)
-                slot_idx = sorted(held_slots.keys())[release_key]
-                _job_ids, worker_id = held_slots[slot_idx]
-                table.release(bucket_name, slot_idx, worker_id)  # type: ignore[arg-type] # Why: worker_id is UUID from new_uuid(); stored as object in held_slots tuple for generality
-                del held_slots[slot_idx]
+        elif op_type == "release" and held_slots:
+            release_key = seed % len(held_slots)
+            slot_idx = sorted(held_slots.keys())[release_key]
+            _job_ids, worker_id = held_slots[slot_idx]
+            table.release(bucket_name, slot_idx, worker_id)  # type: ignore[arg-type] # Why: worker_id is UUID from new_uuid(); stored as object in held_slots tuple for generality
+            del held_slots[slot_idx]
 
         held_count = _count_held(table, bucket_name)
         assert held_count <= _N_SLOTS, (
