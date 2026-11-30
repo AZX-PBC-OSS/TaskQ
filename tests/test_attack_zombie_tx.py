@@ -361,7 +361,9 @@ async def _zombie_pool(proxy_dsn: str) -> asyncpg.Pool:
     # The connect timeout bounds pool establishment against a starved
     # shared PG; deliberately no command timeout - the pool's whole job is
     # the zombie manufacture, whose swallowed-response hang is the point.
-    return await asyncpg.create_pool(proxy_dsn, min_size=1, max_size=1, timeout=10.0)
+    # min_size=0 avoids asyncpg 0.32's background _maintain_min_size loop
+    # trying to reconnect after the test closes the proxy.
+    return await asyncpg.create_pool(proxy_dsn, min_size=0, max_size=1, timeout=10.0)
 
 
 async def _job_state(dsn: str, schema: str, job_id: JobId) -> asyncpg.Record | None:

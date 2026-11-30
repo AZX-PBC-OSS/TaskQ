@@ -157,10 +157,12 @@ def _patch_disable_cli(monkeypatch: pytest.MonkeyPatch, report: Any) -> AsyncMoc
     monkeypatch.setattr(cli_mod, "TaskQSettings", _OffSettings)
     monkeypatch.setattr(cli_mod, "WorkerSettings", _OffWorkerSettings)
     monkeypatch.setattr(cli_mod, "_open_migrate_conn", AsyncMock(return_value=MagicMock()))
-    migrate_mod = __import__("taskq.migrate", fromlist=["migration_advisory_lock"])
+    migrate_mod = __import__(
+        "taskq.migrate", fromlist=["_migration_advisory_lock_with_capabilities"]
+    )
     monkeypatch.setattr(
         migrate_mod,
-        "migration_advisory_lock",
+        "_migration_advisory_lock_with_capabilities",
         asynccontextmanager(_no_lock),  # pyright: ignore[reportDeprecated]  # Why: the stdlib cm factory is the double's shape
     )
     disable_mock = AsyncMock(return_value=report)

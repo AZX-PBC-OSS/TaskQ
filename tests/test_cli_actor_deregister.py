@@ -7,6 +7,7 @@ real Postgres (integration coverage is in test_actor_deregistration.py).
 
 from typing import Any
 
+import asyncpg
 import pytest
 from typer.testing import CliRunner
 
@@ -27,6 +28,9 @@ def _patch_deregister(
     captured: dict[str, Any] = {}
 
     class _FakeConn:
+        def get_server_version(self) -> asyncpg.types.ServerVersion:
+            return asyncpg.types.ServerVersion(18, 0, 6, "final", 0)
+
         async def close(self) -> None: ...
 
     async def fake_connect(dsn: str, **_kwargs: object) -> Any:

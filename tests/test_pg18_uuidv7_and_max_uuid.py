@@ -53,8 +53,6 @@ from taskq.testing.fixtures import (
     pg_backend_on_throwaway_schema,
 )
 from taskq.testing.pg import create_pending_job, create_running_job, create_worker
-from taskq.web.admin._wf_actions import _RUN_REVISION_SQL
-from taskq.web.admin._wf_rows import fetch_run_view, run_state_json
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._sql_ledger import LEDGER_TERMINAL_BY_ID_SQL
 from taskq.workflows._sweep import prune_wf_edge, sweep_join_rederive
@@ -69,6 +67,21 @@ from tests._wf_fixtures import (
 )
 
 pytestmark = pytest.mark.integration
+
+
+def _run_revision_sql(schema: str) -> str:
+    """Lazy import so non-[fastapi] extras lanes can collect this module."""
+    from taskq.web.admin._wf_actions import _RUN_REVISION_SQL
+
+    return _RUN_REVISION_SQL.format(schema=schema)
+
+
+def _wf_rows() -> tuple[Any, Any]:
+    """Lazy import so non-[fastapi] extras lanes can collect this module."""
+    from taskq.web.admin._wf_rows import fetch_run_view, run_state_json
+
+    return fetch_run_view, run_state_json
+
 
 #: The tables whose ``id`` is a plain ``uuid`` and therefore takes the
 #: server-side default, each with the minimal INSERT that omits the column.
@@ -318,7 +331,7 @@ async def test_run_revision_moves_for_every_family_on_insert_and_in_place_update
     each is asserted on the shipped statement, so a leg that stops reading
     its family's change clock reds here."""
     schema = module_pg_schema.schema_name
-    revision_sql = _RUN_REVISION_SQL.format(schema=schema)
+    revision_sql = _run_revision_sql(schema)
     flow_id = new_uuid()
 
     async def revision() -> str:
@@ -411,7 +424,7 @@ async def test_run_revision_moves_when_the_admin_retries_a_failed_node(
         "WHERE id = $1",
         node_id,
     )
-    revision_sql = _RUN_REVISION_SQL.format(schema=wf_schema)
+    revision_sql = _run_revision_sql(wf_schema)
     before = await wf_conn.fetchval(revision_sql, flow_id)
 
     applied = await retry_workflow_node(
@@ -451,7 +464,8 @@ async def test_run_revision_moves_when_the_sweep_releases_a_join_without_a_statu
         "WHERE id = $1",
         parent,
     )
-    revision_sql = _RUN_REVISION_SQL.format(schema=wf_schema)
+    fetch_run_view, _ = _wf_rows()
+    revision_sql = _run_revision_sql(wf_schema)
     before = await wf_conn.fetchval(revision_sql, flow_id)
     before_view = await fetch_run_view(wf_conn, wf_schema, flow_id)
     assert before_view is not None and before_view.derive() == "blocked"
@@ -489,7 +503,8 @@ async def test_run_revision_moves_when_the_sweep_fences_a_join_on_an_already_dea
         "WHERE id = $1",
         flow_id,
     )
-    revision_sql = _RUN_REVISION_SQL.format(schema=wf_schema)
+    fetch_run_view, _ = _wf_rows()
+    revision_sql = _run_revision_sql(wf_schema)
     before = await wf_conn.fetchval(revision_sql, flow_id)
     before_view = await fetch_run_view(wf_conn, wf_schema, flow_id)
     assert before_view is not None and before_view.derive() == "pending"
@@ -522,7 +537,7 @@ async def test_run_revision_moves_when_an_older_hold_resolution_commits_after_a_
         "VALUES ($1, $2, $3, 'Approval', 1, $4, 'held')"
     )
     await wf_conn.execute(insert_signal, first_hold, flow_id, "first", "first-call")
-    revision_sql = _RUN_REVISION_SQL.format(schema=wf_schema)
+    revision_sql = _run_revision_sql(wf_schema)
 
     async with module_pg_pool.acquire() as resolver:
         tx = resolver.transaction()
@@ -560,7 +575,7 @@ async def test_run_revision_moves_when_an_older_ledger_write_commits_after_a_new
         "VALUES ($1, $2, $3, $4, 1, 'running') RETURNING updated_at"
     )
     claimed_at = await wf_conn.fetchval(insert_ledger, first_ledger, flow_id, new_uuid(), "first")
-    revision_sql = _RUN_REVISION_SQL.format(schema=wf_schema)
+    revision_sql = _run_revision_sql(wf_schema)
 
     async with module_pg_pool.acquire() as writer:
         tx = writer.transaction()
@@ -625,7 +640,8 @@ async def test_run_revision_moves_when_edge_retention_changes_absorbed_status(
         "finished_at = clock_timestamp() - interval '1 day' WHERE id = $1",
         flow_id,
     )
-    revision_sql = _RUN_REVISION_SQL.format(schema=wf_schema)
+    fetch_run_view, run_state_json = _wf_rows()
+    revision_sql = _run_revision_sql(wf_schema)
     before = await wf_conn.fetchval(revision_sql, flow_id)
     before_view = await fetch_run_view(wf_conn, wf_schema, flow_id)
     assert before_view is not None
@@ -689,9 +705,7 @@ async def test_run_revision_jobs_leg_stays_on_the_workflow_flow_index(
     )
     await wf_conn.execute(f'ANALYZE "{wf_schema}".jobs')
 
-    rows = await wf_conn.fetch(
-        f"EXPLAIN (BUFFERS) {_RUN_REVISION_SQL.format(schema=wf_schema)}", flow_id
-    )
+    rows = await wf_conn.fetch(f"EXPLAIN (BUFFERS) {_run_revision_sql(wf_schema)}", flow_id)
     plan = "\n".join(row["QUERY PLAN"] for row in rows)
     assert "jobs_wf_flow_nodes_idx" in plan, plan
     assert "Seq Scan on jobs" not in plan, plan
@@ -870,7 +884,7 @@ async def test_the_run_revision_reads_every_leg_through_an_index_scan(
         await wf_conn.execute(f'ANALYZE "{wf_schema}".{relation}')
 
     rec = await wf_conn.fetchrow(
-        f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {_RUN_REVISION_SQL.format(schema=wf_schema)}",
+        f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {_run_revision_sql(wf_schema)}",
         flow_id,
     )
     assert rec is not None

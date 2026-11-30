@@ -2213,7 +2213,6 @@ async def test_a_claim_admitted_during_rotation_keeps_its_pool_until_it_finishes
     monkeypatch.setattr(worker_deps_mod.ReloadGate, "await_quiet", _wait_and_signal)
     try:
         await _create_run(pool, schema, compiled)
-        await _create_run(pool, schema, compiled)
         captured = _capture_worker_deps(monkeypatch)
         settings = _worker_settings(
             module_pg_schema.pg_dsn, schema, tag="overlap", max_concurrency=2
@@ -2237,6 +2236,11 @@ async def test_a_claim_admitted_during_rotation_keeps_its_pool_until_it_finishes
             boot_dispatcher_pool = captured[0].dispatcher_pool
             _GENERATION[0] = 1
             captured[0].request_reload()
+
+            # Enqueue the second run only after generation 0 is parked and
+            # rotation has been requested so both runs cannot be batch-claimed
+            # together under generation 0.
+            await _create_run(pool, schema, compiled)
 
             # The second claim starts while generation 0 is still draining. At
             # this point it necessarily holds generation 1 and the OLD pool.
