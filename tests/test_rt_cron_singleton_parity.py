@@ -81,11 +81,12 @@ async def seed_active_job(
     *,
     status: str,
     singleton: bool = False,
+    job_id: UUID | None = None,
 ) -> UUID:
     """Insert one ``jobs`` row for *actor* in *status*, optionally flagged
     as a singleton job - exactly the rows the tick's suppression preflight
     and the ``jobs_singleton_uniq`` partial index key on."""
-    job_id = new_uuid()
+    job_id = job_id if job_id is not None else new_uuid()
     await conn.execute(
         f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier; every value is $-bound.
         "(id, actor, queue, payload, max_attempts, retry_kind, status, metadata) "
@@ -830,3 +831,100 @@ class TestSuppressionPreservesStreak:
         assert await count_jobs(clean_pg_conn, schema, _SINGLETON_ACTOR) == 1, (
             f"only the blocker {blocker_id} exists - neither tick enqueued"
         )
+
+
+class TestSingletonBlockerCollation:
+    """Blocker attribution must follow UUIDv7 byte order regardless of DB collation."""
+
+    async def test_singleton_blocker_uses_c_collation_under_icu_numeric_database(
+        self,
+        pg_dsn: str,
+    ) -> None:
+        """In an ICU numeric-collation database (``und-u-kn``), plain
+        ``min(id::text)::uuid`` sorts ``'019a0000-...'`` (19 + 'a') before
+        ``'01910000-...'`` (1910000), picking the newer UUIDv7 as the
+        blocker. ``min(id::text COLLATE "C")::uuid`` must pick the true
+        oldest UUIDv7 regardless of the database default collation."""
+        from urllib.parse import urlsplit, urlunsplit
+
+        from taskq.migrate import apply_pending
+
+        older_id = UUID("01910000-0000-7000-8000-000000000001")
+        newer_id = UUID("019a0000-0000-7000-8000-000000000001")
+        db_name = f"taskq_icu_kn_{new_uuid().hex[:12]}"
+        schema = "taskq"
+
+        parts = urlsplit(pg_dsn)
+        icu_dsn = urlunsplit(parts._replace(path=f"/{db_name}"))
+
+        admin_conn = await asyncpg.connect(pg_dsn)
+        try:
+            await admin_conn.execute(
+                f'CREATE DATABASE "{db_name}" '
+                "TEMPLATE template0 ENCODING 'UTF8' "
+                "LOCALE_PROVIDER icu ICU_LOCALE 'und-u-kn'"
+            )
+            icu_conn = await asyncpg.connect(icu_dsn)
+            try:
+                # Prove the premise on this database: bare min(id::text)::uuid
+                # really picks the newer UUID under und-u-kn.
+                bare_min = await icu_conn.fetchval(
+                    "SELECT min(u::text)::uuid FROM unnest($1::uuid[]) AS u",
+                    [older_id, newer_id],
+                )
+                assert bare_min == newer_id, (
+                    "premise check failed: expected und-u-kn numeric collation "
+                    f"to invert {older_id} vs {newer_id}, got {bare_min}"
+                )
+
+                await apply_pending(icu_conn, schema=schema)
+                # Drop the partial unique index in this throwaway DB so two
+                # active singleton rows coexist (e.g. legacy rows before index
+                # creation or manual repair) and the blocker min() must choose.
+                await icu_conn.execute(f'DROP INDEX "{schema}".jobs_singleton_uniq')
+                await seed_actor_config(icu_conn, schema, _SINGLETON_ACTOR)
+                for jid in (newer_id, older_id):
+                    await seed_active_job(
+                        icu_conn,
+                        schema,
+                        _SINGLETON_ACTOR,
+                        status="running",
+                        singleton=True,
+                        job_id=jid,
+                    )
+
+                settings = cron_settings(schema)
+                due_slot = await server_ten_min_floor(icu_conn)
+                await seed_schedule(
+                    icu_conn,
+                    schema,
+                    actor=_SINGLETON_ACTOR,
+                    name="icu-collation-singleton",
+                    cron_expr=_TEN_MINUTELY,
+                    next_fire_at=due_slot,
+                    identity_key="icu-collation-singleton",
+                )
+
+                with structlog.testing.capture_logs() as captured:
+                    async with icu_conn.transaction():
+                        fired = await tick_cron(
+                            icu_conn,
+                            settings,
+                            make_backend(settings),
+                            schema,
+                            new_uuid(),
+                            actor_policies=_SINGLETON_POLICIES,
+                        )
+
+                assert fired == 0
+                collisions = [e for e in captured if e["event"] == "singleton-collision"]
+                assert len(collisions) == 1
+                assert collisions[0]["blocking_job_id"] == str(older_id), (
+                    f'expected oldest UUIDv7 {older_id} under COLLATE "C", '
+                    f"got {collisions[0]['blocking_job_id']}"
+                )
+            finally:
+                await icu_conn.close()
+        finally:
+            await admin_conn.execute(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
+            await admin_conn.close()
