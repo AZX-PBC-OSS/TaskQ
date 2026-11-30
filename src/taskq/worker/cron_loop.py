@@ -937,14 +937,15 @@ async def _suppress_policy_collisions(
     )
     blocking: dict[str, UUID] = {}
     if singleton_actors:
-        # ``min(id::text)``, Postgres has no ``min(uuid)`` aggregate; the
-        # text form orders identically for the UUIDv7 ids TaskQ mints
-        # (timestamp in the leading bits), so the blocker picked is the
-        # oldest active singleton job, same choice the enqueue path's
-        # ``ORDER BY created_at DESC LIMIT 1`` makes per actor.
+        # ``min(id::text COLLATE "C")``, Postgres has no ``min(uuid)`` aggregate;
+        # forcing the C collation guarantees byte-order comparison identical to
+        # UUIDv7 timestamp order even in databases using an ICU numeric
+        # collation (e.g. ``und-u-kn``, where ``'019a0000'`` sorts before
+        # ``'01910000'`` because 19 < 1910000), so the blocker picked is always
+        # the oldest active singleton job.
         blocker_rows: list[asyncpg.Record] = await conn.fetch(
             f"SELECT actor, count(*)::int AS active_count, "
-            f"min(id::text)::uuid AS blocking_job_id "
+            f'min(id::text COLLATE "C")::uuid AS blocking_job_id '
             f'FROM "{schema}".jobs '
             f"WHERE actor = ANY($1::text[]) "
             f"AND status IN ('pending', 'scheduled', 'running') "
