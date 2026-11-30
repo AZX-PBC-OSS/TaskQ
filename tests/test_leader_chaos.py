@@ -46,7 +46,11 @@ from taskq._ids import new_base62, new_uuid
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import schema_lock_name
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.testing.fixtures import _create_worker, _open_pg_backend, _open_two_pg_workers
 from taskq.testing.settings import shorten_chaos_settings
 from taskq.worker.deps import WorkerDeps, open_worker_deps
@@ -366,12 +370,12 @@ async def _off_loop_container(
         started = await asyncio.to_thread(container.start)
     except BaseException:
         with suppress(Exception):
-            await asyncio.to_thread(container.stop)
+            await asyncio.to_thread(container.stop, force=True, delete_volume=True)
         raise
     try:
         yield started
     finally:
-        await asyncio.to_thread(container.stop)
+        await asyncio.to_thread(container.stop, force=True, delete_volume=True)
 
 
 @pytest.mark.slow
@@ -410,12 +414,14 @@ async def test_tc3_pg_primary_failover() -> None:
     from taskq.settings import WorkerSettings
 
     async with _off_loop_container(
-        PostgresContainer(
-            image="postgres:18-alpine",
-            username="taskq",
-            password="taskq",
-            dbname="taskq",
-        ).with_kwargs(labels=creator_labels())
+        with_ephemeral_data(
+            PostgresContainer(
+                image="postgres:18-alpine",
+                username="taskq",
+                password="taskq",
+                dbname="taskq",
+            ).with_kwargs(labels=creator_labels())
+        )
     ) as own_container:
         # Why: get_connection_url resolves the mapped port via docker HTTP - off-loop.
         own_dsn = (await asyncio.to_thread(own_container.get_connection_url)).replace(
@@ -457,7 +463,7 @@ async def test_tc3_pg_primary_failover() -> None:
             try:
                 # Why: docker-py stop blocks the loop for the whole HTTP round-trip
                 # (measured 2.4-3.8s continuous loop stalls) - off-loop.
-                await asyncio.to_thread(own_container.stop)
+                await asyncio.to_thread(own_container.stop, force=True, delete_volume=True)
                 await asyncio.sleep(5)
 
                 # Stop the leader during the downtime window - after

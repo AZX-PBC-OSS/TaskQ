@@ -43,13 +43,16 @@ from tests._wf_fixtures import (
 def _drop_flow_leg_sql(wf_sql: WorkflowSql, statement: str) -> str:
     """The rejected shape: the fire without the flow-status EXISTS leg —
     the any-two-are-insufficient proof's missing leg. The mutation drops
-    every ``and EXISTS (…)``
-    clause (balanced parens — the leg's body nests a subquery's own)."""
+    every ``and EXISTS (…)`` / ``where EXISTS (…)`` clause (balanced
+    parens — the leg's body nests a subquery's own)."""
     mutated = statement
     legs_dropped = 0
     while True:
-        head = mutated.find("AND EXISTS")
-        if head == -1:
+        for keyword in ("WHERE EXISTS", "AND EXISTS"):
+            head = mutated.find(keyword)
+            if head != -1:
+                break
+        else:
             break
         open_paren = mutated.index("(", head)
         depth = 0
@@ -120,8 +123,7 @@ async def test_pin_5_sweep_fire_refuses_post_cancel(
     twin = await seed_join(wf_conn, wf_schema, flow_id, step_key="twin", deps=1)
     await seed_edge(wf_conn, wf_schema, twin, parent, flow_id)
     unfenced = _drop_flow_leg_sql(wf_sql, wf_sql.sweep_fire)
-    fire_ids = [new_uuid()]
-    winners = await wf_conn.fetch(unfenced, fire_ids, 50)
+    winners = await wf_conn.fetch(unfenced, 50)
     engine_redlog.red(
         "pin2-pin5-unfenced-sweep-fire",
         "sweep fire without the flow-status EXISTS leg",
@@ -526,7 +528,6 @@ async def test_pin_8_misnamed_child_blocked_with_reason(
     assert mutated_summary is not None and mutated_summary["firable"] >= 1, mutated_summary
     winners = await wf_conn.fetch(
         _drop_missing_parent_arm_fire_sql(wf_sql),
-        [new_uuid() for _ in range(mutated_summary["firable"])],
         50,
     )
     engine_redlog.red(
@@ -1102,7 +1103,7 @@ def _gut_flow_leg_predicate_sql(wf_sql: WorkflowSql) -> str:
     gutted = "AND fl.status = status  -- STEALTH: the leg's letter, not its substance"
     mutated = wf_sql.sweep_fire.replace(f"AND fl.status NOT IN {TERMINAL_SQL_SET}", gutted)
     assert mutated != wf_sql.sweep_fire, "the stealth mutation scenario did not arm"
-    assert "AND EXISTS" in mutated, (
+    assert "WHERE EXISTS" in mutated, (
         "the stealth mutation must KEEP the EXISTS clause — the rejected "
         "shape is a gutted predicate behind an intact fence, not a dropped leg"
     )
@@ -1157,7 +1158,7 @@ async def test_pin_23_the_fire_refuses_a_dead_flow_behaviorally_even_stealthily_
     )
 
     # 1. the shipped behavior — the fire's absence, observable in the rows:
-    shipped_winners = await wf_conn.fetch(wf_sql.sweep_fire, [new_uuid()], 50)
+    shipped_winners = await wf_conn.fetch(wf_sql.sweep_fire, 50)
     engine_redlog.red(
         "pin23-shipped-refusal",
         "the shipped fire's flow-status leg vs a dead flow's firable join",
@@ -1184,9 +1185,7 @@ async def test_pin_23_the_fire_refuses_a_dead_flow_behaviorally_even_stealthily_
     #    row now exists where the shipped leg produced none.)
     twin = await seed_join(wf_conn, wf_schema, flow_id, step_key="twin", deps=1)
     await seed_edge(wf_conn, wf_schema, twin, parent, flow_id)
-    stealth_winners = await wf_conn.fetch(
-        _gut_flow_leg_predicate_sql(wf_sql), [new_uuid(), new_uuid()], 50
-    )
+    stealth_winners = await wf_conn.fetch(_gut_flow_leg_predicate_sql(wf_sql), 50)
     flow_fires = await wf_conn.fetchval(
         f'SELECT count(*) FROM "{wf_schema}".wf_join_fire WHERE flow_id = $1', flow_id
     )

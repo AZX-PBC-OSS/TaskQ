@@ -1207,6 +1207,19 @@ def set_slot_pool_occupancy_source(pool: _PoolOccupancySource | None) -> None:
     _slot_pool_occupancy_source = pool
 
 
+def clear_slot_pool_occupancy_source(pool: _PoolOccupancySource) -> None:
+    """Clear the slot-pool gauge's source if it is still *pool*.
+
+    Called at slot-pool teardown. The identity check mirrors
+    :func:`clear_pool_occupancy_source`: a credential reload may already have
+    pointed the gauge at a replacement pool, and closing the superseded one
+    must not unsubscribe the live pool.
+    """
+    global _slot_pool_occupancy_source
+    if _slot_pool_occupancy_source is pool:
+        _slot_pool_occupancy_source = None
+
+
 def _observe_slot_pool_occupancy(options: CallbackOptions) -> Iterable[Observation]:
     pool = _slot_pool_occupancy_source
     if pool is None:
@@ -1233,6 +1246,90 @@ _slot_pool_occupancy_gauge = get_meter().create_observable_gauge(
     unit="1",
     callbacks=[_observe_slot_pool_occupancy],
 )
+
+
+# ── PG pool lifecycle (per role) ─────────────────────────────────────
+#
+# The role pools (dispatcher, heartbeat, worker) had no lifecycle
+# telemetry at all: a pool stuck at its ceiling, or one reconnecting far
+# more often than the workload explains, was invisible until it started
+# failing. Two signals cover it, both labelled by the closed set of role
+# names below (a fixed vocabulary, so cardinality is bounded by the code,
+# not by the fleet).
+
+_pool_occupancy_sources: dict[str, _PoolOccupancySource] = {}
+"""The role pools the occupancy gauge reads, keyed by role."""
+
+
+def set_pool_occupancy_source(role: str, pool: _PoolOccupancySource | None) -> None:
+    """Point the role-pool occupancy gauge at *role*'s live pool (copy-on-write)."""
+    global _pool_occupancy_sources
+    if pool is None:
+        if role in _pool_occupancy_sources:
+            _pool_occupancy_sources = {
+                k: v for k, v in _pool_occupancy_sources.items() if k != role
+            }
+        return
+    _pool_occupancy_sources = {**_pool_occupancy_sources, role: pool}
+
+
+def _pool_in_use(pool: _PoolOccupancySource) -> int | None:
+    """The pool's checked-out connection count, or ``None`` if unreadable."""
+    try:
+        return pool.get_size() - pool.get_idle_size()
+    except Exception:
+        return None
+
+
+def clear_pool_occupancy_source(role: str, pool: _PoolOccupancySource) -> None:
+    """Remove *role*'s occupancy source if it is still *pool* (copy-on-write)."""
+    global _pool_occupancy_sources
+    if _pool_occupancy_sources.get(role) is pool:
+        _pool_occupancy_sources = {k: v for k, v in _pool_occupancy_sources.items() if k != role}
+
+
+def _observe_pool_occupancy(options: CallbackOptions) -> Iterable[Observation]:
+    for role, pool in _pool_occupancy_sources.items():
+        in_use = _pool_in_use(pool)
+        if in_use is None:
+            continue
+        yield Observation(in_use, {"role": role})
+
+
+_pool_occupancy_gauge = get_meter().create_observable_gauge(
+    name="taskq.pool.connections_in_use",
+    description=(
+        "Connections of one TaskQ-built role pool currently checked out. "
+        "Compare against the role's configured pool ceiling for saturation; "
+        "one dimension: role (dispatcher, heartbeat, worker)."
+    ),
+    unit="1",
+    callbacks=[_observe_pool_occupancy],
+)
+
+
+_pool_reconnects = get_meter().create_counter(
+    "taskq.pool.reconnects_total",
+    description=(
+        "Physical connections a TaskQ-built role pool opened after its first "
+        "generation (warm set plus initial growth up to pool ceiling), i.e. "
+        "idle recycling, max_queries cycling, and dropped-backend replacements. "
+        "One dimension: role (dispatcher, heartbeat, worker)."
+    ),
+    unit="1",
+)
+
+
+def record_pool_reconnect(role: str) -> None:
+    """Count one physical connection a role pool opened past its warm-up.
+
+    Called from the pool's per-connection init hook (the only callback
+    asyncpg runs on every new physical connection). Respects
+    ``_otel_enabled``, no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _pool_reconnects.add(1, {"role": role})
 
 
 # ── Worker capacity ──────────────────────────────────────────────────

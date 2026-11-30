@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from taskq.testing._shared_containers import skip_test_without_docker
+from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
 
 #: The collector release this lane is validated against. Pinned by tag: the
 #: file exporter's output shape and the pipeline config schema are what the
@@ -85,7 +85,7 @@ def otel_collector(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Collect
     # this test's own scratch output on this machine.
     os.chmod(out_dir, 0o777)  # noqa: S103  # Why: the container's unprivileged uid needs the write bit; the tree holds this test's own scratch output only.
 
-    container = DockerContainer(COLLECTOR_IMAGE)
+    container = DockerContainer(COLLECTOR_IMAGE).with_kwargs(labels=creator_labels())
     container.with_volume_mapping(str(conf_dir / "otelcol.yaml"), "/conf/otelcol.yaml", mode="ro")
     container.with_volume_mapping(str(out_dir), "/out", mode="rw")
     container.with_exposed_ports(4317)
@@ -96,4 +96,4 @@ def otel_collector(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Collect
         port = int(container.get_exposed_port(4317))
         yield Collector(endpoint=f"http://{host}:{port}", export_file=out_dir / "telemetry.json")
     finally:
-        container.stop(force=True)
+        container.stop(force=True, delete_volume=True)

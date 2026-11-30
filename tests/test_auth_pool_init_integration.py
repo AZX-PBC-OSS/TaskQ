@@ -60,7 +60,7 @@ async def test_init_hook_registers_codec_on_every_physical_connection(pg_dsn: st
     factory = make_pg_pool_factory(
         f"{pg_dsn}?sslmode=disable",
         provider,
-        min_size=1,
+        init_size=1,
         max_size=2,
         max_inactive_connection_lifetime=0.5,
         init=init,

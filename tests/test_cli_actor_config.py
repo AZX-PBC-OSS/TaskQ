@@ -59,7 +59,7 @@ def _patch_db(
     class _FakeConn:
         async def close(self) -> None: ...
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         return _FakeConn()
 
     async def fake_set(conn: Any, actor: str, **kwargs: Any) -> ActorConfigRow | None:
@@ -146,7 +146,7 @@ def _patch_connect_only(monkeypatch: pytest.MonkeyPatch) -> None:
     class _FakeConn:
         async def close(self) -> None: ...
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         return _FakeConn()
 
     monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)
@@ -320,7 +320,7 @@ def _patch_move_db(
 
     conn_holder: dict[str, Any] = {}
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         conn_holder["dsn"] = dsn
         return _MoveConn()
 

@@ -416,6 +416,46 @@ async def test_apply_pending_locked_happy_path_then_noop(pg_dsn: str) -> None:
             await conn.close()
 
 
+async def test_apply_pending_locked_widens_a_preexisting_transaction_timeout(
+    pg_dsn: str,
+) -> None:
+    """A bounded session transaction_timeout must not survive into the apply phase.
+
+    PostgreSQL 18 managed clouds commonly ship a role-level
+    ``transaction_timeout``; it is FATAL (25P04) and would kill a long DDL
+    migration, closing the socket before ``diagnose_apply_failure`` can read
+    anything. The lock boundary therefore widens it to 0 alongside
+    ``statement_timeout``. This pins the widen on a real connection: a
+    pre-existing 150 ms bound is gone (0) once the apply phase starts, and the
+    migrations still run to completion.
+    """
+    schema = f"mig_cov_tt_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+    finally:
+        await conn.close()
+
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute("SET transaction_timeout = '150ms'")
+        applied = await migrate_mod.apply_pending_locked(conn=conn, schema=schema)
+        assert applied, "expected the bundled migration to apply"
+        widened = await conn.fetchval("SELECT current_setting('transaction_timeout')")
+        assert widened == "0", (
+            "the apply phase kept a bounded transaction_timeout: a migration "
+            f"longer than {widened} would die with FATAL 25P04 and leave the "
+            "failure undiagnosable"
+        )
+    finally:
+        await conn.close()
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            await _drop_schema(conn, schema)
+        finally:
+            await conn.close()
+
+
 async def test_apply_pending_locked_wraps_failure_in_system_exit(pg_dsn: str) -> None:
     """An invalid schema name makes apply_pending's internal validation raise
     ValueError; apply_pending_locked must wrap it in SystemExit and still

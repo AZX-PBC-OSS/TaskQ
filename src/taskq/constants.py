@@ -82,6 +82,7 @@ __all__ = [
     "require_schema",
     "resolve_priority_stamp",
     "schema_lock_name",
+    "validate_positive",
     "wake_channel",
     "wf_emit_capacity_channel",
     "worker_channel",
@@ -1044,6 +1045,22 @@ def require_schema(schema: str) -> str:
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema identifier: {schema!r}")
     return schema
+
+
+def validate_positive(name: str, value: int) -> None:
+    """Reject a non-positive integer bound at the typed boundary, pre-SQL.
+
+    The shared guard behind every bounded-batch size and timeout: ``LIMIT 0``
+    is a legal rowless query, a silent drain stall that looks like "nothing to
+    do" to every caller and metric; a negative ``LIMIT`` *parameter* is a
+    server-side data error (SQLSTATE 2201W) that the transient-error
+    classification deliberately excludes, so it burns the unexpected-error
+    budget instead of being caught where it belongs; and a zero timeout
+    disables the bound outright. All three are caller configuration bugs and
+    get a loud ValueError before any SQL runs.
+    """
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1, got {value}")
 
 
 _KEYED_KEY_RE = re.compile(r"\A[A-Za-z0-9_\-:.]+\Z")

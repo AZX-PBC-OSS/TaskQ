@@ -28,6 +28,7 @@ injection for deterministic lease expiry.
 
 import asyncio
 import threading
+from collections.abc import Container, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -68,12 +69,20 @@ logger = structlog.get_logger("taskq.ratelimit.reservation")
 # forever). The reverse direction stays: a static bootstrap ensure over
 # former keyed rows retires the mark (never-sweep again). The conflict
 # arm never touches the holder/lease columns, held state is untouched.
+#
+# The conflict arm's WHERE is what keeps a static bucket from churning: a
+# bucket whose rows are all keyed=false and whose ensure is also static
+# (the common boot path, every worker, every restart) has nothing to
+# converge and no staleness to refresh (static rows are never swept), so the
+# UPDATE is skipped and the table - fillfactor 70, so an update leaves a
+# dead tuple behind - records no dead tuple per boot.
 _ENSURE_SLOTS_SQL_TEMPLATE = """\
 INSERT INTO "{schema}".reservation_slots (bucket_name, slot_index, keyed, last_used_at)
 SELECT $1, generate_series(0, $2 - 1), $3, clock_timestamp()
 ON CONFLICT (bucket_name, slot_index) DO UPDATE SET
     keyed = reservation_slots.keyed AND EXCLUDED.keyed,
-    last_used_at = clock_timestamp()"""
+    last_used_at = clock_timestamp()
+WHERE reservation_slots.keyed OR EXCLUDED.keyed"""
 
 # One statement, one row, both outcomes. The acquire branch is the
 # original CTE untouched except for the last_used_at stamp. The denial
@@ -85,14 +94,17 @@ ON CONFLICT (bucket_name, slot_index) DO UPDATE SET
 #
 # The acquirability predicate below, ``job_id is NULL or
 # lease_expires_at < clock_timestamp()``, is the definition of a free
-# slot, and it has a coupled reader: the dispatch claim's
+# slot, and it has coupled readers: the dispatch claim's
 # reservation-headroom gate (taskq/backend/_dispatch_sql.py's
 # reservation_holdings / reservation_headroom CTEs) clamps an actor's
 # admission to the free count of the buckets its running jobs hold,
 # using this same predicate (on statement_timestamp(), the claim's
-# two-clock doctrine). If this definition ever changes, the gate's copy
-# must change with it or the claim's damper drifts from the acquire's
-# authority.
+# two-clock doctrine); ``sync_slots``' statement deletes the excess rows
+# it admits (``_SYNC_SLOTS_SQL_TEMPLATE``) and its in-memory twin
+# (``_SlotState.is_free``) classifies the same way; and ``peek`` counts
+# free rows with it. If this definition ever changes, those copies must
+# change with it or the claim's damper drifts from the acquire's
+# authority and a shrink's report drifts from the cap it enforces.
 #
 # The hint is computed server-side (``clock_timestamp()``, the same
 # clock the leases are stamped with and the free-slot predicate reads)
@@ -171,18 +183,56 @@ SELECT slot_index FROM "{schema}".reservation_slots
 WHERE bucket_name = $1
 ORDER BY slot_index"""
 
-_SYNC_INSERT_SQL_TEMPLATE = """\
-INSERT INTO "{schema}".reservation_slots (bucket_name, slot_index)
-SELECT $1, unnest($2::int[])
-ON CONFLICT (bucket_name, slot_index) DO NOTHING
-RETURNING slot_index"""
-
-_SYNC_DELETE_SQL_TEMPLATE = """\
-DELETE FROM "{schema}".reservation_slots
-WHERE bucket_name = $1
-  AND slot_index = ANY($2)
-  AND (job_id IS NULL OR lease_expires_at < clock_timestamp())
-RETURNING slot_index"""
+# One statement, one bucket, three row sets: the pre-statement snapshot,
+# the rows actually inserted, and the rows actually deleted. Every arm is
+# lock-free: the insert's PK conflict is resolved by ``ON CONFLICT DO
+# NOTHING``, the delete takes only its own bucket's row locks and
+# re-evaluates its predicate after a concurrent acquire/release committed
+# under it (EPQ), and the snapshot is this statement's MVCC view, so it
+# sees neither this statement's own inserts nor its deletes. ``existing``
+# is what the planner classifies, ``inserted``/``deleted`` are what
+# actually happened, and the excess rows ``deleted`` does not contain are
+# the shrink's report. A concurrent reconcile can make the snapshot and
+# outcome sets overlap; the outcomes still describe this statement's own
+# writes.
+#
+# ``statement_timestamp()``, not ``clock_timestamp()``: the free predicate
+# is evaluated once per candidate row and again on every EPQ re-check, and
+# one instant for the whole statement keeps "free" meaning the same thing
+# in all of them.
+#
+# THE KEYED MARK IS PRESERVED ON EVERY RECREATED ROW ($3 = the reservation's
+# own lifecycle class): a keyed reservation's rows are fleet-reclaimable, and a
+# sync that re-materialised a missing keyed reservation's slots as
+# ``keyed = false`` handed the fleet sweep a bucket it can never reclaim again
+# (the orphan becomes permanent). ``ON CONFLICT DO NOTHING`` leaves an existing
+# row's mark untouched - only the rows this statement actually creates carry
+# the bound class. ``last_used_at`` is stamped on every created row like
+# ``ensure_slots`` does (the column is NOT NULL): the mark, not the stamp, is
+# what makes the bucket reclaimable.
+_SYNC_SLOTS_SQL_TEMPLATE = """\
+WITH snapshot AS (
+    SELECT coalesce(array_agg(slot_index), array[]::int[]) AS existing
+    FROM "{schema}".reservation_slots
+    WHERE bucket_name = $1
+),
+inserted AS (
+    INSERT INTO "{schema}".reservation_slots (bucket_name, slot_index, keyed, last_used_at)
+    SELECT $1, generate_series(0, $2::int - 1), $3::bool, clock_timestamp()
+    ON CONFLICT (bucket_name, slot_index) DO NOTHING
+    RETURNING slot_index
+),
+deleted AS (
+    DELETE FROM "{schema}".reservation_slots
+    WHERE bucket_name = $1
+      AND slot_index >= $2
+      AND (job_id IS NULL OR lease_expires_at < statement_timestamp())
+    RETURNING slot_index
+)
+SELECT snapshot.existing,
+       (SELECT coalesce(array_agg(slot_index), array[]::int[]) FROM inserted) AS inserted,
+       (SELECT coalesce(array_agg(slot_index), array[]::int[]) FROM deleted) AS deleted
+FROM snapshot"""
 
 _RECLAIM_SLICE_DELETE_SQL_TEMPLATE = """\
 DELETE FROM "{schema}".reservation_slots
@@ -193,14 +243,6 @@ RETURNING bucket_name, slot_index"""
 _RECLAIM_SLICE_EXISTING_SQL_TEMPLATE = """\
 SELECT DISTINCT bucket_name FROM "{schema}".reservation_slots
 WHERE bucket_name = ANY($1)"""
-
-_SYNC_HELD_SQL_TEMPLATE = """\
-SELECT slot_index FROM "{schema}".reservation_slots
-WHERE bucket_name = $1
-  AND slot_index = ANY($2)
-  AND job_id IS NOT NULL
-  AND (lease_expires_at >= clock_timestamp() OR lease_expires_at IS NULL)
-ORDER BY slot_index"""
 
 
 class SlotLease(int):
@@ -260,6 +302,87 @@ class SyncResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SlotSyncPlan:
+    """One bucket's slot-reconciliation outcome.
+
+    ``insert`` are the desired indices the bucket is missing, ``delete``
+    the excess rows the caller's knowledge does not keep, and
+    ``skipped_held`` the excess rows it does. All three are ascending, so
+    a backend's report and log are stable.
+    """
+
+    insert: tuple[int, ...]
+    delete: tuple[int, ...]
+    skipped_held: tuple[int, ...]
+
+
+def _excess_indices(existing: Iterable[int], desired_slots: int) -> list[int]:
+    """The slot indices at or above *desired_slots*, ascending.
+
+    The one definition of "excess": both the planner and the PG path's
+    shrink report read it, so a shrink's boundary cannot drift between the two
+    backends.
+    """
+    return sorted(i for i in set(existing) if i >= desired_slots)
+
+
+def plan_slot_sync(
+    existing: Iterable[int],
+    kept: Container[int],
+    desired_slots: int,
+) -> SlotSyncPlan:
+    """The one slot-reconciliation rule: keep, delete, or skip-held.
+
+    *existing* are the slot indices in the bucket snapshot, *kept* the
+    excess indices that survive, and *desired_slots* the registered cap.
+    Indices below the cap are kept as they are, and missing desired
+    indices are inserted without shifting the persistent keys. Indices at
+    or above the cap are excess: a kept one is reported ``skipped_held``,
+    the rest are deleted. A live holder is never preempted, so a shrink
+    below the in-flight count takes effect as holders drain.
+
+    Expiry is what makes a leaked slot deletable: an expired lease is
+    abandonment (the acquire statement hands that row to the next job), so
+    a dead worker's rows cannot defeat a shrink indefinitely while still
+    being admitted.
+
+    ``kept`` is what the CALLER knows about survival, which is all that
+    differs between the two backends: the in-memory table names the excess
+    rows a live lease holds, while the PG statement applies the delete
+    itself in one round trip and then names the excess rows its delete did
+    not remove (:func:`skipped_held_after_delete`). Everything else - the
+    excess boundary, what counts as excess at all, and the report the caller
+    gets - is this function's, so the two backends cannot drift apart on
+    which rows a shrink leaves alone.
+    """
+    indices = set(existing)
+    excess = _excess_indices(indices, desired_slots)
+    return SlotSyncPlan(
+        insert=tuple(i for i in range(desired_slots) if i not in indices),
+        delete=tuple(i for i in excess if i not in kept),
+        skipped_held=tuple(i for i in excess if i in kept),
+    )
+
+
+def skipped_held_after_delete(
+    existing: Iterable[int],
+    deleted: Iterable[int],
+    desired_slots: int,
+) -> tuple[int, ...]:
+    """The excess rows a delete left in place (the PG path's shrink report).
+
+    The PG statement applies the delete itself and returns what it removed, so
+    the rows it did *not* remove are the ones still holding capacity back: a
+    row a concurrent acquire won under the statement (EPQ re-checked and
+    skipped) and, transiently, one a concurrent reconcile already deleted.
+    Reading the report this way needs none of the planner's insert list - the
+    statement has already done the insert.
+    """
+    removed = set(deleted)
+    return tuple(i for i in _excess_indices(existing, desired_slots) if i not in removed)
+
+
+@dataclass(frozen=True, slots=True)
 class _SlotState:
     """Single slot row in the in-memory table.
 
@@ -276,6 +399,19 @@ class _SlotState:
     acquired_at: datetime | None = None
     lease_expires_at: datetime | None = None
     keyed: bool = False
+
+    def is_free(self, now: datetime) -> bool:
+        """Whether the acquire statement's free predicate admits this row.
+
+        The one in-memory definition of "free": no holder, or a lease that
+        has expired (expiry is abandonment, the acquire CTE hands the same
+        row to the next job). ``acquire``, ``peek_slots`` and
+        ``sync_slots`` all read it, so the three cannot disagree about
+        which rows the bucket can still admit work from.
+        """
+        if self.job_id is None:
+            return True
+        return self.lease_expires_at is not None and self.lease_expires_at < now
 
 
 class _InMemorySlotTable:
@@ -321,9 +457,7 @@ class _InMemorySlotTable:
 
             for i in sorted(bucket):
                 slot = bucket[i]
-                free = slot.job_id is None
-                expired = slot.lease_expires_at is not None and slot.lease_expires_at < now
-                if free or expired:
+                if slot.is_free(now):
                     bucket[i] = _SlotState(
                         job_id=job_id,
                         worker_id=worker_id,
@@ -429,8 +563,7 @@ class _InMemorySlotTable:
             free = 0
             held = 0
             for slot in bucket.values():
-                expired = slot.lease_expires_at is not None and slot.lease_expires_at < now
-                if slot.job_id is None or expired:
+                if slot.is_free(now):
                     free += 1
                 else:
                     held += 1
@@ -440,53 +573,37 @@ class _InMemorySlotTable:
         self,
         bucket_name: str,
         desired_slots: int,
+        *,
+        keyed: bool,
     ) -> SyncResult:
         """In-memory equivalent of the PG ``sync_slots`` function.
 
-         Computes diff between *desired_slots* and the current bucket state:
-         inserts missing slots (fills gaps from prior held-slot-preserving
-         shrinks), deletes excess free slots, and reports held slots that
-         cannot be deleted. Slot indices are persistent keys and never shift
-        , matching the PG model.
-
-         "Free" uses the same definition as ``acquire``: a slot with an
-         EXPIRED lease is acquirable, hence deletable, only slots with a
-         live (unexpired) lease are skipped. Skipping expired-lease slots
-         would let a dead worker's leaked slots defeat a shrink indefinitely
-         (they stay acquirable, so the old larger cap keeps being honored).
+        Same plan as the PG statement (:func:`plan_slot_sync`): insert the
+        desired indices the bucket is missing (filling gaps from prior
+        held-slot-preserving shrinks), delete excess free slots, and report
+        the excess rows a live lease holds. Slot indices are persistent
+        keys and never shift, matching the PG model. *keyed* is the bucket's
+        lifecycle class, stamped on every slot this call creates and on no
+        existing one — the PG statement's ``$3`` / ``ON CONFLICT DO
+        NOTHING`` contract, so a recreated keyed row stays fleet-reclaimable.
         """
         now = self._clock.now()
-        inserted: list[tuple[str, int]] = []
-        deleted: list[tuple[str, int]] = []
-        skipped_held: list[tuple[str, int]] = []
-
         with self._lock:
-            bucket = self._buckets.get(bucket_name)
-            if bucket is None:
-                bucket = {}
-                self._buckets[bucket_name] = bucket
-
-            for i in range(desired_slots):
-                if i not in bucket:
-                    bucket[i] = _SlotState()
-                    inserted.append((bucket_name, i))
-
-            for i in sorted(bucket):
-                if i < desired_slots:
-                    continue
-                slot = bucket.get(i)
-                if slot is not None and slot.job_id is not None:
-                    expired = slot.lease_expires_at is not None and slot.lease_expires_at < now
-                    if not expired:
-                        skipped_held.append((bucket_name, i))
-                        continue
+            bucket = self._buckets.setdefault(bucket_name, {})
+            plan = plan_slot_sync(
+                bucket.keys(),
+                {i for i, slot in bucket.items() if not slot.is_free(now)},
+                desired_slots,
+            )
+            for i in plan.insert:
+                bucket[i] = _SlotState(keyed=keyed)
+            for i in plan.delete:
                 del bucket[i]
-                deleted.append((bucket_name, i))
 
         return SyncResult(
-            inserted=inserted,
-            deleted=deleted,
-            skipped_held=skipped_held,
+            inserted=[(bucket_name, i) for i in plan.insert],
+            deleted=[(bucket_name, i) for i in plan.delete],
+            skipped_held=[(bucket_name, i) for i in plan.skipped_held],
         )
 
 
@@ -680,7 +797,7 @@ class ConcurrencyReservation:
         fleet-reclaimable mark and a fresh ``last_used_at``; the conflict
         arm (rows already present, re-materialisation over survivors,
         or another process's earlier materialisation) refreshes
-        ``last_used_at`` on every conflicting row and converges the
+        ``last_used_at`` whenever either side is keyed and converges the
         ``keyed`` mark toward immortality without ever touching the
         holder/lease columns (held state is untouched):
 
@@ -697,6 +814,11 @@ class ConcurrencyReservation:
           startup ensure) retires keyed rows to ``keyed=false`` ,
           never-sweep again, the immortality direction a live static
           declaration owns.
+
+        The conflict arm's ``WHERE reservation_slots.keyed OR
+        EXCLUDED.keyed`` skips the write entirely when a static ensure meets
+        static rows: nothing would change, and the skipped UPDATE leaves no
+        dead tuple behind on a table every worker boot hits.
         """
         async with pool.acquire(timeout=timeout) as conn:
             await conn.execute(self._ensure_sql, self._name, self._slots, self._keyed)
@@ -930,13 +1052,13 @@ async def sync_slots(
     held-slot-preserving shrinks), delete excess free slots, and report
     held slots that could not be deleted.
 
-    *timeout* bounds the WHOLE pass, one connection acquire plus a
-    transaction of statements per reservation, so a call costs
-    O(reservations) round trips and a wedged store must not park the
-    caller past the bound. Raises :class:`TimeoutError` when it fires
-    (a reservation whose transaction already committed stays synced;
-    the pass is safe to re-run). ``None`` (the default) keeps the
-    unbounded shape for callers that manage their own deadline.
+    *timeout* bounds the WHOLE pass, one connection checkout and ONE
+    statement per reservation, so a call costs O(reservations) round trips
+    and a wedged store must not park the caller past the bound. Raises
+    :class:`TimeoutError` when it fires (a reservation whose statement
+    already committed stays synced; the pass is safe to re-run). ``None``
+    (the default) keeps the unbounded shape for callers that manage their
+    own deadline.
 
     "Free" / "held" use the same definition as the acquire CTE: a slot row
     with an EXPIRED lease is acquirable, hence deletable; only rows with a
@@ -953,68 +1075,59 @@ async def sync_slots(
     row). A row acquired concurrently with the delete is protected by its
     row lock: the delete blocks, then re-evaluates its predicate against
     the post-acquire row (``job_id`` now set, lease in the future) and
-    skips it.
+    skips it, reported as ``skipped_held`` rather than silently dropped.
+
+    ``skipped_held`` therefore names the excess rows THIS call left in
+    place, which is the statement's own outcome: a row an acquire won
+    under the delete, and also - transiently, until the next sync reports
+    the clean table - one a concurrent reconcile of the same bucket had
+    already removed. The report never hides a row that is genuinely
+    holding capacity back, which is the direction an operator acts on.
     """
     _validate_schema(schema)
+    sync_sql = _SYNC_SLOTS_SQL_TEMPLATE.format(schema=schema)
 
     async def _sync_all() -> SyncResult:
+        if not reservations:
+            # Bootstrap calls this unconditionally, including workers with no
+            # reservations. Zero buckets means zero database work (and no new
+            # startup dependency on a pool checkout), exactly as the per-bucket
+            # loop provided before the shared-checkout optimization.
+            return SyncResult(inserted=[], deleted=[], skipped_held=[])
         all_inserted: list[tuple[str, int]] = []
         all_deleted: list[tuple[str, int]] = []
         all_skipped: list[tuple[str, int]] = []
 
-        for res in reservations:
-            n_inserted = 0
-            n_deleted = 0
-            n_skipped = 0
+        # One checkout for the whole pass. Each statement is its own implicit
+        # transaction, so holding the connection across the loop costs nothing
+        # and saves the pool's per-acquire reset round trip on every
+        # reservation but the first.
+        async with pool.acquire() as conn:
+            for res in reservations:
+                # Exactly one row: the snapshot CTE is an ungrouped aggregate.
+                (row,) = await conn.fetch(sync_sql, res.name, res.slots, res.keyed)
 
-            async with pool.acquire() as conn, conn.transaction():
-                existing_sql = _SYNC_EXISTING_SQL_TEMPLATE.format(schema=schema)
-                existing_rows = await conn.fetch(existing_sql, res.name)
-                existing_indices: set[int] = {row["slot_index"] for row in existing_rows}
+                existing = [int(i) for i in row["existing"]]
+                inserted = sorted(int(i) for i in row["inserted"])
+                deleted = sorted(int(i) for i in row["deleted"])
+                # The statement applied the delete, so what survived it is the
+                # shrink's report: the excess rows this call left in place. The
+                # insert list is the statement's own outcome too, so the PG path
+                # needs none of the planner's tuple (only its excess boundary,
+                # via skipped_held_after_delete).
+                skipped = list(skipped_held_after_delete(existing, deleted, res.slots))
 
-                desired_set = set(range(res.slots))
-                missing_indices = sorted(desired_set - existing_indices)
-                excess_indices = sorted(existing_indices - desired_set)
+                all_inserted.extend((res.name, i) for i in inserted)
+                all_deleted.extend((res.name, i) for i in deleted)
+                all_skipped.extend((res.name, i) for i in skipped)
 
-                if missing_indices:
-                    insert_sql = _SYNC_INSERT_SQL_TEMPLATE.format(schema=schema)
-                    rows = await conn.fetch(
-                        insert_sql,
-                        res.name,
-                        missing_indices,
-                    )
-                    for row in rows:
-                        all_inserted.append((res.name, row["slot_index"]))
-                    n_inserted = len(rows)
-
-                if excess_indices:
-                    held_sql = _SYNC_HELD_SQL_TEMPLATE.format(schema=schema)
-                    held_rows = await conn.fetch(
-                        held_sql,
-                        res.name,
-                        excess_indices,
-                    )
-                    for row in held_rows:
-                        all_skipped.append((res.name, row["slot_index"]))
-                    n_skipped = len(held_rows)
-
-                    delete_sql = _SYNC_DELETE_SQL_TEMPLATE.format(schema=schema)
-                    deleted_rows = await conn.fetch(
-                        delete_sql,
-                        res.name,
-                        excess_indices,
-                    )
-                    for row in deleted_rows:
-                        all_deleted.append((res.name, row["slot_index"]))
-                    n_deleted = len(deleted_rows)
-
-            logger.debug(
-                "reservation-sync-slots",
-                bucket_name=res.name,
-                inserted=n_inserted,
-                deleted=n_deleted,
-                skipped=n_skipped,
-            )
+                logger.debug(
+                    "reservation-sync-slots",
+                    bucket_name=res.name,
+                    inserted=len(inserted),
+                    deleted=len(deleted),
+                    skipped=len(skipped),
+                )
 
         return SyncResult(
             inserted=all_inserted,

@@ -132,20 +132,18 @@ WHERE id = $1
 TERMINAL_MARK_SQL = (
     """\
 -- THE RESERVATION CAPTURE (§2.4): the winning row's OLD reservation fact is
--- captured in its own CTE before the terminal UPDATE removes the key — the
+-- captured by the terminal UPDATE's own RETURNING, from the row version the
+-- write's row lock actually handed it (PG 18 ``RETURNING OLD``) — the
 -- VALIDATED old width (the shared validated_reservation_width scalar: NULL
 -- when absent, fail-closed on a malformed key), never a raw unvalidated
--- blob — and the diagnostics count only captured winners, never an
+-- blob. ``OLD`` is post-EPQ by definition: a metadata write that commits
+-- while this statement waits for the row lock is the version reported, and
+-- the capture must read it because the write below strips the key from the
+-- NEW row. An unlocked pre-read CTE could only report the statement's
+-- snapshot, so a concurrent reservation rewrite would be charged at its
+-- stale width. The diagnostics count only captured winners, never an
 -- already-converted row and never a Python pre-read.
-WITH target AS (
-    SELECT j.id,
-           (j.metadata ? 'wf_emit_reservation') AS had_reservation,
-           """
-    + _wf_emit_validated_reservation_width("j")
-    + """ AS old_reservation
-    FROM {schema}.jobs j
-    WHERE j.id = $1
-), upd AS (
+WITH upd AS (
     UPDATE {schema}.jobs
     SET status = $2::"{schema}".job_status,
         finished_at = clock_timestamp(),
@@ -191,7 +189,10 @@ WITH target AS (
       AND locked_by_worker = $8
       AND attempt = $9
       AND claim_epoch = $10
-    RETURNING id, status, attempt, started_at, scheduled_at, payload, trace_id
+    RETURNING id, status, attempt, started_at, scheduled_at, payload, trace_id,
+              """
+    + _wf_emit_validated_reservation_width("OLD")
+    + """ AS old_reservation
 ),
 -- THE ATTEMPT LEDGER'S TERMINAL ROW (the deploy matrix's audit fix):
 -- the workflow node's terminal write records the attempt row the SAME
@@ -241,9 +242,8 @@ evt AS (
                                                 'worker_id', $8::text,
                                                 'error_class', $5::text,
                                                 'released_emit_reservation_width',
-                                                t.old_reservation))
+                                                upd.old_reservation))
     FROM upd
-    JOIN target t ON t.id = upd.id
 )
 SELECT upd.id, upd.status, upd.attempt, upd.payload, upd.trace_id
 FROM upd
@@ -550,12 +550,26 @@ FOR UPDATE
 #: The stamp at create/adoption: ``bound`` is immutable from the run's
 #: compiled declaration. A conflicting existing bound is corruption and is
 #: refused by the caller's read-back check.
-WF_EMIT_INTENT_STAMP_SQL = """\
+#:
+#: The stamp returns the stored bound itself, so a fresh stamp needs no
+#: read-back. On PostgreSQL 19 the conflicting arm does too: an unlocked
+#: ``DO SELECT`` returns the existing row in the same round trip without a heap
+#: write, while the PostgreSQL 18 render's ``DO NOTHING`` returns nothing and
+#: the caller falls back to :data:`WF_EMIT_INTENT_BOUND_SQL`.
+_WF_EMIT_INTENT_STAMP_VALUES = """\
 INSERT INTO {schema}.wf_emit_capacity (flow_id, bound, wake_generation, handled_generation)
 VALUES ($1, $2, 0, 0)
-ON CONFLICT (flow_id) DO NOTHING
-RETURNING flow_id
 """
+
+WF_EMIT_INTENT_STAMP_SQL = (
+    _WF_EMIT_INTENT_STAMP_VALUES + "ON CONFLICT (flow_id) DO NOTHING RETURNING bound\n"
+)
+
+#: The PostgreSQL 19 render (see :data:`WF_EMIT_INTENT_STAMP_SQL`).
+WF_EMIT_INTENT_STAMP_DO_SELECT_SQL = (
+    _WF_EMIT_INTENT_STAMP_VALUES + "ON CONFLICT (flow_id) DO SELECT "
+    "RETURNING (OLD.flow_id IS NOT NULL) AS existed, NEW.bound AS bound\n"
+)
 
 #: The adopted record's bound read-back (the missing/mismatched fail-closed
 #: check before feature use).
@@ -726,7 +740,13 @@ WF_NOT_DRAINING_FENCE_SQL = (
     "                              'terminal_root_after_child_failure_exhaustion')\n"
     "    FROM fenced\n"
     ")\n"
-    "SELECT (SELECT count(*) FROM fenced)::int AS fenced_count\n"
+    "SELECT (SELECT count(*) FROM fenced)::int AS fenced_count,\n"
+    # The won ids for the POST-WIN FENCE (the caller's next statement, the
+    # same law as the cancel/cascade seats): a claim committed while this
+    # statement waited for a park row's lock is invisible to its own
+    # `ledger` CTE, so the fence of the current claim is decided by
+    # `fence_current_claim_sql` after this write, never here.
+    "       (SELECT coalesce(array_agg(id), '{}'::uuid[]) FROM fenced) AS fenced_ids\n"
 )
 
 EMIT_ADMISSION_LOCK_SQL = """\
@@ -1013,17 +1033,25 @@ blocked AS (
     RETURNING j.id
 ),
 peer_targets AS (
-    -- THE PRE-UPDATE CAPTURE (the same law the cancel templates obey):
-    -- the winner's actual pre-update status and its validated old
-    -- page-width reservation, locked (FOR UPDATE) — the event's
-    -- from_state is the row's own prior state, never a post-update read.
-    -- The winner set is the joins' OTHER parents (EXISTS — a peer
-    -- parented to two blocked joins appears exactly once, never
-    -- duplicated into a second event), not join-wait themselves.
-    SELECT p.id,
-           p.status::text AS from_state,
-           {wf_emit_validated_reservation_width}
-    FROM {schema}.jobs p
+    -- THE PRE-UPDATE CAPTURE (the same law the cancel templates obey): the
+    -- UPDATE's own row lock is the race control, and its RETURNING reads the
+    -- version that lock handed it — OLD for the winner's actual pre-update
+    -- status and its validated old page-width reservation (so a wake that
+    -- commits while this statement waits is what the event reports), the
+    -- row's own NEW columns for the claim identity. The winner set is the
+    -- joins' OTHER parents (EXISTS — a peer parented to two blocked joins
+    -- appears exactly once, never duplicated into a second event), not
+    -- join-wait themselves. A `FOR UPDATE` pre-read would pay a second lock
+    -- acquisition and a second round of EPQ for the same rows.
+    UPDATE {schema}.jobs p
+    SET status = 'cancelled',
+        finished_at = clock_timestamp(),
+        error_class = $3::text,
+        -- THE TERMINAL REMOVES THE RESERVATION KEY (§2.4): the peer
+        -- cancel's terminal removes any held page-width reservation in
+        -- the same winning statement (the cancel-origin marker still
+        -- rides the same metadata write).
+        metadata = (p.metadata - 'wf_emit_reservation') || $4::jsonb
     WHERE p.id <> $1::uuid
       AND p.status IN ('pending', 'scheduled', 'running')
       AND NOT (p.deps_pending > 0
@@ -1034,21 +1062,20 @@ peer_targets AS (
           WHERE sib.parent_id = p.id
             AND sib.child_id IN (SELECT child_id FROM edges)
       )
-    FOR UPDATE
-),
-peers AS (
-    UPDATE {schema}.jobs p
-    SET status = 'cancelled',
-        finished_at = clock_timestamp(),
-        error_class = $3::text,
-        -- THE TERMINAL REMOVES THE RESERVATION KEY (§2.4): the peer
-        -- cancel's terminal removes any held page-width reservation in
-        -- the same winning statement (the cancel-origin marker still
-        -- rides the same metadata write).
-        metadata = (p.metadata - 'wf_emit_reservation') || $4::jsonb
-    FROM peer_targets pt
-    WHERE p.id = pt.id
-    RETURNING p.id, pt.from_state, pt.released_emit_reservation_width
+    RETURNING p.id, OLD.status::text AS from_state,
+              -- THE CLAIM IDENTITY comes from the row version this write
+              -- actually locked (post-EPQ), never from a re-read of the
+              -- statement's snapshot: a claim that commits while this
+              -- statement waits for the peer's row lock must move the
+              -- association to the NEW epoch's ledger row, and a snapshot
+              -- re-read would fence the old epoch's history. The claim
+              -- row itself is read by the POST-WIN FENCE statement below
+              -- (`fence_current_claim_sql`), whose snapshot follows this
+              -- write — a claim committed mid-wait is invisible to THIS
+              -- statement's ledger read, so the fence cannot be decided
+              -- here.
+              p.claim_epoch, p.step_key, p.map_index,
+              {wf_emit_validated_reservation_width} AS released_emit_reservation_width
 ),
 current_claim AS (
     -- THE ONE SHARED ASSOCIATION CORE (`_sql_claim.current_claim_join`):
@@ -1068,8 +1095,7 @@ current_claim AS (
     -- is a NON-NARROWING recorded fact.
     SELECT f.id AS job_id, l.id AS ledger_id, l.updated_at AS claimed_at,
            l.attempt AS claim_attempt
-    FROM peers AS f
-    JOIN {schema}.jobs AS j ON j.id = f.id
+    FROM peer_targets AS f
     JOIN {schema}.wf_step_ledger AS l
       ON {current_claim_join}
 ),
@@ -1105,17 +1131,19 @@ fenced_ledger AS (
                'claim_attempt', c.claim_attempt,
                'released_emit_reservation_width', f.released_emit_reservation_width
            ))
-    FROM peers AS f
+    FROM peer_targets AS f
     LEFT JOIN current_claim AS c ON c.job_id = f.id
 )
 SELECT (SELECT count(*) FROM blocked) AS blocked,
-       (SELECT count(*) FROM peers) AS peers_cancelled
+       (SELECT count(*) FROM peer_targets) AS peers_cancelled,
+       -- THE WON PEER IDS for the post-win fence (`fence_current_claim_sql`,
+       -- the engine's next statement): every peer this statement actually
+       -- terminalised, so the fence keys on exactly these rows.
+       (SELECT coalesce(array_agg(f.id), '{}'::uuid[]) FROM peer_targets AS f)
+           AS cancelled_ids
 """.replace(
-    "{current_claim_join}", current_claim_join("j", "l", ("running", "awaited", "crashed"))
-).replace(
-    "{wf_emit_validated_reservation_width}",
-    validated_reservation_width("p") + " AS released_emit_reservation_width",
-)
+    "{current_claim_join}", current_claim_join("f", "l", ("running", "awaited", "crashed"))
+).replace("{wf_emit_validated_reservation_width}", validated_reservation_width("OLD"))
 
 #: THE ROOT'S OWN GATED FAILURE (N1): its own statement — its own fresh
 #: snapshot, taken after the root lock's grant — so the unresolved-live

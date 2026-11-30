@@ -133,6 +133,7 @@ def _make_deps(
     is_leader: bool = False,
     heartbeat_interval: float = 0.5,
     sweep_interval: float | None = None,
+    pg_is_pooled: bool = False,
 ) -> WorkerDeps:
     overrides: dict[str, str] = {
         "HEARTBEAT_INTERVAL": str(heartbeat_interval),
@@ -149,6 +150,8 @@ def _make_deps(
     }
     if sweep_interval is not None:
         overrides["SWEEP_INTERVAL"] = str(sweep_interval)
+    if pg_is_pooled:
+        overrides["PG_IS_POOLED"] = "true"
     settings = _worker_settings(**overrides)
     deps = WorkerDeps(
         settings=settings,
@@ -194,6 +197,59 @@ async def _stop_loop(
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await task
+
+
+async def test_emit_marker_sweep_declares_the_dispatchers_pooler_topology(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The maintenance stamp gets the same stale-render protection as runners.
+
+    ``sweep_emit_markers`` adopts capacity inside per-flow transactions on the
+    dispatcher pool. On a declared pooler its WorkflowSql must verify a PG 19
+    metadata claim before writing; the direct default would re-open the 42601
+    caller-transaction defect outside FlowRunner.
+    """
+    from dataclasses import replace
+
+    from taskq.workflows import _emit
+
+    real_spec = _leader_sweeps._SweepSpec  # pyright: ignore[reportPrivateUsage]  # Why: isolate the production table's marker entry without running unrelated sweeps.
+
+    def _marker_only_spec(*args: object, **kwargs: object) -> object:
+        spec = real_spec(*args, **kwargs)  # pyright: ignore[reportCallIssue]  # Why: forwards the production dataclass's own signature unchanged.
+        if spec.name != "wf_emit_marker_sweep":  # pyright: ignore[reportAttributeAccessIssue]  # Why: real_spec constructs the production SweepSpec.
+            return replace(spec, gated_on=("_not_the_marker_sweep",))
+        return spec
+
+    monkeypatch.setattr(_leader_sweeps, "_SweepSpec", _marker_only_spec)
+    called = asyncio.Event()
+    seen: list[bool] = []
+
+    async def _capture(pool: object, wsql: object) -> int:
+        seen.append(wsql.prefer_sql)  # pyright: ignore[reportAttributeAccessIssue]  # Why: the production call supplies WorkflowSql.
+        called.set()
+        return 0
+
+    monkeypatch.setattr(_emit, "sweep_emit_markers", _capture)
+
+    class _WorkflowBackend:
+        workflow_sweeps_capable = True
+
+    deps = _make_deps(is_leader=True, sweep_interval=0.01, pg_is_pooled=True)
+    ctx = SweepContext(
+        deps=deps,
+        backend=_WorkflowBackend(),  # type: ignore[arg-type]  # Why: every non-marker spec is gated off above; the marker needs only this capability attribute.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        worker_id=new_uuid(),
+    )
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+    try:
+        await asyncio.wait_for(called.wait(), timeout=2)
+    finally:
+        await _stop_loop(task, shutdown)
+
+    assert seen == [True]
 
 
 class _InstantCroniter:

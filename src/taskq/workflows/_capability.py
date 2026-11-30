@@ -181,6 +181,15 @@ def note_emit_carrier_width(schema: str, width: str) -> None:
         _EMIT_OBJECTS_OK.pop(schema, None)
 
 
+#: Every ``pg_get_indexdef`` / ``pg_get_constraintdef`` constant below is
+#: PostgreSQL's own rendering of the migrated ``01.00.42_01`` object set —
+#: measured on 18.6/18.7, and re-checked byte-for-byte on 19.0: the three index
+#: definitions, every constraint body, and both tables' column types dump
+#: identically on 18.7 and 19.0. So the full-equality comparison needs no
+#: per-version normalization; a future major that changes ``ruleutils.c``'s
+#: output reds the preflight's positive arm rather than silently accepting a
+#: wrong object under the same name.
+#:
 #: The folded arbiter's EXACT definition (the §2.1 catalog fingerprint the
 #: preflight's ``pg_get_indexdef`` comparison requires): the five-expression
 #: claim arbiter over a ``smallint`` identity, written in PostgreSQL's own

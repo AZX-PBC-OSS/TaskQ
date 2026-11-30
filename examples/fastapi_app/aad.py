@@ -148,7 +148,7 @@ async def _serve(settings: WorkerSettings) -> None:
         # rotating tokens on reconnect).
         provider = EntraIdProvider(cred)
         pool_factory = make_pg_pool_factory(
-            str(settings.pg_dsn_direct), provider, min_size=1, max_size=5
+            str(settings.pg_dsn_direct), provider, init_size=1, max_size=5
         )
         pool = await pool_factory()
         # Factory-build a caller-owned Redis client (auto-rotating tokens).

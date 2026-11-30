@@ -7,7 +7,7 @@ see its failure mode:
   ``make_pg_pool_factory`` - the ``tests/test_auth.py`` precedent): the
   pool the worker opens is fully warmed at ``max_concurrency + 1`` -
   one connection per consumer slot plus the readiness reserve - on the
-  direct DSN with the dispatcher command timeout. Under-sizing is the
+  direct DSN with the slot-specific statement timeout. Under-sizing is the
   defect class where a fully-utilised worker's readiness ping times
   out waiting on a slot-held connection and reports health as unready.
 * **Supply rule** (integration, real PG): ``max_concurrency + 1``
@@ -37,10 +37,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack
 from types import SimpleNamespace
-from typing import Any
-from unittest.mock import ANY, AsyncMock, MagicMock
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
@@ -59,6 +61,7 @@ from taskq.worker._bootstrap import (
     _startup_log,
 )
 from taskq.worker.health import _ping_slot_pool
+from tests._pg_capability_stub import pg_capability_checkout
 
 
 def _make_settings(*, max_concurrency: int = 4, pg_dsn_direct: str) -> WorkerSettings:
@@ -75,9 +78,10 @@ def _make_settings(*, max_concurrency: int = 4, pg_dsn_direct: str) -> WorkerSet
 
 
 async def test_slot_pool_factory_sizes_warm_pool_on_direct_dsn() -> None:
-    """min_size == max_size == max_concurrency + 1, direct DSN, command
-    timeout - the fully-warmed shape whose absence puts connection
-    establishment (and a credential fetch) inside the dispatch hot path."""
+    """The pool is fully warmed on the direct DSN, with one maintained
+    floor connection and no default per-statement timeout. Under-sizing puts
+    connection establishment (and a credential fetch) inside the dispatch
+    hot path."""
     settings = _make_settings(max_concurrency=4, pg_dsn_direct="postgresql://u:p@h:5432/db")
     fake_pool = MagicMock()
     create_pool = AsyncMock(return_value=fake_pool)
@@ -90,15 +94,28 @@ async def test_slot_pool_factory_sizes_warm_pool_on_direct_dsn() -> None:
     assert pool is fake_pool
     call_kwargs = create_pool.call_args.kwargs
     assert call_kwargs["dsn"] == "postgresql://u:p@h:5432/db"
-    assert call_kwargs["min_size"] == 5
+    assert call_kwargs["init_size"] == 5
+    # 'auto' on a static-credential pool: one connection kept as the floor
+    # so a quiet worker never drains the pool to zero between bursts.
+    assert call_kwargs["min_size"] == 1
     assert call_kwargs["max_size"] == 5
-    assert call_kwargs["command_timeout"] == settings.dispatcher_command_timeout
-    assert call_kwargs["max_inactive_connection_lifetime"] == settings.pool_max_inactive_lifetime
+    # No per-statement bound by default: the actor's own execution is
+    # bounded by start_to_close, and TASKQ_SLOT_COMMAND_TIMEOUT is the
+    # opt-in guard (the checkout keeps its dispatcher_command_timeout bound).
+    assert call_kwargs["command_timeout"] is None
+    # Jittered per pool by up to +/-25%, so a fleet booted together does not
+    # recycle every warmed slot connection on the same tick.
+    lifetime = call_kwargs["max_inactive_connection_lifetime"]
+    assert 0.75 * settings.pool_max_inactive_lifetime <= lifetime
+    assert lifetime <= 1.25 * settings.pool_max_inactive_lifetime
+    assert call_kwargs["max_queries"] == settings.pool_max_queries
+    assert call_kwargs["timeout"] == settings.pg_connect_timeout
     # Same statement-cache treatment as the provider-backed branch -
     # resolved from settings (the defaults here), so the DSN-built pool
     # never drifts from the pool family's cache behaviour.
-    assert call_kwargs["statement_cache_size"] == settings.statement_cache_size
+    assert call_kwargs["statement_cache_size"] == 32
     assert call_kwargs["max_cached_statement_lifetime"] == settings.max_cached_statement_lifetime
+    assert call_kwargs["max_cacheable_statement_size"] == settings.max_cacheable_statement_size
 
 
 async def test_slot_pool_factory_is_provider_backed_when_given_provider() -> None:
@@ -116,20 +133,35 @@ async def test_slot_pool_factory_is_provider_backed_when_given_provider() -> Non
         factory = _slot_pool_factory(settings, provider)
 
     assert factory is fake_factory
-    make_pg_pool_factory.assert_called_once_with(
+    kwargs = make_pg_pool_factory.call_args.kwargs
+    assert make_pg_pool_factory.call_args.args == (
         "postgresql://u:p@h:5432/db",
         provider,
-        min_size=5,
-        max_size=5,
-        max_inactive_connection_lifetime=settings.pool_max_inactive_lifetime,
-        command_timeout=settings.dispatcher_command_timeout,
-        # Same statement-cache treatment as the DSN-built branch - resolved
-        # from settings (the defaults here), so switching authentication
-        # never switches cache behaviour.
-        statement_cache_size=settings.statement_cache_size,
-        max_cached_statement_lifetime=settings.max_cached_statement_lifetime,
-        reload_schedule=ANY,
     )
+    assert kwargs["init_size"] == 5
+    assert kwargs["max_size"] == 5
+    # Provider-backed: 'auto' keeps the maintained floor at 0 so a pinned
+    # connection can never outlive its credential (#1323).
+    assert kwargs["pool_min_size"] == 0
+    # The lifecycle is resolved per build (so a reload re-draws the idle
+    # jitter); the factory carries the callable, not a frozen scalar.
+    lifecycle = kwargs["lifecycle_kwargs"]()
+    assert (
+        0.75 * settings.pool_max_inactive_lifetime
+        <= lifecycle["max_inactive_connection_lifetime"]
+        <= 1.25 * settings.pool_max_inactive_lifetime
+    )
+    assert lifecycle["max_queries"] == settings.pool_max_queries
+    assert lifecycle["timeout"] == settings.pg_connect_timeout
+    assert kwargs["command_timeout"] is None
+    # Same statement-cache treatment as the DSN-built branch - resolved
+    # from settings (the defaults here), so switching authentication
+    # never switches cache behaviour.
+    assert kwargs["statement_cache_size"] == 32
+    assert kwargs["max_cached_statement_lifetime"] == settings.max_cached_statement_lifetime
+    assert kwargs["max_cacheable_statement_size"] == settings.max_cacheable_statement_size
+    assert kwargs["direct_tls"] is False
+    assert callable(kwargs["init"])
     # The slot pool rotates on the same cadence as the role pools: the
     # operator's interval (unset here), else the lease it is granted.
     schedule = make_pg_pool_factory.call_args.kwargs["reload_schedule"]
@@ -163,8 +195,10 @@ async def test_slot_pool_factory_carries_init_onto_dsn_built_pool() -> None:
     driver's default on slot connections only."""
     settings = _make_settings(max_concurrency=4, pg_dsn_direct="postgresql://u:p@h:5432/db")
 
+    calls: list[str] = []
+
     async def init(conn: asyncpg.Connection) -> None:
-        raise AssertionError("never invoked - create_pool is mocked")
+        calls.append("init")
 
     create_pool = AsyncMock(return_value=MagicMock())
 
@@ -173,10 +207,23 @@ async def test_slot_pool_factory_carries_init_onto_dsn_built_pool() -> None:
         factory = _slot_pool_factory(settings, None, None, init=init)
         await factory()
 
-    assert create_pool.call_args.kwargs["init"] is init
+    pool_init = create_pool.call_args.kwargs["init"]
+    # The registration's hook rides the pool's init, composed with the
+    # worker's keepalive policy rather than replaced by it.
+    socket_mock = MagicMock()
+    transport = MagicMock()
+    transport.get_extra_info.return_value = socket_mock
+    await pool_init(
+        SimpleNamespace(
+            _transport=transport,
+            get_server_version=lambda: SimpleNamespace(major=18, minor=0, micro=6),
+        )
+    )
+    assert calls == ["init"]
+    assert socket_mock.setsockopt.called
 
 
-def test_slot_pool_factory_forwards_init_to_the_provider_backed_factory() -> None:
+async def test_slot_pool_factory_forwards_init_to_the_provider_backed_factory() -> None:
     """The managed-identity branch forwards the same hook to
     ``make_pg_pool_factory`` - switching authentication must not switch
     whether slot connections get the registration's per-connection
@@ -184,7 +231,10 @@ def test_slot_pool_factory_forwards_init_to_the_provider_backed_factory() -> Non
     settings = _make_settings(max_concurrency=4, pg_dsn_direct="postgresql://u:p@h:5432/db")
     provider = MagicMock()
 
-    async def init(conn: asyncpg.Connection) -> None: ...
+    calls: list[str] = []
+
+    async def init(conn: asyncpg.Connection) -> None:
+        calls.append("init")
 
     make_pg_pool_factory = MagicMock()
 
@@ -192,7 +242,17 @@ def test_slot_pool_factory_forwards_init_to_the_provider_backed_factory() -> Non
         mp.setattr("taskq.worker._bootstrap.make_pg_pool_factory", make_pg_pool_factory)
         _slot_pool_factory(settings, provider, None, init=init)
 
-    assert make_pg_pool_factory.call_args.kwargs["init"] is init
+    pool_init = make_pg_pool_factory.call_args.kwargs["init"]
+    socket_mock = MagicMock()
+    transport = MagicMock()
+    transport.get_extra_info.return_value = socket_mock
+    await pool_init(
+        SimpleNamespace(
+            _transport=transport,
+            get_server_version=lambda: SimpleNamespace(major=18, minor=0, micro=6),
+        )
+    )
+    assert calls == ["init"]
 
 
 def test_slot_pool_factory_forwards_session_settings_to_the_provider_backed_factory() -> None:
@@ -211,11 +271,14 @@ def test_slot_pool_factory_forwards_session_settings_to_the_provider_backed_fact
     assert make_pg_pool_factory.call_args.kwargs["server_settings"] == session
 
 
-async def test_slot_pool_factory_passes_no_settings_when_there_is_nothing_to_inherit() -> None:
-    """No mapping and an empty mapping behave alike, and no hook behaves
-    like no mapping: the worker with nothing to inherit builds exactly
-    the pool it always built - the DSN branch passes the driver's own
-    defaults, the provider branch adds no kwarg."""
+async def test_slot_pool_factory_passes_no_server_settings_when_there_is_nothing_to_inherit() -> (
+    None
+):
+    """No mapping and an empty mapping behave alike: the worker with nothing
+    to inherit passes no startup ``server_settings`` on either branch (the
+    driver's defaults), while the keepalive/reconnect init hook is always
+    installed - socket policy is the worker's, independent of what the
+    registration declared."""
     settings = _make_settings(max_concurrency=4, pg_dsn_direct="postgresql://u:p@h:5432/db")
 
     for session in (None, {}):
@@ -225,7 +288,7 @@ async def test_slot_pool_factory_passes_no_settings_when_there_is_nothing_to_inh
             factory = _slot_pool_factory(settings, None, session)
             await factory()
         assert create_pool.call_args.kwargs["server_settings"] is None
-        assert create_pool.call_args.kwargs["init"] is None
+        assert callable(create_pool.call_args.kwargs["init"])
 
         provider = MagicMock()
         make_pg_pool_factory = MagicMock()
@@ -233,7 +296,7 @@ async def test_slot_pool_factory_passes_no_settings_when_there_is_nothing_to_inh
             mp.setattr("taskq.worker._bootstrap.make_pg_pool_factory", make_pg_pool_factory)
             _slot_pool_factory(settings, provider, session)
         assert "server_settings" not in make_pg_pool_factory.call_args.kwargs
-        assert "init" not in make_pg_pool_factory.call_args.kwargs
+        assert callable(make_pg_pool_factory.call_args.kwargs["init"])
 
 
 # ── Registered-connection session state read ─────────────────────────────
@@ -344,7 +407,8 @@ async def test_slot_pool_supplies_concurrency_plus_one_concurrent_acquires(
 async def test_pooled_knob_builds_a_real_pool_with_the_statement_cache_disabled(
     module_pg_schema: Any,
 ) -> None:
-    """Layer 2 against a real pool object: TASKQ_PG_IS_POOLED=true → cache 0/0.
+    """Layer 2 against a real pool object: TASKQ_PG_IS_POOLED=true on a
+    SHARED DSN → cache 0/0.
 
     The spied create_pool pins (tests/test_connections.py) prove TaskQ
     forwards the override; this pin proves the kwargs survive into a real
@@ -352,12 +416,12 @@ async def test_pooled_knob_builds_a_real_pool_with_the_statement_cache_disabled(
     pool's private ``_connect_kwargs`` (no public accessor exists), and a
     real pool answers with a live server connection underneath, so the
     assertion covers the exact construction path a pooled deployment
-    runs.
+    runs. No separate direct DSN here, so this pool really does terminate
+    at the declared pooler.
     """
     settings = WorkerSettings.load_from_dict(
         {
             "TASKQ_PG_DSN": module_pg_schema.pg_dsn,
-            "TASKQ_PG_DSN_DIRECT": module_pg_schema.pg_dsn,
             "TASKQ_PG_IS_POOLED": "true",
             "TASKQ_STATEMENT_CACHE_SIZE": "512",
             "TASKQ_MAX_CACHED_STATEMENT_LIFETIME": "3600",
@@ -371,6 +435,29 @@ async def test_pooled_knob_builds_a_real_pool_with_the_statement_cache_disabled(
         connect_kwargs: dict[str, Any] = pool._connect_kwargs  # type: ignore[union-attr,reportAttributeAccessIssue]
         assert connect_kwargs["statement_cache_size"] == 0
         assert connect_kwargs["max_cached_statement_lifetime"] == 0
+    finally:
+        await pool.close()
+
+
+@pytest.mark.integration
+async def test_slot_cache_bounds_large_actor_statement_variants(
+    module_pg_schema: Any,
+) -> None:
+    """Generated actor SQL cannot fill a 512-entry large-text cache per slot."""
+    settings = _make_settings(max_concurrency=2, pg_dsn_direct=module_pg_schema.pg_dsn)
+    pool = await _slot_pool_factory(settings, None)()
+    try:
+        async with pool.acquire() as conn:
+            for variant in range(40):
+                # Larger than asyncpg's old 15 KiB cap, smaller than TaskQ's
+                # raised 128 KiB cap: realistic generated actor SQL.
+                await conn.fetchval(f"SELECT /* actor-{variant}-{'x' * 20000} */ 1")
+            prepared = await conn.fetch("SELECT statement FROM pg_prepared_statements")
+
+        assert len(prepared) == 32, (
+            "actor-controlled SQL variants must have a small per-slot cache bound; "
+            f"retained {len(prepared)} large prepared statements"
+        )
     finally:
         await pool.close()
 
@@ -617,6 +704,99 @@ async def test_slot_connections_carry_the_registered_connections_server_settings
 
 
 @pytest.mark.integration
+async def test_a_slot_statement_is_not_bounded_by_the_dispatcher_timeout(
+    module_pg_schema: Any,
+) -> None:
+    """An actor query slower than ``dispatcher_command_timeout`` completes.
+
+    Above ``max_concurrency = 1`` actors execute on the per-slot pool, and
+    that pool used to inherit ``dispatcher_command_timeout`` as its
+    ``command_timeout``: a legitimate actor statement slower than 5 s was
+    cancelled with ``QueryCanceledError`` while the identical actor ran
+    unbounded at ``max_concurrency = 1`` - an undocumented split with no
+    setting to escape it. The pool checkout keeps its own bound (pinned
+    below), so a slow *checkout* still fails fast; only the statement is
+    unbounded, exactly as job execution is bounded by ``start_to_close``.
+    """
+    settings = _make_settings(max_concurrency=2, pg_dsn_direct=module_pg_schema.pg_dsn)
+    slow_seconds = settings.dispatcher_command_timeout + 0.5
+    registered = await asyncpg.connect(module_pg_schema.pg_dsn)
+    deps, loop_scope, stack = await _slot_pool_harness(registered)
+    try:
+        opened = await _maybe_open_slot_pool(
+            loop_scope,
+            settings,
+            deps,
+            factory=_slot_pool_factory(settings, None),
+            pg_credential_provider=None,
+            caller_supplied_pg_pools=False,
+            log=_quiet_log(),
+        )
+        assert opened, "the per-slot path must activate at max_concurrency > 1"
+
+        started = time.monotonic()
+        # The checkout stays bounded by dispatcher_command_timeout.
+        slot_conn = await asyncio.wait_for(
+            deps.slot_pool.acquire(), timeout=settings.dispatcher_command_timeout
+        )
+        try:
+            await slot_conn.fetchval("SELECT pg_sleep($1)", slow_seconds)
+        finally:
+            await deps.slot_pool.release(slot_conn)
+        elapsed = time.monotonic() - started
+
+        assert elapsed >= slow_seconds, (
+            f"the {slow_seconds:.1f}s statement returned in {elapsed:.1f}s - it was "
+            "not really executed to completion"
+        )
+    finally:
+        await stack.aclose()
+        await registered.close()
+
+
+@pytest.mark.integration
+async def test_a_configured_slot_command_timeout_still_cancels_a_runaway_statement(
+    module_pg_schema: Any,
+) -> None:
+    """TASKQ_SLOT_COMMAND_TIMEOUT, when set, bounds each slot statement.
+
+    The knob is the opt-in guard for an operator who wants a single runaway
+    statement cut off; unset (the default) is the unbounded behaviour pinned
+    above.
+    """
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": module_pg_schema.pg_dsn,
+            "TASKQ_PG_DSN_DIRECT": module_pg_schema.pg_dsn,
+            "TASKQ_MAX_CONCURRENCY": "2",
+            "TASKQ_SLOT_COMMAND_TIMEOUT": "1.0",
+        }
+    )
+    registered = await asyncpg.connect(module_pg_schema.pg_dsn)
+    deps, loop_scope, stack = await _slot_pool_harness(registered)
+    try:
+        opened = await _maybe_open_slot_pool(
+            loop_scope,
+            settings,
+            deps,
+            factory=_slot_pool_factory(settings, None),
+            pg_credential_provider=None,
+            caller_supplied_pg_pools=False,
+            log=_quiet_log(),
+        )
+        assert opened
+
+        async with deps.slot_pool.acquire() as slot_conn:
+            # asyncpg implements command_timeout client-side, so the refusal is
+            # a bare TimeoutError rather than a server-side QueryCanceledError.
+            with pytest.raises(TimeoutError):
+                await slot_conn.fetchval("SELECT pg_sleep(3)")
+    finally:
+        await stack.aclose()
+        await registered.close()
+
+
+@pytest.mark.integration
 async def test_slot_pool_boot_fails_loudly_when_the_inherited_role_is_unassumable(
     module_pg_schema: Any,
 ) -> None:
@@ -628,7 +808,7 @@ async def test_slot_pool_boot_fails_loudly_when_the_inherited_role_is_unassumabl
     ``role`` is carried the same way ``search_path`` is: read live off
     the registered connection and replayed as an ``asyncpg`` startup
     ``server_settings`` GUC on every connection the pool warms
-    (``min_size == max_size``, so the whole pool opens during the
+    (``init_size == max_size``, so the whole pool opens during the
     build). If the connecting DSN user lacks ``SET ROLE`` privilege on
     the inherited role, the server rejects the startup ``SET ROLE`` on
     every one of those connections - this pins that the failure
@@ -843,7 +1023,7 @@ async def test_slot_connections_inherit_codecs_through_a_hook_carrying_factory(
         assert on_registered == {"decoded_by": "init-hook-codec"}
 
         # …and the inherited init applied it to every connection the pool
-        # warmed at build time (min_size == max_size, so every acquire is
+        # warmed at build time (init_size == max_size, so every acquire is
         # a distinct physical connection) - not just the first acquire.
         conns = await asyncio.gather(
             *(deps.slot_pool.acquire() for _ in range(settings.max_concurrency + 1))
@@ -966,6 +1146,80 @@ async def test_slot_pool_warns_once_when_the_registration_declares_no_init_hook(
     await stack.aclose()
 
 
+class _BlockedCapabilityPool:
+    """A newly built slot pool whose capability checkout black-holes."""
+
+    def __init__(self) -> None:
+        self.probe_started = asyncio.Event()
+        self.close_calls = 0
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        @contextlib.asynccontextmanager
+        async def checkout() -> AsyncGenerator[Any]:
+            self.probe_started.set()
+            await asyncio.Event().wait()
+            yield None  # pragma: no cover - cancellation is the path under test
+
+        return checkout()
+
+    async def close(self) -> None:
+        self.close_calls += 1
+
+    def terminate(self) -> None:
+        return None
+
+
+async def test_slot_pool_capability_probe_is_bounded_and_closes_the_rejected_pool() -> None:
+    """A wedged slot-pool probe must not bypass startup's bounded-probe rule.
+
+    The role pools share ``dispatcher_command_timeout`` for this exact wait.
+    The slot pool is built before the watchdog too, so its own capability
+    checkout needs the same bound, and the failed pool must still be closed.
+    """
+    settings = _make_settings(max_concurrency=2, pg_dsn_direct="postgresql://u:p@h:5432/db")
+    settings.dispatcher_command_timeout = 0.05
+
+    async def fetchval(_query: str) -> object:
+        return ""
+
+    registered = SimpleNamespace(fetchval=fetchval)
+    deps, loop_scope, stack = await _slot_pool_harness(registered)
+    pool = _BlockedCapabilityPool()
+
+    async def factory() -> Any:
+        return pool
+
+    task = asyncio.create_task(
+        _maybe_open_slot_pool(
+            loop_scope,
+            settings,
+            deps,
+            factory=factory,
+            pg_credential_provider=None,
+            caller_supplied_pg_pools=False,
+            log=_quiet_log(),
+        )
+    )
+    try:
+        await asyncio.wait_for(pool.probe_started.wait(), timeout=1)
+        done, _pending = await asyncio.wait({task}, timeout=0.5)
+        if not done:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            pytest.fail("the slot capability probe waited past dispatcher_command_timeout")
+        with pytest.raises(TimeoutError, match="slot pool"):
+            await task
+        assert pool.close_calls == 1
+        assert deps.slot_pool is None
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await stack.aclose()
+
+
 def _value_registering(registered: Any) -> ProviderRegistry:
     """The registry the raw channel produces: the connection as a LOOP
     value - the shape whose codecs are mechanically unrecoverable."""
@@ -976,8 +1230,12 @@ def _value_registering(registered: Any) -> ProviderRegistry:
 
 class _FakePool:
     """Just enough pool for ``_maybe_open_slot_pool`` to open and close:
-    the occupancy gauge reads sizes defensively, and teardown runs the
-    bounded close against ``close()``."""
+    the occupancy gauge reads sizes defensively, teardown runs the bounded
+    close against ``close()``, and ``acquire`` answers the pool's open-time
+    capability probe (see tests/_pg_capability_stub)."""
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         return None
@@ -1015,3 +1273,66 @@ async def _slot_pool_harness(registered: Any) -> tuple[Any, Any, Any]:
 
 def _quiet_log() -> Any:
     return SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+
+
+async def test_slot_pool_gauge_stops_reporting_when_its_pool_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing the slot pool unregisters it from the occupancy gauge."""
+    from taskq.backend._pg_capabilities import FLOOR_CAPABILITIES
+    from taskq.obs import _otel
+    from taskq.settings import WorkerSettings
+    from taskq.worker import _bootstrap
+
+    class _FakePool:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def get_size(self) -> int:
+            return 2
+
+        def get_idle_size(self) -> int:
+            return 1
+
+        async def close(self) -> None:
+            self.closed = True
+
+        def terminate(self) -> None:
+            self.closed = True
+
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://u:p@h:5432/db",
+            "TASKQ_MAX_CONCURRENCY": "2",
+            "TASKQ_PG_TCP_KEEPALIVE": "false",
+        }
+    )
+    pool = _FakePool()
+
+    async def _factory() -> Any:
+        return pool
+
+    async def _probe(*_args: object, **_kwargs: object) -> Any:
+        return FLOOR_CAPABILITIES
+
+    monkeypatch.setattr(_bootstrap, "_probe_pool_capabilities", _probe)
+    deps, loop_scope, stack = await _slot_pool_harness(SimpleNamespace())
+    deps._credential_providers = ()
+    try:
+        opened = await _bootstrap._maybe_open_slot_pool(  # pyright: ignore[reportPrivateUsage]  # Why: testing slot pool teardown callback.
+            loop_scope,
+            settings,
+            deps,
+            factory=cast("Any", _factory),
+            pg_credential_provider=None,
+            caller_supplied_pg_pools=False,
+            log=_quiet_log(),
+        )
+        assert opened
+        assert _otel._slot_pool_occupancy_source is pool  # pyright: ignore[reportPrivateUsage]
+        await stack.aclose()
+        assert pool.closed
+        assert _otel._slot_pool_occupancy_source is None  # pyright: ignore[reportPrivateUsage]
+    finally:
+        await stack.aclose()
+        _otel.set_slot_pool_occupancy_source(None)

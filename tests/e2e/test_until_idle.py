@@ -24,6 +24,7 @@ import pytest_asyncio
 
 from taskq import JobFailed
 from taskq._ids import new_uuid
+from taskq.testing._shared_containers import creator_labels
 
 from ._assertions import poll_until
 from .actors import (
@@ -99,6 +100,11 @@ async def _start_idle_worker(
     from testcontainers.core.container import DockerContainer
 
     container = DockerContainer(image=e2e_worker_image.tag)
+    # Ownership labels: Ryuk is disabled process-wide, so a crashed run's leftover
+    # worker container must stay sweepable (the ``taskq-e2e-worker`` image prefix
+    # makes it a candidate; the labels let the sweep remove it as soon as its owner
+    # pids die, instead of after the 24h backstop).
+    container.with_kwargs(labels=creator_labels())
     container.with_network(e2e_network).with_network_aliases(
         f"worker-idle-{e2e_schema.schema_name}-{new_uuid().hex[:6]}"
     )

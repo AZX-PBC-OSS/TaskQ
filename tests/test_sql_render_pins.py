@@ -213,7 +213,9 @@ def test_every_claimable_probe_render_refuses_a_stamped_row(sql: str) -> None:
     """The probe fence agrees with the claim fence on held rows: a stamped
     row is never counted as routable work. Two seats, both aliased ``j`` —
     an exact inventory, not a self-referential count."""
-    fences = sql.count("THE DISPATCH FENCE, P3 leg only")
+    # Count the fence's own executable leg, not its rationale comment:
+    # comments are stripped at render time (they never reach the wire).
+    fences = sql.count(".step_key <> '__flow__'")
     legs = re.findall(r"AND NOT (\w+)\.metadata \? 'hold'", sql)
     by_alias = dict(Counter(legs))
     assert by_alias == _PROBE_FENCE_SEATS, (
@@ -251,6 +253,16 @@ def test_bundle_builds_equal_for_the_same_schema() -> None:
     """The hot path (the leader's sweep arms re-build per arm) renders
     the same bundle twice to the same statements."""
     assert WorkflowSql.build("tq_render_pin") == WorkflowSql.build("tq_render_pin")
+
+
+def test_bundle_build_always_validates_the_schema() -> None:
+    """An invalid identifier raises the same ``ValueError`` on every call,
+    uninterpolated (``build`` is deliberately uncached so the suite's
+    mutation pins - patch a statement constant, rebuild, prove the mutated
+    arm reds - keep observing the constants as they stand)."""
+    for _ in range(2):
+        with pytest.raises(ValueError, match=r"invalid schema identifier"):
+            WorkflowSql.build('bad"; DROP_SCHEMA taskq')
 
 
 @pytest.mark.parametrize(

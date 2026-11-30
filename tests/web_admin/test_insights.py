@@ -6,7 +6,7 @@ wait distribution (clean vs deferred SEPARATED, the confound labeled),
 the fleet-imbalance table with its utilization verdict badges, the
 overprovisioning flags, the drain estimates with their ``has_traffic``
 honesty, and the cron fan-out ledger — through the admin router on a
-plain Postgres 18 container and a TimescaleDB 2.30.1 (PG18) hypertable
+plain Postgres 18 container and a TimescaleDB 2.32.1 (PG18) hypertable
 conversion, the same both-modes matrix ``tests/test_insights.py`` runs
 for the SQL layer itself.
 
@@ -36,7 +36,11 @@ from fastapi import FastAPI, HTTPException  # Why: importorskip guards the optio
 from taskq._ids import new_uuid
 from taskq.insights import INSIGHTS_WINDOWS
 from taskq.migrate import apply_pending
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.web.admin import create_router, setup_admin_state
 from tests.test_insights import (
     _seed_active_job,
@@ -49,7 +53,7 @@ from tests.test_insights import (
 pytestmark = pytest.mark.integration
 
 _PG_IMAGE = "postgres:18"
-_TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.30.1-pg18"
+_TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.32.1-pg18"
 _TIMESCALE_IMAGE = os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or _TIMESCALE_IMAGE_DEFAULT
 
 # The badge verdicts render as data-verdict attributes: the stable,
@@ -68,9 +72,11 @@ def plain_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq"
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq"
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 
@@ -79,9 +85,11 @@ def timescale_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE, username="taskq", password="taskq", dbname="taskq"
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE, username="taskq", password="taskq", dbname="taskq"
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 

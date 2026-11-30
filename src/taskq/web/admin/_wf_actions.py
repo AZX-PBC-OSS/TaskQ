@@ -42,8 +42,11 @@ operator principal the auth dependency captured.
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any, Final, cast
 
@@ -58,7 +61,7 @@ from taskq._json import dumps_jsonb_str as _dumps_jsonb_str
 from taskq._json import dumps_str as _json_dumps_str
 from taskq._json import loads as _json_loads
 from taskq.backend._protocol import JobId
-from taskq.backend.statemachine import TERMINAL_STATUSES
+from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import BIGINT_MAX, SMALLINT_MAX
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
@@ -130,23 +133,222 @@ def rerun_partial_banner(rows: int, keys: int, total: int) -> str:
     return f"{RERUN_PARTIAL_BANNER}:{rows}:{keys}:{total}"
 
 
-#: The SSE frame cadence (seconds) — the poll is the transport's pace;
+#: The SSE frame cadence (seconds) - the poll is the transport's pace;
 #: the snapshot-per-frame shape is the replay contract's body.
 _STREAM_POLL_S = 1.0
 
 _STREAM_KEEPALIVE_S = 30.0
 
-#: The SSE revision's source (the two ledgers' max clocks — the row
-#: ids are uuid7, and max(uuid) is not a PG function; the clocks are
-#: monotonic-enough revision facts for the emit decision, and the
-#: frame's own seq carries the ordering): a composite string, one query.
+#: How long one run's revision answer is shared between viewers (seconds).
+#: The poll cadence is the ceiling on this page's freshness, so sharing an
+#: answer for one poll interval cannot delay a frame longer than the next
+#: poll would have, and N viewers of one run stop paying N aggregates a
+#: second.
+_REVISION_MEMO_TTL_S = _STREAM_POLL_S
+
+
+@dataclass(slots=True)
+class _RevisionLock:
+    """One key's in-flight lock and the callers still using it."""
+
+    lock: asyncio.Lock
+    users: int = 0
+
+
+#: One run's cached answer: when it was stored, the answer, and the pool it
+#: describes (see :class:`_RevisionMemo`).
+@dataclass(slots=True)
+class _RevisionEntry:
+    stored_at: float
+    revision: str
+    pool: object
+
+
+#: ``(id(pool), schema, run_id)``: the three axes a revision answer is valid for,
+#: plus the identity of the pool that produced it.
+type _RevisionKey = tuple[int, str, uuid.UUID]
+
+
+class _RevisionMemo:
+    """Short-TTL sharing of one run's revision query across its viewers.
+
+    Every connected viewer polls the four-leg revision aggregate at the stream
+    cadence; without sharing, a run page watched by N operators runs N
+    aggregates a second over the same rows for the same answer. One entry per
+    ``(pool, schema, run_id)`` is reused for :data:`_REVISION_MEMO_TTL_S`, and
+    callers that arrive while a query is in flight wait for that query instead
+    of starting another - so a burst of reconnects costs one aggregate, not
+    one each.
+
+    The POOL is part of the key, not just the schema and run: one admin process
+    can front more than one database, and a rotated pool (``reload_credentials``
+    swaps ``app.state.pg_pool``) answers from a different server. An answer
+    cached against one pool must never reach a viewer reading through another,
+    whose stream would then hold a revision no row in its own database matches.
+    Each entry keeps the pool it came from and is served only while that is
+    still the exact object (``is``, not ``id()`` - a recycled ``id()`` names a
+    different pool). asyncpg's ``Pool`` declares ``__slots__`` without
+    ``__weakref__``, so the reference is strong; retention is bounded by the
+    memo's own ``max_entries`` LRU, which is the same bound that keeps the
+    answer cache small. A closed pool object is inert - its connections are
+    already released - so a rotation leaves nothing to clean up beyond the
+    entry's own eviction.
+
+    Entries are bounded (a long-lived process serves many runs) and evicted
+    oldest-first; an evicted run's next poll simply queries again. The clock is
+    injectable because the TTL is the behaviour under test.
+
+    One instance belongs to one router (see :func:`register_actions`): sharing
+    answers between viewers is a per-UI concern, not process-global state.
+    """
+
+    __slots__ = ("_clock", "_entries", "_locks", "_max_entries", "_ttl")
+
+    def __init__(
+        self,
+        *,
+        ttl: float,
+        clock: Callable[[], float],
+        max_entries: int = 1024,
+    ) -> None:
+        self._ttl = ttl
+        self._clock = clock
+        self._max_entries = max_entries
+        self._entries: OrderedDict[_RevisionKey, _RevisionEntry] = OrderedDict()
+        self._locks: dict[_RevisionKey, _RevisionLock] = {}
+
+    async def revision(self, pool: BoundedPool, schema: str, run_id: uuid.UUID) -> str:
+        """The run's revision string, from the memo when it is fresh.
+
+        The entry is keyed on ``pool.pool`` - the raw ``asyncpg.Pool`` behind
+        the bounded wrapper - because the wrapper is constructed per request
+        and its identity says nothing about which database it reads.
+        """
+        raw_pool = pool.pool
+        key = (id(raw_pool), schema, run_id)
+        cached = self._fresh(key, raw_pool)
+        if cached is not None:
+            return cached
+        entry = self._locks.get(key)
+        if entry is None:
+            entry = _RevisionLock(asyncio.Lock())
+            self._locks[key] = entry
+        entry.users += 1
+        try:
+            async with entry.lock:
+                cached = self._fresh(key, raw_pool)
+                if cached is not None:
+                    return cached
+                async with pool.acquire() as conn:
+                    row = await conn.fetchrow(_RUN_REVISION_SQL.format(schema=schema), run_id)
+                revision = str(row["revision"]) if row is not None else "0"
+                self._store(key, raw_pool, revision)
+                return revision
+        finally:
+            entry.users -= 1
+            if entry.users == 0 and self._locks.get(key) is entry:
+                # Locks coordinate only active callers. Keeping one after the
+                # last caller leaves a second, unbounded registry behind the
+                # bounded answer cache (failed queries never reach eviction).
+                del self._locks[key]
+
+    def _fresh(self, key: _RevisionKey, raw_pool: object) -> str | None:
+        entry = self._entries.get(key)
+        if entry is None or self._clock() - entry.stored_at >= self._ttl:
+            return None
+        if entry.pool is not raw_pool:
+            return None
+        self._entries.move_to_end(key)
+        return entry.revision
+
+    def _store(self, key: _RevisionKey, raw_pool: object, revision: str) -> None:
+        self._entries[key] = _RevisionEntry(
+            stored_at=self._clock(), revision=revision, pool=raw_pool
+        )
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
+
+#: The SSE revision's source: one composite string, one query, one leg per
+#: row family the run page draws from. Each leg pairs that family's
+#: last-change clock with exact status/derived-state totals, so an INSERT, an
+#: in-place UPDATE, and a commit-order inversion all move the revision:
+#:
+#: * ``wf_step_ledger.updated_at`` is re-stamped by the claim and by the
+#:   terminal write, so one leg covers the row entering and leaving 'running';
+#:   its exact status census closes the same older-write/newer-claim commit
+#:   inversion as the signal census below;
+#: * a signal row's last change is its resolution (``resolved_at``, stamped
+#:   when a hold is delivered / cancelled / abandoned) or, while unresolved,
+#:   its creation — reading ``created_at`` alone missed the operator's own
+#:   click, the one change this page exists to show. Its exact status census
+#:   rides beside the clock because commit order is not timestamp order: an
+#:   older resolution can commit after a newer hold, leaving the max clock
+#:   unchanged even though the page's held marker must clear;
+#: * a job row's last change is its creation, its claim (``started_at``) or
+#:   its terminal stamp (``finished_at``); ``GREATEST`` ignores the NULLs, so
+#:   one aggregate covers a node appearing, starting and finishing. An exact
+#:   per-status census and derived join state ride in the SAME aggregate: the
+#:   admin's manual retry re-pends a failed row without rewriting any of those
+#:   clocks, and the healing sweep can release or fence a join while its row
+#:   stays ``pending``. A ``max(scheduled_at)`` substitute would hide the retry
+#:   behind any later-snoozed sibling; the status census, ``deps_pending``
+#:   total, and blocking-marker counts see all three transitions directly.
+#:   The ``step_key IS NOT NULL`` conjunct is deliberate: it proves the
+#:   ``jobs_wf_flow_nodes_idx`` partial predicate while retaining the root row
+#:   whose status the frame renders;
+#: * ``wf_edge`` has no change clock and its rows are inserted and deleted,
+#:   not updated. Its exact row count is therefore the revision fact: edge
+#:   retention can remove an absorbing edge without touching a job, signal,
+#:   or ledger row, changing the frame's derived ``complete`` / ``failed``
+#:   status. The count rides one probe of ``wf_edge_flow_idx``.
+#:
+#: Why the legs are clocks and censuses, not row ids: PostgreSQL 18 and 19 ship no
+#: max(uuid) aggregate (``pg_proc`` has no uuid min/max), and the read that
+#: would replace it — the newest row's id, ``ORDER BY id DESC LIMIT 1`` —
+#: walks back from the newest row in the table: measured on PG 18.7 over a
+#: 200k-row ``jobs`` table whose watched run is the oldest, 52 ms against
+#: 25 ms for the clock leg over the same rows. The job, signal, and ledger
+#: censuses ride inside their existing aggregate scans; the edge census is
+#: the one additional flow-indexed probe named above.
+#:
+#: The frame's own seq carries the ordering, so equality of this string is
+#: the whole emit decision.
+_JOB_STATUS_REVISION_CENSUS = ", ".join(
+    f"'{status}', count(*) FILTER (WHERE n.status = '{status}')"
+    for status in sorted(ACTIVE_STATUSES | TERMINAL_STATUSES)
+)
+_JOB_REVISION_STATE = (
+    _JOB_STATUS_REVISION_CENSUS
+    + ", 'deps_pending_total', sum(n.deps_pending)"
+    + ", 'join_marker_rows', count(*) FILTER "
+    + "(WHERE n.metadata->>'blocking_reason' = 'join')"
+    + ", 'blocked_marker_rows', count(*) FILTER "
+    + "(WHERE n.metadata->>'blocking_reason' IS NOT NULL "
+    + "AND n.metadata->>'blocking_reason' NOT IN ('join', 'body_unavailable'))"
+)
+_LEDGER_REVISION_AGGREGATE = (
+    "SELECT max(l.last_change)::text || ':' || jsonb_object_agg(l.status, l.status_rows)::text "
+    "FROM (SELECT l.status, count(*) AS status_rows, max(l.updated_at) AS last_change "
+    'FROM "{schema}".wf_step_ledger l WHERE l.flow_id = $1 GROUP BY l.status) l'
+)
+_SIGNAL_REVISION_AGGREGATE = (
+    "SELECT max(s.last_change)::text || ':' || jsonb_object_agg(s.status, s.status_rows)::text "
+    "FROM (SELECT s.status, count(*) AS status_rows, "
+    "max(COALESCE(s.resolved_at, s.created_at)) AS last_change "
+    'FROM "{schema}".wf_signals s WHERE s.workflow_id = $1 GROUP BY s.status) s'
+)
+
 _RUN_REVISION_SQL = (
-    'SELECT COALESCE((SELECT max(l.updated_at)::text FROM "{schema}".wf_step_ledger l '
-    "  WHERE l.flow_id = $1), 'none') || ':' || "
-    'COALESCE((SELECT max(s.created_at)::text FROM "{schema}".wf_signals s '
-    "  WHERE s.workflow_id = $1), 'none') || ':' || "
-    'COALESCE((SELECT max(n.finished_at)::text FROM "{schema}".jobs n '
-    "  WHERE (n.metadata->>'flow_id')::uuid = $1 AND n.metadata ? 'flow_id'), 'none') "
+    "SELECT COALESCE((" + _LEDGER_REVISION_AGGREGATE + "), 'none') || ':' || "
+    "COALESCE((" + _SIGNAL_REVISION_AGGREGATE + "), 'none') || ':' || "
+    "(SELECT count(*)::text FROM \"{schema}\".wf_edge e WHERE e.flow_id = $1) || ':' || "
+    "COALESCE((SELECT max(GREATEST(n.created_at, n.started_at, n.finished_at))::text "
+    "       || ':' || jsonb_build_object("
+    + _JOB_REVISION_STATE
+    + ")::text FROM \"{schema}\".jobs n WHERE (n.metadata->>'flow_id')::uuid = $1 "
+    "  AND n.metadata ? 'flow_id' AND n.step_key IS NOT NULL), 'none') "
     "AS revision"
 )
 
@@ -848,9 +1050,14 @@ async def _stream_generator(
     run_id: uuid.UUID,
     cursor: int,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
+    *,
+    memo: _RevisionMemo,
 ) -> AsyncGenerator[str, None]:
     """The feed: snapshot-on-revision, full replacement each frame (the
     replay contract's body — see the module docstring).
+
+    *memo* is the router's revision memo (:class:`_RevisionMemo`); it is
+    keyed on the raw pool, so a rotated pool starts from its own answer.
 
     The session law (the shared ``session_gate``, ``taskq.web._sse_limit``):
     ``session_verifier`` re-runs before the first frame and
@@ -885,11 +1092,13 @@ async def _stream_generator(
             )
             return
         try:
-            async with pool.acquire() as conn:
-                row = await conn.fetchrow(_RUN_REVISION_SQL.format(schema=schema), run_id)
-                revision = str(row["revision"]) if row is not None else "0"
-                view: RunView | None = None
-                if revision != last_revision:
+            # The revision read is shared between this run's viewers (see
+            # _RevisionMemo): a page watched by several operators runs one
+            # aggregate per poll interval, not one per viewer.
+            revision = await memo.revision(pool, schema, run_id)
+            view: RunView | None = None
+            if revision != last_revision:
+                async with pool.acquire() as conn:
                     view = await fetch_run_view(conn, schema, run_id)
         except asyncpg.exceptions.UndefinedTableError:
             yield _frame(seq, {"status": "uninstalled", "detail": NOT_INSTALLED})
@@ -959,7 +1168,13 @@ async def _form_reason(request: Request) -> str | None:
 
 
 def register_actions(router: APIRouter) -> None:
-    """Attach the machine routes to *router*."""
+    """Attach the machine routes to *router*.
+
+    The run-stream revision memo is created here, once per mounted router, so
+    two admin apps in one process never share a cached revision for the same
+    ``(schema, run_id)`` against different databases.
+    """
+    run_revision_memo = _RevisionMemo(ttl=_REVISION_MEMO_TTL_S, clock=time.monotonic)
 
     @router.get("/api/runs/{run_id}/nodes/{node_key}")
     async def node_panel(  # pyright: ignore[reportUnusedFunction]
@@ -1182,7 +1397,9 @@ def register_actions(router: APIRouter) -> None:
         return StreamingResponse(
             release_after(
                 sse_slot,
-                _stream_generator(pool, schema, run_id, cursor, _session_verifier),
+                _stream_generator(
+                    pool, schema, run_id, cursor, _session_verifier, memo=run_revision_memo
+                ),
                 "wf-run-stream",
                 surface="admin",
             ),

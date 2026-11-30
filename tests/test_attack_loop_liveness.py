@@ -1348,7 +1348,8 @@ async def test_real_pool_cancelled_round_parked_on_exhausted_pool(
     await holder_ctx.__aenter__()  # exhaust the pool's one connection
     try:
         task = asyncio.create_task(_run_round(pool))
-        await asyncio.sleep(0.1)  # the round is now parked in the acquire wait
+        await asyncio.sleep(0)  # let the task enter pool.acquire() before timing the wait
+        await asyncio.sleep(0.15)  # the round is now parked in the acquire wait
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

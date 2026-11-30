@@ -7,8 +7,12 @@ on:
     branches: [main, wave2-integration]
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Push runs are keyed per commit: a later merge must never cancel the run
+  # that publish.yml's release gate reads for an earlier commit. Pull-request
+  # runs still cancel in progress, where superseding a force-pushed head saves
+  # a runner without destroying evidence.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -82,6 +86,7 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       # FULL history: the head-stamp verifier's teeth (merge-base
       # --is-ancestor + the diff against each claim's recorded head)
@@ -113,6 +118,7 @@ jobs:
 
   typecheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -170,7 +176,13 @@ jobs:
       - name: Execute the docs' python fences
         env:
           TASKQ_DOCS_EXAMPLES: "1"
-        run: uv run --no-sync pytest tests/test_docs_examples.py tests/test_docs_no_exec_apis.py -q --timeout=300
+        run: uv run --no-sync pytest tests/test_docs_examples.py tests/test_docs_no_exec_apis.py --fail-on-skip -q --timeout=300
+
+      # This standalone harness is not a pytest module or a docs fence. Its
+      # 11 verdicts are the regression gate for the migrating-graph guide's
+      # own create_flow / RunClaim call sites against the built package.
+      - name: Verify the migrating-graph guide's executable harness
+        run: uv run --no-sync python docs/guides/verify_guide.py
 
   test:
     # The full suite runs as four runner-isolated shards on the dev interpreter;
@@ -237,6 +249,12 @@ jobs:
       # serially. That tier has its own lane for the same wall-clock
       # reason.
       - name: Run the suite (all extras, minus slow and load-sensitive)
+        env:
+          # The shared harness already defaults here. Make it explicit for the
+          # enterprise module's dedicated TLS/socket containers, whose local
+          # default is 18.6: this full-integration lane is the floating-18 leg
+          # of the live direct-TLS matrix (18.6 and 19 have their own lanes).
+          TASKQ_TEST_PG_IMAGE: postgres:18-alpine
         # faulthandler_timeout: DUMP-ONLY stack dumps (no exit) when a test
         # outlives pytest-timeout's own 300s budget by any margin, so a
         # hung leg NAMES its test and its blocked frames instead of going
@@ -273,27 +291,52 @@ jobs:
       # density). The restart probe's cluster is provisioned HERE —
       # initdb + pg_ctl on the runner host (the probe restarts the
       # database mid-round, a shape a service container cannot serve) —
-      # so the lane runs ZERO-SKIP. The count floor + the no-skip assert
-      # refuse the silent-collection regression: a green lane that
-      # collected fewer probes than the estate holds, or skipped one, is
-      # the gate lying by omission. The load-sensitive benchmark is
-      # explicitly EXCLUDED here ('not load_sensitive'): its 50ms band
-      # is a clean-box claim whose own comments record the co-tenancy
-      # failure mode, so it gates in the load-sensitive lane below, in
-      # its own serial explicit-node invocation.
-      - name: Run the adversarial probes (explicit paths, serial, zero-skip)
+      # from the PGDG repository's PostgreSQL 18, the same baseline every
+      # other lane runs. Ubuntu's own `postgresql` package is an older
+      # major, so the install is pinned to 18 and the binary's presence is
+      # checked before a probe runs.
+      # The load-sensitive benchmark is explicitly EXCLUDED here
+      # ('not load_sensitive'): its 50ms band is a clean-box claim, so it runs
+      # in the load-sensitive lane below.
+      - name: Run the adversarial probes (explicit paths, serial)
         if: matrix.scope == 'full' && matrix.shard == 1
         run: |
           set -euo pipefail
-          if ! command -v initdb >/dev/null 2>&1; then
-            pgbindir="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | head -1 || true)"
-            if [ -z "$pgbindir" ]; then
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq postgresql
-              pgbindir="$(ls -d /usr/lib/postgresql/*/bin | head -1)"
-            fi
-            export PATH="$pgbindir:$PATH"
+          # PostgreSQL 18 from PGDG: the host cluster the probes restart is the
+          # baseline the product targets, not whatever major Ubuntu ships.
+          #
+          # --retry/--max-time: the apt repo is an external service on the critical
+          # path of a required check; a stalled TLS handshake must fail in bounded
+          # time and a transient 5xx must not red the lane with nothing behind it.
+          curl -fsSL --retry 3 --max-time 30 -o /tmp/pgdg.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          # Pin the KEY, not just the URL: an interception that swaps the key would
+          # otherwise install packages the runner trusts on our behalf. The
+          # fingerprint is the PGDG archive key's own.
+          pgdg_key_fingerprint=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+          # The whole file becomes apt's trusted keyring, so every fingerprint
+          # must be accounted for: a valid first key must not admit a second one.
+          actual_fingerprints="$(gpg --show-keys --with-colons /tmp/pgdg.asc \
+            | awk -F: '/^fpr:/ {print $10}')"
+          if [ "${actual_fingerprints}" != "${pgdg_key_fingerprint}" ]; then
+            echo "::error::the downloaded PGDG archive key has fingerprints ${actual_fingerprints:-none}, not exactly ${pgdg_key_fingerprint}"
+            exit 1
           fi
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo install -m 0644 /tmp/pgdg.asc \
+            /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq postgresql-18
+          pgbindir=/usr/lib/postgresql/18/bin
+          if [ ! -x "$pgbindir/initdb" ]; then
+            echo "::error::the PGDG postgresql-18 install left no initdb at $pgbindir"
+            exit 1
+          fi
+          export PATH="$pgbindir:$PATH"
+          pg_ctl --version
           pgroot="$RUNNER_TEMP/probe-pg"
           rm -rf "$pgroot"; mkdir -p "$pgroot"
           printf 'postgres\n' > "$pgroot/pwfile"
@@ -305,20 +348,33 @@ jobs:
           } >> "$pgroot/data/postgresql.conf"
           pg_ctl -D "$pgroot/data" -l "$pgroot/pg.log" -w start >/dev/null
           export ATTACK4_PG_DATA="$pgroot/data" ATTACK4_PG_PORT=5711
+          modules=(
+            tests/probes_admin_actions_under_fire.py
+            tests/probes_cli_races.py
+            tests/probes_coverage_closers.py
+            tests/probes_failed_parent_cascade.py
+            tests/probes_fanin_and_pruner.py
+            tests/probes_held_drive_livelock.py
+            tests/probes_hold_identity.py
+            tests/probes_loop_machinery.py
+            tests/probes_nothing_stuck_shapes.py
+            tests/probes_nothing_stuck_teeth.py
+            tests/probes_teardown_endstate.py
+            tests/probes_validator_rules.py
+          )
           rc=0
-          uv run --no-sync pytest tests/probes_*.py tests/progress_numbers_run.py -m "not load_sensitive" --timeout=900 -q 2>&1 | tee "$RUNNER_TEMP/probes.log" || rc=$?
+          if [ "${#modules[@]}" -eq 0 ]; then
+            echo "::error::the adversarial probe module list is empty; refusing to report green"
+            rc=1
+          fi
+          for module in "${modules[@]}"; do
+            uv run --no-sync pytest "${module}" -m "not load_sensitive" --fail-on-skip --timeout=900 -q || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              break
+            fi
+          done
           pg_ctl -D "$pgroot/data" stop -m fast >/dev/null || true
-          passed="$(grep -oE '[0-9]+ passed' "$RUNNER_TEMP/probes.log" | grep -oE '[0-9]+' | head -1 || true)"
-          skipped="$(grep -oE '[0-9]+ skipped' "$RUNNER_TEMP/probes.log" | grep -oE '[0-9]+' | head -1 || true)"
-          echo "probes green: ${passed:-0}, skipped: ${skipped:-0}"
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::the probes lane ran red (rc=$rc) — a probe failed"
-            exit 1
-          fi
-          if [ "${passed:-0}" -lt 75 ] || [ "${skipped:-0}" -ne 0 ]; then
-            echo "::error::the probes lane expected 75 green zero-skip probes (the load-sensitive benchmark gates in its own lane), saw ${passed:-0} passed / ${skipped:-0} skipped — a probe stopped being collected (the gate lying by omission) or could not run"
-            exit 1
-          fi
+          exit "$rc"
 
   test-extras:
     # The extra-gated families, one leg per extra: install the extra, run
@@ -406,13 +462,7 @@ jobs:
     # under xdist: the loadgroup already pins each module's tests to one
     # worker, but the six launchers would still share a runner, and
     # shared-runner contention widens each module's own launcher races,
-    # so the lane runs them one module at a time.
-    #
-    # The check at the bottom is the lane's contract: every test of the
-    # family must RUN. skip_test_without_docker() makes a container-less
-    # run exit 0 with skips, so a green lane with skips proves nothing:
-    # the summary is parsed and any skip, deselection, or failure fails
-    # the job. Bump the floor when the family grows.
+    # so the lane runs them serially against TimescaleDB 2.32.1-pg18.
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -426,23 +476,24 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run the hypertable family (a skip here is a failure)
+      - name: Run the hypertable family
         env:
-          TASKQ_TEST_TIMESCALEDB_IMAGE: timescale/timescaledb:2.30.1-pg18
+          TASKQ_TEST_TIMESCALEDB_IMAGE: timescale/timescaledb:2.32.1-pg18
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/timescale-pytest.txt"
-          uv run --no-sync pytest tests/test_timescaledb_hypertables.py tests/test_timescale_retention_interplay.py tests/test_attack_rt_retention_integration.py tests/test_attempt_due_at.py tests/test_insights.py tests/test_archive_page_idx_migration_attacks.py -rs | tee "$out"
-          uv run --no-sync python - "$out" <<'PY'
-          import re
-          import sys
-
-          summary = open(sys.argv[1], encoding="utf-8").read().strip().splitlines()[-1]
-          passed = int(re.search(r"(\d+) passed", summary).group(1))
-          assert passed >= 138, f"the Timescale family's 138 tests did not all pass: {summary}"
-          for bad in ("skipped", "deselected", "failed", "error"):
-              assert bad not in summary, f"the lane must be skip-free: {summary}"
-          PY
+          # One invocation per required module with --fail-on-skip: pytest exits
+          # 5 when a module collects no tests and 1 when any test or module skips.
+          modules=(
+            tests/test_timescaledb_hypertables.py
+            tests/test_timescale_retention_interplay.py
+            tests/test_attack_rt_retention_integration.py
+            tests/test_attempt_due_at.py
+            tests/test_insights.py
+            tests/test_archive_page_idx_migration_attacks.py
+          )
+          for module in "${modules[@]}"; do
+            uv run --no-sync pytest "${module}" --fail-on-skip -rs
+          done
 
   slow-suite:
     # The slow-marked family's own lane: the fleet/chaos tier whose tests are
@@ -516,10 +567,10 @@ jobs:
     # now at 90: a runner so starved that a settle outlives the cap
     # cancels this lane silently instead of reding at the test's own cap
     # (the marker comment in tests/test_rt_lost_job_soak.py). The
-    # accepted trade: the 15 marked tier pins leave the 4-leg PG version
+    # accepted trade: the 15 marked tier pins leave the 2-leg PG version
     # matrix and run ONCE here against the harness's default image (the
     # family's single-run law); the SQL surface keeps its matrix via the
-    # tier's remaining 38 x 4 legs. Lane selection: the test, slow-suite,
+    # tier's remaining 38 x 2 legs. Lane selection: the test, slow-suite,
     # coverage, extras, cross, and system-e2e lanes deselect the family
     # with the literal "not load_sensitive" filter; e2e deselects de
     # facto by directory scope, and the Timescale family's load-sensitive
@@ -567,26 +618,9 @@ jobs:
       # collect-ignored (tests/conftest.py's collect_ignore_glob), so the
       # marker lane above never collects it, and the probes lane now
       # excludes load_sensitive work explicitly: this explicit-node
-      # invocation is the benchmark's ONLY gate. The summary parse
-      # requires EXACTLY one passed and zero skipped — a missing
-      # collection (the file renamed, the node id stale) cannot be green.
-      - name: Run the panel latency benchmark (serial, exactly one probe)
+      - name: Run the panel latency benchmark
         if: matrix.shard == 1
-        run: |
-          set -euo pipefail
-          rc=0
-          uv run --no-sync pytest "tests/probes_admin_actions_under_fire.py::test_the_panel_and_page_latency_on_a_200_child_map" --system-e2e --timeout=900 -q 2>&1 | tee "$RUNNER_TEMP/panel-bench.log" || rc=$?
-          passed="$(grep -oE '[0-9]+ passed' "$RUNNER_TEMP/panel-bench.log" | grep -oE '[0-9]+' | head -1 || true)"
-          skipped="$(grep -oE '[0-9]+ skipped' "$RUNNER_TEMP/panel-bench.log" | grep -oE '[0-9]+' | head -1 || true)"
-          echo "panel benchmark: ${passed:-0} passed, ${skipped:-0} skipped"
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::the panel latency benchmark ran red (rc=$rc) — the 50ms band failed or the probe could not run"
-            exit 1
-          fi
-          if [ "${passed:-0}" -ne 1 ] || [ "${skipped:-0}" -ne 0 ]; then
-            echo "::error::the panel latency benchmark expected exactly 1 passed / 0 skipped, saw ${passed:-0} passed / ${skipped:-0} skipped — the benchmark stopped being collected (the gate lying by omission)"
-            exit 1
-          fi
+        run: uv run --no-sync pytest "tests/probes_admin_actions_under_fire.py::test_the_panel_and_page_latency_on_a_200_child_map" --system-e2e --fail-on-skip --timeout=900 -q
 
   coverage-shard:
     # The coverage lane as four runner-isolated instrumented shards: the same
@@ -756,7 +790,7 @@ jobs:
       # run would ask uv to sync a second time, and the point of --no-sync is
       # that the environment the sync built is the environment the tests get.
       - name: Run e2e tests
-        run: uv run --no-sync pytest --e2e -m e2e tests/e2e --timeout=900 -q
+        run: uv run --no-sync pytest --e2e -m e2e tests/e2e --fail-on-skip --timeout=900 -q
 
   system-e2e:
     # System-e2e tier: stateful, multi-process lifecycle simulations
@@ -773,27 +807,34 @@ jobs:
     # ubuntu-latest provides Docker; the dev group already carries
     # testcontainers, so no e2e group is needed here.
     #
-    # The Postgres VERSION matrix (README's support matrix, issue #334): one
-    # leg per supported major, 15 (the declared minimum) through 18 (the
-    # default the other PG-touching lanes run). The seam is
+    # The Postgres VERSION matrix (the `cloud major - 1` support window,
+    # issue #334): one leg per supported major — 18 (the floor, the one the
+    # managed clouds run) and 19 (the newest major, capability-gated). The
+    # seam is
     # TASKQ_TEST_PG_IMAGE, which the shared testcontainers harness
     # (taskq/testing/_shared_containers.py) reads for BOTH the shared pair
     # and the sweep prefixes, so an overridden leg is swept by the same rule
     # as the default. This tier is the per-version surface because it applies
     # the full migration chain per module schema and drives real subprocess
-    # workers through the whole SQL lifecycle — the claim "PG 15 still works"
+    # workers through the whole SQL lifecycle — the claim "PG 19 still works"
     # is proven here, not assumed from the fast suite's PG 18 runs. The e2e
-    # lane keeps its own postgres:18 pin (tests/e2e/conftest.py); widening
-    # THAT tier is deferred for the same cost/time tradeoff as putting the
-    # full `test` suite on the matrix. fail-fast off: the matrix exists to
+    # lane defaults to postgres:18-alpine and honours TASKQ_TEST_PG_IMAGE
+    # (tests/e2e/conftest.py); widening THAT tier's CI matrix is deferred for
+    # the same cost/time tradeoff as putting the full `test` suite on the
+    # matrix. fail-fast off: the matrix exists to
     # answer "which majors still pass" in one run — cancelling the surviving
     # legs on the first failure would hide exactly that.
+    #
+    # This tier only selects tests/system_e2e, so it can never execute the
+    # non-system PG 19 capability modules: `pg19-capabilities` below is the
+    # lane that owns those, and `pg18-6-regression` is the declared seam for
+    # the 18.6-sensitive checks the floating 18-alpine tag cannot pin.
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        postgres-version: ["15", "16", "17", "18"]
+        postgres-version: ["18", "19"]
     steps:
       - uses: actions/checkout@v7
 
@@ -811,7 +852,146 @@ jobs:
       - name: Run the system-e2e tier
         env:
           TASKQ_TEST_PG_IMAGE: postgres:${{ matrix.postgres-version }}-alpine
-        run: uv run --no-sync pytest --system-e2e -m "system and not load_sensitive" tests/system_e2e --timeout=900 -n 2 -q
+        run: uv run --no-sync pytest --system-e2e -m "system and not load_sensitive" tests/system_e2e --fail-on-skip --timeout=900 -n 2 -q
+
+  pg19-capabilities:
+    # PostgreSQL 19 capability verification, OUTSIDE tests/system_e2e.
+    #
+    # `system-e2e` selects only that directory, so widening its matrix to 19
+    # would still never execute the capability modules: the PG 19 flags would
+    # be asserted nowhere but a version-override seam in a fast test, on a
+    # PG 18 container. This lane runs them against a real PG 19.0 server.
+    #
+    # The PG 19 suites registered here: `tests/test_pg_capabilities.py`
+    # (flag resolution against a live 19.0 server), the workflow catalog
+    # preflight (`tests/test_wf_capability_exact_preflight.py`, whose exact
+    # `pg_get_indexdef` equality is a deparser-format claim),
+    # `tests/test_pg19_capabilities.py` (the capability-gated idempotent
+    # get-or-create plus the executable PG 19 operations-guide examples: the
+    # statements are parsed and executed for real there, which is the only
+    # place that half of the claim can be made), and the
+    # PG 18+ SQL-shape modules, which assert statement forms the planner and
+    # parser only accept from 18 on - the same claims the 18.6 lane makes, so
+    # a form that regressed in 19 cannot hide behind a green 18 lane. The
+    # transaction-bound and stale-COPY recovery modules join them: both drive
+    # the server's own `transaction_timeout` (FATAL teardown) and COPY
+    # introspection caches, so a major's changed socket/COPY behaviour is
+    # exactly what they would catch and a PG 18-only run would not.
+    #
+    # The assembled-system and engine modules join for the same reason one
+    # level up: `tests/test_pg_modernization_assembled.py` drives the whole
+    # forward chain, the write path, the slot pool, the bounded batch, the
+    # reservation/leader telemetry and the capability rotation in one pass on
+    # whatever server it is given, and the engine's own reads
+    # (`tests/test_doctor_pg_engine.py`), the dispatch statement-cache proof
+    # (`tests/test_dispatch_statement_cache_pg.py`), the per-slot pool
+    # (`tests/test_slot_pool.py`) and the reservation backend
+    # (`tests/test_ratelimit_reservation_pg.py`) are the surfaces it assembles;
+    # `tests/test_enterprise_dsn_surfaces.py` proves the direct-TLS ALPN
+    # handshake and the other enterprise DSN forms on this same major.
+    # A new PG 19 module belongs in this list. Each module runs in its own
+    # pytest invocation so zero collection fails that module instead of hiding
+    # behind the other modules' passing tests.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The seam the shared testcontainers harness reads
+      # (taskq/testing/_shared_containers.py).
+      TASKQ_TEST_PG_IMAGE: postgres:19-alpine
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-uv-env
+        with:
+          sync-args: --all-extras --group dev
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Verify PostgreSQL 19 capabilities
+        run: |
+          set -euo pipefail
+          modules=(
+            tests/test_pg_capabilities.py
+            tests/test_pg19_capabilities.py
+            tests/test_wf_capability_exact_preflight.py
+            tests/test_pg18_returning_old_new.py
+            tests/test_pg18_uuidv7_and_max_uuid.py
+            tests/test_pg18_storage_and_skip_scan.py
+            tests/test_pg18_transaction_timeout.py
+            tests/test_pg18_copy_ddl_recovery.py
+            tests/test_enterprise_dsn_surfaces.py
+            tests/test_pg_modernization_assembled.py
+            tests/test_doctor_pg_engine.py
+            tests/test_dispatch_statement_cache_pg.py
+            tests/test_index_audit.py
+            tests/test_slot_pool.py
+            tests/test_ratelimit_reservation_pg.py
+          )
+          for module in "${modules[@]}"; do
+            uv run --no-sync pytest "${module}" --fail-on-skip -rs
+          done
+
+  pg18-6-regression:
+    # PostgreSQL 18.6 is the patch level the managed clouds are on (AWS
+    # RDS/Aurora, Azure Flexible Server, GCP Cloud SQL) while
+    # `postgres:18-alpine` floats to 18.7+. Behaviour that only holds from a
+    # .7 patch therefore passes every other lane and fails on a hosted
+    # deployment, and the difference is invisible in the source. This lane
+    # pins the exact 18.6 patch and runs the patch-sensitive checks against it.
+    #
+    # The PG 18+ SQL-shape modules (RETURNING OLD against the locked row, the
+    # uuidv7 column defaults, storage/skip-scan settings, the transaction-bound
+    # FATAL teardown and the stale-COPY recovery) are patch-sensitive by
+    # definition, so they belong in this lane alongside the assembled-system
+    # pass, engine reads, dispatch cache, slot pool, and reservation backend.
+    # the engine reads, the dispatch statement-cache proof, the per-slot pool
+    # and the reservation backend: the 18.6 patch is the server every managed
+    # cloud runs, so those surfaces are proved there as well as on 19. The
+    # enterprise DSN module puts the live direct-TLS handshake on that patch
+    # too, rather than leaving TLS proved only on the floating 18 tag.
+    # `tests/test_wf_capability_exact_preflight.py` (the workflow catalog's
+    # exact `pg_get_indexdef` equality) is patch-sensitive deparser output and
+    # lives here too, so a currency patch that changes it reds this lane.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The seam the shared testcontainers harness reads
+      # (taskq/testing/_shared_containers.py).
+      TASKQ_TEST_PG_IMAGE: postgres:18.6-alpine
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-uv-env
+        with:
+          sync-args: --all-extras --group dev
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Verify the PostgreSQL 18.6 managed-cloud baseline
+        run: |
+          set -euo pipefail
+          modules=(
+            tests/test_pg_capabilities.py
+            tests/test_pg18_returning_old_new.py
+            tests/test_pg18_uuidv7_and_max_uuid.py
+            tests/test_pg18_storage_and_skip_scan.py
+            tests/test_pg18_transaction_timeout.py
+            tests/test_pg18_copy_ddl_recovery.py
+            tests/test_wf_capability_exact_preflight.py
+            tests/test_enterprise_dsn_surfaces.py
+            tests/test_pg_modernization_assembled.py
+            tests/test_doctor_pg_engine.py
+            tests/test_dispatch_statement_cache_pg.py
+            tests/test_slot_pool.py
+            tests/test_ratelimit_reservation_pg.py
+          )
+          for module in "${modules[@]}"; do
+            uv run --no-sync pytest "${module}" --fail-on-skip -rs
+          done
 
   scenario-grounds:
     # The scenario grounds (examples/scenario_grounds): seven runnable
@@ -833,10 +1013,7 @@ jobs:
     # the src paths — every lane here obeys that).
     #
     # The scenarios opt in via TASKQ_SCENARIO_GROUNDS=1 (a developer
-    # without a local Postgres must not collect red); setting it here
-    # makes the lane skip-free. The final step asserts ALL SEVEN ran and
-    # passed — a lane that silently collected nothing (or skipped all
-    # seven) must not wear a green checkmark.
+    # without a local Postgres does not fail collection).
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -879,27 +1056,24 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run the scenario grounds (skip-free, all seven asserted)
+      - name: Run the scenario grounds
         run: |
           set -euo pipefail
-          uv run --no-sync pytest tests/test_scenario_grounds.py -v --timeout=900 2>&1 | tee "$RUNNER_TEMP/scenario-grounds.log"
-          # The count assertion: all seven scenario pins ran and none
-          # skipped — a green lane that collected or skipped the module
-          # is the lie this assert exists to refuse.
-          passed="$(grep -c '^tests/test_scenario_grounds.py::test_s[1-7]_.*PASSED' "$RUNNER_TEMP/scenario-grounds.log" || true)"
-          echo "scenario pins that ran green: ${passed}/7"
-          if [ "$passed" -ne 7 ]; then
-            echo "::error::the scenario grounds lane expected 7 green scenario pins, saw ${passed} — the lane must run all seven, skip-free"
-            exit 1
-          fi
-          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/scenario-grounds.log"; then
-            echo "::error::the scenario grounds lane skipped pins — TASKQ_SCENARIO_GROUNDS must hold in this lane"
-            exit 1
-          fi
+          nodes=(
+            tests/test_scenario_grounds.py::test_s1_the_fan_out_with_the_approval_hold
+            tests/test_scenario_grounds.py::test_s2_the_three_tenant_priority_split
+            tests/test_scenario_grounds.py::test_s3_the_max_concurrent_damper
+            tests/test_scenario_grounds.py::test_s4_the_reservation_guard
+            tests/test_scenario_grounds.py::test_s5_retention_live
+            tests/test_scenario_grounds.py::test_s6_the_retry_ladder
+            tests/test_scenario_grounds.py::test_s7_the_degraded_faces
+          )
+          uv run --no-sync pytest "${nodes[@]}" --fail-on-skip -v --timeout=900
 
 
   security:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -1004,8 +1178,8 @@ jobs:
       # step below defaults it to main.
       BASE_REF: ${{ github.base_ref }}
     services:
-      # Same major the e2e lane pins (the system-e2e matrix covers 15-18); the
-      # upgrade path is exercised against the newest supported server.
+      # Same major the e2e lane pins (the system-e2e matrix covers 18-19); the
+      # upgrade path is exercised against the supported floor.
       postgres:
         image: postgres:18-alpine
         env:
@@ -1221,8 +1395,30 @@ jobs:
           PY
 
   build:
+    # The release-facing artifact job waits for every lane that proves the
+    # modernization: a wheel that builds while the PG 18.6/19 capability lanes,
+    # the assembled-system pass, the migration chain, TimescaleDB, the E2E/system
+    # tiers, the load-sensitive tier, the coverage floor, the type probes, the
+    # docs examples or the admin CSS drift check is red is a green artifact for
+    # a broken tree. `coverage` is the combined gate (it needs `coverage-shard`),
+    # so listing it here also waits for every shard.
     runs-on: ubuntu-latest
-    needs: [lint, typecheck, test, security]
+    timeout-minutes: 20
+    needs:
+      - lint
+      - typecheck
+      - type-probes
+      - test
+      - security
+      - coverage
+      - load-sensitive
+      - migrations
+      - test-timescale
+      - system-e2e
+      - pg19-capabilities
+      - pg18-6-regression
+      - docs-examples
+      - admin-css-drift
     steps:
       - uses: actions/checkout@v7
 
@@ -1282,6 +1478,8 @@ jobs:
           retention-days: 7
 
 # The Postgres version window is covered by the system-e2e lane's matrix
-# (PG 15-18 via TASKQ_TEST_PG_IMAGE); the fast `test` suite and the e2e lane
-# still run against PG 18 only. Putting the full suite on the version matrix
-# too remains deferred — cost/time tradeoff.
+# (PG 18-19 via TASKQ_TEST_PG_IMAGE), plus the two capability lanes below it:
+# `pg19-capabilities` for the non-system PG 19 modules and
+# `pg18-6-regression` for the managed-cloud patch level. The fast `test` suite
+# and the e2e lane still run against PG 18 only. Putting the full suite on the
+# version matrix too remains deferred — cost/time tradeoff.

@@ -29,15 +29,67 @@ from __future__ import annotations
 # memoized replay returns the wrong child's result). The expression spells the
 # index verbatim — an ON CONFLICT target infers only an arbiter carrying the
 # identical expression.
-LEDGER_CLAIM_SQL = """\
+#
+# THE TWO ROW SOURCES. Both arms share the arbiter and the RETURNING shape
+# (one spelling of the claim); they differ in the row they insert, and the
+# difference is the ATTEMPT-ENTRY GUARD. ``_VALUES_ROW`` records the claim
+# unconditionally — the reiteration claim (a loop iteration's own ledger row,
+# ``ctx.substep``) runs INSIDE an attempt whose entry already proved the job
+# live, and a cancel mid-body is answered by the terminal CAS, never by
+# refusing the record. ``_LIVE_ROW`` inserts only if the job IS the
+# claimant's own live claim — same row, ``running``, the attempt and epoch
+# this claim was granted — and it inserts NOTHING otherwise, so a caller that
+# lost the row gets no claim back and must not execute. That is the entry
+# door's half of the fleet-claim law: a dispatch grant (or a dev CAS) is the
+# RIGHT to run a step, and the right ends when the row leaves ``running``
+# (cancel, cascade, lease lapse). Recording a fresh ``running`` claim after
+# that point would put a live ledger row — and the body's external effects —
+# beside an already-terminal job, which no later fence can retract.
+_LEDGER_CLAIM_TEMPLATE = """\
 INSERT INTO {schema}.wf_step_ledger
     (id, flow_id, job_id, step_key, map_index, attempt, claim_epoch, status)
-VALUES ($1, $2, $3, $4, $5::bigint, $6, $7, 'running')
+{row_source}
 ON CONFLICT (flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch) DO UPDATE
     SET updated_at = clock_timestamp()
 RETURNING id, flow_id, job_id, step_key, map_index, attempt, status,
           result, error_class, error_message, updated_at
 """
+
+_VALUES_ROW = """\
+VALUES ($1, $2, $3, $4, $5::bigint, $6, $7, 'running')"""
+
+_LIVE_ROW = """\
+-- THE ATTEMPT-ENTRY GUARD: the caller's own claim, read in the SAME
+-- statement that records it (never check-then-insert). ``$3`` is the job,
+-- ``$6``/``$7`` the attempt and claim epoch the caller was granted; a job
+-- that has left ``running`` — or that a peer re-claimed (a new attempt or
+-- epoch) — yields no row, so no claim is recorded and the caller executes
+-- nothing.
+--
+-- THE ROW LOCK IS THE ADMISSION ORDER. A bare read can take its snapshot
+-- before a terminal commit and then insert afterwards while the statement is
+-- still in flight, admitting a body after the terminal verdict. FOR UPDATE
+-- arbitrates the two writers: when the terminal
+-- wins, the locked read re-checks status/attempt/epoch against the row version
+-- it waited for and yields nothing; when the entry claim wins, the attempt is
+-- admitted before the terminal and its post-win fence owns the record. The
+-- lock lasts only for this autocommit statement, never across body code, and
+-- jobs → ledger is the runtime's canonical queue → child lock order.
+SELECT $1, $2, $3, $4, $5::bigint, $6::smallint, $7::bigint, 'running'
+FROM {schema}.jobs AS j
+WHERE j.id = $3
+  AND j.status = 'running'
+  AND j.attempt = $6::smallint
+  AND j.claim_epoch = $7::bigint
+FOR UPDATE OF j"""
+
+LEDGER_CLAIM_SQL = _LEDGER_CLAIM_TEMPLATE.replace("{row_source}", _VALUES_ROW)
+
+#: The ATTEMPT-ENTRY claim: :data:`LEDGER_CLAIM_SQL` whose insert is gated on
+#: the job still being the caller's live claim (see ``_LIVE_ROW``). Returns no
+#: row when the caller's claim is gone — the caller's refusal contract is to
+#: execute nothing (the row's owner already owns the disposition).
+LEDGER_CLAIM_IF_LIVE_SQL = _LEDGER_CLAIM_TEMPLATE.replace("{row_source}", _LIVE_ROW)
 
 
 # The ``ctx.substep`` claim: LEDGER_CLAIM_SQL's substep-scoped
@@ -108,7 +160,10 @@ SELECT attempt, status, result, error_class, error_message, job_id
 FROM {schema}.wf_step_ledger
 WHERE flow_id = $1
   AND step_key = $2
-  AND ((map_index = $3::bigint) OR ($3::bigint IS NULL AND map_index IS NULL))
+  -- The arbiter's own null-safe spelling (wf_step_ledger_claim_uniq keys on
+  -- COALESCE(map_index, -1)): an expression the planner can match to the
+  -- index, where an OR-NULL pair is only a filter.
+  AND COALESCE(map_index, -1) = COALESCE($3::bigint, -1)
   AND status IN ('succeeded', 'failed')
 ORDER BY attempt DESC, claim_epoch DESC, created_at DESC, id DESC
 LIMIT 1
@@ -136,7 +191,7 @@ FROM {schema}.wf_step_ledger
 WHERE flow_id = $1
   AND step_key = ANY($2::text[])
   AND job_id = $3
-  AND ((map_index = $4::bigint) OR ($4::bigint IS NULL AND map_index IS NULL))
+  AND COALESCE(map_index, -1) = COALESCE($4::bigint, -1)
   AND status IN ('succeeded', 'failed')
   AND (step_key = $2[1] OR $5::text IS NULL OR created_at >= (
         SELECT min(i.created_at) FROM {schema}.wf_step_ledger AS i
@@ -240,17 +295,42 @@ WHERE id = $1
 # (idempotency_scope, idempotency_key) arbiter is the rememberer. The root
 # row is the run: its status is the run's status (the linearization point
 # every flow-status leg checks), step_key names the entry step.
-FLOW_RUN_INSERT_SQL = """\
+#
+# The arbiter's two renders share the insert; only the conflict clause differs.
+# On PostgreSQL 18 the conflicting run's id and status come from the follow-up
+# read (DO NOTHING returns no row), which is a second round trip and a second
+# snapshot - the existing run can be pruned in between. On PostgreSQL 19 an
+# unlocked ``DO SELECT`` returns the existing run itself in the same round trip
+# with no heap write, which is why its ``RETURNING`` projects ``NEW``'s columns
+# (the stored row) beside the arbiter's verdict.
+_FLOW_RUN_INSERT_VALUES = """\
 INSERT INTO {schema}.jobs
     (id, actor, queue, payload, attempt, max_attempts, retry_kind,
      step_key, trace_id, metadata, idempotency_scope, idempotency_key,
      required_worker_schema, run_epoch)
 VALUES ($1, $2, $3, $4::jsonb, 0, $5, $6, '__flow__', $7, $8::jsonb, $9, $10, $11, 1)
+"""
+
+_FLOW_RUN_INSERT_ON_CONFLICT_FLOOR = """\
 ON CONFLICT (idempotency_scope, idempotency_key)
     WHERE idempotency_key IS NOT NULL
 DO NOTHING
-RETURNING id, status::text, required_worker_schema
+RETURNING false AS existed, id, status::text, required_worker_schema
 """
+
+_FLOW_RUN_INSERT_ON_CONFLICT_DO_SELECT = """\
+ON CONFLICT (idempotency_scope, idempotency_key)
+    WHERE idempotency_key IS NOT NULL
+DO SELECT
+RETURNING (OLD.id IS NOT NULL) AS existed, NEW.id AS id, NEW.status::text AS status,
+          NEW.required_worker_schema AS required_worker_schema
+"""
+
+FLOW_RUN_INSERT_SQL = _FLOW_RUN_INSERT_VALUES + _FLOW_RUN_INSERT_ON_CONFLICT_FLOOR
+
+#: The PostgreSQL 19 render: one round trip for a fresh run and for a
+#: conflicting one, with the existing run's own row answering the conflict.
+FLOW_RUN_INSERT_DO_SELECT_SQL = _FLOW_RUN_INSERT_VALUES + _FLOW_RUN_INSERT_ON_CONFLICT_DO_SELECT
 
 
 FLOW_RUN_READ_SQL = """\

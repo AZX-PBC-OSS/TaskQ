@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import structlog.testing
@@ -20,6 +20,7 @@ import structlog.testing
 from taskq import TaskQ
 from taskq.auth import PgCredential, make_pg_pool_factory
 from taskq.testing.assertions import wait_for
+from tests._pg_capability_stub import pg_capability_checkout
 
 
 class _LeaseProvider:
@@ -40,6 +41,11 @@ class _LeaseProvider:
 class _FakePool:
     def __init__(self) -> None:
         self.closed = asyncio.Event()
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The open-time capability probe's one checkout (see
+        # tests/_pg_capability_stub); no query runs on these pools.
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         self.closed.set()
@@ -117,7 +123,7 @@ async def test_a_token_provider_is_never_rebuilt_automatically() -> None:
     connection; no rotation task is started and the provider is asked only
     at open."""
     provider = _LeaseProvider(lease_duration=None, username=False)
-    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())):
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=_FakePool())):
         async with TaskQ(dsn="postgresql://u:p@h/db", pg_provider=provider, schema="taskq") as tq:
             assert tq._reload_task is None  # pyright: ignore[reportPrivateUsage]  # Why: the absence of the task is the contract.
             await asyncio.sleep(0.05)

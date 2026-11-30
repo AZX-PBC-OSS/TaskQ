@@ -742,6 +742,12 @@ class _FailingEventConn:
     ) -> Any:  # Why: asyncpg transaction context manager type is not statically exported
         return self._conn.transaction()
 
+    def is_in_transaction(self) -> bool:
+        return self._conn.is_in_transaction()
+
+    def is_closed(self) -> bool:
+        return self._conn.is_closed()
+
 
 class TestPollReclaimEvents:
     """poll_reclaim_events - fleet-wide cursor-based reclaim event polling.

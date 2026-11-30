@@ -15,13 +15,22 @@ import logging
 import math
 import os
 import re
+from collections.abc import Iterable
 from datetime import timedelta
 from pathlib import Path
 from types import UnionType
 from typing import Self, Union, get_args, get_origin
 from uuid import UUID
 
-from dotenvmodel import DotEnvConfig, Field, ValidationError, ValidatorContext
+from dotenvmodel import (
+    DotEnvConfig,
+    DotenvLayer,
+    Field,
+    LoadParams,
+    ValidationError,
+    ValidatorContext,
+    read_env_files,
+)
 from dotenvmodel.types import PostgresDsn, RedisDsn, SecretStr
 
 from taskq._close import worst_case_teardown_tail
@@ -33,8 +42,13 @@ from taskq.backend._protocol import (
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name validator; the enqueue and actor chokepoints run the same one, so the charset cannot drift between them.
 )
 from taskq.connections import (
+    DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,
     DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
+    DEFAULT_PG_CONNECT_TIMEOUT,
+    DEFAULT_POOL_MAX_QUERIES,
     DEFAULT_STATEMENT_CACHE_SIZE,
+    POOL_MIN_SIZE_AUTO,
+    same_pg_endpoint,
 )
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
@@ -264,6 +278,41 @@ def _schema_name_validator(value: str, ctx: ValidatorContext) -> str:
     return value
 
 
+def _finite_float_or_none(value: float | None, ctx: ValidatorContext) -> float | None:
+    """``_finite_float`` for a field whose ``None`` means "unset".
+
+    ``None`` is dotenvmodel's "no value" sentinel and is left alone; any
+    supplied value must still be finite (:func:`_finite_float`), where the
+    ``ge`` bound alone would admit ``nan``.
+    """
+    if value is None:
+        return None
+    return _finite_float(value, ctx)
+
+
+def _pool_min_size_validator(value: str, ctx: ValidatorContext) -> str:
+    """Refuse a ``pool_min_size`` that is neither ``auto`` nor a count.
+
+    The field is a choice token rather than a number: dotenvmodel cannot
+    coerce a ``int | Literal["auto"]`` union, so the value stays a string
+    here and :func:`taskq.connections.resolve_pool_min_size` parses it at
+    the pool sites. Validating in the hook (rather than with ``regex=``)
+    keeps the check running under ``load_from_dict(..., validate=False)``,
+    the same reason ``_schema_name_validator`` uses a hook, and rejecting
+    ``-1`` here is what stops a negative floor reaching asyncpg, which
+    refuses it with a bare ValueError naming no setting.
+    """
+    text = str(value).strip().lower()
+    if text == POOL_MIN_SIZE_AUTO:
+        return POOL_MIN_SIZE_AUTO
+    if text.isdecimal():
+        return text
+    raise ValueError(
+        f"{ctx.field_name} must be '{POOL_MIN_SIZE_AUTO}' or a non-negative "
+        f"integer (the asyncpg connection floor), got {value!r}"
+    )
+
+
 def _finite_float(value: float, ctx: ValidatorContext) -> float:
     """Refuse a non-finite float (``nan``/``inf``) in any duration or budget field.
 
@@ -313,6 +362,21 @@ class _NoEnvFilesWarningFilter(logging.Filter):
         return not record.getMessage().startswith("No .env files found")
 
 
+def _cascade_value(env_var_name: str, params: LoadParams, layer: DotenvLayer | None) -> str | None:
+    """One variable's winner across the two value sources ``load()`` reads.
+
+    dotenvmodel applies its ``override`` policy once, against the whole
+    layer; this is the same policy for one name (the private
+    ``config._resolve_raw_value``, restated - see
+    :meth:`TaskQSettings.resolve_cascade_values`).
+    """
+    os_value = os.environ.get(env_var_name) if params.read_environ else None
+    file_value = layer.values.get(env_var_name) if layer is not None else None
+    if params.override:
+        return file_value if file_value is not None else os_value
+    return os_value if os_value is not None else file_value
+
+
 class TaskQSettings(DotEnvConfig):
     """Top-level TaskQ runtime configuration."""
 
@@ -328,16 +392,45 @@ class TaskQSettings(DotEnvConfig):
         "from route through a transaction-mode pooler (PgBouncer pool_mode=transaction, "
         "RDS Proxy, Supavisor). asyncpg cannot detect a pooler from the wire protocol - "
         "PgBouncer speaks plain Postgres - so the operator declares the topology. When "
-        "True every pool TaskQ builds disables the prepared-statement cache "
-        "(statement_cache_size=0, max_cached_statement_lifetime=0, overriding "
+        "True every pool that actually reaches the declared pooler disables the "
+        "prepared-statement cache (statement_cache_size=0, "
+        "max_cached_statement_lifetime=0, overriding "
         "TASKQ_STATEMENT_CACHE_SIZE / TASKQ_MAX_CACHED_STATEMENT_LIFETIME) so a prepared "
-        "statement can never outlive the server connection a pooler remaps underneath it, "
+        "statement can never outlive the server connection a pooler remaps underneath it. "
+        "Direct roles in a split-DSN topology keep their caches, and "
+        "TASKQ_PG_POOLER_PREPARED_STATEMENTS can re-enable them on pooler-facing roles. "
         "and the worker treats pooler-remap statement errors (SQLSTATE 26000 "
         "unnamed_prepared_statement, 42P05 duplicate_prepared_statement) as transient "
         "instead of loud surprises. Applies only to pools TaskQ builds: bring-your-own "
         "pools (WorkerConnections factories, a caller-supplied pool) must set the same "
         "create_pool kwargs themselves. Leave False when every DSN reaches Postgres "
         "directly.",
+    )
+    pg_pooler_prepared_statements: bool = Field(
+        default=False,
+        description="TASKQ_PG_POOLER_PREPARED_STATEMENTS. Opt into prepared "
+        "statements across a transaction-mode pooler, for a PgBouncer >= 1.21 "
+        "configured with max_prepared_statements (or a pooler that likewise "
+        "tracks server-side prepared statements). Under TASKQ_PG_IS_POOLED the "
+        "statement cache is otherwise forced to 0/0; setting this keeps the "
+        "tuned TASKQ_STATEMENT_CACHE_SIZE / TASKQ_MAX_CACHED_STATEMENT_LIFETIME "
+        "pair on the pooler-facing roles instead. Only correct when the pooler "
+        "really does track prepared statements across server-connection remaps: "
+        "on a plain transaction-mode pooler the first "
+        "rebind fails with SQLSTATE 26000. Leave False unless the pooler is "
+        "configured for it.",
+    )
+    pg_direct_tls: bool = Field(
+        default=False,
+        description="TASKQ_PG_DIRECT_TLS. Connect to Postgres with direct TLS "
+        "(TLS from the first byte, negotiated by the postgresql ALPN protocol, "
+        "PostgreSQL 17+) instead of STARTTLS. Applied to every pool TaskQ builds "
+        "and every dedicated connection it opens. Requires an explicit "
+        "sslmode=require, verify-ca or verify-full in the DSN: the setting is "
+        "rejected with a dotenvmodel ValidationError at settings load when the DSN "
+        "carries no sslmode or sslmode=disable/allow/prefer, which negotiate STARTTLS. Leave False "
+        "(the default) for STARTTLS, for a PgBouncer in front of PostgreSQL, or "
+        "for a server without TLS.",
     )
     schema_name: str = Field(
         default="taskq",
@@ -519,6 +612,7 @@ class TaskQSettings(DotEnvConfig):
     reload_interval: float | None = Field(
         default=None,
         gt=0,
+        validator=_finite_float_or_none,
         description="TASKQ_RELOAD_INTERVAL (seconds). Cadence of the credential "
         "hot-reload (the same path as SIGHUP) on the worker and on `taskq ui "
         "serve`: every provider-backed pool and connection is rebuilt on a "
@@ -622,8 +716,9 @@ class TaskQSettings(DotEnvConfig):
         default=DEFAULT_STATEMENT_CACHE_SIZE,
         ge=0,
         description="TASKQ_STATEMENT_CACHE_SIZE. Size of the per-connection "
-        "prepared-statement LRU asyncpg keeps on every pool TaskQ builds. "
-        "asyncpg's default of 100 thrashes on TaskQ's read paths, "
+        "prepared-statement LRU asyncpg keeps on TaskQ's role pools. "
+        "The per-slot actor pool caps this at 32 entries because actor SQL "
+        "is not a closed statement family. asyncpg's default of 100 thrashes on TaskQ's read paths, "
         "list_jobs alone renders 384+ filter-combination SQL variants (a "
         "measured 90-96% steady-state miss rate, each miss re-paying the "
         "Parse/Describe round trips; see benchmarks/ab_stmt_cache.py and "
@@ -644,6 +739,102 @@ class TaskQSettings(DotEnvConfig):
         "updates, sweeps) prepared across ticks without pinning prepared "
         "plans for the process lifetime. 0 caches statements indefinitely. "
         "Same TaskQ-built-pools-only scope as statement_cache_size.",
+    )
+    max_cacheable_statement_size: int = Field(
+        default=DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,
+        ge=1024,
+        description="TASKQ_MAX_CACHEABLE_STATEMENT_SIZE (bytes). Longest "
+        "statement text asyncpg will prepare and cache on every pool TaskQ "
+        "builds. asyncpg's own default is 15 KiB, which is below TaskQ's "
+        "largest rendered write statement (the comment-stripped dispatch "
+        "claim is ~20 KB, the reclaim sweep ~5 KB - the sizes "
+        "tests/test_sql_comment_strip.py pins), so with the shipped default "
+        "the claim is re-parsed and re-planned on every round no matter what "
+        "TASKQ_STATEMENT_CACHE_SIZE says. 128 KiB (the default here) covers "
+        "it with headroom. The bound that matters with a raised cap is "
+        "memory: the per-connection cost is at most this value times "
+        "TASKQ_STATEMENT_CACHE_SIZE. Direct dispatcher connections pin "
+        "plan_cache_mode=force_custom_plan at connect and in each release "
+        "reset batch, so the cached claim is always planned against its "
+        "bound values without an extra claim-round statement. Behind a "
+        "prepared-statement-capable transaction pooler the dispatcher keeps "
+        "asyncpg's 15 KiB cap for the claim instead, leaving it unnamed and "
+        "custom-planned without relying on session state across a remap.",
+    )
+
+    # -- Pool lifecycle --------------------------------------------------
+    pool_max_inactive_lifetime: float = Field(
+        default=300.0,
+        ge=0.0,
+        description="TASKQ_POOL_MAX_INACTIVE_LIFETIME (seconds). asyncpg "
+        "max_inactive_connection_lifetime - closes connections idle "
+        "longer than this threshold. It applies to every idle connection "
+        "above the pool's maintained floor: with TASKQ_POOL_MIN_SIZE=auto the "
+        "floor is 0 on a credential-provider deployment, so every idle "
+        "connection recycles and re-authenticates on each replacement, and 1 "
+        "on a static-DSN pool, whose single floor connection is kept warm "
+        "(set TASKQ_POOL_MIN_SIZE=0 for full recycling). Set to 3600.0 to "
+        "match a typical SQLAlchemy "
+        "pool_recycle=3600 setting when running alongside an "
+        "SQLAlchemy-based service. Applied to every pool TaskQ builds: the "
+        "worker's dispatcher/heartbeat/worker pools, the conditional "
+        "per-slot transaction pool, the TaskQ client pool, and the CLI/UI "
+        "pools. Each pool jitters the value by up to 25% in either "
+        "direction, so a fleet booted together does not recycle every warmed "
+        "connection on the same tick.",
+        validator=_finite_float,
+    )
+    pool_max_queries: int = Field(
+        default=DEFAULT_POOL_MAX_QUERIES,
+        ge=1,
+        description="TASKQ_POOL_MAX_QUERIES. asyncpg max_queries: how many "
+        "queries a pooled connection serves before the pool closes it and "
+        "opens a replacement, inline on the releasing checkout. asyncpg's "
+        "default of 50 000 recycles a connection every few minutes on a busy "
+        "worker, and each replacement pays a TCP connect, a TLS handshake and "
+        "a credential fetch on the path of the job that happened to trigger "
+        "it. 1 000 000 (the default) keeps recycling as a slow hygiene sweep "
+        "instead. The bound interacts with TASKQ_POOL_MAX_INACTIVE_LIFETIME, "
+        "which already recycles idle connections.",
+    )
+    pg_connect_timeout: float = Field(
+        default=DEFAULT_PG_CONNECT_TIMEOUT,
+        ge=1.0,
+        description="TASKQ_PG_CONNECT_TIMEOUT (seconds). Per-host connect "
+        "timeout for every pool TaskQ builds (asyncpg's `timeout`; its own "
+        "default is 60 s). A black-holed host therefore costs this much per "
+        "host before the next one is tried, instead of a minute per host. "
+        "Raise it for a cross-region endpoint with a genuinely slow TCP/TLS "
+        "handshake; it bounds connection establishment only, never a query "
+        "(that is command_timeout).",
+        validator=_finite_float,
+    )
+    pool_min_size: str = Field(
+        default=POOL_MIN_SIZE_AUTO,
+        validator=_pool_min_size_validator,
+        description="TASKQ_POOL_MIN_SIZE. asyncpg min_size for every pool "
+        "TaskQ builds: asyncpg 0.32 treats it as a floor it maintains in the "
+        "background, exempt from TASKQ_POOL_MAX_INACTIVE_LIFETIME. 'auto' (the "
+        "default) resolves to 0 when a credential provider is active, because "
+        "a maintained floor pins a connection that then never rotates onto a "
+        "fresh credential, and to 1 for pools built from a static DSN, so a "
+        "quiet pool keeps one warm connection instead of draining to zero and "
+        "making the next caller wait for a full connect. Set an integer to "
+        "pin the floor yourself on a static-credential pool; a non-zero value "
+        "disables idle recycling for that many connections. Credential-provider "
+        "pools reject a non-zero floor because it would prevent credential "
+        "rotation.",
+    )
+    pg_tcp_keepalive: bool = Field(
+        default=True,
+        description="TASKQ_PG_TCP_KEEPALIVE. Set SO_KEEPALIVE (and the "
+        "platform's idle/interval/probe-count options) on every PostgreSQL "
+        "socket TaskQ owns: the pooled connections, the dedicated LISTEN and "
+        "leader connections, and the per-slot pool. A load balancer or NAT "
+        "between a worker and its database drops an idle flow silently; "
+        "without keepalive the next statement discovers it as a dead "
+        "connection mid-dispatch. Set False only behind a proxy that strips "
+        "the option.",
     )
 
     # -- Enqueue advisory-lock budgets ------------------------------------
@@ -811,9 +1002,10 @@ class TaskQSettings(DotEnvConfig):
             dotenv_logger.removeFilter(no_env_files)
 
     @classmethod
-    def resolve_cascade_value(cls, env_var_name: str) -> str | None:
-        """One variable's value through :meth:`load`'s own layer resolution,
-        without loading (or validating) the model.
+    def resolve_cascade_values(cls, env_var_names: Iterable[str]) -> dict[str, str]:
+        """Several variables' values through :meth:`load`'s own layer
+        resolution, in ONE dotfile pass, without loading (or validating) the
+        model. Only names that resolve to a value appear in the result.
 
         Resolution is EXACTLY ``load()``'s, per dotenvmodel's own tier and
         precedence rules: every behavior knob resolves through
@@ -821,48 +1013,85 @@ class TaskQSettings(DotEnvConfig):
         the dotfile cascade is read with ``read_env_files`` (never written
         into ``os.environ``), ``read_dotfiles=False`` skips the file layer
         entirely, ``read_environ=False`` excludes the process environment
-        as a value source, and the winner is process-env-vs-dotfile per
+        as a value source, and each winner is process-env-vs-dotfile per
         the resolved ``override`` (default: the process environment wins).
-        The per-field winner selection replicates dotenvmodel's private
+        The winner selection replicates dotenvmodel's private
         ``config._resolve_raw_value``: the function is not exported, so
         its six-line policy is restated here and pinned by
         ``tests/test_client_cli_first_use_bounded.py``'s precedence tests
         in both directions.
 
-        Why this exists: ``load()`` validates every field, so a caller
-        that needs one value (the client's schema default, its lock-budget
-        overlay) would fail on a malformed setting it never uses.
-        This method resolves the value; validation stays the caller's,
-        scoped to the fields it actually consumes.
+        Why this exists: ``load()`` validates every field, so a caller that
+        needs a handful of values (the client's lock-budget overlay, the
+        supervisor's health-pool knobs, the UI's command-line DSN override)
+        would fail on a malformed setting it never uses. These methods
+        resolve the values; validation stays the caller's, scoped to the
+        fields it actually consumes.
+
+        Why the batch form: ``read_env_files`` walks and parses the whole
+        ``.env*`` cascade from disk, so resolving a whole field list one name
+        at a time re-reads the same files once per name (44 passes for the
+        UI's overlay). The read is per CALL here, and
+        :meth:`resolve_cascade_value` is the single-name wrapper over it.
 
         The "No .env files found" warning is filtered for the duration of
         the cascade read, exactly as :meth:`load` filters it.
         """
-        from dotenvmodel.loading import read_env_files, resolve_load_params
+        from dotenvmodel.loading import resolve_load_params
 
         params = resolve_load_params()
+        layer = cls._read_cascade_layer(params)
+        resolved: dict[str, str] = {}
+        for env_var_name in env_var_names:
+            value = _cascade_value(env_var_name, params, layer)
+            if value is not None:
+                resolved[env_var_name] = value
+        return resolved
+
+    @classmethod
+    def resolve_cascade_value(cls, env_var_name: str) -> str | None:
+        """One variable's value - :meth:`resolve_cascade_values` for a single name."""
+        return cls.resolve_cascade_values((env_var_name,)).get(env_var_name)
+
+    @classmethod
+    def cascade_env_var_names(cls) -> frozenset[str]:
+        """Every variable name the ``.env`` cascade defines, without the
+        process environment.
+
+        The same layer :meth:`resolve_cascade_values` reads (so ``DOTENV_*``
+        knobs, ``DOTENV_DIR`` and the local-file rule apply identically), asked
+        for its key set instead of its values: the caller's question is "which
+        names did the operator configure?" - ``taskq doctor`` reports a typo'd
+        ``TASKQ_*`` name found in a ``.env`` file, which ``os.environ`` alone
+        cannot see. Empty when dotfiles are switched off.
+        """
+        from dotenvmodel.loading import resolve_load_params
+
+        layer = cls._read_cascade_layer(resolve_load_params())
+        return frozenset() if layer is None else frozenset(layer.values)
+
+    @classmethod
+    def _read_cascade_layer(cls, params: LoadParams) -> DotenvLayer | None:
+        """The merged ``.env`` cascade for *params*, or ``None`` when dotfiles
+        are switched off.
+
+        The "No .env files found" warning is filtered for exactly the read,
+        the same one-warning filter :meth:`load` installs.
+        """
+        if not params.read_dotfiles:
+            return None
         dotenv_logger = logging.getLogger("dotenvmodel")
         no_env_files = _NoEnvFilesWarningFilter()
         dotenv_logger.addFilter(no_env_files)
         try:
-            layer = (
-                read_env_files(
-                    env=params.env,
-                    env_dir=params.env_dir,
-                    load_local=params.load_local,
-                    read_environ=params.read_environ,
-                )
-                if params.read_dotfiles
-                else None
+            return read_env_files(
+                env=params.env,
+                env_dir=params.env_dir,
+                load_local=params.load_local,
+                read_environ=params.read_environ,
             )
         finally:
             dotenv_logger.removeFilter(no_env_files)
-
-        os_value = os.environ.get(env_var_name) if params.read_environ else None
-        file_value = layer.values.get(env_var_name) if layer is not None else None
-        if params.override:
-            return file_value if file_value is not None else os_value
-        return os_value if os_value is not None else file_value
 
     @property
     def oidc(self) -> OIDCSettings:
@@ -902,6 +1131,54 @@ class TaskQSettings(DotEnvConfig):
         gates fail closed.
         """
         return self.environment in {"dev", "development"}
+
+    def post_load(self) -> list[ValidationError] | None:
+        """Validate the cross-field invariants every load must satisfy.
+
+        The invariant set every model shares runs first (:meth:`_validate_load_invariants`),
+        then the direct-TLS rule, against the DSNs this model's builders
+        actually dial (see :meth:`_dialled_dsns`): the client's pool and
+        LISTEN connection are built from ``pg_dsn``, so a bare (or
+        ``sslmode=disable``) DSN fails here, naming the setting and the
+        remedy, instead of from whichever builder happens to dial first.
+        """
+        errors = self._validate_load_invariants()
+        if errors:
+            return errors
+        errors.extend(_validate_direct_tls_dsns(self))
+        return errors or None
+
+    def _validate_load_invariants(self) -> list[ValidationError]:
+        """The checks both settings models must pass, in the order their
+        remedies nest.
+
+        The empty-env guard is first: it turns a present-but-empty
+        non-Optional variable into a named error before any cross-field check
+        can meet the same ``None`` as a raw ``TypeError``. The pool-topology
+        contradictions follow.
+
+        ``WorkerSettings.post_load`` calls this too and adds its worker-only
+        invariants on top, so a check that every load must satisfy has exactly
+        one home - a new one cannot become reachable from ``TaskQSettings.load()``
+        while the worker's own hook silently skips it.
+        """
+        errors = _check_non_optional_empty_env(self)
+        if errors:
+            return errors
+        errors.extend(_validate_pg_topology(self))
+        return errors
+
+    def _dialled_dsns(self) -> tuple[object, ...]:
+        """The DSNs this model's TaskQ-built connections will dial.
+
+        The direct-TLS rule is checked against exactly this set, so an
+        endpoint the process never dials is never rejected for a mode it
+        never negotiates. ``WorkerSettings`` overrides it with the resolved
+        role pair, which is how its split-DSN carve-out is expressed: an
+        explicit direct+pooled pair leaves the unused base ``pg_dsn`` out of
+        the set, while a role that falls back to it puts it back in.
+        """
+        return (self.pg_dsn,)
 
 
 def _parse_groups(raw: str) -> frozenset[str]:
@@ -1010,6 +1287,205 @@ def _workgroup_instance_validator(value: str, ctx: ValidatorContext) -> str:
     return value
 
 
+def _env_var_name(model: TaskQSettings, field_name: str) -> str:
+    """The env-var spelling of one settings field, exactly as ``load()`` spells it.
+
+    ``FieldInfo.alias`` when the field declares one, else
+    ``env_prefix + FIELD_NAME.upper()``: the same mapping the load reads, so an
+    error that names a variable names the one the operator can search for.
+    """
+    field_info = type(model)._fields[field_name][1]  # pyright: ignore[reportPrivateUsage]  # Why: the metaclass's field registry is the one authority on the field-to-env mapping; restating it would drift.
+    return field_info.alias if field_info.alias else f"{type(model).env_prefix}{field_name.upper()}"
+
+
+def _check_non_optional_empty_env(model: TaskQSettings) -> list[ValidationError]:
+    """Name every non-Optional field that loaded ``None`` from an empty value.
+
+    A present-but-empty value for a field that does not admit ``None``
+    coerces to ``None`` and skips every constraint and validator (dotenvmodel
+    validates coerced values; ``None`` is its "no value" sentinel), so the
+    ``None`` then flows past the field's documented range and, in
+    :meth:`WorkerSettings.post_load`, into cross-field arithmetic as a raw
+    ``TypeError`` (``NoneType + float``). Naming each offender here keeps the
+    operator's typo the subject of the error, and lets ``post_load`` return
+    before that arithmetic can turn the same ``None`` into an untyped crash.
+    """
+    errors: list[ValidationError] = []
+    for field_name, (field_type, _field_info) in type(model)._fields.items():  # pyright: ignore[reportPrivateUsage]  # Why: the metaclass's field registry is the one authority on what the config declares; a hand-maintained list of non-Optional fields would drift behind every new setting, the same drift the registry exists to prevent.
+        if not _declared_non_optional(field_type):
+            continue
+        if getattr(model, field_name) is not None:
+            continue
+        env_var = _env_var_name(model, field_name)
+        errors.append(
+            ValidationError(
+                field_name=field_name,
+                value=None,
+                error_msg=(
+                    f"{env_var} was set to an empty value, which parses as "
+                    f"unset; {field_name} is not optional, so no value was "
+                    "loaded. Provide a value or unset the variable."
+                ),
+                env_var_name=env_var,
+            )
+        )
+    return errors
+
+
+def _validate_direct_tls_dsns(model: TaskQSettings) -> list[ValidationError]:
+    """The ``pg_direct_tls`` verdict for every DSN *model* will dial.
+
+    Direct TLS is a negotiation the DSN's ``sslmode`` has to agree with,
+    and every TaskQ connection builder validates the *raw* DSN it was
+    handed before rewriting it (:func:`taskq.connections.direct_tls_kwargs`,
+    reached from :mod:`taskq.auth` before ``ensure_sslmode_require``).
+    Doing the same check at settings load is what keeps the two from
+    splitting: a settings-level pass means a bad combination fails when
+    the process starts, not once per role as each pool is opened.
+
+    The endpoints come from :meth:`TaskQSettings._dialled_dsns`, so an
+    endpoint nothing dials is never rejected.
+
+    Returns :class:`ValidationError` rather than raising, so the verdict
+    reaches the caller through dotenvmodel's uniform error hierarchy: one
+    offender is raised unchanged, several aggregate into
+    ``MultipleValidationErrors``, and both are ``DotEnvModelError``. One
+    endpoint yields at most one error - a split topology whose two roles
+    resolve to the same DSN (the shared-``pg_dsn`` shape) must not report the
+    same conflict twice.
+    """
+    if not model.pg_direct_tls:
+        return []
+    from taskq.connections import direct_tls_kwargs
+
+    errors: list[ValidationError] = []
+    seen: set[str] = set()
+    for dsn in model._dialled_dsns():  # pyright: ignore[reportPrivateUsage]  # Why: the hook is the model's own seam for "which endpoints do I dial"; this module-level check is the one place it is consumed, and making it public would publish a knob no caller outside settings.py reads.
+        if dsn is None:
+            continue
+        target = str(dsn)
+        if target in seen:
+            continue
+        seen.add(target)
+        try:
+            direct_tls_kwargs(True, dsn=target)
+        except ValueError as exc:
+            errors.append(
+                ValidationError(
+                    field_name="pg_direct_tls",
+                    value=True,
+                    error_msg=str(exc),
+                    env_var_name=_env_var_name(model, "pg_direct_tls"),
+                )
+            )
+    return errors
+
+
+def _pool_floor_of(pool_min_size: str) -> int | None:
+    """The integer floor a ``pool_min_size`` asks for, or ``None`` for ``auto``.
+
+    The field is a choice token (``auto`` or a count) already validated by
+    :func:`_pool_min_size_validator`, so parsing it here cannot fail; the
+    token itself carries no integer, which is what distinguishes "the
+    operator pinned a floor" from "the shipped default decides".
+    """
+    text = pool_min_size.strip().lower()
+    return None if text == POOL_MIN_SIZE_AUTO else int(text)
+
+
+def _validate_pg_topology(model: TaskQSettings) -> list[ValidationError]:
+    """Refuse two pool-topology declarations that cannot both be honoured.
+
+    * ``pg_pooler_prepared_statements`` without ``pg_is_pooled``: the first
+      setting exists only to re-enable the statement cache on pooler-facing
+      roles, so on a deployment that declared no pooler it asks for something
+      no role can act on. Left unchecked the contradiction is silent: the
+      cache stays at the tuned size because nothing is pooled, and an operator
+      who later turns ``pg_is_pooled`` on inherits prepared statements across
+      a pooler nobody configured for them.
+    * a pinned integer ``pool_min_size`` on a credential-provider deployment:
+      asyncpg 0.32 maintains ``min_size`` in the background and exempts those
+      connections from ``max_inactive_connection_lifetime``, so a pinned
+      connection never re-authenticates with a freshly fetched credential
+      (see :func:`taskq.connections.resolve_pool_min_size`). Every pool builder
+      refuses the combination, but only once that pool is opened - a worker
+      would boot, register, and then fail per role; naming it at load time is
+      where the operator can still fix the file.
+    """
+    errors: list[ValidationError] = []
+    if model.pg_pooler_prepared_statements and not model.pg_is_pooled:
+        errors.append(
+            ValidationError(
+                field_name="pg_pooler_prepared_statements",
+                value=model.pg_pooler_prepared_statements,
+                error_msg=(
+                    "TASKQ_PG_POOLER_PREPARED_STATEMENTS=true requires a declared "
+                    "pooler: it re-enables the prepared-statement cache on the "
+                    "roles that reach one, and with TASKQ_PG_IS_POOLED unset no "
+                    "role does. Set TASKQ_PG_IS_POOLED=true if this deployment "
+                    "routes through a transaction-mode pooler, or unset "
+                    "TASKQ_PG_POOLER_PREPARED_STATEMENTS."
+                ),
+            )
+        )
+    floor = _pool_floor_of(model.pool_min_size)
+    if floor is not None and floor > 0 and model.pg_credential_provider:
+        errors.append(
+            ValidationError(
+                field_name="pool_min_size",
+                value=model.pool_min_size,
+                error_msg=(
+                    f"TASKQ_POOL_MIN_SIZE={model.pool_min_size} pins a maintained "
+                    "connection floor, which cannot rotate onto a fresh "
+                    "credential; a pool built through "
+                    f"TASKQ_PG_CREDENTIAL_PROVIDER ({model.pg_credential_provider}) "
+                    f"requires 0 or '{POOL_MIN_SIZE_AUTO}'"
+                ),
+            )
+        )
+    return errors
+
+
+def _validate_pool_floor_ceilings(model: "WorkerSettings") -> list[ValidationError]:
+    """Refuse a pinned pool floor above any pool ceiling it has to fit.
+
+    One ``TASKQ_POOL_MIN_SIZE`` applies to every pool the worker builds, and
+    each role pool's ceiling is its own setting (the dispatcher's and the
+    heartbeat's own knobs, the worker pool's derived from
+    ``TASKQ_MAX_CONCURRENCY``), so a floor is only loadable when it fits all
+    three. Every builder refuses a larger floor with
+    :func:`taskq.connections.pool_size_kwargs` - but at the point that role's
+    pool is opened, which is after the worker has registered, so the operator
+    sees a boot that half-succeeds and a per-role ValueError naming no setting
+    they can act on together. Checking the three here names every ceiling that
+    needs raising in one load.
+    """
+    floor = _pool_floor_of(model.pool_min_size)
+    if floor is None or floor == 0:
+        return []
+    ceilings = (
+        ("TASKQ_DISPATCHER_POOL_SIZE", model.dispatcher_pool_size),
+        ("TASKQ_HEARTBEAT_POOL_SIZE", model.heartbeat_pool_size),
+        ("the worker pool ceiling (int(TASKQ_MAX_CONCURRENCY * 1.5))", model.worker_pool_size),
+    )
+    errors: list[ValidationError] = []
+    for knob, ceiling in ceilings:
+        if floor <= ceiling:
+            continue
+        errors.append(
+            ValidationError(
+                field_name="pool_min_size",
+                value=model.pool_min_size,
+                error_msg=(
+                    f"TASKQ_POOL_MIN_SIZE={model.pool_min_size} exceeds {knob} "
+                    f"({ceiling}): the pool's ceiling must be at least the floor "
+                    "it maintains. Raise the ceiling or lower the floor."
+                ),
+            )
+        )
+    return errors
+
+
 def _worker_label_validator(value: str, ctx: ValidatorContext) -> str:
     """Reject a NUL in ``worker_label`` at load time.
 
@@ -1042,6 +1518,22 @@ def _queue_names_validator(value: list[str], ctx: ValidatorContext) -> list[str]
     return value
 
 
+class CallerOwnedPoolSettings(TaskQSettings):
+    """``TaskQSettings`` for a client that never dials a TaskQ-built connection.
+
+    ``TaskQ(pool=...)`` and ``TaskQ(pool_factory=...)`` receive their
+    connections from the caller, so the process never dials ``pg_dsn`` and a
+    direct-TLS mode has no endpoint of its own to judge. Overriding the
+    documented ``_dialled_dsns`` seam skips exactly that check while every
+    other field is parsed and validated normally - stripping
+    ``TASKQ_PG_DIRECT_TLS`` from the load instead would validate one model
+    against different input than the environment describes.
+    """
+
+    def _dialled_dsns(self) -> tuple[object, ...]:
+        return ()
+
+
 class WorkerSettings(TaskQSettings):
     """Worker-specific configuration with three-pool sizing and dual-DSN support.
 
@@ -1055,6 +1547,10 @@ class WorkerSettings(TaskQSettings):
     failed beat's sequence and teardown) making the cycle bound true
     by enforcement.
     """
+
+    # Not a Field: the split-topology marker post_load sets from the
+    # resolved role endpoints (see has_separate_direct_dsn).
+    _split_dsns = False
 
     # -- DSNs -----------------------------------------------------------
     pg_dsn_direct: PostgresDsn | None = Field(
@@ -1104,6 +1600,22 @@ class WorkerSettings(TaskQSettings):
         "dedicated connections keep the configured value: no admission "
         "acquire runs on them.",
         validator=_finite_float,
+    )
+    slot_command_timeout: float | None = Field(
+        default=None,
+        ge=1.0,
+        description="TASKQ_SLOT_COMMAND_TIMEOUT (seconds). Per-statement "
+        "timeout for the per-slot transaction pool, the connections actors "
+        "run on above max_concurrency=1. Unset (the default) means no "
+        "per-statement bound: the pool inherited "
+        "dispatcher_command_timeout, which silently cancelled any actor "
+        "query slower than 5 s above max_concurrency=1 while the same actor "
+        "ran unbounded at max_concurrency=1. Job execution is already "
+        "bounded by start_to_close and the lease; set this only as an "
+        "additional guard against a single runaway statement. The pool "
+        "checkout stays bounded by dispatcher_command_timeout; the readiness "
+        "probe keeps its dedicated health_pg_ping_timeout bound either way.",
+        validator=_finite_float_or_none,
     )
     dispatch_oversample: int = Field(
         default=2,
@@ -1342,6 +1854,12 @@ class WorkerSettings(TaskQSettings):
     event_writer_statement_timeout_ms: float = Field(
         default=DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
         ge=50.0,
+        # An upper bound, not a preference: the batch's cumulative
+        # transaction bound is derived from this value times its statement
+        # count, and transaction_timeout is an int4 GUC. A day per statement
+        # is already far past any batch this setting exists for; refusing more
+        # here beats a 22023 InvalidParameterValueError on every sweep.
+        le=86_400_000.0,
         description="TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS (milliseconds). "
         "Server-side statement_timeout applied to each event-writer batch "
         "transaction via SET LOCAL. Defaults to 7/8 of the 2 s "
@@ -1521,6 +2039,7 @@ class WorkerSettings(TaskQSettings):
     # -- Retry backoff ceiling -------------------------------------------
     max_retry_backoff: timedelta = Field(
         default=DEFAULT_MAX_RETRY_BACKOFF,
+        validator=_positive_timedelta,
         description=(
             "TASKQ_MAX_RETRY_BACKOFF (interval). Global ceiling on retry backoff "
             "per attempt - caps the per-actor RetryPolicy.cap so a misconfigured "
@@ -1877,20 +2396,6 @@ class WorkerSettings(TaskQSettings):
         validator=_workgroup_instance_validator,
         description="TASKQ_WORKGROUP_INSTANCE. UUIDv7 identifying the workgroup "
         "orchestrator that launched this worker. Used for cross-process correlation.",
-    )
-
-    # -- Pool lifecycle --------------------------------------------------
-    pool_max_inactive_lifetime: float = Field(
-        default=300.0,
-        ge=0.0,
-        description="TASKQ_POOL_MAX_INACTIVE_LIFETIME (seconds). asyncpg "
-        "max_inactive_connection_lifetime - closes connections idle "
-        "longer than this threshold. Set to 3600.0 to match a typical "
-        "SQLAlchemy pool_recycle=3600 setting when running alongside "
-        "an SQLAlchemy-based service. Applied to dispatcher_pool, "
-        "heartbeat_pool, worker_pool, and the conditional per-slot "
-        "transaction pool.",
-        validator=_finite_float,
     )
 
     # -- Observability --------------------------------------------
@@ -2404,6 +2909,7 @@ class WorkerSettings(TaskQSettings):
     idle_max_runtime: float | None = Field(
         default=None,
         gt=0,
+        validator=_finite_float_or_none,
         description=(
             "TASKQ_IDLE_MAX_RUNTIME (seconds). Maximum wall-clock time "
             "for until-idle mode. When exceeded, exit code 4. None = no limit. "
@@ -2451,6 +2957,23 @@ class WorkerSettings(TaskQSettings):
         return self.pg_dsn_direct
 
     @property
+    def has_separate_direct_dsn(self) -> bool:
+        """Whether the direct and pooled roles resolve to different endpoints.
+
+        ``pg_dsn_direct`` is always populated after :meth:`post_load` (it
+        falls back to ``pg_dsn``), so the field can no longer say whether a
+        direct endpoint exists, and neither can "was it configured": the
+        resolved endpoints are what the pools actually dial. A direct-only
+        override is one split shape; naming only ``TASKQ_PG_DSN_POOLED`` is
+        the other, with the base DSN remaining the direct endpoint. In either
+        shape the dispatcher, heartbeat and per-slot pools bypass the pooler,
+        and :func:`taskq.connections.role_reaches_pooler` keeps their caches.
+        Two role variables naming the same endpoint are not a split: every
+        role still reaches the pooler ``TASKQ_PG_IS_POOLED`` declared.
+        """
+        return self._split_dsns
+
+    @property
     def resolved_pg_dsn_pooled(self) -> PostgresDsn:
         """Pooled DSN guaranteed non-``None`` after :meth:`post_load`.
 
@@ -2462,6 +2985,16 @@ class WorkerSettings(TaskQSettings):
                 "construct WorkerSettings via load()/load_from_dict()",
             )
         return self.pg_dsn_pooled
+
+    def _dialled_dsns(self) -> tuple[object, ...]:
+        """The direct/pooled pair the worker's pools are built from.
+
+        Read after :meth:`post_load`'s fallback, so a role that did not name
+        its own endpoint contributes the base ``pg_dsn`` and a complete
+        explicit pair leaves it out entirely - the split-DSN carve-out, in
+        the same place the DSNs are chosen.
+        """
+        return (self.pg_dsn_direct, self.pg_dsn_pooled)
 
     def post_load(self) -> list[ValidationError] | None:
         """Apply DSN fallback and validate cross-field invariants after loading.
@@ -2486,38 +3019,12 @@ class WorkerSettings(TaskQSettings):
         """
         errors: list[ValidationError] = []
 
-        # Empty-env guard: a present-but-empty value for a non-Optional
-        # non-str field coerces to None and skips every constraint and
-        # validator (dotenvmodel validates coerced values; None is its
-        # "no value" sentinel), so the None would flow into this method's
-        # cross-field arithmetic as a raw TypeError (NoneType + float), or
-        # past it entirely for fields post_load never touches
-        # (result_max_bytes would reach _encode_result with its documented
-        # 1 KiB-1 MiB range defeated). Name each None-valued non-Optional
-        # field here, where the operator's typo is still the subject, and
-        # return before the arithmetic below can turn the same None into
-        # an untyped crash.
-        for field_name, (field_type, _finfo) in type(self)._fields.items():  # pyright: ignore[reportPrivateUsage]  # Why: the metaclass's field registry is the one authority on what the config declares; a hand-maintained list of non-Optional fields would drift behind every new setting, the same drift the registry exists to prevent.
-            if not _declared_non_optional(field_type):
-                continue
-            if getattr(self, field_name) is not None:
-                continue
-            env_var = (
-                _finfo.alias if _finfo.alias else f"{type(self).env_prefix}{field_name.upper()}"
-            )
-            errors.append(
-                ValidationError(
-                    field_name=field_name,
-                    value=None,
-                    error_msg=(
-                        f"{env_var} was set to an empty value, which parses as "
-                        f"unset; {field_name} is not optional, so no value was "
-                        "loaded. Provide a value or unset the variable."
-                    ),
-                )
-            )
+        # The invariant set every model shares (empty-env guard first, then the
+        # pool-topology contradictions), then this model's own additions.
+        errors.extend(self._validate_load_invariants())
         if errors:
             return errors
+        errors.extend(_validate_pool_floor_ceilings(self))
 
         # DSN fallback: if split DSNs were not provided, resolve to pg_dsn.
         # After this, pg_dsn_direct and pg_dsn_pooled are always non-None.
@@ -2525,6 +3032,22 @@ class WorkerSettings(TaskQSettings):
             self.pg_dsn_direct = self.pg_dsn
         if self.pg_dsn_pooled is None:
             self.pg_dsn_pooled = self.pg_dsn
+
+        # The split topology is an ENDPOINT question, not a "was the field
+        # set" question: an operator who templates the same PgBouncer URL into
+        # both role variables has declared a pooled deployment, and treating
+        # the pair as a split would hand the direct roles a statement cache
+        # and a session GUC across a pooler that remaps server connections.
+        # `same_pg_endpoint` answers it canonically and fails closed toward
+        # the pooler on an unparseable DSN. This runs after the fallback so a
+        # role that inherited pg_dsn compares equal to it.
+        self._split_dsns = not same_pg_endpoint(self.pg_dsn_direct, self.pg_dsn_pooled)
+
+        # The role DSNs may be distinct from pg_dsn, so the pair the pools will
+        # actually dial is what the direct-TLS rule is checked against (see
+        # _dialled_dsns): a complete explicit pair leaves the unused base DSN
+        # unchecked, and a role that fell back to it is checked here.
+        errors.extend(_validate_direct_tls_dsns(self))
 
         # lock_lease invariant: the lease must outlive the worst coherent
         # failed-beat cascade. A heartbeat tick's failed cycle is

@@ -807,10 +807,12 @@ def test_scrub_text_skips_all_regexes_when_no_trigger_substrings(
             )
 
     for pattern_name in (
-        "_PG_DETAIL_RE",
         "_PG_DETAIL_ESCAPED_RE",
-        "_URI_CRED_RE",
-        "_URI_PARAM_CRED_RE",
+        "_BEARER_TOKEN_RE",
+        "_BEARER_SCHEME_RE",
+        "_OAUTH_TOKEN_RE",
+        "_JWT_RE",
+        "_AWS_SIG_RE",
     ):
         monkeypatch.setattr(redact_mod, pattern_name, _Boom(pattern_name))
 
@@ -821,15 +823,13 @@ def test_scrub_text_skips_all_regexes_when_no_trigger_substrings(
 def test_scrub_text_skips_detail_regexes_when_detail_substring_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """URI-shaped text runs the URI masks but must not run the DETAIL regexes
-    (the DETAIL guard is independent of the URI guards)."""
+    """URI-shaped text runs the URI masks without running the escaped DETAIL regex."""
     import taskq.obs._redact_exc as redact_mod
 
     class _Boom:
         def sub(self, *args: object, **kwargs: object) -> str:
             raise AssertionError("DETAIL regex sub must not run for text without 'DETAIL:'")
 
-    monkeypatch.setattr(redact_mod, "_PG_DETAIL_RE", _Boom())
     monkeypatch.setattr(redact_mod, "_PG_DETAIL_ESCAPED_RE", _Boom())
 
     assert redact_mod._scrub_text("postgresql://taskq:hunter2@db.internal:5432/taskq") == (
@@ -913,7 +913,6 @@ def test_scrub_text_prefilter_disabled_redaction_still_skips_detail_regexes(
         def sub(self, *args: object, **kwargs: object) -> str:
             raise AssertionError("DETAIL regex sub must not run while redaction is disabled")
 
-    monkeypatch.setattr(redact_mod, "_PG_DETAIL_RE", _Boom())
     monkeypatch.setattr(redact_mod, "_PG_DETAIL_ESCAPED_RE", _Boom())
     redact_mod.set_exception_redaction_enabled(False)
     try:
@@ -1253,9 +1252,7 @@ def test_detail_pattern_accepts_the_same_lines_as_the_retired_marker_shape() -> 
     import random
     import traceback as traceback_mod
 
-    from taskq.obs._redact_exc import (
-        _PG_DETAIL_RE,  # pyright: ignore[reportPrivateUsage]  # Why: the module's own pattern is the object under test; the public behaviour pins live in the byte-identical cases above.
-    )
+    from tors import scrub_log_text
 
     corpus: list[str] = [
         # Realistic PG error text: primary template, detail, hint, context.
@@ -1323,7 +1320,7 @@ def test_detail_pattern_accepts_the_same_lines_as_the_retired_marker_shape() -> 
     scrubbed_any = False
     for text in corpus:
         expected = _RETIRED_MARKER_PREFIX_DETAIL_RE.sub("", text)
-        actual = _PG_DETAIL_RE.sub("", text)
+        actual = scrub_log_text(text, rules=("pg_detail_lines",))
         assert actual == expected, (
             "the one-pass marker prefix scrubbed differently than the retired "
             f"form on {text!r} -- the fix must be pure performance, never a "

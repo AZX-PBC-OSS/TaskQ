@@ -71,6 +71,7 @@ max_concurrency = 2
 | `burst_window` | `float` | `60.0` | Rolling window for burst counting (seconds). After a stable period of at least this length, the burst counter and backoff are reset. |
 | `health_pg_dsn` | `str` | *none* | Override the Postgres DSN used for health checks. Falls back to `TASKQ_PG_DSN_DIRECT` from the environment when unset. |
 | `health_pg_schema` | `str` | *none* | Override the Postgres schema for health checks. Falls back to `TASKQ_SCHEMA_NAME` when unset. |
+| `health_pg_direct_tls` | `bool` | inherits `TASKQ_PG_DIRECT_TLS` | Override PostgreSQL direct TLS for an explicit `health_pg_dsn` (the DSN must carry `sslmode=require`, `verify-ca` or `verify-full` when enabled). Unset, the health pool follows `TASKQ_PG_DIRECT_TLS` whether its DSN is explicit or inherited. |
 
 ### `[workers.health]` options
 

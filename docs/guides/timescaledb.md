@@ -73,8 +73,8 @@ branches actually implement, not aspiration:
 | Detected by | extension installed, license `timescale`/`tsl` | extension installed, license `apache` | no extension installed |
 | Detected by (the GUC-absent corner) | extension installed, no `timescaledb.license` GUC, `to_regproc('compress_chunk')` defined | extension installed, no `timescaledb.license` GUC, `compress_chunk` absent — or any unrecognized license spelling | — |
 | Hypertables (the three retention tables) | **yes** | **yes** (conversion itself is Apache-licensed) | **no** — plain tables |
-| Columnstore (compression) on the archives | **yes** — the two archive tables; `job_events` stays rowstore by measurement | **no** — a Timescale-license feature; the server refuses every compression API (measured on 2.30.1: `FeatureNotSupportedError`) | **no** |
-| Policy-driven chunk-drop retention | **yes** — retention + compression policies registered per deploy | **no** — the policies are *also* Timescale-license features; the server refuses `add_retention_policy` under the license (measured on 2.30.1) | **no** |
+| Columnstore (compression) on the archives | **yes** — the two archive tables; `job_events` stays rowstore by measurement | **no** — a Timescale-license feature; the server refuses every compression API (`add_columnstore_policy` and the columnstore `ALTER TABLE ... SET` options raise under the apache license, measured on the pinned `2.32.1-pg18` image) | **no** |
+| Policy-driven chunk-drop retention | **yes** — retention + compression policies registered per deploy | **no** — the policies are *also* Timescale-license features; the server refuses `add_retention_policy` under the license (measured on the pinned `2.32.1-pg18` image) | **no** |
 | What retention does instead | the row-level sweeps still expire inside young chunks (below the policy floor); `expire_at` exact only there | the row-level sweeps own **all** of retention: bounded batch deletes, `expire_at` exact everywhere, the event-prune watermark kept | the row-level sweeps own **all** of retention: bounded batch deletes, `expire_at` exact everywhere, the event-prune watermark kept |
 | `enable_hypertables` with the flag on | converts all three tables, registers retention + compression policies | converts all three tables, registers **nothing**, reports the skip in `HypertableReport.policies_skipped` and logs `hypertable-policy-registration-skipped` | refuses loudly (`TimescaleDBUnavailableError`) |
 | `taskq migrate disable-hypertables` | full mirror: policies removed, vanilla shapes restored | mirror without the policy-removal calls (none can exist); the loud surviving-policy check stays | zero-statement no-op |
@@ -131,14 +131,14 @@ the server is what `TimescaleDBUnavailableError` names.
 ## Local development
 
 Any Postgres with the extension works. The suite pins
-`timescale/timescaledb:2.30.1-pg18` (the newest tagged release matching the
+`timescale/timescaledb:2.32.1-pg18` (the newest tagged release matching the
 suite's Postgres 18 image); the tests read `TASKQ_TEST_TIMESCALEDB_IMAGE` when
 set, so CI and local runs can point at their own tag:
 
 ```sh
 docker run -d --name taskq-timescale -p 5432:5432 \
   -e POSTGRES_USER=taskq -e POSTGRES_PASSWORD=taskq -e POSTGRES_DB=taskq \
-  timescale/timescaledb:2.30.1-pg18
+  timescale/timescaledb:2.32.1-pg18
 ```
 
 The image preloads the extension (`shared_preload_libraries=timescaledb`), so
@@ -351,7 +351,7 @@ registered like its retention sibling, so a changed
 changed `segmentby`/`orderby` with compressed chunks already on disk is
 ACCEPTED by the server — with a NOTICE, not an error ("updated compression
 settings will only apply to future compressions; existing compressed
-chunks will not be recompressed", measured on 2.30.1): the new shape is
+chunks will not be recompressed"): the new shape is
 the FUTURE chunks' shape, and the already-compressed ones keep their old
 segmentation until you decompress and recompress them
 (`decompress_chunk`, then `compress_chunk(chunk, recompress => true)`).
@@ -427,10 +427,11 @@ full-range, `expire_at` exact, the event-prune watermark kept on every
 deletion — the pre-floor behavior, unchanged. The rest of this section
 describes the `timescale-tsl` mode.
 
-One honest exception, measured on 2.30.1: policies registered under the
+One honest exception: policies registered under the
 full TSL license SURVIVE a later downgrade to `timescale-apache` (the
 license cannot remove them — every removal API refuses too), and under the
-downgraded license they fail on every background run. The compound effect
+downgraded license they fail on every background run. (Both halves are the
+pinned suite's behaviour on `2.32.1-pg18`.) The compound effect
 strands rows: the sweeps defer the aged end to the policies' floor (see
 below), the policies cannot run, so rows older than the dead policies'
 horizon are deleted by nobody. The doctor's storage-mode family names this
@@ -725,7 +726,7 @@ family in place), and
 `tests/test_timescale_three_mode_lifecycle.py` runs the FULL lifecycle —
 `taskq migrate up` (real subprocess), operate, the disable round-trip,
 the retention drain — against all three configurations on real containers:
-`timescale/timescaledb:2.30.1-pg18` for `timescale-tsl`, the same image
+`timescale/timescaledb:2.32.1-pg18` for `timescale-tsl`, the same image
 started with `-c timescaledb.license=apache` for `timescale-apache`, and
 plain `postgres:18` for `vanilla`, asserting each mode's documented
 matrix cell.

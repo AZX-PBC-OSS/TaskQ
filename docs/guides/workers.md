@@ -1051,7 +1051,8 @@ All variables use the `TASKQ_` prefix. `WorkerSettings` extends `TaskQSettings`;
 | `TASKQ_NOTIFY_HEALTH_CHECK_INTERVAL` | `float` | `5.0` | How often the NOTIFY listener health-checks its connection |
 | `TASKQ_NOTIFY_RECONNECT_BACKOFF_INITIAL` | `float` | `1.0` | Initial backoff before first NOTIFY reconnect attempt (doubles per attempt, capped at 30s; each delay carries ±25% multiplicative jitter so a fleet that loses PG simultaneously does not reconnect in lockstep) |
 | `TASKQ_QUEUES` | `list[str]` | `["default"]` | Queue names this worker consumes; comma-separated |
-| `TASKQ_POOL_MAX_INACTIVE_LIFETIME` | `float` | `300.0` | Seconds before an idle pool connection is closed |
+| `TASKQ_POOL_MAX_INACTIVE_LIFETIME` | `float` | `300.0` | Seconds before an idle pool connection is closed (jittered by up to 25% per pool) |
+| `TASKQ_SLOT_COMMAND_TIMEOUT` | `float \| None` | `None` | Per-statement timeout for the per-slot transaction pool (the connections actors run on above `max_concurrency = 1`). `None` = no per-statement bound, matching what an actor gets at `max_concurrency = 1`; job execution is bounded by `start_to_close` and the lease. The pool checkout stays bounded by `TASKQ_DISPATCHER_COMMAND_TIMEOUT`. Must be >= 1.0 when set. |
 | `TASKQ_WORKER_LABEL` | `str \| None` | `None` | Human-readable label for this worker, stored in `workers.worker_label` |
 | `TASKQ_WORKGROUP_INSTANCE` | `str \| None` | `None` | UUIDv7 identifying the workgroup orchestrator that launched this worker |
 | `TASKQ_OTEL_ENABLED` | `bool` | `True` | Enable OTel span and metric creation |

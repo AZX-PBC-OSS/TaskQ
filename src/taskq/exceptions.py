@@ -1017,13 +1017,6 @@ class EmptyFilterError(TaskQError):
 class WorkflowCancellationRequiredError(TaskQError):
     """A generic cancel was aimed at a workflow graph row or a flow root.
 
-    Workflow rows belong to the workflow cancel door: terminalising a graph
-    node behind its ``wf_step_ledger`` claim strands the run around its
-    dependents, and stamping ``cancel_phase`` on a node or root the workflow
-    engine is not watching leaves a cancel request nothing will ever act on.
-    The generic surfaces therefore refuse instead of half-cancelling, and
-    name the verb that does own the row.
-
     ``flow_id`` is the run to cancel — the root row's own id for a
     ``__flow__`` root, the owning run otherwise. A root's ``step_key`` is
     ``"__flow__"``.
@@ -1044,6 +1037,57 @@ class WorkflowCancellationRequiredError(TaskQError):
             "cancelled by the workflow cancel door, not by a generic job cancel: "
             f"call cancel_workflow_run(flow_id={flow_id!r}) or run "
             f"`taskq flows cancel {flow_id}`"
+        )
+
+
+class PgCapabilityProbeError(TaskQError):
+    """The server answered the capability probe with a non-integer server_version_num."""
+
+    def __init__(self, *, query: str, answer: object) -> None:
+        self.query = query
+        self.answer = answer
+        super().__init__(
+            f"The PostgreSQL capability probe could not read a server version: "
+            f"{query!r} returned {answer!r} ({type(answer).__name__}), expected an "
+            "integer server_version_num. Check that TASKQ_PG_DSN reaches a "
+            "PostgreSQL server (or a pooler in front of one) and retry."
+        )
+
+
+class UnsupportedPostgresVersionError(TaskQError):
+    """The connected server is older than TaskQ's PostgreSQL floor."""
+
+    def __init__(
+        self,
+        *,
+        detected_version: int,
+        minimum_version: int,
+        detected_text: str,
+        context: str | None = None,
+    ) -> None:
+        self.detected_version = detected_version
+        self.minimum_version = minimum_version
+        self.detected_text = detected_text
+        self.context = context
+        floor_major, floor_minor = divmod(minimum_version, 10000)
+        floor = f"{floor_major}.{floor_minor}"
+        if detected_version // 10000 == floor_major:
+            remedy = (
+                f"Upgrade the database to PostgreSQL {floor} or newer: a minor release "
+                f"within major {floor_major} is a drop-in binary replacement (no "
+                "dump/restore and no pg_upgrade), and managed clouds ship it as "
+                "routine maintenance. Then retry."
+            )
+        else:
+            remedy = (
+                f"Upgrade the database to PostgreSQL {floor} or newer, by pg_upgrade, "
+                "your cloud provider's major-version upgrade, or a new major-version "
+                "cluster, then retry."
+            )
+        where = f" ({context})" if context else ""
+        super().__init__(
+            f"TaskQ requires PostgreSQL {floor} or newer, but the server{where} reports "
+            f"{detected_text} (server_version_num {detected_version}). {remedy}"
         )
 
 

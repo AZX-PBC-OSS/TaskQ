@@ -1100,14 +1100,15 @@ async def test_tc6_pool_acquire_timeout(
 
     # Consume all dispatcher pool connections
     held: list[asyncpg.pool.PoolConnectionProxy] = []
-    for _ in range(4):
-        proxy = await deps.dispatcher_pool.acquire(timeout=2.0)
-        held.append(proxy)
+    try:
+        for _ in range(4):
+            proxy = await deps.dispatcher_pool.acquire(timeout=2.0)
+            held.append(proxy)
 
-    drained = await drain_local_queue_to_pending(deps, new_uuid())
-
-    for proxy in held:
-        await proxy.close()
+        drained = await drain_local_queue_to_pending(deps, new_uuid())
+    finally:
+        for proxy in held:
+            await deps.dispatcher_pool.release(proxy)
 
     assert drained == 0
 

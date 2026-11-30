@@ -23,6 +23,7 @@ from typing import Any
 
 import asyncpg
 import pytest
+from asyncpg.serverversion import split_server_version_string
 
 from taskq import migrate as migrate_mod
 from taskq._ids import new_base62
@@ -47,8 +48,14 @@ class _RecordingConn:
     def __init__(self) -> None:
         self.executed: list[str] = []
 
-    async def fetchval(self, sql: str, *args: object) -> bool:
-        return True
+    async def fetchval(self, sql: str, *args: object) -> int | bool:
+        if "server_version_num" in sql:
+            # The capability probe's fallback (this stand-in models a
+            # connection whose version metadata is unusable).
+            return 180006
+        if "information_schema.tables" in sql:
+            return True  # the schema_migrations ledger exists
+        raise AssertionError(f"unmatched fetchval: {sql}")
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, str]]:
         return []
@@ -201,6 +208,9 @@ class _AdvisoryConn:
     def __init__(self) -> None:
         self.executed: list[str] = []
 
+    def get_server_version(self) -> object:
+        return split_server_version_string("18.6")
+
     async def execute(self, sql: str, *args: object) -> str:
         self.executed.append(sql)
         return "OK"
@@ -301,8 +311,12 @@ async def test_fresh_ledger_upgrade_after_a_no_transaction_migration_is_bounded(
     ), conn.executed
 
 
-async def _no_ledger_yet(sql: str, *args: object) -> bool:
-    return False
+async def _no_ledger_yet(sql: str, *args: object) -> int | bool:
+    if "server_version_num" in sql:
+        return 180006  # the capability probe's fallback
+    if "information_schema.tables" in sql:
+        return False  # no schema_migrations ledger yet: a fresh install
+    raise AssertionError(f"unmatched fetchval: {sql}")
 
 
 async def test_no_transaction_migration_keeps_the_unbounded_wait(monkeypatch: Any) -> None:

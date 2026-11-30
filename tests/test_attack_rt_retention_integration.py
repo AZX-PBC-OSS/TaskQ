@@ -54,7 +54,11 @@ from taskq._ids import new_uuid
 from taskq.backend._sql_templates import render
 from taskq.migrate import apply_pending
 from taskq.settings import TaskQSettings, WorkerSettings
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.timescale import (
     HypertableReport,
     TimescaleDBUnavailableError,
@@ -343,6 +347,12 @@ class _RetermBetweenWindowAndWriteConn:
     def transaction(self) -> object:
         return self._inner.transaction()
 
+    def is_in_transaction(self) -> bool:
+        return self._inner.is_in_transaction()
+
+    def is_closed(self) -> bool:
+        return self._inner.is_closed()
+
     async def fetchval(self, sql: str, *args: object) -> object:
         return await self._inner.fetchval(sql, *args)
 
@@ -465,7 +475,7 @@ async def test_write_statement_binds_exactly_its_id_array(
 
 # ── Timescale container (per module, the established pattern) ────────────
 
-_TIMESCALE_IMAGE = "timescale/timescaledb:2.30.1-pg18"
+_TIMESCALE_IMAGE = "timescale/timescaledb:2.32.1-pg18"
 
 
 @pytest.fixture(scope="module")
@@ -473,12 +483,14 @@ def timescale_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE,
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 

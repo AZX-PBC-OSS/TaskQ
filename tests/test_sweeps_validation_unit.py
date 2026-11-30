@@ -31,10 +31,10 @@ module runs the real function bodies and pins:
   sentinel must never reach a sweep as "delete everything older than
   now"), ``batch_size < 1`` (a silent LIMIT-0 drain stall), and an
   invalid schema identifier (S608 injection boundary).
-- ``_apply_batch_statement_timeout`` raises the fail-visible
-  RuntimeError when ``current_setting('statement_timeout')`` answers no
-  row, and the raise propagates out of ``sweep_expired_locks`` before
-  the sweep's own statement runs.
+- The batch GUC lifecycle (`taskq.backend._txn_gucs.bounded_batch_gucs`)
+  raises the fail-visible RuntimeError when the capture statement answers no
+  row, and the raise propagates out of `sweep_expired_locks` before the
+  sweep's own statement runs.
 
 No real PG: the connection is an ``AsyncMock``/stub capturing execute
 arguments. The integration tier (tests/test_postgres_sweeps.py,
@@ -42,13 +42,14 @@ test_rt_sweeps_*) owns execution semantics; this tier owns rendering and
 boundary contracts.
 """
 
-import contextlib
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
 
-from taskq.backend import _sweeps
+from taskq.backend import _sweeps, _txn_gucs
+from taskq.backend._sql import strip_sql_comments
 from taskq.constants import (
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
@@ -84,6 +85,22 @@ def _mock_conn(tag: str = "UPDATE 0") -> AsyncMock:
     return conn
 
 
+class _Tx:
+    """Stand-in for asyncpg's transaction object: records the verdict."""
+
+    def __init__(self) -> None:
+        self.finished: str | None = None
+
+    async def start(self) -> None:
+        self.finished = None
+
+    async def commit(self) -> None:
+        self.finished = "commit"
+
+    async def rollback(self) -> None:
+        self.finished = "rollback"
+
+
 class _TransactionlessConn:
     """Stub conn for ``sweep_expired_locks``: a transaction that opens,
     and a ``fetch`` whose every answer is *fetch_result*."""
@@ -91,13 +108,25 @@ class _TransactionlessConn:
     def __init__(self, fetch_result: list[object]) -> None:
         self._fetch_result = fetch_result
         self.executed: list[str] = []
+        self.fetched: list[str] = []
+        self.fetched_args: list[tuple[object, ...]] = []
+        self.txn = _Tx()
+        self.closed = False
 
-    def transaction(self) -> object:
-        return contextlib.nullcontext()
+    def transaction(self) -> _Tx:
+        return self.txn
+
+    def is_in_transaction(self) -> bool:
+        return False
+
+    def is_closed(self) -> bool:
+        return self.closed
 
     async def fetch(self, sql: str, *args: object) -> list[object]:
-        # ``sweep_expired_locks`` probes the GUC before its own statement;
+        # ``sweep_expired_locks`` probes the GUCs before its own statement;
         # the probe's answer is the stub's whole script.
+        self.fetched.append(sql)
+        self.fetched_args.append(args)
         return self._fetch_result
 
     async def execute(self, sql: str, *args: object) -> str:
@@ -129,7 +158,9 @@ async def test_sweep_expired_results_renders_the_constant_byte_identically(
 
     assert count == 3
     conn.execute.assert_awaited_once_with(
-        _sweeps._SWEEP_RESULT_TTL_SQL.format(schema=schema_name),  # pyright: ignore[reportPrivateUsage]
+        strip_sql_comments(
+            _sweeps._SWEEP_RESULT_TTL_SQL.format(schema=schema_name)  # pyright: ignore[reportPrivateUsage]
+        ),
         DEFAULT_EVENT_WRITER_BATCH_SIZE,
     )
 
@@ -154,8 +185,10 @@ async def test_sweep_expired_events_renders_the_constant_byte_identically(schema
 
     assert count == 7
     conn.execute.assert_awaited_once_with(
-        _sweeps._SWEEP_EVENT_TTL_SQL.format(  # pyright: ignore[reportPrivateUsage]
-            schema=schema_name, outbox_multiplier=RECLAIM_OUTBOX_RETENTION_MULTIPLIER
+        strip_sql_comments(
+            _sweeps._SWEEP_EVENT_TTL_SQL.format(  # pyright: ignore[reportPrivateUsage]
+                schema=schema_name, outbox_multiplier=RECLAIM_OUTBOX_RETENTION_MULTIPLIER
+            )
         ),
         timedelta(days=30),
         DEFAULT_EVENT_RETENTION_BATCH_SIZE,
@@ -184,8 +217,12 @@ async def test_sweep_idle_keyed_rows_renders_both_arms_byte_identically(schema_n
     assert count == 2  # one row per arm's tag
     executed = [call.args[0] for call in conn.execute.await_args_list]
     assert executed == [
-        _sweeps._SWEEP_IDLE_KEYED_BUCKETS_SQL.format(schema=schema_name),  # pyright: ignore[reportPrivateUsage]
-        _sweeps._SWEEP_IDLE_KEYED_SLOTS_SQL.format(schema=schema_name),  # pyright: ignore[reportPrivateUsage]
+        strip_sql_comments(
+            _sweeps._SWEEP_IDLE_KEYED_BUCKETS_SQL.format(schema=schema_name)  # pyright: ignore[reportPrivateUsage]
+        ),
+        strip_sql_comments(
+            _sweeps._SWEEP_IDLE_KEYED_SLOTS_SQL.format(schema=schema_name)  # pyright: ignore[reportPrivateUsage]
+        ),
     ]
     for call in conn.execute.await_args_list:
         assert call.args[1:] == (timedelta(days=7), DEFAULT_KEYED_ROW_RECLAIM_BATCH_SIZE)
@@ -208,8 +245,10 @@ async def test_event_ttl_sql_keeps_unconsumed_reclaim_outbox_rows(schema_name: s
     under-deletion stall the template comment names: a drain that scans
     LIMIT rows every call yet never deletes.
     """
-    sql = _sweeps._SWEEP_EVENT_TTL_SQL.format(  # pyright: ignore[reportPrivateUsage]
-        schema=schema_name, outbox_multiplier=RECLAIM_OUTBOX_RETENTION_MULTIPLIER
+    sql = strip_sql_comments(
+        _sweeps._SWEEP_EVENT_TTL_SQL.format(  # pyright: ignore[reportPrivateUsage]
+            schema=schema_name, outbox_multiplier=RECLAIM_OUTBOX_RETENTION_MULTIPLIER
+        )
     )
 
     keep_predicate = (
@@ -343,33 +382,39 @@ async def test_negative_event_retention_is_refused(schema_name: str) -> None:
         )
 
 
-# ── The statement-timeout probe's fail-visible arm ───────────────────────
+# ── The batch GUC lifecycle's fail-visible arm ──────────────────────────
 
 
-async def test_statement_timeout_probe_with_no_row_raises_runtime_error() -> None:
+async def test_batch_guc_capture_with_no_row_raises_runtime_error() -> None:
     """``current_setting('statement_timeout')`` is a registered GUC with a
     value in every session; an empty answer means the server replied with
-    something the sweep cannot restore, so the arm fails loudly instead
+    something the batch cannot restore, so the arm fails loudly instead
     of guessing a previous value.
 
-    Regression caught: a probe that swallowed the empty row and restored
+    Regression caught: a capture that swallowed the empty row and restored
     e.g. the empty string would silently leave the batch bound applied
     (or the GUC broken) for the caller's subsequent statements in the
-    same transaction — the leak test_rt_sweeps_timeout_leak.py pins the
+    same transaction - the leak test_rt_sweeps_timeout_leak.py pins the
     restore, this pins the refusal to fake one.
     """
-    conn = _mock_conn()
-    conn.fetch = AsyncMock(return_value=[])
+    conn = _TransactionlessConn(fetch_result=[])
 
     with pytest.raises(RuntimeError, match="returned no value"):
-        await _sweeps._apply_batch_statement_timeout(conn, 5_000)  # pyright: ignore[reportArgumentType,reportPrivateUsage]
+        async with _txn_gucs.bounded_batch_gucs(  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
+            conn, statement_timeout_ms=5_000, statement_count=1
+        ):
+            raise AssertionError("the body must never run on a failed GUC capture")
+
+    assert conn.txn.finished == "rollback", (
+        "a failed capture must leave no transaction open on the connection"
+    )
 
 
 async def test_sweep_expired_locks_propagates_the_probe_failure_before_its_own_sql(
     schema_name: str,
 ) -> None:
     """In situ: a lock sweep on a conn whose GUC probe answers nothing
-    raises the RuntimeError before the sweep statement runs — the batch
+    raises the RuntimeError before the sweep statement runs - the batch
     is never half-bound.
     """
     conn = _TransactionlessConn(fetch_result=[])
@@ -385,21 +430,249 @@ async def test_sweep_expired_locks_propagates_the_probe_failure_before_its_own_s
     assert conn.executed == [], "the sweep statement must not run on a failed timeout probe"
 
 
-# ── The probes' happy arms, so the refusals above are not vacuous ────────
+# ── The capture's happy arm, so the refusals above are not vacuous ──────
 
 
-async def test_statement_timeout_probe_captures_and_binds() -> None:
-    """The probe reads the GUC through ``fetch`` (the complete ConnLike
-    duck-type surface — ``fetchval`` is not part of it) and binds the new
-    value through ``set_config(..., true)``, returning the previous value
-    for the restore.
+async def test_batch_guc_capture_binds_both_bounds_and_restores_the_caller_value() -> None:
+    """The capture reads both GUCs through ``fetch`` (the complete ConnLike
+    duck-type surface - ``fetchval`` is not part of it) and binds both new
+    values in that same statement. A batch that owns its transaction spends no
+    restore: the exit reverts the ``SET LOCAL``.
     """
-    conn = _mock_conn()
-    conn.fetch = AsyncMock(return_value=[{"current_setting": "30s"}])
-
-    prev = await _sweeps._apply_batch_statement_timeout(conn, 5_000)  # pyright: ignore[reportPrivateUsage]
-
-    assert prev == "30s"
-    conn.execute.assert_awaited_once_with(
-        "SELECT set_config('statement_timeout', $1, true)", "5000"
+    conn = _TransactionlessConn(
+        fetch_result=[
+            {
+                "prev_statement_timeout": "30s",
+                "prev_transaction_timeout": "0",
+                "prev_transaction_timeout_ms": 0,
+                "applied_statement_timeout_ms": 0,
+                "prev_plan_cache_mode": "auto",
+            }
+        ]
     )
+
+    async with _txn_gucs.bounded_batch_gucs(  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
+        conn, statement_timeout_ms=5_000, statement_count=2
+    ) as scope:
+        assert scope.owns_transaction is True
+
+    [capture_args] = conn.fetched_args
+    # One round trip carrying both bounds: the per-statement value first, the
+    # cumulative value second, and the cumulative one larger than the statement
+    # bound it is derived from (a batch of two statements plus this GUC
+    # statement, plus the module's margin).
+    assert len(conn.fetched) == 1, f"the capture must be one round trip: {conn.fetched!r}"
+    assert len(capture_args) == 2, capture_args
+    assert capture_args[0] == 5000, capture_args
+    assert int(str(capture_args[1])) > 5_000, capture_args
+    assert conn.executed == [], (
+        "an owned batch must not spend a restore round trip; the transaction exit "
+        f"reverts the SET LOCALs: {conn.executed!r}"
+    )
+    assert conn.txn.finished == "commit"
+
+
+async def test_batch_guc_capture_restores_the_caller_value_when_nested() -> None:
+    """A batch inside the caller's transaction puts the caller's
+    ``statement_timeout`` back, because its ``SET LOCAL`` outlives the
+    savepoint's release."""
+    conn = _TransactionlessConn(
+        fetch_result=[
+            {
+                "prev_statement_timeout": "30s",
+                "prev_transaction_timeout": "0",
+                "prev_transaction_timeout_ms": 0,
+                "applied_statement_timeout_ms": 0,
+                "prev_plan_cache_mode": "auto",
+            }
+        ]
+    )
+    conn.is_in_transaction = lambda: True  # type: ignore[method-assign]  # Why: the nested shape is the stub's caller-owned-transaction claim.
+
+    async with _txn_gucs.bounded_batch_gucs(  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
+        conn, statement_timeout_ms=5_000, statement_count=2
+    ) as scope:
+        assert scope.owns_transaction is False
+
+    assert len(conn.executed) == 1, "a nested batch owes exactly one restore"
+
+
+# ── The batch teardown's two verdicts on a dead socket ──────────────────
+
+
+async def test_a_socket_lost_before_the_commit_makes_the_batch_fail_not_succeed() -> None:
+    """A batch whose session died before its COMMIT must not report success.
+
+    The writes went with the session; returning normally would tell a drain it
+    committed rows the server rolled back (a lost prune batch counted as
+    drained, a cancel counted as done). The exit raises in the
+    connection-gone class the loops already treat as transient.
+
+    Regression caught: a "tolerate the dead socket" guard that applied to the
+    commit path too - the batch's error path genuinely has nothing left to do,
+    the success path has everything to lose.
+    """
+    conn = _TransactionlessConn(
+        fetch_result=[
+            {
+                "prev_statement_timeout": "0",
+                "prev_transaction_timeout": "0",
+                "prev_transaction_timeout_ms": 0,
+                "applied_statement_timeout_ms": 0,
+                "prev_plan_cache_mode": "auto",
+            }
+        ]
+    )
+
+    with pytest.raises(asyncpg.ConnectionDoesNotExistError, match="abandoned before commit"):
+        async with _txn_gucs.bounded_batch_gucs(  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
+            conn, statement_timeout_ms=5_000, statement_count=1
+        ):
+            # The session dies between the batch's last statement and its exit.
+            conn.closed = True
+
+    assert conn.txn.finished is None, "nothing to commit on, and nothing was committed"
+
+
+async def test_a_socket_lost_on_the_error_path_keeps_the_batchs_own_error() -> None:
+    """The rollback is skipped on a dead socket, so the body's error survives.
+
+    asyncpg's exit raises ``InterfaceError('... connection is closed')`` over
+    whatever the batch raised; a failed batch must stay attributable to its
+    real cause (a 25P04 timeout, a statement error) instead of a driver state
+    complaint.
+    """
+    conn = _TransactionlessConn(
+        fetch_result=[
+            {
+                "prev_statement_timeout": "0",
+                "prev_transaction_timeout": "0",
+                "prev_transaction_timeout_ms": 0,
+                "applied_statement_timeout_ms": 0,
+                "prev_plan_cache_mode": "auto",
+            }
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="the real cause"):
+        async with _txn_gucs.bounded_batch_gucs(  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
+            conn, statement_timeout_ms=5_000, statement_count=1
+        ):
+            conn.closed = True
+            raise RuntimeError("the real cause")
+
+    assert conn.txn.finished is None
+
+
+async def test_connection_loss_during_rollback_preserves_the_batch_error() -> None:
+    """A socket that dies during rollback must not replace the body's error.
+
+    The first closed check and the rollback are separate awaits: a network
+    failure or FATAL timeout can land between them. The connection-gone error
+    from that rollback is teardown evidence, not the batch's actual failure.
+    """
+    conn = _TransactionlessConn(
+        fetch_result=[
+            {
+                "prev_statement_timeout": "0",
+                "prev_transaction_timeout": "0",
+                "prev_transaction_timeout_ms": 0,
+                "applied_statement_timeout_ms": 0,
+                "prev_plan_cache_mode": "auto",
+            }
+        ]
+    )
+
+    class _RollbackDies(_Tx):
+        async def rollback(self) -> None:
+            conn.closed = True
+            raise asyncpg.ConnectionDoesNotExistError("socket died during rollback")
+
+    conn.txn = _RollbackDies()
+
+    with pytest.raises(RuntimeError, match="the statement failed"):
+        async with _txn_gucs.bounded_batch_gucs(  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
+            conn, statement_timeout_ms=5_000, statement_count=1
+        ):
+            raise RuntimeError("the statement failed")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("statement_timeout_ms", 0), ("statement_count", 0), ("statement_count", -1)],
+)
+async def test_batch_guc_bounds_are_refused_before_sql(field: str, value: int) -> None:
+    """A zero timeout disables the net; a non-positive statement count would
+    under-provision or disable the derived cumulative bound."""
+    conn = _TransactionlessConn(fetch_result=[])
+    kwargs = {"statement_timeout_ms": 5_000, "statement_count": 1, field: value}
+
+    with pytest.raises(ValueError, match=rf"{field} must be >= 1"):
+        async with _txn_gucs.bounded_batch_gucs(  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
+            conn, **kwargs
+        ):
+            raise AssertionError("an invalid batch must never run")
+
+    assert conn.fetched == []
+    assert conn.executed == []
+
+
+async def test_a_one_ms_operator_transaction_bound_fails_instead_of_disabling_the_statement_timer() -> (
+    None
+):
+    """There is no positive integer-millisecond statement bound below 1 ms.
+
+    Clamping that operator setting to 1 ms would leave it EQUAL to the
+    transaction bound, the exact shape in which PostgreSQL skips arming the
+    statement timer. Refuse the batch clearly rather than claiming a clamp
+    that cannot exist and running without the promised per-statement net.
+    """
+    conn = _TransactionlessConn(
+        fetch_result=[
+            {
+                "prev_statement_timeout": "0",
+                "prev_transaction_timeout": "1ms",
+                "prev_transaction_timeout_ms": 1,
+                "applied_statement_timeout_ms": 0,
+                "prev_plan_cache_mode": "auto",
+            }
+        ]
+    )
+
+    with pytest.raises(ValueError, match="strictly below"):
+        async with _txn_gucs.bounded_batch_gucs(  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
+            conn, statement_timeout_ms=5_000, statement_count=1
+        ):
+            pass
+
+    assert conn.txn.finished == "rollback"
+
+
+async def test_the_derived_transaction_bound_is_clamped_to_the_int4_ceiling() -> None:
+    """A wide budget times a long batch must not overflow ``int4``.
+
+    ``transaction_timeout`` is an ``int4`` GUC; a product past its ceiling is
+    refused by the server (``22023``) on every batch, so the derivation clamps
+    instead of emitting a value the server rejects.
+    """
+    conn = _TransactionlessConn(
+        fetch_result=[
+            {
+                "prev_statement_timeout": "0",
+                "prev_transaction_timeout": "0",
+                "prev_transaction_timeout_ms": 0,
+                "applied_statement_timeout_ms": 0,
+                "prev_plan_cache_mode": "auto",
+            }
+        ]
+    )
+
+    async with _txn_gucs.bounded_batch_gucs(  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
+        conn, statement_timeout_ms=86_400_000, statement_count=100
+    ):
+        pass
+
+    assert len(conn.fetched) == 1
+    # Assert the value the capture actually binds, not a separate call to the
+    # derivation: a wiring regression that discards the clamp must fail here.
+    assert conn.fetched_args == [(86400000, "2147483647")]

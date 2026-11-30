@@ -10,24 +10,60 @@ permissions:
   pull-requests: write
   id-token: write
   issues: write
+  # publish.yml's verify-ci-green job needs these to read the tagged commit's
+  # ci.yaml run; a reusable workflow's job permissions can only narrow what the
+  # caller grants, so the caller has to grant them.
+  checks: read
+  actions: read
 
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      ci_already_green: ${{ steps.check-ci.outputs.ci_already_green }}
     steps:
-      - uses: googleapis/release-please-action@v5
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7  # v5.0.0
         id: release
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      # Single-shot check (zero polling): in the common order release-please
+      # finishes minutes before ci.yaml, so publish.yml triggers automatically
+      # via workflow_run once ci.yaml completes green. If ci.yaml already
+      # completed green before this step ran, hand off directly so the release
+      # is never missed in the reverse order.
+      - name: Check whether CI already completed green for this commit
+        id: check-ci
+        if: steps.release.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if ! runs="$(gh api --paginate "repos/${GH_REPO}/actions/workflows/ci.yaml/runs?head_sha=${COMMIT_SHA}&event=push&per_page=100")"; then
+            echo "::error::could not read ci.yaml's runs for ${COMMIT_SHA}"
+            exit 1
+          fi
+          green_id="$(printf '%s' "${runs}" | jq -rs \
+            --arg sha "${COMMIT_SHA}" \
+            '[.[].workflow_runs[] | select(.head_sha == $sha and .event == "push" and .status == "completed" and .conclusion == "success")] | sort_by(.created_at) | last | (.id // 0)')"
+          if [ "${green_id}" != "0" ]; then
+            echo "ci.yaml run ${green_id} already completed green for ${COMMIT_SHA}; invoking publish.yml directly"
+            echo "ci_already_green=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::ci.yaml has not completed green yet for ${COMMIT_SHA}; publish.yml will run automatically via workflow_run when CI completes green"
+            echo "ci_already_green=false" >> "${GITHUB_OUTPUT}"
+          fi
+
   publish:
     needs: release-please
-    if: needs.release-please.outputs.release_created
+    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.ci_already_green == 'true'
     uses: ./.github/workflows/publish.yml
     with:
       tag_name: ${{ needs.release-please.outputs.tag_name }}

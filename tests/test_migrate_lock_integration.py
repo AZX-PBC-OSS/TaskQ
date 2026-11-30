@@ -120,3 +120,505 @@ async def test_concurrent_migrations_serialize_rather_than_racing(pg_dsn: str) -
             await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         finally:
             await cleanup.close()
+
+
+async def _wait_for_a_waiter(monitor: asyncpg.Connection, relname: str) -> None:
+    """Block until some session is queued for a lock on *relname*."""
+    async with asyncio.timeout(10):
+        while True:
+            waiting = await monitor.fetchval(
+                """
+                SELECT count(*)
+                FROM pg_locks l
+                JOIN pg_class c ON c.oid = l.relation
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relname = $1 AND NOT l.granted
+                """,
+                relname,
+            )
+            if waiting:
+                return
+            await asyncio.sleep(0.02)
+
+
+async def test_the_child_default_migration_never_locks_the_queue(pg_dsn: str) -> None:
+    """``01.00.44_03`` touches only child/workflow tables, never ``jobs``.
+
+    The file sets one ``DEFAULT uuidv7()`` per child/workflow table, each
+    taking ACCESS EXCLUSIVE on its table until the file's COMMIT. The queue's
+    own default lives in its single-table file (01.00.44_12), so this file
+    can never hold a child lock while it queues for ``jobs``: the behavioural
+    proof is that with a cold workflow table's lock held by another session
+    and the migration parked behind it, an INSERT into ``jobs`` still
+    completes under a short ``lock_timeout``.
+    """
+    schema = "lock_order_jobs_last"
+    conn = await asyncpg.connect(pg_dsn)
+    holder = await asyncpg.connect(pg_dsn)
+    writer = await asyncpg.connect(pg_dsn)
+    migration: asyncio.Task[list[migrate_mod.Migration]] | None = None
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await migrate_mod.apply_pending(conn, schema=schema, target="01.00.44_02")
+
+        await holder.execute("BEGIN")
+        await holder.execute(f'LOCK TABLE "{schema}".wf_join_fire IN ACCESS EXCLUSIVE MODE')
+
+        migration = asyncio.create_task(
+            migrate_mod.apply_pending(conn, schema=schema, target="01.00.44_03")
+        )
+        await _wait_for_a_waiter(writer, "wf_join_fire")
+        assert not migration.done(), "the migration must be parked behind the held lock"
+
+        async with writer.transaction():
+            await writer.execute("SET LOCAL lock_timeout = '500ms'")
+            await writer.execute(
+                f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is this test's own identifier.
+                "(id, actor, queue, payload, status, max_attempts, retry_kind) "
+                "VALUES (gen_random_uuid(), 'lock_order', 'default', '{}'::jsonb, "
+                "'pending', 3, 'transient')"
+            )
+
+        await holder.execute("ROLLBACK")
+        applied = await asyncio.wait_for(migration, timeout=30)
+        assert [m.key for m in applied] == ["01.00.44_03:pre"]
+    finally:
+        if migration is not None and not migration.done():
+            migration.cancel()
+        await writer.close()
+        await holder.close()
+        await conn.close()
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+async def test_child_default_migration_follows_the_finalize_ledger_outbox_order(
+    pg_dsn: str,
+) -> None:
+    """The child-default DDL must not invert finalize's ledger → outbox writes.
+
+    A winning terminal writes its claim-owned ledger row and can then insert a
+    terminal-effect intent in the same transaction. The migration holds every
+    ALTER's ACCESS EXCLUSIVE lock to COMMIT, so taking outbox before ledger
+    closes a 40P01 cycle with that real writer even though `jobs` is absent.
+    """
+    schema = "lock_order_ledger_outbox"
+    migrator = await asyncpg.connect(pg_dsn)
+    worker = await asyncpg.connect(pg_dsn)
+    monitor = await asyncpg.connect(pg_dsn)
+    migration: asyncio.Task[list[migrate_mod.Migration]] | None = None
+    try:
+        await migrator.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await migrate_mod.apply_pending(migrator, schema=schema, target="01.00.44_02")
+
+        async with worker.transaction():
+            await worker.execute("SET LOCAL deadlock_timeout = '200ms'")
+            await worker.execute(
+                f'INSERT INTO "{schema}".wf_step_ledger '  # noqa: S608  # Why: schema is this test's own identifier; values are generated or constant.
+                "(id, flow_id, job_id, step_key, attempt, claim_epoch, status) "
+                "VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+                "'step', 1, 1, 'running')"
+            )
+            migration = asyncio.create_task(
+                migrate_mod.apply_pending(migrator, schema=schema, target="01.00.44_03")
+            )
+            # The migrator is queued behind this transaction's ledger write,
+            # before it reaches outbox. Finalize's next outbox insert must not
+            # close the cycle (an outbox-first migration would deadlock here).
+            await _wait_for_a_waiter(monitor, "wf_step_ledger")
+            await worker.execute(
+                f'INSERT INTO "{schema}".wf_outbox '  # noqa: S608  # Why: schema is this test's own identifier; values are generated or constant.
+                "(id, join_job_id, flow_id, consumer_step_key, bindings) "
+                "VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+                "'next', '{}'::jsonb)"
+            )
+
+        applied = await asyncio.wait_for(migration, timeout=30)
+        assert [m.key for m in applied] == ["01.00.44_03:pre"]
+    finally:
+        if migration is not None:
+            if not migration.done():
+                migration.cancel()
+            await asyncio.gather(migration, return_exceptions=True)
+        await monitor.close()
+        await worker.close()
+        await migrator.close()
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+async def test_child_lz4_migration_follows_the_attempt_ledger_order(pg_dsn: str) -> None:
+    """The child LZ4 DDL must not invert terminal's attempt → ledger writes.
+
+    TERMINAL_MARK_SQL inserts the attempt history before _run_tx1's separate
+    claim-owned ledger update. Holding the ledger's ACCESS EXCLUSIVE lock
+    while requesting job_attempts therefore deadlocks with that real writer.
+    """
+    schema = "lock_order_attempt_ledger"
+    migrator = await asyncpg.connect(pg_dsn)
+    worker = await asyncpg.connect(pg_dsn)
+    monitor = await asyncpg.connect(pg_dsn)
+    migration: asyncio.Task[list[migrate_mod.Migration]] | None = None
+    try:
+        await migrator.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await migrate_mod.apply_pending(migrator, schema=schema, target="01.00.44_06")
+
+        async with worker.transaction():
+            await worker.execute("SET LOCAL deadlock_timeout = '200ms'")
+            job_id = await worker.fetchval(
+                f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is this test's own identifier; values are generated or constant.
+                "(id, actor, queue, payload, status, max_attempts, retry_kind) "
+                "VALUES (gen_random_uuid(), 'lock_order', 'default', '{}'::jsonb, "
+                "'running', 3, 'transient') RETURNING id"
+            )
+            await worker.execute(
+                f'INSERT INTO "{schema}".job_attempts (job_id, attempt, started_at) '  # noqa: S608  # Why: schema is this test's own identifier; the job id is bound.
+                "VALUES ($1, 1, clock_timestamp())",
+                job_id,
+            )
+            migration = asyncio.create_task(
+                migrate_mod.apply_pending(migrator, schema=schema, target="01.00.44_07")
+            )
+            # The migrator is queued behind this transaction's attempt write,
+            # before it reaches the workflow child tables. Terminal's next
+            # ledger update must not close the cycle (a ledger-first migration
+            # would deadlock here).
+            await _wait_for_a_waiter(monitor, "job_attempts")
+            await worker.execute(
+                f'INSERT INTO "{schema}".wf_step_ledger '  # noqa: S608  # Why: schema is this test's own identifier; the job id is bound.
+                "(id, flow_id, job_id, step_key, attempt, claim_epoch, status) "
+                "VALUES (gen_random_uuid(), gen_random_uuid(), $1, "
+                "'step', 1, 1, 'running')",
+                job_id,
+            )
+
+        applied = await asyncio.wait_for(migration, timeout=30)
+        assert [m.key for m in applied] == ["01.00.44_07:pre"]
+    finally:
+        if migration is not None:
+            if not migration.done():
+                migration.cancel()
+            await asyncio.gather(migration, return_exceptions=True)
+        await monitor.close()
+        await worker.close()
+        await migrator.close()
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+async def test_the_jobs_default_migration_waits_for_no_child_table(pg_dsn: str) -> None:
+    """``01.00.44_12`` is single-table: a held child lock cannot park it.
+
+    The queue's default is isolated precisely so its ACCESS EXCLUSIVE is
+    acquired with nothing else locked. The behavioural proof: with a workflow
+    table's ACCESS EXCLUSIVE held by another session, the file still applies
+    under a short ``lock_timeout`` - it never queues behind a child lock it
+    would then invert against.
+    """
+    schema = "lock_order_jobs_alone"
+    conn = await asyncpg.connect(pg_dsn)
+    holder = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await migrate_mod.apply_pending(conn, schema=schema, target="01.00.44_11")
+
+        await holder.execute("BEGIN")
+        await holder.execute(f'LOCK TABLE "{schema}".wf_step_ledger IN ACCESS EXCLUSIVE MODE')
+
+        applied = await asyncio.wait_for(
+            migrate_mod.apply_pending(conn, schema=schema, target="01.00.44_12"),
+            timeout=30,
+        )
+        assert [m.key for m in applied] == ["01.00.44_12:pre"]
+
+        default = await conn.fetchval(
+            "SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d "
+            "JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum "
+            "JOIN pg_class c ON c.oid = d.adrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3",
+            schema,
+            "jobs",
+            "id",
+        )
+        assert default == "uuidv7()"
+        await holder.execute("ROLLBACK")
+    finally:
+        await holder.close()
+        await conn.close()
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+async def test_no_deadlock_when_a_worker_holds_jobs_and_needs_a_workflow_table(
+    pg_dsn: str,
+) -> None:
+    """The pg18 round's 40P01 control: jobs first, workflow table second.
+
+    Every live runtime transaction locks ``jobs`` FIRST and a
+    child/workflow table SECOND. The migration chain therefore must never
+    hold a child/workflow lock while it queues for ``jobs``: the worker would
+    hold ``jobs`` and wait for the child, the migrator would hold the child
+    and wait for ``jobs``, and PostgreSQL would kill one of them (40P01) - if
+    it picks the worker, a live job dies mid-finalize.
+
+    The scenario is the worker's own order, deterministically: a worker
+    transaction takes a ``jobs`` row and (once the migrator is inside its
+    child-table window) writes ``wf_step_ledger`` before committing. With the
+    split files the migrator only ever waits on tables the worker has not
+    touched, so both complete; a file that co-transacted ``jobs`` with a
+    child table would produce the cycle and this call would raise
+    ``DeadlockDetectedError``.
+    """
+    schema = "lock_order_worker_first"
+    conn = await asyncpg.connect(pg_dsn)
+    worker = await asyncpg.connect(pg_dsn)
+    monitor = await asyncpg.connect(pg_dsn)
+    migration: asyncio.Task[list[migrate_mod.Migration]] | None = None
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await migrate_mod.apply_pending(conn, schema=schema, target="01.00.44_04")
+        migration_pid = int(await conn.fetchval("SELECT pg_backend_pid()"))
+
+        async with worker.transaction():
+            await worker.execute(
+                f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is this test's own identifier.
+                "(id, actor, queue, payload, status, max_attempts, retry_kind) "
+                "VALUES (gen_random_uuid(), 'lock_order', 'default', '{}'::jsonb, "
+                "'pending', 3, 'transient')"
+            )
+            migration = asyncio.create_task(
+                migrate_mod.apply_pending(conn, schema=schema, target="01.00.44_12")
+            )
+            # Gate: the migrator is either inside its child-table window
+            # (holding ACCESS EXCLUSIVE on one of them) or waiting for this
+            # worker's transaction - the two states in which the worker's
+            # next write is the interesting one. Bounded, never a sleep.
+            await _wait_for_migration_window(monitor, schema, migration, migration_pid)
+            await worker.execute(
+                f'INSERT INTO "{schema}".wf_step_ledger '  # noqa: S608  # Why: schema is this test's own identifier.
+                "(id, flow_id, job_id, step_key, attempt, claim_epoch, status) "
+                "VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "
+                "'step', 1, 1, 'running')"
+            )
+
+        applied = await asyncio.wait_for(migration, timeout=30)
+        assert [m.key for m in applied] == [
+            "01.00.44_05:pre",
+            "01.00.44_06:pre",
+            "01.00.44_07:pre",
+            "01.00.44_08:pre",
+            "01.00.44_09:pre",
+            "01.00.44_10:pre",
+            "01.00.44_11:pre",
+            "01.00.44_12:pre",
+        ]
+        assert (
+            await conn.fetchval(f'SELECT count(*) FROM "{schema}".wf_step_ledger')  # noqa: S608  # Why: schema is this test's own identifier; no caller input.
+            == 1
+        )
+    except (
+        asyncpg.exceptions.DeadlockDetectedError
+    ) as exc:  # pragma: no cover - the contract under test
+        pytest.fail(
+            "the migration chain deadlocked with a worker transaction holding "
+            f"jobs and requesting a workflow table: {exc}"
+        )
+    finally:
+        if migration is not None and not migration.done():
+            migration.cancel()
+        await monitor.close()
+        await worker.close()
+        await conn.close()
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+async def test_archive_write_reaches_archive_before_event_cascade(pg_dsn: str) -> None:
+    """The real archive statement takes its archive lock before the event
+    cascade, which is the ordering the LZ4 migration must preserve."""
+    from datetime import timedelta
+
+    from taskq.worker._leader_shared import _ARCHIVE_CTE_SQL
+
+    schema = "lock_order_actual_archive"
+    writer = await asyncpg.connect(pg_dsn)
+    holder = await asyncpg.connect(pg_dsn)
+    monitor = await asyncpg.connect(pg_dsn)
+    write: asyncio.Task[str] | None = None
+    try:
+        await writer.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await migrate_mod.apply_pending(writer, schema=schema)
+        job_id = await writer.fetchval(
+            f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is this test's own identifier; values are $-bound.
+            "(id, actor, queue, payload, status, max_attempts, retry_kind, finished_at) "
+            "VALUES (gen_random_uuid(), 'archive', 'default', '{}'::jsonb, 'succeeded', "
+            "3, 'transient', clock_timestamp() - interval '2 days') RETURNING id"
+        )
+        await writer.execute(
+            f'INSERT INTO "{schema}".job_attempts (job_id, attempt, started_at) '  # noqa: S608  # Why: schema is this test's own identifier; values are $-bound.
+            "VALUES ($1, 1, clock_timestamp() - interval '1 day')",
+            job_id,
+        )
+        await writer.execute(
+            f'INSERT INTO "{schema}".job_events (job_id, kind, detail) '  # noqa: S608  # Why: schema is this test's own identifier; values are $-bound.
+            "VALUES ($1, 'state_change', '{}'::jsonb)",
+            job_id,
+        )
+        writer_pid = int(await writer.fetchval("SELECT pg_backend_pid()"))
+
+        await holder.execute("BEGIN")
+        await holder.execute(f'LOCK TABLE "{schema}".jobs_archive IN ACCESS EXCLUSIVE MODE')
+        write = asyncio.create_task(
+            writer.execute(
+                _ARCHIVE_CTE_SQL.format(schema=schema),
+                "succeeded",
+                timedelta(days=365),
+                [job_id],
+                timedelta(days=1),
+            )
+        )
+        await _wait_for_a_waiter(monitor, "jobs_archive")
+        event_locks = await monitor.fetchval(
+            """
+            SELECT count(*)
+            FROM pg_locks l
+            JOIN pg_class c ON c.oid = l.relation
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE l.pid = $1 AND n.nspname = $2
+              AND c.relname = 'job_events' AND l.granted
+            """,
+            writer_pid,
+            schema,
+        )
+        assert event_locks == 0, (
+            "the archive writer reached the event cascade before jobs_archive; "
+            "the migration's table order does not match the real statement"
+        )
+        await holder.execute("ROLLBACK")
+        await asyncio.wait_for(write, timeout=30)
+    finally:
+        if write is not None and not write.done():
+            write.cancel()
+        await monitor.close()
+        await holder.close()
+        await writer.close()
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+async def test_hypertable_lz4_follows_the_archive_writer_lock_order(
+    pg_dsn: str,
+) -> None:
+    """``01.00.44_09`` must not invert the prune's archive→event order.
+
+    The archive write takes RowExclusive on ``jobs_archive`` and
+    ``job_attempts_archive`` before its live-row delete cascades to
+    ``job_events``. The migration holds each ALTER's AccessExclusive lock to
+    COMMIT, so taking ``job_events`` first and then requesting an archive
+    table closes a 40P01 cycle with that writer. The two sessions below take
+    exactly those locks in exactly that order; both must be able to finish.
+    """
+    schema = "lock_order_archive_events"
+    migrator = await asyncpg.connect(pg_dsn)
+    archive_writer = await asyncpg.connect(pg_dsn)
+    monitor = await asyncpg.connect(pg_dsn)
+    migration: asyncio.Task[list[migrate_mod.Migration]] | None = None
+    try:
+        await migrator.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await migrate_mod.apply_pending(migrator, schema=schema, target="01.00.44_08")
+
+        async with archive_writer.transaction():
+            await archive_writer.execute("SET LOCAL deadlock_timeout = '200ms'")
+            await archive_writer.execute(
+                f'LOCK TABLE "{schema}".jobs_archive IN ROW EXCLUSIVE MODE'
+            )
+            await archive_writer.execute(
+                f'LOCK TABLE "{schema}".job_attempts_archive IN ROW EXCLUSIVE MODE'
+            )
+            migration = asyncio.create_task(
+                migrate_mod.apply_pending(migrator, schema=schema, target="01.00.44_09")
+            )
+            await _wait_for_a_waiter(monitor, "jobs_archive")
+            await archive_writer.execute(f'LOCK TABLE "{schema}".job_events IN ROW EXCLUSIVE MODE')
+
+        applied = await asyncio.wait_for(migration, timeout=30)
+        assert [m.key for m in applied] == ["01.00.44_09:pre"]
+    except asyncpg.exceptions.DeadlockDetectedError as exc:
+        pytest.fail(f"the hypertable LZ4 migration deadlocked with the archive writer: {exc}")
+    finally:
+        if migration is not None:
+            if not migration.done():
+                migration.cancel()
+            elif not migration.cancelled():
+                migration.exception()
+        await monitor.close()
+        await archive_writer.close()
+        await migrator.close()
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+async def _wait_for_migration_window(
+    monitor: asyncpg.Connection,
+    schema: str,
+    migration: asyncio.Task[list[migrate_mod.Migration]],
+    migration_pid: int,
+) -> None:
+    """Block until the migration holds a child-table ACCESS EXCLUSIVE lock,
+    queues on a lock, or completes.
+
+    The first two are the states in which this test's next worker write is
+    meaningful; completion means no deadlock is reachable from here. The
+    waiting leg is scoped to the MIGRATION's own backend, so an unrelated
+    waiter on the shared instance cannot stand in for it. Bounded so a wedged
+    migration fails the test instead of hanging it.
+    """
+    async with asyncio.timeout(20):
+        while not migration.done():
+            held = await monitor.fetchval(
+                """
+                SELECT count(*)
+                FROM pg_locks l
+                JOIN pg_class c ON c.oid = l.relation
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = $1
+                  AND l.mode = 'AccessExclusiveLock'
+                  AND l.granted
+                  AND c.relname IN ('wf_step_ledger', 'wf_signals', 'wf_outbox',
+                                    'wf_node_stream', 'wf_step_cache', 'job_attempts')
+                """,
+                schema,
+            )
+            waiting = await monitor.fetchval(
+                """
+                SELECT count(*)
+                FROM pg_locks
+                WHERE NOT granted AND pid = $1
+                """,
+                migration_pid,
+            )
+            if held or waiting:
+                return
+            await asyncio.sleep(0.02)

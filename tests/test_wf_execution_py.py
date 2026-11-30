@@ -405,13 +405,19 @@ async def test_the_door_executes_the_fleet_claimed_row(
 
 
 async def test_the_door_fence_the_wrong_epoch_never_lands(
-    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: Any
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The epoch threading's receipt: a terminal write fenced on an epoch
-    the row does not carry (a STALE read — the row was re-claimed between
-    this worker's dispatch read and its finalize) updates NOTHING: the
-    row stays running, the ledger records 'fenced' — the epoch parameter
-    is load-bearing, not decoration."""
+    the row no longer carries (the row was re-claimed between this worker's
+    dispatch read and its finalize) updates NOTHING: the row stays running,
+    the ledger records 'fenced' — the epoch parameter is enforced, not
+    decoration.
+
+    The re-claim lands AFTER the entry claim, which is the real ordering: the
+    door may only start a step while its dispatch claim is the row's current
+    one, so a grant the row had already moved past is refused before the body
+    runs (``claim_step_ledger_if_live``) — that refusal is a different pin.
+    Here the body runs and the terminal write is what the re-claim fences."""
     del wf_conn
     app = _exec_app("wf-exec-door-epoch")
     runner = FlowRunner(app.get("wf-exec-door-epoch"), wf_pool, wf_schema)
@@ -424,11 +430,30 @@ async def test_the_door_fence_the_wrong_epoch_never_lands(
     assert node is not None
     await wf_pool.execute(
         f"UPDATE \"{wf_schema}\".jobs SET status = 'running', attempt = 1, "  # noqa: S608  # Why: the schema identifier is the fixture's own (validated against _IDENT_RE); asyncpg cannot bind identifiers as parameters.,
-        "claim_epoch = 7, locked_by_worker = $2, "
+        "claim_epoch = 6, locked_by_worker = $2, "
         "lock_expires_at = now() + interval '60 seconds' WHERE id = $1",
         node["id"],
         CAPABLE_WORKER,
     )
+
+    # The re-claim, injected at the one boundary where it can really land:
+    # after this worker's entry claim (which is what admits the body) and
+    # before its finalize.
+    import taskq.workflows.ledger as ledger_mod
+
+    real_claim = ledger_mod.claim_step_ledger_if_live
+
+    async def _reclaim_after_entry_claim(conn: Any, wsql: Any, **kwargs: Any) -> Any:
+        claim = await real_claim(conn, wsql, **kwargs)
+        assert claim is not None, "the dispatch claim must be the row's current one"
+        await wf_pool.execute(
+            f'UPDATE "{wf_schema}".jobs SET claim_epoch = 7 '  # noqa: S608  # Why: the schema identifier is the fixture's own (validated against _IDENT_RE); asyncpg cannot bind identifiers as parameters.,
+            "WHERE id = $1",
+            node["id"],
+        )
+        return claim
+
+    monkeypatch.setattr(ledger_mod, "claim_step_ledger_if_live", _reclaim_after_entry_claim)
     execution = await execute_flow_job(
         pool=wf_pool,
         schema=wf_schema,
@@ -436,7 +461,7 @@ async def test_the_door_fence_the_wrong_epoch_never_lands(
         job=_job_row(
             JobId(node["id"]),
             metadata={"flow_id": str(flow_id)},
-            claim_epoch=6,  # stale: the row moved on (re-claimed) under us
+            claim_epoch=6,  # the grant; the row moves to 7 before the finalize
             payload_override=json.loads(node["payload"])
             if isinstance(node["payload"], str)
             else node["payload"],

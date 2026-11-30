@@ -11,16 +11,13 @@ Sweeps 1-3 are bounded batch writers: one call transitions at most
 driving UPDATE, one batched ``job_attempts`` INSERT where applicable,
 one batched ``job_events`` INSERT, one ``pg_notify`` where applicable)
 inside one short transaction that also applies a server-side
-``statement_timeout``.  The timeout is bound via
-``set_config('statement_timeout', ..., true)``, ``SET LOCAL``
-semantics with a bindable value, with the previous value captured
-first and restored on the success path, because ``SET LOCAL``'s scope
-is the whole transaction: a sweep nested in a caller's open transaction
-(asyncpg runs its block as a savepoint) would otherwise leak its bound
-past the savepoint RELEASE into the caller's subsequent statements.  On
-the error path no restore is needed, the savepoint ROLLBACK restores
-the GUC via PostgreSQL's subtransaction stack.  Repeated calls drain
-the remainder, one committed batch at a time.  The bound exists because
+``statement_timeout`` and a cumulative ``transaction_timeout`` derived
+from it (:func:`taskq.backend._txn_gucs.bounded_batch_gucs`, which owns
+the ``SET LOCAL`` capture/apply/restore discipline, the dead-socket
+teardown on a FATAL ``transaction_timeout``, and the derivation these
+calls' ``statement_count`` values feed). Repeated calls drain the
+remainder, one committed batch at a time. The ``statement_timeout``
+bound exists because
 :data:`~taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY` conditions the
 ``poll_reclaim_events`` trailing-watermark guarantee on no
 ``job_events`` writer holding its transaction open longer than the
@@ -115,7 +112,11 @@ from taskq import _advisory
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._records import compute_duration_ms, jsonb_param, parse_rowcount
 from taskq.backend._retention_floor import retention_policy_floor
-from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL, WAKE_NOTIFY_SQL
+from taskq.backend._sql import (
+    INSERT_EVENTS_DETAIL_BATCH_SQL,
+    WAKE_NOTIFY_SQL,
+    strip_sql_comments,
+)
 from taskq.backend._sql_fragments import (
     DEADLINE_EXCEEDED_MESSAGE,
     RECLAIM_CANCEL_LADDER_SQL,
@@ -123,6 +124,7 @@ from taskq.backend._sql_fragments import (
     double_braces,
     emit_park_marker_core,
 )
+from taskq.backend._txn_gucs import bounded_batch_gucs, is_transaction_timeout
 from taskq.constants import (
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
@@ -134,6 +136,7 @@ from taskq.constants import (
     MIN_DEFERRAL_INTERVAL,
     RECLAIM_OUTBOX_RETENTION_MULTIPLIER,
     require_schema,
+    validate_positive,
     wake_channel,
 )
 from taskq.obs import (
@@ -198,7 +201,7 @@ _expiry_guard_fallback_logged = False
 @lru_cache(maxsize=64)
 def _render_sweep_sql(template: str, schema: str) -> str:
     require_schema(schema)
-    return template.format(schema=schema)
+    return strip_sql_comments(template.format(schema=schema))
 
 
 @lru_cache(maxsize=64)
@@ -212,8 +215,10 @@ def _render_event_ttl_base_sql(schema: str) -> str:
     still passes ``_IDENT_RE`` validation before any interpolation, the
     same ValueError per call as the direct render raised."""
     require_schema(schema)
-    return _SWEEP_EVENT_TTL_SQL.format(
-        schema=schema, outbox_multiplier=RECLAIM_OUTBOX_RETENTION_MULTIPLIER
+    return strip_sql_comments(
+        _SWEEP_EVENT_TTL_SQL.format(
+            schema=schema, outbox_multiplier=RECLAIM_OUTBOX_RETENTION_MULTIPLIER
+        )
     )
 
 
@@ -301,7 +306,7 @@ exist."""
 
 # Why a hash, not random(): one row's reclaim delay is computed by more
 # than one statement, the leader's sweep below and a partitioned worker's
-# isolate_self (worker/heartbeat.py's _ISOLATE_JOB_SQL_TEMPLATE embeds the
+# isolate_self (worker/heartbeat.py's _ISOLATE_JOBS_SQL_TEMPLATE embeds the
 # same {reclaim_delay} fragment) can each transition the same row within
 # one outage window, and by the in-memory twin a third time.  A
 # per-statement random() makes those paths disagree about the same row's
@@ -572,13 +577,14 @@ _SWEEP_1_BODY = """\
 -- which a cancel-addressed row whose holder is dead sits
 -- running.
 --
--- locked_by_worker is snapshotted raw (the last-known holder id, even when
--- that worker's workers row was already removed by cleanup_stale_workers on
--- an earlier tick, possible whenever the stale-worker window,
--- heartbeat_interval * (max_heartbeat_failures + 3), is shorter than the
--- lease). The job_attempts INSERT resolves it through the holder-CTE idiom
--- (see _sql.py's INSERT_ATTEMPT_SQL): a present parent records the id, a
--- deleted one records NULL (mirroring the column's ON DELETE SET NULL), so
+-- locked_by_worker is read raw off the pre-update row (the last-known
+-- holder id, even when that worker's workers row was already removed by
+-- cleanup_stale_workers on an earlier tick, possible whenever the
+-- stale-worker window, heartbeat_interval * (max_heartbeat_failures + 3), is
+-- shorter than the lease). The job_attempts INSERT resolves it through the
+-- holder-CTE idiom (see _sql.py's job_attempts holder-CTE comment): a present
+-- parent records the id, a deleted one records NULL (mirroring the column's
+-- ON DELETE SET NULL), so
 -- the INSERT cannot FK-violate on the dangling id, which would escape the
 -- sweep loop (a constraint violation is non-transient) and
 -- tear down the leader worker, leaving the orphan unreclaimed with no live
@@ -653,13 +659,7 @@ _SWEEP_1_BODY = """\
 -- locking clause is legal, and the disjoint arms make the lock
 -- semantics uninteresting: no row can be visited by both arms.
 WITH lease_arm AS MATERIALIZED (
-    SELECT id, locked_by_worker,
-           -- scheduled_at rides the pre-UPDATE read: the snap is taken
-           -- before this statement's re-pend arm reschedules the row, so
-           -- the value is the claim-time due time the crashed attempt's
-           -- ledger row stamps (01.00.20_04_pre_attempt_due_at.sql).
-           scheduled_at,
-           'lock_expired'::text AS reason
+    SELECT id, 'lock_expired'::text AS reason
     FROM "{schema}".jobs
     WHERE status = 'running'
       AND lock_expires_at < statement_timestamp()
@@ -679,7 +679,7 @@ WITH lease_arm AS MATERIALIZED (
     FOR UPDATE SKIP LOCKED
 ),
 heartbeat_arm AS MATERIALIZED (
-    SELECT id, locked_by_worker, scheduled_at, 'heartbeat_timeout'::text AS reason
+    SELECT id, 'heartbeat_timeout'::text AS reason
     FROM "{schema}".jobs
     WHERE status = 'running'
       AND heartbeat_timeout > interval '0'
@@ -814,10 +814,19 @@ WHERE j.id = snap.id
 -- _RECLAIM_DISPOSITIONS (see that map's comment for why one CASE, not
 -- two, is the invariant).
 RETURNING j.id, j.status, j.attempt, j.started_at, j.actor,
-          snap.locked_by_worker,
-          -- The pre-UPDATE scheduled_at (see the lease_arm comment): the
-          -- claim-time due time the batched attempt INSERT stamps.
-          snap.scheduled_at AS due_at,
+          -- The pre-transition values come from the write's own OLD row: the
+          -- row version the row lock handed this statement, post-EPQ by
+          -- definition. The arm CTEs already lock their rows; leaving these
+          -- projections here as well would only duplicate the same values.
+          OLD.locked_by_worker,
+          -- The claim-time due time the batched attempt INSERT stamps: the
+          -- row's scheduled_at before this statement's re-pend arm rescheduled
+          -- it (01.00.20_04_pre_attempt_due_at.sql).
+          OLD.scheduled_at AS due_at,
+          -- j.attempt / j.started_at / j.actor above and below stay as the NEW
+          -- row on purpose: no SET arm of this statement touches them, so the
+          -- two versions are the same value and an OLD read would only spell
+          -- the same thing twice.
           snap.reason AS reclaim_reason, clock_timestamp() AS now_ts"""
 
 #: The sweep with its shared fragments bound, still carrying ``{schema}``
@@ -848,10 +857,7 @@ _SWEEP_2_SQL = """\
 -- lock-hold and write set; MATERIALIZED fences the LIMIT; no keyset
 -- cursor — every snapped row is transitioned by this same statement).
 WITH snap AS MATERIALIZED (
-    -- scheduled_at rides the pre-UPDATE read: the value is the row's due
-    -- time (this sweep's rows are pending/scheduled, never claimed), read
-    -- before the UPDATE re-stamps it (01.00.20_04_pre_attempt_due_at.sql).
-    SELECT id, status AS prev_status, scheduled_at
+    SELECT id
     FROM "{schema}".jobs
     WHERE status IN ('pending', 'scheduled')
       AND schedule_to_close IS NOT NULL
@@ -872,8 +878,14 @@ SET status = 'failed'::"{schema}".job_status,
     metadata = metadata - 'wf_emit_reservation'
 FROM snap
 WHERE j.id = snap.id
-RETURNING j.id, snap.prev_status, j.attempt, j.started_at, j.actor,
-          snap.scheduled_at AS due_at,
+RETURNING j.id,
+          -- The pre-transition values come from the write's own OLD row (see
+          -- _SWEEP_1_SQL's RETURNING comment): prev_status is the status the
+          -- event's from_state must report, and due_at the due time this
+          -- never-dispatched attempt waited against
+          -- (01.00.20_04_pre_attempt_due_at.sql).
+          OLD.status AS prev_status, j.attempt, j.started_at, j.actor,
+          OLD.scheduled_at AS due_at,
           clock_timestamp() AS now_ts""".replace(
     "{deadline_exceeded_class}", ERROR_CLASS_DEADLINE_EXCEEDED
 ).replace("{deadline_message}", DEADLINE_EXCEEDED_MESSAGE)
@@ -896,7 +908,7 @@ _SWEEP_3_BODY = """\
 -- the parity control pins (the migration's trigger WHEN covers only
 -- scheduled -> pending, so no other projection is normalised here).
 WITH snap AS MATERIALIZED (
-    SELECT id, status AS prev_status
+    SELECT id
     FROM "{schema}".jobs
     WHERE status = 'scheduled'
       AND scheduled_at <= statement_timestamp()
@@ -909,7 +921,10 @@ UPDATE "{schema}".jobs j
 SET status = 'pending'::"{schema}".job_status
 FROM snap
 WHERE j.id = snap.id
-RETURNING j.id, snap.prev_status"""
+-- The promoted row's prior status, off the write's own OLD row (see
+-- _SWEEP_1_SQL's RETURNING comment): this statement's WHERE already admits
+-- only 'scheduled', but the log line reports what the locked row carried.
+RETURNING j.id, OLD.status AS prev_status"""
 
 #: The shared renderer's marker core, encoded for this module's
 #: `.format(schema=...)` convention (the collapse un-doubles it) — one
@@ -1222,12 +1237,12 @@ def _render_event_ttl_sql(schema: str, floor: datetime | None) -> str:
 # at call time after _IDENT_RE validation).  Kept as constants so the SQL
 # surface stays grep-able and free of f-string S608 noise.
 #
-# Sweep 1's template resolves worker ids through the holder-CTE idiom from
-# _sql.py's INSERT_ATTEMPT_SQL (probe workers under FOR KEY SHARE → NULL
+# Sweep 1's template resolves worker ids through the job_attempts holder-CTE
+# idiom (see _sql.py's comment on it: probe workers under FOR KEY SHARE → NULL
 # when the row is gone): the reclaim's crash victim can have its workers
 # row already deleted by an earlier cleanup_stale_workers tick, and the
-# raw snap id would FK-violate here.  The holder CTE probes the batch's
-# candidate ids with a single ``id = ANY($4)`` scan, NOT a join against
+# raw last-known holder id would FK-violate here.  The holder CTE probes the
+# batch's candidate ids with a single ``id = ANY($4)`` scan, NOT a join against
 # ``unnest($4)``: the same worker holds every lock in a fleet-wide crash,
 # so its id repeats across the batch, and a join against the repeated
 # array element fans each unnested attempt row out into one row per
@@ -1275,7 +1290,7 @@ def _render_event_ttl_sql(schema: str, floor: datetime | None) -> str:
 # audited; what never happened is the execution a crashed attempt row would
 # assert - the exact fabrication issue 458's refund exists to keep out of the
 # ledger. A row whose attempt never started owes the ledger nothing.
-_SWEEP_1_ATTEMPTS_BATCH_SQL = """\
+_RECLAIM_ATTEMPTS_BATCH_SQL = """\
 WITH holder AS (
     SELECT id
     FROM "{schema}".workers
@@ -1292,12 +1307,13 @@ SELECT a.job_id, a.attempt,
        -- always the claim's own dispatch stamp.
        a.started_at,
        clock_timestamp() + (a.ord - 1) * interval '1 microsecond',
-       'crashed', '{worker_crashed_class}',
+       'crashed', '{error_class}',
        a.error_message, NULL,
        a.duration_ms, holder.id, '{{}}'::jsonb,
-       -- The claim-time due time: the candidate SELECT reads
-       -- scheduled_at before the reclaim's re-pend arm reschedules the
-       -- row (see 01.00.20_04_pre_attempt_due_at.sql).
+       -- The claim-time due time, read off the reclaim statement's own
+       -- pre-reclaim row (see 01.00.20_04_pre_attempt_due_at.sql): the
+       -- re-pend arm has already rescheduled the live row, so the
+       -- statement's RETURNING is the only place the value survives.
        a.due_at
 FROM unnest($1::uuid[], $2::smallint[], $3::timestamptz[], $4::uuid[], $5::int[], $6::text[], $7::timestamptz[])
     WITH ORDINALITY AS a(job_id, attempt, started_at, worker_id, duration_ms, error_message, due_at, ord)
@@ -1311,8 +1327,17 @@ WHERE a.started_at IS NOT NULL
 -- ceiling; a spent attempt left behind by a re-pend), and the truthful
 -- first record yields to nothing, the synthetic crash row must skip
 -- rather than roll back every sibling swept in the same statement.
-ON CONFLICT (job_id, attempt) DO NOTHING""".replace(
-    "{worker_crashed_class}", ERROR_CLASS_WORKER_CRASHED
+ON CONFLICT (job_id, attempt) DO NOTHING"""
+
+# The two paths that reclaim a running row from a dead or partitioned
+# holder - sweep 1's lease/heartbeat arms here and isolate_self in
+# worker/heartbeat.py - write the same crashed attempt batch and differ only
+# in the error_class naming who declared the holder gone. The class is the
+# ``{error_class}`` fragment for that reason: each caller binds its own
+# spelling, so the batch's shape (the holder probe, the standing-claim
+# fence, the ON CONFLICT guard, the ordinal ladder) exists once.
+_SWEEP_1_ATTEMPTS_BATCH_SQL = _RECLAIM_ATTEMPTS_BATCH_SQL.replace(
+    "{error_class}", ERROR_CLASS_WORKER_CRASHED
 )
 
 # The attempt insert's message is the same shared constant substituted
@@ -1328,9 +1353,9 @@ SELECT a.job_id, a.attempt,
        NULL, a.duration_ms, NULL, '{{}}'::jsonb,
        -- The row's due time: a never-dispatched pending/scheduled row's
        -- own scheduled_at IS the due time this synthetic (deadline
-       -- lapsed, never claimed) attempt record waited against; the
-       -- candidate SELECT reads it before the sweep's UPDATE re-stamps
-       -- the row (see 01.00.20_04_pre_attempt_due_at.sql).
+       -- lapsed, never claimed) attempt record waited against. The sweep's
+       -- RETURNING supplies it from OLD.scheduled_at
+       -- (see 01.00.20_04_pre_attempt_due_at.sql).
        a.due_at
 FROM unnest($1::uuid[], $2::smallint[], $3::timestamptz[], $4::int[], $5::timestamptz[])
     WITH ORDINALITY AS a(job_id, attempt, started_at, duration_ms, due_at, ord)
@@ -1461,68 +1486,6 @@ class SweepBatchSizer:
             self._latched = True
 
 
-def _validate_positive(name: str, value: int) -> None:
-    """Reject a non-positive sweep bound at the typed boundary, pre-SQL.
-
-    ``LIMIT 0`` is a legal rowless query, a silent drain stall that
-    looks like "nothing to do" to every caller and metric, and a
-    negative LIMIT *parameter* is a server-side data error (SQLSTATE
-    2201W), which the leader's transient-error classification
-    deliberately excludes, so it burns the unexpected-error budget
-    instead of being caught where it belongs.  ``statement_timeout = 0``
-    disables the batch's safety net outright.  All three are caller
-    configuration bugs and get a loud ValueError before any SQL runs.
-    """
-    if value < 1:
-        raise ValueError(f"{name} must be >= 1, got {value}")
-
-
-async def _apply_batch_statement_timeout(conn: ConnLike, timeout_ms: int) -> str:
-    """Bind the batch's ``statement_timeout``; return the value to restore.
-
-    ``set_config(..., true)`` is ``SET LOCAL`` semantics with a bindable
-    value (``SET`` itself cannot take parameters).  The previous value is
-    captured first because ``SET LOCAL``'s scope is the *transaction*,
-    not this function's savepoint: when a caller already has a
-    transaction open, asyncpg nests the sweep's block as a savepoint and
-    a RELEASE keeps the setting, without the restore the sweep's bound
-    would apply to the caller's subsequent statements in the same
-    transaction (pinned by ``tests/test_rt_sweeps_timeout_leak.py``).
-    On the sweep's error path no restore is needed: the savepoint
-    ROLLBACK restores the GUC via PostgreSQL's subtransaction stack.
-    """
-    # fetch (not fetchval): fetch/execute/transaction is the complete
-    # duck-typing surface every ConnLike wrapper in the suite proxies ,
-    # fetchval is not part of it.
-    prev_rows = await conn.fetch("SELECT current_setting('statement_timeout')")
-    if not prev_rows:
-        # statement_timeout is a registered GUC with a value in every
-        # session; no row here means the server answered something the
-        # sweep cannot restore, so failing loudly beats guessing.
-        raise RuntimeError("current_setting('statement_timeout') returned no value")
-    prev: str = prev_rows[0]["current_setting"]
-    await conn.execute(
-        "SELECT set_config('statement_timeout', $1, true)",
-        str(timeout_ms),
-    )
-    return prev
-
-
-async def _restore_statement_timeout(conn: ConnLike, prev: str) -> None:
-    """Restore the ``statement_timeout`` captured by
-    :func:`_apply_batch_statement_timeout`.
-
-    Runs only on the batch's success path, inside the still-open
-    transaction: on the error path the savepoint rollback has already
-    restored it, and a restore attempted on an aborted transaction would
-    fail and mask the original error.
-    """
-    await conn.execute(
-        "SELECT set_config('statement_timeout', $1, true)",
-        prev,
-    )
-
-
 @contextmanager
 def _batch_failure_arms(
     sweep_name: str,
@@ -1533,9 +1496,11 @@ def _batch_failure_arms(
     """The batch-failure accounting arms every bounded-batch runner shares.
 
     A deadline-family abort (the server-side ``statement_timeout``
-    arriving as ``QueryCanceledError``, SQLSTATE 57014, or a client-side
-    ``command_timeout`` arriving as ``TimeoutError``) counts against
-    *sizer* and re-raises.
+    arriving as ``QueryCanceledError``, SQLSTATE 57014, a client-side
+    ``command_timeout`` arriving as ``TimeoutError``, or the cumulative
+    batch ``transaction_timeout`` arriving as the FATAL 25P04 socket
+    death, see :func:`taskq.backend._txn_gucs.is_transaction_timeout`)
+    counts against *sizer* and re-raises.
 
     The not-deadline arm is the one DELIBERATE divergence between the
     two runner shapes, carried by *count_unexpected*: the prune family
@@ -1564,15 +1529,13 @@ def _batch_failure_arms(
     """
     try:
         yield
-    except _advisory.DEADLINE_ERRORS:
-        if sizer is not None:
-            sizer.on_timeout()
-        raise
-    except Exception:
-        if count_unexpected:
+    except Exception as exc:
+        deadline = isinstance(exc, _advisory.DEADLINE_ERRORS) or is_transaction_timeout(exc)
+        if deadline or count_unexpected:
             if sizer is not None:
                 sizer.on_timeout()
-            record_sweep_unexpected_error(sweep_name)
+            if not deadline:
+                record_sweep_unexpected_error(sweep_name)
         raise
 
 
@@ -1581,21 +1544,23 @@ async def _run_bounded_batch[T](
     work: Callable[[], Awaitable[T]],
     *,
     statement_timeout_ms: int,
+    statement_count: int,
     sweep_name: str,
     sizer: SweepBatchSizer | None,
 ) -> T:
     """Run one bounded batch's statements inside the shared batch
-    machinery: one short transaction, a server-side ``statement_timeout``
-    bound via ``SET LOCAL`` semantics (captured and restored on the
-    success path; the savepoint rollback restores it on the error path),
-    and the shared failure arms (:func:`_batch_failure_arms`, the prune
-    family's count-everything policy).  *work* is the batch's inner
-    fetch/write sequence - one statement or several, the batch commits
-    or not as a unit either way.  Every aborted batch counts against
-    *sizer* when given, and re-raises; the caller's failure path retries
-    later at the latched reduced tier, and every batch this call already
-    committed stays committed, a stopped drain is a pause, not a
-    rollback.
+    machinery: one short transaction whose ``statement_timeout`` and
+    cumulative ``transaction_timeout`` are armed for it
+    (:func:`taskq.backend._txn_gucs.bounded_batch_gucs`, which also owns
+    the capture/restore discipline), and the shared failure arms
+    (:func:`_batch_failure_arms`, the prune family's count-everything
+    policy).  *work* is the batch's inner fetch/write sequence - one
+    statement or several, the batch commits or not as a unit either way;
+    *statement_count* is how many statements that is, which is what sizes
+    the cumulative bound.  Every aborted batch counts against *sizer*
+    when given, and re-raises; the caller's failure path retries later at
+    the latched reduced tier, and every batch this call already committed
+    stays committed, a stopped drain is a pause, not a rollback.
 
     This is the one body of the epilogue the prune family and the
     backend sweeps used to state three times (the two
@@ -1604,15 +1569,14 @@ async def _run_bounded_batch[T](
     order, the error recording, and the savepoint shape cannot drift
     between them again.
     """
-    async with conn.transaction():
-        prev_timeout = await _apply_batch_statement_timeout(conn, statement_timeout_ms)
-        with _batch_failure_arms(sweep_name, sizer, count_unexpected=True):
+    # The failure arms cover the whole batch, not just its body: the
+    # cumulative timer can fire during GUC restore or COMMIT, and those aborts
+    # must reach the same breaker and deadline classification.
+    with _batch_failure_arms(sweep_name, sizer, count_unexpected=True):
+        async with bounded_batch_gucs(
+            conn, statement_timeout_ms=statement_timeout_ms, statement_count=statement_count
+        ):
             result = await work()
-        # Success path only: restore the caller's timeout inside the
-        # still-open transaction (a savepoint release would otherwise
-        # keep the batch's bound); on error the savepoint rollback has
-        # already restored it.
-        await _restore_statement_timeout(conn, prev_timeout)
     if sizer is not None:
         sizer.on_success()
     return result
@@ -1704,11 +1668,13 @@ async def sweep_expired_locks(
     other or with ``job_events.occurred_at``); this function takes no
     ``now`` argument.
 
-    A CTE snapshots ``locked_by_worker`` before the UPDATE clears it, so
-    the ``job_attempts.worker_id`` is populated correctly. The snapshot
-    keeps the raw last-known holder id; the attempt INSERT resolves it
-    through a ``FOR KEY SHARE`` holder CTE (see ``_sql.py``'s
-    INSERT_ATTEMPT_SQL), so when the crashed worker's row was already
+    The RETURNING reads ``locked_by_worker`` and the claim-time
+    ``scheduled_at`` off the write's own ``OLD`` row, before the same
+    statement clears the holder and (on the re-pend arm) reschedules, so
+    the ``job_attempts`` row carries both correctly and post-EPQ. The
+    reader keeps the raw last-known holder id; the attempt INSERT resolves
+    it through a ``FOR KEY SHARE`` holder CTE (see ``_sql.py``'s job_attempts
+    holder-CTE comment), so when the crashed worker's row was already
     removed by an earlier ``cleanup_stale_workers`` tick (possible
     whenever the stale-worker window, ``heartbeat_interval *
     (max_heartbeat_failures + 3)``, is shorter than the lease) the attempt
@@ -1744,8 +1710,8 @@ async def sweep_expired_locks(
     Returns the count of rows reclaimed by this call.
     """
     require_schema(schema)
-    _validate_positive("batch_size", batch_size)
-    _validate_positive("statement_timeout_ms", statement_timeout_ms)
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
 
     sql = _render_sweep_sql(_SWEEP_1_SQL, schema)
     attempt_sql = _render_sweep_sql(_SWEEP_1_ATTEMPTS_BATCH_SQL, schema)
@@ -1759,8 +1725,11 @@ async def sweep_expired_locks(
     # are what the batching exists to remove.
     reclaim_counts: Counter[tuple[str, str]] = Counter()
 
-    async with conn.transaction():
-        prev_timeout = await _apply_batch_statement_timeout(conn, statement_timeout_ms)
+    # Fetch + the attempts INSERT + the events INSERT + the wake notify: the
+    # batch's four statements size its cumulative transaction_timeout.
+    async with bounded_batch_gucs(
+        conn, statement_timeout_ms=statement_timeout_ms, statement_count=4
+    ):
         rows = await conn.fetch(
             sql, cancel_grace, cleanup_grace, batch_size, max_retry_backoff.total_seconds()
         )
@@ -1774,8 +1743,7 @@ async def sweep_expired_locks(
             error_messages: list[str] = []
             details: list[str | None] = []
             # The claim-time due time of each reclaimed row's attempt,
-            # read pre-reschedule by the snap's RETURNING (see
-            # _SWEEP_1_ATTEMPTS_BATCH_SQL).
+            # read from the reclaim UPDATE's OLD row (see _SWEEP_1_SQL).
             due_ats: list[datetime | None] = []
 
             for rec in rows:
@@ -1845,11 +1813,6 @@ async def sweep_expired_locks(
                 WAKE_NOTIFY_SQL,
                 wake_channel(schema),
             )
-        # Success path only: restore the caller's timeout inside the
-        # still-open transaction (a savepoint release would otherwise
-        # keep the sweep's bound); on error the savepoint rollback has
-        # already restored it.
-        await _restore_statement_timeout(conn, prev_timeout)
 
     for row in reclaimed:
         log_state_change(
@@ -1913,8 +1876,8 @@ async def sweep_deadline_exceeded(
     Returns the count of rows swept by this call.
     """
     require_schema(schema)
-    _validate_positive("batch_size", batch_size)
-    _validate_positive("statement_timeout_ms", statement_timeout_ms)
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
 
     sql = _render_sweep_sql(_SWEEP_2_SQL, schema)
     attempt_sql = _render_sweep_sql(_SWEEP_2_ATTEMPTS_BATCH_SQL, schema)
@@ -1923,8 +1886,11 @@ async def sweep_deadline_exceeded(
     swept: list[_DeadlineRow] = []
     actor_counts: Counter[str] = Counter()
 
-    async with conn.transaction():
-        prev_timeout = await _apply_batch_statement_timeout(conn, statement_timeout_ms)
+    # Fetch + the attempts INSERT + the events INSERT size the batch's
+    # cumulative transaction_timeout.
+    async with bounded_batch_gucs(
+        conn, statement_timeout_ms=statement_timeout_ms, statement_count=3
+    ):
         rows = await conn.fetch(sql, batch_size)
 
         if rows:
@@ -1933,8 +1899,8 @@ async def sweep_deadline_exceeded(
             started_ats: list[datetime | None] = []
             duration_mss: list[int | None] = []
             details: list[str | None] = []
-            # The row's due time, read pre-UPDATE by the snap's RETURNING
-            # (see _SWEEP_2_ATTEMPTS_BATCH_SQL).
+            # The row's due time, read from the deadline UPDATE's OLD row
+            # (see _SWEEP_2_SQL).
             due_ats: list[datetime | None] = []
 
             for rec in rows:
@@ -1969,11 +1935,6 @@ async def sweep_deadline_exceeded(
 
             await conn.execute(attempt_sql, job_ids, attempts, started_ats, duration_mss, due_ats)
             await conn.execute(event_sql, job_ids, details, "state_change")
-        # Success path only: restore the caller's timeout inside the
-        # still-open transaction (a savepoint release would otherwise
-        # keep the sweep's bound); on error the savepoint rollback has
-        # already restored it.
-        await _restore_statement_timeout(conn, prev_timeout)
 
     for row in swept:
         log_state_change(
@@ -2037,15 +1998,18 @@ async def sweep_scheduled_to_pending(
     Returns the count of rows promoted by this call.
     """
     require_schema(schema)
-    _validate_positive("batch_size", batch_size)
-    _validate_positive("statement_timeout_ms", statement_timeout_ms)
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
 
     sql = _render_sweep_sql(_SWEEP_3_SQL, schema)
 
     promoted: list[_PromotedRow] = []
 
-    async with conn.transaction():
-        prev_timeout = await _apply_batch_statement_timeout(conn, statement_timeout_ms)
+    # The fetch and the wake notify size the batch's cumulative
+    # transaction_timeout.
+    async with bounded_batch_gucs(
+        conn, statement_timeout_ms=statement_timeout_ms, statement_count=2
+    ):
         rows = await conn.fetch(sql, batch_size)
 
         if rows:
@@ -2056,11 +2020,6 @@ async def sweep_scheduled_to_pending(
                 WAKE_NOTIFY_SQL,
                 wake_channel(schema),
             )
-        # Success path only: restore the caller's timeout inside the
-        # still-open transaction (a savepoint release would otherwise
-        # keep the sweep's bound); on error the savepoint rollback has
-        # already restored it.
-        await _restore_statement_timeout(conn, prev_timeout)
 
     for row in promoted:
         log_state_change(
@@ -2095,7 +2054,7 @@ async def _run_single_statement_sweep(
     ``name`` is both the log event and its ``kind`` field, the convention
     both callers pin."""
     require_schema(schema)
-    _validate_positive("batch_size", batch_size)
+    validate_positive("batch_size", batch_size)
 
     sql = _render_sweep_sql(sql_template, schema)
     tag = await conn.execute(sql, batch_size)
@@ -2310,7 +2269,7 @@ async def sweep_expired_events(
     Returns the count of events deleted by this call (both arms).
     """
     require_schema(schema)
-    _validate_positive("batch_size", batch_size)
+    validate_positive("batch_size", batch_size)
     if retention <= timedelta(0):
         raise ValueError(
             f"retention must be positive, got {retention!r}; timedelta(0) is the "
@@ -2612,7 +2571,7 @@ async def sweep_idle_keyed_rows(
      Returns the count of rows deleted by this call (both arms).
     """
     require_schema(schema)
-    _validate_positive("batch_size", batch_size)
+    validate_positive("batch_size", batch_size)
     if horizon <= timedelta(0):
         raise ValueError(
             f"horizon must be positive, got {horizon!r}; timedelta(0) is the "

@@ -37,7 +37,7 @@ import pytest
 
 from taskq._ids import new_uuid
 from taskq.settings import WorkerSettings
-from taskq.testing._shared_containers import creator_labels
+from taskq.testing._shared_containers import creator_labels, with_ephemeral_data
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.pg import create_running_job
 from taskq.timescale import disable_hypertables
@@ -51,12 +51,14 @@ def deploy_container() -> Iterator[Any]:
     """One timescaledb container per module; skips without Docker."""
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE,
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 
@@ -70,12 +72,14 @@ def vanilla_container() -> Iterator[Any]:
     """A PLAIN postgres container (no timescale extension): the refusal E2E."""
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image="postgres:18",
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image="postgres:18",
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 

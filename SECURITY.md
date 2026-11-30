@@ -18,6 +18,15 @@ Instead, please use [GitHub Security Advisories](https://github.com/AZX-PBC-OSS/
 
 This policy covers the TaskQ Python package and its CI/CD pipeline. Vulnerabilities in third-party dependencies should be reported to their respective maintainers.
 
+## Release supply chain
+
+Every release publishes a CycloneDX bill of materials (`sbom.cdx.json`, generated
+with `uv export --format cyclonedx1.5 --locked --all-extras --no-dev`), kept as
+the `release-sbom` workflow artifact for 90 days and attached to the GitHub
+release. Publication is blocked by a Trivy scan of the built container image
+that fails the release on any fixable `CRITICAL` or `HIGH` finding, and by a
+gate requiring the tagged commit's `ci.yaml` run to be green.
+
 ## Network listeners
 
 TaskQ's worker-side health transports are unauthenticated by design and are

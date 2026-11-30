@@ -6,10 +6,12 @@ from unittest.mock import AsyncMock
 
 import asyncpg
 import pytest
+from asyncpg.serverversion import split_server_version_string
 from typer.testing import CliRunner
 
 import taskq.cli as cli_mod
 from taskq.cli import app
+from taskq.exceptions import UnsupportedPostgresVersionError
 from taskq.migrate import Migration
 from taskq.settings import TaskQSettings
 from taskq.testing.assertions import plain_cli_output
@@ -32,6 +34,10 @@ class _FakeConn:
         self.closed = False
         self.terminated = False
         self.executed: list[str] = []
+
+    def get_server_version(self) -> object:
+        """Supported metadata for the pre-lock capability probe."""
+        return split_server_version_string("18.6")
 
     async def execute(self, sql: str, *args: object) -> str:
         """Record statements so the advisory-lock protocol can be asserted."""
@@ -107,6 +113,24 @@ def test_migrate_status_shows_applied_and_pending(monkeypatch: Any) -> None:
     assert "applied: 1" in plain
     assert "01.00.00_01_applied.sql" in plain
     assert "01.00.00_02_pending.sql" in plain
+
+
+def test_migrate_status_forwards_direct_tls_to_its_connection(monkeypatch: Any) -> None:
+    """The settings-driven CLI path carries direct TLS to asyncpg, not just the pools."""
+    fake_conn = _FakeConn()
+    connect = AsyncMock(return_value=fake_conn)
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", connect)
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    monkeypatch.setenv("TASKQ_PG_DSN", "postgresql://u:p@h/db?sslmode=require")
+    monkeypatch.setattr(cli_mod.migrate_mod, "list_applied", AsyncMock(return_value=set()))
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [])
+
+    result = runner.invoke(app, ["migrate", "status"])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert connect.await_args is not None
+    assert connect.await_args.args == ("postgresql://u:p@h/db?sslmode=require",)
+    assert connect.await_args.kwargs["direct_tls"] is True
 
 
 def test_migrate_status_closes_connection(monkeypatch: Any) -> None:
@@ -358,6 +382,157 @@ def test_migrate_up_lock_contention_exits_with_a_named_reason(monkeypatch: Any) 
     # It must not be reported as a broken migration -- that misdirects the operator.
     assert "migration failed, aborting startup" not in combined
     apply_pending_mock.assert_not_awaited()
+
+
+def test_migrate_up_refuses_an_unsupported_server_without_diagnostics(monkeypatch: Any) -> None:
+    """A server below TaskQ's PostgreSQL floor is a version problem, not a
+    broken migration: the CLI prints the typed error naming the detected
+    version and the upgrade path, and reports no schema state.
+    """
+    _patch_connect(monkeypatch)
+
+    async def _refuse(*_args: object, **_kwargs: object) -> list[Migration]:
+        raise UnsupportedPostgresVersionError(
+            detected_version=170005, minimum_version=180006, detected_text="17.5"
+        )
+
+    monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending", _refuse)
+
+    result = runner.invoke(app, ["migrate", "up"])
+
+    assert result.exit_code == 1
+    combined = plain_cli_output(result.output) + str(result.exception)
+    assert "17.5" in combined
+    assert "PostgreSQL 18.6 or newer" in combined
+    # It must not be reported as a broken migration -- that misdirects the
+    # operator towards schema state instead of the upgrade.
+    assert "migration failed, aborting startup" not in combined
+
+
+def test_migrate_up_probes_before_a_contended_lock(monkeypatch: Any) -> None:
+    """The real probe runs before lock acquisition: PG 17 plus a held lock
+    is still an upgrade refusal, never a misleading contention report."""
+
+    class _ContendedPrePg18Conn(_FakeConn):
+        def get_server_version(self) -> object:
+            return split_server_version_string("17.5")
+
+        async def execute(self, sql: str, *args: object) -> str:
+            self.executed.append(sql)
+            if sql.startswith("SET "):
+                return "OK"
+            if "pg_advisory_lock" in sql:
+                raise asyncpg.LockNotAvailableError("canceling statement due to lock timeout")
+            raise AssertionError(f"unexpected statement on a PG 17 server: {sql}")
+
+    conn = _ContendedPrePg18Conn()
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", AsyncMock(return_value=conn))
+
+    result = runner.invoke(app, ["migrate", "up"])
+
+    assert result.exit_code == 1
+    combined = plain_cli_output(result.output) + str(result.exception)
+    assert "17.5" in combined
+    assert "PostgreSQL 18.6 or newer" in combined
+    assert "another process is applying migrations" not in combined
+    assert conn.executed == []
+    assert conn.close_calls == 1
+
+
+async def test_migrate_up_capability_timeout_skips_diagnostics(
+    monkeypatch: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The CLI must not re-enter the wedged probe connection for diagnostics."""
+
+    class _HungPoolerConn(_FakeConn):
+        def get_server_version(self) -> object:
+            return None
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    conn = _HungPoolerConn()
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", AsyncMock(return_value=conn))
+    original_lock = cli_mod.migrate_mod._migration_advisory_lock_with_capabilities
+
+    def _bounded_lock(
+        conn: object,
+        lock_timeout: float = 0.05,
+        *,
+        schema: str,
+        prefer_sql: bool = False,
+    ) -> Any:
+        # Why the double ignores lock_timeout: the pin needs the probe to time
+        # out quickly regardless of the caller's bound, so it substitutes its
+        # own; the parameters mirror the real signature.
+        return original_lock(conn, 0.05, schema=schema, prefer_sql=prefer_sql)  # type: ignore[arg-type]  # Why: hand-rolled pooler-shaped connection.
+
+    monkeypatch.setattr(
+        cli_mod.migrate_mod,
+        "_migration_advisory_lock_with_capabilities",
+        _bounded_lock,
+    )
+    settings = TaskQSettings.load_from_dict({"TASKQ_PG_DSN": "postgresql://u:p@localhost:1/taskq"})
+
+    with pytest.raises(cli_mod.typer.Exit):
+        async with asyncio.timeout(0.5):
+            await cli_mod._up(settings, phase="pre", target=None, max_steps=None)
+
+    assert "capability probe timed out" in capsys.readouterr().err
+    assert conn.executed == []
+    assert conn.close_calls == 1
+
+
+async def test_migrate_disable_hypertables_capability_timeout_skips_diagnostics(
+    monkeypatch: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The disable command shares the lock but must not share the hang."""
+
+    class _HungPoolerConn(_FakeConn):
+        def get_server_version(self) -> object:
+            return None
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    conn = _HungPoolerConn()
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", AsyncMock(return_value=conn))
+    original_lock = cli_mod.migrate_mod._migration_advisory_lock_with_capabilities
+    prefer_sql_calls: list[bool] = []
+
+    def _bounded_lock(
+        conn: object,
+        lock_timeout: float = 0.05,
+        *,
+        schema: str,
+        prefer_sql: bool = False,
+    ) -> Any:
+        # Why the double ignores lock_timeout: the pin needs the probe to time
+        # out quickly regardless of the caller's bound, so it substitutes its
+        # own; the other parameters mirror the real signature.
+        prefer_sql_calls.append(prefer_sql)
+        return original_lock(conn, 0.05, schema=schema, prefer_sql=prefer_sql)  # type: ignore[arg-type]  # Why: hand-rolled pooler-shaped connection.
+
+    monkeypatch.setattr(
+        cli_mod.migrate_mod, "_migration_advisory_lock_with_capabilities", _bounded_lock
+    )
+    settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://u:p@localhost:1/taskq",
+            "TASKQ_PG_IS_POOLED": "true",
+        }
+    )
+
+    with pytest.raises(cli_mod.typer.Exit):
+        async with asyncio.timeout(0.5):
+            await cli_mod._disable_hypertables(settings)
+
+    assert "capability probe timed out" in capsys.readouterr().err
+    assert prefer_sql_calls == [True]
+    assert conn.executed == []
+    assert conn.close_calls == 1
 
 
 def test_migrate_up_closes_connection(monkeypatch: Any) -> None:
@@ -654,7 +829,7 @@ def test_migrate_up_checksum_drift_flag_end_to_end(pg_dsn: str, monkeypatch: Any
 
     real_connect = asyncpg.connect
 
-    async def _fresh_conn(*_args: object) -> asyncpg.Connection:
+    async def _fresh_conn(*_args: object, **_kwargs: object) -> asyncpg.Connection:
         return await real_connect(pg_dsn)
 
     monkeypatch.setenv("TASKQ_PG_DSN", pg_dsn)

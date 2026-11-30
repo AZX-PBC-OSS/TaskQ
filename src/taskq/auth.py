@@ -66,8 +66,10 @@ from it.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from types import CoroutineType
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
 
@@ -76,13 +78,27 @@ from taskq._forkguard import (
     guarded_or_own_redis_connection_class,
 )
 from taskq.connections import (
+    _ASYNCPG_DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the generic factory deliberately uses the driver's safe cap; TaskQ's role-aware builders opt into the raised cap explicitly.
     _CONNECTION_INIT_HOOK_ATTR,  # pyright: ignore[reportPrivateUsage]  # Why: the attribute name is owned by taskq.connections; the declaring writers share the single constant so the worker-side reader can never drift from them.
     DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
+    DEFAULT_PG_CONNECT_TIMEOUT,
+    DEFAULT_POOL_MAX_QUERIES,
     DEFAULT_STATEMENT_CACHE_SIZE,
     ConnFactory,
     PoolFactory,
+    PoolLifecycleKwargs,
     RedisFactory,
     WorkerConnections,
+    direct_tls_kwargs,
+    dispatch_connection_class,
+    dispatcher_command_timeout_secs,
+    force_custom_plan,
+    pool_connection_init,
+    pool_lifecycle_kwargs,
+    pool_size_kwargs,
+    resolve_pool_min_size,
+    role_reaches_pooler,
+    same_pg_endpoint,
     statement_cache_kwargs,
 )
 from taskq.obs import get_logger
@@ -593,21 +609,62 @@ def _record_issued_credential(
 # the right point in its lifecycle and closes the result via AsyncExitStack.
 
 
+def _resolve_init_size(init_size: int | None, min_size: int | None) -> int:
+    """Resolve the deprecated ``min_size=`` spelling of ``init_size=``.
+
+    Before asyncpg 0.32 a pool's ``min_size`` *was* "connections opened at
+    build", so TaskQ's factory carried that name. The driver split the
+    concepts: ``init_size`` warms the pool, ``min_size`` is a floor the
+    pool maintains, and keeping the old keyword attached to the new floor
+    semantics would silently pin connections that must keep expiring (and
+    re-authenticating). The name therefore stays accepted but forwards to
+    ``init_size``, warns so the caller can migrate, and refuses an
+    ambiguous call rather than picking one of two numbers.
+
+    Both arguments are ``None`` when omitted, so "explicitly 1" is still
+    distinguishable from "did not say": a caller passing
+    ``init_size=1, min_size=3`` gets the refusal, not a silent pick.
+    """
+    if min_size is None:
+        return 1 if init_size is None else init_size
+    if init_size is not None:
+        raise TypeError(
+            "make_pg_pool_factory accepts either 'init_size' or its deprecated "
+            f"alias 'min_size', not both (init_size={init_size}, min_size={min_size})"
+        )
+    warnings.warn(
+        "make_pg_pool_factory(min_size=...) is deprecated and now means the "
+        "pool's warm-up size; pass init_size= instead. For asyncpg's maintained "
+        "connection floor use pool_min_size= (see TASKQ_POOL_MIN_SIZE).",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+    return min_size
+
+
 def make_pg_pool_factory(
     dsn: str,
     provider: PgCredentialProvider,
     *,
-    min_size: int = 1,
+    init_size: int | None = None,
     max_size: int = 4,
+    min_size: int | None = None,
+    pool_min_size: int = 0,
     max_inactive_connection_lifetime: float = 300.0,
+    max_queries: int = DEFAULT_POOL_MAX_QUERIES,
+    connect_timeout: float = DEFAULT_PG_CONNECT_TIMEOUT,
     command_timeout: float | None = None,
     statement_cache_size: int = DEFAULT_STATEMENT_CACHE_SIZE,
     max_cached_statement_lifetime: int = DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
+    max_cacheable_statement_size: int = _ASYNCPG_DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,
     init: Callable[[asyncpg.Connection], Awaitable[None]] | None = None,
+    init_factory: Callable[[], Callable[[asyncpg.Connection], Awaitable[None]]] | None = None,
     setup: Callable[[asyncpg.Connection], Awaitable[None]] | None = None,
     server_settings: dict[str, str] | None = None,
     connection_class: type[asyncpg.Connection] | None = None,
+    direct_tls: bool = False,
     reload_schedule: ReloadSchedule | None = None,
+    lifecycle_kwargs: Callable[[], PoolLifecycleKwargs] | None = None,
 ) -> PoolFactory:
     """Build a :data:`~taskq.connections.PoolFactory` backed by *provider*.
 
@@ -622,12 +679,16 @@ def make_pg_pool_factory(
 
     Token refresh: ``password=`` is passed as an **async callable**, which
     asyncpg invokes and awaits once per *physical* connection - the
-    connections opened at pool creation, those opened later by pool
-    growth, and the replacements opened after
-    ``max_inactive_connection_lifetime`` recycles an idle connection. For
-    a token credential (``username`` unset: Entra ID, AWS IAM RDS) every
-    new connection therefore authenticates with a freshly fetched token,
-    and no external rotation is required. This matters because Postgres
+    ``init_size`` connections opened at pool creation, those opened later
+    by pool growth, and the replacements opened after
+    ``max_inactive_connection_lifetime`` recycles an idle connection. By
+    default the pool is built with ``min_size=0`` so recycling covers every
+    idle connection (asyncpg 0.32 would otherwise maintain ``min_size``
+    connections that never expire). ``pool_min_size`` is a static-credential
+    option; provider-backed pools reject a nonzero floor. For a token credential (``username``
+    unset: Entra ID, AWS IAM RDS) every new connection therefore
+    authenticates with a freshly fetched token, and no external rotation is
+    required. This matters because Postgres
     authenticates at connect time only: a credential resolved once and
     reused as a fixed string keeps working on already-open connections
     while every new connection fails, roughly one token-lifetime after
@@ -659,6 +720,13 @@ def make_pg_pool_factory(
     *init* is the only hook of its kind: it is passed through unwrapped
     and can never silently replace internal setup.
 
+    *init_factory* is the per-build alternative to *init*: it returns the hook
+    to install on this pool. Use it when the hook owns per-pool state (for
+    example :func:`taskq.connections.pool_connection_init`'s first-generation
+    reconnect counter), so a credential reload does not carry that state into
+    the replacement pool and misreport its initial connections as reconnects.
+    It is invoked once per factory build and is mutually exclusive with *init*.
+
     Per-acquire setup: *setup* is forwarded to ``asyncpg.create_pool``
     and runs **every time a connection is acquired from the pool**
     (via ``pool.acquire()``), not just on new-connection creation. Use
@@ -672,22 +740,60 @@ def make_pg_pool_factory(
     ``{"statement_timeout": "30s", "search_path": "app"}``). Useful for
     per-pool configuration that must be set at connection time.
 
-    *statement_cache_size* / *max_cached_statement_lifetime* are forwarded
-    to ``asyncpg.create_pool`` and default to TaskQ's tuning (the
-    ``taskq.connections`` module constants, 512 entries, 1 h lifetime ,
-    which are also the ``TaskQSettings`` field defaults). asyncpg's own
-    defaults (100 / 300 s) thrash on TaskQ's read paths, so a
-    provider-backed pool must get the same cache treatment as the
-    DSN-built ones. Call sites with a
-    :class:`~taskq.settings.WorkerSettings` in scope pass the values
-    resolved through :func:`taskq.connections.statement_cache_kwargs` so
-    the ``TASKQ_STATEMENT_CACHE_SIZE`` / ``TASKQ_MAX_CACHED_STATEMENT_LIFETIME``
-    env vars apply to provider-backed pools too.
+    *statement_cache_size* / *max_cached_statement_lifetime* /
+    *max_cacheable_statement_size* are forwarded to
+    ``asyncpg.create_pool``. The first two default to TaskQ's tuning (512
+    entries and a 1 h lifetime). This generic factory deliberately keeps
+    asyncpg's 15 KiB cacheable cap by default: it has no role or pooler
+    topology argument, so raising the cap here could cache the large dispatch
+    claim without the direct dispatcher's required custom-plan guard. TaskQ's
+    role-aware builders pass the 128 KiB cap explicitly and install that guard
+    on direct dispatchers. A standalone caller raising the cap for a dispatch
+    pool must provide the same plan protection; a pooler-facing caller must
+    keep the large claim below the driver's cap or disable caching.
+
+    Call sites with a :class:`~taskq.settings.WorkerSettings` in scope pass
+    the values resolved through :func:`taskq.connections.statement_cache_kwargs`
+    so the ``TASKQ_STATEMENT_CACHE_SIZE`` /
+    ``TASKQ_MAX_CACHED_STATEMENT_LIFETIME`` /
+    ``TASKQ_MAX_CACHEABLE_STATEMENT_SIZE`` env vars apply to provider-backed
+    pools too.
 
     *connection_class* is forwarded to ``asyncpg.create_pool`` and sets
     the :class:`asyncpg.Connection` subclass used by the pool. Use it to
     install custom codecs or override connection methods across the
     entire pool.
+
+    *init_size* is how many connections the pool opens up front; *min_size*
+    is the deprecated spelling of that argument (it meant "connections to
+    open" when the pool was built) and is accepted only for backwards
+    compatibility - it emits a :class:`DeprecationWarning` and is refused
+    when combined with *init_size*. *pool_min_size* is asyncpg's
+    maintained floor, independent of the warm-up count: ``0`` by default,
+    because a maintained floor pins connections that then never rotate
+    onto a fresh credential (see
+    :func:`taskq.connections.resolve_pool_min_size` for the per-deployment
+    resolution).
+
+    *max_queries* and *connect_timeout* are forwarded to
+    ``asyncpg.create_pool`` (``max_queries``/``timeout``): the query count
+    after which a connection is recycled inline, and the per-host connect
+    timeout. Asyncpg's own defaults (50 000 and 60 s) put a reconnect and a
+    minute-long stall on the hot path; see
+    :data:`taskq.connections.DEFAULT_POOL_MAX_QUERIES` and
+    :data:`taskq.connections.DEFAULT_PG_CONNECT_TIMEOUT`.
+
+    *direct_tls* forwards ``direct_tls=True`` to ``asyncpg.create_pool``
+    when enabled (see :func:`taskq.connections.direct_tls_kwargs`, which
+    validates *dsn* as the caller wrote it). Disabled it adds no keyword.
+
+    *lifecycle_kwargs* is a zero-arg callable returning the pool's lifecycle
+    kwargs (:func:`taskq.connections.pool_lifecycle_kwargs`). It supersedes
+    the three scalar lifecycle parameters and is invoked per BUILD, not once
+    at factory creation: the idle-lifetime jitter it carries is meant to
+    spread a fleet's reconnect ticks, and a value frozen when the factory was
+    built re-uses one draw for every reloaded replacement pool, recreating
+    the synchronized burst the jitter exists to prevent.
 
     *reload_schedule* is the :class:`ReloadSchedule` this pool is rebuilt
     on. Each build records the credential it was issued there - its
@@ -708,6 +814,20 @@ def make_pg_pool_factory(
     import asyncpg  # Why: deferred so this module is import-safe without asyncpg at module load.
 
     schedule = reload_schedule if reload_schedule is not None else ReloadSchedule()
+    init_size = _resolve_init_size(init_size, min_size)
+    if init is not None and init_factory is not None:
+        raise ValueError("make_pg_pool_factory accepts 'init' or 'init_factory', not both")
+    if pool_min_size > 0:
+        raise ValueError(
+            "pool_min_size must be 0 when a credential provider is active: "
+            "a maintained floor pins a connection that cannot rotate onto a fresh credential"
+        )
+    # Validated against the DSN the caller wrote, BEFORE
+    # ensure_sslmode_require can add `sslmode=require` to a bare DSN: that
+    # rewrite is exactly what made direct TLS silently downgrade to
+    # unverified TLS on provider-backed pools while the direct connection
+    # paths refused the same configuration.
+    tls_kwargs = direct_tls_kwargs(direct_tls, dsn=dsn)
 
     async def factory() -> asyncpg.Pool:
         # Fetched once here to resolve `user=` (not callable in asyncpg) and to
@@ -717,21 +837,34 @@ def make_pg_pool_factory(
         # for a token credential, the pair's own for a username-bearing one.
         credential = await provider.get_pg_credential()
         _record_issued_credential(schedule, credential, role="pool", warn_without_schedule=True)
+        resolved_lifecycle = lifecycle_kwargs() if lifecycle_kwargs is not None else None
+        resolved_init = init_factory() if init_factory is not None else init
         kwargs: dict[str, Any] = {
             "dsn": ensure_sslmode_require(dsn),
             "password": _make_pg_password_callable(provider, pinned=credential, role="pool"),
-            "min_size": min_size,
-            "max_size": max_size,
-            "max_inactive_connection_lifetime": max_inactive_connection_lifetime,
+            "max_inactive_connection_lifetime": (
+                resolved_lifecycle["max_inactive_connection_lifetime"]
+                if resolved_lifecycle is not None
+                else max_inactive_connection_lifetime
+            ),
+            "max_queries": (
+                resolved_lifecycle["max_queries"] if resolved_lifecycle is not None else max_queries
+            ),
+            "timeout": (
+                resolved_lifecycle["timeout"] if resolved_lifecycle is not None else connect_timeout
+            ),
             "statement_cache_size": statement_cache_size,
             "max_cached_statement_lifetime": max_cached_statement_lifetime,
+            "max_cacheable_statement_size": max_cacheable_statement_size,
+            **pool_size_kwargs(init_size, max_size, min_size=pool_min_size),
+            **tls_kwargs,
         }
         if credential.username is not None:
             kwargs["user"] = credential.username
         if command_timeout is not None:
             kwargs["command_timeout"] = command_timeout
-        if init is not None:
-            kwargs["init"] = init
+        if resolved_init is not None:
+            kwargs["init"] = resolved_init
         if setup is not None:
             kwargs["setup"] = setup
         if server_settings is not None:
@@ -755,9 +888,11 @@ def make_dedicated_conn_factory(
     provider: PgCredentialProvider,
     *,
     command_timeout: float | None = None,
+    connect_timeout: float = DEFAULT_PG_CONNECT_TIMEOUT,
     setup: Callable[[asyncpg.Connection], Awaitable[None]] | None = None,
     server_settings: dict[str, str] | None = None,
     connection_class: type[asyncpg.Connection] | None = None,
+    direct_tls: bool = False,
     reload_schedule: ReloadSchedule | None = None,
 ) -> ConnFactory:
     """Build a :data:`~taskq.connections.ConnFactory` backed by *provider*.
@@ -786,6 +921,11 @@ def make_dedicated_conn_factory(
     so a credential-provider deployment does not silently drop the bound
     that keeps a wedged query from stalling leader election.
 
+    *connect_timeout* is forwarded as ``timeout=``, the per-host handshake
+    bound. It matches the DSN path's ``TASKQ_PG_CONNECT_TIMEOUT``; without it
+    a credential-backed connection keeps asyncpg's 60 s default and a
+    black-holed endpoint stalls startup for a minute per host.
+
     *setup* runs once inside the factory, immediately after
     ``asyncpg.connect`` establishes the connection (e.g. registering type
     codecs, setting session GUCs) - ``asyncpg.connect`` takes no ``setup``
@@ -808,6 +948,10 @@ def make_dedicated_conn_factory(
     :class:`asyncpg.Connection` subclass for this connection. Use it to
     install custom codecs or override connection methods.
 
+    *direct_tls* forwards ``direct_tls=True`` to ``asyncpg.connect`` when
+    enabled, exactly as for :func:`make_pg_pool_factory` (validating the
+    DSN's sslmode through :func:`taskq.connections.direct_tls_kwargs`).
+
     *reload_schedule* is the :class:`ReloadSchedule` the connection is
     rebuilt on, exactly as for :func:`make_pg_pool_factory`: pass the
     consumer's shared schedule for a connection that lives as long as the
@@ -822,6 +966,10 @@ def make_dedicated_conn_factory(
 
     schedule = reload_schedule if reload_schedule is not None else ReloadSchedule()
     long_lived = reload_schedule is not None
+    # Same ordering rule as make_pg_pool_factory: validate the caller's own
+    # DSN before ensure_sslmode_require rewrites it, so a bare DSN is
+    # refused rather than silently upgraded to unverified STARTTLS-grade TLS.
+    tls_kwargs = direct_tls_kwargs(direct_tls, dsn=dsn)
 
     async def factory() -> asyncpg.Connection:
         # Fetched once to resolve `user=` and fail fast; see make_pg_pool_factory.
@@ -834,6 +982,8 @@ def make_dedicated_conn_factory(
             "password": _make_pg_password_callable(
                 provider, pinned=credential, role="dedicated_conn"
             ),
+            "timeout": connect_timeout,
+            **tls_kwargs,
         }
         if credential.username is not None:
             kwargs["user"] = credential.username
@@ -851,7 +1001,7 @@ def make_dedicated_conn_factory(
         conn = await asyncpg.connect(**kwargs)
         if setup is not None:
             # Why here, not forwarded: asyncpg.connect has no setup
-            # parameter (0.31.0), so forwarding it raises TypeError on
+            # parameter (0.32.0), so forwarding it raises TypeError on
             # every open. The hook runs once per (re)open, with the fresh
             # connection, the same lifecycle position as a pool's init.
             # A failed hook means no usable connection: terminate rather
@@ -1017,57 +1167,142 @@ def build_worker_connections(
     if pg_provider is not None:
         direct = pg_dsn_direct or pg_dsn or str(settings.resolved_pg_dsn_direct)
         pooled = pg_dsn_pooled or pg_dsn or str(settings.resolved_pg_dsn_pooled)
-        lifetime = settings.pool_max_inactive_lifetime
+        # Every pool built here is provider-backed, so 'auto' resolves the
+        # maintained floor to 0 (#1323: a floor above 0 pins connections
+        # that then never rotate onto a fresh credential).
+        floor = resolve_pool_min_size(settings.pool_min_size, provider_backed=True)
         # Same statement-cache treatment as open_worker_deps' DSN-built
         # pools, switching authentication must not switch cache behaviour.
         # The kwargs are forwarded explicitly (not splatted) so pyright
         # traces types through make_pg_pool_factory's typed parameters.
-        stmt_kwargs = statement_cache_kwargs(settings)
+        # Explicit endpoint arguments are authoritative about topology. A
+        # single pg_dsn sends every role through the declared pooler. An
+        # explicit pg_dsn_direct is a direct endpoint only when it actually
+        # differs from the pooled one: an operator templating the same pooler
+        # URL into both arguments has not split anything, and treating it as a
+        # split would install the direct dispatcher's statement cache and
+        # session GUC across a remapping pooler.
+        if pg_dsn is not None:
+            direct_reaches_pooler = settings.pg_is_pooled
+        elif pg_dsn_direct is not None or pg_dsn_pooled is not None:
+            direct_reaches_pooler = settings.pg_is_pooled and same_pg_endpoint(direct, pooled)
+        else:
+            direct_reaches_pooler = role_reaches_pooler(settings, direct_role=True)
+        direct_stmt = statement_cache_kwargs(
+            settings,
+            direct_role=True,
+            dispatch_role=True,
+            pooler=direct_reaches_pooler,
+        )
+        pooled_stmt = statement_cache_kwargs(settings, direct_role=False)
+        # The heartbeat role runs no large statement family: it keeps the
+        # direct role's full cacheable cap, not the dispatcher's clamp.
+        heartbeat_stmt = statement_cache_kwargs(
+            settings, direct_role=True, pooler=direct_reaches_pooler
+        )
         # One schedule for every role: the worker rebuilds them together, so
         # the cadence is the shortest lease any of them was granted, under
         # the operator's TASKQ_RELOAD_INTERVAL when that is set (see
         # ReloadSchedule). The reload coordinator reads it back off the
         # factories with reload_schedule_of.
         schedule = ReloadSchedule(configured=settings.reload_interval)
+        direct_tls = settings.pg_direct_tls
+
+        pooled_reaches_pooler = settings.pg_is_pooled
+        role_first_generation = {
+            "dispatcher": settings.dispatcher_pool_size,
+            "heartbeat": settings.heartbeat_pool_size,
+            "worker": settings.worker_pool_size,
+        }
+
+        def _role_init(role: str) -> Callable[[asyncpg.Connection], CoroutineType[Any, Any, None]]:
+            """The per-connection hook the DSN path installs on the same role.
+
+            Switching authentication must not switch socket policy or
+            telemetry: a provider-backed pool applies the worker's keepalive
+            and counts its reconnects exactly like a DSN-built one. The
+            per-connection PG floor check and the first-generation reconnect
+            split are the same as the DSN path's, per role.
+            """
+            return pool_connection_init(
+                label=role,
+                keepalive=settings.pg_tcp_keepalive,
+                reconnect_role=role,
+                first_generation_connections=role_first_generation[role],
+                pooler=direct_reaches_pooler if role != "worker" else pooled_reaches_pooler,
+                probe_timeout=settings.pg_connect_timeout,
+                inner=(
+                    force_custom_plan
+                    if role == "dispatcher"
+                    and not direct_reaches_pooler
+                    and direct_stmt["statement_cache_size"] > 0
+                    else None
+                ),
+            )
+
         conns.dispatcher_pool_factory = make_pg_pool_factory(
             direct,
             pg_provider,
+            init_size=1,
             max_size=settings.dispatcher_pool_size,
-            max_inactive_connection_lifetime=lifetime,
-            command_timeout=settings.dispatcher_command_timeout,
-            statement_cache_size=stmt_kwargs["statement_cache_size"],
-            max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+            pool_min_size=floor,
+            command_timeout=dispatcher_command_timeout_secs(settings),
+            lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
+            statement_cache_size=direct_stmt["statement_cache_size"],
+            max_cached_statement_lifetime=direct_stmt["max_cached_statement_lifetime"],
+            max_cacheable_statement_size=direct_stmt["max_cacheable_statement_size"],
+            init_factory=lambda: _role_init("dispatcher"),
+            connection_class=(
+                dispatch_connection_class()
+                if not direct_reaches_pooler and direct_stmt["statement_cache_size"] > 0
+                else guarded_or_own_connection_class(None)
+            ),
+            direct_tls=direct_tls,
             reload_schedule=schedule,
         )
         conns.heartbeat_pool_factory = make_pg_pool_factory(
             direct,
             pg_provider,
+            init_size=1,
             max_size=settings.heartbeat_pool_size,
-            max_inactive_connection_lifetime=lifetime,
+            pool_min_size=floor,
             command_timeout=settings.heartbeat_command_timeout,
-            statement_cache_size=stmt_kwargs["statement_cache_size"],
-            max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+            lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
+            statement_cache_size=heartbeat_stmt["statement_cache_size"],
+            max_cached_statement_lifetime=heartbeat_stmt["max_cached_statement_lifetime"],
+            max_cacheable_statement_size=heartbeat_stmt["max_cacheable_statement_size"],
+            init_factory=lambda: _role_init("heartbeat"),
+            direct_tls=direct_tls,
             reload_schedule=schedule,
         )
         conns.worker_pool_factory = make_pg_pool_factory(
             pooled,
             pg_provider,
+            init_size=1,
             max_size=settings.worker_pool_size,
-            max_inactive_connection_lifetime=lifetime,
-            statement_cache_size=stmt_kwargs["statement_cache_size"],
-            max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+            pool_min_size=floor,
+            statement_cache_size=pooled_stmt["statement_cache_size"],
+            max_cached_statement_lifetime=pooled_stmt["max_cached_statement_lifetime"],
+            max_cacheable_statement_size=pooled_stmt["max_cacheable_statement_size"],
+            init_factory=lambda: _role_init("worker"),
+            direct_tls=direct_tls,
+            lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
             reload_schedule=schedule,
         )
         conns.notify_conn_factory = make_dedicated_conn_factory(
             direct,
             pg_provider,
             command_timeout=settings.dispatcher_command_timeout,
+            connect_timeout=settings.pg_connect_timeout,
+            direct_tls=direct_tls,
             reload_schedule=schedule,
         )
         conns.leader_conn_factory = make_dedicated_conn_factory(
             direct,
             pg_provider,
             command_timeout=settings.dispatcher_command_timeout,
+            connect_timeout=settings.pg_connect_timeout,
+            direct_tls=direct_tls,
             reload_schedule=schedule,
         )
 

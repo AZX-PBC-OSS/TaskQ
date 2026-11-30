@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 from taskq.cli import app
 from taskq.settings import TaskQSettings
 from taskq.testing.assertions import plain_cli_output
+from tests._pg_capability_stub import pg_capability_checkout, server_version_metadata
 
 pytestmark = [pytest.mark.otel]
 
@@ -129,6 +130,26 @@ def test_ui_serve_host_port_from_env(monkeypatch: object) -> None:
     assert calls["port"] == 3000
 
 
+def test_ui_serve_direct_tls_validates_the_cli_dsn_not_the_overridden_env_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A valid --pg-dsn wins before load-time direct-TLS validation runs."""
+    calls: dict[str, object] = {}
+    monkeypatch.setattr("taskq.cli._ui_serve", _make_fake_serve(calls))
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    monkeypatch.setenv("TASKQ_PG_DSN", "postgresql://u:p@env-host/db")
+    monkeypatch.setenv("TASKQ_ADMIN_HOST", "192.0.2.10")
+
+    result = runner.invoke(
+        app,
+        ["ui", "serve", "--pg-dsn", "postgresql://u:p@cli-host/db?sslmode=verify-full"],
+    )
+
+    assert result.exit_code == 0, result.stderr
+    assert calls["pg_dsn"] == "postgresql://u:p@cli-host/db?sslmode=verify-full"
+    assert calls["host"] == "192.0.2.10", "other environment settings must survive the DSN override"
+
+
 def test_ui_serve_redis_url_from_env(monkeypatch: object) -> None:
     """TASKQ_REDIS_URL env var (shared with worker) flows through to redis_url."""
     calls = _invoke_serve(
@@ -172,6 +193,11 @@ def test_ui_serve_lifespan_mounts_admin_router(
     pool_closed = False
 
     class _FakeConn:
+        def get_server_version(self) -> object:
+            # The admin pool's open-time capability probe reads startup
+            # metadata, as a real connection answers it.
+            return server_version_metadata()
+
         async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
             return []
 
@@ -280,6 +306,12 @@ class _FakePool:
         self.close_wait.set()  # close() completes instantly by default
         self.closed = False
         self.terminated = False
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The admin pool's open-time capability probe checkout (see
+        # tests/_pg_capability_stub); its metadata settles the probe without a
+        # statement.
+        return pg_capability_checkout()
 
     def __await__(self) -> Generator[object, None, "_FakePool"]:
         async def _self() -> "_FakePool":
@@ -447,11 +479,13 @@ def _capture_app_for_lifespan(
     monkeypatch: pytest.MonkeyPatch,
     pool: _FakePool,
     redis_client: _FakeRedis | None = None,
+    redis_url: str | None = None,
 ) -> object:
     """Run _ui_serve with a stubbed uvicorn.run and return the FastAPI app.
 
     When redis_client is given, redis.asyncio.from_url is patched to return
-    it and _ui_serve is invoked with a redis_url set.
+    it and _ui_serve is invoked with *redis_url* (a placeholder when the
+    caller passes none).
     """
     import uvicorn
 
@@ -465,12 +499,12 @@ def _capture_app_for_lifespan(
     monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
     monkeypatch.setattr(cli_mod.asyncpg, "create_pool", lambda *a, **kw: pool)
 
-    redis_url: str | None = None
     if redis_client is not None:
         import redis.asyncio as aioredis
 
         monkeypatch.setattr(aioredis, "from_url", lambda *a, **kw: redis_client)
-        redis_url = "redis://localhost:6379/0"
+        if redis_url is None:
+            redis_url = "redis://localhost:6379/0"
 
     from taskq.cli import _ui_serve
 
@@ -533,6 +567,99 @@ async def test_ui_serve_lifespan_fast_pool_close_not_terminated(
     assert pool.terminated is False
 
 
+async def test_ui_without_migrate_refuses_a_below_floor_pool_and_closes_it(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The admin pool's own probe refuses before any route can serve SQL.
+
+    Without ``--migrate`` no migration connection checks the floor, so removing
+    this probe would let the UI start against an unsupported server. The
+    rejected TaskQ-built pool must still be closed on the startup-failure path.
+    """
+    import typer
+
+    class _BelowFloorPool(_FakePool):
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout(170005)
+
+    pool = _BelowFloorPool()
+    app = _capture_app_for_lifespan(monkeypatch, pool)
+
+    from fastapi import FastAPI
+
+    assert isinstance(app, FastAPI)
+    with pytest.raises(typer.Exit) as exc_info:
+        async with app.router.lifespan_context(app):
+            pass
+
+    assert exc_info.value.exit_code == 1
+    assert "PostgreSQL 18.6 or newer" in capsys.readouterr().err
+    assert pool.close_calls == 1
+
+
+async def test_ui_without_migrate_refuses_a_failed_capability_probe_and_closes_pool(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unanswered floor check is not evidence that the server is supported."""
+    import typer
+
+    class _UnavailablePool(_FakePool):
+        def acquire(self, timeout: float | None = None) -> Any:
+            raise OSError("database connection lost")
+
+    pool = _UnavailablePool()
+    app = _capture_app_for_lifespan(monkeypatch, pool)
+
+    from fastapi import FastAPI
+
+    assert isinstance(app, FastAPI)
+    with pytest.raises(typer.Exit) as exc_info:
+        async with app.router.lifespan_context(app):
+            pass
+
+    assert exc_info.value.exit_code == 1
+    assert "capability probe failed" in capsys.readouterr().err
+    assert pool.close_calls == 1
+
+
+async def test_ui_capability_probe_timeout_is_bounded_and_closes_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A black-holed probe fails startup inside its bound, never forever."""
+    import typer
+
+    import taskq.cli as cli_mod
+
+    class _WedgedAcquire:
+        async def __aenter__(self) -> Any:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+    class _WedgedPool(_FakePool):
+        def acquire(self, timeout: float | None = None) -> Any:
+            return _WedgedAcquire()
+
+    monkeypatch.setattr(cli_mod, "_UI_POOL_COMMAND_TIMEOUT_SECS", 0.05)
+    pool = _WedgedPool()
+    app = _capture_app_for_lifespan(monkeypatch, pool)
+
+    from fastapi import FastAPI
+
+    assert isinstance(app, FastAPI)
+    async with asyncio.timeout(1):
+        with pytest.raises(typer.Exit) as exc_info:
+            async with app.router.lifespan_context(app):
+                pass
+
+    assert exc_info.value.exit_code == 1
+    assert pool.close_calls == 1
+
+
 # ── Bounded redis close at lifespan exit ────────────────────────────────
 #
 # The lifespan entered the redis client on the AsyncExitStack
@@ -544,6 +671,44 @@ async def test_ui_serve_lifespan_fast_pool_close_not_terminated(
 # module-global monkeypatch convention as the pool tests above; the
 # lifespan is driven directly so ``asyncio.timeout`` can bound the red
 # state.
+
+
+async def test_ui_serve_redis_initialize_timeout_redacts_the_broker_password(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The startup timeout names the broker, never its password.
+
+    ``RedisDsn`` masks the password in ``repr`` only - ``str`` stays the real
+    connection string so the client library can dial it. Interpolating that
+    string into the timeout message shipped the credential to stderr, the
+    log store, and every span that records the exception.
+    """
+    import taskq.cli as cli_mod
+
+    class _HangingRedis(_FakeRedis):
+        async def initialize(self) -> "_HangingRedis":
+            self.initialize_calls += 1
+            await asyncio.Event().wait()  # never returns: the broker is black-holed
+            raise AssertionError("unreachable")
+
+    monkeypatch.setattr(cli_mod, "_UI_FACTORY_TIMEOUT_SECS", 0.05)
+    app = _capture_app_for_lifespan(
+        monkeypatch,
+        _FakePool(),
+        _HangingRedis(),
+        redis_url="redis://:s3cret-broker-pw@cache.internal:6379/0",
+    )
+
+    from fastapi import FastAPI
+
+    assert isinstance(app, FastAPI)
+    with pytest.raises(TimeoutError) as exc_info:
+        async with asyncio.timeout(5):
+            async with app.router.lifespan_context(app):
+                pass
+
+    assert "s3cret-broker-pw" not in str(exc_info.value)
+    assert "cache.internal" in str(exc_info.value)
 
 
 async def test_ui_serve_lifespan_bounds_hung_redis_close(
@@ -651,8 +816,9 @@ async def test_ui_serve_lifespan_redis_aclose_error_does_not_abort_teardown(
     assert pool.close_calls == 1
 
 
+@pytest.mark.parametrize("direct_tls", [False, True])
 def test_ui_serve_lifespan_runs_migration_when_requested(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, direct_tls: bool
 ) -> None:
     """_ui_serve's lifespan calls migrate_mod.apply_pending_locked when run_migrate=True,
     restricted to the pre phase.
@@ -683,16 +849,29 @@ def test_ui_serve_lifespan_runs_migration_when_requested(
     monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
 
     pool = _FakePool()
-    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", lambda *a, **kw: pool)
+    pool_kwargs: dict[str, object] = {}
+
+    def _create_pool(*_args: object, **kwargs: object) -> _FakePool:
+        pool_kwargs.update(kwargs)
+        return pool
+
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _create_pool)
     apply_pending_locked_mock = AsyncMock(return_value=[])
     monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending_locked", apply_pending_locked_mock)
 
     from taskq.cli import _ui_serve
 
+    pg_dsn = "postgresql://u:p@h:5432/db" + ("?sslmode=require" if direct_tls else "")
+    if direct_tls:
+        monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+        # The settings the process loads describe the same endpoint this call
+        # dials: direct TLS with a DSN that cannot carry it is refused at load,
+        # so an inconsistent pair cannot reach a pool builder.
+        monkeypatch.setenv("TASKQ_PG_DSN", pg_dsn)
     settings = _dev_settings(monkeypatch)
 
     _ui_serve(
-        pg_dsn="postgresql://u:p@h:5432/db",
+        pg_dsn=pg_dsn,
         schema="custom_schema",
         redis_url=None,
         host="127.0.0.1",
@@ -711,8 +890,62 @@ def test_ui_serve_lifespan_runs_migration_when_requested(
         pass
 
     apply_pending_locked_mock.assert_awaited_once_with(
-        "postgresql://u:p@h:5432/db", schema="custom_schema", phase="pre"
+        pg_dsn,
+        schema="custom_schema",
+        phase="pre",
+        direct_tls=direct_tls,
+        connect_timeout=settings.pg_connect_timeout,
+        prefer_sql=False,
     )
+    if direct_tls:
+        assert pool_kwargs["direct_tls"] is True
+    else:
+        assert "direct_tls" not in pool_kwargs
+    assert pool_kwargs["init_size"] == 1
+    # 'auto' on a static-DSN pool: one warm connection as the maintained floor.
+    assert pool_kwargs["min_size"] == 1
+
+
+def test_ui_serve_reports_an_unsupported_server_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Migrate-on-start on a server below the floor says so the way
+    `taskq migrate up` does: the typed message and a non-zero exit, not an
+    escaping exception a uvicorn startup log renders as a bare traceback
+    naming neither the detected version nor the upgrade."""
+    from unittest.mock import AsyncMock
+
+    import typer
+
+    import taskq.cli as cli_mod
+    from taskq.cli import _apply_pre_phase_migrations
+    from taskq.exceptions import UnsupportedPostgresVersionError
+
+    monkeypatch.setattr(
+        cli_mod.migrate_mod,
+        "apply_pending_locked",
+        AsyncMock(
+            side_effect=UnsupportedPostgresVersionError(
+                detected_version=170005, minimum_version=180006, detected_text="17.5"
+            )
+        ),
+    )
+
+    with pytest.raises(typer.Exit) as exc_info:
+        asyncio.run(
+            _apply_pre_phase_migrations(
+                conn_factory=None,
+                pg_dsn="postgresql://u:p@h:5432/db",
+                schema="s",
+                direct_tls=False,
+                connect_timeout=10.0,
+            )
+        )
+
+    assert exc_info.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert "PostgreSQL 18.6 or newer" in captured.err
+    assert "17.5" in captured.err
 
 
 def test_ui_serve_lifespan_creates_redis_client_when_redis_url_set(
@@ -830,6 +1063,10 @@ def test_ui_serve_lifespan_redis_import_error_wrapped_with_install_hint(
 
 
 class _HealthFakeConn:
+    def get_server_version(self) -> object:
+        # The admin pool's open-time capability probe reads startup metadata.
+        return server_version_metadata()
+
     async def execute(self, query: str, *args: object) -> str:
         return "SELECT 1"
 

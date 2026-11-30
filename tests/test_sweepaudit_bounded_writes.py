@@ -40,13 +40,11 @@ Scope, stated directly:
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import inspect
 import pkgutil
 import re
 import uuid
-from collections.abc import AsyncGenerator
 from datetime import timedelta
 
 import pytest
@@ -111,6 +109,20 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "reachable",
     ),
     # ── Batch-bounded writes whose LIMIT lives in a sibling statement ──
+    "_FENCE_TEMPLATE": (
+        "ANY($1::uuid[])",
+        "the post-win current-claim fence (workflows/_sql_claim.py); its "
+        "write set is the won ids bound as an array - the rows the caller's "
+        "own winning statement just terminalised in the same transaction, "
+        "so it cannot grow with any backlog beyond that statement's own "
+        "winner set",
+    ),
+    "_CANCEL_NODES_FENCE_TEMPLATE": (
+        "ANY($1::uuid[])",
+        "the node-cancel render of _FENCE_TEMPLATE (workflows/api/"
+        "_sql_runner.py): the same write class - the flip statement's own "
+        "won node ids, bound as an array",
+    ),
     "_ARCHIVE_CTE_SQL": (
         "ANY($3::uuid[])",
         "archive write; its write set is the candidate ids bound as an "
@@ -140,19 +152,6 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "_ARCHIVE_CANDIDATE_SQL window in the same transaction (the same "
         "class _ARCHIVE_CTE_SQL registers; this render exists only for a "
         "schema behind the budget columns)",
-    ),
-    "_SWEEP_2_ATTEMPTS_BATCH_SQL": (
-        "FROM unnest($1::uuid[]",
-        "sweep 2's batched synthetic attempt insert (01.00.20_04's due_at "
-        "column); its write set is the candidate batch the caller binds "
-        "as arrays - the unnest above, populated from the LIMIT-ed "
-        "windowing CTE in _SWEEP_2_SQL's same bounded transaction - never "
-        "a table scan, so the row count is the sweep's batch size. The "
-        "statement is an INSERT ... ON CONFLICT DO NOTHING; it matches "
-        "the UPDATE/DELETE walk only through a comment's word ('the "
-        "sweep's UPDATE re-stamps'), and the unnest substring here is the "
-        "tripwire: a rewrite that reads rows from anywhere but the bound "
-        "batch fails this scope check",
     ),
     # ── Keyed single-row writes: the predicate names one primary key ──
     "_INCREMENT_BATCH_FAILURES_SQL": (
@@ -229,9 +228,13 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "WHERE singleton = true AND worker_id = $1 AND elected_at = $2",
         "keyed singleton maintenance_leader row, fenced on the holder's term",
     ),
-    "_ISOLATE_JOB_SQL_TEMPLATE": (
-        "WHERE j.id = $1",
-        "keyed single running job (watchdog self-isolation)",
+    "_ISOLATE_JOBS_SQL_TEMPLATE": (
+        "WHERE j.id = ANY($1::uuid[])",
+        "one worker's own running rows (the watchdog's self-isolation): the "
+        "write set is the departing worker's ids bound as an array, selected by "
+        "the same batch's unlocked snapshot of ITS rows (locked_by_worker = $1) "
+        "- bounded by that worker's configured concurrency, never the backlog; "
+        "the inline status/holder guard re-checks each row at write time",
     ),
     "_RELEASE_FENCED_SQL_TEMPLATE": (
         "WHERE bucket_name",
@@ -277,9 +280,11 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     ),
     # ── Config-cardinality tables: the table itself cannot grow with the
     #    jobs backlog ──
-    "_SYNC_DELETE_SQL_TEMPLATE": (
+    "_SYNC_SLOTS_SQL_TEMPLATE": (
         "WHERE bucket_name = $1",
-        "one bucket's reservation_slots rows; slot count is configured capacity",
+        "one bucket's reservation_slots rows — the insert, delete, and "
+        "snapshot arms are all keyed to that bucket, and slot count is "
+        "configured capacity",
     ),
     "_ENSURE_SLOTS_SQL_TEMPLATE": (
         "ON CONFLICT (bucket_name, slot_index)",
@@ -401,6 +406,25 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "row the conflict target keys (the full ledger arbiter + attempt + "
         "claim epoch) — keyed, one row per claim",
     ),
+    "_LEDGER_CLAIM_TEMPLATE": (
+        "ON CONFLICT (flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch)",
+        "the claim template both claim arms are built from (the arbiter and "
+        "RETURNING spelled once): the same keyed single row as "
+        "LEDGER_CLAIM_SQL; the added arm only narrows the row source "
+        "(a keyed SELECT of the caller's own live claim)",
+    ),
+    "_LIVE_ROW": (
+        "WHERE j.id = $3",
+        "the attempt-entry row source locks at most ONE job by primary key; "
+        "FOR UPDATE is its claim-vs-terminal arbitration, not a backlog write, "
+        "and the enclosing INSERT still touches only the keyed ledger arbiter row",
+    ),
+    "LEDGER_CLAIM_IF_LIVE_SQL": (
+        "ON CONFLICT (flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch)",
+        "the attempt-entry claim: LEDGER_CLAIM_TEMPLATE with the live-claim "
+        "row source — at most the ONE arbiter row the conflict target keys, "
+        "and none at all once the job is no longer the caller's own claim",
+    ),
     "LEDGER_SUBSTEP_CLAIM_SQL": (
         "ON CONFLICT (flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch)",
         "the ctx.substep claim: same shape and same arbiter as "
@@ -447,14 +471,14 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     # isolated rows; no statement here scans by anything broader than its
     # own flow id).
     "CANCEL_NODES_SQL_TEMPLATE": (
-        "(j.metadata->>'flow_id')::uuid = $1",
+        "(metadata->>'flow_id')::uuid = $1",
         "the cancel cascade's node leg (the runner's and the id-addressed "
         "verbs' shared statement): its write set is ONE run's "
         "non-terminal rows — the compiled graph's node count, a "
         "definition-time constant",
     ),
     "CANCEL_ROOT_SQL_TEMPLATE": (
-        "WHERE j.id = $1",
+        "WHERE {schema}.jobs.id = $1",
         "keyed single root row (the cancel's linearization flip; the "
         "runner's and the id-addressed verbs' shared statement)",
     ),
@@ -825,23 +849,51 @@ def test_windowed_write_ctes_carry_the_materialized_fence() -> None:
 # ── The caller-discipline exemption's mechanical guard ───────────────
 
 
+class _NoopTransaction:
+    """The transaction surface ``bounded_batch_gucs`` drives: start, then a
+    commit on the success path or a rollback on the error path."""
+
+    async def start(self) -> None:
+        return None
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+
 class _ArchiveBatchConn:
     """Records what :func:`_run_prune_archive_batch` fetches; answers the
     candidate window with a scripted id set and the write statement with a
-    scripted result (the duck-type surface is fetch/execute/transaction,
-    the same one the batch timeout machinery proxies)."""
+    scripted result (the duck-type surface is
+    fetch/execute/transaction/is_in_transaction/is_closed, the same one the
+    batch GUC machinery proxies)."""
 
     def __init__(self, candidate_ids: list[uuid.UUID]) -> None:
         self._candidate_ids = candidate_ids
         self.write_id_bindings: list[object] = []
 
-    @contextlib.asynccontextmanager
-    async def transaction(self) -> AsyncGenerator[None]:
-        yield
+    def transaction(self) -> _NoopTransaction:
+        return _NoopTransaction()
+
+    def is_in_transaction(self) -> bool:
+        return False
+
+    def is_closed(self) -> bool:
+        return False
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         if "current_setting" in sql:
-            return [{"current_setting": "0"}]
+            return [
+                {
+                    "prev_statement_timeout": "0",
+                    "prev_transaction_timeout": "0",
+                    "prev_transaction_timeout_ms": 0,
+                    "applied_statement_timeout_ms": 0,
+                    "prev_plan_cache_mode": "auto",
+                }
+            ]
         if "locked AS MATERIALIZED" in sql:
             # The write statement binds (status, archive_interval, ids,
             # retention); record the bound ids. The guarded write prefixes the
@@ -849,8 +901,10 @@ class _ArchiveBatchConn:
             # statement's first WITH.
             self.write_id_bindings.append(args[2])
             return []
-        # The candidate window: its result is the scripted id set.
-        return [{"id": i} for i in self._candidate_ids]
+        if "ORDER BY finished_at" in sql:
+            # The candidate window: its result is the scripted id set.
+            return [{"id": i} for i in self._candidate_ids]
+        raise AssertionError(f"unexpected fetch: {sql[:120]}")
 
     async def execute(self, sql: str, *args: object) -> str:
         return "SELECT 1"

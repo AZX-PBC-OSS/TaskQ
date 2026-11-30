@@ -410,13 +410,13 @@ async def test_unix_collision_with_health_port_still_serves_tcp() -> None:
 async def test_a_directory_at_the_socket_path_with_a_port_set_reports_the_real_cause() -> None:
     """F5: a non-collision Unix-bind failure must not wear the peer message.
 
-    A directory at the socket path fails the bind with ``EISDIR`` (the
-    stale-file cleaner cannot remove it), and the old message told the
-    operator "a live peer owns the path, give each replica a unique
+    A directory at the socket path fails the bind (the stale-file cleaner
+    cannot remove it), and the old message told the operator "a live peer
+    owns the path, give each replica a unique
     TASKQ_HEALTH_SOCKET_PATH", which sends them hunting for a peer that
     does not exist. The message now names the errno shape, but the TYPE
     and the ownership contract are unchanged: with a port set the TCP
-    listener is still up and owned (surfacing ``EISDIR`` as the bare
+    listener is still up and owned (surfacing the bind failure as the bare
     "owns nothing" OSError would leak it), ``stop()`` cleans exactly the
     TCP listener, and the directory is never this server's to remove.
 
@@ -434,10 +434,6 @@ async def test_a_directory_at_the_socket_path_with_a_port_set_reports_the_real_c
         with pytest.raises(HealthUnixBindCollisionError) as excinfo:
             await server.start(_make_deps(settings))
         assert excinfo.value.path == dir_path
-        # Linux's bind() over a directory reports EISDIR; macOS's kernel
-        # refuses the same path shape with EPERM/EACCES. Keep Linux's original
-        # strict pin: accepting the macOS spellings on every OS would hide a
-        # Linux regression in the error cause this test exists to surface.
         expected_errnos = (
             {errno.EPERM, errno.EACCES} if sys.platform == "darwin" else {errno.EISDIR}
         )

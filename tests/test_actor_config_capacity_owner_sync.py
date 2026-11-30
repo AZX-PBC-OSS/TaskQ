@@ -81,6 +81,17 @@ class FakeAsyncpgConnection:
 
     async def fetch(self, query: str, *params: Any) -> list[FakeRecord]:
         self._fetch_calls.append((query, list(params)))
+        if query.lstrip().startswith("INSERT"):
+            # The upsert, whose RETURNING reports one row per registered
+            # actor. Recorded in ``_execute_calls`` — that list is "the
+            # upsert statements this boot ran". The created verdict comes
+            # from the rows this fake was told already exist, the same
+            # answer the real statement's ``OLD.actor IS NULL`` gives.
+            self._execute_calls.append((query, list(params)))
+            known = {row["actor"] for row in self._select_rows}
+            return [
+                FakeRecord({"created": actor not in known, "actor": actor}) for actor in params[0]
+            ]
         return list(self._select_rows)
 
     async def execute(self, query: str, *params: Any) -> str:

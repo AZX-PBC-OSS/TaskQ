@@ -2,30 +2,27 @@
 
 """Adversarial review: isolate_self racing the leader's Sweep 1 over the same rows.
 
-``isolate_self``'s per-row sequence is: plain ``SELECT`` the running rows
-locked by this worker (no locks taken), then for each row an
-``UPDATE ... WHERE id = $1 and status = 'running' and locked_by_worker =
-$2`` followed by an **unconditional** ``INSERT`` into ``job_attempts``
-(``heartbeat.py``'s ``_inner``: the UPDATE's rowcount tag is discarded).
-Sweep 1 transitions the same rows through a ``FOR UPDATE SKIP LOCKED``
-snap and writes its own ``job_attempts`` row (outcome ``'crashed'``,
-error_class ``'WorkerCrashed'``) in the same transaction - and
-``job_attempts`` has ``PRIMARY KEY (job_id, attempt)``.
+``isolate_self``'s sequence is: a plain ``SELECT`` of the running rows
+locked by this worker (no locks taken), then ONE batched
+``UPDATE ... WHERE id = ANY($1::uuid[]) AND status = 'running' AND
+locked_by_worker = $2 RETURNING ...`` for the whole set, whose rows feed one
+batched ``job_attempts`` insert.  Sweep 1 transitions the same rows through a
+``FOR UPDATE SKIP LOCKED`` snap and writes its own ``job_attempts`` row
+(outcome ``'crashed'``, error_class ``'WorkerCrashed'``) in the same
+transaction - and ``job_attempts`` has ``PRIMARY KEY (job_id, attempt)``.
 
-The guards make one transitioner a no-op - but only the UPDATE is
-guarded.  Interleaving under attack: isolate's SELECT reads rows X and Y;
-before isolate's per-row UPDATE of X, the leader's Sweep 1 reclaims X
-(lease expired), writing (X, attempt) into ``job_attempts``; isolate's
-guarded UPDATE of X then no-ops, and its unconditional attempt INSERT hits
-the primary key - a **non-transient** constraint error that aborts
-isolate's WHOLE transaction, so Y (still running, still locked by this
-worker, never reclaimed) is never transitioned either.
+Interleaving under attack: isolate's SELECT reads rows X and Y; before
+isolate's arbiter statement runs, the leader's Sweep 1 reclaims X (lease
+expired) and writes (X, attempt) into ``job_attempts``.  The arbiter's guard
+re-checks ownership at the row lock, so X no longer satisfies it and does not
+come back - isolate lost that row, and only the rows it actually transitioned
+reach the attempt insert.  Losing X must not cost Y (still running, still
+locked by this worker, never reclaimed) its isolation.
 
-Contract under test: losing the race on one row must not collapse the
-isolation of the OTHERS - the sweep's transition of X stands, exactly one
-attempt row exists for X, and Y is still isolated (re-pended for retry).
-The benign ordering (sweep fully first, then isolate) is pinned green:
-the guards serialise and isolate no longer sees the reclaimed row.
+Contract under test: the sweep's transition of X stands, exactly one attempt
+row exists for X, and Y is still isolated (re-pended for retry).  The benign
+ordering (sweep fully first, then isolate) is pinned green: the guards
+serialise and isolate no longer sees the reclaimed row.
 """
 
 import asyncio
@@ -38,6 +35,7 @@ from uuid import UUID
 import asyncpg
 import pytest
 import pytest_asyncio
+import structlog.testing
 
 from taskq._ids import new_base62, new_uuid
 from taskq.backend._sweeps import sweep_expired_locks
@@ -197,33 +195,38 @@ async def test_benign_ordering_sweep_first_then_isolate_is_serialised(
 
 
 class _GatedIsolateConn:
-    """Real connection wrapper: parks isolate on its first ARBITER update -
-    the guarded UPDATE ... RETURNING that rides ``fetchrow`` (the
-    standing-claim fence's source of truth) - so the test can interleave
-    Sweep 1 exactly inside the race window between isolate's plain SELECT
-    (no row locks) and its first per-row transition. The gate sits
-    before the first ``execute``, which since the fence is the attempt INSERT -
-    after the arbiter has already transitioned the row: a park there
-    misses the window and the sweep has nothing left to win.
+    """Real connection wrapper: parks isolate before its ARBITER statement -
+    the batched guarded ``UPDATE ... RETURNING`` that rides ``fetch`` after the
+    candidate ``SELECT`` - so the test can interleave Sweep 1 exactly inside
+    the race window between isolate's plain SELECT (no row locks) and its
+    transition. The gate sits on the SECOND ``fetch``: the first is the
+    candidate read, and parking there would leave the sweep with nothing
+    pending to win.
     """
 
     def __init__(self, conn: Any, parked: asyncio.Event, release: asyncio.Event) -> None:
         self._conn = conn
         self._parked = parked
         self._release = release
-        self._fetchrow_count = 0
+        self._fetch_count = 0
 
     def transaction(self, **kwargs: object) -> Any:
         return self._conn.transaction(**kwargs)
 
     async def fetch(self, sql: str, *args: object) -> list[asyncpg.Record]:
-        return await self._conn.fetch(sql, *args)
-
-    async def fetchrow(self, sql: str, *args: object) -> asyncpg.Record | None:
-        self._fetchrow_count += 1
-        if self._fetchrow_count == 1:
+        self._fetch_count += 1
+        if self._fetch_count == 2:
             self._parked.set()
             await asyncio.wait_for(self._release.wait(), timeout=_WAIT)
+        return await self._conn.fetch(sql, *args)
+
+    def get_server_version(self) -> Any:
+        return self._conn.get_server_version()
+
+    async def fetchval(self, sql: str, *args: object) -> Any:
+        return await self._conn.fetchval(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: object) -> asyncpg.Record | None:
         return await self._conn.fetchrow(sql, *args)
 
     async def execute(self, sql: str, *args: object) -> str:
@@ -240,15 +243,13 @@ async def test_isolate_survives_sweep_winning_one_row_mid_flight(
     rt_schema: tuple[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """RED: a PK conflict on the sweep-won row must not abort the whole isolate.
+    """A lost race on one row must not cost the other rows their isolation.
 
     Interleaving: isolate has SELECTed X and Y when the leader's Sweep 1
-    reclaims X (its lease was long expired) - X's guarded UPDATE no-ops,
-    but isolate's unconditional attempt INSERT collides with the sweep's
-    row on ``job_attempts``' PRIMARY KEY (job_id, attempt), a non-transient
-    error that aborts isolate's entire transaction: Y - still running,
-    still this worker's, never reclaimed - is left ``running`` with the
-    worker exiting, instead of being isolated for retry.
+    reclaims X (its lease was long expired). The arbiter statement runs
+    afterwards and hands back only the rows this worker still owns, so X is
+    counted as a lost race while Y - still running, still this worker's,
+    never reclaimed - is transitioned and only it reaches the attempt insert.
     """
     schema, dsn = rt_schema
     worker_id = new_uuid()
@@ -272,7 +273,7 @@ async def test_isolate_survives_sweep_winning_one_row_mid_flight(
             isolate_self(_isolate_deps(dsn, schema), worker_id, shutdown)
         )
         # Parked between its SELECT (X and Y both read as running+mine) and
-        # its first per-row UPDATE: the exact race window.
+        # its batched arbiter statement: the exact race window.
         await asyncio.wait_for(parked.wait(), timeout=_WAIT)
 
         # The leader's Sweep 1 wins X while isolate is parked.
@@ -282,7 +283,28 @@ async def test_isolate_survives_sweep_winning_one_row_mid_flight(
         assert reclaimed == 1, "fixture broken: only X was sweep-eligible"
 
         release.set()
-        await asyncio.wait_for(isolate_task, timeout=_WAIT)
+        with structlog.testing.capture_logs() as logs:
+            await asyncio.wait_for(isolate_task, timeout=_WAIT)
+
+        complete = [entry for entry in logs if entry["event"] == "isolate-self-complete"]
+        assert len(complete) == 1
+        assert {
+            key: complete[0][key]
+            for key in (
+                "jobs_pending_count",
+                "jobs_crashed_count",
+                "jobs_cancelled_count",
+                "jobs_lost_race_count",
+            )
+        } == {
+            "jobs_pending_count": 1,
+            "jobs_crashed_count": 0,
+            "jobs_cancelled_count": 0,
+            "jobs_lost_race_count": 1,
+        }, (
+            "the completion accounting must partition the two selected rows into "
+            "the one isolate transitioned and the one the sweep won"
+        )
 
         assert await _job_status(sweep_conn, schema, x_id) == "pending", (
             "Contract: the sweep's committed transition of X stands."
@@ -294,11 +316,9 @@ async def test_isolate_survives_sweep_winning_one_row_mid_flight(
         )
         assert await _job_status(sweep_conn, schema, y_id) == "pending", (
             "Contract: losing the race on X must not collapse the isolation of Y - "
-            "isolate's guarded UPDATE no-ops on X, so the unconditional attempt "
-            "INSERT must not abort the whole transaction and leave Y running with "
-            "no worker to finish it. Current behavior: the INSERT hits "
-            "job_attempts' PRIMARY KEY (job_id, attempt) against the sweep's row "
-            "(a non-transient constraint error) and Y was never isolated."
+            "the arbiter hands back only the rows this worker still owns, so X is "
+            "a lost race while Y is transitioned. Y left 'running' means the batch "
+            "either aborted (a constraint error) or skipped a row it still held."
         )
         y_attempts = await _attempt_rows(sweep_conn, schema, y_id)
         assert len(y_attempts) == 1, (

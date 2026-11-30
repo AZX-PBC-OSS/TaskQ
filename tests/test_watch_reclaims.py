@@ -429,6 +429,44 @@ async def _wait_for_listen_registered(
         await asyncio.sleep(0.01)
 
 
+async def test_watch_reclaims_pg_dsn_listen_conn_carries_the_client_tls_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The client's DSN-built LISTEN connection rides its configured TLS mode.
+
+    ``TaskQ`` opens its pool and its LISTEN connection itself; a LISTEN
+    connection left on STARTTLS while the pool uses direct TLS would be the
+    split negotiation ``TASKQ_PG_DIRECT_TLS`` exists to prevent. The generator
+    dials before any client interaction, so a recording ``asyncpg.connect``
+    that raises once records exactly the kwargs the LISTEN connection gets.
+    """
+
+    class _ConnectedError(Exception):
+        """Halts the generator at the recorded connect."""
+
+    recorded: dict[str, Any] = {}
+
+    async def _recording_connect(*args: Any, **kwargs: Any) -> Any:
+        recorded.update(kwargs)
+        raise _ConnectedError
+
+    monkeypatch.setattr(asyncpg, "connect", _recording_connect)
+    client = _make_client(_make_backend())
+    gen = _watch_reclaims_pg(
+        "postgresql://u:p@h:5432/db?sslmode=require",
+        _UNIT_SCHEMA_LABEL,
+        client,
+        0.01,
+        direct_tls=True,
+    )
+
+    with pytest.raises(_ConnectedError):
+        await gen.__anext__()
+
+    assert recorded["direct_tls"] is True
+    assert "sslmode=require" in str(recorded["dsn"])
+
+
 async def test_watch_reclaims_pg_reconnects_after_listen_conn_death(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -34,7 +34,7 @@ reference; the same names every TaskQ surface loads through
 ```bash
 export TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq
 # REQUIRED — the fence fails fast with a named error without it.
-# Any reachable Postgres works (15 minimum; 15–18 covered by CI — see
+# Any reachable Postgres works (18.6 minimum; 18.6+ and 19 covered by CI — see
 # docs/getting-started/installation.md); `docker run -d -p 5432:5432 -e
 # POSTGRES_USER=taskq -e POSTGRES_PASSWORD=taskq -e POSTGRES_DB=taskq postgres:18-alpine`
 # is the two-minute one.

@@ -25,7 +25,11 @@ from taskq._ids import new_base62, new_uuid
 from taskq.backend.postgres import PostgresBackend
 from taskq.exceptions import ReservationUnavailable
 from taskq.ratelimit.reservation import ConcurrencyReservation
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.testing.fixtures import ModulePgSchema
 
 pytestmark = pytest.mark.integration
@@ -193,12 +197,14 @@ async def test_connection_loss_mid_acquire(
 @pytest.fixture(scope="function")
 def _chaos_pg() -> Iterator[PostgresContainer]:  # pyright: ignore[reportUnusedFunction] # Why: pytest injects this fixture; pyright does not trace decorator-based di
     skip_test_without_docker()
-    with PostgresContainer(
-        image="postgres:18-alpine",
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image="postgres:18-alpine",
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 
@@ -255,7 +261,7 @@ async def test_pg_dies_during_acquire(_chaos_pg: PostgresContainer) -> None:
 
             # Why: docker-py stop blocks the loop for the whole HTTP round-trip
             # (measured 2.4-3.8s continuous loop stalls) - off-loop.
-            await asyncio.to_thread(_chaos_pg.stop)
+            await asyncio.to_thread(_chaos_pg.stop, force=True, delete_volume=True)
 
             # InterfaceError: with the stop off the event loop, the loop is free to
             # observe the socket death while the container is being removed, so

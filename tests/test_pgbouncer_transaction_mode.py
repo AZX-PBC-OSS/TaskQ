@@ -61,7 +61,14 @@ from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.migrate import apply_pending
 from taskq.settings import WorkerSettings
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    _PG_IMAGE as _HARNESS_PG_IMAGE,  # pyright: ignore[reportPrivateUsage]  # Why: the suite's one TASKQ_TEST_PG_IMAGE-validated image must be the image this module's poolers front, or CI's version lanes test a different server than the harness.
+)
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.testing.settings import make_integration_settings_dict
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from tests.conftest import interpreter_is_traced
@@ -70,7 +77,9 @@ from tests.system_e2e.actors import SysPayload, sys_fast, sys_progress
 
 pytestmark = pytest.mark.integration
 
-_PG_IMAGE = "postgres:18-alpine"
+# The suite's validated, ``TASKQ_TEST_PG_IMAGE``-overridable image: a PG 19 CI
+# lane must pool the server that lane is actually testing.
+_PG_IMAGE = _HARNESS_PG_IMAGE
 # v1.25.2-p0 is the newest edoburu/pgbouncer release (2026-06); the tag is
 # pinned because :latest floats across PgBouncer majors.
 _PGBOUNCER_IMAGE = "edoburu/pgbouncer:v1.25.2-p0"
@@ -176,10 +185,11 @@ def pgbouncer_stack() -> Iterator[_PgBouncerStack]:
 
     with (
         Network() as network,
-        PostgresContainer(image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq")
-        .with_network(network)
-        .with_network_aliases("postgres")
-        .with_kwargs(labels=labels) as pg,
+        with_ephemeral_data(
+            PostgresContainer(image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq")
+            .with_network(network)
+            .with_network_aliases("postgres")
+        ).with_kwargs(labels=labels) as pg,
     ):
         direct_dsn = pg.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
         with _pooler(0) as naive, _pooler(200) as full:
@@ -321,42 +331,55 @@ def _is_pooler_remap_error(exc: BaseException) -> bool:
     return "prepared statement" in str(exc).lower()
 
 
-async def _remap_dance(pooled_dsn: str, rounds: int = 10) -> list[BaseException]:
-    """The remap probe: four single-connection pools, opened with TaskQ's
-    shipped cache tuning, round-robin the same cached statement.
+async def _remap_dance(
+    pooled_dsn: str, *, statement_cache_size: int | None = None
+) -> list[BaseException]:
+    """The remap probe: four single-connection pools round-robin one statement.
 
-    The pooler runs ``default_pool_size=2`` (the saturation a transaction
-    pooler exists for: many clients, few server conns), so four client
-    conns cannot each own a server conn — by pigeonhole at least two share
-    one, and an untracked pooler (``max_prepared_statements=0``) neither
-    re-pairs a client with the conn holding its prepared statements nor
-    DISCARDs what the previous pairing left there. Every client names its
-    first cached statement ``__asyncpg_stmt_0__``, so the second client to
-    prepare on a shared server conn takes the remap error (26000 "does
-    not exist" or 42P05 "already exists") within the first rounds — by
-    construction, no scheduling race.
+    The cache size is the probe's input, not a constant: with a nonzero cache
+    the four clients prepare the same explicit statement name, and the pooler
+    (``default_pool_size=2``) cannot dedicate a server conn to each client,
+    so a later client to prepare that name on a shared server conn takes
+    42P05 ("already exists"), or 26000 on a later remap — by
+    construction, no scheduling race. With the
+    cache off there is nothing to remap and the same dance must stay clean,
+    which is what makes the green leg an independent proof rather than a
+    by-product of the enqueue hammer.
     """
     from taskq.connections import (
         DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
         DEFAULT_STATEMENT_CACHE_SIZE,
     )
 
+    cache_size = (
+        DEFAULT_STATEMENT_CACHE_SIZE if statement_cache_size is None else statement_cache_size
+    )
     pool_kwargs: dict[str, Any] = {
         "min_size": 1,
         "max_size": 1,
-        "statement_cache_size": DEFAULT_STATEMENT_CACHE_SIZE,
-        "max_cached_statement_lifetime": DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
+        "statement_cache_size": cache_size,
+        "max_cached_statement_lifetime": (
+            DEFAULT_MAX_CACHED_STATEMENT_LIFETIME if cache_size > 0 else 0
+        ),
     }
     pools = [await asyncpg.create_pool(dsn=pooled_dsn, **pool_kwargs) for _ in range(4)]
     errors: list[BaseException] = []
     try:
-        for _round in range(rounds):
-            for pool in pools:
-                try:
-                    async with pool.acquire() as conn:
-                        await conn.fetchval("SELECT $1::int", _round)
-                except asyncpg.PostgresError as exc:
-                    errors.append(exc)
+        for pool in pools:
+            try:
+                async with pool.acquire() as conn:
+                    # A cached statement IS a client-named prepared
+                    # statement: name it explicitly (the same name from every
+                    # client) so the collision is structural rather than
+                    # dependent on asyncpg's per-process name counter. With
+                    # the cache off, prepare unnamed - the shape a pooler
+                    # deployment is supposed to use, which cannot collide.
+                    statement = await conn.prepare(
+                        "SELECT 1", name="taskq_remap_dance" if cache_size > 0 else ""
+                    )
+                    await statement.fetchval()
+            except asyncpg.PostgresError as exc:
+                errors.append(exc)
     finally:
         for pool in pools:
             await pool.close()
@@ -429,22 +452,30 @@ async def test_naive_pooler_breaks_and_taskq_knob_fixes(
     ledger = await _migrated_conn(stack.direct_dsn, probe_schema)
     try:
         # ── Red: the naive config breaks loudly ──────────────────────
-        remap_errors: list[BaseException] = []
+        # The deterministic dance is the proof, asserted on its own before
+        # any contention-dependent workload runs: a nonzero client-side
+        # statement cache against an untracked transaction pooler must
+        # produce the remap signature.
+        dance_errors = [
+            e for e in await _remap_dance(stack.naive_pooled_dsn) if _is_pooler_remap_error(e)
+        ]
+        assert dance_errors, (
+            "a nonzero statement cache against a pooler without "
+            "max_prepared_statements did NOT produce the remap signature — "
+            "asyncpg/pgbouncer behavior changed; this red leg is the "
+            "regression guard's teeth"
+        )
         async with _open_split(
             stack, probe_schema, pooled_dsn=stack.naive_pooled_dsn, pg_is_pooled=False
         ) as (_deps, backend):
             hot_path = await _hammer_enqueue(backend, tasks=32)
-            remap_errors = [e for e in hot_path if _is_pooler_remap_error(e)]
-        # The deterministic dance decides; the hot-path hammer is the
-        # under-contention corroboration (the same remap signature, on
-        # TaskQ's own statements).
-        remap_errors += [
-            e for e in await _remap_dance(stack.naive_pooled_dsn) if _is_pooler_remap_error(e)
-        ]
-        assert remap_errors, (
-            "the naive config (statement cache on, pooler without "
-            "max_prepared_statements) did NOT break — asyncpg/pgbouncer "
-            "behavior changed; this red leg is the regression guard's teeth"
+        hammer_errors = [e for e in hot_path if _is_pooler_remap_error(e)]
+        # The hammer is the under-contention corroboration (the same remap
+        # signature, on TaskQ's own statements); it is not what decides the
+        # leg, so a quiet beat cannot green it.
+        assert hammer_errors, (
+            "the naive hot path raised no remap signature while the "
+            f"deterministic dance did: {hot_path!r}"
         )
 
         await ledger.execute(f'DELETE FROM "{probe_schema}".jobs')
@@ -455,7 +486,7 @@ async def test_naive_pooler_breaks_and_taskq_knob_fixes(
         ) as (deps, backend):
             errors = await _hammer_enqueue(backend, tasks=32)
             assert not errors, f"the pooled-knob hot path raised: {errors!r}"
-            assert not await _remap_dance(stack.naive_pooled_dsn), (
+            assert not await _remap_dance(stack.naive_pooled_dsn, statement_cache_size=0), (
                 "the remap dance fired with the statement cache disabled"
             )
 
@@ -491,16 +522,22 @@ async def test_pooler_with_prepared_statement_tracking_keeps_the_cache(
     """The operator alternative: pooler-side ``max_prepared_statements``.
 
     With the pooler itself tracking prepared statements across server-conn
-    remaps (PgBouncer ≥ 1.21), asyncpg's default cache is safe and TaskQ
-    needs no declaration — the same hot path runs clean with the shipped
-    cache tuning untouched.
+    remaps (PgBouncer ≥ 1.21), TaskQ's explicit prepared-statement opt-in
+    keeps the tuned cache on the pooled role and the hot path runs clean.
     """
     stack = pgbouncer_stack
     ledger = await _migrated_conn(stack.direct_dsn, probe_schema)
     try:
         async with _open_split(
-            stack, probe_schema, pooled_dsn=stack.full_pooled_dsn, pg_is_pooled=False
+            stack,
+            probe_schema,
+            pooled_dsn=stack.full_pooled_dsn,
+            pg_is_pooled=True,
+            setting_overrides={"TASKQ_PG_POOLER_PREPARED_STATEMENTS": "true"},
         ) as (deps, backend):
+            assert deps.worker_pool._connect_kwargs["statement_cache_size"] == 512, (  # type: ignore[attr-defined]  # Why: asyncpg has no public read-back for the resolved pool kwargs.
+                "the pooler prepared-statement opt-in must re-enable the tuned cache"
+            )
             errors = await _hammer_enqueue(backend, tasks=32)
             assert not errors, f"the tracked-pooler hot path raised with the cache on: {errors!r}"
             # The deterministic probe stays clean too: the pooler's own
@@ -515,6 +552,100 @@ async def test_pooler_with_prepared_statement_tracking_keeps_the_cache(
     finally:
         await ledger.close()
         await _drop_schema(stack.direct_dsn, probe_schema)
+
+
+async def _guc_ms(conn: asyncpg.Connection, name: str) -> int:
+    value = await conn.fetchval(
+        "SELECT round(extract(epoch FROM current_setting($1)::interval) * 1000)", name
+    )
+    return int(value)
+
+
+@pytest.mark.timeout(240)
+async def test_bounded_batch_gucs_through_pgbouncer_survive_a_fatal_teardown(
+    pgbouncer_stack: _PgBouncerStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bounded-batch GUC lifecycle works over a transaction pooler, FATAL included.
+
+    Two legs, both against the naive pooler with TaskQ's pooled knob (cache
+    off):
+
+    * happy path — the ``SET LOCAL`` bounds apply inside the batch's
+      transaction and are gone on the next checkout (PgBouncer resets the
+      server connection's session state between transactions, so a leaked
+      GUC here would surface as the next client's bound);
+    * idle ``FATAL 25P04`` — the cumulative bound fires while nothing is in
+      flight, the pooler tears the client link down, and the batch must
+      surface the deadline family (the derived-bound marker) instead of a
+      bare driver state error. The pool then reconnects and a fresh checkout
+      runs clean with no leaked session settings.
+
+    Before the bound was recognised on the idle shape, this leg degraded to
+    an uncounted infrastructure error on every pooled deployment.
+    """
+    from taskq.backend import _txn_gucs
+    from taskq.backend._txn_gucs import bounded_batch_gucs, is_transaction_timeout
+
+    pool = await asyncpg.create_pool(
+        pgbouncer_stack.naive_pooled_dsn,
+        min_size=1,
+        init_size=1,
+        max_size=1,
+        statement_cache_size=0,
+        max_cached_statement_lifetime=0,
+    )
+    try:
+        async with pool.acquire() as conn:
+            async with bounded_batch_gucs(conn, statement_timeout_ms=2_000, statement_count=1):
+                assert await _guc_ms(conn, "statement_timeout") == 2_000
+            assert await _guc_ms(conn, "statement_timeout") == 0, (
+                "the batch's SET LOCAL leaked into the pooler's next transaction"
+            )
+
+        monkeypatch.setattr(_txn_gucs, "TRANSACTION_TIMEOUT_MARGIN_MS", 50)
+        statement_timeout_ms = 300
+        derived_ms = statement_timeout_ms * 2 + 50
+        async with pool.acquire() as conn:
+            with pytest.raises(
+                (asyncpg.InterfaceError, asyncpg.ConnectionDoesNotExistError)
+            ) as excinfo:
+                async with bounded_batch_gucs(
+                    conn, statement_timeout_ms=statement_timeout_ms, statement_count=1
+                ):
+                    await conn.fetchval("SELECT pg_sleep(0.05)")
+                    await asyncio.sleep((derived_ms + 250) / 1000)
+                    await conn.fetchval("SELECT 1")
+
+        assert is_transaction_timeout(excinfo.value), (
+            "an idle abort past the armed bound must be the deadline family, "
+            f"not infrastructure breaking: {excinfo.value!r}"
+        )
+
+        async with pool.acquire(timeout=5) as fresh:
+            assert await fresh.fetchval("SELECT 1") == 1
+            assert await _guc_ms(fresh, "statement_timeout") == 0
+    finally:
+        await pool.close()
+
+
+@pytest.mark.timeout(120)
+async def test_shared_pooler_does_not_pin_session_plan_mode(
+    pgbouncer_stack: _PgBouncerStack,
+) -> None:
+    """A shared pooler DSN never receives the direct dispatcher's session GUC."""
+    raw = make_integration_settings_dict(
+        pgbouncer_stack.naive_pooled_dsn,
+        TASKQ_PG_IS_POOLED="true",
+    )
+    settings = WorkerSettings.load_from_dict(raw)
+
+    async with open_worker_deps(settings) as deps:
+        for checkout in range(3):
+            async with deps.dispatcher_pool.acquire() as conn:
+                assert await conn.fetchval("SHOW plan_cache_mode") == "auto", (
+                    f"pooler checkout {checkout + 1} inherited direct-session plan state"
+                )
 
 
 # ── Legs b + d: heartbeat renews, admin/progress stay direct, together ────

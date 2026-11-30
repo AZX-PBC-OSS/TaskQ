@@ -40,7 +40,11 @@ import pytest_asyncio
 
 from taskq._ids import new_uuid
 from taskq.migrate import apply_pending, apply_pending_locked
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    persistent_test_volume,
+    skip_test_without_docker,
+)
 from tests.conftest import free_host_port
 from tests.system_e2e._harness import WorkerProc, reap, spawn_worker, wait_worker_ready
 from tests.system_e2e._invariants import (
@@ -115,7 +119,9 @@ def kill9_chaos_pg() -> Iterator[Kill9ChaosPg]:
     )
     container.with_kwargs(labels=creator_labels())
     container.with_bind_ports(5432, free_host_port())
-    with container as c:
+    # A labelled named volume rather than tmpfs: the test SIGKILLs this container and
+    # asserts crash recovery replays its WAL into the SAME data directory.
+    with persistent_test_volume(container, purpose="kill9-pg"), container as c:
         yield Kill9ChaosPg(
             container=c,
             container_id=c.get_container_id(),

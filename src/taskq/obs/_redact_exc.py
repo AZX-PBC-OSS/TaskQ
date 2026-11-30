@@ -71,7 +71,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Final
 
 from opentelemetry.trace import StatusCode
-from tors import scrub_secrets
+from tors import scrub_log_text, scrub_secrets
 
 from taskq._json import sanitize_nul_str, sanitize_surrogates
 
@@ -97,142 +97,28 @@ __all__ = [
     "set_exception_redaction_enabled",
 ]
 
-#: Postgres detail lines. Row values live there; the primary message above
-#: them is a static template, and hint/context below them are structural --
-#: this pattern deliberately does not match either.
-#:
-#: Matched line-wise, not to end-of-string. A chained traceback renders several
-#: exception messages, so a greedy dotall match starting at the first detail
-#: would delete every outer frame after it -- destroying the diagnostic while
-#: appearing to work on a single-exception test.
-#:
-#: The ``[ \t|+]*`` prefix absorbs ``traceback.format_exception``'s
-#: ``ExceptionGroup`` rendering, which indents every line of a sub-exception
-#: with a repeated ``| `` (or, on a group's own header/separator lines,
-#: ``+``) marker -- one added layer per level of nesting -- before the
-#: exception's own text. Without it, a detail line inside a grouped or
-#: ``except*``-caught sub-exception reads
-#: ``    | detail:  Key (...)=(...) already exists.`` and the anchor on a
-#: bare ``^[ \t]*`` never reaches past the marker, so the row value ships to
-#: the span/log unredacted. The prefix is still consumed only when it is
-#: immediately followed by ``detail:`` -- a header line such as
-#: ``  | ExceptionGroup: ...`` does not itself start with ``detail:`` and so
-#: is not touched.
-#:
-#: Why one character class and not the marker-shaped
-#: ``(?:[ \t]*[|+][ \t]*)*`` it replaced: the two accept exactly the same
-#: prefixes (every prefix they match is a run of spaces, tabs and ``|``/``+``
-#: -- a marker run is N zero-whitespace repetitions, the whitespace around
-#: each marker rides a repetition's ``[ \t]*`` arms or the trailing one),
-#: but the class matches in a single pass. The nested form put a quantifier
-#: (``[ \t]*``) inside another quantifier (the marker group's ``*``), so a
-#: long marker run with no ``detail:`` after it could be partitioned across
-#: the repetitions in exponentially many ways and the engine tried them all:
-#: ~60 ms of scrub at 20 markers, ~4x that per marker pair added, seconds by
-#: the mid-20s and effectively unbounded beyond -- on a pass that runs
-#: synchronously on the event loop (the failed-attempt scrub, behind the
-#: ``"detail:" in text`` prefilter, so one detail line anywhere in the text
-#: plus one marker-heavy line is enough). A poison job whose message echoes
-#: that shape stalls every heartbeat with it until the watchdog dumps the
-#: worker (5 s) and then kills it (30 s), deterministically, on every retry.
-#: A character class has no nested quantifier to re-partition, so the match
-#: is linear in the line whatever it carries;
-#: ``test_detail_scrub_stays_under_a_time_bound_on_marker_runs`` pins the
-#: budget and ``test_no_nested_quantifier_regexes_in_taskq_obs`` the shape.
-_PG_DETAIL_RE = re.compile(r"^[ \t|+]*DETAIL:.*$", re.MULTILINE)
-
-#: Companion to :data:`_PG_DETAIL_RE` for ``repr()``-flattened text.
-#: ``repr(exc)`` renders the newline before detail as the two
-#: literal characters ``\n``, which the line-anchored pattern above cannot
-#: see, and ``error=repr(exc)`` is a majority log idiom. Consumes from the
-#: escaped newline up to (not including) the next escaped newline, or up to
-#: the repr tail: a quote followed by the run of ``)``/``]`` closers a
-#: ``repr()`` ends with (``')`` for a plain exception, ``')])`` once the
-#: exception sits in an ``ExceptionGroup``'s list, one more ``])`` per
-#: nesting level) at end of line. The closing alternatives can only succeed
-#: at end-of-line, so they keep a repr's trailing closers when present
-#: without ever stopping the scrub early and leaving row values behind.
-#: The closers leg ends in ``[ \t]*``, same-line trailing whitespace only,
-#: deliberately not ``\s*``: ``\s`` crosses newlines, so a detail value
-#: carrying a quote, closers and a (cr/)lf boundary could satisfy the leg
-#: by peering past the line end: on cr-bearing text it really does, and
-#: the scrub then stopped at the mid-value quote and kept what the
-#: no-closers control scrubbed. A terminator that cannot cross a line
-#: boundary fails closed there instead: the closers ride the scrub (more
-#: deletion, never less), and the repr-tail shape the leg exists for,
-#: closers, optional same-line spaces, end of line, still terminates it
-#: (``test_repr_channel_pins``'s embedded-traceback case).
-#:
-#: The ``[ \t|+]*`` after the escaped newline is the same marker class
-#: :data:`_PG_DETAIL_RE` carries, for the same reason: the repr channel
-#: sees marker-prefixed detail text too: an exception message that embeds
-#: a rendered ``ExceptionGroup`` traceback (or any echoed ``| | detail:``
-#: text) reprs with the markers inline after the escaped newline, and an
-#: anchor without the class shipped the row value verbatim on exactly the
-#: poison-message vector the marker class was added for.
-#:
-#: The final bare ``$`` leg is fail-closed: a detail whose tail matches
-#: neither safe delimiter (an unterminated repr, or one embedded mid-line
-#: with more text after it) is scrubbed through end of line rather than
-#: shipped: a delimiter miss must delete more text, never less of the
-#: secret. ``multiline`` makes ``$`` match per real line, so a repr line
-#: embedded in a rendered traceback (real newlines around it) is scrubbed
-#: too. Optional escaped ``\r`` covers the CRLF boundary shape.
+#: Companion for repr()-flattened ExceptionGroup DETAIL lines (``\n| | DETAIL:``)
+#: that tors 0.18.1's ``pg_detail_lines`` does not strip when gutter markers
+#: sit after a literal escaped newline.
 _PG_DETAIL_ESCAPED_RE = re.compile(
     r"(?:\\r)?\\n[ \t|+]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*[ \t]*$|$)",
     re.MULTILINE,
 )
 
-#: userinfo in a URI. Group 1 is the scheme+user, group 2 the password.
-#:
-#: The username class is ``*``, not ``+``: an empty username is a real shape ,
-#: ``postgresql://:secret@host/db`` is what a DSN renders when only a
-#: password is set, and ``+`` skipped it entirely, shipping the password
-#: verbatim. With ``*`` group 1 is the bare scheme prefix, so the masked
-#: form still reads ``scheme://:***@host``.
-_URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):([^\s@]+)@")
-
-#: Connection-parameter names whose value is credential material. Kept tight
-#: to the password family: broader names (``secret``, ``token``, …) would
-#: redact non-credential parameters, which is its own bug. ``sslpassword`` is
-#: the passphrase for the client TLS key, a credential in its own right.
-#:
-#: Spelled once, in one case, and compiled into the matcher below rather than
-#: written out as literals inside a pattern: a hand-maintained list of exact
-#: spellings is what let case variants and ``sslpassword`` through, and a
-#: derived matcher makes the next spelling a one-word edit here.
-_CRED_PARAM_NAMES = ("password", "passphrase", "passwd", "pwd", "sslpassword")
-
-#: password-family credentials in a connection string, in both spellings that
-#: carry one. Group 1 is the delimiter plus the parameter name, kept verbatim
-#: so the masked form still names which setting carried the credential, and
-#: group 2 is the value.
-#:
-#: Delimiters cover the URI query string (``?password=…`` / ``&password=…``)
-#: and the libpq keyword/value conninfo form (``host=db … password=…``), which
-#: carries neither ``://`` nor ``?`` and so slipped past a query-only matcher.
-#: The keyword form's delimiter is a boundary, expressed as a lookbehind for
-#: anything that could be the tail of a longer parameter name, so ``cpwd=`` is
-#: not mistaken for ``pwd=``.
-#:
-#: ``ignorecase``: libpq parameter names are case-insensitive, and psql, ORMs
-#: and operator-typed DSNs echo back whatever casing was written, so a matcher
-#: keyed to one exact spelling ships the value verbatim in every other.
-#:
-#: The value is either a libpq single-quoted string, which may carry spaces
-#: and honours the ``\'`` and ``\\`` escapes, so the quote run must be
-#: consumed whole or the tail of the secret rides along after the ``***`` ,
-#: or an unquoted token. The unquoted class stops only at whitespace and
-#: ``&`` (the next parameter). It deliberately does not stop at ``@``: a
-#: password may legally contain an unencoded ``@``, and a matcher that
-#: treats it as a boundary leaves the tail of the secret riding along after
-#: the ``***``.
-_URI_PARAM_CRED_RE = re.compile(
-    r"((?:[?&]|(?<![A-Za-z0-9_]))(?:"
-    + "|".join(_CRED_PARAM_NAMES)
-    + r")=)('(?:[^'\\]|\\.)*'|[^\s&]+)",
-    re.IGNORECASE,
+#: Rules handed to ``tors.scrub_log_text`` for Postgres DETAIL lines and
+#: URI/libpq credentials (one GIL-detached Rust pass).
+_TORS_LOG_RULES_WITH_DETAIL: Final[tuple[str, ...]] = (
+    "pg_detail_lines",
+    "uri_userinfo",
+    "uri_query_creds_extended",
+    "libpq_conninfo_creds",
 )
+_TORS_LOG_RULES_CREDS_ONLY: Final[tuple[str, ...]] = (
+    "uri_userinfo",
+    "uri_query_creds_extended",
+    "libpq_conninfo_creds",
+)
+_GITHUB_FINE_GRAINED_PAT_RE = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")
 
 #: ``Authorization: <scheme> <token>`` in any casing and loose around the colon
 #: and spaces, for the scheme words a credential header carries: ``bearer``,
@@ -427,23 +313,28 @@ _JWT_RE = re.compile(r"\b[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{1
 #: ``&`` and ``,``/``;`` like the other parameter-value classes.
 #: ``ignorecase``: the parameter casing is whatever the signer emitted.
 _SECRET_HEAD_TRIGGERS: Final[tuple[str, ...]] = (
-    # A necessary condition for tors.scrub_secrets to match at all: every
-    # family it models is anchored on a literal head (aws access keys,
-    # Slack/Stripe tokens, GitHub token heads, the pem block header), so a
-    # field carrying none of these substrings cannot be changed by the
-    # pass and skips it. Mirrors the per-pattern prefilter discipline the
-    # regex passes below run on. must track tors's rule set: the
-    # differential pin in tests/test_tors_scrub_secrets_composition.py
-    # reds if a family's head goes missing from this list.
+    # Prefilter for tors.scrub_secrets: every anchored vendor secret family
+    # (AWS access keys, Slack/Stripe tokens, modern GitHub token prefixes, PEM
+    # headers) carries one of these literal heads, so clean text skips the Rust
+    # pass. Bare 40-hex legacy GitHub tokens are intentionally omitted here so
+    # git commit SHAs and SHA-1 digests in exception text are not rewritten to
+    # ``github~…``. Must track tors's anchored rule set: the differential pin
+    # in tests/test_tors_scrub_secrets_composition.py reds if a registered head
+    # stops arming the pass.
     "AKIA",  # aws access key id
     "ASIA",  # aws temporary/assumed-role key id
     "xoxb",  # Slack bot token
     "xoxa",  # Slack workspace/app token
     "xoxp",  # Slack user token
+    "xoxr",  # Slack refresh token
+    "xoxo",  # Slack legacy OAuth token
     "xoxs",  # Slack session token
     "sk_live_",  # Stripe live secret key
     "sk_test_",  # Stripe test secret key
     "pk_live_",  # Stripe live publishable key
+    "pk_test_",  # Stripe test publishable key
+    "rk_live_",  # Stripe live restricted key
+    "rk_test_",  # Stripe test restricted key
     "ghp_",  # GitHub personal access token
     "gho_",  # GitHub oauth token
     "ghu_",  # GitHub user-to-server token
@@ -457,12 +348,6 @@ _AWS_SIG_RE = re.compile(
     r"((?:[?&]|(?<![A-Za-z0-9_]))(?:x-amz-signature|signature|sig)=)[0-9a-z_%-]+",
     re.IGNORECASE,
 )
-
-#: Lowercased trigger substrings for :data:`_URI_PARAM_CRED_RE`'s prefilter.
-#: Derived from the same name tuple, so a name added above is guarded here
-#: without a second edit, a prefilter that drifts from its pattern silently
-#: stops masking.
-_CRED_PARAM_TRIGGERS = tuple(f"{name}=" for name in _CRED_PARAM_NAMES)
 
 #: Default bound on scrubbed message text. 2000 to match
 #: ``web/admin/jobs.py``'s ``_TRACEBACK_DISPLAY_LIMIT``, one number for "how
@@ -498,127 +383,22 @@ def set_exception_redaction_enabled(enabled: bool) -> None:
 
 
 def _scrub_text(text: str) -> str:
-    """Drop Postgres DETAIL lines and mask bearer, JWT and URI credentials.
+    """Drop Postgres DETAIL lines and mask secrets, bearer/OAuth/JWT tokens, and URI/libpq credentials.
 
-    Both newline forms are covered: real newlines (``str(exc)``) by
-    :data:`_PG_DETAIL_RE`, and the literal ``\\n`` ``repr()`` flattens them
-    into by :data:`_PG_DETAIL_ESCAPED_RE`.
-
-    Five credential shapes are masked, in this order:
-
-    1. ``Authorization: <scheme> <token>`` headers for the scheme words
-       ``bearer``/``token``/``basic`` -- quoted renderings
-       (``"Authorization": "Bearer ..."``, ``{'Authorization': '...'}``, the
-       escaped-quote form) included -- by :data:`_BEARER_TOKEN_RE`.
-    1b. A bare scheme word with no header name around it -- the raw header
-       VALUE (``Bearer <token>``, what ``request.headers["authorization"]``
-       renders) and the scheme words the header pass's frame cannot see --
-       by :data:`_BEARER_SCHEME_RE`, behind the same prefilter. The value
-       floor (16) and the digit requirement are documented on the pattern;
-       they are what keep the common nouns "token"/"basic" out of honest
-       prose.
-    2. OAuth token values under their own names (``access_token``,
-       ``refresh_token``, ``id_token``, camelCase spellings included; JSON,
-       repr, bare-colon, query and form encodings), by
-       :data:`_OAUTH_TOKEN_RE`. This is what catches an OPAQUE access token
-       in a response body: it has no dot structure for the JWT mask to see.
-       It runs after the bearer pass and before the JWT pass, so the
-       name-specific mask claims a value first and the shape-generic mask
-       finds nothing left of it to re-match.
-    3. Standalone JWT-shaped tokens (three base64url segments, two dots), by
-       :data:`_JWT_RE` -- the conservative-shape trade-off is documented there.
-       It runs after the bearer pass, so a header-shaped value is claimed by
-       the more specific mask first, and before the URI passes, so a token
-       riding in URI userinfo cannot be seen half-consumed.
-    4. Presigned-URL signature parameters (``X-Amz-Signature=``,
-       ``Signature=``, ``sig=``), by :data:`_AWS_SIG_RE` -- the
-       password-family name list deliberately excludes ``sig``/
-       ``signature``, so this needs its own pattern.
-    5. userinfo (``scheme://user:pass@host``, empty username included) by
-       :data:`_URI_CRED_RE`, then password-family connection parameters,
-       query-string and libpq keyword/value alike, in any casing, by
-       :data:`_URI_PARAM_CRED_RE`. The order is what makes a DSN carrying
-       both at once safe (``scheme://user:SECRET@host/db?password=OTHER``):
-       the userinfo mask runs first and claims the password up to the first
-       ``@``, so an RFC 3986-shaped DSN leaves the parameter mask a string whose
-       only ``@`` is the one the userinfo mask wrote ``***`` in front of. The
-       boundary really is the first ``@``, not the RFC 3986 userinfo end: a
-       password carrying an unencoded ``@`` (``scheme://user:SEC@RET@host``) is
-       masked only up to it and the tail (``RET``) rides through. That is
-       accepted rather than guessed around: an unencoded ``@`` is not valid in
-       userinfo (RFC 3986 requires percent-encoding), and in arbitrary non-URI
-       text a later ``@`` more often belongs to the next token (an email
-       address, a mention) than to the password, so last-``@`` matching would
-       over-delete diagnostics to catch a malformed shape. Neither mask's
-       ``***`` output contains anything the other regex can re-match, each
-       fires exactly once.
-
-    The credential masks are applied unconditionally, outside the
-    ``_redaction_enabled`` guard: the debugging case that wants a row value
-    never wants a password, and a DSN or an access token reaching a telemetry
-    vendor is a credential disclosure regardless of why redaction was relaxed.
-
-    Each regex is behind a substring prefilter stating a NECESSARY condition
-    for that pattern to match at all, derived from the pattern text:
-
-    * ``_PG_DETAIL_RE`` anchors a line on the literal ``DETAIL:`` and
-      ``_PG_DETAIL_ESCAPED_RE`` matches it after an escaped newline, both
-      require ``"DETAIL:"`` in the subject.
-    * ``_BEARER_TOKEN_RE`` and ``_BEARER_SCHEME_RE`` (the header frame and
-      the bare scheme word) require one of the scheme words ``bearer``/
-      ``token``/``basic``.
-    * ``_OAUTH_TOKEN_RE`` requires one of the token names, lowercased
-      (``access_token`` ...).
-    * ``_JWT_RE`` requires at least two dots (one ``str.count``). That
-      condition is WEAK on rendered tracebacks -- every ``.py`` in a file
-      path supplies dots -- so the JWT scan does run on them: measured
-      ~15 us for a 27-frame traceback, linear in the text (the poison
-      shapes -- long word-runs with near-miss segments, the
-      backtracking food of a ``{16,}`` repeat -- are pinned linear by
-      ``test_jwt_scan_stays_linear_on_long_word_runs``). A stronger
-      str-level necessary condition does not exist: "a dot with 16 word
-      chars beside it" already requires a scan that costs what the pass
-      costs. ``test_clean_error_line_runs_no_regex`` pins the strict
-      claim this docstring makes: on trigger-free text no regex runs.
-    * ``_AWS_SIG_RE`` requires ``sig=`` or ``signature=`` (the latter
-      covers ``x-amz-signature=``, which contains it).
-    * ``_URI_CRED_RE`` requires a ``scheme://`` separator.
-    * ``_URI_PARAM_CRED_RE`` requires a password-family parameter name
-      followed by ``=``, compared case-insensitively to match the pattern ,
-      and deliberately not ``://``: bare ``host/db?password=…`` and libpq
-      ``host=db … password=…`` text must stay masked, so the guard is on the
-      parameter names, not a scheme.
-
-    Skipping a substitution when its trigger substring is absent cannot
-    change the output (the pattern could not have matched), which collapses
-    the regex passes to substring scans for the common error-bearing log
-    field, the cost that matters at error-storm rates. The lowercased subject
-    is recomputed only after a pass that actually substituted, so the clean
-    path lowers once, as it always did.
+    Postgres DETAIL lines, URI userinfo, URI query password parameters, and
+    libpq conninfo passwords are handled in one GIL-detached Rust pass by
+    ``tors.scrub_log_text``; vendor secret-key families (AWS, GitHub, Slack,
+    Stripe, PEM blocks) by ``tors.scrub_secrets``; bearer/OAuth/JWT/presigned-URL
+    signatures by the narrow compiled regexes below.
     """
-    if _redaction_enabled and "DETAIL:" in text:
-        text = _PG_DETAIL_RE.sub("", text)
+    text = sanitize_surrogates(text)
+    if _redaction_enabled and "DETAIL:" in text and "\\n" in text:
         text = _PG_DETAIL_ESCAPED_RE.sub("", text)
-    lowered = text.lower()
     if any(trigger in text for trigger in _SECRET_HEAD_TRIGGERS):
-        # The tors secrets pre-pass: the token families TaskQ's own masks
-        # do not model (aws access keys, Slack/Stripe tokens, GitHub
-        # tokens, pem private-key blocks), one GIL-released Rust pass,
-        # gated on the heads prefilter - the same necessary-condition
-        # discipline every regex pass below runs - so a clean field pays
-        # a substring scan, not the pass. The heads check runs on the
-        # original text, not the lowered copy: the heads are
-        # case-sensitive grammar literals (akia, ghp_, -----begin), and a
-        # lowered check could never arm them. The output's correlation
-        # token (<head>~<12-hex-digest>) carries no secret material and
-        # contains no trigger the passes below can re-match, so the
-        # composition is order-safe. It cannot replace the chain, and
-        # does not: the measured differential
-        # (docs/design/tors-adoption-map.md) shows tors has no rule for
-        # the DSN userinfo/password, bearer-JWT, oauth-name, and
-        # PG-DETAIL shapes - those are why every pass below runs after
-        # it, unchanged.
         text = scrub_secrets(text)
+        if "github_pat_" in text:
+            text = _GITHUB_FINE_GRAINED_PAT_RE.sub("github_pat_***", text)
+    lowered = text.lower()
     if "bearer" in lowered or "token" in lowered or "basic" in lowered:
         text = _BEARER_TOKEN_RE.sub(r"\1***", text)
         text = _BEARER_SCHEME_RE.sub(_bare_scheme_repl, text)
@@ -631,31 +411,21 @@ def _scrub_text(text: str) -> str:
         lowered = text.lower()
     if "sig=" in lowered or "signature=" in lowered:
         text = _AWS_SIG_RE.sub(r"\1***", text)
-        lowered = text.lower()
-    if "://" in text:
-        text = _URI_CRED_RE.sub(r"\1:***@", text)
-        lowered = text.lower()
-    if any(trigger in lowered for trigger in _CRED_PARAM_TRIGGERS):
-        return _URI_PARAM_CRED_RE.sub(r"\1***", text)
-    return text
+    return scrub_log_text(
+        text,
+        rules=_TORS_LOG_RULES_WITH_DETAIL if _redaction_enabled else _TORS_LOG_RULES_CREDS_ONLY,
+    )
 
 
 def mask_credentials(text: str) -> str:
-    """The credential masks of :func:`_scrub_text`, for a plain string that
-    crosses a trust boundary outside the exception-rendering paths.
+    """Apply :func:`_scrub_text` to a plain string crossing a trust boundary.
 
-    Same chain, same unconditional application (the ``_redaction_enabled``
-    guard covers only the PG-DETAIL drop, which never applies here): the
-    ``Authorization:`` header frame for the ``bearer``/``token``/``basic``
-    scheme words, the bare scheme word (``Bearer <token>`` -- the raw
-    header VALUE, length floor 16 plus a digit requirement, see
-    :data:`_BEARER_SCHEME_RE`), OAuth-named token values, standalone JWT
-    shapes, presigned-URL signature parameters, URI userinfo,
-    password-family connection parameters, and the tors token families.
-    Clean text pays only the substring prefilters and returns unchanged -
-    so callers can compare before/after to DETECT credential material (the
-    audit subject's redact-and-log binding) without a second
-    detector to keep in sync with this chain.
+    Runs surrogate sanitization, vendor-secret scrubbing (``tors.scrub_secrets``),
+    bearer/OAuth/JWT/presigned-URL masks, and ``tors.scrub_log_text`` (URI
+    userinfo, extended URI query credentials, libpq conninfo passwords).
+    Note: lone UTF-16 surrogates are replaced with U+FFFD before crossing into
+    Rust, so callers checking ``masked != raw`` must treat that as "modified by
+    sanitization or credential masking".
     """
     return _scrub_text(text)
 

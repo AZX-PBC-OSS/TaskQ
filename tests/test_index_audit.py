@@ -96,13 +96,15 @@ _AUDIT_INDEXES = (
     "job_attempts_worker_id_idx",
 )
 
-# cancel_where's pending/scheduled driving statement, rebuilt exactly as
-# src/taskq/backend/_cancel_bulk.py assembles it (same builder, same
-# template, same aggregate tail including matched_count) so the pin
-# follows the production statement shape.
+# cancel_where's pending/scheduled driving statement: the window, the
+# restriction clause and the EPQ re-check exactly as
+# src/taskq/backend/_cancel_bulk.py assembles them (same builder shape, same
+# aggregate tail including matched_count), so the pin follows the production
+# statement's plan. The SET list is trimmed to the columns the plan depends
+# on; the arm's own event/cancel-origin columns are invisible to the planner.
 _CANCEL_PS_CTE_TEMPLATE = """
 WITH matching AS MATERIALIZED (
-    SELECT id, status
+    SELECT id
     FROM "{schema}".jobs
     WHERE {conditions}
       AND status IN ('pending', 'scheduled')
@@ -112,7 +114,7 @@ WITH matching AS MATERIALIZED (
 ),
 batch_ids AS MATERIALIZED (
     SELECT array_agg(id ORDER BY id) AS ids,
-           (array_agg(id ORDER BY id))[count(*)] AS last_id
+           (SELECT id FROM matching ORDER BY id DESC LIMIT 1) AS last_id
     FROM matching
 ),
 cancelled AS (
@@ -120,19 +122,14 @@ cancelled AS (
     SET status = 'cancelled', finished_at = clock_timestamp()
     WHERE j.id = ANY ((SELECT ids FROM batch_ids)::uuid[])
       AND j.status IN ('pending', 'scheduled')
-    RETURNING j.id
-),
-cancelled_prev AS (
-    SELECT c.id, m.status AS prev_status
-    FROM cancelled AS c
-    JOIN matching AS m ON m.id = c.id
+    RETURNING j.id, OLD.status AS prev_status
 )
 SELECT
     (SELECT count(*)::int FROM matching) AS matched_count,
     (SELECT last_id FROM batch_ids) AS last_id,
-    (SELECT count(*)::int FROM cancelled_prev) AS cancelled_directly,
-    (SELECT array_agg(id ORDER BY id) FROM cancelled_prev) AS cancelled_ids,
-    (SELECT array_agg(prev_status ORDER BY id) FROM cancelled_prev) AS cancelled_prev_statuses
+    (SELECT count(*)::int FROM cancelled) AS cancelled_directly,
+    (SELECT array_agg(id ORDER BY id) FROM cancelled) AS cancelled_ids,
+    (SELECT array_agg(prev_status ORDER BY id) FROM cancelled) AS cancelled_prev_statuses
 """
 
 
@@ -159,9 +156,10 @@ def _subplan_id_containing(plan: str, needle: str) -> str:
     ``EXPLAIN`` prints a subplan's header once and its nodes indented below;
     slicing each header to the next header is enough to associate a scan with
     the subplan that owns it, rather than trusting any ``hashed SubPlan``
-    printed elsewhere in the plan.
+    printed elsewhere in the plan. PostgreSQL 18 numbers subplans (``SubPlan
+    1``); 19 names them (``SubPlan expr_1``), so the id is any word.
     """
-    headers = list(re.finditer(r"(?m)^\s*SubPlan (\d+)\s*$", plan))
+    headers = list(re.finditer(r"(?m)^\s*SubPlan (\w+)\s*$", plan))
     for index, match in enumerate(headers):
         end = headers[index + 1].start() if index + 1 < len(headers) else len(plan)
         if needle in plan[match.start() : end]:
@@ -239,8 +237,8 @@ async def test_audit_migration_is_transactional_and_reapplies_cleanly(pg_dsn: st
         # deliberately uses plain CREATE INDEX inside the per-file
         # transaction (the no-transaction concurrently form deadlocks
         # with apply_pending_locked's advisory-lock serialization -
-        # see the migration header), and tests/test_migrations_unit.py
-        # pins that every bundled migration stays transactional.
+        # see the migration header); tests/test_migrations_unit.py pins
+        # this file's transactional status and the exact no-transaction allowlist.
         use_txn = await conn.fetchval(
             f'SELECT use_transaction FROM "{schema}".schema_migrations '
             "WHERE version = '01.00.06_01:pre'"
@@ -947,15 +945,14 @@ async def test_cancel_and_deregister_by_actor_is_index_served(
     audit_schema: Any, pg_dsn: str
 ) -> None:
     """cancel_where(actor=...) and deregister_actor's force-cancel drain
-    must be served by an actor-keyed partial index - pre-index the
-    planner whole-table-walked jobs' PK in id order (jobs_actor_pending_idx
-    cannot provide the CTE's ORDER BY id, so it lost the plan race at
-    realistic volume; jobs_actor_active_id_idx (actor, id) exists to win
-    that race outright). Which of the two actor indexes the planner
-    picks is a cost decision - (actor)+top-N-sort vs (actor,id) ordered
-    seek - and both are bounded actor-population scans, so this pin
-    asserts the actor-keyed seek and the absence of a whole-table walk
-    rather than a specific index name."""
+    must be served by the actor-keyed partial index - pre-index the
+    planner whole-table-walked jobs' PK in id order (the (actor)-only
+    jobs_actor_pending_idx could not provide the CTE's ORDER BY id, so it
+    lost the plan race at realistic volume; jobs_actor_active_id_idx
+    (actor, id) exists to win that race outright, and 01.00.44_02 dropped
+    the redundant (actor)-only key). The assertion names that one index:
+    an OR-tolerant pin would keep accepting a name that no longer exists.
+    """
     schema, _ = audit_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -963,8 +960,8 @@ async def test_cancel_and_deregister_by_actor_is_index_served(
             schema=schema, conditions="actor = $1", cursor_ph=2, limit_ph=3
         )
         plan = await _explain(conn, cancel_sql, "sync.inventory", UUID(int=0), 100)
-        assert "jobs_actor_active_id_idx" in plan or "jobs_actor_pending_idx" in plan, (
-            f"cancel(actor) matching CTE must seek an actor-keyed index:\n{plan}"
+        assert "jobs_actor_active_id_idx" in plan, (
+            f"cancel(actor) matching CTE must seek jobs_actor_active_id_idx:\n{plan}"
         )
         assert "Seq Scan on jobs" not in plan, f"whole-table scan regressed:\n{plan}"
 
@@ -978,8 +975,8 @@ async def test_cancel_and_deregister_by_actor_is_index_served(
             "sync.inventory",
             100,
         )
-        assert "jobs_actor_active_id_idx" in dereg_plan or "jobs_actor_pending_idx" in dereg_plan, (
-            f"deregister cancel CTE must seek an actor-keyed index:\n{dereg_plan}"
+        assert "jobs_actor_active_id_idx" in dereg_plan, (
+            f"deregister cancel CTE must seek jobs_actor_active_id_idx:\n{dereg_plan}"
         )
         assert "Seq Scan on jobs" not in dereg_plan, f"whole-table scan regressed:\n{dereg_plan}"
     finally:
@@ -1393,7 +1390,7 @@ async def test_archive_candidate_outbox_hold_is_a_hashed_subplan(
                     args += ("test_actor",)
                 plan = await _explain(conn, candidate_sql.format(schema=schema), *args)
                 subplan_id = _subplan_id_containing(plan, "Scan on wf_outbox")
-                assert re.search(rf"hashed SubPlan {subplan_id}\b", plan), (
+                assert re.search(rf"hashed SubPlan {re.escape(subplan_id)}\b", plan), (
                     "the undelivered-outbox guard became a correlated per-root "
                     f"probe instead of one hashed set (SubPlan {subplan_id}):\n{plan}"
                 )
@@ -2550,3 +2547,417 @@ async def test_dispatch_fence_root_subplan_is_never_executed_for_vanilla_rows(
         )
     finally:
         await conn.close()
+
+
+# ── The 01.00.44 PK-redundant drops: the seeks stay index seeks ──────────
+#
+# 01.00.44_10 / _11 drop four indexes whose key is a strict prefix of a
+# primary key. The safety claim is not "the index was unused" (nothing ever
+# referenced them by name) but "the PK serves the same seeks", so each
+# dropped index's production read is EXPLAINed on a seeded table here: an
+# index scan on the primary key, never a sequential scan and never a
+# post-scan filter that would walk the table per request.
+
+
+@pytest.fixture(scope="module")
+async def pk_redundant_schema(pg_dsn: str) -> Any:
+    """A migrated schema whose four formerly-indexed tables carry enough rows
+    that the planner would pick a sequential scan if the drop had left a read
+    unserved. ANALYZE runs so both candidate plans are priced on real
+    statistics."""
+    schema = f"pk_subset_{new_base62()}".lower()
+    assert _IDENT_RE.match(schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+
+        # reservation_slots: 200 buckets x 50 slots, every bucket's last slot
+        # free. The acquire's free-slot seek fixes the bucket and orders by
+        # slot_index.
+        await conn.execute(
+            f'INSERT INTO "{schema}".reservation_slots '
+            "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, "
+            "lease_expires_at, last_used_at) "
+            "SELECT 'bucket_' || b, g, gen_random_uuid(), gen_random_uuid(), "
+            "clock_timestamp() - interval '5 seconds', "
+            "clock_timestamp() + interval '1 hour', clock_timestamp() "
+            "FROM generate_series(0, 199) b, generate_series(0, 48) g"
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".reservation_slots (bucket_name, slot_index) '
+            "SELECT 'bucket_' || b, 49 FROM generate_series(0, 199) b"
+        )
+
+        # wf_signals: 2000 held holds; the reply-handle read addresses one by
+        # its primary key.
+        await conn.execute(
+            f'INSERT INTO "{schema}".wf_signals '
+            "(id, workflow_id, node_key, signal_name, hold_epoch, call_id, status) "
+            "SELECT gen_random_uuid(), gen_random_uuid(), 'node_' || g, 'ask', 1, "
+            "'call', 'held' FROM generate_series(1, 2000) g"
+        )
+
+        # job_attempts_archive: 2000 archived jobs, each with one attempt; the
+        # per-job attempt read fixes job_id and orders by attempt. The attempt
+        # rows hang off the archive's foreign key, so the archive row comes
+        # first.
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs_archive '
+            "(id, actor, queue, payload, max_attempts, retry_kind, status, "
+            "scheduled_at, finished_at, expire_at) "
+            "SELECT gen_random_uuid(), 'ops', 'default', '{}'::jsonb, 3, 'transient', "
+            "'succeeded', clock_timestamp() - interval '2 hours', "
+            "clock_timestamp() - interval '1 hour', clock_timestamp() + interval '1 day' "
+            "FROM generate_series(1, 2000)"
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".job_attempts_archive '
+            "(job_id, attempt, started_at, finished_at) "
+            "SELECT a.id, 1, clock_timestamp() - interval '2 hours', "
+            "clock_timestamp() - interval '1 hour' "
+            f'FROM "{schema}".jobs_archive a'
+        )
+
+        # rate_limit_window_entries: 100 buckets x 200 entries inside a live
+        # window; the sliding-window read fixes the bucket and a time bound.
+        await conn.execute(
+            f'INSERT INTO "{schema}".rate_limit_window_entries (bucket_name, ts, request_id) '
+            "SELECT 'window_' || b, clock_timestamp() - (g || ' milliseconds')::interval, "
+            "gen_random_uuid() FROM generate_series(0, 99) b, generate_series(0, 199) g"
+        )
+
+        # Ledger memoization reads: enough rows under the target flow/job that
+        # discarding the arbiter's COALESCE(map_index, -1) leg would be visible
+        # as a different scan, not hidden by an empty-table plan.
+        ledger_flow = new_uuid()
+        ledger_job = new_uuid()
+        decoy_flow = new_uuid()
+        decoy_job = new_uuid()
+        ledger_records = (
+            [
+                (new_uuid(), ledger_flow, ledger_job, "memo", None, attempt, 0, "succeeded")
+                for attempt in range(1, 2001)
+            ]
+            + [
+                (
+                    new_uuid(),
+                    ledger_flow,
+                    ledger_job,
+                    "scoped" if attempt % 2 else "legacy",
+                    None,
+                    attempt,
+                    0,
+                    "succeeded",
+                )
+                for attempt in range(1, 201)
+            ]
+            + [
+                (new_uuid(), decoy_flow, decoy_job, "other", None, attempt, 0, "succeeded")
+                for attempt in range(1, 20001)
+            ]
+        )
+        await conn.copy_records_to_table(
+            "wf_step_ledger",
+            schema_name=schema,
+            columns=[
+                "id",
+                "flow_id",
+                "job_id",
+                "step_key",
+                "map_index",
+                "attempt",
+                "claim_epoch",
+                "status",
+            ],
+            records=ledger_records,
+        )
+
+        for table in (
+            "reservation_slots",
+            "wf_signals",
+            "jobs_archive",
+            "job_attempts_archive",
+            "rate_limit_window_entries",
+            "wf_step_ledger",
+        ):
+            await conn.execute(f'ANALYZE "{schema}"."{table}"')
+
+        sample = {
+            "job_id": await conn.fetchval(
+                f'SELECT job_id FROM "{schema}".job_attempts_archive LIMIT 1'
+            ),
+            "hold_id": await conn.fetchval(f'SELECT id FROM "{schema}".wf_signals LIMIT 1'),
+            "ledger_flow": ledger_flow,
+            "ledger_job": ledger_job,
+        }
+        yield {"schema": schema, "sample": sample}
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
+async def _explain_json(
+    conn: asyncpg.Connection, sql: str, *params: object, analyze: bool = False
+) -> dict[str, Any]:
+    """Parse one statement's JSON plan, optionally executing it with buffer
+    accounting for the index-drop proofs' EXPLAIN (ANALYZE, BUFFERS) contract."""
+    options = "ANALYZE, BUFFERS, FORMAT JSON" if analyze else "FORMAT JSON"
+    rows = await conn.fetch(f"EXPLAIN ({options}) {sql}", *params)
+    document: Any = rows[0]["QUERY PLAN"]
+    parsed = json.loads(document) if isinstance(document, str) else document
+    return parsed[0]["Plan"]
+
+
+def _assert_seek_rides_index(plan: dict[str, Any], relation: str, index: str) -> None:
+    """The plan reads *relation* through *index* and never sequentially."""
+    flat = _plan_nodes(plan)
+    relation_nodes = [node for node in flat if node.get("Relation Name") == relation]
+    assert relation_nodes, f"{relation} is not in the plan at all"
+    sequential = [node for node in relation_nodes if node.get("Node Type") == "Seq Scan"]
+    assert not sequential, f"{relation} is read with a sequential scan: {sequential!r}"
+    # Index names are schema-unique, so a match anywhere in the plan is this
+    # relation's seek (a bitmap index scan node carries the index name but no
+    # relation name of its own).
+    assert any(node.get("Index Name") == index for node in flat), (
+        f"expected an index scan on {index} over {relation}: {flat!r}"
+    )
+
+
+async def test_reservation_acquire_free_slot_seek_rides_the_primary_key(
+    pk_redundant_schema: Any, pg_dsn: str
+) -> None:
+    """``reservation_slots_free_idx`` is gone: the acquire's free-slot seek is
+    served by the ``(bucket_name, slot_index)`` primary key, with the free
+    predicate applied to the fetched rows (a bounded bucket, never a table
+    walk)."""
+    from taskq.ratelimit.reservation import _ACQUIRE_SQL_TEMPLATE
+
+    schema = str(pk_redundant_schema["schema"])
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain_json(
+            conn,
+            _ACQUIRE_SQL_TEMPLATE.format(schema=schema),
+            "bucket_0",
+            new_uuid(),
+            new_uuid(),
+            60,
+            analyze=True,
+        )
+    finally:
+        await conn.close()
+    _assert_seek_rides_index(plan, "reservation_slots", "reservation_slots_pkey")
+
+
+async def test_signal_reply_handle_read_rides_the_primary_key(
+    pk_redundant_schema: Any, pg_dsn: str
+) -> None:
+    """``wf_signals_id_status_idx`` is gone: the reply-handle read (the
+    client's resolve, the admin's hold page) is a primary-key probe."""
+    from taskq.workflows.api._hitl import _GET_SQL
+    from taskq.workflows.api._hitl import _render as render_hitl_sql
+
+    schema = str(pk_redundant_schema["schema"])
+    hold_id = pk_redundant_schema["sample"]["hold_id"]
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain_json(conn, render_hitl_sql(_GET_SQL, schema), hold_id, analyze=True)
+    finally:
+        await conn.close()
+    _assert_seek_rides_index(plan, "wf_signals", "wf_signals_pkey")
+
+
+async def test_archived_attempts_read_rides_the_primary_key(
+    pk_redundant_schema: Any, pg_dsn: str
+) -> None:
+    """``job_attempts_archive_job_id_idx`` is gone: the client's
+    hot-then-archive attempt read is served by the ``(job_id, attempt)``
+    primary key, in attempt order with no sort."""
+    from taskq.backend._sql_templates import render as render_backend_sql
+
+    schema = str(pk_redundant_schema["schema"])
+    job_id = pk_redundant_schema["sample"]["job_id"]
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain_json(
+            conn, render_backend_sql(schema).get_archived_attempts, job_id, analyze=True
+        )
+    finally:
+        await conn.close()
+    _assert_seek_rides_index(plan, "job_attempts_archive", "job_attempts_archive_pkey")
+    assert "Sort" not in [node.get("Node Type") for node in _plan_nodes(plan)], (
+        f"the primary key already orders by attempt, so no sort is needed: {plan!r}"
+    )
+
+
+async def test_sliding_window_read_rides_the_primary_key(
+    pk_redundant_schema: Any, pg_dsn: str
+) -> None:
+    """``rate_limit_window_entries_lookup`` is gone: the sliding-window count
+    (the request-path peek) is served by the ``(bucket_name, ts,
+    request_id)`` primary key.
+
+    The statement is the PRODUCTION one, captured from the peek's own pool
+    connection rather than re-spelled here: `_peek_pg_log` builds its SQL at
+    call time, so a copy in the test could silently stop matching what ships.
+    """
+    from taskq.ratelimit._sliding_window_pg import _peek_pg_log
+    from taskq.ratelimit.sliding_window import SlidingWindow
+    from taskq.settings import WorkerSettings
+
+    schema = str(pk_redundant_schema["schema"])
+    captured: list[tuple[str, tuple[object, ...]]] = []
+    conn = await asyncpg.connect(pg_dsn)
+
+    class _RecordingConn:
+        async def fetchrow(self, sql: str, *args: object) -> Any:
+            captured.append((sql, args))
+            return await conn.fetchrow(sql, *args)
+
+        async def fetch(self, sql: str, *args: object) -> Any:
+            captured.append((sql, args))
+            return await conn.fetch(sql, *args)
+
+        async def execute(self, sql: str, *args: object) -> Any:
+            captured.append((sql, args))
+            return await conn.execute(sql, *args)
+
+    class _RecordingPool:
+        def acquire(self) -> Any:
+            pool_conn = _RecordingConn()
+
+            class _Ctx:
+                async def __aenter__(self) -> _RecordingConn:
+                    return pool_conn
+
+                async def __aexit__(self, *exc: object) -> None:
+                    return None
+
+            return _Ctx()
+
+    settings = WorkerSettings.load_from_dict(
+        {"pg_dsn": pg_dsn, "schema_name": schema},
+    )
+    window = SlidingWindow(
+        name="window_0",
+        limit=150,
+        window=timedelta(seconds=30),
+        backend="postgres",
+        style="log",
+    )
+    try:
+        await _peek_pg_log(window, _RecordingPool(), settings)  # type: ignore[arg-type]  # Why: the recording pool is a test double over a real connection; the production code only needs acquire()/fetchrow().
+        assert captured, "the peek issued no statement"
+        plans = [await _explain_json(conn, sql, *args, analyze=True) for sql, args in captured]
+    finally:
+        await conn.close()
+    for plan in plans:
+        _assert_seek_rides_index(
+            plan, "rate_limit_window_entries", "rate_limit_window_entries_pkey"
+        )
+
+
+async def test_ledger_memoized_reads_ride_the_map_aware_claim_arbiter(
+    pk_redundant_schema: Any, pg_dsn: str
+) -> None:
+    """Both memoized reads match the claim arbiter's COALESCE identity.
+
+    The OR-NULL spelling made the map predicate a post-scan filter. These are
+    the production rendered statements, executed with ANALYZE/BUFFERS over a
+    populated ledger; the arbiter must serve each read with the expression in
+    its Index Cond, not merely appear somewhere in a plan over another table.
+    """
+    from taskq.workflows._sql import WorkflowSql
+
+    schema = str(pk_redundant_schema["schema"])
+    flow_id = pk_redundant_schema["sample"]["ledger_flow"]
+    job_id = pk_redundant_schema["sample"]["ledger_job"]
+    wsql = WorkflowSql.build(schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plans = [
+            await _explain_json(conn, wsql.ledger_memoized, flow_id, "memo", None, analyze=True),
+            await _explain_json(
+                conn,
+                wsql.ledger_substep_memoized,
+                flow_id,
+                ["scoped", "legacy"],
+                job_id,
+                None,
+                None,
+                analyze=True,
+            ),
+        ]
+    finally:
+        await conn.close()
+
+    for plan in plans:
+        _assert_seek_rides_index(plan, "wf_step_ledger", "wf_step_ledger_claim_uniq")
+        scans = [
+            node
+            for node in _plan_nodes(plan)
+            if node.get("Index Name") == "wf_step_ledger_claim_uniq"
+        ]
+        assert any("COALESCE" in str(node.get("Index Cond", "")) for node in scans), (
+            f"the map identity fell out of the arbiter's Index Cond: {scans!r}"
+        )
+
+
+async def test_the_timer_sweep_bounds_its_scan_with_a_stable_instant(pg_dsn: str) -> None:
+    """The due-timer sweep's deadline is an INDEX COND on the timer's partial
+    index, not a post-scan Filter.
+
+    The sweep is due on a wall clock, so its comparison instant is the only
+    thing that decides whether ``wf_signals_timer_due_idx`` can bound the
+    scan: a VOLATILE ``clock_timestamp()`` bound cannot be a constant the
+    index is probed with (measured: the whole timer population is fetched and
+    filtered, and the LIMIT's rows come from that walk), while the statement's
+    own STABLE ``statement_timestamp()`` can. The write stamps keep
+    ``clock_timestamp()`` — they name the instant the row was resolved, not a
+    scan bound.
+    """
+    from taskq.workflows.api._hitl import _TIMER_FIRE_SQL
+    from taskq.workflows.api._hitl import _render as render_hitl_sql
+
+    schema = f"wf_timer_plan_{new_base62()}".lower()
+    assert _IDENT_RE.match(schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+        # 5000 due timer holds and 5000 human holds: enough that a whole-table
+        # walk would be the cheaper plan if the bound stopped being index-legal.
+        await conn.execute(
+            f'INSERT INTO "{schema}".wf_signals '  # Why: schema is this test's own identifier; nothing is interpolated from input.
+            "(id, workflow_id, node_key, signal_name, hold_epoch, call_id, status, expires_at) "
+            "SELECT gen_random_uuid(), gen_random_uuid(), 'node_' || g, '__timer__:t', 1, "
+            "'call', 'held', clock_timestamp() - (g || ' seconds')::interval "
+            "FROM generate_series(1, 5000) g"
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".wf_signals '  # Why: schema is this test's own identifier; nothing is interpolated from input.
+            "(id, workflow_id, node_key, signal_name, hold_epoch, call_id, status, expires_at) "
+            "SELECT gen_random_uuid(), gen_random_uuid(), 'human_' || g, 'ask', 1, "
+            "'call', 'held', clock_timestamp() + interval '1 hour' "
+            "FROM generate_series(1, 5000) g"
+        )
+        await conn.execute(f'ANALYZE "{schema}".wf_signals')
+        plan = await _explain_json(conn, render_hitl_sql(_TIMER_FIRE_SQL, schema), 100)
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+    timer_scans = [
+        node for node in _plan_nodes(plan) if node.get("Index Name") == "wf_signals_timer_due_idx"
+    ]
+    assert timer_scans, f"the timer sweep is not served by its partial index: {plan!r}"
+    # A comparison, not merely the index's IS NOT NULL leg: with a VOLATILE
+    # clock_timestamp() bound the deadline falls to the scan's Filter
+    # (measured: the index still bounds the partial predicate, but every due
+    # AND not-yet-due timer row is fetched before the LIMIT applies), while
+    # the STABLE statement_timestamp() bound joins it in the Index Cond.
+    assert any("expires_at <=" in str(node.get("Index Cond", "")) for node in timer_scans), (
+        "the deadline is a post-scan Filter, so the sweep fetches every timer "
+        f"row before applying its LIMIT: {timer_scans!r}"
+    )

@@ -7,7 +7,10 @@ release-gate with wrong worker_id.
 """
 
 import asyncio
-from datetime import timedelta
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 import asyncpg
@@ -16,8 +19,11 @@ import pytest
 from taskq._ids import new_base62, new_uuid
 from taskq.backend._sql import build_heartbeat_sql as _build_heartbeat_sql
 from taskq.backend.postgres import PostgresBackend
+from taskq.clock import FakeClock
+from taskq.exceptions import ReservationUnavailable
 from taskq.ratelimit.reservation import ConcurrencyReservation, sync_slots
 from taskq.settings import WorkerSettings
+from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.pg import create_running_job, create_worker
 
@@ -31,6 +37,23 @@ def _unique_name() -> str:
 
 
 type _Conn = asyncpg.Connection | asyncpg.pool.PoolConnectionProxy
+
+
+async def _another_backend_waits_on_a_lock(conn: _Conn) -> bool:
+    """Whether a backend in THIS database is parked on a lock right now.
+
+    The server-side fact a race harness waits for, never a sleep. Scoped to
+    ``current_database()``: the shared test cluster hosts every module's own
+    database, and another module's parked statement is not this test's
+    contention (tests/test_suite_hygiene.py's rule for every
+    ``pg_stat_activity`` read).
+    """
+    waiting = await conn.fetchval(
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE datname = current_database() "
+        "AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'"
+    )
+    return bool(waiting)
 
 
 # ── Full acquire/release lifecycle ────────────────────────────────
@@ -502,6 +525,394 @@ async def test_sync_slots_skips_live_held_but_deletes_expired_pg(
     assert [r["slot_index"] for r in rows] == [0, 1, 3]
 
 
+# ── sync_slots() parity with the in-memory twin ────────────────────
+
+
+async def test_sync_slots_matches_the_in_memory_twin(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """PG and the in-memory table reconcile the same shapes into the same
+    ``SyncResult``, step by step: shrink through a live-held excess row
+    (skipped) beside an expired one (deleted), grow back into the gap, then
+    past the original cap.
+
+    Both sides are built through the same public API - five acquires, every
+    lease expired, three re-acquired - so this compares the two
+    implementations rather than two hand-built fixtures.
+    """
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    clock = FakeClock(datetime(2026, 1, 1, tzinfo=UTC))
+
+    pg_res = ConcurrencyReservation(name=bucket, slots=5, lease=_LEASE, schema=schema)
+    mem_res = ConcurrencyReservation(name=bucket, slots=5, lease=_LEASE, schema=schema, clock=clock)
+    await pg_res.ensure_slots(module_pg_pool)
+    for _ in range(5):
+        worker = new_uuid()
+        await pg_res.acquire(new_uuid(), worker, module_pg_pool)
+        await mem_res.acquire(new_uuid(), worker)
+
+    # Every lease lapses, then three are re-acquired: slots 0-2 live-held,
+    # 3 and 4 abandoned (an acquirable, deletable lease).
+    clock.advance(_LEASE + timedelta(seconds=1))
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{schema}".reservation_slots '
+            "SET lease_expires_at = now() - interval '1 second' "
+            "WHERE bucket_name = $1",
+            bucket,
+        )
+    for _ in range(3):
+        worker = new_uuid()
+        await pg_res.acquire(new_uuid(), worker, module_pg_pool)
+        await mem_res.acquire(new_uuid(), worker)
+
+    results = []
+    for desired in (4, 2, 5, 6):
+        resized = ConcurrencyReservation(name=bucket, slots=desired, lease=_LEASE, schema=schema)
+        pg_result = await sync_slots([resized], module_pg_pool, schema=schema)
+        mem_result = mem_res.table.sync_slots(bucket, desired, keyed=False)
+        assert pg_result == mem_result, f"cap {desired}: PG and the in-memory twin disagree"
+        results.append(pg_result)
+
+    # The parity above is only worth something if the shared rule is right:
+    # the shrink keeps the live holder's row and drops the abandoned one.
+    assert [i for _, i in results[1].deleted] == [3]
+    assert [i for _, i in results[1].skipped_held] == [2]
+    assert [i for _, i in results[2].inserted] == [3, 4]
+    assert [i for _, i in results[3].inserted] == [5]
+
+    # ... and both backends agree on the state the last sync left behind.
+    pg_peek = await pg_res.peek(pool=module_pg_pool)
+    mem_peek = await mem_res.peek()
+    assert (pg_peek["free_count"], pg_peek["held_count"]) == (
+        mem_peek["free_count"],
+        mem_peek["held_count"],
+    )
+
+
+# ── sync_slots() racing a real acquire ────────────────────
+
+
+async def test_a_slot_acquired_under_the_sync_delete_survives_and_is_reported(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A shrink that classifies a free excess row while a concurrent acquire
+    is taking it must not lose that lease.
+
+    The acquire's uncommitted row is locked before the sync runs, so the
+    shrink's DELETE parks on it and re-evaluates its predicate once the
+    acquire commits (EPQ): the row the delete classified as free is held by
+    the time the lock is granted, so it survives with its new holder, and
+    the caller is told ``skipped_held`` rather than being handed a deletion
+    that never happened. The cap still takes effect as holders drain: once
+    the holder releases, the next shrink drops the row.
+    """
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+
+    res_full = ConcurrencyReservation(name=bucket, slots=4, lease=_LEASE, schema=schema)
+    await res_full.ensure_slots(module_pg_pool)
+    res_reduced = ConcurrencyReservation(name=bucket, slots=2, lease=_LEASE, schema=schema)
+
+    winner_job = new_uuid()
+    winner_worker = new_uuid()
+    # The acquire in flight rides its own session (the double of the peer
+    # whose acquire the shrink races), so it can hold the row lock and be
+    # polled while the sync runs on the module's pool.
+    peer = await asyncpg.connect(module_pg_schema.pg_dsn)
+    sync_task: asyncio.Task[object] | None = None
+    try:
+        tx = peer.transaction()
+        await tx.start()
+        await peer.execute(
+            f'SELECT slot_index FROM "{schema}".reservation_slots '
+            "WHERE bucket_name = $1 AND slot_index = 3 FOR UPDATE",
+            bucket,
+        )
+        await peer.execute(
+            f'UPDATE "{schema}".reservation_slots '
+            "SET job_id = $2, held_by_worker_id = $3, acquired_at = clock_timestamp(), "
+            "lease_expires_at = clock_timestamp() + $4 * INTERVAL '1 second' "
+            "WHERE bucket_name = $1 AND slot_index = 3",
+            bucket,
+            winner_job,
+            winner_worker,
+            _LEASE.total_seconds(),
+        )
+        sync_task = asyncio.create_task(sync_slots([res_reduced], module_pg_pool, schema=schema))
+        await wait_for_condition(
+            lambda: _another_backend_waits_on_a_lock(peer),
+            description=(
+                "the shrink's DELETE to park on the acquire's row lock "
+                "(the row-lock wait a real acquire/sync race produces)"
+            ),
+            timeout=10.0,
+        )
+        # Commit under the parked statement: the delete re-checks its
+        # predicate against the row the acquire just took.
+        await tx.commit()
+        result = await asyncio.wait_for(sync_task, timeout=10.0)
+    finally:
+        if sync_task is not None and not sync_task.done():
+            sync_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await sync_task
+        await peer.close()
+
+    assert [i for _, i in result.deleted] == [2], (
+        "the free excess row the delete did reach must still be deleted"
+    )
+    assert [i for _, i in result.skipped_held] == [3], (
+        "the row the acquire won under the delete must be reported skipped-held, "
+        f"not dropped from the report; got {result.skipped_held}"
+    )
+
+    async with module_pg_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"SELECT job_id, held_by_worker_id, lease_expires_at > now() AS live "
+            f'FROM "{schema}".reservation_slots '
+            "WHERE bucket_name = $1 AND slot_index = 3",
+            bucket,
+        )
+    assert row is not None, "the shrink deleted a slot a concurrent acquire was holding"
+    assert row["job_id"] == winner_job
+    assert row["held_by_worker_id"] == winner_worker
+    assert row["live"] is True
+
+    # The holder's lease is the only thing keeping the row: once released,
+    # the same shrink drops it.
+    await res_reduced.release(3, winner_worker, module_pg_pool)
+    drained = await sync_slots([res_reduced], module_pg_pool, schema=schema)
+    assert [i for _, i in drained.deleted] == [3]
+    assert drained.skipped_held == []
+
+
+async def test_a_lease_renewed_under_the_sync_delete_survives_and_is_reported(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A heartbeat may revive an expired excess lease while shrink waits.
+
+    The sync snapshot sees the expired row, but the heartbeat's uncommitted
+    renewal holds its row lock. Once that renewal commits under the parked
+    DELETE, EPQ must re-check the new expiry: deleting the row would silently
+    lose a lease that is live again, while omitting it from ``skipped_held``
+    would hide the row still holding the shrunken cap open.
+    """
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+
+    res_full = ConcurrencyReservation(name=bucket, slots=4, lease=_LEASE, schema=schema)
+    await res_full.ensure_slots(module_pg_pool)
+    res_reduced = ConcurrencyReservation(name=bucket, slots=2, lease=_LEASE, schema=schema)
+
+    lower_leases = []
+    for _ in range(3):
+        worker = new_uuid()
+        lease = await res_full.acquire(new_uuid(), worker, module_pg_pool)
+        lower_leases.append((lease, worker))
+    renewed_job = new_uuid()
+    renewed_worker = new_uuid()
+    async with module_pg_pool.acquire() as conn:
+        await create_worker(conn, schema, renewed_worker)
+        await create_running_job(conn, schema, renewed_worker, job_id=renewed_job)
+    renewed_slot = await res_full.acquire(renewed_job, renewed_worker, module_pg_pool)
+    assert renewed_slot == 3
+    for lease, worker in lower_leases:
+        await res_full.release(lease, worker, module_pg_pool)
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{schema}".reservation_slots '
+            "SET lease_expires_at = clock_timestamp() - interval '1 second' "
+            "WHERE bucket_name = $1 AND slot_index = 3",
+            bucket,
+        )
+
+    _, _, renew_reservations_sql = _build_heartbeat_sql(schema)
+    peer = await asyncpg.connect(module_pg_schema.pg_dsn)
+    sync_task: asyncio.Task[object] | None = None
+    try:
+        tx = peer.transaction()
+        await tx.start()
+        await peer.execute(
+            renew_reservations_sql,
+            renewed_worker,
+            _LEASE,
+            [],
+        )
+        sync_task = asyncio.create_task(sync_slots([res_reduced], module_pg_pool, schema=schema))
+        await wait_for_condition(
+            lambda: _another_backend_waits_on_a_lock(peer),
+            description="the shrink's DELETE to park on the heartbeat's row lock",
+            timeout=10.0,
+        )
+        await tx.commit()
+        result = await asyncio.wait_for(sync_task, timeout=10.0)
+    finally:
+        if sync_task is not None and not sync_task.done():
+            sync_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await sync_task
+        await peer.close()
+
+    assert [i for _, i in result.deleted] == [2]
+    assert [i for _, i in result.skipped_held] == [3]
+    async with module_pg_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT job_id, lease_expires_at > clock_timestamp() AS live "
+            f'FROM "{schema}".reservation_slots '
+            "WHERE bucket_name = $1 AND slot_index = 3",
+            bucket,
+        )
+    assert row is not None, "the shrink deleted a lease the heartbeat had renewed"
+    assert row["job_id"] == renewed_job
+    assert row["live"] is True
+
+
+async def test_an_expired_slot_reclaimed_under_the_sync_delete_is_deleted_once(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A reclaim committing under the shrink leaves a free row to delete.
+
+    Both writers identify the same expired excess row. The reclaim clears it
+    while holding its lock; the shrink's parked DELETE must then re-check the
+    cleared row, delete it, and report exactly one deletion rather than a
+    phantom held slot or a duplicate outcome.
+    """
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+
+    res_full = ConcurrencyReservation(name=bucket, slots=4, lease=_LEASE, schema=schema)
+    await res_full.ensure_slots(module_pg_pool)
+    res_reduced = ConcurrencyReservation(name=bucket, slots=2, lease=_LEASE, schema=schema)
+
+    lower_leases = []
+    for _ in range(3):
+        worker = new_uuid()
+        lease = await res_full.acquire(new_uuid(), worker, module_pg_pool)
+        lower_leases.append((lease, worker))
+    expired_job = new_uuid()
+    expired_slot = await res_full.acquire(expired_job, new_uuid(), module_pg_pool)
+    assert expired_slot == 3
+    for lease, worker in lower_leases:
+        await res_full.release(lease, worker, module_pg_pool)
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{schema}".reservation_slots '
+            "SET lease_expires_at = clock_timestamp() - interval '1 second' "
+            "WHERE bucket_name = $1 AND slot_index = 3",
+            bucket,
+        )
+
+    peer = await asyncpg.connect(module_pg_schema.pg_dsn)
+    sync_task: asyncio.Task[object] | None = None
+    try:
+        tx = peer.transaction()
+        await tx.start()
+        reclaimed = await PostgresBackend.sweep_leaked_reservation_slots(peer, schema=schema)
+        assert reclaimed >= 1
+        reclaimed_row = await peer.fetchrow(
+            f'SELECT job_id FROM "{schema}".reservation_slots '
+            "WHERE bucket_name = $1 AND slot_index = 3",
+            bucket,
+        )
+        assert reclaimed_row is not None and reclaimed_row["job_id"] is None, (
+            "test premise: the sweep must clear this bucket's expired row before the shrink races it"
+        )
+        sync_task = asyncio.create_task(sync_slots([res_reduced], module_pg_pool, schema=schema))
+        await wait_for_condition(
+            lambda: _another_backend_waits_on_a_lock(peer),
+            description="the shrink's DELETE to park on the reclaim's row lock",
+            timeout=10.0,
+        )
+        await tx.commit()
+        result = await asyncio.wait_for(sync_task, timeout=10.0)
+    finally:
+        if sync_task is not None and not sync_task.done():
+            sync_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await sync_task
+        await peer.close()
+
+    assert [i for _, i in result.deleted] == [2, 3]
+    assert result.skipped_held == []
+    async with module_pg_pool.acquire() as conn:
+        indices = await conn.fetchval(
+            f'SELECT array_agg(slot_index ORDER BY slot_index) FROM "{schema}".reservation_slots '
+            "WHERE bucket_name = $1",
+            bucket,
+        )
+    assert list(indices) == [0, 1]
+
+
+async def test_sync_slots_under_acquire_release_churn_keeps_every_live_lease(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A shrink/grow loop beside two acquirer/releaser loops: every lease an
+    acquirer holds stays its own row with a live lease for as long as it
+    holds it (a deleted live lease is exactly what over-admission looks
+    like), and the table settles to the last synced cap once churn stops.
+    """
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+
+    res_full = ConcurrencyReservation(name=bucket, slots=4, lease=_LEASE, schema=schema)
+    await res_full.ensure_slots(module_pg_pool)
+    lost: list[str] = []
+    acquired = 0
+
+    async def sync_caps() -> None:
+        for cap in (2, 4, 3, 4, 2, 4):
+            resized = ConcurrencyReservation(name=bucket, slots=cap, lease=_LEASE, schema=schema)
+            await sync_slots([resized], module_pg_pool, schema=schema)
+            await asyncio.sleep(0)
+
+    async def churn(rounds: int) -> None:
+        nonlocal acquired
+        for _ in range(rounds):
+            job_id, worker_id = new_uuid(), new_uuid()
+            try:
+                lease = await res_full.acquire(job_id, worker_id, module_pg_pool)
+            except ReservationUnavailable:
+                await asyncio.sleep(0)
+                continue
+            acquired += 1
+            async with module_pg_pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    f"SELECT job_id, lease_expires_at > now() AS live "
+                    f'FROM "{schema}".reservation_slots '
+                    "WHERE bucket_name = $1 AND slot_index = $2",
+                    bucket,
+                    int(lease),
+                )
+            if row is None or row["job_id"] != job_id or row["live"] is not True:
+                lost.append(f"slot {int(lease)}")
+            await res_full.release(lease, worker_id, module_pg_pool)
+
+    await asyncio.gather(sync_caps(), churn(25), churn(25))
+
+    assert acquired > 0, (
+        "no acquirer ever won a slot, so the lease-safety assertion below proved "
+        "nothing: every round was denied instead of racing the shrink"
+    )
+    assert lost == [], f"a shrink dropped live leases: {lost}"
+    async with module_pg_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"SELECT count(*) AS rows, "
+            "count(*) FILTER (WHERE job_id IS NOT NULL) AS held "
+            f'FROM "{schema}".reservation_slots WHERE bucket_name = $1',
+            bucket,
+        )
+    assert row is not None
+    assert row["rows"] == 4, "the last sync's cap must be honoured once churn stops"
+    assert row["held"] == 0, "every lease was released before this assertion"
+
+
 # ── Release with wrong worker_id ───────────────────────────────────
 
 
@@ -587,3 +998,189 @@ async def test_peek_never_touched_bucket_falls_back_to_defaults(
     )
     result = await res.peek(pool=module_pg_pool)
     assert result == {"free_count": 0, "total_slots": 0, "held_count": 0}
+
+
+# ── sync_slots() checkout budget ───────────────────────────────────
+
+
+class _StatementCountingConn:
+    """A real connection behind a statement counter (the round-trip-budget claim)."""
+
+    def __init__(self, conn: asyncpg.Connection) -> None:
+        self._conn = conn
+        self.statements = 0
+
+    def _count(self) -> None:
+        self.statements += 1
+
+    async def fetch(self, sql: str, *args: object) -> list[asyncpg.Record]:
+        self._count()
+        return await self._conn.fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: object) -> Any:
+        self._count()
+        return await self._conn.fetchrow(sql, *args)
+
+    async def fetchval(self, sql: str, *args: object) -> Any:
+        self._count()
+        return await self._conn.fetchval(sql, *args)
+
+    async def execute(self, sql: str, *args: object) -> str:
+        self._count()
+        return await self._conn.execute(sql, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+class _CheckoutCountingPool:
+    """A real pool behind an acquire and a per-checkout statement counter."""
+
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+        self.acquires = 0
+        self.statements = 0
+
+    def acquire(self, timeout: float | None = None) -> object:
+        self.acquires += 1
+        source = self._pool.acquire() if timeout is None else self._pool.acquire(timeout=timeout)
+        return self._counted(source)
+
+    @asynccontextmanager
+    async def _counted(self, source: Any) -> AsyncGenerator[_StatementCountingConn]:
+        async with source as conn:
+            proxy = _StatementCountingConn(conn)
+            try:
+                yield proxy
+            finally:
+                self.statements += proxy.statements
+
+
+async def test_sync_slots_reconciles_a_whole_pass_on_one_checkout(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """One checkout serves every bucket in the pass.
+
+    A per-reservation ``async with pool.acquire()`` paid the pool's
+    release/reset round trip once per bucket on a cold startup path. Each
+    statement is its own implicit transaction, so the connection can be held
+    across the loop for free - and the reconcile's reports must not change.
+    """
+    schema = module_pg_schema.schema_name
+    reservations = [
+        ConcurrencyReservation(name=_unique_name(), slots=2, lease=_LEASE, schema=schema),
+        ConcurrencyReservation(name=_unique_name(), slots=3, lease=_LEASE, schema=schema),
+        ConcurrencyReservation(name=_unique_name(), slots=1, lease=_LEASE, schema=schema),
+    ]
+    counting = _CheckoutCountingPool(module_pg_pool)
+
+    result = await sync_slots(reservations, counting, schema=schema)  # type: ignore[arg-type]  # Why: the counter forwards acquire to the real pool.
+
+    assert counting.acquires == 1, f"one pass must cost one checkout, got {counting.acquires}"
+    assert counting.statements == len(reservations), (
+        "one reconcile per reservation, never a probe or a re-read on top of it: "
+        f"{counting.statements} statements for {len(reservations)} reservations"
+    )
+    assert sorted((name, i) for name, i in result.inserted) == sorted(
+        (res.name, i) for res in reservations for i in range(res.slots)
+    )
+    assert result.deleted == []
+    assert result.skipped_held == []
+
+
+async def test_sync_slots_empty_pass_does_not_check_out_a_connection(
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A worker with no reservations has no reconciliation work or DB dependency.
+
+    Bootstrap calls ``sync_slots`` unconditionally with its own reservation
+    list, which is commonly empty. Hoisting the checkout must preserve the
+    old zero-work behaviour rather than adding an acquire and a spurious
+    degraded-startup warning when PostgreSQL is unavailable.
+    """
+    counting = _CheckoutCountingPool(module_pg_pool)
+
+    result = await sync_slots([], counting)  # type: ignore[arg-type]  # Why: the counter forwards acquire to the real pool.
+
+    assert (result.inserted, result.deleted, result.skipped_held) == ([], [], [])
+    assert counting.acquires == 0
+
+
+# ── ensure_slots() static-boot churn ───────────────────────────────
+
+
+async def test_a_static_boot_ensure_leaves_the_rows_untouched(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A static ``ensure_slots`` over static rows writes nothing.
+
+    Every worker boot ensures its statically declared buckets, and the conflict
+    arm's old unconditional ``DO UPDATE`` churned a dead tuple per row per boot
+    on a fillfactor=70 table for a value that cannot change. The row's ``xmin``
+    is the server's own record of whether it was rewritten.
+    """
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    res = ConcurrencyReservation(name=bucket, slots=3, lease=_LEASE, schema=schema)
+    await res.ensure_slots(module_pg_pool)
+
+    async with module_pg_pool.acquire() as conn:
+        before = await conn.fetch(
+            f'SELECT slot_index, xmin::text AS xmin FROM "{schema}".reservation_slots '
+            "WHERE bucket_name = $1 ORDER BY slot_index",
+            bucket,
+        )
+    await res.ensure_slots(module_pg_pool)
+    async with module_pg_pool.acquire() as conn:
+        after = await conn.fetch(
+            f'SELECT slot_index, xmin::text AS xmin FROM "{schema}".reservation_slots '
+            "WHERE bucket_name = $1 ORDER BY slot_index",
+            bucket,
+        )
+
+    assert [r["xmin"] for r in after] == [r["xmin"] for r in before], (
+        "a static re-ensure rewrote rows it could not change"
+    )
+
+
+async def test_a_keyed_ensure_still_stamps_static_rows(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A keyed materialisation over static rows must still refresh their
+    staleness: that ``last_used_at`` stamp is what keeps the fleet sweep from
+    reaping a bucket a keyed registry now serves."""
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    static = ConcurrencyReservation(name=bucket, slots=2, lease=_LEASE, schema=schema)
+    await static.ensure_slots(module_pg_pool)
+
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f"UPDATE \"{schema}\".reservation_slots SET last_used_at = now() - interval '1 day' "
+            "WHERE bucket_name = $1",
+            bucket,
+        )
+        stale = await conn.fetchval(
+            f'SELECT max(last_used_at) FROM "{schema}".reservation_slots WHERE bucket_name = $1',
+            bucket,
+        )
+
+    keyed = ConcurrencyReservation(name=bucket, slots=2, lease=_LEASE, schema=schema, keyed=True)
+    await keyed.ensure_slots(module_pg_pool)
+
+    async with module_pg_pool.acquire() as conn:
+        refreshed = await conn.fetchval(
+            f'SELECT max(last_used_at) FROM "{schema}".reservation_slots WHERE bucket_name = $1',
+            bucket,
+        )
+        marks = await conn.fetch(
+            f'SELECT keyed FROM "{schema}".reservation_slots WHERE bucket_name = $1',
+            bucket,
+        )
+    assert refreshed > stale, "the keyed ensure did not refresh the bucket's staleness stamp"
+    assert [r["keyed"] for r in marks] == [False, False], (
+        "a keyed re-materialisation over static rows must not flip their mark"
+    )

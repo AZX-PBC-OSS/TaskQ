@@ -51,7 +51,11 @@ import pytest
 import pytest_asyncio
 
 from taskq._ids import new_uuid
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.worker._watchdog import EXIT_WATCHDOG
 from tests.conftest import free_host_port
 
@@ -109,16 +113,17 @@ def chaos_pg(e2e_network: Network) -> Iterator[ChaosPg]:
     from testcontainers.community.postgres import PostgresContainer
 
     alias = f"pg-sdw-{new_uuid().hex[:8]}"
-    container = PostgresContainer(
-        image=_PG_IMAGE,
-        username=_PG_USER,
-        password=_PG_PASSWORD,
-        dbname=_PG_DB,
-        command="-c max_connections=1000",
+    container = with_ephemeral_data(
+        PostgresContainer(
+            image=_PG_IMAGE,
+            username=_PG_USER,
+            password=_PG_PASSWORD,
+            dbname=_PG_DB,
+            command="-c max_connections=1000",
+        )
+        # Ownership labels: sweepable under disabled Ryuk (see e2e_network's sweep).
+        .with_kwargs(labels=creator_labels())
     )
-    container.with_kwargs(
-        labels=creator_labels()
-    )  # Ownership labels: sweepable under disabled Ryuk (see e2e_network's sweep).
     container.with_network(e2e_network).with_network_aliases(alias)
     container.with_bind_ports(5432, free_host_port())
     with container:

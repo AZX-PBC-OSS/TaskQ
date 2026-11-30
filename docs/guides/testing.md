@@ -6,7 +6,7 @@ Unit tests run against `InMemoryBackend` with a `FakeClock`: no Postgres,
 no Redis, no sleeping. Integration tests use `testcontainers` to spin up real
 Postgres and Dragonfly (Redis-compatible) containers. The Postgres image
 defaults to `postgres:18-alpine` and is overridable per run via
-`TASKQ_TEST_PG_IMAGE` — the seam CI's supported-version matrix (PG 15–18,
+`TASKQ_TEST_PG_IMAGE` — the seam CI's supported-version matrix (PG 18–19,
 see the README's support statement) uses to point the whole suite at another
 major.
 
@@ -518,7 +518,7 @@ additional fixtures: they are repo-private, not published:
 
 | Fixture | Scope | Yields | Notes |
 |---|---|---|---|
-| `pg_container` | session | `PostgresContainer` | Postgres 18 Alpine by default (`TASKQ_TEST_PG_IMAGE` overrides, e.g. the CI matrix's 15/16/17 legs), `max_connections=1000`. |
+| `pg_container` | session | `PostgresContainer` | Postgres 18 Alpine by default (`TASKQ_TEST_PG_IMAGE` overrides, e.g. the CI matrix's 18/19 legs), `max_connections=1000`. |
 | `pg_dsn` | module | `str` | Per-module database on the shared container (worker-qualified hashed name), dropped on module teardown. |
 | `settings` | function | `TaskQSettings` | Per-test env via `monkeypatch`, then `TaskQSettings.load()`. |
 | `pg_conn` | function | `asyncpg.Connection` | Drops schema before each test. Prefer `clean_pg_conn`. |

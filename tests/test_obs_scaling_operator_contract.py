@@ -56,7 +56,11 @@ import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
 from taskq._ids import new_uuid
 from taskq.migrate import apply_pending
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.testing.otel import collect_metrics
 from taskq.worker._leader_shared import (  # pyright: ignore[reportPrivateUsage]  # Why: the tests pin the sampler's private SQL templates — restating the SQL would let the pin drift from the thing it guards.
     _QUERY_QUEUE_DEPTH_SQL_TEMPLATE,
@@ -340,9 +344,11 @@ def plain_dsn() -> Iterator[str]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq"
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq"
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
 
 

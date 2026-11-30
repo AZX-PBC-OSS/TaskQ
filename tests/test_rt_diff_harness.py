@@ -1216,7 +1216,10 @@ async def _pg_side(pg_dsn: str, *, schema: str, actors: Sequence[str]) -> DiffSi
 async def _close_pg_side(side: DiffSide) -> None:
     pg = side.backend
     assert isinstance(pg, PostgresBackend)
-    pool = pg._worker_pool  # pyright: ignore[reportPrivateUsage]  # Why: harness-owned teardown of the pool it built.
+    # Why the deps' pool: the backend's accessors hand out its guarded view of
+    # the pool (PostgresBackend._guarded), and this harness built that pool, so
+    # it closes the real one rather than the view.
+    pool = pg._deps.worker_pool  # pyright: ignore[reportPrivateUsage]  # Why: harness-owned teardown of the pool it built.
     assert isinstance(pool, asyncpg.Pool)
     await pool.close()
     await side.teardown_pg_schema()

@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 from datetime import timedelta
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import UUID
 
@@ -36,6 +36,7 @@ from taskq.worker.shutdown import (  # pyright: ignore[reportPrivateUsage]  # Wh
     orchestrate_shutdown,
 )
 from tests._ns_patch import module_ns_proxy
+from tests._pg_capability_stub import pg_capability_checkout
 
 # ── Helpers ─────────────────────────────────────────────────────────────
 
@@ -1714,6 +1715,11 @@ class _InstantPool:
     def __init__(self) -> None:
         self.close_calls = 0
         self.terminated = False
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub).
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         self.close_calls += 1

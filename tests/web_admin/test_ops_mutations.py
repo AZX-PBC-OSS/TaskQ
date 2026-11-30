@@ -708,6 +708,118 @@ def test_reservations_page_excludes_foreign_schema_reservations(
     assert synced == [["local-res"]]
 
 
+def test_the_rate_limit_store_settings_view_is_built_once_per_schema() -> None:
+    """One settings object per schema, for the process, not one per request.
+
+    The rate-limit store delegates read exactly one setting off the object they
+    are handed (``schema_name``), so the per-request
+    ``WorkerSettings.load_from_dict`` the routes used to run bought model
+    validation for a single string on every rate-limit view or reset. Identity
+    is the contract: two views of one schema share
+    the object, and a second schema gets its own (the delegates build Redis
+    keys from ``schema_name``, so it must follow the router's schema rather
+    than the process's env-loaded one).
+    """
+    from taskq.web.admin.ops import _rl_settings_for_schema
+
+    _rl_settings_for_schema.cache_clear()  # pyright: ignore[reportPrivateUsage]  # Why: the process-wide cache is the unit under test; it must start cold.
+
+    first = _rl_settings_for_schema("taskq")
+    second = _rl_settings_for_schema("taskq")
+    other = _rl_settings_for_schema("tenant_b")
+
+    assert first is second, "a second page view rebuilt the store settings"
+    assert other is not first
+    assert (first.schema_name, other.schema_name) == ("taskq", "tenant_b")
+
+
+def test_rate_limits_route_reuses_the_cached_settings_across_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The route, not just the cache helper, avoids per-request model loads.
+
+    A helper-only identity test would stay green if the HTTP handler went
+    back to constructing ``WorkerSettings`` on every request. Drive the real
+    route twice and observe the settings object crossing its store boundary:
+    both calls must carry the same per-schema instance.
+    """
+    from taskq.web.admin.ops import _rl_settings_for_schema
+
+    _rl_settings_for_schema.cache_clear()  # pyright: ignore[reportPrivateUsage]  # Why: isolate the process-wide cache under test.
+    seen: list[object] = []
+
+    async def _peek_all(
+        *,
+        redis_client: object,
+        pg_pool: object,
+        clock: object,
+        settings: object,
+        timeout: object,  # noqa: ASYNC109  # Why: mirrors the registry boundary the route calls.
+    ) -> dict[str, object]:
+        seen.append(settings)
+        return {}
+
+    monkeypatch.setattr(rl_registry, "peek_all", _peek_all)
+    monkeypatch.setattr(rl_registry, "_rate_limits", {})
+    conn = _ScriptedConnection(fetch_results=[[], []])
+    client = _make_app(_ScriptedPool(conn))
+    try:
+        first = client.get("/rate-limits")
+        second = client.get("/rate-limits")
+
+        assert first.status_code == 200  # pyright: ignore[reportUnknownMemberType]
+        assert second.status_code == 200  # pyright: ignore[reportUnknownMemberType]
+        assert len(seen) == 2
+        assert seen[0] is seen[1], "the route rebuilt its settings for the second request"
+        assert seen[0].schema_name == "taskq"  # type: ignore[attr-defined]  # Why: the route's settings boundary is the object under test.
+    finally:
+        _rl_settings_for_schema.cache_clear()  # pyright: ignore[reportPrivateUsage]  # Why: do not leak the process-wide cache into sibling tests.
+
+
+def test_reservations_page_never_re_ensures_a_keyed_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Viewing the page must not resurrect a keyed bucket's reclaimed slots.
+
+    Keyed reservation rows belong to the keyed lifecycle: the fleet sweep
+    deletes them once the owning process goes idle, and the acquire path
+    re-materialises them on next use. A page view that passed a keyed
+    reservation into ``sync_slots`` would re-INSERT rows the sweep had just
+    reclaimed - a read-only page performing the exact write it exists to
+    show - so keyed primitives are display-only here. Static reservations
+    still sync (the twin below), which is what keeps this a filter rather
+    than a blanket skip.
+    """
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    keyed = ConcurrencyReservation(
+        "tenant-42:api", slots=4, lease=timedelta(seconds=30), keyed=True
+    )
+    static = ConcurrencyReservation("premium-api", slots=5, lease=timedelta(seconds=30))
+    monkeypatch.setattr(
+        rl_registry, "_reservations", {"tenant-42:api": keyed, "premium-api": static}
+    )
+
+    synced: list[list[str]] = []
+
+    async def _spy_sync_slots(
+        reservations: object,
+        pool: object,
+        *,
+        schema: str,
+        timeout: "float | None" = None,  # noqa: ASYNC109  # Why: mirrors the production signature the route calls.
+    ) -> None:
+        synced.append([r.name for r in reservations])  # type: ignore[union-attr]  # Why: test spy recording the names sync_slots was asked to reconcile.
+
+    monkeypatch.setattr("taskq.ratelimit.reservation.sync_slots", _spy_sync_slots)
+
+    conn = _ScriptedConnection(fetch_results=[[], [], [], []])
+    client = _make_app(_ScriptedPool(conn))
+    resp = client.get("/reservations")
+
+    assert resp.status_code == 200  # pyright: ignore[reportUnknownMemberType]
+    assert synced == [["premium-api"]]
+
+
 # ── Schedules page: UndefinedTableError branch ──────────────────────────
 
 

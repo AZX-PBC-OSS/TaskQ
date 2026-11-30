@@ -627,7 +627,7 @@ async def test_full_confusion_chain_rate_limit_denial_does_not_skew(
     Pins, per attempt: due_at(k) is THAT attempt's own claim-time
     scheduled_at; the denial writes no attempt row and its reschedule
     becomes the next claim's honest due time; the snoozed arm stamps the
-    pre-reschedule value via its same-snapshot CTE; and the chain
+    pre-reschedule value from the UPDATE's OLD.scheduled_at; and the chain
     reconstructs due_at(k) -> started_at(k) -> due_at(k+1)."""
     from taskq.backend._protocol import ErrorInfo
 

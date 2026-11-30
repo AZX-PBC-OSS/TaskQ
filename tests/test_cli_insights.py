@@ -39,7 +39,11 @@ from typer.testing import CliRunner
 from taskq._ids import new_uuid
 from taskq.cli import app
 from taskq.migrate import apply_pending
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.testing.assertions import plain_cli_output
 
 runner = CliRunner()
@@ -1044,9 +1048,11 @@ def pg_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image="postgres:18", username="taskq", password="taskq", dbname="taskq"
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image="postgres:18", username="taskq", password="taskq", dbname="taskq"
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 

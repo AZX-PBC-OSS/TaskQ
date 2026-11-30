@@ -99,6 +99,9 @@ class _TestBackendSettings:
     # doctrine as every knob above. Default mirrors WorkerSettings'
     # (24 h, the module constant).
     max_retry_backoff: timedelta = DEFAULT_MAX_RETRY_BACKOFF
+    # The pooler declaration the capability probe reads - same doctrine.
+    # Default mirrors WorkerSettings' (False: direct connections).
+    pg_is_pooled: bool = False
 
 
 @dataclass

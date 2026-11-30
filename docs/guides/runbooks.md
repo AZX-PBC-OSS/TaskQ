@@ -1099,6 +1099,197 @@ top to bottom.
 
 ---
 
+## A schema change under a live fleet: the online `NOT NULL` pattern
+
+Not an alert: the runbook you reach for when a change to a hot TaskQ table
+(`jobs` first) needs a `NOT NULL` column while workers keep dispatching.
+`jobs` carries `fillfactor = 80` and two `BEFORE UPDATE OF status` triggers,
+and a claim round runs against it every dispatch interval, so a DDL that takes
+`AccessExclusiveLock` for a full table scan is a write outage — every enqueue,
+claim and terminal write queues behind it until the scan ends.
+
+PostgreSQL 18 lets you separate "enforce it from now on" from "prove the
+rows already there satisfy it". Two statements, in this order:
+
+```sql
+-- AFTER the backfill, enforce for subsequent writes, catalogue-only
+-- (measured: AccessExclusiveLock, no scan).
+ALTER TABLE taskq.jobs
+  ADD CONSTRAINT jobs_tenant_id_nn NOT NULL tenant_id NOT VALID;
+
+-- Prove the existing rows: reads and writes continue (measured:
+-- ShareUpdateExclusiveLock — it conflicts with VACUUM and maintenance DDL, not DML).
+ALTER TABLE taskq.jobs VALIDATE CONSTRAINT jobs_tenant_id_nn;
+```
+
+Things that trip operators:
+
+- **`ALTER COLUMN ... SET NOT NULL NOT VALID` is a syntax error.** The
+  `NOT VALID` form exists only for `ADD CONSTRAINT ... NOT NULL col`.
+  A bare `SET NOT NULL` is the blocking version: `AccessExclusiveLock` plus a
+  full scan, held for as long as the table takes to walk.
+- **Backfill before adding the constraint.** Deploy writers that populate the
+  column, add it (metadata-only — no rewrite without a `DEFAULT`), and backfill
+  in bounded batches while it is still nullable. Then add and validate the
+  constraint. `NOT VALID` skips the initial scan, not enforcement on later
+  writes: adding it early makes even an unrelated status update fail on every
+  row still waiting for its backfill (pinned on live PG 18 in
+  `tests/test_pg18_storage_and_skip_scan.py`). Validating before the backfill
+  likewise fails with the offending rows, which is the constraint doing its job.
+- **Hypertables propagate, chunk by chunk.** Measured on
+  `timescale/timescaledb:2.32.1-pg18`: the `NOT VALID` constraint lands on
+  every existing chunk, `VALIDATE CONSTRAINT` on the parent validates the
+  parent and all chunks, and chunks created afterwards inherit the validated
+  constraint. The validation walk still touches every chunk's rows, so run it
+  in a low-churn window; on a large `job_events` hypertable check the
+  retention floor first — validating chunks the retention job is about to drop
+  is wasted work.
+- **Check the verdict, do not assume it.** `pg_constraint` reports
+  `convalidated = true` per relation (parent and, on a hypertable, each
+  chunk). A `false` on any chunk means that chunk's rows have not been proven
+  and the constraint is still only forward-enforcing.
+- **Watch the table afterwards.** `taskq doctor`'s hot-table health line
+  reports the new-page-update ratio: an added column that no longer fits the
+  page's free space shows up there as a jump, and the fix is the fillfactor
+  conversation in [ops.md](ops.md#database-performance-knobs), not another
+  DDL round.
+
+---
+
+## Repacking a bloated hot table on PG 19: `REPACK (CONCURRENTLY)`
+
+Not an alert: the DBA operation you reach for when `jobs` (or an archive table) has
+inherited bloat a lowered `fillfactor` cannot recover — the repair `VACUUM FULL` used to
+own, at lock severities a live fleet cannot afford. PostgreSQL 19 ships
+`REPACK (CONCURRENTLY)` as a server command. TaskQ deliberately ships **no CLI wrapper**
+for it: this is a run-in-`psql` maintenance operation with sharp edges, not a fleet
+verb, and the version gate is the server's, not TaskQ's.
+
+!!! warning "`REPACK (CONCURRENTLY)` is NOT MVCC-safe — this is the headline"
+    A transaction using a snapshot taken before repacking started reads the table as
+    **empty** after the repack commits. The rewrite swaps the relation, and the old
+    snapshot has no valid view of the new one. Concretely: a long-running admin query,
+    an open `psql` session, a repeatable-read read replica transaction — anything whose
+    snapshot predates the repack's start — sees zero rows from the repacked table once the
+    repack commits, not the old rows. Plan around it: no long-lived transaction may
+    span the repack on a table anyone reads concurrently. This is the property that
+    makes it unsuitable to ever run automatically from a job runner.
+
+The operation and its preconditions on PostgreSQL 19:
+
+```sql
+-- Set a lock budget FIRST: the command takes short locks repeatedly, and an
+-- unbounded wait on a hot table queues every enqueue behind it.
+SET lock_timeout = '5s';
+
+-- Name the table. ALWAYS. (See the bare-REPACK warning below.)
+REPACK (CONCURRENTLY) taskq.jobs;
+```
+
+What refuses, and what to do instead:
+
+- **Bare `REPACK` with no table name and no option.** The bare form rewrites **every**
+  table and materialized view in the current database on which the role has `MAINTAIN`,
+  holding `ACCESS EXCLUSIVE` on each for the whole non-concurrent rewrite. Never run it
+  against a live database; always name the table (the syntax above).
+- **TimescaleDB hypertables.** `REPACK (CONCURRENTLY)` does not accept a hypertable parent — it is a
+  rewrite of one storage relation, and a hypertable is many chunks. Repack per chunk
+  (each chunk is a plain table) or rely on the columnstore compression + retention
+  drop cycle TaskQ's hypertable mode arms instead (see [timescaledb.md](timescaledb.md)).
+- **Partitioned tables.** `CONCURRENTLY` refuses the partitioned parent; repack each
+  leaf partition individually (each named explicitly). Non-concurrent `REPACK` on a
+  parent instead recurses through its partitions, with the corresponding locking cost.
+- **Execution context and replica identity.** `REPACK (CONCURRENTLY)` cannot run inside
+  a transaction block. Keep the statements above in autocommit `psql`, and name a table
+  with a primary key or index-based replica identity: without one, concurrent repack
+  refuses the table because it cannot capture and apply concurrent changes safely.
+- **Invalid indexes.** Any `INVALID` index on the table aborts the repack. Drop it or
+  `REINDEX` it first — check `pg_index.indisvalid` for the table before you start
+  (`taskq migrate up`'s failure report lists them after a failed no-transaction
+  migration, but nothing inspects them up front).
+- **Privileges.** The command requires the `MAINTAIN` privilege on the table — not
+  merely the connection role's write grants. A migration/automation role without it
+  fails at the start, not mid-rewrite.
+- **`lock_timeout`.** Set one (as above) for every repack against a live fleet: the
+  command's brief locks must queue behind nothing, and an unbounded wait on the hot
+  `jobs` table is a self-inflicted write outage — the same hazard the
+  [online `NOT NULL` runbook](#a-schema-change-under-a-live-fleet-the-online-not-null-pattern)
+  guards against.
+- **A busy table can fail the run late.** The concurrent form can fail *after* most of
+  the work is done: DDL another transaction runs on the same table during the repack
+  fails it, and so does crossing roughly 104 million rows updated or deleted while it
+  runs. `taskq.jobs` is exactly that table on a live fleet — repack it in a low-churn
+  window, keep deploys out of that window (a pre-deploy `taskq migrate up` is DDL on
+  these same tables), and watch `SELECT * FROM pg_stat_progress_repack;` instead of
+  guessing how far along it is.
+- **A free repack replication slot.** `CONCURRENTLY` captures the changes that land
+  while it runs and refuses when `max_repack_replication_slots` (default 5, set at
+  server start) has no slot free for it — the shape a server whose slots are already
+  committed to replicas or CDC meets.
+- **Disk for the copy.** `REPACK` writes a full copy of the table and every index before
+  the swap, plus the captured concurrent changes for `CONCURRENTLY`, so the host needs
+  free space at least equal to the table plus its indexes. On a managed volume that is
+  an autoscaling event or a failed repack, not a shrug.
+
+Afterwards, re-check `taskq doctor`'s hot-table health line: the new-page-update ratio
+should drop as updates land in realigned pages.
+
+---
+
+## Read-your-writes on a read replica: PG 19 `WAIT FOR LSN`
+
+Not an alert: the pattern for teams adding read replicas to a TaskQ database and
+needing a read-after-write guarantee across the replication hop. PostgreSQL 19 ships
+the top-level `WAIT FOR LSN` command for the standby. TaskQ ships **no wrapper and no
+HTTP LSN-routing service** for this — it is session-level `psql`/driver discipline,
+run by the application that needs the guarantee.
+
+The pattern on PostgreSQL 19:
+
+```sql
+-- 1. On the PRIMARY, after the commit you must read, capture the insert LSN:
+SELECT pg_current_wal_insert_lsn();
+
+-- 2. On the REPLICA, BEFORE opening the read's own snapshot (before any
+--    statement that takes a snapshot or a lock on that session):
+WAIT FOR LSN '0/1B2C3D4E' WITH (TIMEOUT '5000ms', NO_THROW);
+-- Read only when the returned status is 'success'.
+```
+
+The details that bite:
+
+- **Execute it pre-snapshot, pre-lock.** `WAIT` must be a top-level command, not a
+  function, procedure or `DO` body. Run it outside a transaction or as the first
+  statement of one, before the reading transaction acquires a snapshot or any lock.
+  In driver terms that is a fresh autocommit connection, or `BEGIN; WAIT ...;` followed
+  by the reads — never a wait after the read's snapshot already exists.
+- **`NO_THROW` returns a status string.** The possible results are `success`, `timeout`,
+  and `"not in recovery"` — with spaces in the last value, not an underscored
+  identifier and not `NULL`. Require `success` before reading; a primary returns `not
+  in recovery`, and a timeout returns `timeout`. Without `NO_THROW`, those two
+  unsuccessful outcomes raise instead, which is the safer default when the caller has
+  no explicit status-handling branch. `NO_THROW` changes only how those two outcomes are
+  reported: a malformed LSN, an unrecognised option, or a wait issued while the session
+  already holds a lock still raises, so a caller's error handling cannot treat the
+  command as exception-free.
+- **Timeouts below 1 ms silently become forever.** A timeout value `<= 0.5 ms` rounds
+  to `0`, and `0` means **wait indefinitely** — a lost replication stream then hangs
+  the caller instead of failing. Use `>= 1` ms, and treat a small timeout as the
+  fail-closed choice: the caller retries or serves stale, bounded.
+- **Timeline switches are the edge.** `WAIT` compares only the numeric LSN; it has no
+  notion of which timeline produced it. A promotion returns `not in recovery` (or raises
+  without `NO_THROW`), while a standby following an upstream timeline switch can report
+  `success` once its numeric position passes the target regardless of timeline. After a
+  failover, re-capture the LSN from the promoted primary and validate the expected
+  timeline where that distinction matters — never assume an old-timeline target proves
+  the new timeline contains your write.
+
+TaskQ's own reads (the admin UI, insights) run against the primary DSNs you
+configure; TaskQ never reads a replica. This runbook exists for applications that
+put their own read path on a replica alongside TaskQ's tables.
+
+---
+
 ## Related documentation
 
 - [Observability](observability.md): the metrics these alerts evaluate,

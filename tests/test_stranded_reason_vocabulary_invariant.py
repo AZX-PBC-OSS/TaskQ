@@ -278,11 +278,6 @@ ALLOWLIST: tuple[tuple[str, str, str], ...] = (
         "actor-deregistration/missing-row prose about its own subject — not the gauge's reason set",
     ),
     (
-        "1344835a0369814f2ccc987d2e649d91466df4896750b4acce5ceca38dbf4bd1",
-        "src/taskq/cli.py",
-        "the doctor's roll-up SQL's own two dispatch-invisible count columns (the f-string's rendered text is one JoinedStr unit — this entry replaces the old per-chunk digests; the unit's span is the WHOLE f-string literal, wider than any one interpolation chunk it replaced)",
-    ),
-    (
         "c842b501aea0bfaf6804636b11729bb9cd432f4344c82095d225fa6d63d4df1f",
         "src/taskq/web/templates/_partials/queue_table.html",
         "the queue badge tooltip's own sanctioned two-leg text (layer-6 table B: the tooltip exactly describes the two legs its SQL counts), as its own `<span>` element unit; the old markdown-floor span of the same text is pruned — the template floor is no longer a markdown pass",
@@ -318,9 +313,9 @@ ALLOWLIST: tuple[tuple[str, str, str], ...] = (
         "the real-worker probe's own scenario list (its own subjects: unserved queue / missing actor_config probes)",
     ),
     (
-        "8e7a46427c8ca1fb5692e8515e7e60128d0eca72d5e9a013330c8af26ca76369",
+        "85f5843281234eda7b733a7ea92eba511a8886783aface704f574c5aca1db44d",
         "tests/test_cli_doctor.py",
-        "the doctor's own stated purpose quotes — the two-leg subject's true never-dispatches gloss",
+        "the doctor's own stated purpose quotes — the two-leg subject's true never-dispatches gloss (re-derived after the stale ``_doctor_findings`` reference was reworded)",
     ),
     (
         "64753e245ef4e48e4df1540cbee5a54f22b43cd12abaf4422b2e5b7ed75cfad4",
@@ -737,9 +732,9 @@ _REQUIRED_HOMES: tuple[tuple[str, tuple[str, ...], str], ...] = (
         "the shipped k8s alert description's reasons",
     ),
     (
-        "src/taskq/_doctor.py",
+        "src/taskq/doctor/engine.py",
         ("workflow_root_missing", "stamp_unresolved"),
-        "the doctor's read scope names both unmirrored legs",
+        "the doctor's stranded-work family names all four legs",
     ),
 )
 

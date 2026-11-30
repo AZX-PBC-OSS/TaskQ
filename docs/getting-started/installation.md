@@ -9,13 +9,21 @@ and integration testing.
 
 - **Python 3.12+** (3.13 and 3.14 are also supported — the CI matrix runs
   all three majors)
-- **Postgres**: **15 is the minimum supported major; 15–18 are covered by CI** —
-  the system-e2e tier runs its full multi-process lifecycle against every major
-  via a testcontainers version matrix. `docker-compose.yml` pins the
-  `postgres:18` image for local development (PG 18 is also what the fast test
-  suite uses). No PG18-specific SQL exists in the bundled migrations; the floor
-  is 15 because that is the oldest major the CI matrix exercises — older majors
-  may work but are untested and unsupported. Production requires
+- **Postgres**: **18.6 is the minimum supported patch level; 18.6+ and 19 are covered by
+  CI** — TaskQ follows a `cloud major - 1` policy, where the floor sits one
+  major behind the newest major that has reached majority managed-cloud GA
+  adoption (today PostgreSQL 18; the floor moves to 19 once
+  PostgreSQL 20 reaches the same adoption). The floor is the PATCH level the
+  managed clouds run, not the major: 18.0–18.5 is refused as well, because the
+  cancel and terminal paths read pre-update rows (`RETURNING OLD`) which
+  PostgreSQL reports correctly from 18.6 on. `docker-compose.yml` pins the
+  `postgres:18.7` image for local development, and the system-e2e tier runs
+  its full multi-process lifecycle against both majors via a testcontainers
+  version matrix. The bundled migrations use PostgreSQL 18 SQL, so an older
+  server is refused up front: `taskq migrate`, `TaskQ.open()`, and worker
+  startup raise `UnsupportedPostgresVersionError` naming the detected
+  version and the remedy rather than failing later on a syntax error.
+  Production requires
   a direct connection (not PgBouncer in transaction-pooling mode) for advisory locks and
   `LISTEN/NOTIFY`.
 - **Redis** (optional): required only for real-time progress fanout and admin UI live

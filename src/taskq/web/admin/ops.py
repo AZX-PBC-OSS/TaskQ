@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from functools import lru_cache
 from typing import Any
 from urllib.parse import quote_plus
 from uuid import UUID
@@ -30,7 +31,7 @@ from taskq.cron import (
 )
 from taskq.exceptions import BackpressureError, SingletonCollisionError
 from taskq.ratelimit.registry import RateLimitRegistry
-from taskq.settings import TaskQSettings
+from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._audit import (
     ACTION_JOB_RETRY,
@@ -157,6 +158,18 @@ _LOG_CONTROL_ESCAPES: dict[int, str] = {
 def _log_safe_text(value: str) -> str:
     """Escape control characters so a caller-controlled value cannot forge log lines."""
     return value.translate(_LOG_CONTROL_ESCAPES)
+
+
+@lru_cache(maxsize=8)
+def _rl_settings_for_schema(schema: str) -> WorkerSettings:
+    """The rate-limit store delegates' settings view, built once per schema.
+
+    ``RateLimitRegistry.peek_all`` / ``reset`` only read ``schema_name`` from
+    *settings* (their backend round trips are bounded by ``admin_acquire_timeout``
+    passed via ``timeout=``). Caching on *schema* avoids per-request settings
+    validation and dotenv cascade disk reads.
+    """
+    return WorkerSettings.load_from_dict({"TASKQ_SCHEMA_NAME": schema})
 
 
 async def _fetch_redis_rl_state(
@@ -713,7 +726,6 @@ def register(router: APIRouter) -> None:
         rl_registry: RateLimitRegistry = Depends(get_rl_registry),
     ) -> HTMLResponse:
         from taskq.ratelimit.token_bucket import TokenBucket
-        from taskq.settings import WorkerSettings
 
         allow_reset = getattr(settings, "admin_ui_allow_rate_limit_reset", False)
 
@@ -784,12 +796,7 @@ def register(router: APIRouter) -> None:
         live_states: dict[str, object] = {}
         live_peek_error: str | None = None
         try:
-            rl_settings = WorkerSettings.load_from_dict(
-                {
-                    "pg_dsn": str(settings.pg_dsn),
-                    "schema_name": schema,
-                }
-            )
+            rl_settings = _rl_settings_for_schema(schema)
             clock = SystemClock()
             live_states_raw = await rl_registry.peek_all(
                 redis_client=redis_client,
@@ -907,8 +914,6 @@ def register(router: APIRouter) -> None:
         rl_registry: RateLimitRegistry = Depends(get_rl_registry),
         principal: Any = Depends(get_principal),
     ) -> RedirectResponse:
-        from taskq.settings import WorkerSettings
-
         allow_reset = getattr(settings, "admin_ui_allow_rate_limit_reset", False)
         if not allow_reset:
             raise HTTPException(status_code=403, detail="Rate limit reset is disabled")
@@ -919,12 +924,7 @@ def register(router: APIRouter) -> None:
         # driver error swallowed into a trail-less mutation.
         parse_text_filter(bucket_name, "bucket_name")
 
-        rl_settings = WorkerSettings.load_from_dict(
-            {
-                "pg_dsn": str(settings.pg_dsn),
-                "schema_name": schema,
-            }
-        )
+        rl_settings = _rl_settings_for_schema(schema)
 
         # The redis outage family the redis-outage fallback family pins exactly, mirrored
         # here because the reset path has no PG fallback to absorb them
@@ -1066,8 +1066,17 @@ def register(router: APIRouter) -> None:
         # other schemas (same reason worker/_bootstrap.py filters): syncing
         # a foreign-schema reservation here would insert/delete rows in the
         # local schema's reservation_slots table for a name it does not own.
+        #
+        # Keyed reservations are read-only here for the same class of reason:
+        # their slot rows belong to the KEYED lifecycle (a fleet sweep
+        # reclaims them once the owning process goes idle, and the acquire
+        # path re-materialises them on the next use). Re-ensuring one from a
+        # page view would resurrect rows the sweep just reclaimed, which is
+        # exactly the write this read-only page must not perform.
         reservation_primitives = [
-            res for res in rl_registry.reservations.values() if res.schema == schema
+            res
+            for res in rl_registry.reservations.values()
+            if res.schema == schema and not res.keyed
         ]
 
         for name, prim in sorted(rl_registry.reservations.items()):
@@ -1105,9 +1114,9 @@ def register(router: APIRouter) -> None:
                     schema=schema,
                     # The same bound every other backend wait on the admin
                     # UI takes (admin_acquire_timeout): the sync costs one
-                    # connection acquire plus a transaction of statements
-                    # per reservation, so a wedged store must time out into
-                    # the degraded page, not park the request.
+                    # connection acquire plus one statement per reservation,
+                    # so a wedged store must time out into the degraded page,
+                    # not park the request.
                     timeout=settings.admin_acquire_timeout,
                 )
                 async with pool.acquire() as conn:

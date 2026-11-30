@@ -1,11 +1,14 @@
-"""Unit tests for isolate_self, the departing worker's self-reclaim.
+"""Tests for isolate_self, the departing worker's self-reclaim.
 
-The row and statement shapes drive real Postgres: the module's schema
-holds the seeded jobs, and the disposition UPDATE is captured by a
-recording proxy over a real connection (COUNT, DON'T ANSWER). The
-driver-fault shapes - a scripted execute error, a connect that fails -
-ride the fail-closed-exempt FakeConn: faults a live server cannot
-arrange on demand.
+The disposition ITSELF is driven against real Postgres: rows are seeded in a
+throwaway schema and the three CASE arms (cancel honoured, budget re-pend,
+crashed), the lost race against a peer's reclaim, the reclaim outbox rows and
+the produced attempt history are all read back from the server. What stays on
+doubles are the shapes a live server cannot arrange on demand: a scripted
+driver error at every statement, a connect that fails, a hung ``close()``, and
+the mid-isolate cancellation. ``FakeConn`` is fail-closed: it answers the four
+statements the isolate path may send and raises on any other, so a production
+statement change has to be reflected here instead of being silently absorbed.
 """
 
 # ruff: noqa: S608  # Why: every schema interpolation is a fixture-derived test
@@ -13,18 +16,46 @@ arrange on demand.
 # header's own rule for the real-PG seeding this file carries).
 
 import asyncio
-from datetime import UTC, datetime
+import json
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
 from typing import Any, cast
 
 import asyncpg
 import pytest
+import structlog.testing
 
+from taskq import _shield as shield_mod
 from taskq._ids import new_uuid
+from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL
 from taskq.settings import WorkerSettings
-from taskq.testing.fixtures import ModulePgSchema
+from taskq.testing.fixtures import ModulePgSchema, pg_backend_on_throwaway_schema
+from taskq.testing.pg import create_running_job, create_worker
+from taskq.worker import heartbeat as hb_mod
 from taskq.worker.deps import WorkerDeps
-from taskq.worker.heartbeat import isolate_self
+from taskq.worker.heartbeat import (
+    _ISOLATE_ATTEMPTS_BATCH_SQL,
+    _ISOLATE_JOBS_SQL_TEMPLATE,
+    _SELECT_RUNNING_JOBS_SQL_TEMPLATE,
+    isolate_self,
+)
+from tests._ns_patch import patch_ns
+from tests._pg_capability_stub import server_version_metadata
 from tests.conftest import _FakePool
+
+
+@contextmanager
+def _isolate_connect(fake: Callable[..., Awaitable[object]]) -> Generator[None]:
+    """Route the isolate path's own ``asyncpg.connect`` at *fake* for this block.
+
+    ``monkeypatch`` owns the restore, including on the exception paths these
+    tests exercise; a hand-rolled save/restore pair leaks a fake into whatever
+    runs next when the body raises before its ``finally``.
+    """
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(asyncpg, "connect", fake)
+        yield
+
 
 # ── Test helpers ─────────────────────────────────────────────────────────
 
@@ -32,24 +63,43 @@ from tests.conftest import _FakePool
 class FakeConn:
     """Lightweight asyncpg.Connection stand-in for isolate_self tests.
 
-    fail-closed-exempt: the isolate fault injection — execute raises the
-    scripted driver error at every statement (fail_execute_with), and the
-    arbiter UPDATE's RETURNING emulation answers the held job's row or
-    None when this fake does not hold it (the lost-race shape the row
-    classification reads); no statement is answered from an unscripted
-    default."""
+    Fail-closed: the fake knows the three statements the isolate path is allowed
+    to send (the candidate snapshot, the batched arbiter, the batched attempt
+    insert) and the one event insert, and RAISES on anything else. A fake that
+    answers whatever it is handed turns a production statement change into a
+    silently green test - the assertion then measures a statement the fake
+    invented.
+
+    The isolate fault injection is the one scripted divergence: execute raises
+    the ``fail_execute_with`` driver error at every statement. The candidate
+    snapshot answers the ids the fake still holds minus the bound exclusion set,
+    and the batched arbiter answers the scripted ``transitioned_rows`` it is
+    handed (the rows whose guard the write accepted, and what its ``RETURNING``
+    says about each) - a row omitted there is the lost-race shape.
+    """
 
     def __init__(
         self,
         *,
-        fetch_rows: list[dict[str, object]] | None = None,
+        schema: str = "taskq",
+        running_ids: list[object] | None = None,
+        transitioned_rows: list[dict[str, object]] | None = None,
         fail_execute_with: BaseException | None = None,
     ) -> None:
         self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
-        self.transaction_calls = 0
-        self._fetch_rows = fetch_rows or []
+        # The two fetches kept apart so a test can assert on the statement it
+        # cares about: the candidate snapshot (the exclusion bind) and the
+        # batched arbiter (the write's own arguments).
+        self.select_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.arbiter_calls: list[tuple[str, tuple[object, ...]]] = []
+        self._running_ids = running_ids or []
+        self._transitioned_rows = transitioned_rows or []
         self._fail_execute_with = fail_execute_with
-        self._execute_count = 0
+        # The statements this fake is willing to answer, by identity.
+        self._snapshot_sql = _SELECT_RUNNING_JOBS_SQL_TEMPLATE.format(schema=schema)
+        self._arbiter_sql = _ISOLATE_JOBS_SQL_TEMPLATE.format(schema=schema)
+        self._attempts_sql = _ISOLATE_ATTEMPTS_BATCH_SQL.format(schema=schema)
+        self._events_sql = INSERT_EVENTS_DETAIL_BATCH_SQL.format(schema=schema)
         # Hang-gate + terminate tracking for bounded-close tests (mirrors the
         # _FakeConn conventions in tests/test_worker_deps_teardown.py):
         # clear close_wait to make close() block forever (dead PG).
@@ -58,54 +108,40 @@ class FakeConn:
         self.close_wait.set()  # close() completes instantly by default
         self.terminated = False
 
+    def get_server_version(self) -> object:
+        # The dedicated isolate connection answers its open-time capability
+        # probe from startup metadata, as a real connection does.
+        return server_version_metadata()
+
     async def execute(self, sql: str, *args: object) -> str:
-        self._execute_count += 1
         if self._fail_execute_with is not None:
             raise self._fail_execute_with
+        statement = str(sql)
+        if statement not in (self._attempts_sql, self._events_sql):
+            raise AssertionError(f"FakeConn refuses an unscripted statement: {statement[:160]!r}")
         self.execute_calls.append((sql, args))
         pieces = sql.rsplit(" ", 1)
         return f"{pieces[0]} 1"
 
-    async def fetchrow(self, sql: str, *args: object) -> dict[str, object] | None:
-        """The guarded arbiter UPDATE rides fetchrow (its RETURNING is the
-        standing-claim fence's source of truth): the row's own attempt and
-        stamp for a job this fake still holds, None when it does not - the
-        lost-race shape the rowcount-0 path serves."""
-        self._execute_count += 1
+    async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         if self._fail_execute_with is not None:
             raise self._fail_execute_with
-        self.execute_calls.append((sql, args))
-        if "RETURNING j.attempt" in sql:
-            job_id = args[0]
-            for row in self._fetch_rows:
-                if row["id"] == job_id:
-                    # The RETURNING now carries j.status too - the
-                    # arbiter's case outcome is the classification's
-                    # source of truth (the snapshot's attempt can be
-                    # stale behind a refund that committed in the
-                    # window). The fake emulates the case faithfully:
-                    # operator cancel first, then the budget arms.
-                    if row["cancel_phase"] != 0:
-                        status = "cancelled"
-                    elif row["retry_kind"] != "non_retryable" and (
-                        row["retry_kind"] == "indefinite"
-                        or int(row["attempt"]) < int(row["max_attempts"])  # type: ignore[operator]  # Why: FakeConn's rows are untyped dicts (pyright: object); the values are ints by construction.
-                    ):
-                        status = "pending"
-                    else:
-                        status = "crashed"
-                    return {
-                        "attempt": row["attempt"],
-                        "started_at": row["started_at"],
-                        "status": status,
-                    }
-            return None
-        return None
-
-    async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
-        self.fetch_calls = getattr(self, "fetch_calls", [])
-        self.fetch_calls.append((sql, args))
-        return list(self._fetch_rows)
+        statement = str(sql)
+        if statement == self._arbiter_sql:
+            # The batched arbiter: it answers only the ids it was bound, so a
+            # row the fake was not scripted to transition stays a lost race.
+            self.arbiter_calls.append((statement, args))
+            requested = {str(job_id) for job_id in cast("list[object]", args[0])}
+            return [row for row in self._transitioned_rows if str(row["id"]) in requested]
+        if statement == self._snapshot_sql:
+            # The candidate snapshot. Mirror the statement's exclusion predicate:
+            # rows whose id sits in the second bound parameter never come back, so
+            # a missed exclusion shows up as a re-pended row rather than only as a
+            # bad bind.
+            self.select_calls.append((statement, args))
+            excluded = {str(job_id) for job_id in cast("list[object]", args[1])}
+            return [{"id": job_id} for job_id in self._running_ids if str(job_id) not in excluded]
+        raise AssertionError(f"FakeConn refuses an unscripted statement: {statement[:160]!r}")
 
     async def close(self) -> None:
         self.close_calls += 1
@@ -116,7 +152,6 @@ class FakeConn:
         self.close_wait.set()  # aborts any in-flight close() wait
 
     def transaction(self) -> "_FakeTransaction":
-        self.transaction_calls += 1
         return _FakeTransaction()
 
 
@@ -180,25 +215,19 @@ async def test_isolate_self_writes_reclaim_event_rows() -> None:
             "id": new_uuid(),
             "attempt": 1,
             "started_at": "2025-01-01T00:00:00Z",
-            # scheduled_at rides the snapshot for the attempt ledger's
-            # due_at stamp (01.00.20_04_pre_attempt_due_at.sql).
-            "scheduled_at": "2025-01-01T00:00:00Z",
-            "max_attempts": 3,
-            "retry_kind": "transient",
-            "cancel_phase": 0,
+            "status": "pending",
+            "due_at": "2025-01-01T00:00:00Z",
         },
         {
             "id": new_uuid(),
             "attempt": 2,
             "started_at": "2025-01-01T00:00:01Z",
-            "scheduled_at": "2025-01-01T00:00:01Z",
-            "max_attempts": 2,
-            "retry_kind": "non_retryable",
-            "cancel_phase": 0,
+            "status": "cancelled",
+            "due_at": "2025-01-01T00:00:01Z",
         },
     ]
 
-    conn = FakeConn(fetch_rows=job_rows)
+    conn = FakeConn(running_ids=[row["id"] for row in job_rows], transitioned_rows=job_rows)
 
     async def fake_connect(
         dsn: str,
@@ -212,11 +241,7 @@ async def test_isolate_self_writes_reclaim_event_rows() -> None:
 
     import json
 
-    import asyncpg as apg
-
-    orig_connect = apg.connect
-    apg.connect = fake_connect  # type: ignore[method-assign] # Why: patching asyncpg.connect for unit test; restored in finally.
-    try:
+    with _isolate_connect(fake_connect):
         deps = _make_deps()
         shutdown = asyncio.Event()
         await isolate_self(deps, new_uuid(), shutdown)
@@ -232,59 +257,46 @@ async def test_isolate_self_writes_reclaim_event_rows() -> None:
         assert list(job_ids) == [row["id"] for row in job_rows]  # type: ignore[arg-type] # Why: FakeConn records untyped tuples; the insert's $1 is the uuid[] binding.
         detail_json = cast("tuple[object, ...]", details)
         parsed = [json.loads(str(d)) for d in detail_json]
-        # Arm classification mirrors the UPDATE's case order: the
-        # transient job with budget re-pends, the non_retryable one
-        # crashes.
-        assert parsed[0]["to_state"] == "pending"
-        assert parsed[1]["to_state"] == "crashed"
+        # One event per transitioned row, carrying the status the arbiter's
+        # RETURNING reported for it: the write's CASE decides the arm, and
+        # this path only reports what the row now says.
+        assert [detail["to_state"] for detail in parsed] == [row["status"] for row in job_rows]
         for detail in parsed:
             assert detail["from_state"] == "running"
             assert detail["reason"] == "lock_expired"
             assert detail["cause"] == "isolate_self"
             assert detail["worker_id"]
-    finally:
-        apg.connect = orig_connect  # type: ignore[method-assign] # Why: patching asyncpg.connect for unit test; restored in finally.
 
 
 async def test_isolate_self_classifies_from_the_arbiter_not_the_snapshot() -> None:
-    """The classification reads the ARBITER's RETURNING, never the SELECT
-    snapshot: a refund that committed in the SELECT->arbiter window
-    de-charges and un-stamps the row before the arbiter takes its lock,
-    and the arbiter's own budget CASE then re-pends it - a classification
-    from the snapshot would call that row 'crashed' (its snapshot attempt
-    was spent) and fabricate a verdict the ledger does not carry: the
-    reclaim event's to_state would say crashed above a jobs row that says
-    pending, and watch_reclaims consumers would trust the lie. The
-    arbiter is the trustworthy read - the same doctrine the attempt
-    row's fence (the NULL-stamp -> no attempt row) runs on; here the
-    pin holds the CLASSIFICATION to it."""
+    """The classification and the attempt fence read the ARBITER's RETURNING,
+    never the candidate snapshot.
 
-    snapshot_row: dict[str, object] = {
-        "id": new_uuid(),
-        # The snapshot the SELECT hands out: the attempt budget spent -
-        # the stale view the old classification crashed the row from.
-        "attempt": 2,
-        "started_at": "2025-01-01T00:00:00Z",
-        "max_attempts": 2,
-        "retry_kind": "transient",
-        "cancel_phase": 0,
-    }
+    A refund that committed in the SELECT->arbiter window de-charges and
+    un-stamps the row before the arbiter takes its lock, and the arbiter's
+    own budget CASE then re-pends it. The statement's RETURNING is the
+    trustworthy read - it is taken under the row lock, so no refund can
+    interleave after it - and both consumers ride it: the reclaim event's
+    to_state reports what the write actually decided, and the fence sees
+    the un-stamped charge and mints no attempt row. Reading either from the
+    snapshot would fabricate a verdict the ledger does not carry: a
+    'crashed' to_state above a jobs row that says pending, and an attempt
+    row for an epoch the live counter never carried."""
+
+    job_id = new_uuid()
+
     # The arbiter's RETURNING: the refund committed in the window (the
     # charge de-charged: attempt 2 -> 1; the stamp un-stamped), the
     # arbiter re-evaluated the budget on the live row and re-pended it.
     arbiter_returning: dict[str, object] = {
+        "id": job_id,
         "attempt": 1,
         "started_at": None,
         "status": "pending",
+        "due_at": "2025-01-01T00:00:00Z",
     }
 
-    class RefundedUnderneathConn(FakeConn):
-        async def fetchrow(self, sql: str, *args: object) -> dict[str, object] | None:
-            if "RETURNING j.attempt" in sql:
-                return dict(arbiter_returning)
-            return await super().fetchrow(sql, *args)
-
-    conn = RefundedUnderneathConn(fetch_rows=[snapshot_row])
+    conn = FakeConn(running_ids=[job_id], transitioned_rows=[arbiter_returning])
 
     async def fake_connect(
         dsn: str,
@@ -292,16 +304,12 @@ async def test_isolate_self_classifies_from_the_arbiter_not_the_snapshot() -> No
         timeout: float,
         command_timeout: float | None = None,
         connection_class: type[object] | None = None,
-    ) -> RefundedUnderneathConn:
+    ) -> FakeConn:
         return conn
 
     import json
 
-    import asyncpg as apg
-
-    orig_connect = apg.connect
-    apg.connect = fake_connect  # type: ignore[method-assign]
-    try:
+    with _isolate_connect(fake_connect):
         deps = _make_deps()
         shutdown = asyncio.Event()
         await isolate_self(deps, new_uuid(), shutdown)
@@ -329,8 +337,6 @@ async def test_isolate_self_classifies_from_the_arbiter_not_the_snapshot() -> No
         assert attempt_inserts == [], (
             f"the refunded row's isolate must not mint an attempt row, got {len(attempt_inserts)}"
         )
-    finally:
-        apg.connect = orig_connect  # type: ignore[method-assign]
 
 
 async def test_isolate_self_opens_fresh_connect() -> None:
@@ -349,18 +355,73 @@ async def test_isolate_self_opens_fresh_connect() -> None:
         connect_calls.append((dsn, timeout))
         return FakeConn()
 
-    import asyncpg as apg
-
-    orig_connect = apg.connect
-    apg.connect = fake_connect  # type: ignore[method-assign] # Why: patching asyncpg.connect for unit test; restored in finally.
-    try:
+    with _isolate_connect(fake_connect):
         deps = _make_deps()
         shutdown = asyncio.Event()
         await isolate_self(deps, new_uuid(), shutdown)
         assert len(connect_calls) == 1
-        assert connect_calls[0][1] == 5.0
-    finally:
-        apg.connect = orig_connect  # type: ignore[method-assign]
+        # The operator's handshake bound (TASKQ_PG_CONNECT_TIMEOUT), not a
+        # second hardcoded 5 s that would disagree with the pools isolate is
+        # replacing.
+        assert connect_calls[0][1] == deps.settings.pg_connect_timeout
+
+
+async def test_isolate_self_stops_the_producer_before_the_candidate_snapshot() -> None:
+    """The stop must already be visible when the running-row SELECT executes.
+
+    Checking the event after isolate returns would also pass if a claim could still
+    land between the snapshot and the stop, recreating the double-run window.
+    """
+    deps = _make_deps()
+
+    class _StopCheckingConn(FakeConn):
+        stopped_at_snapshot: bool | None = None
+
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            if str(sql) == self._snapshot_sql:
+                # Record, then assert after isolate_self returns: its deliberate
+                # exception containment must not swallow this probe's assertion.
+                self.stopped_at_snapshot = deps.producer_stop_event.is_set()
+            return await super().fetch(sql, *args)
+
+    conn = _StopCheckingConn()
+
+    async def fake_connect(
+        dsn: str,
+        *,
+        timeout: float,
+        command_timeout: float | None = None,
+        connection_class: type[object] | None = None,
+    ) -> FakeConn:
+        return conn
+
+    with _isolate_connect(fake_connect):
+        await isolate_self(deps, new_uuid(), asyncio.Event())
+
+    assert conn.stopped_at_snapshot is True, "the candidate snapshot ran before the producer stop"
+
+
+async def test_isolate_self_carries_direct_tls_to_its_dedicated_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shutdown isolation connection uses the same TLS mode as the worker pools."""
+    captured: dict[str, object] = {}
+
+    async def fake_connect(_dsn: str, **kwargs: object) -> FakeConn:
+        captured.update(kwargs)
+        return FakeConn()
+
+    monkeypatch.setattr(asyncpg, "connect", fake_connect)
+    deps = _make_deps()
+    deps.settings = _worker_settings(
+        "postgresql://x:x@localhost/x?sslmode=require", PG_DIRECT_TLS="true"
+    )
+    shutdown = asyncio.Event()
+
+    await isolate_self(deps, new_uuid(), shutdown)
+
+    assert captured["direct_tls"] is True
+    assert shutdown.is_set()
 
 
 # ── Test: shutdown.set() called even when connect fails ──────────────────
@@ -379,49 +440,29 @@ async def test_isolate_self_shutdown_even_on_connect_failure() -> None:
     ) -> FakeConn:
         raise OSError("connection refused")
 
-    import asyncpg as apg
-
-    orig_connect = apg.connect
-    apg.connect = fake_connect  # type: ignore[method-assign]
-    try:
+    with _isolate_connect(fake_connect):
         deps = _make_deps()
         shutdown = asyncio.Event()
         await isolate_self(deps, new_uuid(), shutdown)
         assert shutdown.is_set()
-    finally:
-        apg.connect = orig_connect  # type: ignore[method-assign]
 
 
-# ── Test: isolate_self writes one AttemptRow per running job ─────────────
+# ── Test: a statement failure inside the isolation is surfaced ──────
 
 
-async def test_isolate_self_writes_attempt_row_per_job() -> None:
-    """isolate_self INSERTs one AttemptRow per running job with correct fields."""
+async def test_isolate_self_reports_a_statement_failure_and_still_ends_the_worker() -> None:
+    """A driver error on the isolation's first statement must reach the
+    operator and must not leave the worker running.
 
-    job_rows: list[dict[str, object]] = [
-        {
-            "id": new_uuid(),
-            "attempt": 1,
-            "started_at": "2025-01-01T00:00:00Z",
-            # scheduled_at rides the snapshot for the attempt ledger's
-            # due_at stamp (01.00.20_04_pre_attempt_due_at.sql).
-            "scheduled_at": "2025-01-01T00:00:00Z",
-            "max_attempts": 3,
-            "retry_kind": "transient",
-            "cancel_phase": 0,
-        },
-        {
-            "id": new_uuid(),
-            "attempt": 2,
-            "started_at": "2025-01-01T00:00:01Z",
-            "scheduled_at": "2025-01-01T00:00:01Z",
-            "max_attempts": 2,
-            "retry_kind": "non_retryable",
-            "cancel_phase": 0,
-        },
-    ]
-
-    conn = FakeConn(fetch_rows=job_rows)
+    The whole isolation body was reshaped into batched statements, so the
+    failure contract matters as much as the happy path: the transaction is
+    abandoned, the error is logged as ``isolate_self_failure`` with the
+    underlying cause attached (a bare "isolate failed" would send the
+    on-call operator hunting with nothing to look at), and ``shutdown`` is
+    still set in the finally - the departure is not blocked by the failure,
+    which is the whole point of walking away from a degraded link.
+    """
+    conn = FakeConn(fail_execute_with=asyncpg.InsufficientPrivilegeError("denied"))
 
     async def fake_connect(
         dsn: str,
@@ -433,108 +474,125 @@ async def test_isolate_self_writes_attempt_row_per_job() -> None:
     ) -> FakeConn:
         return conn
 
-    import asyncpg as apg
+    import structlog.testing
 
-    orig_connect = apg.connect
-    apg.connect = fake_connect  # type: ignore[method-assign]
-    try:
-        worker_id = new_uuid()
+    with _isolate_connect(fake_connect), structlog.testing.capture_logs() as logs:
         deps = _make_deps()
         shutdown = asyncio.Event()
-        await isolate_self(deps, worker_id, shutdown)
+        await asyncio.wait_for(isolate_self(deps, new_uuid(), shutdown), timeout=10.0)
 
-        assert shutdown.is_set()
-        # Match on the target table, not the statement's first word: the
-        # attempt INSERT is now a WITH holder ... INSERT ... statement.
-        insert_calls = [(sql, args) for sql, args in conn.execute_calls if "job_attempts" in sql]
-        assert len(insert_calls) == 2
-
-        for i, (_sql, args) in enumerate(insert_calls):
-            assert args[0] == job_rows[i]["id"]
-            assert args[1] == job_rows[i]["attempt"]
-            assert args[3] == "crashed"
-            assert args[4] == "HeartbeatLost"
-            assert args[8] == worker_id
-            # The column shape: eleven bindings - the eleven job_attempts
-            # columns through due_at. A dropped or appended binding is a
-            # statement-shape change this pin must see.
-            assert len(args) == 11
-            # The due_at stamp (the 11th binding): the snapshot's
-            # scheduled_at - the claim-time due time this attempt
-            # dispatched against. The arbiter's re-pend already
-            # rescheduled the row, so its RETURNING cannot carry it; the
-            # snapshot SELECT is the only source
-            # (01.00.20_04_pre_attempt_due_at.sql). A due_at bound off
-            # anything else (clock_timestamp, the rescheduled value) is
-            # the mis-stamp this asserts against.
-            assert args[10] == job_rows[i]["scheduled_at"]
-    finally:
-        apg.connect = orig_connect  # type: ignore[method-assign]
+    failures = [entry for entry in logs if entry["event"] == "isolate-self-failure"]
+    assert len(failures) == 1, f"expected exactly one failure log, got {[e['event'] for e in logs]}"
+    assert "InsufficientPrivilegeError" in str(failures[0]["error"]), (
+        "the log must carry the underlying cause, not just the fact of failure: "
+        f"got {failures[0]['error']!r}"
+    )
+    assert shutdown.is_set(), (
+        "a statement failure inside the isolation must still end the worker - "
+        "the departing process cannot stay up waiting on the dead link it is "
+        "walking away from"
+    )
 
 
-# ── Test: isolate_self honours case shape ──────────────────────────
-
-
-async def test_isolate_self_honours_fr12_case_shape(
+@pytest.mark.integration
+async def test_isolate_self_rolls_back_the_batch_when_the_event_insert_fails(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """isolate_self sends the exact disposition UPDATE SQL.
+    """A failure after the batched arbiter must commit none of its effects.
 
-    Driven for real: one genuinely reclaimable lease-reclaim row seeded in
-    the module's schema, the disposition UPDATE issued over a recording
-    proxy of a real connection (COUNT, DON'T ANSWER) - the captured
-    statement is the one the database really received, and its arbiter
-    RETURNING is the driver's own answer."""
-    runner: list[str] = []
+    The event INSERT is the isolation transaction's last write. Refusing it
+    after the real UPDATE and attempt INSERT have run proves those earlier
+    writes roll back with it: the job stays running and owned, no attempt row
+    survives, and the departing worker still shuts down with the cause logged.
+    """
+    schema = module_pg_schema.schema_name
+    worker_id = new_uuid()
+    await create_worker(clean_pg_conn, schema, worker_id)
+    job_id = await create_running_job(clean_pg_conn, schema, worker_id, with_events=False)
+    writes: list[str] = []
 
-    class _RecordingIsolateConn:
-        """Recording proxy over the real connection: records the
-        disposition UPDATE and lets every statement run."""
-
+    class _FailEventConn:
         def __init__(self, conn: asyncpg.Connection) -> None:
             self._conn = conn
 
-        async def execute(self, sql: str, *args: object) -> str:
-            if "SET status = CASE" in sql:
-                runner.append(sql)
-            return await self._conn.execute(sql, *args)
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            return await self._conn.fetch(sql, *args)
 
-        async def fetchrow(self, sql: str, *args: object) -> dict[str, object] | None:
-            row = await self._conn.fetchrow(sql, *args)
-            if "SET status = CASE" in sql:
-                runner.append(sql)
-            return dict(row) if row is not None else None  # type: ignore[return-value]  # Why: asyncpg Record maps to dict; the isolate reads the mapping shape.
+        async def execute(self, sql: str, *args: object) -> str:
+            if "INSERT INTO" in sql and ".job_attempts" in sql:
+                result = await self._conn.execute(sql, *args)
+                writes.append("attempt")
+                return result
+            if "INSERT INTO" in sql and ".job_events" in sql:
+                writes.append("event")
+                raise asyncpg.InsufficientPrivilegeError("event insert denied")
+            return await self._conn.execute(sql, *args)
 
         def __getattr__(self, name: str) -> Any:
             return getattr(self._conn, name)
 
-    # One reclaimable row: running, locked by THIS worker (the isolate
-    # snapshot reads the departing worker's own rows), retry budget left,
-    # no cancel in flight - the lease-reclaim arm's exact shape.
-    schema = module_pg_schema.schema_name
-    jid = new_uuid()
-    isolate_worker = new_uuid()
-    now = datetime.now(UTC)
-    await clean_pg_conn.execute(
-        f"""INSERT INTO "{schema}".workers (id, hostname, pid, queues)
-            VALUES ($1, 'isolate-stale-host', 4242, ARRAY['default']::text[])""",
-        isolate_worker,
+    real_connect = asyncpg.connect
+
+    async def fake_connect(dsn: str, **kwargs: object) -> _FailEventConn:
+        return _FailEventConn(await real_connect(module_pg_schema.pg_dsn))
+
+    monkeypatch.setattr(asyncpg, "connect", fake_connect)
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as logs:
+        await isolate_self(_make_deps(schema=schema), worker_id, shutdown)
+
+    assert writes == ["attempt", "event"], (
+        "the probe must reach the event failure only after the real attempt write; "
+        f"otherwise its rollback assertions are vacuous, got {writes!r}"
     )
-    await clean_pg_conn.execute(
-        f"""INSERT INTO "{schema}".jobs (
-                id, actor, queue, payload, payload_schema_ver, max_attempts,
-                retry_kind, status, priority, attempt, metadata,
-                created_at, scheduled_at, locked_by_worker, lock_expires_at,
-                started_at, last_heartbeat_at)
-            VALUES ($1, 'isolate_actor', 'default', '{{}}'::jsonb, 1, 3,
-                'transient', 'running', 0, 0, '{{}}'::jsonb,
-                $2::timestamptz, $2, $3, $2::timestamptz - interval '60 seconds', $2, $2)""",
-        jid,
-        now,
-        isolate_worker,
+    assert shutdown.is_set()
+    assert any(entry["event"] == "isolate-self-failure" for entry in logs)
+    row = await clean_pg_conn.fetchrow(
+        f'SELECT status::text AS status, locked_by_worker FROM "{schema}".jobs WHERE id = $1',
+        job_id,
     )
+    assert row is not None
+    assert row["status"] == "running", (
+        "the failed event write must roll back the arbiter's re-pend, not leave "
+        "a reclaimed row without its audit event"
+    )
+    assert row["locked_by_worker"] == worker_id
+    attempts = await clean_pg_conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1', job_id
+    )
+    events = await clean_pg_conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1', job_id
+    )
+    assert attempts == 0, "the attempt batch must share the failed transaction's fate"
+    assert events == 0
+
+
+# ── Test: isolate_self writes the batched AttemptRow insert ──────────────
+
+
+async def test_isolate_self_writes_a_batched_attempt_insert() -> None:
+    """isolate_self writes the batch's attempt rows in ONE insert, with the
+    arbiter's own per-row values bound as parallel arrays."""
+
+    job_rows: list[dict[str, object]] = [
+        {
+            "id": new_uuid(),
+            "attempt": 1,
+            "started_at": "2025-01-01T00:00:00Z",
+            "status": "pending",
+            "due_at": "2025-01-01T00:00:00Z",
+        },
+        {
+            "id": new_uuid(),
+            "attempt": 2,
+            "started_at": "2025-01-01T00:00:01Z",
+            "status": "crashed",
+            "due_at": "2025-01-01T00:00:01Z",
+        },
+    ]
+    conn = FakeConn(running_ids=[row["id"] for row in job_rows], transitioned_rows=job_rows)
 
     async def fake_connect(
         dsn: str,
@@ -542,71 +600,370 @@ async def test_isolate_self_honours_fr12_case_shape(
         timeout: float,
         command_timeout: float | None = None,
         connection_class: type[object]
-        | None = None,  # Why: the isolate connect now threads the fork guard's connection class; the wrapper accepts and ignores it, the real connection is what the assertions see.
-    ) -> _RecordingIsolateConn:
-        return _RecordingIsolateConn(await real_connect(module_pg_schema.pg_dsn))
+        | None = None,  # Why: the isolate connect now threads the fork guard's connection class; the fakes accept and ignore it, the connection object they return is what the assertions see.
+    ) -> FakeConn:
+        return conn
 
-    import asyncpg as apg
+    with _isolate_connect(fake_connect):
+        worker_id = new_uuid()
+        deps = _make_deps()
+        shutdown = asyncio.Event()
+        await isolate_self(deps, worker_id, shutdown)
 
-    real_connect = apg.connect
-    monkeypatch.setattr(apg, "connect", fake_connect)
-    deps = _make_deps(schema=module_pg_schema.schema_name)
-    shutdown = asyncio.Event()
-    await isolate_self(deps, isolate_worker, shutdown)
-    assert runner, "the disposition UPDATE never ran"
-    sql = runner[0]
-    # The has-budget predicate: 'indefinite' has no attempt ceiling
-    # (its schedule_to_close deadline is its budget), every other
-    # kind is bounded by max_attempts, and 'non_retryable' has no
-    # second attempt at all - see _sweeps._RECLAIM_HAS_BUDGET_SQL,
-    # which this statement shares verbatim.
-    assert "j.retry_kind = 'indefinite'" in sql
-    assert "j.attempt < j.max_attempts AND j.retry_kind != 'non_retryable'" in sql
-    # The reclaim delay is derived from the row's own stamped
-    # RetryPolicy curve (retry_base_seconds/retry_cap_seconds/
-    # retry_backoff/retry_jitter), not a hardcoded flat interval:
-    # a crash/heartbeat reclaim reschedules on the same curve an
-    # application-level failure would.
-    assert "clock_timestamp() +" in sql
-    assert "j.retry_base_seconds" in sql
-    assert "j.retry_cap_seconds" in sql
-    assert "j.retry_backoff" in sql
-    assert "j.retry_jitter" in sql
-    assert "interval '5 seconds'" not in sql, (
-        "isolate_self still stamps a hardcoded flat reclaim delay "
-        "instead of deriving it from the job's own RetryPolicy curve"
-    )
-    assert "WHERE j.id = $1" in sql
-    assert "j.locked_by_worker = $2" in sql
-    # pins: operator intent outranks retry budget. The cancel
-    # arm is evaluated before the budget arm; the cancel columns are
-    # preserved on the arm that honours them; the crashed arm
-    # self-describes on the job row (shape-mirror of the sweep's
-    # WorkerCrashed stamp, with the intentionally distinct class).
-    assert "WHEN j.cancel_phase != 0" in sql
-    assert sql.index("WHEN j.cancel_phase != 0") < sql.index("WHEN (j.retry_kind = 'indefinite'"), (
-        "the cancel arm must be evaluated before the budget arm: "
-        "budget-first re-pends a cancel-in-flight row and wipes the "
-        "operator's cancel"
-    )
-    assert "cancel_phase = CASE WHEN j.cancel_phase != 0 THEN j.cancel_phase ELSE 0 END" in sql, (
-        "the cancel arm must preserve the phase as the audit trail"
-    )
-    assert "THEN 'HeartbeatLost'" in sql, (
-        "the isolate's crashed arm must self-describe on the job row, "
-        "mirroring the sweep's crashed-arm stamp in shape"
-    )
+        assert shutdown.is_set()
+        # Match on the target table, not the statement's first word: the
+        # attempt INSERT is a WITH holder ... INSERT ... statement.
+        insert_calls = [(sql, args) for sql, args in conn.execute_calls if "job_attempts" in sql]
+        assert len(insert_calls) == 1, (
+            f"the batch's attempt rows must ride one insert, got {len(insert_calls)}"
+        )
+        _sql, args = insert_calls[0]
+        # Seven parallel arrays, one entry per attempt row: unnest stops at the
+        # shortest array, so a short or mis-ordered one would silently drop or
+        # mis-attribute rows. One statement per worker, never per row, is what
+        # keeps the walk-away at a constant round-trip count.
+        assert len(args) == 7
+        job_ids, attempts, started_ats, worker_ids, durations, messages, due_ats = args
+        assert list(job_ids) == [row["id"] for row in job_rows]
+        assert list(attempts) == [row["attempt"] for row in job_rows]
+        assert list(started_ats) == [row["started_at"] for row in job_rows]
+        assert list(worker_ids) == [worker_id, worker_id]
+        assert list(durations) == [None, None]
+        assert list(messages) == [None, None]
+        # due_at is the arbiter's OLD.scheduled_at, which the re-pend has
+        # already overwritten on the live row: the statement's RETURNING is the
+        # only place the claim-time due time survives
+        # (01.00.20_04_pre_attempt_due_at.sql). A due_at off clock_timestamp()
+        # or the rescheduled value is the mis-stamp this asserts against.
+        assert list(due_ats) == [row["due_at"] for row in job_rows]
+        # The arbiter is bound to this worker's id: the guard, not the earlier
+        # snapshot, is what makes a row this worker's to transition.
+        assert conn.arbiter_calls[0][1][1] == worker_id
+
+
+# ── Test: isolate_self honours case shape ──────────────────────────
+
+
+@pytest.mark.integration
+async def test_isolate_self_transitions_each_disposition_arm_on_a_real_server(
+    pg_dsn: str,
+) -> None:
+    """One isolate, three rows, three verdicts - read back from the server.
+
+    The disposition is one UPDATE whose CASE decides, per row, between the
+    operator's cancel, the budget re-pend and the crash. Each arm is pinned by
+    the row state it produces, not by the statement's text:
+
+    * a cancel in flight (``cancel_phase != 0``) terminalises as ``cancelled``
+      with the phase preserved as the audit trail - and it does so while the row
+      still has retry budget left, which is what proves operator intent outranks
+      the budget arm rather than sitting after it;
+    * a row with budget left is handed back (``pending``): the live row is
+      rescheduled off its own retry curve, while the attempt row keeps the
+      claim-time due time the write read off its own pre-update row move;
+    * a row with no budget left crashes with the isolate's own error class and
+      message stamped on the row.
+
+    The row also carries which verdict it took into the reclaim outbox and the
+    attempt history: every transitioned row gets an attempt row (the charge it
+    spent) and one ``state_change`` event naming ``isolate_self``.
+    """
+    isolate_worker = new_uuid()
+    async with pg_backend_on_throwaway_schema(pg_dsn, prefix="isolate_arms") as app:
+        schema = app.deps.settings.schema_name
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            await conn.execute(
+                f"""INSERT INTO "{schema}".workers (id, hostname, pid, queues)
+                    VALUES ($1, 'isolate-arms-host', 4242, ARRAY['default']::text[])""",
+                isolate_worker,
+            )
+            # Budget left AND a cancel in flight: only arm ordering decides.
+            cancelled_id = await create_running_job(
+                conn,
+                schema,
+                isolate_worker,
+                attempt=0,
+                max_attempts=3,
+                cancel_phase=1,
+                with_events=False,
+            )
+            repended_id = await create_running_job(
+                conn, schema, isolate_worker, attempt=0, max_attempts=3, with_events=False
+            )
+            crashed_id = await create_running_job(
+                conn, schema, isolate_worker, attempt=3, max_attempts=3, with_events=False
+            )
+            # A distinctive retry curve on all three rows: base = cap = 30 s,
+            # fixed backoff, no jitter. The re-pend must land the row on THIS
+            # curve, so a hardcoded flat delay (or the enqueue default of 5 s)
+            # is visible as a different scheduled_at below.
+            await conn.execute(
+                f'UPDATE "{schema}".jobs SET retry_base_seconds = 30, retry_cap_seconds = 30, '
+                "retry_backoff = 'fixed', retry_jitter = 0 WHERE id = ANY($1::uuid[])",
+                [cancelled_id, repended_id, crashed_id],
+            )
+            # The promoted source's page-width reservation: a terminal arm must
+            # remove it, the re-pend must keep it (it is still live work).
+            await conn.execute(
+                f'UPDATE "{schema}".jobs '
+                "SET metadata = metadata || "
+                '\'{"wf_emit_reservation": {"version": 1, "width": 3}}\'::jsonb '
+                "WHERE id = ANY($1::uuid[])",
+                [cancelled_id, repended_id, crashed_id],
+            )
+        finally:
+            await conn.close()
+
+        deps = app.deps
+        shutdown = asyncio.Event()
+        with structlog.testing.capture_logs() as logs:
+            await isolate_self(deps, isolate_worker, shutdown)
+
+        assert deps.producer_stop_event.is_set(), (
+            "the isolate must stop the claim path before its snapshot: a claim "
+            "landing after the snapshot is re-pended under a live local body"
+        )
+        assert not [entry for entry in logs if entry["event"] == "isolate-self-failure"], (
+            "the isolation itself failed, so the row assertions below would be "
+            "reading an untouched table: " + str([e for e in logs if "error" in e])
+        )
+        assert shutdown.is_set()
+
+        rows = {}
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            for row in await conn.fetch(
+                f"SELECT id, status::text AS status, cancel_phase, error_class, error_message, "
+                f"finished_at, scheduled_at, locked_by_worker, metadata "
+                f'FROM "{schema}".jobs ORDER BY id'
+            ):
+                rows[row["id"]] = row
+            events = await conn.fetch(
+                f'SELECT job_id, detail, occurred_at FROM "{schema}".job_events '
+                "WHERE kind = 'state_change' ORDER BY id"
+            )
+            attempts = await conn.fetch(
+                f'SELECT job_id, error_class FROM "{schema}".job_attempts ORDER BY job_id, attempt'
+            )
+        finally:
+            await conn.close()
+
+        cancelled = rows[cancelled_id]
+        assert cancelled["status"] == "cancelled", (
+            "a cancel in flight must terminalise as cancelled rather than being "
+            f"re-pended on the remaining budget: the arm order put the budget first, got {cancelled['status']!r}"
+        )
+        assert cancelled["cancel_phase"] == 1, (
+            "the honoured cancel must keep its phase as the audit trail"
+        )
+        assert cancelled["finished_at"] is not None
+        assert cancelled["locked_by_worker"] is None
+        assert cancelled["error_class"] is None, "a cancel-honouring row has no failure to describe"
+        assert "wf_emit_reservation" not in json.loads(cancelled["metadata"]), (
+            "the cancelled arm terminalises the row, so the page-width reservation "
+            "must not survive it"
+        )
+
+        repended = rows[repended_id]
+        assert repended["status"] == "pending"
+        assert repended["locked_by_worker"] is None
+        assert repended["finished_at"] is None, "a handed-back row is not finished"
+        repended_event = next(event for event in events if event["job_id"] == repended_id)
+        # Both stamps come from PostgreSQL in the same isolate transaction.
+        # Comparing against the test host's clock would make Docker VM skew or
+        # a loaded scheduler indistinguishable from a wrong retry curve.
+        delay_seconds = (repended["scheduled_at"] - repended_event["occurred_at"]).total_seconds()
+        assert 25 <= delay_seconds <= 35, (
+            "the re-pend must reschedule on the row's OWN retry curve (30 s, fixed, "
+            "no jitter): a flat delay or the enqueue default would hand the row "
+            f"back off-schedule, got {delay_seconds:.1f}s"
+        )
+        assert repended["error_class"] is None
+        assert json.loads(repended["metadata"])["wf_emit_reservation"] == {
+            "version": 1,
+            "width": 3,
+        }, (
+            "a handed-back row is still live work: its reservation key must survive "
+            "the re-pend or the run's derived capacity stops charging it"
+        )
+
+        crashed = rows[crashed_id]
+        assert crashed["status"] == "crashed"
+        assert crashed["error_class"] == "HeartbeatLost", (
+            "the crashed arm must self-describe with the isolate's own class, not "
+            f"the sweep's WorkerCrashed: {crashed['error_class']!r}"
+        )
+        assert "heartbeat" in str(crashed["error_message"]).lower()
+        assert crashed["finished_at"] is not None
+        assert crashed["locked_by_worker"] is None
+        assert "wf_emit_reservation" not in json.loads(crashed["metadata"]), (
+            "the crashed arm terminalises the row, so the page-width reservation "
+            "must not survive it"
+        )
+
+        assert {str(event["job_id"]) for event in events} == {
+            str(cancelled_id),
+            str(repended_id),
+            str(crashed_id),
+        }
+        by_job = {str(event["job_id"]): json.loads(str(event["detail"])) for event in events}
+        assert [
+            by_job[str(job)]["to_state"] for job in (cancelled_id, repended_id, crashed_id)
+        ] == [
+            "cancelled",
+            "pending",
+            "crashed",
+        ]
+        for detail in by_job.values():
+            assert detail["reason"] == "lock_expired"
+            assert detail["cause"] == "isolate_self"
+
+        assert {str(attempt["job_id"]) for attempt in attempts} == {
+            str(cancelled_id),
+            str(repended_id),
+            str(crashed_id),
+        }
+        assert all(attempt["error_class"] == "HeartbeatLost" for attempt in attempts)
+
+        [complete] = [entry for entry in logs if entry["event"] == "isolate-self-complete"]
+        assert (
+            complete["jobs_pending_count"],
+            complete["jobs_crashed_count"],
+            complete["jobs_cancelled_count"],
+            complete["jobs_lost_race_count"],
+        ) == (1, 1, 1, 0)
+
+
+@pytest.mark.integration
+async def test_isolate_self_counts_a_row_a_peer_reclaimed_as_a_lost_race(
+    pg_dsn: str,
+) -> None:
+    """A row the SELECT saw but the arbiter's guard no longer owns is a lost race.
+
+    The leader's sweep can reclaim one of this worker's rows in the
+    SELECT->arbiter window. The guard then leaves it alone (the winner owns
+    that transition), and the isolate must count it as lost rather than
+    reporting a verdict the row never took: the counts in the complete log are
+    the operator's arithmetic (selected = pending + crashed + cancelled +
+    lost_race), and the peer's transition must survive untouched.
+    """
+    isolate_worker = new_uuid()
+    async with pg_backend_on_throwaway_schema(pg_dsn, prefix="isolate_race") as app:
+        schema = app.deps.settings.schema_name
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            await conn.execute(
+                f"""INSERT INTO "{schema}".workers (id, hostname, pid, queues)
+                    VALUES ($1, 'isolate-race-host', 4242, ARRAY['default']::text[])""",
+                isolate_worker,
+            )
+            mine_id = await create_running_job(
+                conn, schema, isolate_worker, attempt=0, with_events=False
+            )
+            stolen_id = await create_running_job(
+                conn, schema, isolate_worker, attempt=0, with_events=False
+            )
+        finally:
+            await conn.close()
+
+        peer = await asyncpg.connect(pg_dsn)
+        snapshot_sql = _SELECT_RUNNING_JOBS_SQL_TEMPLATE.format(schema=schema)
+        module_dsn = app.deps.settings.pg_dsn_direct
+        assert module_dsn is not None
+        # Captured before the patch: inside fake_connect, ``asyncpg.connect`` is
+        # the fake itself.
+        real_connect = asyncpg.connect
+
+        class _PeerReclaimingConn:
+            """Real connection proxy: a peer reclaims one row after the snapshot."""
+
+            def __init__(self, inner: asyncpg.Connection) -> None:
+                self._conn = inner
+                self.reclaimed = False
+
+            async def fetch(self, sql: str, *args: object) -> list[asyncpg.Record]:
+                rows = await self._conn.fetch(sql, *args)
+                if str(sql) == snapshot_sql and not self.reclaimed:
+                    self.reclaimed = True
+                    # The leader's own reclaim, committed from another session:
+                    # the row is now pending and owned by nobody.
+                    await peer.execute(
+                        f"UPDATE \"{schema}\".jobs SET status = 'pending', "
+                        "locked_by_worker = NULL, lock_expires_at = NULL WHERE id = $1",
+                        stolen_id,
+                    )
+                return rows
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._conn, name)
+
+        async def fake_connect(
+            dsn: str,
+            *,
+            timeout: float,
+            command_timeout: float | None = None,
+            connection_class: type[object] | None = None,
+        ) -> _PeerReclaimingConn:
+            return _PeerReclaimingConn(await real_connect(module_dsn))
+
+        with _isolate_connect(fake_connect):
+            deps = app.deps
+            shutdown = asyncio.Event()
+            with structlog.testing.capture_logs() as logs:
+                await isolate_self(deps, isolate_worker, shutdown)
+        await peer.close()
+
+        assert shutdown.is_set()
+        [complete] = [entry for entry in logs if entry["event"] == "isolate-self-complete"]
+        assert complete["jobs_lost_race_count"] == 1, (
+            "the peer-reclaimed row was selected but never transitioned by this "
+            f"worker: {complete!r}"
+        )
+        assert complete["jobs_pending_count"] == 1, (
+            "only this worker's own row may be re-pended by this worker"
+        )
+
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            statuses = {
+                row["id"]: (row["status"], row["locked_by_worker"])
+                for row in await conn.fetch(
+                    f'SELECT id, status::text AS status, locked_by_worker FROM "{schema}".jobs'
+                )
+            }
+            stolen_events = await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1', stolen_id
+            )
+        finally:
+            await conn.close()
+
+        assert statuses[mine_id][0] == "pending"
+        assert statuses[stolen_id] == ("pending", None), (
+            "the peer's reclaim must survive untouched: the loser must not "
+            f"re-pend or re-stamp it, got {statuses[stolen_id]!r}"
+        )
+        assert stolen_events == 0, (
+            "a row this worker did not transition must get no reclaim event from it"
+        )
 
 
 # ── Test: asyncio.shield on terminal writes ───────────────────────────────
 
 
-async def test_isolate_self_shields_terminal_writes() -> None:
-    """Terminal writes in isolate_self survive task cancellation via asyncio.shield.
+async def test_isolate_self_shields_terminal_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The isolation transaction runs shielded from outer task cancellation.
 
-    Verifies that the transaction block (fetch + update + insert) passes
-    through asyncio.shield, so mid-flight cancellation cannot strand
-    PG in an inconsistent state.
+    ``isolate_self`` is awaited from shutdown paths that are themselves
+    cancellable (a SIGTERM handler with its own deadline). Without the shield, a
+    cancel arriving mid-transaction aborts the COMMIT and leaves the worker's
+    rows ``running`` behind a process that is exiting - the row only a
+    lock-lease expiry can recover. The shield lives in
+    :func:`taskq._shield.shield_with_retrieval` (it, not the heartbeat module,
+    is the caller of ``asyncio.shield``), so the module-local binding patched
+    here is that module's own ``asyncio``: exactly one shielded call.
     """
     shield_calls: list[object] = []
     _real_shield = asyncio.shield
@@ -615,46 +972,37 @@ async def test_isolate_self_shields_terminal_writes() -> None:
         shield_calls.append(coro)
         return await _real_shield(coro)  # type: ignore[arg-type] # Why: coro wraps _inner; passthrough to real shield.
 
-    import taskq.worker.heartbeat as hb_mod
+    patch_ns(monkeypatch, shield_mod, "asyncio", shield=_tracking_shield)
+    shield_job_id = new_uuid()
+    conn = FakeConn(
+        running_ids=[shield_job_id],
+        transitioned_rows=[
+            {
+                "id": shield_job_id,
+                "attempt": 0,
+                "started_at": "2025-01-01T00:00:00Z",
+                "status": "pending",
+                "due_at": "2025-01-01T00:00:00Z",
+            }
+        ],
+    )
 
-    hb_mod.asyncio.shield = _tracking_shield  # type: ignore[method-assign]
-    try:
-        conn = FakeConn(
-            fetch_rows=[
-                {
-                    "id": new_uuid(),
-                    "attempt": 0,
-                    "started_at": "2025-01-01T00:00:00Z",
-                    "max_attempts": 3,
-                    "retry_kind": "transient",
-                }
-            ]
-        )
+    async def fake_connect(
+        dsn: str,
+        *,
+        timeout: float,
+        command_timeout: float | None = None,
+        connection_class: type[object]
+        | None = None,  # Why: the isolate connect now threads the fork guard's connection class; the fakes accept and ignore it, the connection object they return is what the assertions see.
+    ) -> FakeConn:
+        return conn
 
-        async def fake_connect(
-            dsn: str,
-            *,
-            timeout: float,
-            command_timeout: float | None = None,
-            connection_class: type[object]
-            | None = None,  # Why: the isolate connect now threads the fork guard's connection class; the fakes accept and ignore it, the connection object they return is what the assertions see.
-        ) -> FakeConn:
-            return conn
-
-        import asyncpg as apg
-
-        orig_pg_connect = apg.connect
-        apg.connect = fake_connect  # type: ignore[method-assign]
-        try:
-            deps = _make_deps()
-            shutdown = asyncio.Event()
-            await isolate_self(deps, new_uuid(), shutdown)
-            assert len(shield_calls) == 1
-            assert shutdown.is_set()
-        finally:
-            apg.connect = orig_pg_connect  # type: ignore[method-assign]
-    finally:
-        hb_mod.asyncio.shield = _real_shield  # type: ignore[method-assign]
+    with _isolate_connect(fake_connect):
+        deps = _make_deps()
+        shutdown = asyncio.Event()
+        await isolate_self(deps, new_uuid(), shutdown)
+        assert len(shield_calls) == 1
+        assert shutdown.is_set()
 
 
 # ── Bounded conn close in the finally path ──────────────────────────────
@@ -673,8 +1021,6 @@ async def test_isolate_self_terminates_hung_conn_close(
 ) -> None:
     """A hung conn.close() in isolate_self's finally is terminated after the
     bounded timeout; isolate_self still completes and signals shutdown."""
-    import taskq.worker.heartbeat as hb_mod
-
     monkeypatch.setattr(hb_mod, "CLOSE_TIMEOUT_SECS", 0.05)
     conn = FakeConn()
     conn.close_wait.clear()  # close() blocks forever from now on
@@ -689,9 +1035,7 @@ async def test_isolate_self_terminates_hung_conn_close(
     ) -> FakeConn:
         return conn
 
-    import asyncpg as apg
-
-    monkeypatch.setattr(apg, "connect", fake_connect)  # type: ignore[method-assign]
+    monkeypatch.setattr(asyncpg, "connect", fake_connect)
     deps = _make_deps()
     shutdown = asyncio.Event()
     # Why the outer timeout: unguarded, the finally awaited conn.close()
@@ -721,9 +1065,7 @@ async def test_isolate_self_fast_close_not_terminated(
     ) -> FakeConn:
         return conn
 
-    import asyncpg as apg
-
-    monkeypatch.setattr(apg, "connect", fake_connect)  # type: ignore[method-assign]
+    monkeypatch.setattr(asyncpg, "connect", fake_connect)
     deps = _make_deps()
     shutdown = asyncio.Event()
     await isolate_self(deps, new_uuid(), shutdown)
@@ -805,13 +1147,13 @@ async def test_isolate_self_cancels_live_actors_and_excludes_their_rows() -> Non
 
     import asyncpg as apg
 
-    monkeypatch_orig = apg.connect
-    apg.connect = fake_connect  # type: ignore[method-assign]
+    mp = pytest.MonkeyPatch()
+    mp.setattr(apg, "connect", fake_connect)
     try:
         shutdown = asyncio.Event()
         await asyncio.wait_for(isolate_self(deps, new_uuid(), shutdown), timeout=10.0)
     finally:
-        apg.connect = monkeypatch_orig  # type: ignore[method-assign]
+        mp.undo()
 
     # The actor got the cancelling-phase treatment: cooperative event, the
     # shutdown origin stamp (the interrupt arm's routing key), and the
@@ -824,15 +1166,13 @@ async def test_isolate_self_cancels_live_actors_and_excludes_their_rows() -> Non
     )
     assert entry_task.done()
 
-    # The re-pend's SELECT excluded the owned row: the exclusion binds the
-    # row's id and the claim epoch this process holds it at.
-    assert len(conn.fetch_calls) == 1
-    _sql, fetch_args = conn.fetch_calls[0]
-    assert len(fetch_args) == 3
-    assert job_id in fetch_args[1], (
+    assert len(conn.select_calls) == 1
+    _sql, select_args = conn.select_calls[0]
+    assert len(select_args) == 3
+    assert job_id in cast("list[object]", select_args[1]), (
         "the re-pend selection must exclude the row the local actor owns"
     )
-    assert fetch_args[2] == [1], (
+    assert select_args[2] == [1], (
         "the exclusion must name the claim epoch this process holds the row at"
     )
     assert shutdown.is_set()
@@ -858,32 +1198,18 @@ async def test_isolate_self_excludes_claim_intent_rows() -> None:
     # only a claim intent, no registered entry: the exact window shape.
     deps.active_jobs.mark_claimed(job_id, 1)
 
-    row: dict[str, object] = {
-        "id": job_id,
-        "attempt": 1,
-        "claim_epoch": 1,
-        "started_at": "2025-01-01T00:00:00Z",
-        "max_attempts": 3,
-        "retry_kind": "transient",
-        "cancel_phase": 0,
-    }
-
-    class _ExclusionAwareConn(FakeConn):
-        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
-            self.fetch_calls = getattr(self, "fetch_calls", [])
-            self.fetch_calls.append((sql, args))
-            # Mirror the statement's exclusion predicate: a row whose
-            # (id, claim_epoch) pair is bound never comes back, so a missed
-            # exclusion shows up here as a re-pended row rather than only as
-            # a bad bind.
-            excluded = set(zip(args[1], args[2], strict=True)) if len(args) > 2 else set()
-            return [
-                candidate
-                for candidate in self._fetch_rows
-                if (candidate["id"], candidate["claim_epoch"]) not in excluded
-            ]
-
-    conn = _ExclusionAwareConn(fetch_rows=[row])
+    conn = FakeConn(
+        running_ids=[job_id],
+        transitioned_rows=[
+            {
+                "id": job_id,
+                "attempt": 1,
+                "started_at": "2025-01-01T00:00:00Z",
+                "status": "pending",
+                "due_at": "2025-01-01T00:00:00Z",
+            }
+        ],
+    )
 
     async def fake_connect(
         dsn: str,
@@ -892,30 +1218,26 @@ async def test_isolate_self_excludes_claim_intent_rows() -> None:
         command_timeout: float | None = None,
         connection_class: type[object]
         | None = None,  # Why: the isolate connect now threads the fork guard's connection class; the fakes accept and ignore it, the connection object they return is what the assertions see.
-    ) -> _ExclusionAwareConn:
+    ) -> FakeConn:
         return conn
 
     import asyncpg as apg
 
-    orig_connect = apg.connect
-    apg.connect = fake_connect  # type: ignore[method-assign] # Why: patching asyncpg.connect for unit test; restored in finally.
-    try:
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(apg, "connect", fake_connect)
         shutdown = asyncio.Event()
         await asyncio.wait_for(isolate_self(deps, new_uuid(), shutdown), timeout=10.0)
-    finally:
-        apg.connect = orig_connect  # type: ignore[method-assign]
 
-    # The exclusion arrays carry the intent's id and its claim epoch even
-    # though the registry holds no entry for it.
-    assert len(conn.fetch_calls) == 1
-    _sql, fetch_args = conn.fetch_calls[0]
-    assert len(fetch_args) == 3
-    assert job_id in fetch_args[1], (
+    assert len(conn.select_calls) == 1
+    _sql, select_args = conn.select_calls[0]
+    assert len(select_args) == 3
+    assert job_id in cast("list[object]", select_args[1]), (
         "the re-pend selection must exclude the claimed-but-unregistered row"
     )
-    assert fetch_args[2] == [1], "the exclusion must name the claim epoch the intent stands at"
-    # The row was not re-pended: no disposition UPDATE, no crashed
-    # attempt INSERT, the local body's epoch keeps the row.
+    assert select_args[2] == [1], "the exclusion must name the claim epoch the intent stands at"
+    assert conn.arbiter_calls == [], (
+        "an empty re-pend selection must not fire the arbiter statement"
+    )
     assert conn.execute_calls == [], "the claim intent's row must never enter the isolate's re-pend"
     assert shutdown.is_set()
 
@@ -980,14 +1302,11 @@ async def test_isolate_self_preserves_an_already_cancelled_entry() -> None:
 
     import asyncpg as apg
 
-    orig_connect = apg.connect
-    apg.connect = fake_connect  # type: ignore[method-assign]  # Why: patching asyncpg.connect for unit test; restored in finally.
-    try:
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(apg, "connect", fake_connect)
         with structlog.testing.capture_logs() as logs:
             shutdown = asyncio.Event()
             await asyncio.wait_for(isolate_self(deps, new_uuid(), shutdown), timeout=10.0)
-    finally:
-        apg.connect = orig_connect  # type: ignore[method-assign]
 
     assert origin_stamps == [], (
         "isolate must not overwrite the entry's cancel origin: the "
@@ -1073,15 +1392,12 @@ async def test_isolate_self_does_not_double_cancel_an_unwinding_consumer() -> No
 
     import asyncpg as apg
 
-    orig_connect = apg.connect
-    apg.connect = fake_connect  # type: ignore[method-assign]  # Why: patching asyncpg.connect for unit test; restored in finally.
-    try:
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(apg, "connect", fake_connect)
         with structlog.testing.capture_logs() as logs:
             shutdown = asyncio.Event()
             await asyncio.wait_for(isolate_self(deps, new_uuid(), shutdown), timeout=10.0)
-    finally:
-        apg.connect = orig_connect  # type: ignore[method-assign]
-        await asyncio.gather(entry_task, return_exceptions=True)
+    await asyncio.gather(entry_task, return_exceptions=True)
 
     assert write_finished.is_set(), (
         "isolate_self double-cancelled a consumer already unwinding its terminal "
@@ -1149,20 +1465,17 @@ async def test_isolate_self_warns_and_proceeds_when_an_actor_ignores_cancellatio
 
     import asyncpg as apg
 
-    orig_connect = apg.connect
-    apg.connect = fake_connect  # type: ignore[method-assign]  # Why: patching asyncpg.connect for unit test; restored in finally.
-    try:
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(apg, "connect", fake_connect)
         with structlog.testing.capture_logs() as logs:
             shutdown = asyncio.Event()
             await asyncio.wait_for(isolate_self(deps, new_uuid(), shutdown), timeout=10.0)
-    finally:
-        apg.connect = orig_connect  # type: ignore[method-assign]
-        # The stubborn task outlived the join; retire it so the leaked-task
-        # guard sees a clean loop.
-        park.set()
-        entry_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await entry_task
+    # The stubborn task outlived the join; retire it so the leaked-task
+    # guard sees a clean loop.
+    park.set()
+    entry_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await entry_task
 
     timeouts = [e for e in logs if e["event"] == "isolate-self-actor-join-timeout"]
     assert len(timeouts) == 1, (
@@ -1197,10 +1510,7 @@ async def test_isolate_self_refuses_a_schema_that_is_not_an_identifier() -> None
     async def _no_connect(*args: object, **kwargs: object) -> None:
         raise AssertionError("isolate must not open a connection for an invalid schema")
 
-    orig_connect = apg.connect
-    apg.connect = _no_connect  # type: ignore[method-assign]  # Why: patching asyncpg.connect for unit test; restored in finally.
-    try:
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(apg, "connect", _no_connect)
         with pytest.raises(ValueError, match="invalid schema identifier"):
             await isolate_self(deps, new_uuid(), asyncio.Event())
-    finally:
-        apg.connect = orig_connect  # type: ignore[method-assign]

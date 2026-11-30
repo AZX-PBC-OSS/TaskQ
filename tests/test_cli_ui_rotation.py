@@ -26,14 +26,21 @@ pytest.importorskip("fastapi")
 from taskq.auth import PgCredential, ReloadSchedule, make_pg_pool_factory
 from taskq.settings import TaskQSettings
 from taskq.testing.assertions import wait_for
+from tests._pg_capability_stub import pg_capability_checkout
 
 pytestmark = [pytest.mark.fastapi]
 
 
 class _FakePool:
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, server_version_num: int = 180006) -> None:
         self.name = name
+        self.server_version_num = server_version_num
         self.closed = asyncio.Event()
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup and rotation probes read startup metadata, so their
+        # checkout settles without adding a statement to these lifecycle tests.
+        return pg_capability_checkout(self.server_version_num)
 
     async def close(self) -> None:
         self.closed.set()
@@ -200,6 +207,35 @@ async def test_a_failed_rebuild_leaves_the_live_pool_serving(
     entry = next(e for e in logs if e["event"] == "credentials-reload-failed")
     assert entry["error_type"] == "RuntimeError"
     assert entry["cause"] == "trigger"
+
+
+async def test_a_below_floor_rebuild_is_closed_and_never_published(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rotation refuses an unsupported replacement before swapping the live pool."""
+    provider = _LeaseProvider(lease_duration=None)
+    factory = _lease_factory(provider, configured=3600.0)
+    built, create_pool = _pools()
+    app = _capture_ui_app(monkeypatch, factory)
+
+    with patch("asyncpg.create_pool", new=create_pool), structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(10):
+            async with app.router.lifespan_context(app):
+                replacement = _FakePool("below-floor", server_version_num=170005)
+
+                async def _below_floor(**_: Any) -> _FakePool:
+                    return replacement
+
+                create_pool.side_effect = _below_floor
+                os.kill(os.getpid(), signal.SIGHUP)
+                await wait_for(replacement.closed, timeout=5.0)
+                for _ in range(20):
+                    await asyncio.sleep(0)
+                assert app.state.pg_pool is built[0]
+                assert built[0].closed.is_set() is False
+
+    entry = next(e for e in logs if e["event"] == "credentials-reload-failed")
+    assert entry["error_type"] == "UnsupportedPostgresVersionError"
 
 
 # ── Provider lifecycle ────────────────────────────────────────────────

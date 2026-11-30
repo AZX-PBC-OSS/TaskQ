@@ -94,6 +94,7 @@ class _DepsStandIn:
                 "notify_listener_setup_timeout": setup_timeout,
                 "reload_factory_timeout": factory_timeout,
                 "pg_dsn_direct": None,
+                "pg_tcp_keepalive": False,
             },
         )()
 

@@ -27,6 +27,7 @@ from taskq.testing.assertions import wait_for, wait_for_condition
 from taskq.worker._bootstrap import _reload_coordinator_loop
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.shutdown import ShutdownPhase
+from tests._pg_capability_stub import pg_capability_checkout
 
 # ── Test helpers ───────────────────────────────────────────────────────
 
@@ -57,6 +58,11 @@ class _FakePool:
         # wait that cannot observe a half-applied reload (and never a
         # fixed sleep racing the drain under load).
         self.closed_event = asyncio.Event()
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub).
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         self.closed = True

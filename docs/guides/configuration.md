@@ -70,7 +70,7 @@ TASKQ_ENVIRONMENT=development
 
 Unknown `TASKQ_*` environment variables and `.env` keys still load **noiselessly** at settings time: the loader reads only the field names it defines, so `TASKQ_MAX_CONCURENCY=4` (missing the second C), a wrong prefix (`TASKQ_MAXCONCURRENCY`), or a variable that never existed is ignored without a warning, and the field it was meant to set applies its documented default. The loader stays permissive on purpose — rejecting unknown keys would break forward and backward compatibility across rolling deploys (a newer pod's extra variable must not fail an older pod's load) and would fight the dotenv cascade, where keys legitimately migrate between files and the process environment.
 
-The detection lives in **`taskq doctor`**, which scans the process environment for `TASKQ_`-prefixed names that match no field of the settings models (`TaskQSettings`, `WorkerSettings`, and the `TASKQ_OIDC_*` / `TASKQ_SAML_*` SSO sub-configs). Each unknown name is a finding naming it, stating the consequence ("a typo applies defaults silently"), and suggesting the closest real setting name — `TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS` is reported with "did you mean TASKQ_MAX_PENDING_LOCK_TIMEOUT_MS?". Run it as the deploy smoke test's config-drift arm; the deprecated-`no-op` settings that do still load (e.g. `TASKQ_DISPATCH_SCOPE_BY_HOME_QUEUE`) are known names to the scan and keep their worker-startup announcement.
+The detection lives in **`taskq doctor`**, which scans the process environment and the `.env*` cascade for `TASKQ_`-prefixed names that match no field of the settings models (`TaskQSettings`, `WorkerSettings`, and the `TASKQ_OIDC_*` / `TASKQ_SAML_*` SSO sub-configs). Each unknown name is a finding naming it, stating the consequence ("a typo applies defaults silently"), and suggesting the closest real setting name — `TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS` is reported with "did you mean TASKQ_MAX_PENDING_LOCK_TIMEOUT_MS?". Run it as the deploy smoke test's config-drift arm; the deprecated-`no-op` settings that do still load (e.g. `TASKQ_DISPATCH_SCOPE_BY_HOME_QUEUE`) are known names to the scan and keep their worker-startup announcement.
 
 ---
 
@@ -81,15 +81,23 @@ Applies to all commands: `worker`, `migrate`, `ui serve`, `health`.
 | Env Var | Type | Default | Description | Used By |
 |---|---|---|---|---|
 | `TASKQ_PG_DSN` | `PostgresDsn` | `postgresql://taskq:taskq@localhost:5432/taskq` | Direct (non-PgBouncer) DSN. LISTEN/NOTIFY and advisory locks require a session-mode connection. | all |
-| `TASKQ_PG_IS_POOLED` | `bool` | `false` | Declare that the DSN(s) TaskQ builds pools from route through a transaction-mode pooler (PgBouncer `pool_mode=transaction`, RDS Proxy, Supavisor). asyncpg cannot detect a pooler from the wire protocol, so the operator declares the topology. When `true`, every pool TaskQ builds disables the prepared-statement cache (`statement_cache_size=0`, `max_cached_statement_lifetime=0`, overriding the two knobs below) so a prepared statement can never cross a pooler's server-connection remap, and the worker treats pooler-remap statement errors (SQLSTATE `26000`, `42P05`) as transient instead of loud errors. Applies only to pools TaskQ builds; bring-your-own pools must set the same `create_pool` kwargs themselves. | all |
+| `TASKQ_PG_IS_POOLED` | `bool` | `false` | Declare that the DSN(s) TaskQ builds pools from route through a transaction-mode pooler (PgBouncer `pool_mode=transaction`, RDS Proxy, Supavisor). asyncpg cannot detect a pooler from the wire protocol, so the operator declares the topology. When `true`, every pool that actually reaches the declared pooler disables the prepared-statement cache (`statement_cache_size=0`, `max_cached_statement_lifetime=0`, overriding the two knobs below) so a prepared statement can never cross a pooler's server-connection remap. Direct roles in a split-DSN topology keep their caches; `TASKQ_PG_POOLER_PREPARED_STATEMENTS` can re-enable them on pooler-facing roles. The worker treats pooler-remap statement errors (SQLSTATE `26000`, `42P05`) as transient instead of loud errors. Applies only to pools TaskQ builds; bring-your-own pools must set the same `create_pool` kwargs themselves. | all |
+| `TASKQ_PG_DIRECT_TLS` | `bool` | `false` | Connect to Postgres with direct TLS (TLS from the first byte, negotiated by the `postgresql` ALPN protocol, PostgreSQL 17+) instead of STARTTLS. Applied to every pool TaskQ builds and every dedicated connection it opens, including the `TaskQ` client's pool and LISTEN connection. Requires an explicit `sslmode=require`, `verify-ca` or `verify-full` in the DSN; a missing sslmode or `disable`/`allow`/`prefer` raises dotenvmodel's `ValidationError` at settings load naming the conflict, never a silent fallback to STARTTLS. Leave `false` behind a PgBouncer or a server without TLS — except on PgBouncer 1.25+, which can terminate direct TLS on the client leg itself (see the [PgBouncer Configuration Pattern](#pgbouncer-configuration-pattern); its own server leg is configured separately). | all |
 | `TASKQ_SCHEMA_NAME` | `str` | `taskq` | Postgres schema for all TaskQ tables. Must match `^[A-Za-z_][A-Za-z0-9_]*$`. Read by workers, the CLI, the admin UI **and** the `TaskQ` client (an explicit `schema=` argument to `TaskQ(...)` wins; otherwise the client resolves this variable through the same process-env → `.env` cascade the worker reads, validating it alone; an unrelated malformed `TASKQ_*` value cannot break `TaskQ()` construction). | all |
-| `TASKQ_STATEMENT_CACHE_SIZE` | `int` | `512` | Size of the per-connection prepared-statement LRU asyncpg keeps on every pool TaskQ builds. asyncpg's default of 100 thrashes on TaskQ's read paths (`list_jobs` alone renders 384+ filter-combination variants). `0` disables the cache (see [The `0` convention](#the-0-convention)). Applies only to pools TaskQ builds; bring-your-own pools must pass the same `create_pool` kwarg themselves. See [ops.md: Database performance knobs](ops.md#database-performance-knobs). | all |
+| `TASKQ_STATEMENT_CACHE_SIZE` | `int` | `512` | Size of the per-connection prepared-statement LRU asyncpg keeps on TaskQ's role pools (the per-slot actor pool caps it at 32 to bound generated-SQL memory). asyncpg's default of 100 thrashes on TaskQ's read paths (`list_jobs` alone renders 384+ filter-combination variants). `0` disables the cache (see [The `0` convention](#the-0-convention)). Applies only to pools TaskQ builds; bring-your-own pools must pass the same `create_pool` kwarg themselves. See [ops.md: Database performance knobs](ops.md#database-performance-knobs). | all |
 | `TASKQ_MAX_CACHED_STATEMENT_LIFETIME` | `int` (seconds) | `3600` | How long a prepared statement may stay in asyncpg's per-connection cache on every pool TaskQ builds. asyncpg's default of 300 s re-prepares statements on long-lived workers. `0` caches indefinitely: the *opposite* polarity of `TASKQ_STATEMENT_CACHE_SIZE` two rows up (see [The `0` convention](#the-0-convention)). Same TaskQ-built-pools-only scope as `TASKQ_STATEMENT_CACHE_SIZE`. | all |
+| `TASKQ_MAX_CACHEABLE_STATEMENT_SIZE` | `int` (bytes) | `131072` | Longest statement text asyncpg prepares and caches on every role-aware pool TaskQ builds. asyncpg's own default is 15 KiB, which is below TaskQ's largest rendered write statement (the comment-stripped dispatch claim is ~20 KB, the reclaim sweep ~5 KB — the sizes `tests/test_sql_comment_strip.py` pins), so with the shipped default the claim was re-parsed and re-planned on every round no matter what `TASKQ_STATEMENT_CACHE_SIZE` said. 128 KiB covers it with headroom. The per-connection cost is at most this value times `TASKQ_STATEMENT_CACHE_SIZE`; direct dispatcher connections pin `plan_cache_mode = force_custom_plan` at connect and in each release-reset batch, so every cached claim is planned against the values it binds without an extra claim-round statement; a dispatcher behind a transaction pooler keeps the large claim unnamed instead. The standalone `make_pg_pool_factory` retains asyncpg's 15 KiB default unless explicitly configured, because it has no role/topology argument. Min: 1024. | all |
+| `TASKQ_PG_POOLER_PREPARED_STATEMENTS` | `bool` | `false` | Opt into prepared statements across a transaction-mode pooler, for a PgBouncer >= 1.21 configured with `max_prepared_statements > 0` (`0` disables tracking, so the opt-in has nothing to rely on). Under `TASKQ_PG_IS_POOLED` the cache is otherwise forced to `0`/`0`; setting this keeps the tuned statement-cache pair on the pooler-facing roles instead, and the dispatcher pool keeps asyncpg's 15 KiB cacheable cap (its claim statements are executed as unnamed, always custom-plan statements). Requires `TASKQ_PG_IS_POOLED=true`: with no declared pooler there is no pooler-facing role to act on, so the combination is refused at load rather than left as a silent no-op. Only correct when the pooler really does track prepared statements across server-connection remaps; on a plain transaction-mode pooler the first rebind fails with SQLSTATE `26000`. | all |
 | `TASKQ_REDIS_URL` | `RedisDsn \| None` | `None` | Optional Redis URL. Required for real-time SSE progress fanout in the admin UI. | worker, ui serve |
-| `TASKQ_PG_CREDENTIAL_PROVIDER` | `str \| None` | `None` | `module:attr` reference to a `PgCredentialProvider`. Overridden by `--pg-credential-provider` on `taskq worker` / `migrate` / `ui serve`. See [Managed identities](managed-identities.md). | worker, migrate, ui serve |
+| `TASKQ_PG_CREDENTIAL_PROVIDER` | `str \| None` | `None` | `module:attr` reference to a `PgCredentialProvider`. Overridden by `--pg-credential-provider` on `taskq worker` / `migrate` / `ui serve` / `doctor`. See [Managed identities](managed-identities.md). | worker, migrate, ui serve, doctor |
 | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `str \| None` | `None` | `module:attr` reference to a `RedisCredentialProvider`. Requires `TASKQ_REDIS_URL`. Overridden by `--redis-credential-provider`. | worker, ui serve |
 | `TASKQ_RELOAD_INTERVAL` | `float \| None` (seconds) | `None` (derived from the lease) | Cadence of the credential hot-reload (the same path as SIGHUP): every provider-backed pool and connection is rebuilt on a fresh credential with no external signal required; the rotation path for platforms without SIGHUP (e.g. Windows) and for hands-off scheduled rotation (e.g. ~720 s for AWS IAM's 15-minute tokens). Unset, the cadence is derived from the lease the provider grants when it reports one: a Vault dynamic credential is rebuilt at half its lease TTL (`taskq.auth.ReloadSchedule`); a username-bearing provider that reports no lease warns at startup, and only SIGHUP / `deps.request_reload()` rotate it. Only factory-backed resources are rebuilt; DSN/static credentials are unaffected. Must be > 0. | worker, ui serve |
 | `TASKQ_ENVIRONMENT` | `str \| None` | `None` | Deployment label; does not select `.env` files (that is `ENV`'s job). Values `dev` or `development` suppress the unauthenticated-admin warning. Any other value triggers it. | all |
+| `TASKQ_POOL_MAX_INACTIVE_LIFETIME` | `float` (seconds) | `300.0` | asyncpg `max_inactive_connection_lifetime`: closes connections idle longer than this. Applied to every pool TaskQ builds (worker role pools, the per-slot pool, the `TaskQ` client pool, the CLI/UI pools), and each pool jitters the value by up to 25% in either direction so a fleet booted together does not recycle every warmed connection on the same tick. Every pool keeps its maintained floor at 0 unless `TASKQ_POOL_MIN_SIZE` says otherwise. | all |
+| `TASKQ_POOL_MIN_SIZE` | `str` | `auto` | asyncpg `min_size` floor. `auto` resolves to `0` when a credential provider is active (a maintained floor pins a connection that then never rotates onto a fresh credential) and `1` for a static-DSN pool, so a quiet pool keeps one warm connection instead of draining to zero. A non-zero value exempts that many connections from `TASKQ_POOL_MAX_INACTIVE_LIFETIME`. Set a non-negative integer to pin the floor yourself on a static-credential pool; a non-zero floor is refused at load when `TASKQ_PG_CREDENTIAL_PROVIDER` is set, because it would prevent credential rotation. A value above a role pool's own maximum (`TASKQ_DISPATCHER_POOL_SIZE`, `TASKQ_HEARTBEAT_POOL_SIZE`, the derived `TASKQ_MAX_CONCURRENCY * 1.5`) is likewise refused at load, naming every ceiling that has to rise. | all |
+| `TASKQ_POOL_MAX_QUERIES` | `int` | `1000000` | asyncpg `max_queries`: how many queries a pooled connection serves before the pool closes it and opens a replacement, inline on the releasing checkout. asyncpg's own 50 000 recycles a connection every few minutes on a busy worker, and each replacement pays a TCP connect, a TLS handshake and (on a managed identity) a credential fetch on the hot path. Min: 1. | all |
+| `TASKQ_PG_CONNECT_TIMEOUT` | `float` (seconds) | `10.0` | Per-host connect timeout for every pool TaskQ builds (asyncpg's `timeout`; its own default is 60 s). Bounds connection establishment only, never a query (that is the pool's `command_timeout`). Must be >= 1.0. | all |
+| `TASKQ_PG_TCP_KEEPALIVE` | `bool` | `true` | Set `SO_KEEPALIVE` (30 s idle, 5 s interval, 3 probes) on every PostgreSQL socket TaskQ owns: the pooled connections (worker role pools, the per-slot pool, the `TaskQ` client pool, the CLI/UI pools), the dedicated LISTEN and leader/election/cron connections, and the client's reclaim LISTEN connection. A load balancer or NAT between a worker and its database drops an idle flow silently; without keepalive the next statement discovers it as a dead connection mid-round. Set `false` only behind a proxy that strips the option. | all |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `float` (seconds) | `5.0` | Bounds every wait an admin UI or progress request makes for a backend resource before its own query runs: a Postgres pool checkout and a Redis read. A pool with every connection wedged, or a black-holed broker, answers the request with `503` (`Retry-After: 2`) after this long instead of hanging it, and every request behind it, until the client gives up; the query itself is bounded by the pool's `command_timeout`. Must be > 0. | ui serve |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `int` | `50` | Maximum concurrent SSE connections the admin UI will serve. Min: 1. | ui serve |
 | `TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` | `int` | `50` | Maximum concurrent per-job progress SSE streams this process will serve. Each stream holds a Redis pubsub subscription and an asyncio task for as long as the client stays connected, so an uncapped endpoint is a resource-exhaustion surface on the app hosting the pipeline. Min: 1. | ui serve |
@@ -146,7 +154,7 @@ Extends `TaskQSettings`. All fields below apply to the worker process only.
 
 | Env Var | Type | Default | Description | Constraints |
 |---|---|---|---|---|
-| `TASKQ_PG_DSN_DIRECT` | `PostgresDsn \| None` | falls back to `TASKQ_PG_DSN` | Bypasses PgBouncer. Used by `dispatcher_pool`, `heartbeat_pool`, `notify_conn`, and `leader_conn`. | n/a |
+| `TASKQ_PG_DSN_DIRECT` | `PostgresDsn \| None` | `None` (falls back to `TASKQ_PG_DSN`) | Non-pooler endpoint for the dispatcher, heartbeat and per-slot pools; used by `dispatcher_pool`, `heartbeat_pool`, `notify_conn`, and `leader_conn`. Combined with `TASKQ_PG_IS_POOLED` it is what keeps those roles' prepared-statement caches on: the split is real only when the two roles dial **different endpoints** (`same_pg_endpoint` percent-decodes host and database, with the host compared case-insensitively and the database compared case-sensitively, defaulting a missing port to 5432). Templating the same PgBouncer URL into both role variables is not a split — every role then reaches the pooler and is treated as pooler-facing, failing closed toward a cold statement cache rather than a cache on a remapping connection. | n/a |
 | `TASKQ_PG_DSN_POOLED` | `PostgresDsn \| None` | falls back to `TASKQ_PG_DSN` | May route through PgBouncer transaction mode. Used by `worker_pool` only. | n/a |
 
 ### Pool Sizing
@@ -155,6 +163,7 @@ Extends `TaskQSettings`. All fields below apply to the worker process only.
 |---|---|---|---|---|
 | `TASKQ_DISPATCHER_POOL_SIZE` | `int` | `4` | Max connections for the dispatcher pool. | Min: 1 |
 | `TASKQ_DISPATCHER_COMMAND_TIMEOUT` | `float` (seconds) | `5.0` | Per-query timeout for the dispatcher pool and the TaskQ-built leader connections (election, cron, monitor), and the single deadline wrapped around each period-1 leader-loop iteration (`scheduled_wake`, cron): a stalled PG errors the iteration instead of hanging the loop past its staleness budget. When the watchdog is enabled, load fails unless `timeout + 1.0 < max(1.0 × TASKQ_WATCHDOG_TICK_GRACE_FACTOR, TASKQ_WATCHDOG_STALE_FLOOR)` for the period-1 leader loops (the producer loop is not checked), so a timeout-capped iteration can never false-trip the stale-loop detector. **At defaults this caps the value just under `9.0`**: a larger value fails at settings load and the worker will not start. Raising it requires raising `TASKQ_WATCHDOG_STALE_FLOOR` too; see [Validation Constraints](#validation-constraints). (Default was 10.0 before 1.x: equal to the floor, which produced exactly that false trip.) For the dispatcher **pool** this configured value is the floor of the applied bound, not the bound itself; it is re-derived upward from a widened admission lock budget; see [Derived Values](#derived-values). | Min: 1.0; must be < 9.0 at default watchdog settings; cross-field, see above |
+| `TASKQ_SLOT_COMMAND_TIMEOUT` | `float \| None` (seconds) | `None` (unbounded) | Per-statement timeout for the per-slot transaction pool — the connections actors run on above `max_concurrency=1`. Unset (the default) means no per-statement bound: the pool inherited `TASKQ_DISPATCHER_COMMAND_TIMEOUT`, which silently cancelled any actor query slower than 5 s above `max_concurrency=1` while the same actor ran unbounded at `max_concurrency=1`. Job execution is already bounded by `start_to_close` and the lock lease; set this only as an additional guard against a single runaway statement. The pool checkout stays bounded by `TASKQ_DISPATCHER_COMMAND_TIMEOUT`; the readiness probe keeps its dedicated `TASKQ_HEALTH_PG_PING_TIMEOUT` bound either way. | Min: 1.0 |
 | `TASKQ_DISPATCH_OVERSAMPLE` | `int` | `2` | Multiplier for per-actor candidate gathering in the dispatch SQL. Each LATERAL reads `residual × oversample` candidates. Higher values absorb more identity-key collisions and multi-producer contention. Default 2 (tolerates 50% dupe identities). Set 1 when no `identity_key` is used and single-producer. Range: 1-1000. | Min: 1; Max: 1000 |
 | `TASKQ_CLAIM_CURSOR_RESET_SECONDS` | `float` (seconds) | `0` (disabled) | OPT-IN. The claim cursor's jitter reset interval (backend/_claim_cursor.py): when enabled, each worker's dispatch keeps a per-queue high-water mark of successfully-claimed job ids (UUIDv7) and bounds the claim query's candidates at it, so the B-tree seek can land on live tuples instead of degenerating through the dead tuples a pinned MVCC horizon leaves behind. The bound is a selection predicate: a pending row whose id falls below it (a skewed producer's clock, a row the round's window never reached) is invisible to the claim query until the reset forgets the cursor - this interval, jittered ±50% per entry, armed at the entry's creating claim, never extended by later claims: the bound on how long any row can be stranded. Round-robin queues are exempt. Disabled by default on measured evidence (the bound's full-path win is plan-dependent on this codebase's multi-surface claim CTE - see the perf-evidence record and the `TaskQClaimLatencyDegraded` runbook); enable it for single-queue, monotone claim streams with fresh statistics. | Min: 0.0 (0 disables the cursor); Max: 86400.0 |
 | `TASKQ_HEARTBEAT_POOL_SIZE` | `int` | `4` | Max connections for the heartbeat pool. | Min: 1 |
@@ -186,7 +195,7 @@ The leader runs periodic sweep cycles that reclaim expired locks, expire results
 | `TASKQ_RESERVATION_SLOTS_INTERVAL` | `float` (seconds) | `15.0` | Period between reservation-slot metrics sampling iterations. | Min: 1.0 |
 | `TASKQ_STRANDED_JOBS_INTERVAL` | `float` (seconds) | `60.0` | Period between stranded-jobs detector sweeps (the leader's checks for pending/scheduled rows that cannot make progress; the closed reason set is `no_actor_config`, `unserved_queue` and `stamp_unresolved` — the dispatch-invisible rows — plus `workflow_root_missing` — a workflow row whose run has lost its own `__flow__` root row; the full reason contract lives on `taskq.jobs.stranded` in observability.md and the runbook); each check publishes `taskq.jobs.stranded` and warns. | Min: 1.0 |
 | `TASKQ_EVENT_WRITER_BATCH_SIZE` | `int` | `100` | Rows per committed batch for every writer of `job_events` rows (the expired-lock and deadline sweeps, bulk cancel, actor deregistration), and for the scheduled-to-pending promotion batch, which writes no event rows but takes the same per-tick bound. Keeps each batch transaction inside the `reclaim_event_visibility_delay` margin; the server-side `statement_timeout` remains the enforcement if a batch exceeds it. The loop drains the remainder across further batches/calls. | Range: 1-10000 |
-| `TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS` | `float` (milliseconds) | `1750.0` | Server-side `statement_timeout` applied to each event-writer batch transaction via `SET LOCAL`. Defaults to 7/8 of the 2 s `reclaim_event_visibility_delay` margin: a batch that cannot finish inside the watermark margin is aborted by the server rather than silently corrupting reclaim-event delivery. | Min: 50.0 |
+| `TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS` | `float` (milliseconds) | `1750.0` | Server-side `statement_timeout` applied to each event-writer batch transaction via `SET LOCAL`. Defaults to 7/8 of the 2 s `reclaim_event_visibility_delay` margin: a batch that cannot finish inside the watermark margin is aborted by the server rather than silently corrupting reclaim-event delivery. | Range: 50.0-86400000.0 (one day) |
 | `TASKQ_EVENT_WRITER_REDUCED_BATCH_DIVISOR` | `int` | `4` | Divisor for the reduced event-writer batch tier: once a worker's sweeps trip the batch-size breaker, batches shrink to `max(1, event_writer_batch_size / this)`. Only a degradation ceiling; raising it makes the degraded tier closer to the normal one. | Range: 2-1000 |
 | `TASKQ_SWEEP_BREAKER_FAILURE_THRESHOLD` | `int` | `3` | Consecutive sweep-batch cancellations (within `TASKQ_SWEEP_BREAKER_WINDOW_SECS`) before the batch-size breaker latches to the reduced tier for the rest of the process lifetime. Any success between failures resets the consecutive count; a latched breaker does not unlatch. | Min: 1 |
 | `TASKQ_SWEEP_BREAKER_WINDOW_SECS` | `float` (seconds) | `600.0` | Rolling window the sweep breaker counts consecutive failures within. | Min: 1.0 |
@@ -378,7 +387,6 @@ A hot-reload rebuilds factory-backed resources; it never re-reads settings. `TAS
 |---|---|---|---|---|
 | `TASKQ_QUEUES` | `list[str]` | `["default"]` | Queue names this worker consumes. Set as a comma-separated string: `TASKQ_QUEUES=default,priority`. Each name must match `[A-Za-z0-9_][A-Za-z0-9_.-]*`; rejected at load time otherwise. | n/a |
 | `TASKQ_QUEUES_STRICT` | `bool` | `false` | When `true`, the enqueue-time unserved-queue check becomes hard: a submit whose queue is declared in NEITHER the fleet's registered assignments NOR the deploying process's own queue set (`TASKQ_QUEUES`, when it carries one) raises `UnknownQueueError` before any backend write (direct enqueues, every batch arm and finalizer, sub-job fan-out via `ctx.jobs`) instead of storing an orphaned row no worker claims. The asymmetry is the spine: refusals require positive two-source evidence; every ambiguous state — an EMPTY registration snapshot (no worker ever started, the first deploy), a failed snapshot read, env-vs-snapshot disagreement (a new queue mid-deploy), the TTL registration window — resolves to ALLOW + the diagnostic note. Over-rejection is strictly worse than over-permission. The worker-side twin fails the boot when a configured queue (`TASKQ_QUEUES`) has no registered actor routing to it — worker-only, because actors register only there; its inverse (stored assignments no one here serves or consumes — retired-actor drift) is a loud advisory at every worker boot, never a refusal. Safe deploy order for new queues: migrate → workers → clients; a web client whose settings declare no queue set judges on the registered snapshot alone, so workers-first is the operator's protection for a new queue's first submits (the refusal message says exactly this). Fails open on an unavailable registration snapshot (a database blip or migration window is never a submit outage; the check re-arms on the next refresh). Per-submit escape: `allow_unregistered=True` for genuinely dynamic queue names (the diagnostic note still fires on an escaped call). Recommended for production fleets with a fixed queue topology. | n/a |
-| `TASKQ_POOL_MAX_INACTIVE_LIFETIME` | `float` (seconds) | `300.0` | Closes asyncpg connections idle longer than this. Applied to all four pools: dispatcher, heartbeat, worker, and the conditional per-slot transaction pool. | Min: 0.0 |
 | `TASKQ_WORKER_LABEL` | `str \| None` | `None` | Human-readable label for this worker. Stored in `workers.worker_label` for correlation with workgroup supervisors and external monitoring. When omitted, hostname + pid is used. | n/a |
 | `TASKQ_WORKGROUP_INSTANCE` | `str \| None` | `None` | UUIDv7 identifying the workgroup orchestrator that launched this worker. Stored in `workers.workgroup_instance` for cross-process correlation. Set automatically by the workgroup supervisor. | n/a |
 
@@ -755,32 +763,82 @@ taskq = host=postgres port=5432 dbname=taskq
 listen_port = 5432
 pool_mode = transaction
 auth_type = scram-sha-256     ; match the Postgres backend's pg_hba auth
-; The prepared-statement decision — pick ONE:
-max_prepared_statements = 0   ; (a) untracked: TaskQ must disable its client cache (set TASKQ_PG_IS_POOLED=true)
-; max_prepared_statements = 200 ; (b) tracked (PgBouncer >= 1.21): asyncpg's cache survives remaps, no TaskQ declaration needed
+; The prepared-statement decision — either way, TASKQ_PG_IS_POOLED=true is REQUIRED:
+max_prepared_statements = 0   ; (a) untracked: declare TASKQ_PG_IS_POOLED=true; TaskQ's cache goes to 0
+; max_prepared_statements = 200 ; (b) tracked (PgBouncer >= 1.21): declare TASKQ_PG_IS_POOLED=true
+;                                ;     AND TASKQ_PG_POOLER_PREPARED_STATEMENTS=true to keep caching
 default_pool_size = 20        ; the saturation point: many client conns, few server conns
 ```
 
+**Why `TASKQ_PG_IS_POOLED=true` is required in both arms.** asyncpg cannot detect a
+pooler from the wire protocol, so the operator's declaration is the only thing that
+tells TaskQ which statements are safe on which role. A single-DSN deployment whose only
+DSN points at transaction-mode PgBouncer is **not a supported worker topology**: the
+direct roles need `LISTEN` and session-level advisory locks, which transaction pooling
+does not preserve. Use the genuinely split endpoints above. The declaration still
+matters as fail-safe hygiene when that misconfiguration exists: omitting
+`TASKQ_PG_IS_POOLED=true` while the DSN points at the pooler means TaskQ prepares every
+statement assuming a direct, session-mode server:
+`prefer_sql` stays false so no capability statement is ever verified, the dispatcher
+pool installs `DispatchConnection` and pins `SET plan_cache_mode = force_custom_plan`
+as session state **on a connection the pooler remaps** (the GUC then leaks to
+whatever other client later shares that server connection), the 128 KiB
+cacheable cap stays on, and the transient handling for the pooler's own remap
+errors (SQLSTATE `26000`/`42P05`) is disabled — the exact errors this topology
+produces under saturation arrive as loud per-claim failures. `max_prepared_statements`
+on the PgBouncer side does not substitute for the declaration; it only decides
+whether the pooled roles may keep their caches once declared.
+
 What TaskQ configures automatically once `TASKQ_PG_IS_POOLED=true` is set:
 
-- Every TaskQ-built pool passes `statement_cache_size=0` and
-  `max_cached_statement_lifetime=0` (overriding `TASKQ_STATEMENT_CACHE_SIZE` /
-  `TASKQ_MAX_CACHED_STATEMENT_LIFETIME`), so a prepared statement can never
-  cross a server-connection remap. This is not optional tuning: with an
+- Every TaskQ-built pool **that actually reaches the declared pooler** passes
+  `statement_cache_size=0` and `max_cached_statement_lifetime=0` (overriding
+  `TASKQ_STATEMENT_CACHE_SIZE` / `TASKQ_MAX_CACHED_STATEMENT_LIFETIME`), so a prepared
+  statement can never cross a server-connection remap. This is not optional tuning: with an
   untracked pooler, two clients alternately executing their same-named cached
   statement take SQLSTATE `26000` ("prepared statement does not exist") or
   `42P05` ("already exists") as soon as they share a server connection — the
   pinned red leg proves it deterministically under saturation.
+- In a **split-DSN topology** the direct roles are exempt: `role_reaches_pooler`
+  checks whether the direct DSN and the pooled DSN dial the same canonical endpoint
+  (percent-decoded host and database, host case-insensitive and database case-sensitive,
+  default port 5432), and only a genuinely different direct endpoint keeps its cache. A
+  single-DSN deployment has no such exemption: every role reaches the pooler.
+  Setting `TASKQ_PG_POOLER_PREPARED_STATEMENTS=true` re-enables the tuned cache on
+  the pooler-facing roles too, for a PgBouncer >= 1.21 actually configured with
+  `max_prepared_statements > 0` (it is refused at load without
+  `TASKQ_PG_IS_POOLED=true`); the dispatcher's claim statements stay unnamed and
+  custom-planned either way, never depending on session state across a remap.
 - The worker treats the pooler-remap statement errors (`26000`, `42P05`) as
   transient instead of loud.
 - Only pools TaskQ builds are touched; bring-your-own pools
   (`WorkerConnections` factories) must pass the same `create_pool` kwargs
   themselves.
 
-What the operator must set: the DSN split above, `pool_mode=transaction`,
-the auth type matching the backend, and — if not setting
-`TASKQ_PG_IS_POOLED=true` — `max_prepared_statements` high enough for the
-fleet's statement variety. Either knob works; exactly one is required.
+What the operator must set: the genuine DSN split above (a single transaction-pooled
+worker DSN is not supported), `TASKQ_PG_IS_POOLED=true` **always**,
+`pool_mode=transaction`, the auth type matching the backend, and — when prepared
+statements should survive remaps — `max_prepared_statements` high enough for the
+fleet's statement variety **plus** `TASKQ_PG_POOLER_PREPARED_STATEMENTS=true`. The
+combination PgBouncer >= 1.21 with `max_prepared_statements = 200` and no TaskQ
+declaration is the hazardous one, not a supported configuration.
+
+**TLS legs behind PgBouncer.** `TASKQ_PG_DIRECT_TLS` governs the leg TaskQ dials.
+Behind PgBouncer that is the client leg, and it is PgBouncer that terminates it:
+versions 1.25 and newer can accept direct TLS (TLS from the first byte, the
+`postgresql` ALPN) from clients, so `TASKQ_PG_DIRECT_TLS=true` can be used on that
+client leg; older PgBouncer only negotiates STARTTLS on the client leg, and the
+refusal `TASKQ_PG_DIRECT_TLS` otherwise guarantees (naming the conflict at settings
+load) becomes a connection failure instead. The server leg — PgBouncer to Postgres
+— is PgBouncer's own configuration (`server_tls_sslmode` and friends), set
+separately and invisible to TaskQ.
+
+**Migrations widen role-level timeout defaults.** `taskq migrate` runs over a
+dedicated connection that sets both `statement_timeout = 0` **and** (PostgreSQL 17+)
+`transaction_timeout = 0`. Each widening warns rather than raising if the server
+refuses it: the warning means that if either widening fails, the corresponding role
+default still applies and a long DDL batch can still be killed. Your own long-running
+scripts get no such widening — set the role or session yourself.
 
 Measured on the pinned topology (single-job enqueue, sequential): the
 pooler's per-statement overhead is roughly +0.5–1 ms p50 against the direct

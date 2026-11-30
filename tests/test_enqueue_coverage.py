@@ -19,7 +19,7 @@ from uuid import UUID
 
 import asyncpg
 import pytest
-from asyncpg.exceptions import InternalClientError
+from asyncpg.exceptions import InternalClientError, ProtocolViolationError
 
 import taskq.backend._records as _records
 from taskq._ids import new_job_id
@@ -551,6 +551,63 @@ async def test_enqueue_batch_fast_immediate_job_is_pending() -> None:
 
     count = await _enqueue_batch_fast(pool, _SQL, _SCHEMA_LABEL, [args])
     assert count == 1
+
+
+async def test_enqueue_batch_fast_does_not_retry_a_post_copy_protocol_error() -> None:
+    """Only the COPY's stale-descriptor failure is recoverable.
+
+    On a bare caller connection the COPY has already committed when the
+    fixup runs. A protocol error from that later statement must propagate
+    without reloading the schema cache or re-driving the durable COPY.
+    """
+    error = ProtocolViolationError("post-COPY fixup failed")
+
+    class _FixupFailsConn(_FakeEnqueueConn):
+        def __init__(self) -> None:
+            super().__init__()
+            self.copy_calls = 0
+            self.reload_calls = 0
+
+        def is_in_transaction(self) -> bool:
+            return False
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def reload_schema_state(self) -> None:
+            self.reload_calls += 1
+
+        async def copy_records_to_table(
+            self,
+            table: str,
+            *,
+            records: list[object],
+            columns: list[str],
+            schema_name: str,
+        ) -> str:
+            self.copy_calls += 1
+            return await super().copy_records_to_table(
+                table, records=records, columns=columns, schema_name=schema_name
+            )
+
+        async def execute(self, sql: str, *args: object) -> str:
+            raise error
+
+    conn = _FixupFailsConn()
+
+    with pytest.raises(ProtocolViolationError) as raised:
+        await _enqueue_batch_fast(
+            _FakePool(conn),
+            _SQL,
+            _SCHEMA_LABEL,
+            [_make_args()],
+            connection=conn,
+            enforce_max_pending=False,
+        )
+
+    assert raised.value is error
+    assert conn.copy_calls == 1
+    assert conn.reload_calls == 0
 
 
 # ── Fake pool ────────────────────────────────────────────────────────────

@@ -433,7 +433,7 @@ async def test_pin_25_concurrent_fire_window_one_row(
 
     async def sweep_fire() -> list[asyncpg.Record]:
         async with module_pg_pool.acquire() as conn, conn.transaction():
-            return await conn.fetch(wf_sql.sweep_fire, [new_uuid()], 50)
+            return await conn.fetch(wf_sql.sweep_fire, 50)
 
     engine_rows, sweep_rows = await asyncio.gather(engine_fire(), sweep_fire())
 
@@ -1408,3 +1408,83 @@ async def test_pin_cache_hit_map_fork_past_the_fan_in_bound_fails_by_name(
         1,
         0,
     ), dict(node)
+
+
+@pytest.mark.integration
+async def test_the_durable_effect_stamp_is_read_off_the_terminal_node_not_the_root(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    module_pg_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """The cancelled-flow arbitration asks whether the FAILING CHILD carries a
+    durable terminal-effect obligation - the run root is a different row and
+    its metadata is not the child's answer.
+
+    Both directions, because either a folded read ($1, the root) or an
+    unread stamp would pass one of them: a stamped ROOT with a clean child
+    must still convert the failure to the cancelled verdict, and a stamped
+    CHILD on a clean root must preserve it.
+    """
+
+    async def _finalize_failed(node: JobId, flow_id: JobId) -> tuple[str, str | None]:
+        worker_id, attempt, epoch = await claim_view(wf_conn, wf_schema, node)
+        ledger_id, claimed_at = await seed_ledger_claim(
+            wf_conn,
+            wf_schema,
+            flow_id=flow_id,
+            job_id=node,
+            step_key="a",
+            attempt=attempt,
+            epoch=epoch,
+        )
+        await finalize_node(
+            module_pg_pool,
+            wf_sql,
+            flow_id=flow_id,
+            job_id=node,
+            step_key="a",
+            worker_id=worker_id,
+            attempt=attempt,
+            claim_epoch=epoch,
+            outcome="failed",
+            error_class="BodyBoom",
+            error_message="boom",
+            ledger_id=ledger_id,
+            ledger_claimed_at=claimed_at,
+        )
+        row = await wf_conn.fetchrow(
+            f'SELECT status::text AS status, error_class FROM "{wf_schema}".jobs WHERE id = $1',
+            node,
+        )
+        assert row is not None
+        return str(row["status"]), row["error_class"]
+
+    # (a) the ROOT carries the stamp; the failing child does not.
+    root_stamped = await seed_flow(wf_conn, wf_schema, status="cancelled")
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || '  # Why: schema is the module fixture's identifier.
+        "'{\"wf_after_terminal_effect\": true}'::jsonb WHERE id = $1",
+        root_stamped,
+    )
+    child_of_clean = await seed_running_node(wf_conn, wf_schema, root_stamped)
+    status, error_class = await _finalize_failed(child_of_clean, root_stamped)
+    assert (status, error_class) == ("cancelled", "WorkflowCancelled"), (
+        f"the child landed {status!r}/{error_class!r}: a root-carried stamp must "
+        "not preserve a failure on a cancelled run - the arbitration reads the "
+        "failing node's own metadata"
+    )
+
+    # (b) the CHILD carries the stamp; the root is clean.
+    child_stamped = await seed_flow(wf_conn, wf_schema, status="cancelled")
+    child_node = await seed_running_node(wf_conn, wf_schema, child_stamped)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || '  # Why: schema is the module fixture's identifier.
+        "'{\"wf_after_terminal_effect\": true}'::jsonb WHERE id = $1",
+        child_node,
+    )
+    status, error_class = await _finalize_failed(child_node, child_stamped)
+    assert (status, error_class) == ("failed", "BodyBoom"), (
+        "a child carrying a committed durable-effect obligation keeps its real "
+        f"failure on a cancelled run: {status!r}/{error_class!r}"
+    )

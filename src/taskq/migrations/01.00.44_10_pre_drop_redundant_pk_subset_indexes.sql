@@ -1,0 +1,67 @@
+-- Drop the three primary-key-redundant indexes left on vanilla tables.
+-- Forward-only; there is no down migration. To revert, recreate them with the
+-- definitions below. The literal "{schema}" token is substituted at apply
+-- time by the migration runner.
+--
+-- WHY THESE THREE. Each one's leading key is a prefix of an existing primary
+-- key and it carries no key of its own beyond that prefix:
+--
+--   rate_limit_window_entries_lookup (bucket_name, ts)
+--       PK is (bucket_name, ts, request_id). Every read of the sliding-window
+--       log fixes the bucket (and usually the window's lower bound); a
+--       (bucket_name, ts) range is served entirely by the PK's leading
+--       columns, as an index cond on a prefix. The redundant entry is written
+--       on every rate-limited request.
+--
+--   wf_signals_id_status_idx (id, status)
+--       PK is (id). The id is the reply handle and the admin/client reads
+--       address a signal by id; `status` after a unique key adds no
+--       selectivity to a PK probe and no ordering. The redundant entry is
+--       written on every hold mint and every resolve.
+--
+--   reservation_slots_free_idx (bucket_name, slot_index) WHERE job_id IS NULL
+--       PK is (bucket_name, slot_index) over the same columns. The partial
+--       predicate only shrinks the set the PK already keys; the acquire CTE
+--       seeks the bucket's free slot by (bucket_name, slot_index) and applies
+--       `job_id IS NULL` as a filter on the fetched tuple, on a table bounded
+--       by the estate's configured concurrency. The redundant entry is
+--       written on every acquire and release - the two hottest statements of
+--       the reservation subsystem.
+--
+-- The plans are pinned on live PostgreSQL by tests/test_index_audit.py: each
+-- statement these indexes used to serve is asserted to plan as a PK
+-- index-scan with the predicate in the plan, so the drop cannot silently
+-- turn a bounded seek into a sequential scan.
+--
+-- ── Why CONCURRENTLY ──
+-- A plain DROP INDEX takes ACCESS EXCLUSIVE on its table, and every one of
+-- these three tables is read and written on the request path
+-- (rate_limit_window_entries on each limited request, wf_signals on every
+-- hold, reservation_slots on every acquire/release). The lock would queue
+-- behind every in-flight statement and block all later ones, to reclaim
+-- structures that cost a few bytes per live row. DROP INDEX CONCURRENTLY
+-- does not take that lock: it waits only for the transactions that hold a
+-- lock on the index or the table, never blocks writers, and its own lock mode
+-- is ShareUpdateExclusive (measured on PG 18.7). The migration's advisory
+-- lock waiter is an open transaction, but a concurrent DROP waits on table
+-- and index lock holders, not on old snapshots - measured on PG 18.6 with a
+-- session parked on pg_advisory_lock: DROP INDEX CONCURRENTLY completed in
+-- 94 ms where CREATE INDEX CONCURRENTLY blocked until killed (01.00.44_02's
+-- header carries the same measurement).
+--
+-- Idempotent and re-runnable: the file is three statements, each with IF
+-- EXISTS, so a mid-file failure leaves nothing half-applied and the next run
+-- drops only what is still there. A concurrent drop interrupted after its
+-- first phase leaves an INVALID index, which IF EXISTS drops cleanly.
+--
+-- OPS NOTE (locks): DROP INDEX CONCURRENTLY waits for every transaction
+-- holding a lock on the table or index. The runner applies no lock_timeout to
+-- no-transaction files (the wait ends when whoever holds the lock does), it
+-- never blocks a writer, and a restart re-executes the file.
+-- taskq:no-transaction
+
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".rate_limit_window_entries_lookup;
+
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".wf_signals_id_status_idx;
+
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".reservation_slots_free_idx;

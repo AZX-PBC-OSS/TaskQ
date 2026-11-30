@@ -135,7 +135,7 @@ class _ChaosAcquireCtx:
     models the time the pool spends without a connection to hand over, and
     *timeout* bounds the caller's willingness to wait for one.
 
-    Matched against asyncpg 0.31.0 ``pool.py`` rather than assumed:
+    Matched against asyncpg 0.32.0 ``pool.py`` rather than assumed:
     ``Pool._acquire`` runs ``await compat.wait_for(_acquire_impl(),
     timeout=timeout)`` when *timeout* is not None and bare
     ``await _acquire_impl()`` when it is, and ``compat.wait_for`` is

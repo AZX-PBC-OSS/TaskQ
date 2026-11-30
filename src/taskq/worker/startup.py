@@ -31,7 +31,14 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata,
 # capacity assignments — the two faces below render the same body, so
 # their bind lists cannot drift. The slot is filled by token replacement
 # (the house convention, never ``.format``): the body keeps ``{schema}``
-# for the caller's ``.format(schema=schema)`` at the boot-time execute.
+# for the caller's ``.format(schema=schema)`` at the boot-time call.
+#
+# Its ``RETURNING (OLD.actor IS NULL) AS created, NEW.actor`` is the only
+# authoritative created-vs-updated answer: PG 18 projects the row the
+# conflict arm replaced (OLD) beside the row it wrote (NEW), so a fresh
+# registration is OLD.actor IS NULL, decided by the statement that did the
+# write. A pre-read cannot tell the two apart when a peer's startup races
+# this one — both see no row, one inserts, the other updates.
 _ACTOR_CONFIG_UPSERT_BODY_SQL = """
 INSERT INTO "{schema}".actor_config (
     actor, max_concurrent, max_pending, queue, result_ttl, metadata,
@@ -53,6 +60,7 @@ ON CONFLICT (actor) DO UPDATE SET
 {capacity_set}    max_attempts   = EXCLUDED.max_attempts,
     retry_kind     = EXCLUDED.retry_kind,
     updated_at     = clock_timestamp()
+RETURNING (OLD.actor IS NULL) AS created, NEW.actor AS actor
 """
 
 # ``max_concurrent``, ``max_pending``, ``result_ttl``, and ``queue`` are
@@ -261,9 +269,19 @@ async def sync_actor_config(
          actors the operator statement alone runs, byte-identical to the
          pre-opt-in shape.
 
+    The upserts report their own outcome: ``RETURNING (OLD.actor IS
+    NULL) AS created`` projects PG 18's pre-update row beside the row it
+    wrote, so the ``actor-config-synced`` line carries the exact
+    created-vs-updated split (``created_count``, ``updated_count``,
+    ``created_actors``) of the boot that produced it — including when
+    another worker's startup races this one and the SELECT above saw no
+    row that the upsert then updated.
+
     Both phases run inside a single ``async with conn.transaction():``
-    block so a SELECT-then-UPSERT race is impossible against another
-    worker's startup. The empty-actor-list case is a no-op.
+    block so the drift checks and their writes commit or roll back
+    together. A peer can still commit between the SELECT and UPSERT;
+    ``RETURNING OLD.actor`` is what classifies that outcome correctly.
+    The empty-actor-list case is a no-op.
     """
     require_schema(schema)
 
@@ -403,12 +421,21 @@ async def sync_actor_config(
         if drifts and not force:
             raise ActorConfigDriftList(tuple(drifts))
 
+        created_actors: list[str] = []
+        updated_actors: list[str] = []
+
         async def _upsert(statements: list[tuple[str, list[ActorConfig]]]) -> None:
-            """One upsert execute per (statement, rows) pair, IN ORDER:
-            the operator rows ride the operator statement, the
-            code-owned rows ride the code-owned one (whose SET clause
-            adds the capacity columns). Same transaction, disjoint
-            actors (the partition's own key), so the order is inert."""
+            """One upsert per (statement, rows) pair, IN ORDER: the
+            operator rows ride the operator statement, the code-owned rows
+            ride the code-owned one (whose SET clause adds the capacity
+            columns). Same transaction, disjoint actors (the partition's
+            own key), so the order is inert.
+
+            Each statement reports every row it wrote, and ``created`` is
+            the statement's own verdict on that row (see the shared body's
+            ``RETURNING``), so the created/updated split stays exact when
+            another worker's startup races this one.
+            """
             for sql, configs in statements:
                 mc_array: list[int | None] = [cfg.max_concurrent for cfg in configs]
                 mp_array: list[int | None] = [cfg.max_pending for cfg in configs]
@@ -442,7 +469,12 @@ async def sync_actor_config(
                     attempts_array,
                     kind_array,
                 )
-                await conn.execute(sql.format(schema=schema), *run_arrays)
+                rows = await conn.fetch(sql.format(schema=schema), *run_arrays)
+                for row in rows:
+                    if row["created"]:
+                        created_actors.append(row["actor"])
+                    else:
+                        updated_actors.append(row["actor"])
 
         operator_configs = [
             cfg for cfg in actor_configs if cfg.capacity_owner != CAPACITY_OWNER_CODE
@@ -452,7 +484,7 @@ async def sync_actor_config(
         ]
         # no code-owned rows → the operator statement alone, exactly as before
         # this opt-in existed (same SQL text, same arrays, same single
-        # execute).
+        # upsert).
         statements: list[tuple[str, list[ActorConfig]]] = [
             (_UPSERT_ACTOR_CONFIG_SQL, operator_configs)
         ]
@@ -463,4 +495,7 @@ async def sync_actor_config(
     logger.info(
         "actor-config-synced",
         total_count=count,
+        created_count=len(created_actors),
+        updated_count=len(updated_actors),
+        created_actors=sorted(created_actors),
     )

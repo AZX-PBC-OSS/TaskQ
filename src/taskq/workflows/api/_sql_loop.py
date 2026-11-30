@@ -86,7 +86,9 @@ RETURNING id
 #: the worker leg (``is not DISTINCT FROM``): a reclaimed/never-claimed row
 #: (``locked_by_worker is NULL``) is refuse-all for a live identity, and the
 #: sweep's under-lock identity read matches it exactly; attempt/claim_epoch are
-#: not NULL columns, so the form is plain equality for them.
+#: not NULL columns, so they compare with plain equality (the NULL-tolerant form
+#: reads as a function of the column and hides it from any index qual a future
+#: probe could use).
 LOOP_ADVANCE_SQL = """\
 UPDATE {schema}.jobs
 SET metadata = metadata || $2::jsonb
@@ -94,8 +96,8 @@ WHERE id = $1
   AND status = 'running'
   AND (metadata->>'iteration')::int + 1 <= $3::int
   AND locked_by_worker IS NOT DISTINCT FROM $4::uuid
-  AND attempt IS NOT DISTINCT FROM $5::int
-  AND claim_epoch IS NOT DISTINCT FROM $6::bigint
+  AND attempt = $5::int
+  AND claim_epoch = $6::bigint
 RETURNING (metadata->>'iteration')::int AS iteration
 """
 
@@ -185,9 +187,9 @@ loop_ledger AS (
     WHERE (SELECT flow_id FROM loop_row) IS NOT NULL
       AND l.flow_id = (SELECT flow_id FROM loop_row)
       AND l.step_key = $8::text
-      AND COALESCE(l.map_index, -1) IS NOT DISTINCT FROM COALESCE($9::bigint, -1)
-      AND l.attempt IS NOT DISTINCT FROM $6::int
-      AND l.claim_epoch IS NOT DISTINCT FROM $7::bigint
+      AND COALESCE(l.map_index, -1) = COALESCE($9::bigint, -1)
+      AND l.attempt = $6::int
+      AND l.claim_epoch = $7::bigint
       AND l.status IN ('running', 'awaited', 'crashed')
 ),
 flow_terminal AS (
@@ -292,9 +294,9 @@ loop_ledger AS (
     JOIN loop_row lr ON lr.id = b.loop_id
     WHERE l.flow_id = lr.flow_id
       AND l.step_key = b.step_key
-      AND COALESCE(l.map_index, -1) IS NOT DISTINCT FROM COALESCE(b.map_index, -1)
-      AND l.attempt IS NOT DISTINCT FROM b.attempt
-      AND l.claim_epoch IS NOT DISTINCT FROM b.claim_epoch
+      AND COALESCE(l.map_index, -1) = COALESCE(b.map_index, -1)
+      AND l.attempt = b.attempt
+      AND l.claim_epoch = b.claim_epoch
       AND l.status IN ('running', 'awaited', 'crashed')
 ),
 flow_terminal AS (

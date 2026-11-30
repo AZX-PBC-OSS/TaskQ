@@ -29,8 +29,14 @@ runs:
   using: composite
   steps:
     - name: Install uv
-      uses: astral-sh/setup-uv@v10.4.0
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
       with:
+        # Pinned to the same release the production image's builder and the compose
+        # admin service run. A floating uv means the release path resolves with one
+        # client and the shipped image builds with another, and only one of them is
+        # what the lockfile was reviewed against. Bump CI and every image/compose
+        # pin together.
+        version: "0.13.10"
         enable-cache: true
         cache-dependency-glob: uv.lock
 

@@ -32,8 +32,6 @@ from taskq._advisory import (
 from taskq._json import dumps_str
 from taskq.backend._cancel_bulk import (
     _UUID_MIN,  # pyright: ignore[reportPrivateUsage]  # Why: the keyset-cursor sentinel the bulk-cancel drain defines; a local copy would let the two drains' cursors drift.
-    _apply_batch_plan_mode,  # pyright: ignore[reportPrivateUsage]  # Why: the plan-cache pin the keyset drains share, defined once next to the drain that measured the generic-plan re-walk defect.
-    _restore_plan_mode,  # pyright: ignore[reportPrivateUsage]  # Why: same shared-discipline rationale as _apply_batch_plan_mode.
 )
 from taskq.backend._cursor import decode_batch_cursor
 from taskq.backend._enqueue import _enqueue_batch
@@ -47,11 +45,7 @@ from taskq.backend._protocol import (
 )
 from taskq.backend._records import _batch_row_from_record
 from taskq.backend._sql_templates import SqlTemplates
-from taskq.backend._sweeps import (
-    _apply_batch_statement_timeout,  # pyright: ignore[reportPrivateUsage]  # Why: the batch statement_timeout capture/restore is shared verbatim by every event-writer batch path; re-defining it here would let the two disciplines drift.
-    _restore_statement_timeout,  # pyright: ignore[reportPrivateUsage]  # Why: same shared-discipline rationale as _apply_batch_statement_timeout.
-    _validate_positive,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical pre-SQL bound validation, shared with the sweeps and the bulk-cancel drain.
-)
+from taskq.backend._txn_gucs import bounded_batch_gucs
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.connections import (
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
@@ -62,6 +56,7 @@ from taskq.constants import (
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     ERROR_CLASS_BATCH_ABORTED,
     require_schema,
+    validate_positive,
 )
 from taskq.obs import get_logger
 
@@ -214,13 +209,13 @@ WITH matching AS MATERIALIZED (
     LIMIT $3
 ),
 batch_ids AS MATERIALIZED (
-    -- The last element is the greatest id this page windowed, the
-    -- drain's next cursor. PostgreSQL has no max(uuid) aggregate, so
-    -- the ordered array carries it; the ORDER BY is stated explicitly
-    -- rather than assumed from matching's scan order, the cursor is the
-    -- drain's only re-walk bound.
+    -- The last id this page windowed is the drain's next cursor, and the
+    -- scalar tail read names it directly. NOT `max(id)`: PostgreSQL 18 and
+    -- 19 ship no max(uuid) aggregate (pg_proc has no uuid min/max), and
+    -- `max(id::text)` would walk and cast every windowed row to avoid
+    -- reading the one it wants. NULL on an empty page, which ends the drain.
     SELECT array_agg(id ORDER BY id) AS ids,
-           (array_agg(id ORDER BY id))[count(*)] AS last_id
+           (SELECT id FROM matching ORDER BY id DESC LIMIT 1) AS last_id
     FROM matching
 ),
 aborted AS (
@@ -699,7 +694,8 @@ async def abort_batch(
     The member cancel runs as a keyset drain (the
     ``_cancel_bulk.py`` discipline): bounded ``LIMIT``-ed pages of one
     fixed statement, each page under its own ``statement_timeout``
-    (``set_config(..., true)`` capture/restore, the sweeps' discipline)
+    (:func:`taskq.backend._txn_gucs.bounded_batch_gucs`, the sweeps'
+    discipline, cumulative ``transaction_timeout`` included)
     and its own plan-cache pin, instead of one UPDATE taking row locks
     over the whole member set for a transaction's length. Pages commit
     one at a time on a connection we own, so a mid-drain failure leaves
@@ -745,8 +741,8 @@ async def abort_batch(
     *batch_size* pages the drain (the bulk-cancel path's page size,
     :data:`taskq.constants.DEFAULT_EVENT_WRITER_BATCH_SIZE`).
     """
-    _validate_positive("batch_size", batch_size)
-    _validate_positive("statement_timeout_ms", statement_timeout_ms)
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
     filter_json = _batch_filter_json(batch_id)
 
     # The batches-row flip first: see the docstring. One small
@@ -777,16 +773,16 @@ async def abort_batch(
 
     async def _one_page(cursor: UUID) -> asyncpg.Record | None:
         """One committed (or savepoint-scoped) windowed cancel page."""
-        async with conn.transaction():
-            prev_timeout = await _apply_batch_statement_timeout(conn, statement_timeout_ms)
-            prev_plan = await _apply_batch_plan_mode(conn)
-            rec = await conn.fetchrow(sql.abort_batch_jobs, filter_json, cursor, batch_size)
-            # Success path only: restore the caller's settings inside
-            # the still-open transaction; on error the rollback has
-            # already discarded the SET LOCALs.
-            await _restore_plan_mode(conn, prev_plan)
-            await _restore_statement_timeout(conn, prev_timeout)
-        return rec
+        # statement_count=1 is the page statement. The derivation separately
+        # charges the fused capture/bound (plan-cache pin included); a nested
+        # page's fused restore is excluded by the same contract.
+        async with bounded_batch_gucs(
+            conn,
+            statement_timeout_ms=statement_timeout_ms,
+            statement_count=1,
+            force_custom_plan=True,
+        ):
+            return await conn.fetchrow(sql.abort_batch_jobs, filter_json, cursor, batch_size)
 
     total = 0
     cursor = _UUID_MIN

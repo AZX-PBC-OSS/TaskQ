@@ -397,13 +397,18 @@ async def test_the_door_releases_the_slot_while_the_flow_holds(
         registry, clock, next_job, CAPABLE_WORKER, _deps(wf_pool, wf_schema), job_log=JOB_LOG
     )
     assert wake_gate.acquired and wake_gate.registry is not None
+    await wf_pool.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'running', attempt = 2, "  # noqa: S608  # Why: the schema identifier is the fixture's own (module_pg_schema); asyncpg cannot bind identifiers as parameters.
+        "claim_epoch = 2, locked_by_worker = $2, "
+        "lock_expires_at = now() + interval '60 seconds' WHERE id = $1",
+        node["id"],
+        CAPABLE_WORKER,
+    )
     wake_deps = _deps(wf_pool, wf_schema)
     execution = await _dispatch_flow_job(
         deps=wake_deps,
         backend=_backend(wake_deps),
-        job=_flow_job(
-            "hold", JobId(flow_id), JobId(node["id"]), payload, attempt=2
-        ),  # the wake re-claims: the attempt incremented (the resume's own grant)
+        job=_flow_job("hold", JobId(flow_id), JobId(node["id"]), payload, attempt=2, claim_epoch=2),
         worker_id=CAPABLE_WORKER,
         enqueuer=_NoEnqueuer(),
         flow_seam=_door_seam(),

@@ -15,7 +15,7 @@ Tiers, matching the suite's conventions:
   ``timescaledb`` container. The image is
   ``TASKQ_TEST_TIMESCALEDB_IMAGE`` when set, else the newest tagged
   release matching the suite's Postgres 18 pin
-  (``timescale/timescaledb:2.30.1-pg18``). Every container fixture calls
+  (``timescale/timescaledb:2.32.1-pg18``). Every container fixture calls
   :func:`skip_test_without_docker` first, so a Docker-less machine sees
   skips with reasons, never errors.
 """
@@ -30,16 +30,34 @@ from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 import pytest
+from pydantic import BaseModel
+from typer.testing import CliRunner
 
 from taskq._ids import new_uuid
-from taskq.migrate import apply_pending
+from taskq.actor import ActorRef, actor
+from taskq.backend._pg_capabilities import probe_pg_capabilities
+from taskq.cli import app
+from taskq.doctor.fetchers import (
+    _read_hot_tables,  # pyright: ignore[reportPrivateUsage]  # Why: this is the production aggregate the live hypertable must answer, not a restated query.
+    _read_pg_engine,  # pyright: ignore[reportPrivateUsage]  # Why: the live engine snapshot is the surface under test; a re-implementation would pin a copy.
+)
+from taskq.doctor.pg_engine import pg_engine_findings
+from taskq.migrate import apply_pending, discover, render
 from taskq.settings import WorkerSettings
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    image_volume_paths,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
+from taskq.testing.assertions import plain_cli_output
 from taskq.timescale import (
     HypertableReport,
+    StorageMode,
     TimescaleDBUnavailableError,
     disable_hypertables,
     enable_hypertables,
@@ -54,7 +72,7 @@ _TEST_CHUNK_INTERVAL = timedelta(days=1)
 _TEST_ARCHIVE_RETENTION = timedelta(days=2)
 _TEST_EVENT_RETENTION = timedelta(days=1)
 
-_TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.30.1-pg18"
+_TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.32.1-pg18"
 _AGED = datetime.now(UTC) - timedelta(days=31)
 
 
@@ -162,13 +180,30 @@ def timescale_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE,
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
+
+
+def test_timescale_data_directory_is_tmpfs_not_an_anonymous_volume(
+    timescale_container: Any,
+) -> None:
+    """The Timescale image declares a different data path from pre-18 PG;
+    inspect the running fixture so a missing or misplaced tmpfs cannot pass as
+    an ordinary successful Timescale test while leaking a Docker volume."""
+    attrs = timescale_container.get_wrapped_container().attrs
+    assert attrs["Mounts"] == []
+    declared = set(image_volume_paths(_TIMESCALE_IMAGE))
+    assert declared
+    host_config = attrs["HostConfig"]
+    assert set(host_config["Tmpfs"]) == declared
+    assert not host_config.get("Binds")
 
 
 @pytest.fixture(scope="module")
@@ -233,6 +268,358 @@ def _ts_settings(dsn: str, schema: str) -> WorkerSettings:
             "TASKQ_EVENT_RETENTION_PERIOD": f"{int(_TEST_EVENT_RETENTION.total_seconds())}s",
         }
     )
+
+
+async def test_doctor_hot_table_health_aggregates_the_live_chunks(
+    ts_conn: asyncpg.Connection, ts_schema: str
+) -> None:
+    """The production read replaces the parent's zeroes with real chunk stats."""
+    await _seed_parent_with_event(ts_conn, ts_schema, occurred_at=datetime.now(UTC))
+    await ts_conn.execute(f'ANALYZE "{ts_schema}".job_events')
+
+    tables, error = await _read_hot_tables(
+        ts_conn, schema=ts_schema, storage_mode=StorageMode.TIMESCALE_TSL
+    )
+
+    assert error is None
+    by_name = {table.relname: table for table in tables}
+    assert by_name["jobs"].hypertable is False
+    events = by_name["job_events"]
+    assert events.hypertable is True
+    assert events.live_tuples >= 1
+
+
+def _dsn_for(dsn: str, user: str, password: str) -> str:
+    """The same cluster/database as *dsn*, authenticating as *user*."""
+    parts = urlsplit(dsn)
+    return urlunsplit(
+        (parts.scheme, f"{user}:{password}@{parts.hostname}:{parts.port}", parts.path, "", "")
+    )
+
+
+class _DoctorPayload(BaseModel):
+    value: int
+
+
+@actor(name="ts_doctor_actor", queue="default")
+async def _ts_doctor_actor(payload: _DoctorPayload) -> None: ...
+
+
+_REGISTRY: dict[str, ActorRef[Any, Any]] = {"ts_doctor_actor": _ts_doctor_actor}
+_REGISTRY_PATH = "tests.test_timescaledb_hypertables:_REGISTRY"
+runner = CliRunner()
+
+
+async def _run_doctor(monkeypatch: pytest.MonkeyPatch, dsn: str, schema: str) -> tuple[int, str]:
+    """Run the real command as the role carried by *dsn*."""
+    for name in list(os.environ):
+        if name.startswith("TASKQ_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN", dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
+    monkeypatch.setenv("TASKQ_TIMESCALEDB_HYPERTABLES", "true")
+    result = await asyncio.to_thread(runner.invoke, app, ["doctor", "--actors", _REGISTRY_PATH])
+    if result.exit_code != 0:
+        detail = repr(result.exception) if result.exception else "(no exception)"
+        return result.exit_code, f"{result.output}\n[{detail}]"
+    return result.exit_code, plain_cli_output(result.output)
+
+
+async def test_doctor_engine_reads_the_chunk_aggregate_and_degrades_when_denied(
+    monkeypatch: pytest.MonkeyPatch, timescale_dsn: str, ts_schema: str
+) -> None:
+    """The engine family on a converted deployment, as a superuser and as the
+    restricted role a managed cloud hands out.
+
+    Two claims the stubbed arms cannot make: the chunk aggregate really
+    answers from ``timescaledb_information`` with the hypertable's own
+    numbers (``job_events.hypertable`` true, non-zero live tuples), and a
+    role without SELECT on ``timescaledb_information.chunks`` still gets a
+    report - the parent relations' rows plus the named cause - instead of the
+    whole doctor read failing mid-incident.
+    """
+    admin = await asyncpg.connect(timescale_dsn)
+    restricted_role = f"ts_doctor_ro_{ts_schema}"[:60]
+    try:
+        await _migrate(admin, ts_schema)
+        await enable_hypertables(
+            admin, schema=ts_schema, settings=_ts_settings(timescale_dsn, ts_schema)
+        )
+        await _seed_parent_with_event(admin, schema=ts_schema, occurred_at=datetime.now(UTC))
+        await admin.execute(f'ANALYZE "{ts_schema}".job_events')
+
+        privileged = await _read_pg_engine(
+            admin,
+            capabilities=await probe_pg_capabilities(admin),
+            schema=ts_schema,
+            storage_mode=StorageMode.TIMESCALE_TSL,
+        )
+        exit_code, output = await _run_doctor(monkeypatch, timescale_dsn, ts_schema)
+        assert exit_code == 0, output
+        assert "job_events: hot-table health aggregated across its chunks" in output
+        assert privileged.chunk_stats_error is None
+        events = next(t for t in privileged.tables if t.relname == "job_events")
+        assert events.hypertable is True
+        assert events.live_tuples >= 1
+        assert not [line for line in pg_engine_findings(privileged) if "chunk aggregate" in line]
+
+        # The privilege shape the ticket names: every catalog readable except
+        # the chunk view. PUBLIC's own grant is what a restricted role
+        # normally inherits, so revoking it is how the denial is produced.
+        await admin.execute(f'DROP ROLE IF EXISTS "{restricted_role}"')
+        await admin.execute(f"CREATE ROLE \"{restricted_role}\" LOGIN PASSWORD 'doctor'")
+        await admin.execute(f'GRANT USAGE ON SCHEMA "{ts_schema}" TO "{restricted_role}"')
+        await admin.execute(
+            f'GRANT SELECT ON ALL TABLES IN SCHEMA "{ts_schema}" TO "{restricted_role}"'
+        )
+        await admin.execute("REVOKE SELECT ON timescaledb_information.chunks FROM PUBLIC")
+        try:
+            restricted = await asyncpg.connect(_dsn_for(timescale_dsn, restricted_role, "doctor"))
+            try:
+                degraded = await _read_pg_engine(
+                    restricted,
+                    capabilities=await probe_pg_capabilities(restricted),
+                    schema=ts_schema,
+                    storage_mode=StorageMode.TIMESCALE_TSL,
+                )
+                exit_code, output = await _run_doctor(
+                    monkeypatch,
+                    _dsn_for(timescale_dsn, restricted_role, "doctor"),
+                    ts_schema,
+                )
+                assert exit_code == 0, output
+                assert "doctor failed" not in output
+                assert "TimescaleDB chunk aggregate could not be read" in output
+                assert "InsufficientPrivilegeError" in output
+            finally:
+                await restricted.close()
+        finally:
+            await admin.execute("GRANT SELECT ON timescaledb_information.chunks TO PUBLIC")
+    finally:
+        await admin.execute(
+            f'REVOKE ALL ON ALL TABLES IN SCHEMA "{ts_schema}" FROM "{restricted_role}"'
+        )
+        await admin.execute(f'REVOKE ALL ON SCHEMA "{ts_schema}" FROM "{restricted_role}"')
+        await admin.execute(f'DROP ROLE IF EXISTS "{restricted_role}"')
+        await admin.close()
+
+    assert degraded.role == restricted_role
+    assert degraded.chunk_stats_error is not None
+    assert degraded.chunk_stats_error.startswith("InsufficientPrivilegeError: "), (
+        degraded.chunk_stats_error
+    )
+    assert "chunks" in degraded.chunk_stats_error
+    # The parent relation's zeros are kept, and the report says why they are
+    # not the table's real churn rather than presenting them as health.
+    degraded_events = next(t for t in degraded.tables if t.relname == "job_events")
+    assert degraded_events.hypertable is False
+    assert degraded_events.live_tuples == 0
+    caveat = [line for line in pg_engine_findings(degraded) if "chunk aggregate" in line]
+    assert len(caveat) == 1, caveat
+    assert "InsufficientPrivilegeError" in caveat[0]
+
+
+# ── The PG 18 storage migrations on a converted, compressed deployment ────
+
+
+def _shipped_migration(version: str) -> str:
+    """One bundled migration's SQL template, through the runner's own
+    discovery (so the file the test re-applies is the file a deploy applies)."""
+    for migration in discover():
+        if migration.version == version:
+            return migration.sql_template
+    raise AssertionError(f"the suite's migrations no longer ship {version}")
+
+
+async def test_the_storage_and_toast_migrations_are_safe_on_a_compressed_deployment(
+    ts_conn: asyncpg.Connection, ts_schema: str
+) -> None:
+    """An existing deployment upgrades INTO these migrations with chunks that
+    are already converted and compressed - the shape the guards exist for.
+
+    ``01.00.44_04`` (event reloptions), ``_06`` (archive reloptions) and
+    ``_09`` (hypertable LZ4 TOAST) each touch a table TimescaleDB may have
+    converted, and the archive tables carry a live compression policy. Re-run
+    them against that deployment: every file must complete (applying its
+    settings where propagation is supported, guarding where it is not), the
+    archive chunks must really be compressed beforehand or the test proves
+    nothing, and the settings must remain re-runnable afterwards.
+    """
+    now = datetime.now(UTC)
+    archive_ids = [
+        await _seed_archive_row(ts_conn, schema=ts_schema, finished_at=now - timedelta(days=3)),
+        await _seed_archive_row(ts_conn, schema=ts_schema, finished_at=now - timedelta(days=2)),
+    ]
+    for job_id, started_at in zip(
+        archive_ids, (now - timedelta(days=3), now - timedelta(days=2)), strict=True
+    ):
+        await ts_conn.execute(
+            f"""INSERT INTO {ts_schema}.job_attempts_archive (
+                job_id, attempt, started_at, finished_at, outcome, metadata)
+            VALUES ($1, 1, $2, $3, 'succeeded', '{{}}'::jsonb)""",
+            job_id,
+            started_at,
+            started_at + timedelta(minutes=4),
+        )
+    await _seed_parent_with_event(ts_conn, ts_schema, occurred_at=now)
+
+    # Remove the settings the first migration apply installed. Without this
+    # reset, a re-apply that silently did nothing would still see the old
+    # values and the assertion below would be vacuous.
+    reloptions = {
+        "job_events": (
+            "autovacuum_vacuum_insert_scale_factor",
+            "autovacuum_vacuum_max_threshold",
+            "vacuum_truncate",
+        ),
+        "jobs_archive": (
+            "autovacuum_vacuum_insert_scale_factor",
+            "autovacuum_vacuum_threshold",
+            "autovacuum_vacuum_max_threshold",
+            "vacuum_truncate",
+        ),
+        "job_attempts_archive": (
+            "autovacuum_vacuum_insert_scale_factor",
+            "autovacuum_vacuum_threshold",
+            "autovacuum_vacuum_max_threshold",
+            "vacuum_truncate",
+        ),
+    }
+    lz4_columns = {
+        "jobs_archive": ("payload", "result", "progress_state", "error_traceback", "metadata"),
+        "job_attempts_archive": ("error_traceback", "error_message", "metadata"),
+        "job_events": ("detail",),
+    }
+    for table, options in reloptions.items():
+        await ts_conn.execute(f'ALTER TABLE "{ts_schema}".{table} RESET ({", ".join(options)})')
+        for column in lz4_columns[table]:
+            await ts_conn.execute(
+                f'ALTER TABLE "{ts_schema}".{table} ALTER COLUMN {column} SET COMPRESSION pglz'
+            )
+
+    # The production deploy keeps job_events in rowstore, but the migration
+    # contract also covers an operator's already-compressed event chunks.
+    # Enable that shape explicitly, then run the policy's own compression body
+    # on all three hypertables rather than waiting out a background schedule.
+    await ts_conn.execute(
+        f'ALTER TABLE "{ts_schema}".job_events SET (timescaledb.enable_columnstore = true)'
+    )
+    for table in reloptions:
+        await ts_conn.execute(
+            "SELECT compress_chunk(c, if_not_compressed => true) "
+            f"FROM show_chunks('\"{ts_schema}\".{table}') c"
+        )
+    for table in reloptions:
+        compressed = await ts_conn.fetchval(
+            "SELECT count(*) FROM timescaledb_information.chunks "
+            "WHERE hypertable_schema = $1 AND hypertable_name = $2 AND is_compressed",
+            ts_schema,
+            table,
+        )
+        assert compressed >= 1, f"no {table} chunk was compressed, so its guard arm is untested"
+
+    notices: list[str] = []
+
+    def _on_log(_conn: asyncpg.Connection, message: Any) -> None:
+        notices.append(str(message))
+
+    ts_conn.add_log_listener(_on_log)
+    try:
+        for version in ("01.00.44_04", "01.00.44_06", "01.00.44_09"):
+            sql = render(_shipped_migration(version), ts_schema)
+            # Twice: the first run on the compressed shape, the second proving
+            # the guarded files stay idempotent on the deployment that accepted
+            # them.
+            await ts_conn.execute(sql)
+            await ts_conn.execute(sql)
+    finally:
+        ts_conn.remove_log_listener(_on_log)
+
+    async def _parent_and_chunks(table: str, projection: str) -> list[asyncpg.Record]:
+        return await ts_conn.fetch(
+            f"SELECT {projection} FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.oid = $1::regclass OR c.oid IN ("
+            "SELECT chunk.oid FROM timescaledb_information.chunks info "
+            "JOIN pg_namespace chunk_ns ON chunk_ns.nspname = info.chunk_schema "
+            "JOIN pg_class chunk ON chunk.relnamespace = chunk_ns.oid "
+            "AND chunk.relname = info.chunk_name "
+            "WHERE info.hypertable_schema = $2 AND info.hypertable_name = $3)",
+            f'"{ts_schema}".{table}',
+            ts_schema,
+            table,
+        )
+
+    # Each file has exactly two documented outcomes: it applied its settings
+    # to parent AND chunks, or it named the skipped table/column in its own
+    # NOTICE. A silent skip cannot hide behind values left by the first apply.
+    async def _assert_reloptions(table: str, expected: set[str], marker: str) -> None:
+        rows = await _parent_and_chunks(table, "c.relname, c.reloptions")
+        assert len(rows) >= 2, f"{table} has no chunk to prove propagation onto"
+        applied = all(expected <= set(row["reloptions"] or ()) for row in rows)
+        stated = any(marker in notice for notice in notices)
+        assert applied or stated, (
+            f"{table} neither carries {sorted(expected)} on parent and chunks nor a server "
+            f"notice saying it was refused (notices seen: {notices!r})"
+        )
+
+    await _assert_reloptions(
+        "job_events",
+        {
+            "autovacuum_vacuum_insert_scale_factor=0.05",
+            "autovacuum_vacuum_max_threshold=500000",
+            "vacuum_truncate=false",
+        },
+        "01.00.44_04",
+    )
+    for table in ("jobs_archive", "job_attempts_archive"):
+        await _assert_reloptions(
+            table,
+            {
+                "autovacuum_vacuum_insert_scale_factor=0.05",
+                "autovacuum_vacuum_threshold=500",
+                "autovacuum_vacuum_max_threshold=200000",
+                "vacuum_truncate=false",
+            },
+            f"01.00.44_06: {table}",
+        )
+
+    lz4_available = await ts_conn.fetchval(
+        "SELECT 'lz4' = ANY(enumvals) FROM pg_catalog.pg_settings "
+        "WHERE name = 'default_toast_compression'"
+    )
+    unavailable_stated = any("01.00.44_09: lz4 is not available" in notice for notice in notices)
+    if not lz4_available:
+        assert unavailable_stated, "an unavailable LZ4 build must say why every column was skipped"
+    for table, columns in lz4_columns.items():
+        for column in columns:
+            rows = await ts_conn.fetch(
+                "SELECT c.relname, a.attname, a.attcompression "
+                "FROM pg_attribute a "
+                "JOIN pg_class c ON c.oid = a.attrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attname = $4 AND ("
+                "c.oid = $1::regclass OR c.oid IN ("
+                "SELECT chunk.oid FROM timescaledb_information.chunks info "
+                "JOIN pg_namespace chunk_ns ON chunk_ns.nspname = info.chunk_schema "
+                "JOIN pg_class chunk ON chunk.relnamespace = chunk_ns.oid "
+                "AND chunk.relname = info.chunk_name "
+                "WHERE info.hypertable_schema = $2 AND info.hypertable_name = $3))",
+                f'"{ts_schema}".{table}',
+                ts_schema,
+                table,
+                column,
+            )
+            assert len(rows) >= 2, f"{table}.{column} has no chunk compression row to assert"
+            applied = all(row["attcompression"] == b"l" for row in rows)
+            stated = (not lz4_available and unavailable_stated) or any(
+                f"01.00.44_09: {table}.{column} left on its current compression method" in notice
+                for notice in notices
+            )
+            assert applied or stated, (
+                f"{table}.{column} is not LZ4 on parent and chunks and the migration gave no "
+                f"NOTICE for it (notices seen: {notices!r})"
+            )
 
 
 # ── Conversion shape ──────────────────────────────────────────────────────
@@ -1650,6 +2037,23 @@ async def test_disable_restores_vanilla_behaviors(timescale_dsn: str) -> None:
         assert max_after == max_before + 1, (
             "the restored sequence must continue past the restored rows"
         )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_hypertables_inside_a_caller_transaction(timescale_dsn: str) -> None:
+    """disable_hypertables succeeds when invoked inside a caller-owned transaction."""
+    schema = "tsdistx_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        async with conn.transaction():
+            report = await disable_hypertables(
+                conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+            )
+        assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()

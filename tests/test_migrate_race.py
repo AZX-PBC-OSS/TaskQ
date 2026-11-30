@@ -62,7 +62,11 @@ from taskq.migrate import (
     list_invalid_indexes,
     migration_lock_name,
 )
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.testing.pg import create_pending_job
 from tests.test_timescaledb_hypertables import _TIMESCALE_IMAGE_DEFAULT
 
@@ -458,12 +462,14 @@ def race_ts_dsn() -> Iterator[str]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE,
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
 
 

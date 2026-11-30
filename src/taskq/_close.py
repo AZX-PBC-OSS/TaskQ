@@ -116,6 +116,46 @@ def worst_case_teardown_tail(close_timeout: float = CLOSE_TIMEOUT_SECS) -> float
     return _SEQUENTIAL_BOUNDED_CLOSES * close_timeout + PUBLISH_DRAIN_TIMEOUT_SECS
 
 
+#: How long the terminate path waits for asyncpg's cancelled maintenance task.
+#: The task is already cancelled and normally finishes in microseconds; the
+#: bound only keeps a task that ignores cancellation from turning teardown
+#: into an unbounded wait (the failure mode close_pool_bounded exists for).
+_MAINTENANCE_DRAIN_TIMEOUT_SECS: float = 1.0
+
+
+async def _drain_pool_maintenance(pool: "asyncpg.Pool") -> None:
+    """Await the cancelled ``Pool._maintain_min_size`` task after ``terminate()``.
+
+    asyncpg 0.32's ``Pool.terminate()`` cancels the maintained-floor
+    background task but never awaits it, so the cancelled coroutine can still
+    be pending when the loop closes (the suite's loop guard reports it, and a
+    real shutdown can log "Task was destroyed but it is pending"). ``close()``
+    does await it; this is the terminate path getting the same quiescence.
+    Never raises: teardown keeps unwinding, and a task that ignores its
+    cancellation must not turn a bounded close into an unbounded wait.
+    """
+    task: asyncio.Task[None] | None = getattr(
+        pool, "_maintenance_task", None
+    )  # Why: asyncpg exposes no public handle for the task; the attribute is the only way to await what terminate() cancelled.
+    if task is None:
+        return
+    task.cancel()
+    # ``asyncio.wait`` (not ``wait_for``): it returns at the timeout without
+    # waiting for the cancellation to be observed, so a task that ignores
+    # CancelledError cannot park teardown. The task keeps the cancellation
+    # request; nothing here needs its outcome. Exception-only suppression: an
+    # outer cancellation (a BaseException) must still unwind the teardown.
+    with suppress(Exception):
+        done, _pending = await asyncio.wait({task}, timeout=_MAINTENANCE_DRAIN_TIMEOUT_SECS)
+        for settled in done:
+            if settled.cancelled():
+                continue
+            # Retrieve any outcome so a maintenance failure does not surface
+            # later as an unretrieved-exception warning.
+            with suppress(Exception):
+                settled.result()
+
+
 async def close_pool_bounded(
     pool: "asyncpg.Pool", label: str, close_timeout: float, *, family: CloseEventFamily = "teardown"
 ) -> None:
@@ -153,6 +193,7 @@ async def close_pool_bounded(
             )
         with suppress(Exception):
             pool.terminate()
+        await _drain_pool_maintenance(pool)
     except Exception as exc:
         if family == "drain":
             logger.warning("pool-drain-error", pool=label, error=repr(exc))

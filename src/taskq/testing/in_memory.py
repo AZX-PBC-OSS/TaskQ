@@ -281,6 +281,10 @@ class InMemoryBackend:
         False  # Why: no pub/sub channel and no event table to poll; JobHandle.progress_stream refuses up front (NotImplementedError) instead of naming this class via a client -> testing import.
     )
 
+    scheduled_to_pending_emits_wake: ClassVar[bool] = (
+        True  # Why: _scheduled_to_pending sets the in-process wake subscribers itself, the twin of PG's in-transaction pg_notify.
+    )
+
     def __init__(
         self,
         clock: Clock,
@@ -498,8 +502,8 @@ class InMemoryBackend:
                 # Mirror of PG's due_at stamp (01.00.20_04): the caller
                 # passes the pre-write row's scheduled_at - the same
                 # claim-time due time PG's terminal write reads off the
-                # row (or, on a reschedule arm, off its same-snapshot
-                # pre-read).
+                # row (or, on a reschedule arm, off the UPDATE's
+                # OLD.scheduled_at).
                 due_at=due_at,
             )
         )

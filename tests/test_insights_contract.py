@@ -9,7 +9,7 @@ their surface is a versioned contract, not an implementation detail:
 layers of it.
 
 * **The function set** — ``taskq.insights.__all__``'s fetch surface is
-  exactly the seven functions the docs guide documents. A removal or a
+  exactly the eight functions the docs guide documents. A removal or a
   rename reds here.
 * **The signatures** — every function's parameter names, kinds and
   defaults, because an operator calls them keyword-only from a pinned
@@ -46,7 +46,11 @@ from taskq.insights import (
     _build_wait_sql,
 )
 from taskq.migrate import apply_pending
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 
 #: The contract version this file documents. Bump with
 #: ``INSIGHTS_CONTRACT_VERSION`` in the same commit as the breaking change.
@@ -59,11 +63,13 @@ _PG_IMAGE = "postgres:18"
 _FUNCTION_SET = {
     "INSIGHTS_CONTRACT_VERSION",
     "INSIGHTS_WINDOWS",
+    "StrandedActorJobs",
     "fetch_actor_backlog",
     "fetch_cron_ledger",
     "fetch_drain_estimates",
     "fetch_overprovisioning",
     "fetch_queue_imbalance",
+    "fetch_stranded_jobs",
     "fetch_wait_distribution",
     "fetch_worker_busy_ratio",
 }
@@ -93,6 +99,10 @@ _FUNCTION_CONTRACTS: dict[str, tuple[tuple[str, ...], dict[str, Any]]] = {
     ),
     "fetch_drain_estimates": (("conn",), {"schema": _NO_DEFAULT, "window": _NO_DEFAULT}),
     "fetch_cron_ledger": (("conn",), {"schema": _NO_DEFAULT, "window": _NO_DEFAULT}),
+    "fetch_stranded_jobs": (
+        ("conn",),
+        {"schema": _NO_DEFAULT, "worker_liveness_seconds": _NO_DEFAULT},
+    ),
 }
 
 #: The return-row shapes: per statement, the column names in order with
@@ -182,6 +192,17 @@ _ROW_CONTRACTS: dict[str, list[tuple[str, str]]] = {
         ("outstanding", "int4"),
         ("runaway_trending", "bool"),
     ],
+    "fetch_stranded_jobs": [
+        ("actor", "text"),
+        ("cnt", "int8"),
+        ("no_actor_config_cnt", "int8"),
+        ("unserved_queue_cnt", "int8"),
+        ("unserved_queues", "text[]"),
+        ("workflow_root_missing_cnt", "int8"),
+        ("root_missing_flow_ids", "text[]"),
+        ("stamp_unresolved_cnt", "int8"),
+        ("stamp_unresolved_flow_ids", "text[]"),
+    ],
 }
 
 
@@ -197,6 +218,7 @@ def _render_statements(schema: str) -> dict[str, str]:
         "fetch_worker_busy_ratio": m._WORKER_BUSY_SQL.format(schema=schema),  # pyright: ignore[reportPrivateUsage]
         "fetch_drain_estimates": m._build_drain_sql(schema),  # pyright: ignore[reportPrivateUsage]
         "fetch_cron_ledger": _build_cron_ledger_sql(schema),
+        "fetch_stranded_jobs": m._STRANDED_JOBS_SQL.format(schema=schema),  # pyright: ignore[reportPrivateUsage]
     }
 
 
@@ -273,9 +295,11 @@ def plain_dsn() -> Iterator[str]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq"
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq"
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
 
 

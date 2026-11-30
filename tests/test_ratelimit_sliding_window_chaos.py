@@ -99,7 +99,11 @@ async def test_redis_to_pg_degradation(
 
         # Why: docker-py stop blocks the loop for the whole HTTP round-trip
         # (measured 2.4-3.8s continuous loop stalls) - off-loop.
-        await asyncio.to_thread(killable_redis_container.stop)  # type: ignore[union-attr] # Why: fixture typed object to avoid transitive imports
+        await asyncio.to_thread(
+            killable_redis_container.stop,  # type: ignore[union-attr] # Why: fixture typed object to avoid transitive imports
+            force=True,
+            delete_volume=True,
+        )
 
         r2 = await sw.acquire(
             redis_client=client, pg_pool=module_pg_pool, clock=clock, settings=settings
@@ -164,7 +168,11 @@ async def test_redis_dies_mid_lua(
 
         # Why: docker-py stop blocks the loop for the whole HTTP round-trip
         # (measured 2.4-3.8s continuous loop stalls) - off-loop.
-        await asyncio.to_thread(killable_redis_container.stop)  # type: ignore[union-attr] # Why: fixture typed object to avoid transitive imports
+        await asyncio.to_thread(
+            killable_redis_container.stop,  # type: ignore[union-attr] # Why: fixture typed object to avoid transitive imports
+            force=True,
+            delete_volume=True,
+        )
 
         r2 = await sw.acquire(
             redis_client=client, pg_pool=module_pg_pool, clock=clock, settings=settings

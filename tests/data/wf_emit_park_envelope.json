@@ -32,5 +32,23 @@
   "red_directions": {
     "interleaved_seed_order": "the same 1,000 parks inserted interleaved (not contiguous) measured 1004 buffers on the round-7 build — far over 224; the pinned order is part of the fixture",
     "unhoisted_mutant": "the deliberately unhoisted FILTER-only reference examines 50201 rows at the control-2 shape and exceeds the 64 ceiling"
+  },
+  "packing_basis": {
+    "why": "The envelope's only fixture input is park_heap_pages, which is a property of page PACKING, not of row width: the same 1,000 x 716 B park rows span 91 pages packed at fillfactor 100 and 125 pages packed at 80. jobs ships fillfactor 80 as of 01.00.44_01 (the PG 18 hot-table storage tuning), so the control carries one measured basis per packing and selects it from the fixture table's own fillfactor.",
+    "law": "newest_fit_buffers = 2 x park_heap_pages + 18 (reproduced exactly by both bases: 2 x 91 + 18 = 200, 2 x 125 + 18 = 268); derived_ceiling = that value + the record's 24-buffer margin (224, 292)",
+    "by_fillfactor": {
+      "100": {
+        "park_heap_pages": 91,
+        "measured_execution_node_buffers_newest_fit": 200,
+        "derived_ceiling": 224,
+        "source": "the original pre-registered derivation: derivation_facts above, measured on the then-default packing"
+      },
+      "80": {
+        "park_heap_pages": 125,
+        "measured_execution_node_buffers_newest_fit": 268,
+        "derived_ceiling": 292,
+        "source": "measured on this fixture at the shipped packing, three consecutive runs with an identical 268; the fixture's own relpages (125) reproduces the law exactly, and the interleaved red direction still separates by more than 3x (1004 vs 292)"
+      }
+    }
   }
 }

@@ -8,16 +8,21 @@ out** faster than it clears.
 
 It is a library surface, not an endpoint: every `fetch_*` function takes a
 connection you own (an `asyncpg` connection or pool proxy) plus your schema
-name, and returns plain dicts. Nothing writes, nothing blocks a worker, and
-the module imports without `asyncpg` or FastAPI present — scripts,
-notebooks and deploy steps can use it.
+name, and returns plain rows — dicts per aggregate row, and a frozen
+`StrandedActorJobs` record for the stranded read, whose four per-shape counts
+and their precedence are one thing a dict would let a caller mistype.
+Nothing writes, nothing blocks a worker, and the module imports without
+`asyncpg` or FastAPI present — scripts, notebooks and deploy steps can use it.
 
 The layer's built-in consumer is `taskq doctor`: its STARVED,
 OVERPROVISIONED, SLOW DRAIN and CRON LAG findings are these statements'
 verdicts over the 24h window, with each threshold's derivation and the
 remedies documented in
 [cli.md: The operational-insight findings](cli.md#the-operational-insight-findings)
-(and the troubleshooting entry, §16).
+(and the troubleshooting entry, §16). `fetch_stranded_jobs` is the layer's
+other consumer-facing statement: the leader's stranded-jobs detector and
+doctor's stranded-work family both run it, so the gauge and the report
+cannot disagree.
 
 ```python no-exec — not executed: placeholder connection string in the fence
 import asyncpg
@@ -263,6 +268,36 @@ schedule legitimately doubles a fire in the DST-overlap hour — that is
 designed fan-out, not a runaway. And a budget-deferred fire enqueues no
 row: a deferral reads as zero fires here, not as a growing backlog (the
 `taskq.cron.budget_deferrals` counter is its record).
+
+## 6. Stranded work — `fetch_stranded_jobs`
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+rows = await fetch_stranded_jobs(conn, schema="taskq", worker_liveness_seconds=30)
+```
+
+One row per ACTOR with pending/scheduled work no live path can progress,
+bounded by the distinct-actor count rather than by backlog depth. This is
+the one statement the leader's stranded-jobs detector and `taskq doctor`
+both run, so both surfaces describe a fleet identically. Each row counts the
+four strand shapes — a row owns exactly one, by the statement's precedence:
+
+- `workflow_root_missing` (with `root_missing_flow_ids`, at most ten
+  lexicographic ids) — a workflow node whose run's own `__flow__` root row
+  is gone; no claim fence admits it. Control-plane corruption: restore the
+  root or quarantine the run.
+- `no_actor_config` — the row's actor has no stored `actor_config` row, so
+  the dispatch capacity gate never selects it.
+- `unserved_queue` (with `unserved_queues`) — the row routes to a queue no
+  live worker subscribes. The queue tested is `dispatch`'s own routing
+  queue: the actor's stored assignment for a re-pended row, the row's label
+  otherwise. "Live" is the liveness window you pass in, the same edge the
+  `taskq.queue.live_workers` gauge uses.
+- `stamp_unresolved` (with `stamp_unresolved_flow_ids`) — the row carries a
+  `metadata.hold` stamp whose workflow hold is no longer `held`; only the
+  leader's hold-stamp reconcile clears it.
+
+`total` is the actor's total across the four (they partition it), so a gauge
+series keyed on `(actor, reason)` sums back to it.
 
 ## Consuming the metrics: the scaling-operator contract
 

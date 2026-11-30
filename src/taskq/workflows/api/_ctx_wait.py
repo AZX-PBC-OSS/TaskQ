@@ -582,13 +582,18 @@ class CtxWaitOps(WaitHost):
             # never a second registration of one wait). the read is the
             # site's own (the same call_id filter): an earlier call must
             # never raise NodeHeldError for a later call's standing hold.
+            # The map-index leg is the partial unique index's own spelling
+            # (wf_signals_hold_identity_uniq keys on resolved_at IS NULL),
+            # so the lookup is index-eligible and a resolved hold is never
+            # mistaken for a standing one.
             held_row = await conn.fetchrow(
                 render_sql(
                     "SELECT id, signal_name, expires_at FROM {schema}.wf_signals "
                     "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = ANY($3) "
-                    "AND map_index IS NOT DISTINCT FROM $4::bigint "
+                    "AND COALESCE(map_index, -1) = COALESCE($4::bigint, -1) "
                     "AND (call_id = ANY($5) OR call_id NOT LIKE 'call:%:%') "
-                    "AND status = 'held' ORDER BY hold_epoch DESC LIMIT 1",
+                    "AND status = 'held' AND resolved_at IS NULL "
+                    "ORDER BY hold_epoch DESC LIMIT 1",
                     self._wsql.schema,
                 ),
                 self.flow_id,

@@ -10,7 +10,7 @@ asserting each mode's documented matrix cell
 
 The three configurations:
 
-* ``timescale-tsl`` — ``timescale/timescaledb:2.30.1-pg18``, the flag on:
+* ``timescale-tsl`` — ``timescale/timescaledb:2.32.1-pg18``, the flag on:
   hypertables + columnstore + policy-driven chunk-drop retention;
 * ``timescale-apache`` — the same image started with
   ``postgres -c timescaledb.license=apache`` (the license GUC cannot be
@@ -75,7 +75,11 @@ from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq.actor import actor
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.pg import create_running_job
 from taskq.timescale import StorageMode, detect_storage_mode
@@ -89,7 +93,7 @@ from tests.test_timescale_deploy_e2e import (
 pytestmark = pytest.mark.integration
 
 _TIMESCALE_IMAGE = (
-    os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.30.1-pg18"
+    os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.32.1-pg18"
 )
 
 #: The retention settings the lifecycle runs with: short enough that the
@@ -116,12 +120,14 @@ def tsl_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE,
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 
@@ -133,12 +139,14 @@ def apache_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image=_TIMESCALE_IMAGE,
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=_TIMESCALE_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container.with_command("postgres -c timescaledb.license=apache")
 
 
@@ -148,12 +156,14 @@ def vanilla_container() -> Iterator[Any]:
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    with PostgresContainer(
-        image="postgres:18",
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image="postgres:18",
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 
@@ -394,11 +404,9 @@ async def _assert_phase_one_schema(
             ("job_events", "policy_retention"),
             ("jobs_archive", "policy_retention"),
             ("job_attempts_archive", "policy_retention"),
-            # The 2.30.1 image: the compression policy registers under
-            # the legacy name (the deploy code's measured probe —
-            # add_columnstore_policy errors, add_compression_policy
-            # lands), so the proc_name the catalogs report is
-            # policy_compression.
+            # The columnstore policy is registered through the pinned image's
+            # procedure (`CALL add_columnstore_policy`), and the catalog
+            # reports its job under the legacy proc_name.
             ("jobs_archive", "policy_compression"),
             ("job_attempts_archive", "policy_compression"),
         }, "the TSL mode registers retention + compression policies"
@@ -1394,6 +1402,72 @@ async def test_detection_needs_no_privilege_and_never_lies_vanilla(
 
     with pytest.raises(RuntimeError, match="unreachable"):
         await detect_storage_mode(_BrokenConn())
+
+
+async def test_doctor_apache_reports_restricted_policy_and_chunk_visibility(
+    timescale_apache_dsn: str,
+) -> None:
+    """A restricted Apache run degrades both catalog reads explicitly.
+
+    Denying the two information views must not turn their empty/degraded
+    answers into health: the policy probe gets a storage-mode visibility
+    finding and the chunk aggregate gets its own hot-table caveat, while
+    every other report read still completes under the plain login role.
+    """
+    schema = "tsro_" + new_uuid().hex[:12]
+    up = _run(timescale_apache_dsn, schema, ["migrate", "up"], flag=True)
+    assert up.returncode == 0, up.stderr
+    conn = await asyncpg.connect(timescale_apache_dsn)
+    jobs_public = False
+    chunks_public = False
+    try:
+        await _drop_restricted_role(conn)
+        await conn.execute("CREATE ROLE detc_ro LOGIN PASSWORD 'detc_ro'")
+        await conn.execute("GRANT CONNECT ON DATABASE taskq TO detc_ro")
+        await conn.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO detc_ro')
+        await conn.execute(f'GRANT SELECT ON ALL TABLES IN SCHEMA "{schema}" TO detc_ro')
+        # The new role has no explicit grants on these views yet, so its
+        # effective privilege is the PUBLIC default we may need to restore.
+        jobs_public = await conn.fetchval(
+            "SELECT has_table_privilege('detc_ro', 'timescaledb_information.jobs', 'SELECT')"
+        )
+        chunks_public = await conn.fetchval(
+            "SELECT has_table_privilege('detc_ro', 'timescaledb_information.chunks', 'SELECT')"
+        )
+        await conn.execute("REVOKE SELECT ON timescaledb_information.jobs FROM PUBLIC")
+        await conn.execute("REVOKE SELECT ON timescaledb_information.chunks FROM PUBLIC")
+        await conn.execute("REVOKE SELECT ON timescaledb_information.jobs FROM detc_ro")
+        await conn.execute("REVOKE SELECT ON timescaledb_information.chunks FROM detc_ro")
+        for relation in ("jobs", "chunks"):
+            visible = await conn.fetchval(
+                f"SELECT has_table_privilege('detc_ro', 'timescaledb_information.{relation}', 'SELECT')"
+            )
+            assert visible is False, f"fixture failed to deny {relation} to the restricted role"
+
+        restricted_dsn = timescale_apache_dsn.replace("taskq:taskq@", "detc_ro:detc_ro@")
+        result = _invoke_doctor(restricted_dsn, schema, flag=True)
+
+        assert result.returncode == 0, result.stderr
+        output = plain_cli_output(result.stdout)
+        assert (
+            "storage mode visibility: the TimescaleDB policy-job catalog could not be read"
+            in output
+        )
+        assert "cannot tell a healthy apache installation from a license downgrade" in output
+        assert "hot-table health: the TimescaleDB chunk aggregate could not be read" in output
+        assert "doctor failed" not in output
+    finally:
+        if jobs_public:
+            await conn.execute("GRANT SELECT ON timescaledb_information.jobs TO PUBLIC")
+        if chunks_public:
+            await conn.execute("GRANT SELECT ON timescaledb_information.chunks TO PUBLIC")
+        await conn.execute(f'REVOKE ALL ON ALL TABLES IN SCHEMA "{schema}" FROM detc_ro')
+        await conn.execute(f'REVOKE ALL ON SCHEMA "{schema}" FROM detc_ro')
+        await conn.execute("REVOKE ALL ON timescaledb_information.jobs FROM detc_ro")
+        await conn.execute("REVOKE ALL ON timescaledb_information.chunks FROM detc_ro")
+        await _drop_restricted_role(conn)
+        await _drop_schema(conn, schema)
+        await conn.close()
 
 
 async def _drop_restricted_role(conn: asyncpg.Connection) -> None:

@@ -121,13 +121,21 @@ pip install "taskq-py[redis,fastapi,otel,prometheus]"
 - Python 3.12+
 - [`uv`](https://docs.astral.sh/uv/) for dependency management
 - Docker (for the bundled Postgres 18 / Redis stack)
-- PostgreSQL: **15 is the minimum supported major; 15–18 are covered by CI**.
-  The system-e2e tier runs its full multi-process lifecycle against every
-  major via a testcontainers version matrix (PG 18 is also what the fast
-  suite, `docker-compose.yml`, and the bundled dev stack pin). No
-  PG18-specific SQL exists in the bundled migrations; the floor is 15 because
-  that is the oldest major the CI matrix exercises — older majors may work
-  but are untested and unsupported. See
+- PostgreSQL: **18.6 is the minimum supported patch level; 18.6+ and 19 are
+  covered by CI**. TaskQ follows a `cloud major - 1` policy: the floor sits one
+  major behind the newest major that has reached majority managed-cloud GA
+  adoption. Today that is PostgreSQL 18 (the managed clouds run 18.6+), so
+  both 18 and 19 are supported; the floor moves to 19 once PostgreSQL 20
+  reaches the same adoption. Earlier 18.x patch releases are refused with the
+  same error as an older major, because the cancel and terminal paths read
+  pre-update rows (`RETURNING OLD`), which PostgreSQL reports correctly from
+  18.6 on. The bundled migrations use PostgreSQL 18 SQL,
+  so an older server is refused up front — `taskq migrate` and worker/client
+  startup raise `UnsupportedPostgresVersionError` naming the detected
+  version — instead of failing later on a syntax error.
+  `docker-compose.yml` and the bundled dev stack pin the `postgres:18.7`
+  image, and the system-e2e tier runs its full multi-process lifecycle
+  against both majors via a testcontainers version matrix. See
   [Installation: prerequisites](docs/getting-started/installation.md#prerequisites).
 
 ### Bring up local infra

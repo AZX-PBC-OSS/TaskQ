@@ -28,14 +28,12 @@ from taskq._json import loads, sanitize_nul_str
 from taskq._sql_render import render as shared_render
 from taskq.backend._protocol import Backend, DstStrategy, EnqueueArgs, IdentityKey, parse_retry_kind
 from taskq.backend._records import parse_rowcount
-from taskq.backend._sweeps import (
-    _validate_positive,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical pre-SQL bound validation, shared by every bounded batch path, a degenerate cap is a caller configuration bug and belongs at the boundary, not inside a tick.
-)
 from taskq.constants import (
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     cron_commit_gate_channel,
     require_schema,
     schema_lock_name,
+    validate_positive,
 )
 from taskq.cron import (
     DST_STRATEGIES,
@@ -1373,7 +1371,7 @@ async def tick_cron(
     like the same literal cap.
     """
     require_schema(schema)
-    _validate_positive("limit", limit)
+    validate_positive("limit", limit)
 
     tick_started = time.monotonic()
     lock_name = schema_lock_name("cron", schema)

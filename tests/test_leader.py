@@ -16,6 +16,7 @@ from uuid import UUID
 import asyncpg
 import pytest
 import structlog.testing
+from dotenvmodel.types import PostgresDsn
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import CancelPhase, JobId, JobRow
@@ -35,12 +36,22 @@ from taskq.worker._leader_shared import (
 )
 from taskq.worker.deps import LeaderTerm, WorkerDeps
 from taskq.worker.leader import (
+    LeaderElection,
     MaintenanceLeader,
     _build_retention_per_status,
     _schedule_utc_to_cron,
     build_leader_lease_sql,
     prune_terminal_jobs,
 )
+
+
+def _won_election() -> LeaderElection:
+    """A fresh-election row for the direct ``_assume_leadership`` arms."""
+    return LeaderElection(
+        elected_at=datetime.now(UTC),
+        transition="elected",
+        previous_worker_id=None,
+    )
 
 
 def _next_minute_cron() -> str:
@@ -81,9 +92,23 @@ pytestmark = pytest.mark.asyncio
 
 class _FakeTransaction:
     async def __aenter__(self) -> None:
+        await self.start()
+
+    async def __aexit__(self, exc_type: object, *args: object) -> None:
+        # asyncpg's Transaction supports both shapes; the fake keeps both so the
+        # code under test can drive either.
+        if exc_type is None:
+            await self.commit()
+        else:
+            await self.rollback()
+
+    async def start(self) -> None:
         return None
 
-    async def __aexit__(self, *args: object) -> None:
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
         return None
 
 
@@ -113,6 +138,36 @@ def _is_lease_statement(sql: str) -> bool:
     must answer them with one - see :meth:`FakeConn.fetchval`.
     """
     return "maintenance_leader" in sql
+
+
+def _is_elect_statement(sql: str) -> bool:
+    """Whether *sql* is the maintenance-lease ELECT statement.
+
+    The winner-only upsert (``INSERT ... ON CONFLICT (singleton)``) is the
+    one lease statement whose caller reads a ROW - the won term's
+    ``elected_at`` beside the holder it replaced - so it answers through
+    ``fetchrow``. Renew is an ``UPDATE`` and resign a ``DELETE`` (both
+    ``fetchval``/``execute``), and the follower's lost-election probe is a
+    plain ``SELECT``.
+    """
+    return _is_lease_statement(sql) and sql.lstrip().upper().startswith("INSERT INTO")
+
+
+class _ElectionRow:
+    """The elect statement's row: the won term and the holder it replaced."""
+
+    def __init__(self, elected_at: datetime) -> None:
+        self._fields: dict[str, object] = {
+            "elected_at": elected_at,
+            # A row this double's elect found absent: the fresh-election
+            # shape. Tests that need a takeover/refresh classification read
+            # it off the real statement's OLD row instead
+            # (tests/test_leader_lease_contract.py).
+            "prev_worker_id": None,
+        }
+
+    def __getitem__(self, key: str) -> object:
+        return self._fields[key]
 
 
 class FakeConn:
@@ -147,6 +202,9 @@ class FakeConn:
         # that races the close under load (same convention as the fakes
         # in tests/test_reload_credentials.py).
         self.closed_event = asyncio.Event()
+
+    def get_server_version(self) -> asyncpg.types.ServerVersion:
+        return asyncpg.types.ServerVersion(18, 0, 6, "final", 0)
 
     async def fetchval(self, sql: str, *args: object) -> object:
         self.fetchval_calls.append((sql, args))
@@ -209,6 +267,13 @@ class FakeConn:
         )
 
     async def fetchrow(self, sql: str, *args: object) -> object | None:
+        if _is_elect_statement(sql):
+            # Delegated to ``fetchval`` so every subclass's elect arm - a
+            # refusal, a transient failure, an FK violation, the steerable
+            # win flag - answers the row read exactly as it answers the
+            # value read, and keeps recording it in ``fetchval_calls``.
+            elected_at = await self.fetchval(sql, *args)
+            return _ElectionRow(elected_at) if isinstance(elected_at, datetime) else None
         raise AssertionError(
             f"FakeConn: fetchrow has no named answer for statement {sql!r} "
             "(args {args!r}) - the fail-closed rule "
@@ -401,6 +466,8 @@ async def _make_leader(
             label: str = "",
             apply_keepalive: bool = True,
             command_timeout: float | None = None,
+            connect_timeout: float = 10.0,
+            direct_tls: bool = False,
         ) -> FakeConn:
             return FakeConn()
 
@@ -768,6 +835,8 @@ async def test_watchdog_continues_after_error_and_reelection(monkeypatch: Any) -
         label: str = "",
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> FakeConn:
         open_calls.append(label)
         if label == "leader":
@@ -811,6 +880,8 @@ async def test_leader_conn_replaced_after_watchdog(monkeypatch: Any) -> None:  #
         label: str = "",
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> FakeConn:
         return sentinel_conn
 
@@ -864,6 +935,8 @@ async def test_watchdog_reopen_uses_leader_conn_factory_not_dsn(monkeypatch: Any
         label: str = "",
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> FakeConn:
         raise AssertionError(
             f"open_dedicated_conn called with dsn={dsn!r} label={label!r} - "
@@ -1119,6 +1192,10 @@ async def test_pg_notify_issued_after_promotion(monkeypatch: Any) -> None:  # ty
     )
 
     backend.scheduled_to_pending = lambda **kw: asyncio.sleep(0, result=3)  # type: ignore[method-assign]  # Why: async stub returning int for test setup.
+    # Model a third-party backend: it promotes rows but emits no wake, which
+    # is the shape the leader's fallback NOTIFY exists for. The in-memory
+    # backend declares it emits the wake itself.
+    backend.scheduled_to_pending_emits_wake = False  # type: ignore[assignment]  # Why: per-test override of the class-level capability.
     deps.is_leader.set()
 
     task = asyncio.create_task(leader._scheduled_wake_loop(shutdown))
@@ -1136,6 +1213,37 @@ async def test_pg_notify_issued_after_promotion(monkeypatch: Any) -> None:  # ty
 
     pg_notify_calls = [c for c in fake_dp.execute_calls if "pg_notify" in c[0]]
     assert len(pg_notify_calls) == 1
+
+
+async def test_emitting_backend_does_not_get_a_second_wake(monkeypatch: Any) -> None:  # type: ignore[reportUnknownParameterType]
+    """A backend that wakes during promotion gets no fallback checkout/NOTIFY."""
+    leader, deps, backend, _lc, fake_dp, shutdown = await _make_leader(
+        is_leader=True,
+        monkeypatch=monkeypatch,
+    )
+    promoted = asyncio.Event()
+
+    async def promote(**_kw: object) -> int:
+        promoted.set()
+        return 3
+
+    # The shipped in-memory backend declares that its promotion already sets
+    # the wake subscribers. Repeating that wake on dispatcher_pool would be a
+    # second fleet notification and two extra pool round trips per tick.
+    assert backend.scheduled_to_pending_emits_wake is True
+    backend.scheduled_to_pending = promote  # type: ignore[method-assign]
+    deps.is_leader.set()
+
+    task = asyncio.create_task(leader._scheduled_wake_loop(shutdown))
+    await wait_for(promoted)
+    # Let the promotion's own loop step reach its notify decision and tick end.
+    await asyncio.sleep(0)
+    shutdown.set()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    assert fake_dp.acquire_count == 0
+    assert fake_dp.execute_calls == []
 
 
 # ── pg_notify not issued when count is 0 ────────────────────────────
@@ -1585,12 +1693,23 @@ class _FakeConnForPrune(FakeConn):
 
     async def fetch(self, sql: str, *args: object) -> list[_FakeRecord]:
         self.fetch_calls.append((sql, args))
-        # The batch machinery reads the session's statement_timeout through
-        # fetch() before every batch (SET LOCAL is transaction-scoped, so
-        # the sweep must capture and restore it); the fake answers that
-        # probe itself rather than consuming a scripted batch.
+        # The batch machinery captures both batch GUCs through fetch()
+        # before every batch (SET LOCAL is transaction-scoped, so the sweep
+        # captures and restores the statement_timeout and reads any
+        # operator-armed transaction_timeout); the fake answers that probe
+        # itself rather than consuming a scripted batch.
         if "current_setting" in sql:
-            return [_FakeRecord({"current_setting": "0"})]
+            return [
+                _FakeRecord(
+                    {
+                        "prev_statement_timeout": "0",
+                        "prev_transaction_timeout": "0",
+                        "prev_transaction_timeout_ms": 0,
+                        "applied_statement_timeout_ms": 0,
+                        "prev_plan_cache_mode": "auto",
+                    }
+                )
+            ]
         if "actor_config" in sql:
             # named shape, never the scripted batches: the config read
             # answers its own scripted rows, or the empty table (a
@@ -3334,6 +3453,8 @@ async def test_open_leader_conn_fails_fast_without_factory_or_dsn(monkeypatch: A
         label: str = "",
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> FakeConn:
         raise AssertionError(f"open_dedicated_conn must not be called (dsn={dsn!r})")
 
@@ -3357,6 +3478,8 @@ async def test_open_dedicated_conn_fails_fast_without_factory_or_dsn(monkeypatch
         label: str = "",
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> FakeConn:
         raise AssertionError(f"open_dedicated_conn must not be called (dsn={dsn!r})")
 
@@ -3364,6 +3487,31 @@ async def test_open_dedicated_conn_fails_fast_without_factory_or_dsn(monkeypatch
 
     with pytest.raises(RuntimeError, match="cannot rebuild leader_monitor_conn"):
         await leader._open_dedicated_conn("leader_monitor_conn")
+
+
+async def test_leader_dedicated_connections_carry_direct_tls(monkeypatch: Any) -> None:  # type: ignore[reportUnknownParameterType]
+    """Election, monitor and cron reconnects keep the worker's direct-TLS mode."""
+    leader, deps, _backend, _, _, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    deps.leader_conn_factory = None
+    deps.settings.pg_dsn_direct = PostgresDsn("postgresql://u:p@h/db?sslmode=require")
+    deps.settings.pg_direct_tls = True
+
+    import taskq.worker.leader as leader_mod
+
+    calls: list[dict[str, object]] = []
+
+    async def recording_open(dsn: str, **kwargs: object) -> FakeConn:
+        calls.append({"dsn": dsn, **kwargs})
+        return FakeConn()
+
+    monkeypatch.setattr(leader_mod, "open_dedicated_conn", recording_open)
+
+    await leader._open_leader_conn()
+    await leader._open_dedicated_conn("leader_monitor_conn")
+    await leader._open_dedicated_conn("cron_conn")
+
+    assert [call["label"] for call in calls] == ["leader", "leader_monitor_conn", "cron_conn"]
+    assert all(call["direct_tls"] is True for call in calls)
 
 
 # ── Demotion precedes the lock release ────────────────────────────────
@@ -3593,6 +3741,8 @@ async def test_persistent_dedicated_conn_failure_hands_the_won_lease_back(
         label: str = "",
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> FakeConn:
         conn = _ElectRecordingConn(timeline, fetchval_result=True)
         opened.append(conn)
@@ -3676,6 +3826,8 @@ async def test_transient_dedicated_conn_failure_keeps_the_lease_and_recovers(
         label: str = "",
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> FakeConn:
         nonlocal failed_once
         conn = FakeConn(fetchval_result=True)
@@ -3733,6 +3885,8 @@ async def test_escaped_assume_failure_also_hands_the_won_lease_back(
         label: str = "",
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> FakeConn:
         conn = _ElectRecordingConn(timeline, fetchval_result=True)
         opened.append(conn)
@@ -3848,6 +4002,8 @@ async def test_a_blip_after_a_peer_takeover_gets_a_fresh_trust_window(
         label: str = "",
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> FakeConn:
         if label in ("leader_monitor_conn", "cron_conn") and (
             state["fail_opens"] or state["blips_left"] > 0
@@ -4195,6 +4351,9 @@ async def test_scheduled_wake_loop_survives_notify_connection_loss() -> None:
         dispatcher_pool=dead_pool,
     )
     backend.scheduled_to_pending = lambda **_kw: asyncio.sleep(0, result=3)  # type: ignore[method-assign]  # Why: async stub returning a positive promotion count.
+    # A backend that does not emit the wake itself: the fallback NOTIFY is the
+    # code path this test drives into a dead pool.
+    backend.scheduled_to_pending_emits_wake = False  # type: ignore[assignment]  # Why: per-test override of the class-level capability.
 
     task = asyncio.create_task(leader._scheduled_wake_loop(shutdown))
     await wait_for_condition(
@@ -4418,7 +4577,7 @@ async def test_assume_leadership_runs_the_cron_takeover_recovery(
         clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
         cron_specs=[spec],
     )
-    await leader2._assume_leadership(datetime.now(UTC), 0.0)
+    await leader2._assume_leadership(_won_election(), 0.0)
 
     assert spec_calls, "the assume path must run the takeover recovery"
     assert captured["specs"] == [spec]
@@ -4442,7 +4601,7 @@ async def test_assume_leadership_without_specs_skips_the_recovery(
     monkeypatch.setattr(leader_mod, "revert_stale_auto_disables", fake_recovery)
 
     leader, deps, _backend, _conn, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
-    await leader._assume_leadership(datetime.now(UTC), 0.0)
+    await leader._assume_leadership(_won_election(), 0.0)
 
     assert not called
     assert deps.is_leader.is_set()
@@ -4475,7 +4634,7 @@ async def test_assume_leadership_survives_a_failing_takeover_recovery(
         clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
         cron_specs=[spec],
     )
-    await leader2._assume_leadership(datetime.now(UTC), 0.0)
+    await leader2._assume_leadership(_won_election(), 0.0)
 
     assert deps.is_leader.is_set(), (
         "the takeover recovery is best-effort; a pass that cannot reach "

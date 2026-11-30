@@ -96,8 +96,9 @@ import random
 import threading
 import time
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Final, cast
+from typing import Final, Literal, cast
 from uuid import UUID
 
 import asyncpg
@@ -107,9 +108,11 @@ from opentelemetry.metrics import CallbackOptions, Observation
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._json import dumps_str
 from taskq._reaper import reap_cancelled_child
+from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
 from taskq.backend._protocol import Backend
 from taskq.backend._sql import WAKE_NOTIFY_SQL
 from taskq.backend.clock import Clock
+from taskq.connections import role_reaches_pooler
 from taskq.constants import (
     LEADER_RESIGNED_EVENT,
     leader_wake_channel,
@@ -313,8 +316,58 @@ _LEADER_ELECT_SQL_TEMPLATE: Final[str] = (
     "OR maintenance_leader.expires_at < clock_timestamp()) "
     "AND maintenance_leader.last_seen_at < clock_timestamp() - make_interval(secs => $3)"
     ") "
-    "RETURNING elected_at"
+    "RETURNING elected_at, OLD.worker_id AS prev_worker_id"
 )
+
+#: How the row changed hands to the winner, read off the elect's own
+#: ``RETURNING`` (PG 18 projects the pre-update row as ``OLD``):
+#: ``elected`` a row that did not exist, ``refreshed`` this pod re-winning
+#: its own row, ``took_over`` another pod's row. One statement answers it,
+#: so a takeover is never misreported as a fresh election when a peer's
+#: boot lands between the caller's read and its write.
+type LeaderTransition = Literal["elected", "refreshed", "took_over"]
+
+
+def _emits_scheduled_wake(backend: object) -> bool:
+    """Whether *backend*'s ``scheduled_to_pending`` already emitted the wake.
+
+    The shipped backends promote rows and NOTIFY (PG, inside the batch's own
+    transaction) or set its in-process subscribers (the in-memory twin) as
+    part of the sweep, so the leader must not repeat it. A third-party
+    backend that only flips statuses keeps the leader's fallback NOTIFY: the
+    attribute is opt-in, and its absence is read as "no wake emitted", the
+    pre-existing behaviour.
+    """
+    # ``is True``: a test double's auto-created attribute is a Mock, which is
+    # truthy but is not a declaration. Only an explicit True opts out of the
+    # fallback NOTIFY.
+    return getattr(backend, "scheduled_to_pending_emits_wake", False) is True
+
+
+@dataclass(frozen=True, slots=True)
+class LeaderElection:
+    """A won election: the new term's fence and how the row changed hands."""
+
+    elected_at: datetime
+    transition: LeaderTransition
+    previous_worker_id: UUID | None
+
+    @classmethod
+    def from_row(cls, row: "asyncpg.Record", worker_id: UUID) -> "LeaderElection":
+        """Classify a `_LEADER_ELECT_SQL_TEMPLATE` row for *worker_id*."""
+        previous = cast("UUID | None", row["prev_worker_id"])
+        if previous is None:
+            transition: LeaderTransition = "elected"
+        elif previous == worker_id:
+            transition = "refreshed"
+        else:
+            transition = "took_over"
+        return cls(
+            elected_at=cast(datetime, row["elected_at"]),
+            transition=transition,
+            previous_worker_id=previous,
+        )
+
 
 #: Renew, fenced on the term. Zero rows means the term is gone, taken over,
 #: or lapsed at the server. A lapsed-but-untaken lease is deliberately not
@@ -421,12 +474,14 @@ class MaintenanceLeader:
         # without a full restart. None (tests, spec-less deployments) runs
         # no takeover pass.
         self._cron_specs = list(cron_specs) if cron_specs else []
+        self._wf_emit_drain_lock = asyncio.Lock()
         self._sweep_ctx = SweepContext(
             deps=deps,
             backend=backend,
             clock=clock,
             worker_id=worker_id,
             rate_limit_registry=rate_limit_registry,
+            wf_emit_drain_lock=self._wf_emit_drain_lock,
         )
         self._leader_monitor_conn: asyncpg.Connection | None = None
         self._cron_conn: asyncpg.Connection | None = None
@@ -759,23 +814,39 @@ class MaintenanceLeader:
             # Why: the factory path bypasses open_dedicated_conn, so the
             # worker's keepalive policy must be applied here - the factory
             # owns the credential, TaskQ owns the socket policy.
-            apply_keepalive_to_conn(conn, label="leader")
-            return conn
-        dsn = self._deps.settings.pg_dsn_direct
-        if dsn is None:
-            # Why: open_worker_deps validates this at startup, so None here
-            # means deps were built by hand - fail fast instead of letting
-            # asyncpg.connect(str(None)) dns-retry the host "None" forever.
-            raise RuntimeError(
-                "no leader_conn_factory and pg_dsn_direct is None - "
-                "cannot rebuild leader connection"
+            if self._deps.settings.pg_tcp_keepalive:
+                apply_keepalive_to_conn(conn, label="leader")
+        else:
+            dsn = self._deps.settings.pg_dsn_direct
+            if dsn is None:
+                # Why: open_worker_deps validates this at startup, so None here
+                # means deps were built by hand - fail fast instead of letting
+                # asyncpg.connect(str(None)) dns-retry the host "None" forever.
+                raise RuntimeError(
+                    "no leader_conn_factory and pg_dsn_direct is None - "
+                    "cannot rebuild leader connection"
+                )
+            conn = await open_dedicated_conn(
+                str(dsn),
+                label="leader",
+                apply_keepalive=self._deps.settings.pg_tcp_keepalive,
+                command_timeout=self._deps.settings.dispatcher_command_timeout,
+                connect_timeout=self._deps.settings.pg_connect_timeout,
+                direct_tls=self._deps.settings.pg_direct_tls,
             )
-        return await open_dedicated_conn(
-            str(dsn),
-            label="leader",
-            apply_keepalive=True,
-            command_timeout=self._deps.settings.dispatcher_command_timeout,
-        )
+        try:
+            async with asyncio.timeout(self._deps.settings.pg_connect_timeout):
+                require_supported_pg(
+                    await probe_pg_capabilities(
+                        conn,
+                        prefer_sql=role_reaches_pooler(self._deps.settings, direct_role=True),
+                    ),
+                    context="during leader connection open",
+                )
+        except BaseException:
+            await close_conn_bounded(conn, "leader-rejected", CLOSE_TIMEOUT_SECS)
+            raise
+        return conn
 
     async def _open_dedicated_conn(self, label: str) -> asyncpg.Connection:
         """Open a leader-owned dedicated connection (monitor / cron).
@@ -795,7 +866,8 @@ class MaintenanceLeader:
                 factory(),
                 timeout=float(self._deps.settings.reload_factory_timeout),
             )
-            apply_keepalive_to_conn(conn, label=label)
+            if self._deps.settings.pg_tcp_keepalive:
+                apply_keepalive_to_conn(conn, label=label)
             return conn
         dsn = self._deps.settings.pg_dsn_direct
         if dsn is None:
@@ -807,8 +879,10 @@ class MaintenanceLeader:
         return await open_dedicated_conn(
             str(dsn),
             label=label,
-            apply_keepalive=True,
+            apply_keepalive=self._deps.settings.pg_tcp_keepalive,
             command_timeout=self._deps.settings.dispatcher_command_timeout,
+            connect_timeout=self._deps.settings.pg_connect_timeout,
+            direct_tls=self._deps.settings.pg_direct_tls,
         )
 
     async def run(self, shutdown: asyncio.Event) -> None:
@@ -1340,12 +1414,7 @@ class MaintenanceLeader:
                     continue
             attempt_started = asyncio.get_running_loop().time()
             try:
-                elected_at = await self._deps.leader_conn.fetchval(
-                    elect_sql,
-                    self._worker_id,
-                    self._deps.settings.resolved_leader_lease,
-                    pre_lease_slack,
-                )
+                election = await self._elect(self._deps.leader_conn, elect_sql, pre_lease_slack)
             except asyncpg.ForeignKeyViolationError as exc:
                 # The elect stamps this worker's id into
                 # maintenance_leader.worker_id, an FK to workers(id): the
@@ -1412,12 +1481,7 @@ class MaintenanceLeader:
                 if retry_conn is None or retry_conn.is_closed():  # pyright: ignore[reportUnnecessaryComparison]  # Why: same cross-coroutine nulling as above - the reload can land between the restore and this re-read.
                     continue
                 try:
-                    elected_at = await retry_conn.fetchval(
-                        elect_sql,
-                        self._worker_id,
-                        self._deps.settings.resolved_leader_lease,
-                        pre_lease_slack,
-                    )
+                    election = await self._elect(retry_conn, elect_sql, pre_lease_slack)
                 except asyncpg.ForeignKeyViolationError:
                     # The retry is the authoritative check, not the restore's
                     # tag: an INSERT 0 0 from ON CONFLICT only means the row
@@ -1470,7 +1534,7 @@ class MaintenanceLeader:
                 guard.unexpected(exc)
                 await self._wait_next_tick(self._deps.settings.heartbeat_interval)
                 continue
-            if isinstance(elected_at, datetime):
+            if election is not None:
                 # The stop race: this elect was in flight when the stop
                 # signal landed and won anyway. The lease is never held
                 # across the drain - hand the row straight back, fenced,
@@ -1478,7 +1542,7 @@ class MaintenanceLeader:
                 # assume path below (no monitor/cron conns, no lead(),
                 # no leader-gated sweep can begin).
                 if self._stopping():
-                    await self._resign_won_lease(elected_at, attempt_started)
+                    await self._resign_won_lease(election.elected_at, attempt_started)
                     # Not break: the top-of-loop gate is the one park,
                     # and it drops the liveness registration and retries
                     # the resign if this one could not reach the
@@ -1490,7 +1554,7 @@ class MaintenanceLeader:
                 # the TaskGroup, one election cycle's failure is a retry
                 # next tick, never a cancelled maintenance plane.
                 try:
-                    assumed = await self._assume_leadership(elected_at, attempt_started)
+                    assumed = await self._assume_leadership(election, attempt_started)
                 except TRANSIENT_PG_ERRORS as exc:
                     await self._election_attempt_failed(exc, won_row=True)
                     await self._wait_next_tick(self._deps.settings.heartbeat_interval)
@@ -1603,7 +1667,27 @@ class MaintenanceLeader:
             next_retry_secs=self._deps.settings.heartbeat_interval,
         )
 
-    async def _assume_leadership(self, elected_at: datetime, attempt_started: float) -> bool:
+    async def _elect(
+        self,
+        conn: asyncpg.Connection,
+        elect_sql: str,
+        pre_lease_slack: float,
+    ) -> "LeaderElection | None":
+        """Run the fenced elect; ``None`` when the row stayed a peer's.
+
+        The one place that turns the statement's ``RETURNING`` into the term
+        fence and the transition, so the primary elect and the FK repair's
+        retry report the same way.
+        """
+        row = await conn.fetchrow(
+            elect_sql,
+            self._worker_id,
+            self._deps.settings.resolved_leader_lease,
+            pre_lease_slack,
+        )
+        return None if row is None else LeaderElection.from_row(row, self._worker_id)
+
+    async def _assume_leadership(self, election: LeaderElection, attempt_started: float) -> bool:
         """Finish a won election, or give the row back if the conns will not open.
 
         "Give the row back" is budgeted, not immediate: the first failed
@@ -1612,7 +1696,7 @@ class MaintenanceLeader:
         hands it back fenced (see :meth:`_hand_back_unassumable_lease`).
         """
         term = LeaderTerm(
-            elected_at=elected_at,
+            elected_at=election.elected_at,
             trusted_until=attempt_started
             + self._deps.settings.resolved_leader_lease
             - _LEADER_TRUST_MARGIN_SECS,
@@ -1708,8 +1792,12 @@ class MaintenanceLeader:
             "leader-elected",
             kind="leader_elected",
             worker_id=str(self._worker_id),
-            elected_at=str(elected_at),
+            elected_at=str(election.elected_at),
             leader_lease=self._deps.settings.resolved_leader_lease,
+            transition=election.transition,
+            previous_worker_id=(
+                None if election.previous_worker_id is None else str(election.previous_worker_id)
+            ),
         )
         return True
 
@@ -1864,9 +1952,10 @@ class MaintenanceLeader:
                 start = time.monotonic()
                 rows: int | None = None
                 try:
-                    # Why one deadline for the whole iteration: the count > 0
-                    # path awaits PG twice (scheduled_to_pending, then the
-                    # acquire + pg_notify), and per-statement timeouts alone
+                    # Why one deadline for the whole iteration: a backend
+                    # without the emits-wake declaration can await PG twice
+                    # (scheduled_to_pending, then the fallback acquire +
+                    # pg_notify), and per-statement timeouts alone
                     # admit a tick gap of k * timeout + 1.0s, over the
                     # staleness budget for k > 1: a false detector-2 trip of
                     # a healthy leader. asyncio.timeout raises TimeoutError,
@@ -1877,7 +1966,13 @@ class MaintenanceLeader:
                         # the stable bound the partial index serves) is
                         # the single arbiter.
                         rows = await self._backend.scheduled_to_pending()
-                        if rows > 0:
+                        if rows > 0 and not _emits_scheduled_wake(self._backend):
+                            # A backend that promotes rows without emitting the
+                            # wake itself still needs one here; the shipped
+                            # backends do emit it inside the promotion's own
+                            # transaction, and paying a second dispatcher
+                            # checkout to repeat it would wake the fleet twice
+                            # per tick.
                             channel = wake_channel(self._deps.settings.schema_name)
                             async with self._deps.dispatcher_pool.acquire(
                                 timeout=self._deps.settings.dispatcher_command_timeout
@@ -2352,10 +2447,11 @@ class MaintenanceLeader:
         from taskq.workflows._emit import drain_pending_emit_intents
         from taskq.workflows.engine import render_workflow_sql
 
-        await drain_pending_emit_intents(
-            self._sweep_ctx.deps.dispatcher_pool,
-            render_workflow_sql(self._sweep_ctx.deps.settings.schema_name),
-        )
+        async with self._wf_emit_drain_lock:
+            await drain_pending_emit_intents(
+                self._sweep_ctx.deps.dispatcher_pool,
+                render_workflow_sql(self._sweep_ctx.deps.settings.schema_name),
+            )
 
     async def _wf_emit_capacity_drain_loop(self, shutdown: asyncio.Event) -> None:
         """The #718 capacity drain's event arm: a committed capacity

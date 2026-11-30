@@ -30,7 +30,11 @@ from testcontainers.community.postgres import PostgresContainer
 from taskq._ids import new_base62
 from taskq.migrate import apply_pending
 from taskq.settings import WorkerSettings
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -60,12 +64,12 @@ async def _off_loop_container(
         started = await asyncio.to_thread(container.start)
     except BaseException:
         with contextlib.suppress(Exception):
-            await asyncio.to_thread(container.stop)
+            await asyncio.to_thread(container.stop, force=True, delete_volume=True)
         raise
     try:
         yield started
     finally:
-        await asyncio.to_thread(container.stop)
+        await asyncio.to_thread(container.stop, force=True, delete_volume=True)
 
 
 _SOCK_PREFIX = f"/tmp/tq-integ-{os.getpid()}-"  # noqa: S108 # Why: macOS AF_UNIX limit is 104 chars; /tmp is the shortest safe prefix.
@@ -237,12 +241,14 @@ async def paused_pg() -> AsyncIterator[tuple[str, PostgresContainer, str]]:
     shared-container machinery).
     """
     async with _off_loop_container(
-        PostgresContainer(
-            image="postgres:18-alpine",
-            username="taskq",
-            password="taskq",
-            dbname="taskq",
-        ).with_kwargs(labels=creator_labels())
+        with_ephemeral_data(
+            PostgresContainer(
+                image="postgres:18-alpine",
+                username="taskq",
+                password="taskq",
+                dbname="taskq",
+            ).with_kwargs(labels=creator_labels())
+        )
     ) as container:
         # Why: get_connection_url resolves the mapped port via docker HTTP - off-loop.
         dsn = (await asyncio.to_thread(container.get_connection_url)).replace(

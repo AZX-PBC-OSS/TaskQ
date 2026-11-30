@@ -322,8 +322,9 @@ async def test_property_sweep_equivalence(
     legal end states.
     """
     from taskq.backend.postgres import PostgresBackend
-    from taskq.testing.fixtures import _create_worker, _open_pg_backend
-    from taskq.worker.heartbeat import _ISOLATE_JOB_SQL_TEMPLATE
+    from taskq.testing.fixtures import _open_pg_backend
+    from taskq.testing.pg import create_worker
+    from taskq.worker.heartbeat import _ISOLATE_JOBS_SQL_TEMPLATE
 
     attempt, max_attempts, retry_kind, cancel_phase, offset_secs = params
     # This test asserts row state, not timing, so it must not inherit the
@@ -356,7 +357,7 @@ async def test_property_sweep_equivalence(
 
         async with deps.heartbeat_pool.acquire() as conn:
             for wid in (worker_id_a, worker_id_b):
-                await _create_worker(conn, schema, wid)
+                await create_worker(conn, schema, wid)
 
             job_sql = _build_job_insert_sql(schema)
             select_sql = _build_select_sql(schema)
@@ -380,13 +381,15 @@ async def test_property_sweep_equivalence(
                     cancel_phase,
                 )
 
-            isolate_sql = _ISOLATE_JOB_SQL_TEMPLATE.format(schema=schema)
+            isolate_sql = _ISOLATE_JOBS_SQL_TEMPLATE.format(schema=schema)
             # The reclaim delay's effective-cap ceiling - both statements
             # bind the same operator knob so the equivalence comparison is
-            # between the two paths, not between two ceilings.
+            # between the two paths, not between two ceilings. The arbiter is
+            # batched, so the id rides as the one-element array the worker's
+            # snapshot would have handed it.
             await conn.execute(
                 isolate_sql,
-                job_id_a,
+                [job_id_a],
                 worker_id_a,
                 deps.settings.max_retry_backoff.total_seconds(),
             )

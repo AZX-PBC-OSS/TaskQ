@@ -119,6 +119,151 @@ def test_direct_and_pooled_can_be_overridden_independently(
     )
 
 
+def test_provider_factories_carry_direct_tls_for_every_pg_role(
+    captured: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """The provider-backed worker path cannot silently split pool and session TLS modes.
+
+    The settings DSN carries the sslmode direct TLS requires: with the flag
+    on, a settings-level DSN without one is refused at load (that is the
+    fail-fast half of the same contract), and the endpoint overrides this
+    test passes are required to agree with it.
+    """
+    settings = make_integration_settings(f"{_SETTINGS_DSN}?sslmode=require", PG_DIRECT_TLS="true")
+    direct = f"{_EXPLICIT_DIRECT}?sslmode=require"
+    pooled = f"{_EXPLICIT_POOLED}?sslmode=require"
+
+    auth_mod.build_worker_connections(
+        settings,
+        pg_provider=_Provider(),  # type: ignore[arg-type]  # Why: structural Protocol; the stub is never invoked.
+        pg_dsn_direct=direct,
+        pg_dsn_pooled=pooled,
+    )
+
+    assert len(captured) == 5
+    assert all(kwargs["direct_tls"] is True for _dsn, kwargs in captured)
+
+
+def test_an_explicit_direct_endpoint_keeps_its_cache_when_settings_have_no_split(
+    captured: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """The cache decision follows the endpoint override, not stale settings topology."""
+    settings = make_integration_settings(_SETTINGS_DSN, PG_IS_POOLED="true")
+
+    auth_mod.build_worker_connections(
+        settings,
+        pg_provider=_Provider(),  # type: ignore[arg-type]
+        pg_dsn_direct=_EXPLICIT_DIRECT,
+        pg_dsn_pooled=_EXPLICIT_POOLED,
+    )
+
+    assert captured[0][1]["statement_cache_size"] == 512
+    assert captured[0][1]["max_cacheable_statement_size"] == 131072
+
+
+async def test_explicit_direct_dispatcher_connections_force_custom_plans(
+    captured: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """The provider-backed direct dispatcher enforces the claim plan mode."""
+    settings = make_integration_settings(_SETTINGS_DSN, PG_IS_POOLED="true")
+    auth_mod.build_worker_connections(
+        settings,
+        pg_provider=_Provider(),  # type: ignore[arg-type]
+        pg_dsn_direct=_EXPLICIT_DIRECT,
+        pg_dsn_pooled=_EXPLICIT_POOLED,
+    )
+    statements: list[str] = []
+
+    class _Conn:
+        _transport = None
+
+        def get_server_version(self) -> Any:
+            from types import SimpleNamespace
+
+            return SimpleNamespace(major=18, minor=0, micro=6)
+
+        async def execute(self, sql: str) -> str:
+            statements.append(sql)
+            return "OK"
+
+    init_factory = captured[0][1]["init_factory"]
+    await init_factory()(_Conn())
+
+    assert any("force_custom_plan" in sql for sql in statements)
+
+
+def test_a_single_endpoint_override_disables_the_direct_role_cache(
+    captured: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """A shared pooler override must not inherit a split settings cache exemption."""
+    settings = make_integration_settings(
+        _SETTINGS_DSN,
+        PG_IS_POOLED="true",
+        PG_DSN_DIRECT="postgresql://taskq:taskq@settings-direct:5432/taskq",
+        PG_DSN_POOLED=_EXPLICIT_POOLED,
+    )
+
+    auth_mod.build_worker_connections(
+        settings,
+        pg_provider=_Provider(),  # type: ignore[arg-type]
+        pg_dsn=_EXPLICIT_POOLED,
+    )
+
+    assert captured[0][1]["statement_cache_size"] == 0
+
+
+def test_pooler_prepared_statements_do_not_cache_the_large_dispatch_claim(
+    captured: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """A transaction pooler keeps the large claim unnamed and custom-planned."""
+    settings = make_integration_settings(
+        _SETTINGS_DSN,
+        PG_IS_POOLED="true",
+        PG_POOLER_PREPARED_STATEMENTS="true",
+    )
+
+    auth_mod.build_worker_connections(settings, pg_provider=_Provider())  # type: ignore[arg-type]
+
+    dispatcher = captured[0][1]
+    assert dispatcher["statement_cache_size"] == 512
+    assert dispatcher["max_cacheable_statement_size"] == 15360
+
+
+def test_provider_dispatcher_timeout_includes_the_batch_statement_budget(
+    captured: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """The provider-backed dispatcher gets the same widened client bound."""
+    settings = make_integration_settings(
+        _SETTINGS_DSN,
+        EVENT_WRITER_STATEMENT_TIMEOUT_MS="12000",
+    )
+
+    auth_mod.build_worker_connections(settings, pg_provider=_Provider())  # type: ignore[arg-type]
+
+    assert captured[0][1]["command_timeout"] == 15.0
+
+
+def test_provider_role_pools_draw_independent_idle_lifetimes(
+    captured: list[tuple[str, dict[str, Any]]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One jitter draw per role prevents all three pools recycling together."""
+    settings = make_integration_settings(_SETTINGS_DSN)
+    draws = iter((0.0, 0.25, -0.25))
+    monkeypatch.setattr("taskq.connections.random.uniform", lambda _low, _high: next(draws))
+
+    auth_mod.build_worker_connections(settings, pg_provider=_Provider())  # type: ignore[arg-type]
+
+    # The jitter is re-drawn per BUILD (the factory's lifecycle callable),
+    # so a reload of the same factory draws again instead of reusing one
+    # startup draw for every replacement pool.
+    lifetimes = [
+        kwargs["lifecycle_kwargs"]()["max_inactive_connection_lifetime"]
+        for _dsn, kwargs in captured
+        if "lifecycle_kwargs" in kwargs
+    ]
+    assert lifetimes == [300.0, 375.0, 225.0]
+
+
 def test_pg_dsn_and_the_split_form_are_mutually_exclusive() -> None:
     settings = make_integration_settings(_SETTINGS_DSN)
 

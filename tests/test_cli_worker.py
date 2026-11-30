@@ -474,3 +474,17 @@ def test_console_script_cwd_insertion_is_idempotent(monkeypatch: pytest.MonkeyPa
 
     assert sys.path.count(os.getcwd()) == 1
     assert sys.path[0] == os.getcwd()
+
+
+def test_a_query_carried_password_is_masked_from_the_resolved_dsn_report() -> None:
+    from taskq.cli import _redacted_dsn
+    from taskq.settings import WorkerSettings
+
+    for dsn, secret in (
+        ("postgresql://app:s3cr3t@db.internal/taskq", "s3cr3t"),
+        ("postgresql://app@db.internal/taskq?password=s3cr3t-token", "s3cr3t-token"),
+        ("postgresql://app@db.internal/taskq?PASSWORD=s3cr3t&sslmode=require", "s3cr3t"),
+    ):
+        rendered = _redacted_dsn(WorkerSettings.load_from_dict({"TASKQ_PG_DSN": dsn}))
+        assert secret not in rendered
+        assert "db.internal" in rendered

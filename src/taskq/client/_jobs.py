@@ -28,6 +28,7 @@ import structlog
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
+from taskq._dsn import dsn_host
 from taskq._validation import CURRENT_PAYLOAD_SCHEMA_VER, validate_actor_payload
 from taskq.actor import ActorRef
 from taskq.backend._cursor import encode_job_cursor
@@ -466,7 +467,7 @@ class JobsClient:
                 raise TimeoutError(
                     f"Redis client initialize() did not complete within "
                     f"{self._OPEN_REDIS_TIMEOUT_SECS}s, the broker at "
-                    f"{settings.redis_url} is unreachable or black-holed. "
+                    f"{dsn_host(settings.redis_url)} is unreachable or black-holed. "
                     "The open fails loudly instead of parking forever."
                 ) from exc
             self._redis_client = client

@@ -40,7 +40,7 @@ and the ``acquire`` dispatch logic into a fourth module, creating an inner
 platform where every backend module re-imports from a thin orchestrator that
 exists only to satisfy a line-count rule. The three paths share the same
 arithmetic, the same time-domain rule (the store owns the clock: Redis ``TIME``
-in the script, ``EXTRACT(EPOCH FROM clock_timestamp())`` on PG; the injected
+in the script, ``EXTRACT(EPOCH FROM statement_timestamp())`` on PG; the injected
 ``Clock`` drives only the memory backend, its single domain), and the same
 logging discipline; co-location keeps the arithmetic consistent and the
 dispatch logic visible end-to-end without indirection.
@@ -451,16 +451,14 @@ class TokenBucket:
         document reads NAMED keys only (``_peek_pg`` reads ``tokens``;
         ``_refund_pg`` reads ``tokens``/``ts``; the reclaim sweeps read
         ``tokens``/``refill``/``capacity``), so an unknown key is inert.
-        Exactly one writer adds a key beyond it: the fused PG acquire
-        (``_acquire_pg``) stamps a transient ``granted`` boolean so the
-        decision can ride the row home through RETURNING (RETURNING sees
-        only the final row), it describes the acquire that last wrote
-        the state and is replaced by the next write (a refund rewrites
-        the document through this method, dropping it; the next acquire
-        re-adds it). The key-set pin in
-        tests/test_ratelimit_token_bucket_pg.py asserts both shapes so a
-        future key-iterating reader trips a loud test instead of a
-        silent assumption.
+        Every writer writes exactly this set: the fused PG acquire
+        (``_acquire_pg``) composes the same document for both its arms
+        and returns its allow/deny verdict as a computed RETURNING
+        column, so the durable row records state and never one acquire's
+        outcome. The key-set pin in
+        tests/test_ratelimit_token_bucket_pg.py asserts it on every
+        write path so a future key-iterating reader trips a loud test
+        instead of a silent assumption.
         """
         return {
             "tokens": tokens,
@@ -493,9 +491,9 @@ class TokenBucket:
           paths (the maintenance leader's fleet sweep and the per-worker
           pending-reclaim drain, sharing ``_no_consumed_quota_sql``) veto
           deleting a row whose fixed quota is partly spent, and
-          re-materialization resumes from the surviving row (the acquire
-          preseeds ``ON CONFLICT DO NOTHING`` and reads the existing state
-          under the row lock). The registry entry is pure bookkeeping,
+          re-materialization resumes from the surviving row (the acquire's
+          fused upsert reads the latest existing state under its conflict
+          row lock). The registry entry is pure bookkeeping,
           dropping it loses nothing, so no PG fixed-quota bucket is held.
           Holding them anyway is worse than a
           wasted entry: every PG fixed-quota key ever seen would count against
@@ -1150,26 +1148,28 @@ class TokenBucket:
 
         The time domain for the arithmetic is ``statement_timestamp()``
         (STABLE, one value for the whole statement), deliberately: the
-        spend decision and the ``granted`` flag are separate evaluations
+        spend decision and the ``granted`` verdict are separate evaluations
         of the same expression, and a VOLATILE ``clock_timestamp()``
         could let them straddle the spend boundary between evaluations
-        (grant recorded, spend not taken, or the reverse). A stable
+        (verdict returned, spend not taken, or the reverse). A stable
         statement clock makes every evaluation identical, and the
         stored ``ts`` is the same value the elapsed math used. The WRITE
         stamps (``updated_at`` / ``last_used_at``) stay
         ``clock_timestamp()``: they must stay co-monotonic with every
         other row's stamps, and they feed no arithmetic.
 
-        The decision rides the row home as a transient ``granted`` key
-        in the state document: RETURNING sees only the FINAL row, and
-        ``allowed`` is not derivable from the token count alone (a
-        denial stores the post-refill count; an allowance stores
-        post-refill-minus-count, the same final count is reachable
-        both ways). Every existing reader ignores unknown keys (peek
-        reads ``tokens``; the refund reads ``tokens``/``ts``; the
-        reclaim sweeps read ``tokens``/``refill``/``capacity``), and the
-        next write, refund or a later acquire, replaces the whole
-        document, so the key is inert bookkeeping between acquires.
+        The decision rides home as a computed RETURNING column, never as a
+        persisted one: ``allowed`` is not derivable from the NEW token
+        count alone (a denial stores the post-refill count; an allowance
+        stores post-refill-minus-count, the same final count is reachable
+        both ways), so the statement returns the verdict it decided —
+        ``_post_refill(OLD) >= count``. ``OLD`` is the row version the
+        write's row lock handed it (PG 18 ``RETURNING OLD``), which on the
+        INSERT arm is all NULL and therefore evaluates to the full
+        capacity the INSERT arm spends from: one expression covers both
+        arms. The durable state document stays exactly the canonical key
+        set ``{tokens, ts, capacity, refill}``; nothing about one acquire's
+        outcome is written into it.
 
         The row-lock WAIT is bounded by the operator's
         ``token_bucket_lock_timeout_ms`` budget (defaulting to
@@ -1204,26 +1204,40 @@ class TokenBucket:
         #
         # The conflict arm's set expressions reference the existing row
         # as ``rate_limit_buckets.<col>`` (the ON CONFLICT DO UPDATE
-        # convention); the COALESCE fallbacks mirror the pre-fused
-        # Python fallbacks for rows written before the state document
-        # carried a key (tokens -> capacity, ts -> now, so elapsed is
-        # zero). The fleet-reclaim marking rides the write the conflict
-        # arm already makes: last_used_at refreshes on every acquire,
+        # convention; ``OLD`` is only addressable in RETURNING). The
+        # COALESCE fallbacks mirror the pre-fused Python fallbacks for
+        # rows written before the state document carried a key
+        # (tokens -> capacity, ts -> now, so elapsed is zero).
+        # The fleet-reclaim marking rides the write the conflict arm
+        # already makes: last_used_at refreshes on every acquire,
         # including denials, whose state write must not read as idle,
         # and keyed takes the current owner's mark (EXCLUDED.keyed), so
         # a keyed bucket acquiring over a stale static-marked row claims
         # it and a static bucket acquiring over a former keyed row
         # retires it.
         _now_epoch = "EXTRACT(EPOCH FROM statement_timestamp())"
-        _old_tokens = "COALESCE((rate_limit_buckets.state->>'tokens')::float8, $2::float8)"
-        _old_ts = f"COALESCE((rate_limit_buckets.state->>'ts')::float8, {_now_epoch})"
+
+        def _post_refill(row: str) -> str:
+            """The stored count refilled to ``statement_timestamp()``.
+
+            *row* names the row the arithmetic reads: ``rate_limit_buckets``
+            in the conflict arm's SET expressions, ``OLD`` in RETURNING.
+            On the INSERT arm ``OLD`` is all NULL, so the same expression
+            evaluates to the full capacity the INSERT arm spends from —
+            which is exactly its cold-start spend decision.
+            """
+            old_tokens = f"COALESCE(({row}.state->>'tokens')::float8, $2::float8)"
+            old_ts = f"COALESCE(({row}.state->>'ts')::float8, {_now_epoch})"
+            return (
+                f"LEAST($2::float8, {old_tokens}"
+                f" + GREATEST({_now_epoch} - {old_ts}, 0) * $3::float8)"
+            )
+
         # Post-refill token count: the spend decision's left side.
         # Every evaluation is identical (statement_timestamp() is
-        # stable), so the case below and the granted flag cannot
-        # disagree at the spend boundary.
-        _refilled = (
-            f"LEAST($2::float8, {_old_tokens} + GREATEST({_now_epoch} - {_old_ts}, 0) * $3::float8)"
-        )
+        # stable), so the spend, the written count and the returned
+        # verdict cannot disagree at the spend boundary.
+        _refilled = _post_refill("rate_limit_buckets")
         # Cold start: the bucket begins full, the same spend decision
         # against capacity the preseed-then-read shape computed.
         _cold_tokens = (
@@ -1234,20 +1248,18 @@ class TokenBucket:
             f"VALUES ($1, 'token_bucket', "
             f"jsonb_build_object('tokens', {_cold_tokens}, "
             f"'ts', {_now_epoch}, "
-            f"'capacity', $2::float8, 'refill', $3::float8, "
-            f"'granted', $2::float8 >= $5::float8), "
+            f"'capacity', $2::float8, 'refill', $3::float8), "
             f"clock_timestamp(), $4, clock_timestamp()) "
             f"ON CONFLICT (bucket_name) DO UPDATE SET "
             f"state = jsonb_build_object( "
             f"'tokens', CASE WHEN {_refilled} >= $5::float8 "
             f"THEN {_refilled} - $5::float8 ELSE {_refilled} END, "
             f"'ts', {_now_epoch}, "
-            f"'capacity', $2::float8, 'refill', $3::float8, "
-            f"'granted', {_refilled} >= $5::float8), "
+            f"'capacity', $2::float8, 'refill', $3::float8), "
             f"updated_at = clock_timestamp(), last_used_at = clock_timestamp(), "
             f"keyed = EXCLUDED.keyed "
             f"RETURNING (state->>'tokens')::float8 AS tokens_after, "
-            f"(state->>'granted')::bool AS granted"
+            f"({_post_refill('OLD')}) >= $5::float8 AS granted"
         )
 
         async def _fused_acquire(

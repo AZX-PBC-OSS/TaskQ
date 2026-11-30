@@ -23,7 +23,11 @@ from testcontainers.community.postgres import PostgresContainer
 
 from taskq._close import CloseEventFamily
 from taskq.constants import wake_channel
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
 from taskq.testing.settings import make_integration_settings
 from taskq.worker.deps import open_worker_deps
 
@@ -80,11 +84,18 @@ async def test_lifo_teardown_on_leader_conn_failure(
         label: str,
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> asyncpg.Connection:
         if label == "leader":
             raise asyncpg.PostgresConnectionError("simulated leader_conn failure")
         return await original_open(
-            dsn, label=label, apply_keepalive=apply_keepalive, command_timeout=command_timeout
+            dsn,
+            label=label,
+            apply_keepalive=apply_keepalive,
+            command_timeout=command_timeout,
+            connect_timeout=connect_timeout,
+            direct_tls=direct_tls,
         )
 
     monkeypatch.setattr(deps_mod, "open_dedicated_conn", _patched_open)
@@ -101,7 +112,7 @@ async def test_dispatcher_heartbeat_use_direct_dsn(pg_dsn: str) -> None:
     """Pools route to correct DSNs.
 
     When pg_dsn_direct is valid but pg_dsn_pooled points to a nonexistent host,
-    open_worker_deps fails during worker_pool creation (min_size=1 eagerly
+    open_worker_deps fails during worker_pool creation (init_size=1 eagerly
     connects). This proves the worker_pool uses pg_dsn_pooled, not pg_dsn_direct.
     The AsyncExitStack cleans up the already-opened dispatcher_pool and
     heartbeat_pool before the exception propagates.
@@ -247,25 +258,65 @@ async def test_heartbeat_pool_acquire_timeout(pg_dsn: str) -> None:
 async def test_pool_max_inactive_lifetime_discards_idle_conn(
     pg_dsn: str,
 ) -> None:
-    """Idle connections are discarded after max_inactive_lifetime."""
+    """With TASKQ_POOL_MIN_SIZE=0 every idle connection is recycled.
+
+    This is the recycling contract: a connection idle past
+    ``max_inactive_connection_lifetime`` is closed, and the next acquire
+    opens a fresh one (a new server PID). It is the shape a
+    credential-provider deployment always gets, because ``auto`` resolves
+    the maintained floor to 0 there.
+    """
     settings = make_integration_settings(
         pg_dsn,
         POOL_MAX_INACTIVE_LIFETIME="2.0",
+        POOL_MIN_SIZE="0",
     )
 
     async with open_worker_deps(settings) as deps:
-        # Acquire a connection and record its PID
         async with deps.dispatcher_pool.acquire() as conn:
             pid1 = conn.get_server_pid()
 
-        # Sleep long enough for the idle connection to be discarded
+        # Long enough for the idle connection to expire (the lifetime is
+        # jittered by up to +25%, so 2.0 s can be as much as 2.5 s).
         await asyncio.sleep(3.0)
 
-        # Acquire again; should be a new connection (different PID)
         async with deps.dispatcher_pool.acquire() as conn:
             pid2 = conn.get_server_pid()
 
         assert pid1 != pid2, "connection should have been discarded and replaced"
+
+
+async def test_the_auto_min_size_floor_keeps_one_connection_warm(
+    pg_dsn: str,
+) -> None:
+    """``TASKQ_POOL_MIN_SIZE=auto`` keeps the floor connection through an idle window.
+
+    asyncpg 0.32 treats ``min_size`` as a floor it maintains and exempts
+    it from ``max_inactive_connection_lifetime``. On a static-DSN pool
+    ``auto`` sets that floor to 1, so a quiet worker keeps one warm
+    connection instead of draining to zero and making the next caller pay
+    connection establishment (TCP, TLS, and on a managed deployment a
+    credential fetch) on its own latency. The trade-off is deliberate and
+    local to static credentials: the pinned connection stays up (its
+    keepalive is what holds the flow open), while every connection above
+    the floor still recycles. A credential-provider pool resolves the
+    floor to 0 instead - see test_pool_max_inactive_lifetime_discards_idle_conn.
+    """
+    settings = make_integration_settings(
+        pg_dsn,
+        POOL_MAX_INACTIVE_LIFETIME="1.0",
+    )
+
+    async with open_worker_deps(settings) as deps:
+        async with deps.dispatcher_pool.acquire() as conn:
+            pid1 = conn.get_server_pid()
+
+        await asyncio.sleep(2.0)
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            pid2 = conn.get_server_pid()
+
+        assert pid1 == pid2, "the maintained floor connection must stay warm"
 
 
 # ── PG unavailable during pool open ────────────────────────────────
@@ -315,6 +366,8 @@ async def test_partial_open_lifo_teardown_with_pg_failure(
         label: str,
         apply_keepalive: bool = True,
         command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
     ) -> asyncpg.Connection:
         if label == "notify":
             # Three pools already opened by the time we get here.
@@ -394,12 +447,14 @@ def disposable_pg_container() -> Iterator[PostgresContainer]:  # pyright: ignore
     (never errors) when the Docker daemon is unreachable.
     """
     skip_test_without_docker()
-    with PostgresContainer(
-        image="postgres:18-alpine",
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image="postgres:18-alpine",
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 
@@ -516,3 +571,93 @@ async def test_redis_client_opened_and_closed_when_configured(
         assert last_error is None, (
             f"deps.redis_client never pinged clean in 3 attempts: {last_error!r}"
         )
+
+
+async def test_a_larger_warm_floor_is_not_counted_as_reconnects(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every connection in the configured initial floor is warm-up, not churn."""
+    import taskq.obs as obs_mod
+
+    counted: list[str] = []
+    monkeypatch.setattr(obs_mod, "record_pool_reconnect", counted.append)
+    settings = make_integration_settings(pg_dsn, POOL_MIN_SIZE="2")
+
+    async with open_worker_deps(settings):
+        assert counted == [], f"initial floor connections were misreported as reconnects: {counted}"
+
+
+async def test_dispatch_connections_force_custom_plans(pg_dsn: str) -> None:
+    """Every dispatcher checkout, not just the first, uses custom plans."""
+    settings = make_integration_settings(pg_dsn)
+
+    async with open_worker_deps(settings) as deps:
+        for checkout in range(3):
+            async with deps.dispatcher_pool.acquire() as conn:
+                assert await conn.fetchval("SHOW plan_cache_mode") == "force_custom_plan", (
+                    f"checkout {checkout + 1} lost the dispatch plan-mode guard"
+                )
+
+
+async def test_provider_dispatch_connections_force_custom_plans_on_every_checkout(
+    pg_dsn: str,
+) -> None:
+    """Credential-provider dispatchers keep the plan pin across release resets."""
+    from taskq.auth import PgCredential, build_worker_connections
+
+    class _Provider:
+        async def get_pg_credential(self) -> PgCredential:
+            return PgCredential(password="taskq")
+
+    separator = "&" if "?" in pg_dsn else "?"
+    settings = make_integration_settings(f"{pg_dsn}{separator}sslmode=disable")
+    connections = build_worker_connections(settings, pg_provider=_Provider())
+
+    async with open_worker_deps(settings, connections=connections) as deps:
+        for checkout in range(3):
+            async with deps.dispatcher_pool.acquire() as conn:
+                assert await conn.fetchval("SHOW plan_cache_mode") == "force_custom_plan", (
+                    f"provider checkout {checkout + 1} lost the dispatch plan-mode guard"
+                )
+
+
+async def test_role_pools_publish_occupancy_and_count_reconnects(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The role pools are wired into the pool telemetry, not just built with it.
+
+    Two ends of the same wiring: opening the deps points the occupancy gauge at
+    the pool actually serving each role (a reload re-points it), and a
+    connection the pool opens *after* its warm set is counted as a reconnect
+    from the per-connection ``init`` hook. ``TASKQ_POOL_MAX_QUERIES=1`` makes
+    the pool recycle on every release, so a reconnect is deterministic rather
+    than a race against an idle timer.
+    """
+    import taskq.obs as obs_mod
+    import taskq.obs._otel as otel_mod
+
+    counted: list[str] = []
+    monkeypatch.setattr(obs_mod, "record_pool_reconnect", counted.append)
+
+    # TASKQ_MAX_CONCURRENCY=2 gives the worker pool a ceiling of 3: the
+    # concurrent wave below opens its first generation (warm + growth), which
+    # is pool construction, not reconnect churn. Only the checkouts after that
+    # wave can be replacements.
+    settings = make_integration_settings(pg_dsn, POOL_MAX_QUERIES="1", MAX_CONCURRENCY="2")
+    async with open_worker_deps(settings) as deps:
+        assert otel_mod._pool_occupancy_sources.get("dispatcher") is deps.dispatcher_pool  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
+        assert otel_mod._pool_occupancy_sources.get("heartbeat") is deps.heartbeat_pool  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
+        assert otel_mod._pool_occupancy_sources.get("worker") is deps.worker_pool  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
+
+        async def _one() -> None:
+            async with deps.worker_pool.acquire() as conn:
+                await conn.fetchval("SELECT 1")
+
+        await asyncio.gather(*[_one() for _ in range(4)])
+        for _ in range(3):
+            await _one()
+
+    assert counted.count("worker") >= 2, (
+        "a role pool that recycled its connections reported no reconnects: the "
+        f"pool init hook is not wired (counted={counted})"
+    )

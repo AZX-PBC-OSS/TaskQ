@@ -1,10 +1,10 @@
 """The enterprise DSN/connection surfaces, pinned against real containers.
 
 The audit this file pins (see docs/guides/deployment.md, "Enterprise DSN
-surfaces") was measured against postgres:18.6 containers in three shapes:
-one plain TCP (the shared ``pg_dsn`` fixture), one with ``ssl=on`` serving
-the image's snakeoil pair, and one serving a Unix socket on a bind-mounted
-volume. Everything here pins BEHAVIOUR on the current code, including the
+surfaces") runs against ``TASKQ_TEST_PG_IMAGE`` (postgres:18.6 by default)
+in three shapes: one plain TCP (the shared ``pg_dsn`` fixture), one with
+``ssl=on`` serving the image's snakeoil pair, and one serving a Unix socket
+on a bind-mounted volume. Everything here pins BEHAVIOUR on the current code, including the
 honest failures — a DSN form TaskQ mangles or a limitation that is
 documented rather than fixed is pinned AS the limitation, so a future
 behavior change shows up as a red test that names the surface.
@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -75,9 +76,27 @@ from taskq._dsn import dsn_host
 from taskq.auth import enrich_pg_dsn, ensure_sslmode_require
 from taskq.connections import statement_cache_kwargs
 from taskq.settings import WorkerSettings
-from taskq.testing._shared_containers import skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    remove_container_with_volumes,
+    skip_test_without_docker,
+    skip_test_without_shared_kernel,
+    with_ephemeral_data,
+)
 
 # ── DSN builders ─────────────────────────────────────────────────────────
+
+#: The dedicated containers below serve the server major CI's version lanes
+#: select (``TASKQ_TEST_PG_IMAGE``, the shared harness's image seam), so the TLS
+#: and socket claims are pinned on PG 18.6, floating 18.7 and 19 alike.
+_PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE", "postgres:18.6")
+#: The ``ssl=on`` fixture serves the image's snakeoil pair, which the Alpine
+#: variants do not ship and cannot accept without post-start key plumbing
+#: PostgreSQL's key-permission check rejects, so that one container runs the
+#: same server MAJOR on the Debian tag. The TLS claim is the major's
+#: ALPN/handshake behaviour, not the base distro; the socket fixture below has
+#: no such dependency and runs the configured image verbatim.
+_SSL_PG_IMAGE = _PG_IMAGE.removesuffix("-alpine")
 
 
 def _single_host_dsn(pg_dsn: str) -> str:
@@ -243,6 +262,49 @@ async def test_verify_full_with_ca_bundle_connects_tls(
 
 
 @pytest.mark.integration
+async def test_direct_tls_completes_a_real_handshake_through_the_pool_factory(
+    ssl_pg_dsn: str,
+    ssl_ca_cert: Path,
+) -> None:
+    """``direct_tls=True`` really negotiates TLS from the first byte.
+
+    The factory path (what a provider-backed worker and the ``TaskQ`` client
+    build) is exercised against a TLS-enabled server with a verifying DSN:
+    the session is TLS, and the negotiated ALPN protocol is ``postgresql``,
+    which PostgreSQL 17+ *requires* for a direct TLS connection (it refuses a
+    direct request without the extension - "received direct SSL connection
+    request without ALPN protocol negotiation extension").
+
+    That requirement is what made the old validation order a real defect
+    rather than a cosmetic one: validating ``direct_tls`` against the DSN
+    *after* ``ensure_sslmode_require`` had rewritten a bare DSN into
+    ``sslmode=require`` meant the flag passed validation and the pool
+    silently negotiated STARTTLS instead, while ``isolate_self`` and the
+    dedicated-connection paths refused the same configuration outright.
+    """
+    from taskq.auth import PgCredential, make_pg_pool_factory
+
+    class _Provider:
+        async def get_pg_credential(self) -> PgCredential:
+            return PgCredential(password="taskq")
+
+    dsn = _single_host_dsn(ssl_pg_dsn) + f"?sslmode=verify-full&sslrootcert={ssl_ca_cert}"
+    factory = make_pg_pool_factory(dsn, _Provider(), max_size=1, direct_tls=True)
+    pool = await factory()
+    try:
+        async with pool.acquire() as conn:
+            assert (
+                await conn.fetchval("select ssl from pg_stat_ssl where pid = pg_backend_pid()")
+                is True
+            )
+            ssl_object = conn._transport.get_extra_info("ssl_object")  # type: ignore[union-attr]  # pyright: ignore[reportPrivateUsage,reportAttributeAccessIssue]  # Why: asyncpg exposes no public accessor for the negotiated protocol; the ALPN result is the only client-side evidence direct TLS was accepted.
+            assert ssl_object is not None
+            assert ssl_object.selected_alpn_protocol() == "postgresql"
+    finally:
+        await pool.close()
+
+
+@pytest.mark.integration
 async def test_verify_full_without_rootcert_fails_at_parse_time(
     ssl_pg_dsn: str,
 ) -> None:
@@ -382,6 +444,7 @@ def test_pooled_declaration_disables_the_statement_cache() -> None:
     assert statement_cache_kwargs(tuned) == {
         "statement_cache_size": 0,
         "max_cached_statement_lifetime": 0,
+        "max_cacheable_statement_size": 131072,
     }
     untuned = _multi_host_settings(direct, TASKQ_PG_DSN_POOLED=pooled)
     assert statement_cache_kwargs(untuned)["statement_cache_size"] == 512
@@ -598,23 +661,25 @@ def ssl_pg_container() -> Any:  # PostgresContainer; Any keeps the testcontainer
     skip_test_without_docker()
     from testcontainers.community.postgres import PostgresContainer
 
-    pg = PostgresContainer(
-        "postgres:18.6",
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-        command=(
-            "-c ssl=on"
-            " -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem"
-            " -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key"
-        ),
+    pg = with_ephemeral_data(
+        PostgresContainer(
+            _SSL_PG_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+            command=(
+                "-c ssl=on"
+                " -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem"
+                " -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key"
+            ),
+        ).with_kwargs(labels=creator_labels())
     )
     pg.start()
     try:
         yield pg
     finally:
         with contextlib.suppress(Exception):
-            pg.get_wrapped_container().remove(force=True)
+            remove_container_with_volumes(pg.get_wrapped_container())
 
 
 @pytest.fixture(scope="module")
@@ -656,23 +721,34 @@ def ssl_ca_cert(ssl_pg_container: Any, tmp_path_factory: pytest.TempPathFactory)
 @pytest.fixture(scope="module")
 def socket_pg_dsn(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """A dedicated Postgres serving a Unix socket on a bind-mounted volume
-    (TCP left on so testcontainers' own readiness probe still works)."""
+    (TCP left on so testcontainers' own readiness probe still works).
+
+    Needs host and container on one kernel: a socket bound by the container is
+    unreachable from the host across Docker Desktop's VM boundary (the bind mount
+    carries the socket FILE, not the listening endpoint), so the test that consumes
+    this skips there instead of failing on an environment limit.
+    """
     skip_test_without_docker()
+    skip_test_without_shared_kernel(feature="a bind-mounted Postgres Unix socket")
     from testcontainers.community.postgres import PostgresContainer
 
     sock_dir = tmp_path_factory.mktemp("pgsock")
     sock_dir.chmod(0o777)  # the container's postgres user (uid 999) creates the socket
-    pg = PostgresContainer(
-        "postgres:18.6",
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-        # Dual socket dir: the entrypoint's own init steps connect through
-        # the image-default /var/run/postgresql, so removing it entirely
-        # dies on first init; the mapped /sock is what the DSN under test
-        # points at.
-        command="-c unix_socket_directories=/sock,/var/run/postgresql",
-    ).with_volume_mapping(str(sock_dir), "/sock", mode="rw")
+    pg = with_ephemeral_data(
+        PostgresContainer(
+            _PG_IMAGE,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+            # Dual socket dir: the entrypoint's own init steps connect through
+            # the image-default /var/run/postgresql, so removing it entirely
+            # dies on first init; the mapped /sock is what the DSN under test
+            # points at.
+            command="-c unix_socket_directories=/sock,/var/run/postgresql",
+        )
+        .with_kwargs(labels=creator_labels())
+        .with_volume_mapping(str(sock_dir), "/sock", mode="rw")
+    )
     pg.start()
     try:
         url: str = pg.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
@@ -692,4 +768,4 @@ def socket_pg_dsn(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
         yield f"postgresql://taskq:taskq@/taskq?host={sock_dir}/.s.PGSQL.5432"
     finally:
         with contextlib.suppress(Exception):
-            pg.get_wrapped_container().remove(force=True)
+            remove_container_with_volumes(pg.get_wrapped_container())

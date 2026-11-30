@@ -177,8 +177,9 @@ apologies):
 ## 7. The deploy matrix (the original commitment, LANDED)
 
 The rolling-deploy contract is PROVEN at the system tier
-(`tests/system_e2e/test_wf_deploy_matrix.py`, PG 15.19/16.15/17.11/18.6 ×
-the cells, 6/6 green per version — the captures recorded with the system-tier runs):
+(`tests/system_e2e/test_wf_deploy_matrix.py`, one leg per supported major —
+PG 18 and PG 19 — across the cells, 6/6 green per version — the captures
+recorded with the system-tier runs):
 
 | Cell | The contract | The pin |
 |---|---|---|
@@ -233,7 +234,7 @@ and the in-tree pin that re-runs it).
 
 | Claim | Where it lives |
 |---|---|
-| The deploy matrix's cells (PG 15/16/17/18 × 6, the runs ×3 where pinned) | the system-e2e deploy-matrix battery (`tests/system_e2e/test_wf_deploy_matrix.py`) |
+| The deploy matrix's cells (PG 18/19 × 6, the runs ×3 where pinned) | the system-e2e deploy-matrix battery (`tests/system_e2e/test_wf_deploy_matrix.py`) |
 | The marches (the cron kickoff → the map → the multi-HITL loop → the timeout face → the kill storm → the explorer; the streaming emit; the doc-ingest fan-in; the operator's walk incl. the UPGRADE PATH: the prior-release schema → the full chain on populated data → the workflows live) | the in-repo march scenarios (`tests/test_wf_demo_legs.py` and the system-e2e tier) |
 | The fan-in curve (200 → 3.0 ms, 1000 → 3.3 ms, 5000 → 11.1 ms; the refit ~1.7 µs/edge + ~2.7 ms base; the 5 ms-class comparison struck) | the scale pin (`tests/test_wf_perf_bands.py`), measured |
 | The 1000-child fan-out tx band, the join-fire latency | the perf bands pin (`tests/test_wf_perf_bands.py`) |

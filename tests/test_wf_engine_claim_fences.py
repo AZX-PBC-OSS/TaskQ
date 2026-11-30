@@ -21,6 +21,16 @@ The findings (each rejected live):
   door doesn't. the PIN: the in-process claim carries the same
   terminal-flow fence — a body never executes on a terminal flow through
   any door.
+* the STALE FLEET CLAIM (red team): a dispatch grant was treated as
+  permission to run forever. A worker stalled before its ledger claim, the
+  fail-closed cascade cancelled the peer, and the waking worker's late
+  ``LEDGER_CLAIM_SQL`` inserted a fresh ``running`` claim and RAN THE BODY
+  beside the cancelled job (``['stale-fleet-body-ran']``). the PIN: the entry
+  claim is gated on the job still being the caller's own live claim
+  (``ledger.claim_step_ledger_if_live``), both entry doors refuse to execute
+  on that verdict, and the requisition claims (loop iterations,
+  ``ctx.substep``) keep their unconditional insert — the asymmetry is
+  deliberate and pinned beside it.
 * the HOLD→NODE WAKE'S MISSING MAP-INDEX LEG (the resume-addressing
   hole this tree ships): the deliver path's wake
   (``workflows/api/_hitl.py``'s ``deliver_payload``) resolves the held
@@ -37,7 +47,9 @@ The findings (each rejected live):
 
 from __future__ import annotations
 
+import asyncio
 import json
+from typing import Any
 
 import asyncpg
 import pytest
@@ -45,8 +57,16 @@ import pytest
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
 from taskq.workflows import FlowRunner, Promise, StepContext, WorkflowApp, build, step
+from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.api._hitl import deliver_payload
-from tests._wf_fixtures import seed_flow
+from taskq.workflows.engine import _resolve_failed_parent
+from tests._wf_fixtures import (
+    claim_view,
+    seed_flow,
+    seed_join,
+    seed_running_claim,
+    seed_running_node,
+)
 
 #: the staged body appends here when it runs. Module-level (the in-process
 #: driver executes in this process); cleared at the pin's start — the defect is
@@ -63,6 +83,14 @@ async def _e1_child_body(ctx: StepContext) -> str:
     """The born-on-cancelled child: if this EVER runs, the post-terminal
     execution hole is live (the sentinel is the witness)."""
     _E1_SENTINEL.append("e1-body-ran")
+    return "done"
+
+
+_STALE_FLEET_SENTINEL: list[str] = []
+
+
+async def _stale_fleet_peer_body(ctx: StepContext) -> str:
+    _STALE_FLEET_SENTINEL.append("stale-fleet-body-ran")
     return "done"
 
 
@@ -118,6 +146,395 @@ async def test_e1_the_in_process_claim_never_executes_on_a_terminal_flow(
         "in-process door. The fenced claim leaves the row pending (a refused "
         "claim is re-derivable; a claimed one is not un-runnable — the "
         "dispatch fence's own asymmetry doctrine)"
+    )
+
+
+@pytest.mark.integration
+async def test_a_stale_fleet_claim_cannot_execute_after_its_peer_was_cancelled(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A dispatch grant is not permission to execute after a terminal cascade.
+
+    The fleet worker claims the running peer and stalls before its ledger
+    claim. A fail-closed parent then cancels that peer. When the worker wakes,
+    its old attempt/epoch must not invoke the body or overwrite the terminal
+    row; inserting a fresh running claim first would execute external work
+    beside an already-terminal job.
+    """
+    _STALE_FLEET_SENTINEL.clear()
+    app = WorkflowApp()
+
+    @app.workflow("stale_fleet_peer_flow")
+    def stale_fleet_peer_flow() -> Promise[object]:
+        return build(step(_stale_fleet_peer_body, key="peer"))
+
+    flow_id = await seed_flow(wf_conn, wf_schema, workflow="stale_fleet_peer_flow")
+    failed_parent = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="parent")
+    peer = await seed_running_claim(wf_conn, wf_schema, flow_id, step_key="peer")
+    join = await seed_join(wf_conn, wf_schema, flow_id, deps=2)
+    for parent in (failed_parent, peer):
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".wf_edge (child_id, parent_id, flow_id, failure_policy) '
+            "VALUES ($1, $2, $3, 'fail_closed')",
+            join,
+            parent,
+            flow_id,
+        )
+    claimed = await wf_conn.fetchrow(
+        f"SELECT id, step_key, map_index, payload, trace_id, start_to_close, "
+        f'max_attempts, retry_kind, status FROM "{wf_schema}".jobs WHERE id = $1',
+        peer,
+    )
+    assert claimed is not None
+    worker_id, attempt, claim_epoch = await claim_view(wf_conn, wf_schema, peer)
+    runner = FlowRunner(app.get("stale_fleet_peer_flow"), wf_pool, wf_schema, worker_id=worker_id)
+
+    async with wf_conn.transaction():
+        await _resolve_failed_parent(
+            wf_conn,
+            runner.wsql,
+            flow_id=flow_id,
+            parent_id=failed_parent,
+            step_key="parent",
+            map_index=None,
+            error_class="Boom",
+            error_message="boom",
+            error_traceback=None,
+        )
+    assert (
+        await wf_conn.fetchval(f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1', peer)
+        == "cancelled"
+    )
+
+    await runner.run_fleet_claimed_step(
+        flow_id,
+        dict(claimed),
+        attempt=attempt,
+        claim_epoch=claim_epoch,
+        cancel_state=None,
+    )
+
+    assert _STALE_FLEET_SENTINEL == [], (
+        "the stale fleet worker executed its body after the peer was cancelled: "
+        f"{_STALE_FLEET_SENTINEL!r}"
+    )
+    assert (
+        await wf_conn.fetchval(f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1', peer)
+        == "cancelled"
+    )
+
+
+@pytest.mark.integration
+async def test_a_terminal_commit_during_the_entry_claim_cannot_admit_the_body(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """The liveness check must order against a terminal write, not just re-read.
+
+    A test-only BEFORE INSERT trigger holds the ordinary single entry claim
+    at its real post-read/pre-insert boundary. A fail-closed cascade commits
+    while that statement is in flight. Releasing the trigger must not let the
+    stale snapshot admit the body after the terminal verdict; no duplicate
+    dispatch or pre-existing ledger claim is fabricated.
+    """
+    _STALE_FLEET_SENTINEL.clear()
+    app = WorkflowApp()
+
+    @app.workflow("racing_terminal_peer_flow")
+    def racing_terminal_peer_flow() -> Promise[object]:
+        return build(step(_stale_fleet_peer_body, key="peer"))
+
+    flow_id = await seed_flow(wf_conn, wf_schema, workflow="racing_terminal_peer_flow")
+    failed_parent = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="parent")
+    peer = await seed_running_claim(wf_conn, wf_schema, flow_id, step_key="peer")
+    join = await seed_join(wf_conn, wf_schema, flow_id, deps=2)
+    for parent in (failed_parent, peer):
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".wf_edge (child_id, parent_id, flow_id, failure_policy) '
+            "VALUES ($1, $2, $3, 'fail_closed')",
+            join,
+            parent,
+            flow_id,
+        )
+    claimed = await wf_conn.fetchrow(
+        f"SELECT id, step_key, map_index, payload, trace_id, start_to_close, "
+        f'max_attempts, retry_kind, status FROM "{wf_schema}".jobs WHERE id = $1',
+        peer,
+    )
+    assert claimed is not None
+    worker_id, attempt, claim_epoch = await claim_view(wf_conn, wf_schema, peer)
+    runner = FlowRunner(
+        app.get("racing_terminal_peer_flow"), wf_pool, wf_schema, worker_id=worker_id
+    )
+
+    # The trigger is only a deterministic scheduler at the boundary under
+    # test: the INSERT's source SELECT has already run, but its ledger write
+    # has not. It changes no job/ledger input or production decision.
+    await wf_conn.execute(
+        f'CREATE FUNCTION "{wf_schema}".delay_entry_claim() RETURNS trigger '
+        "LANGUAGE plpgsql AS $$ BEGIN "
+        "PERFORM pg_advisory_lock(hashtext(NEW.flow_id::text)); "
+        "RETURN NEW; END; $$"
+    )
+    await wf_conn.execute(
+        f'CREATE TRIGGER delay_entry_claim BEFORE INSERT ON "{wf_schema}".wf_step_ledger '
+        f'FOR EACH ROW EXECUTE FUNCTION "{wf_schema}".delay_entry_claim()'
+    )
+
+    async with module_pg_pool.acquire() as blocker, module_pg_pool.acquire() as cascade:
+        cascade_tx = cascade.transaction()
+        fleet: asyncio.Task[str] | None = None
+        lock_held = False
+        await cascade_tx.start()
+        try:
+            await blocker.fetchval("SELECT pg_advisory_lock(hashtext($1::text))", str(flow_id))
+            lock_held = True
+            await _resolve_failed_parent(
+                cascade,
+                runner.wsql,
+                flow_id=flow_id,
+                parent_id=failed_parent,
+                step_key="parent",
+                map_index=None,
+                error_class="Boom",
+                error_message="boom",
+                error_traceback=None,
+            )
+            fleet = asyncio.create_task(
+                runner.run_fleet_claimed_step(
+                    flow_id,
+                    dict(claimed),
+                    attempt=attempt,
+                    claim_epoch=claim_epoch,
+                    cancel_state=None,
+                )
+            )
+            async with asyncio.timeout(20):
+                while not await wf_conn.fetchval(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() "
+                    "AND wait_event_type = 'Lock' AND state = 'active' "
+                    "AND pid <> pg_backend_pid() AND query LIKE $1",
+                    f"%{wf_schema}%wf_step_ledger%",
+                ):
+                    if fleet.done():
+                        await fleet
+                        pytest.fail("the entry claim completed instead of waiting")
+                    await asyncio.sleep(0.02)
+
+            # The terminal verdict commits while the ordinary entry statement
+            # is still in flight. Its post-win fence cannot see the uncommitted
+            # claim; releasing the trigger then resolves the race.
+            await cascade_tx.commit()
+            await blocker.fetchval("SELECT pg_advisory_unlock(hashtext($1::text))", str(flow_id))
+            lock_held = False
+            outcome = await asyncio.wait_for(fleet, timeout=30)
+
+            assert _STALE_FLEET_SENTINEL == [], (
+                "a terminal commit during the entry statement still admitted the body: "
+                f"{_STALE_FLEET_SENTINEL!r}"
+            )
+            assert outcome == "fenced"
+            assert (
+                await wf_conn.fetchval(
+                    f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1', peer
+                )
+                == "cancelled"
+            )
+        finally:
+            if fleet is not None and not fleet.done():
+                fleet.cancel()
+                await asyncio.gather(fleet, return_exceptions=True)
+            if cascade.is_in_transaction():
+                await cascade_tx.rollback()
+            if lock_held:
+                await blocker.fetchval(
+                    "SELECT pg_advisory_unlock(hashtext($1::text))", str(flow_id)
+                )
+            await wf_conn.execute(
+                f'DROP TRIGGER IF EXISTS delay_entry_claim ON "{wf_schema}".wf_step_ledger'
+            )
+            await wf_conn.execute(f'DROP FUNCTION IF EXISTS "{wf_schema}".delay_entry_claim()')
+
+
+# ── the attempt-entry claim's liveness guard (the seam both doors spend) ──
+
+
+async def _entry_body(ctx: StepContext) -> str:
+    _ENTRY_SENTINEL.append("entry-body-ran")
+    return "done"
+
+
+_ENTRY_SENTINEL: list[str] = []
+
+
+@pytest.mark.integration
+async def test_the_entry_claim_records_nothing_once_the_job_leaves_running(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_sql: WorkflowSql
+) -> None:
+    """The right to run a step ends when the row leaves ``running``.
+
+    The liveness verdict rides the INSERT's own row source, so the recorded
+    claim and the check are one statement: a ``running`` row at the caller's
+    attempt+epoch records its claim; the same call on the row after a terminal
+    transition records NOTHING (``None``), leaving no live ledger row behind
+    for a body that must not run. The reiteration claim is deliberately
+    exempt — a loop iteration's row lands inside an attempt whose entry
+    already proved the job live — so the two arms are pinned side by side.
+    """
+    from taskq.workflows.ledger import claim_step_ledger, claim_step_ledger_if_live
+
+    flow_id = await seed_flow(wf_conn, wf_schema, status="running")
+    node_id = await seed_running_claim(wf_conn, wf_schema, flow_id, step_key="peer")
+    _, attempt, claim_epoch = await claim_view(wf_conn, wf_schema, node_id)
+
+    live = await claim_step_ledger_if_live(
+        wf_conn,
+        wf_sql,
+        flow_id=flow_id,
+        job_id=node_id,
+        step_key="peer",
+        map_index=None,
+        attempt=attempt,
+        claim_epoch=claim_epoch,
+    )
+    assert live is not None and live.status == "running", live
+
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled' WHERE id = $1", node_id
+    )
+    refused = await claim_step_ledger_if_live(
+        wf_conn,
+        wf_sql,
+        flow_id=flow_id,
+        job_id=node_id,
+        step_key="peer",
+        map_index=None,
+        attempt=attempt + 1,
+        claim_epoch=claim_epoch + 1,
+    )
+    assert refused is None, (
+        "the entry claim recorded a running row for a job that is no longer "
+        f"the caller's live claim: {refused!r}"
+    )
+    rows_at_next = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger WHERE job_id = $1 AND attempt = $2',
+        node_id,
+        attempt + 1,
+    )
+    assert int(rows_at_next) == 0, "a refused entry claim must insert nothing"
+
+    # The reiteration arm stays unconditional: a loop iteration's ledger row
+    # lands inside an attempt the entry claim already admitted.
+    iteration = await claim_step_ledger(
+        wf_conn,
+        wf_sql,
+        flow_id=flow_id,
+        job_id=node_id,
+        step_key="peer.iter.0",
+        map_index=None,
+        attempt=attempt,
+        claim_epoch=claim_epoch,
+    )
+    assert iteration.status == "running"
+
+
+@pytest.mark.integration
+async def test_a_terminal_cascade_between_the_dev_cas_and_its_entry_claim_never_runs_the_body(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The in-process door's half: a TERMINAL transition that lands between
+    the claim CAS and the ledger claim leaves nothing to execute.
+
+    The window is real — the CAS and the claim are two autocommit statements —
+    so the pin opens it deterministically: the claim seam is wrapped to run the
+    REAL fail-closed cascade first, then delegate. The cascade is the terminal
+    transition (it sets ``status = 'cancelled'`` on the co-parent); a
+    cooperative cancel is deliberately NOT this case — it leaves the running
+    row ``running`` and the executing body observes ``cancel_phase`` itself.
+    Before the entry guard the claim still recorded a ``running`` row and the
+    body ran beside the cancelled job; now the door returns on the refusal and
+    the row keeps the cascade's verdict.
+    """
+    import taskq.workflows.ledger as ledger_mod
+
+    _ENTRY_SENTINEL.clear()
+    app = WorkflowApp()
+
+    @app.workflow("entry_guard_flow")
+    def entry_guard_flow() -> Promise[object]:
+        return build(step(_entry_body, key="peer"))
+
+    flow_id = await seed_flow(wf_conn, wf_schema, status="running")
+    failed_parent = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="parent")
+    peer = await wf_conn.fetchval(
+        f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, max_attempts, '
+        "retry_kind, status, step_key, deps_pending, metadata, fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}', 3, 'transient', 'pending', 'peer', 0, $2::jsonb, $3) "
+        "RETURNING id",
+        new_uuid(),
+        json.dumps({"flow_id": str(flow_id)}),
+        str(flow_id),
+    )
+    join = await seed_join(wf_conn, wf_schema, flow_id, deps=2)
+    for parent in (failed_parent, peer):
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".wf_edge (child_id, parent_id, flow_id, failure_policy) '
+            "VALUES ($1, $2, $3, 'fail_closed')",
+            join,
+            parent,
+            flow_id,
+        )
+    runner = FlowRunner(app.get("entry_guard_flow"), wf_pool, wf_schema)
+
+    real_claim = ledger_mod.claim_step_ledger_if_live
+
+    async def _cascade_then_claim(conn: Any, wsql: Any, **kwargs: Any) -> Any:
+        # The terminal transition that beats the claim: the real cascade, in
+        # its own committed transaction (the door's CAS just made the peer
+        # running, so it is a co-parent the fail-closed resolution cancels).
+        async with module_pg_pool.acquire() as casc_conn, casc_conn.transaction():
+            await _resolve_failed_parent(
+                casc_conn,
+                wsql,
+                flow_id=flow_id,
+                parent_id=failed_parent,
+                step_key="parent",
+                map_index=None,
+                error_class="Boom",
+                error_message="boom",
+                error_traceback=None,
+            )
+        return await real_claim(conn, wsql, **kwargs)
+
+    monkeypatch.setattr(ledger_mod, "claim_step_ledger_if_live", _cascade_then_claim)
+    await runner.tick(flow_id)
+
+    assert _ENTRY_SENTINEL == [], (
+        "the dev door executed its body after a terminal cascade landed between "
+        f"the CAS and the ledger claim: {_ENTRY_SENTINEL!r}"
+    )
+    row = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, attempt FROM "{wf_schema}".jobs WHERE id = $1',
+        peer,
+    )
+    assert row is not None
+    assert row["status"] == "cancelled", (
+        f"the refused attempt overwrote the cascade's verdict: {row['status']!r}"
+    )
+    assert row["attempt"] == 1, "the CAS's attempt stands (the claim records nothing)"
+    running_rows = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger WHERE job_id = $1', peer
+    )
+    assert int(running_rows) == 0, (
+        "the refused attempt left a ledger row behind — a live claim beside a "
+        "terminal job is the defect the entry guard exists to prevent"
     )
 
 

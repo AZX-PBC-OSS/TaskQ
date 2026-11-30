@@ -501,7 +501,8 @@ async def reconnect_notify_conn(
         # rebuilt through the factory must get the same policy - the worker
         # owns this policy, not the user's factory. Safe on fakes (returns
         # False when no socket is available).
-        apply_keepalive_to_conn(new_conn, label="notify")
+        if deps.settings.pg_tcp_keepalive:
+            apply_keepalive_to_conn(new_conn, label="notify")
         try:
             for entry in channels:
                 channel, on_notify = entry.channel, entry.callback
@@ -732,7 +733,7 @@ async def _health_check_loop(
             TimeoutError,
             asyncpg.PostgresConnectionError,
             asyncpg.InterfaceError,
-            asyncpg.InternalClientError,  # Why: container stop can leave the protocol in an inconsistent state (e.g. "cannot switch to state 15"); must trigger reconnect, not crash the worker.
+            asyncpg.InternalClientError,  # Why: a container stop can leave the driver's protocol desynced (InternalClientError); must trigger reconnect, not crash the worker.
             asyncpg.AdminShutdownError,  # Why: graceful PG shutdown raises AdminShutdownError, not PostgresConnectionError; without this the listener crashes the worker.
             asyncpg.QueryCanceledError,  # Why: the server-side half of the same deadline family TimeoutError opens - a dba pg_cancel_backend, or a role-level statement_timeout firing while the probe's round trip wedges server-side (a storage stall). It is a PostgresError, not a PostgresConnectionError, so the conn-loss arms never see it; uncaught it leaves this loop task, the bootstrap TaskGroup reads a sibling crash, and the worker tears down mid-blip - the exact outcome the AdminShutdownError arm above exists to prevent.
             OSError,

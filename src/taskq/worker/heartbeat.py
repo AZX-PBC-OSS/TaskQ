@@ -23,7 +23,8 @@ proactively transitions running jobs and signals shutdown.
 import asyncio
 import contextlib
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import cast
 from uuid import UUID
 
 import asyncpg
@@ -33,20 +34,22 @@ from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._dsn import dsn_host
 from taskq._forkguard import guarded_connection_class, take_parent_fork_event
 from taskq._shield import shield_with_retrieval
+from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
 from taskq.backend._protocol import CancelPhase, JobId
 from taskq.backend._records import jsonb_param
 from taskq.backend._sql import (
-    INSERT_ATTEMPT_SQL,
     INSERT_EVENTS_DETAIL_BATCH_SQL,
     build_heartbeat_sql,
     parse_rowcount,
 )
 from taskq.backend._sql_fragments import ATTEMPT_REFUND_SQL
 from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: isolate and the reclaim sweep must decide a job's budget and its hand-back delay identically, one fragment, no second hand-maintained copy.
+    _RECLAIM_ATTEMPTS_BATCH_SQL,
     _RECLAIM_DELAY_SQL,
     _RECLAIM_HAS_BUDGET_SQL,
     WORKFLOW_NODE_ROW_SQL,
 )
+from taskq.connections import direct_tls_kwargs, role_reaches_pooler
 from taskq.constants import (
     ERROR_CLASS_HEARTBEAT_LOST,
     require_schema,
@@ -1042,12 +1045,7 @@ async def heartbeat_loop(
 
 
 _SELECT_RUNNING_JOBS_SQL_TEMPLATE = (
-    # scheduled_at rides for the attempt ledger's due_at stamp: the value
-    # this snapshot reads is the claim-time due time of each running row's
-    # attempt (the isolate arbiter below reschedules the re-pend arm, so
-    # its own RETURNING cannot carry it - see
-    # 01.00.20_04_pre_attempt_due_at.sql).
-    "SELECT id, attempt, started_at, scheduled_at, max_attempts, retry_kind, cancel_phase "
+    "SELECT id "
     'FROM "{schema}".jobs j '
     "WHERE locked_by_worker = $1 AND status = 'running'"
     # A cancel-flagged workflow node belongs to the workflow estate's
@@ -1074,9 +1072,11 @@ _SELECT_RUNNING_JOBS_SQL_TEMPLATE = (
 # All are present in VALID_TRANSITIONS.
 # The heartbeat-pool failure forces a fresh asyncpg
 # connection, so the worker cannot rely on its in-memory status being
-# current.  The SQL self-guards via WHERE status='running' and
-# locked_by_worker=$2, which atomically serialises the read+write and
-# ensures only rows still belonging to this worker transition.  Note:
+# current.  The statement's own guard (WHERE status='running' AND
+# locked_by_worker=$2) is the arbiter: it accepts exactly the rows this
+# worker still owns at the moment the row locks are taken, so a row the
+# leader's sweep reclaimed in the meantime is left alone and counted as a
+# lost race.  Note:
 # error_class='HeartbeatLost' is intentionally distinct from Sweep 1's
 # 'WorkerCrashed', a heartbeat-lost worker may still be alive but
 # partitioned, while Sweep 1 assumes the worker is gone.
@@ -1146,12 +1146,18 @@ _ISOLATE_CRASHED_MESSAGE = "worker heartbeat connection lost before terminal sta
 #: The statement is built as one constant: the literal with the sweep's
 #: shared fragments substituted by name (``str.replace``, not ``format``,
 #: so ``{schema}`` stays the only placeholder the caller renders).
-#: ``$3`` is the effective-cap ceiling (max_retry_backoff, seconds),
-#: this statement's third parameter after the job id and worker id, the
-#: sweep's shared delay fragment carries the placeholder as
-#: ``{max_backoff_seconds}`` precisely so each statement binds the index
-#: its own parameter layout assigns.
-_ISOLATE_JOB_SQL_TEMPLATE = (
+#: ``$1`` is the batch of ids this worker's snapshot selected (a ``uuid[]``),
+#: ``$2`` the worker id and ``$3`` the effective-cap ceiling
+#: (max_retry_backoff, seconds): the sweep's shared delay fragment carries the
+#: placeholder as ``{max_backoff_seconds}`` precisely so each statement binds
+#: the index its own parameter layout assigns.
+#:
+#: One statement for the whole batch, not one per row: this path runs exactly
+#: when the database link is degraded, so every round trip is paid on the
+#: path that can least afford it, and the per-row form made the walk-away
+#: take `1 + 2N` of them. The guard is the arbiter for the batch, so rows the
+#: leader's sweep took in the meantime simply do not come back.
+_ISOLATE_JOBS_SQL_TEMPLATE = (
     """\
 UPDATE "{schema}".jobs j
 SET status = CASE
@@ -1169,6 +1175,16 @@ SET status = CASE
     END,
     locked_by_worker = NULL,
     lock_expires_at = NULL,
+    -- THE §2.4 KEY FATE AT THE WALK-AWAY (mirroring _SWEEP_1_SQL): the
+    -- re-pend arm (a nonterminal hand-back) RETAINS the page-width
+    -- reservation; the terminal cancelled/crashed arms remove it — no key
+    -- survives a terminal row for re-arm, or it would keep charging its
+    -- width against the run's derived capacity forever.
+    metadata = CASE
+        WHEN j.cancel_phase = 0 AND ({has_budget})
+            THEN j.metadata
+        ELSE j.metadata - 'wf_emit_reservation'
+    END,
     -- Cancel columns survive the arm that honoured them (the
     -- mark_cancelled/mark_abandoned audit-trail doctrine); the
     -- re-pend and crashed arms read 0/NULL by construction, so the
@@ -1212,12 +1228,29 @@ SET status = CASE
             THEN '{isolate_crashed_message}'
         ELSE j.error_message
     END
-WHERE j.id = $1 AND j.status = 'running' AND j.locked_by_worker = $2
-RETURNING j.attempt, j.started_at, j.status""".replace("{has_budget}", _RECLAIM_HAS_BUDGET_SQL)
+WHERE j.id = ANY($1::uuid[]) AND j.status = 'running' AND j.locked_by_worker = $2
+RETURNING j.id, j.attempt, j.started_at, j.status,
+          -- The claim-time due time the batched attempt INSERT stamps, read
+          -- off this write's own pre-update row: the re-pend arm above has
+          -- already rescheduled the live row, so OLD is where the value
+          -- survives (01.00.20_04_pre_attempt_due_at.sql). Same projection as
+          -- the sweep's reclaim, one contract for both.
+          OLD.scheduled_at AS due_at""".replace("{has_budget}", _RECLAIM_HAS_BUDGET_SQL)
     .replace("{reclaim_delay}", _RECLAIM_DELAY_SQL)
     .replace("{max_backoff_seconds}", "$3")
     .replace("{isolate_crashed_message}", _ISOLATE_CRASHED_MESSAGE)
     .replace("{heartbeat_lost_class}", ERROR_CLASS_HEARTBEAT_LOST)
+)
+
+#: The batched crashed-attempt INSERT for the rows the statement above
+#: transitioned: the sweep's own batch (``_sweeps._RECLAIM_ATTEMPTS_BATCH_SQL``,
+#: one holder probe, the standing-claim fence, the ON CONFLICT guard), bound to
+#: this path's error class so an attempt row names the isolate as the one that
+#: declared the holder gone. One statement for the whole batch, the same shape
+#: the sweep writes: a per-row insert here is what made the walk-away cost grow
+#: with the worker's concurrency.
+_ISOLATE_ATTEMPTS_BATCH_SQL = _RECLAIM_ATTEMPTS_BATCH_SQL.replace(
+    "{error_class}", ERROR_CLASS_HEARTBEAT_LOST
 )
 
 
@@ -1242,8 +1275,8 @@ async def isolate_self(
     # such a row cannot double-run.
     deps.producer_stop_event.set()
     select_running_jobs_sql = _SELECT_RUNNING_JOBS_SQL_TEMPLATE.format(schema=schema)
-    isolate_job_sql = _ISOLATE_JOB_SQL_TEMPLATE.format(schema=schema)
-    insert_attempt_sql = INSERT_ATTEMPT_SQL.format(schema=schema)
+    isolate_jobs_sql = _ISOLATE_JOBS_SQL_TEMPLATE.format(schema=schema)
+    insert_attempts_sql = _ISOLATE_ATTEMPTS_BATCH_SQL.format(schema=schema)
     # The reclaim delay's effective ceiling, bound per statement, the
     # same operator knob the sweep binds as its own parameter, so a
     # heartbeat-lost hand-back lands on the same schedule the leader's
@@ -1253,9 +1286,9 @@ async def isolate_self(
     jobs_crashed_count = 0
     jobs_cancelled_count = 0
     # Rows whose guarded UPDATE no-oped, transitioned by the leader's
-    # sweep between this path's SELECT and UPDATE; their attempt rows
-    # belong to the winner, and the count keeps the complete log's
-    # arithmetic explainable (selected rows = pending + crashed +
+    # sweep between this path's SELECT and the batch statement; their
+    # attempt rows belong to the winner, and the count keeps the complete
+    # log's arithmetic explainable (selected rows = pending + crashed +
     # cancelled + lost_race).
     jobs_lost_race_count = 0
     # The re-pend's exclusion set is deliberately not captured here: a
@@ -1327,11 +1360,26 @@ async def isolate_self(
         # the graceful-walk-away path into the watchdog's force exit.
         conn = await asyncpg.connect(
             pg_dsn,
-            timeout=5.0,  # pyright: ignore[reportCallIssue]  # Why: asyncpg-stubs does not declare timeout kwarg on connect(); the parameter exists at runtime at 0.31.0.
+            # The operator's handshake bound, not a second hardcoded one:
+            # TASKQ_PG_CONNECT_TIMEOUT is the deployment's answer to how long
+            # a TCP/TLS handshake may take, and isolate_self must not
+            # disagree with the pools it is replacing.
+            timeout=deps.settings.pg_connect_timeout,  # pyright: ignore[reportCallIssue]  # Why: asyncpg-stubs does not declare timeout kwarg on connect(); the parameter exists at runtime at 0.32.0.
             command_timeout=deps.settings.dispatcher_command_timeout,
             connection_class=guarded_connection_class(),
+            **direct_tls_kwargs(deps.settings.pg_direct_tls, dsn=pg_dsn),
         )
         try:
+            # This connection is a fresh session on the direct DSN, which a
+            # split topology can point at a server the role pools do not
+            # reach: it gets the same floor check every pool gets, before the
+            # re-pend's PG 18 statements run. The metadata path costs no round
+            # trip; a pooler answers through the operator's declaration.
+            require_supported_pg(
+                await probe_pg_capabilities(
+                    conn, prefer_sql=role_reaches_pooler(deps.settings, direct_role=True)
+                )
+            )
 
             async def _inner() -> tuple[int, int, int, int]:
                 pending = 0
@@ -1387,43 +1435,46 @@ async def isolate_self(
                     ]
                     excluded_ids: list[JobId] = [job_id for job_id, _epoch in excluded_claims]
                     excluded_epochs: list[int] = [epoch for _job_id, epoch in excluded_claims]
-                    rows = await conn.fetch(  # pyright: ignore[reportUnknownVariableType]  # Why: conn type suppressed above due to asyncpg-stubs limitation on connect().
-                        select_running_jobs_sql,
-                        worker_id,
-                        # The still-owned claims, paired by (row, claim
-                        # epoch): their release belongs to the consumers'
-                        # interrupt arms (the hold and the spent attempt),
-                        # not to this re-pend. Empty arrays vacuously match
-                        # every row, so the statement shape never varies.
-                        excluded_ids,
-                        excluded_epochs,
+                    selected = cast(
+                        "list[asyncpg.Record]",
+                        await conn.fetch(  # pyright: ignore[reportUnknownVariableType]  # Why: conn type suppressed above due to asyncpg-stubs limitation on connect().
+                            select_running_jobs_sql,
+                            worker_id,
+                            excluded_ids,
+                            excluded_epochs,
+                        ),
                     )
-                    for row in rows:  # pyright: ignore[reportUnknownVariableType]  # Why: rows type suppressed above, propagates from conn.fetch() suppression.
-                        # The guarded UPDATE is the race arbiter, so its
-                        # rowcount, not the SELECT that picked the row ,
-                        # decides whether this worker owns the transition.
-                        # A row the leader's Sweep 1 reclaimed between the
-                        # SELECT and this UPDATE reads UPDATE 0 here, and
-                        # the sweep's own attempt row already holds
-                        # job_attempts' PRIMARY KEY (job_id, attempt): an
-                        # unconditional INSERT on the lost row is a
-                        # non-transient constraint error that aborts the
-                        # whole transaction and collapses the isolation of
-                        # rows that are still this worker's. Only the
-                        # winner of the transition writes the attempt row.
-                        # fetchrow, not execute+parse_rowcount: the
-                        # RETURNING row IS the standing-claim fence's
-                        # source of truth (the comment at the attempt
-                        # INSERT below) - the row's attempt and stamp as
-                        # they stand at the winning transition, which a
-                        # reconcile refund committed inside the
-                        # SELECT->UPDATE window has already un-stamped.
-                        updated = await conn.fetchrow(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Why: conn type suppressed above due to asyncpg-stubs limitation on connect(); asyncpg-stubs does not type fetchrow's overload for this sql shape.
-                            isolate_job_sql, row["id"], worker_id, max_backoff_seconds
+                    selected_ids = [JobId(row["id"]) for row in selected]
+                    transitioned: list[asyncpg.Record] = []
+                    # The batch arbiter, one statement for every row this
+                    # worker's snapshot named: its guard (status='running' AND
+                    # locked_by_worker=$2) decides, per row, whether this
+                    # worker still owns the transition. A row the leader's
+                    # Sweep 1 reclaimed in the SELECT->arbiter window does not
+                    # come back, which is the lost race - one awaited round
+                    # trip per WORKER, not per job, is the whole point here:
+                    # this path runs when the database link is already
+                    # degraded.
+                    if selected_ids:
+                        transitioned = cast(
+                            "list[asyncpg.Record]",
+                            await conn.fetch(  # pyright: ignore[reportUnknownVariableType]  # Why: conn type suppressed above due to asyncpg-stubs limitation on connect().
+                                isolate_jobs_sql, selected_ids, worker_id, max_backoff_seconds
+                            ),
                         )
-                        if updated is None:
-                            lost_race += 1
-                            continue
+                    lost_race = len(selected_ids) - len(transitioned)
+                    # The rows whose attempt the arbiter shows still standing:
+                    # the batched INSERT below is fed these parallel arrays,
+                    # one entry per row, so the unnest cannot silent-truncate
+                    # to the shortest of them.
+                    attempt_ids: list[JobId] = []
+                    attempt_numbers: list[int] = []
+                    attempt_started_ats: list[datetime] = []
+                    attempt_worker_ids: list[UUID] = []
+                    attempt_durations: list[int | None] = []
+                    attempt_messages: list[str | None] = []
+                    attempt_due_ats: list[datetime] = []
+                    for row in transitioned:
                         # The classification reads the ARBITER's RETURNING -
                         # the same trustworthy-read doctrine the attempt
                         # row's fence below runs on: a refund that commits
@@ -1436,11 +1487,8 @@ async def isolate_self(
                         # attempt was already spent - and fabricate a
                         # verdict the row never wrote: the ledger says
                         # pending, the reclaim event's to_state and this
-                        # counter say crashed. retry_kind is
-                        # enqueue-immutable, so the only snapshot inputs
-                        # that can have moved between SELECT and arbiter
-                        # are exactly the ones the RETURNING carries.
-                        new_status: str = str(updated["status"])
+                        # counter say crashed.
+                        new_status: str = str(row["status"])
                         if new_status == "pending":
                             pending += 1
                         elif new_status == "cancelled":
@@ -1479,13 +1527,13 @@ async def isolate_self(
                         }
                         event_job_ids.append(JobId(row["id"]))
                         event_details.append(jsonb_param(detail))
-                        # the standing-claim fence, read from the arbiter's
+                        # The standing-claim fence, read from the arbiter's
                         # RETURNING - never from the SELECT snapshot above. The
-                        # gap this closes ````: the claim-loss reconcile's
+                        # gap this closes: the claim-loss reconcile's
                         # refund (_RECONCILE_LOST_CLAIMS_SQL, the same worker's
                         # heartbeat pool, or the shutdown drain's
                         # ATTEMPT_REFUND_SQL arm) can commit in the window
-                        # between this path's SELECT and the guarded UPDATE -
+                        # between this path's SELECT and the arbiter -
                         # the SELECT takes no row lock, the refund matches
                         # exactly the row it sees there (running, locked by
                         # this worker, its charge de-charged and its started_at
@@ -1507,35 +1555,44 @@ async def isolate_self(
                         # crashed row would assert never did), and leave the
                         # re-pend standing, the same fenced shape Sweep 1's
                         # reclaim leaves (its batched INSERT carries the twin
-                        # fence, _SWEEP_1_ATTEMPTS_BATCH_SQL's ``WHERE
+                        # fence, _RECLAIM_ATTEMPTS_BATCH_SQL's ``WHERE
                         # a.started_at is not NULL``). The fence also keeps
-                        # INSERT_ATTEMPT_SQL's raw stamp from hitting
-                        # job_attempts.started_at's not NULL on exactly this
-                        # shape (a NotNullViolation here would abort the whole
-                        # isolation transaction and strand every sibling row
-                        # with it).
-                        if updated["started_at"] is not None:
-                            await conn.execute(
-                                insert_attempt_sql,
-                                row["id"],
-                                updated["attempt"],
-                                updated["started_at"],
-                                "crashed",
-                                ERROR_CLASS_HEARTBEAT_LOST,
-                                None,
-                                None,
-                                None,
-                                worker_id,
-                                "{}",  # metadata, matches the sweep paths' literal
-                                # The attempt's due time: the claim-time
-                                # scheduled_at from the snapshot SELECT (the
-                                # arbiter's re-pend already rescheduled the row,
-                                # so its RETURNING cannot carry it; the only
-                                # writer between claim and isolate is nobody -
-                                # the loop was blocked - so the snapshot value
-                                # is the claim-time due time).
-                                row["scheduled_at"],
-                            )
+                        # job_attempts.started_at's not NULL satisfied on
+                        # exactly this shape (a NotNullViolation here would
+                        # abort the whole isolation transaction and strand
+                        # every sibling row with it).
+                        if row["started_at"] is not None:
+                            attempt_ids.append(JobId(row["id"]))
+                            attempt_numbers.append(int(row["attempt"]))
+                            # The unnest arrays are typed by their SQL casts
+                            # ($3 timestamptz[], $4 uuid[], $7 timestamptz[]);
+                            # the values arrive untyped off the driver, so the
+                            # shape each array declares is asserted here.
+                            attempt_started_ats.append(cast("datetime", row["started_at"]))
+                            attempt_worker_ids.append(worker_id)
+                            # NULL duration and message, as this path has
+                            # always recorded: the crashed attempt's span is
+                            # unknown (the worker lost the link) and the
+                            # explaining text is the job row's own stamp.
+                            attempt_durations.append(None)
+                            attempt_messages.append(None)
+                            # The attempt's due time: the claim-time
+                            # scheduled_at off the arbiter's OLD row (the
+                            # re-pend arm already rescheduled the live row,
+                            # so the statement's RETURNING is where it
+                            # survives).
+                            attempt_due_ats.append(cast("datetime", row["due_at"]))
+                    if attempt_ids:
+                        await conn.execute(
+                            insert_attempts_sql,
+                            attempt_ids,
+                            attempt_numbers,
+                            attempt_started_ats,
+                            attempt_worker_ids,
+                            attempt_durations,
+                            attempt_messages,
+                            attempt_due_ats,
+                        )
                     if event_job_ids:
                         await conn.execute(
                             INSERT_EVENTS_DETAIL_BATCH_SQL.format(schema=schema),

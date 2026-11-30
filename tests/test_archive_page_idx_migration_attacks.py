@@ -198,14 +198,18 @@ async def test_fleet_path_apply_picks_up_only_the_new_migration(pg_dsn: str) -> 
 
 # ── the hypertable path ──────────────────────────────────────────────────
 
-_TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.30.1-pg18"
+_TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.32.1-pg18"
 
 
 @pytest.fixture(scope="module")
 def timescale_dsn() -> Any:
     """One timescaledb container per module; skips without Docker (the
     hypertable suite's own fixture shape)."""
-    from taskq.testing._shared_containers import skip_test_without_docker
+    from taskq.testing._shared_containers import (
+        creator_labels,
+        skip_test_without_docker,
+        with_ephemeral_data,
+    )
 
     skip_test_without_docker()
     import os
@@ -213,9 +217,11 @@ def timescale_dsn() -> Any:
     from testcontainers.community.postgres import PostgresContainer
 
     image = os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or _TIMESCALE_IMAGE_DEFAULT
-    with PostgresContainer(
-        image=image, username="taskq", password="taskq", dbname="taskq"
-    ).with_kwargs(labels={}) as container:
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=image, username="taskq", password="taskq", dbname="taskq"
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
 
 

@@ -32,6 +32,7 @@ from taskq.connections import WorkerConnections
 from taskq.settings import WorkerSettings
 from taskq.worker._bootstrap import _maybe_open_slot_pool
 from taskq.worker.deps import open_worker_deps
+from tests._pg_capability_stub import pg_capability_checkout
 
 
 def _make_settings(max_concurrency: int = 8) -> WorkerSettings:
@@ -74,6 +75,11 @@ class _FakePool:
         self.closed = False
         self.terminated = False
         self._events = events
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub).
+        return pg_capability_checkout()
 
     async def close(self) -> None:
         if self.closed or self.terminated:

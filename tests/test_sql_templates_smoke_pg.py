@@ -44,11 +44,11 @@ Scope, stated directly:
   validation message) are registered in ``_NOT_PG_SQL`` with a marker
   tripwire.
 * ``worker/leader.py``'s lease constants are module-level and walked like
-  everything else. The stranded-jobs detector's query in
-  ``worker/_leader_sweeps.py`` - the site the duplicated line shipped
-  in - is function-local, so it is extracted from the module's own AST
-  (the exact source text the loop renders, never a restated copy) and
-  prepared like every other statement.
+  everything else. ``worker/_leader_sweeps.py``'s stranded-jobs query is no
+  longer function-local: it lives in :mod:`taskq.insights`
+  (``_STRANDED_JOBS_SQL``, the statement doctor and the leader's detector
+  both run), outside the walk's roots, so it is registered here explicitly
+  and prepared through its own ``{schema}`` render.
 
 Deliberately out of scope: ``taskq.migrations`` (applied for real by the
 migration suites and the schema fixtures), function-local SQL other than
@@ -61,7 +61,6 @@ is a one-line change when that surface wants the same guard.
 
 from __future__ import annotations
 
-import ast
 import importlib
 import inspect
 import pkgutil
@@ -74,13 +73,15 @@ import asyncpg
 import pytest
 
 import taskq.backend
+import taskq.doctor.fetchers as doctor_fetchers  # pyright: ignore[reportPrivateUsage]  # Why: the doctor package's statements are module constants outside the walk's roots; the guard prepares the production text, never a copy.
+import taskq.insights
 import taskq.ratelimit
 import taskq.worker
-import taskq.worker._leader_sweeps as leader_sweeps_mod  # pyright: ignore[reportPrivateUsage]  # Why: the detector query is function-local in this module; the guard extracts the exact source statement (module docstring) rather than restating a copy that could drift.
 from taskq.backend._batch_sql import (  # pyright: ignore[reportPrivateUsage]  # Why: the batch statements' {open_member} probe is rendered by this module's own helper and bundle; the guard renders through them so its text is the production text, never a copy.
     BatchSql,
     render_batch_sql,
 )
+from taskq.backend._sql import strip_sql_comments
 from taskq.backend._sql_fragments import (  # pyright: ignore[reportPrivateUsage]  # Why: the sweep's {wf_park_core} probe is rendered by this module's own substitution pair; the guard renders through them so its text is the production text, never a copy.
     emit_park_marker_core,
 )
@@ -284,7 +285,7 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
             "taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",
             "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",
         ),
-        "-- WITH RECURSIVE: both variants' label-routed keys enumerations",
+        "WITH RECURSIVE params AS (",
         "the shared dispatch template still carries __TOKEN__ fragment holes; "
         "its three rendered variants are the statements production sends "
         "(plain strict-FIFO, round-robin, and the strict-FIFO cursor render)",
@@ -345,7 +346,7 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
             "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",
             "taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",
         ),
-        "-- THE DISPATCH FENCE (P3 rule 4's second leg, + the worker",
+        "metadata ? 'hold'",
         "a token template (the __WF_ALIAS__/__WF_TERMINAL__ holes are "
         "substituted by _wf_dispatch_fence per alias, never .format), never "
         "a standalone statement; its rendered text rides the two dispatch "
@@ -358,7 +359,7 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
             "taskq.backend._dispatch_sql:DISPATCH_CLAIMABLE_PROBE_SQL",
             "taskq.backend._dispatch_sql:DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL",
         ),
-        "-- THE DISPATCH FENCE, P3 leg only",
+        "metadata ? 'hold'",
         "the claimable probe's P3-only fence (the probe statement carries "
         "no worker identity, so the execution leg has nothing to read), a "
         "token template substituted by _wf_probe_fence per alias, never a "
@@ -371,10 +372,24 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
     ),
     "taskq.backend._sweeps:_SWEEP_1_BODY": (
         ("taskq.backend._sweeps:_SWEEP_1_SQL",),
-        "-- Leader-only reclaim sweep",
+        "WITH lease_arm AS MATERIALIZED (",
         "an intermediate carrying the {has_budget}/{reclaim_delay} and "
         "{worker_crashed_class} holes; _SWEEP_1_SQL is the rendered statement "
         "production sends",
+    ),
+    "taskq.backend._sweeps:_RECLAIM_ATTEMPTS_BATCH_SQL": (
+        (
+            "taskq.backend._sweeps:_SWEEP_1_ATTEMPTS_BATCH_SQL",
+            "taskq.worker.heartbeat:_ISOLATE_ATTEMPTS_BATCH_SQL",
+        ),
+        "FROM unnest($1::uuid[], $2::smallint[]",
+        "the crashed-reclaim attempt batch, shared by the two paths that "
+        "reclaim a running row from a dead or partitioned holder: an "
+        "intermediate carrying the {error_class} hole, bound once for the "
+        "sweep ('WorkerCrashed') and once for isolate_self "
+        "('HeartbeatLost') - those two renders are the statements production "
+        "sends, and the marker keeps both reading the same seven bound "
+        "arrays",
     ),
     "taskq.backend._sweeps:_SWEEP_RESULT_TTL_GUARD_SQL": (
         ("taskq.backend._sweeps:_SWEEP_RESULT_TTL_SQL",),
@@ -415,7 +430,7 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
     ),
     "taskq.backend._sweeps:_SWEEP_IDLE_KEYED_BUCKETS_BODY": (
         ("taskq.backend._sweeps:_SWEEP_IDLE_KEYED_BUCKETS_SQL",),
-        "-- The consumed-fixed-quota veto is this table's analogue of the",
+        "WITH expired AS MATERIALIZED (",
         "an intermediate carrying the quota-predicate holes; "
         "_SWEEP_IDLE_KEYED_BUCKETS_SQL is the rendered statement production sends",
     ),
@@ -586,6 +601,15 @@ _NOT_PG_SQL: Final[dict[str, tuple[str, str]]] = {
 # absent.
 _PLAN_ON_VANILLA_BY_DESIGN: Final[tuple[tuple[str, str], ...]] = (
     (
+        "LEFT JOIN timescaledb_information.chunks",
+        "taskq.doctor.fetchers:_HYPERTABLE_STATS_SQL - the hot-table statistics "
+        "aggregate over a hypertable's chunks; the catalog exists only on a server "
+        "with the extension, and the read is gated on the detected storage mode, so "
+        "its UndefinedTable on vanilla is the designed input (the read is skipped "
+        "there, and the fetcher's fail-open arm keeps the report rendered if the "
+        "catalog vanishes between detection and the read)",
+    ),
+    (
         "timescaledb_information.hypertables",
         "taskq.backend._retention_floor:_RETENTION_POLICY_FLOOR_PROBE_SQL - "
         "the retention-policy floor capability probe; its UndefinedTable on "
@@ -605,49 +629,23 @@ def _plan_carve_out_reason(sql: str) -> str | None:
     return None
 
 
-def _extract_stranded_detector_sql() -> str:
-    """The exact ``_stranded_sql`` literal ``_stranded_jobs_loop`` renders.
-
-    The detector's query is function-local, so the module walk cannot see
-    it - and it is the site the committed syntax error shipped in, so the
-    guard must see it. AST extraction takes the statement from the module's
-    own source, never a restated copy; a refactor that renames the local,
-    builds it dynamically, or splits it into more than one assignment fails
-    the exactly-one tripwire loudly instead of dropping the site's coverage.
-    """
-    tree = ast.parse(inspect.getsource(leader_sweeps_mod))
-    found: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            continue
-        if node.name != "_stranded_jobs_loop":
-            continue
-        for sub in ast.walk(node):
-            if not isinstance(sub, ast.Assign):
-                continue
-            if not any(isinstance(t, ast.Name) and t.id == "_stranded_sql" for t in sub.targets):
-                continue
-            try:
-                value: object = ast.literal_eval(sub.value)
-            except (ValueError, TypeError, SyntaxError) as exc:
-                raise AssertionError(
-                    "_stranded_sql in _stranded_jobs_loop is no longer a plain "
-                    "string literal; the extraction above must follow the new "
-                    "shape before the guard can vouch for the site"
-                ) from exc
-            if not isinstance(value, str):
-                raise AssertionError("_stranded_sql in _stranded_jobs_loop is no longer a string")
-            found.append(value)
-    if len(found) != 1:
-        raise AssertionError(
-            f"expected exactly one _stranded_sql assignment in "
-            f"_stranded_jobs_loop, found {len(found)} - the detector's query "
-            "site moved; re-point this extraction so the guard keeps watching it"
-        )
-    return found[0]
+#: The marker of a render only a PostgreSQL 19+ server can parse: the
+#: capability-gated ``ON CONFLICT ... DO SELECT`` get-or-create. It is not a
+#: carve-out — the parse demand is exactly as strong, on the server that has
+#: the syntax. Below 19 the server cannot parse the statement AT ALL, so the
+#: demand moves to the PG 19 capability lane (``tests/test_pg19_capabilities.py``
+#: executes both renders there), and this guard skips them only on an older
+#: server, by version rather than by allowance.
+_PG19_ONLY_SQL_MARKER: Final = "DO SELECT\n"
+_PG19_CAPABILITY_VERSION_NUM: Final = 190000
 
 
-_STRANDED_SOURCE: Final = "taskq.worker._leader_sweeps._stranded_jobs_loop:_stranded_sql"
+def _needs_pg19(sql: str) -> bool:
+    """Whether *sql* uses syntax that first appeared in PostgreSQL 19."""
+    return _PG19_ONLY_SQL_MARKER in sql
+
+
+_STRANDED_SOURCE: Final = "taskq.insights:_STRANDED_JOBS_SQL"
 
 
 def _build_inventory(schema: str) -> dict[str, list[str]]:
@@ -683,7 +681,27 @@ def _build_inventory(schema: str) -> dict[str, list[str]]:
         if isinstance(value, str):
             add(f"taskq.backend._sql_templates:SqlTemplates.{field.name}", value)
 
-    add(_STRANDED_SOURCE, _extract_stranded_detector_sql().format(schema=schema))
+    add(_STRANDED_SOURCE, taskq.insights._STRANDED_JOBS_SQL.format(schema=schema))  # pyright: ignore[reportPrivateUsage]  # Why: the shared stranded-jobs statement is the production text both doctor and the leader's detector run; importing it keeps the guard on the real statement instead of a restated copy.
+    # The doctor package's own statements: none carries a ``{schema}``
+    # placeholder (they bind the schema as a parameter), and the package is
+    # outside the walk's roots, so they are registered here explicitly — the
+    # same guard, one level of pointer away.
+    for name, body in (
+        ("taskq.doctor.fetchers:_ENGINE_SETTINGS_SQL", doctor_fetchers._ENGINE_SETTINGS_SQL),  # pyright: ignore[reportPrivateUsage]  # Why: the production text the doctor runs, never a restated copy.
+        (
+            "taskq.doctor.fetchers:_HOT_TABLE_STATS_SQL",
+            doctor_fetchers._HOT_TABLE_STATS_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the production text the doctor runs, never a restated copy.
+        ),
+        (
+            "taskq.doctor.fetchers:_HYPERTABLE_STATS_SQL",
+            doctor_fetchers._HYPERTABLE_STATS_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the production text the doctor runs, never a restated copy.
+        ),
+        (
+            "taskq.doctor.fetchers:_MVCC_HORIZON_SQL",
+            doctor_fetchers._MVCC_HORIZON_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the production text the doctor runs, never a restated copy.
+        ),
+    ):
+        add(name, body)
     return inventory
 
 
@@ -711,8 +729,18 @@ async def test_every_shipped_statement_parses_and_plans_against_a_live_schema(
     inventory = _build_inventory(module_pg_schema.schema_name)
     conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     failures: list[str] = []
+    skipped_for_version: list[str] = []
     try:
+        server_version_num = await conn.fetchval(
+            "SELECT current_setting('server_version_num')::int"
+        )
         for sql, sources in sorted(inventory.items()):
+            if _needs_pg19(sql) and server_version_num < _PG19_CAPABILITY_VERSION_NUM:
+                # A PG 18 server cannot parse PG 19 syntax at all; the demand
+                # moves to the PG 19 capability lane, which executes both
+                # renders against a real 19 server.
+                skipped_for_version.extend(sources)
+                continue
             carve_out = _plan_carve_out_reason(sql)
             try:
                 await conn.prepare(sql)
@@ -739,6 +767,14 @@ async def test_every_shipped_statement_parses_and_plans_against_a_live_schema(
         "live, fully migrated schema - the defect class mocked-connection "
         "coverage cannot see:\n" + "\n".join(failures)
     )
+    if server_version_num < _PG19_CAPABILITY_VERSION_NUM:
+        # The skip cannot grow silently: an older server skips exactly the
+        # statements that exist for PostgreSQL 19, and a new one fails here
+        # until this registry is reviewed.
+        assert set(skipped_for_version) == {
+            "taskq.backend._sql_templates:SqlTemplates.enqueue_do_select",
+            "taskq.backend._sql_templates:SqlTemplates.enqueue_batch_do_select",
+        }, skipped_for_version
 
 
 def test_the_guard_has_no_silent_gaps() -> None:
@@ -783,7 +819,12 @@ def test_the_guard_has_no_silent_gaps() -> None:
 
     broken_cover: list[str] = []
     for name, (products, marker, _reason) in _COVERED_BY.items():
-        needle = discovered[name] if marker is None else marker
+        # A marker is a stable code fragment inside both the template and its
+        # rendered products (comments are stripped at render time, so a comment
+        # marker would read as a broken registration). No marker means the
+        # whole fragment body must appear, compared after the same strip the
+        # render applies.
+        needle = strip_sql_comments(discovered[name]) if marker is None else marker
         for product in products:
             product_body = discovered.get(product) or rendered_by_name.get(product)
             if product_body is None:

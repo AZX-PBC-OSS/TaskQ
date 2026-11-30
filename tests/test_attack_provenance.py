@@ -112,12 +112,12 @@ class _ParkedIsolateConn:
     of hoping sleep head starts sample the winning order (a scheduling
     lottery: green on a fast runner, red on a loaded one).
 
-    isolate_self's per-row sequence on this one connection is a plain
-    ``fetch`` (the running-rows SELECT, no locks taken), then the guarded
-    UPDATE arbiter riding ``fetchrow`` (its RETURNING row is the
+    isolate_self's sequence on this one connection is a plain ``fetch``
+    (the running-rows SELECT, no locks taken), then the batched guarded UPDATE
+    arbiter riding a second ``fetch`` (its RETURNING rows are the
     standing-claim fence's source of truth), then ``execute`` calls (the
-    attempt INSERT, the batched event INSERT). The park point picks which
-    racing side the iteration is forced to let win:
+    batched attempt INSERT and batched event INSERT). The park point picks
+    which racing side the iteration is forced to let win:
 
     - ``park_after="select"``: parked between the SELECT and the guarded
       UPDATE -- the exact window the opposing writer wins from (isolate
@@ -141,7 +141,6 @@ class _ParkedIsolateConn:
         self._parked = parked
         self._release = release
         self._fetches = 0
-        self._arbiter_rows = 0
 
     def transaction(self, **kwargs: object) -> Any:
         return self._conn.transaction(**kwargs)
@@ -152,20 +151,19 @@ class _ParkedIsolateConn:
         if self._park_after == "select" and self._fetches == 1:
             self._parked.set()
             await asyncio.wait_for(self._release.wait(), timeout=_WAIT)
+        # The guarded UPDATE is the batch transition and the second fetch.
+        # Park after its RETURNING rows arrive, while its transaction still
+        # holds every row lock it won.
+        if self._park_after == "arbiter" and "SET status = CASE" in sql:
+            self._parked.set()
+            await asyncio.wait_for(self._release.wait(), timeout=_WAIT)
         return rows
 
-    async def fetchrow(self, sql: str, *args: object) -> asyncpg.Record | None:
-        row = await self._conn.fetchrow(sql, *args)
-        # The arbiter marker is the guarded UPDATE's own SQL shape (the
-        # house marker 2cfc11e1 introduced with the fence): this
-        # statement is the per-row transition, and the only fetchrow in
-        # the flow.
-        if "SET status = CASE" in sql:
-            self._arbiter_rows += 1
-            if self._park_after == "arbiter" and self._arbiter_rows == 1:
-                self._parked.set()
-                await asyncio.wait_for(self._release.wait(), timeout=_WAIT)
-        return row
+    def get_server_version(self) -> Any:
+        return self._conn.get_server_version()
+
+    async def fetchval(self, sql: str, *args: object) -> Any:
+        return await self._conn.fetchval(sql, *args)
 
     async def execute(self, sql: str, *args: object) -> str:
         return await self._conn.execute(sql, *args)

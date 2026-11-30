@@ -48,6 +48,8 @@ from taskq.web.admin import create_router, setup_admin_state
 from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, map_source, step
 from taskq.workflows.api import GateDecl
 
+from . import bounded, revision_memo
+
 pytestmark = pytest.mark.integration
 
 MODULE_NAME = "p4_admin_demo_flows"
@@ -352,10 +354,11 @@ async def _stream_frames(
     pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=2)
     try:
         gen = _stream_generator(
-            pool,
+            bounded(pool),
             module_pg_schema.schema_name,
             uuid.UUID(run_id),
             int(last_event_id) if last_event_id is not None else 0,
+            memo=revision_memo(),
         )
         frames: list[dict[str, Any]] = []
         for _ in range(count):

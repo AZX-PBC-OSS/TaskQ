@@ -48,7 +48,7 @@ Invariants preserved verbatim from the three-statement form:
   present worker row records the id, an already-deleted one records
   NULL, mirroring the column's ON DELETE SET NULL, never an FK
   violation (the constraint-violation tear-down risk documented on
-  ``_sql.py``'s INSERT_ATTEMPT_SQL).
+  ``_sql.py``'s job_attempts holder-CTE comment).
 * Every timestamp is database-written (``clock_timestamp()``; the
   retry/snooze arms' ``now_ts``); ``duration_ms`` is computed in the
   statement from the same started/finished pair Python would otherwise

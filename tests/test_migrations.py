@@ -371,8 +371,7 @@ async def test_archive_indexes_exist(pg_conn: asyncpg.Connection, settings: Task
         WHERE schemaname = $1
             AND indexname IN (
                 'jobs_archive_expire_at_idx',
-                'jobs_archive_finished_at_idx',
-                'job_attempts_archive_job_id_idx'
+                'jobs_archive_finished_at_idx'
             )
         """,
         settings.schema_name,
@@ -381,8 +380,19 @@ async def test_archive_indexes_exist(pg_conn: asyncpg.Connection, settings: Task
     assert {
         "jobs_archive_expire_at_idx",
         "jobs_archive_finished_at_idx",
-        "job_attempts_archive_job_id_idx",
     } <= found
+
+    # 01.00.44_11 drops the per-job key: (job_id) is a strict prefix of the
+    # primary key, so the per-job archive read is served by the PK and the
+    # index only paid a second entry per archived attempt row.
+    redundant = await pg_conn.fetchval(
+        """
+        SELECT indexname FROM pg_indexes
+        WHERE schemaname = $1 AND indexname = 'job_attempts_archive_job_id_idx'
+        """,
+        settings.schema_name,
+    )
+    assert redundant is None
 
 
 async def test_archive_table_comments_exist(

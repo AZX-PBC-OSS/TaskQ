@@ -87,6 +87,7 @@ async def run(
     deps_teardown: Callable[[object], object] | None = None,
     priority: int | None = None,
     cancel_state: CancelCarrier | None = None,
+    prefer_sql: bool | None = None,
 ) -> WorkflowRunResult:
     """Create the run (the typed claim — *key* is the
     run key, the G2 arbiter's rememberer), drive it to ``until``
@@ -133,6 +134,11 @@ async def run(
     :mod:`taskq.workflows.api._ctx_cancel`): pass a ``CancelState`` to
     signal the bodies this call drives, or leave it ``None`` and every
     context carries a fresh unset event at ``CancelOrigin.NONE``.
+
+    *prefer_sql* declares whether *pool* reaches a transaction-mode pooler.
+    ``None`` (default) keeps the PG 18 floor render safe behind a pooler;
+    pass ``prefer_sql=False`` on a known direct PG 19 pool to use
+    ``ON CONFLICT DO SELECT``. See :class:`taskq.workflows._sql.WorkflowSql`.
     """
     from taskq.constants import check_priority_domain
 
@@ -151,6 +157,7 @@ async def run(
         deps_factory=deps_factory,
         deps_teardown=deps_teardown,
         cancel_state=cancel_state,
+        prefer_sql=True if prefer_sql is None else prefer_sql,
     )
     # a root (``new_root=True``, the producer-link pattern — linked, never
     # parented, to the ambient trace), created at the flow's first claim — the

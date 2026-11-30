@@ -75,7 +75,11 @@ import pytest
 import pytest_asyncio
 
 from taskq._ids import new_uuid
-from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+from taskq.testing._shared_containers import (
+    creator_labels,
+    persistent_test_volume,
+    skip_test_without_docker,
+)
 from tests.conftest import free_host_port
 
 from ._assertions import (
@@ -255,7 +259,9 @@ def chaos_pg(e2e_network: Network) -> Iterator[ChaosPg]:
     )  # Ownership labels: sweepable under disabled Ryuk (see e2e_network's sweep).
     container.with_network(e2e_network).with_network_aliases(alias)
     container.with_bind_ports(5432, free_host_port())
-    with container:
+    # A labelled named volume rather than tmpfs: the test stops and starts this
+    # container mid-run and asserts the migrated schema and job rows survived.
+    with persistent_test_volume(container, purpose="pg-restart"), container:
         host_dsn = container.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
         yield ChaosPg(
             container=container,

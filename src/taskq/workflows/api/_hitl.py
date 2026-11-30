@@ -463,12 +463,19 @@ RETURNING id
 """
 
 _EXPIRY_SWEEP_SQL = """\
-WITH expired AS (
+WITH expired AS MATERIALIZED (
     SELECT id, workflow_id, node_key, signal_name, hold_epoch, call_id, expires_at
     FROM {schema}.wf_signals
     WHERE status = 'held'
       AND expires_at IS NOT NULL
-      AND expires_at <= clock_timestamp()
+      -- STABLE selection bound: statement_timestamp() is one instant for
+      -- the whole statement, so the deadline is a constant the planner can
+      -- use as a scan bound (a VOLATILE clock_timestamp() has to be
+      -- re-checked per row instead - the timer arm's statement, whose
+      -- partial-index scan is pinned in tests/test_index_audit.py, measures
+      -- the difference). The write stamps below keep clock_timestamp(): the
+      -- recorded instant is each row's own resolution time.
+      AND expires_at <= statement_timestamp()
       -- THE TIMER'S EXCLUSION (the inverted face): a timer
       -- hold's deadline pass is THE WAKE, never the fail-close; the
       -- expiry arm (the 'abandoned' state, the Expired member) is the
@@ -1225,14 +1232,21 @@ async def sweep_expired_signals(pool: asyncpg.Pool, *, schema: str, batch_size: 
 # clock_timestamp() for the whole pass — the resolved_at column and the payload
 # stamp are the same instant, the record cannot disagree with itself).
 _TIMER_FIRE_SQL = """\
-WITH fired_ts AS (SELECT clock_timestamp() AS ts),
-due AS (
+-- fired_ts is MATERIALIZED so the pass's write stamps are ONE instant: a
+-- single-reference CTE would be inlined and clock_timestamp() re-evaluated
+-- per row, letting a row's resolved_at disagree with its own payload.
+WITH fired_ts AS MATERIALIZED (SELECT clock_timestamp() AS ts),
+-- due is MATERIALIZED so the LIMIT is applied BEFORE the volatile write
+-- stamps and the selection bound is the STABLE statement_timestamp() (an
+-- index cond on wf_signals_timer_due_idx, where a VOLATILE bound could not
+-- be one).
+due AS MATERIALIZED (
     SELECT s.id, s.workflow_id, s.node_key, s.signal_name, s.expires_at
-    FROM {schema}.wf_signals s, fired_ts
+    FROM {schema}.wf_signals s
     WHERE s.status = 'held'
       AND starts_with(s.signal_name, '__timer__')
       AND s.expires_at IS NOT NULL
-      AND s.expires_at <= fired_ts.ts
+      AND s.expires_at <= statement_timestamp()
     ORDER BY s.expires_at, s.id
     LIMIT $1
     FOR UPDATE SKIP LOCKED
@@ -1369,28 +1383,44 @@ CHILD_JOIN_SIGNAL_PREFIX = "__child__:"
 CHILD_TERMINAL_CHANNEL = "taskq_wf_child_terminal"
 
 _CHILD_WAKE_DELIVER_SQL = """
-WITH due AS (
+-- THE TERMINAL FILTER BEFORE THE LIMIT (the head-of-line fix): the batch
+-- window admits only held joins whose child is ALREADY terminal (or whose
+-- child root is gone), so a backlog of still-running children can never fill
+-- the LIMIT and starve a completed child behind them. The window is
+-- MATERIALIZED with a deterministic ORDER BY id, so the LIMIT picks the same
+-- rows every pass and the eligible set shrinks monotonically as it is
+-- consumed; `FOR UPDATE OF s` keeps the lock on the hold rows only (the
+-- jobs side of the outer join is the nullable one).
+WITH due AS MATERIALIZED (
     SELECT s.id, s.workflow_id, s.node_key, s.signal_name,
-           substring(s.signal_name FROM $2::int)::uuid AS child_id
-    FROM {schema}.wf_signals s
-    WHERE s.status = 'held' AND s.signal_name LIKE '__child__:%'
-    LIMIT $1
-), verdicts AS (
-    SELECT d.id, d.workflow_id, d.node_key, d.signal_name, d.child_id,
+           substring(s.signal_name FROM $2::int)::uuid AS child_id,
            j.status AS child_status
-    FROM due d
-    LEFT JOIN {schema}.jobs j ON j.id = d.child_id AND j.step_key = '__flow__'
-    WHERE j.id IS NULL OR j.status IN
-        ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned')
+    FROM {schema}.wf_signals s
+    LEFT JOIN {schema}.jobs j
+      ON j.id = substring(s.signal_name FROM $2::int)::uuid
+     AND j.step_key = '__flow__'
+    WHERE s.status = 'held'
+      AND s.signal_name LIKE '__child__:%'
+      AND (j.id IS NULL OR j.status IN
+           ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned'))
+    ORDER BY s.id
+    LIMIT $1
+    FOR UPDATE OF s SKIP LOCKED
 )
 UPDATE {schema}.wf_signals s
 SET status = 'delivered',
     resolved_at = clock_timestamp(),
-    payload = jsonb_build_object('child_flow_id', v.child_id::text,
-                                 'child_status', coalesce(v.child_status::text, 'missing'))
-FROM verdicts v
-WHERE s.id = v.id
-RETURNING s.id, s.workflow_id, s.node_key, s.signal_name, v.child_id, v.child_status
+    payload = jsonb_build_object('child_flow_id', d.child_id::text,
+                                 'child_status', coalesce(d.child_status::text, 'missing'))
+FROM due d
+WHERE s.id = d.id
+  -- THE DELIVER CAS (the concurrent-cancel fix): only a still-held hold may
+  -- be delivered. The window above read the row's snapshot version; this
+  -- predicate is re-checked by EPQ against the row version the write actually
+  -- locks, so a cancel that commits while this statement waits is never
+  -- overwritten by a delivery.
+  AND s.status = 'held'
+RETURNING s.id, s.workflow_id, s.node_key, s.signal_name, d.child_id, d.child_status
 """
 
 
@@ -1403,10 +1433,14 @@ async def sweep_child_joins(pool: asyncpg.Pool, wsql: WorkflowSql, *, batch_size
     child's row and returns the typed member (the union's arms —
     ``workflows/_childflow.py``).
 
-    The arm is idempotent (the CAS's ``status='held'`` predicate) and
-    bounded (LIMIT); a lost resume (the crash between the CAS and the
-    resume statement) is the hold-stamp reconcile arm's own belt — the
-    delivered hold's stamp is cleared and the row re-claims."""
+    The arm is idempotent (the delivery's ``status='held'`` CAS) and
+    bounded (LIMIT); the terminal filter rides INSIDE the window, so a
+    still-running child can neither consume the batch nor starve a completed
+    child behind it, and a concurrent cancel is never overwritten by a
+    delivery (the outer CAS re-checks the held status under the row lock).
+    A lost resume (the crash between the CAS and the resume statement) is the
+    hold-stamp reconcile arm's own belt — the delivered hold's stamp is
+    cleared and the row re-claims."""
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             _render(_CHILD_WAKE_DELIVER_SQL, wsql.schema),

@@ -3,8 +3,8 @@
 Every function here is pure analysis — fetched rows in, report lines out.
 Nothing in this module touches Typer, a connection, or any CLI state: the
 asyncpg fetchers and the ``typer.echo`` rendering live in ``taskq.cli``
-(the ``flows`` sub-app), which is this module's only importer. This is
-``_doctor.py``'s seam, mirrored.
+(the ``flows`` sub-app), which is this module's only importer. This is the
+seam :mod:`taskq.doctor` draws for ``taskq doctor``, mirrored.
 
 The run status reported here is the §17.5
 derivation (:func:`taskq.workflows._status.derive_workflow_status`) — the
@@ -16,7 +16,7 @@ surfaces (backend, SSE, CLI — no mapping drift, PROPOSAL §13.4).
 future ``taskq explain <job_id>`` calls for the per-node why-stuck arm —
 ``flows status`` CALLS it; it is never re-implemented per surface.
 
-* every number names its evidence source (``_doctor.py``'s report style);
+* every number names its evidence source (``taskq.doctor``'s report style);
 * every stuck finding names its REMEDY (the command that answers it);
 * an empty snapshot prints the honest degraded line — never a blank
   section that reads as a healthy zero (#673's empty-snapshot rule).
@@ -24,6 +24,7 @@ future ``taskq explain <job_id>`` calls for the per-node why-stuck arm —
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -115,30 +116,21 @@ def derive_flow_status(nodes: Sequence[FlowNodeRow]) -> WorkflowStatus:
     return derive_workflow_status(tuple(n.view() for n in nodes))
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;]*[a-zA-Z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+
+
 def _bounded_line(text: object, limit: int = 120) -> str:
-    """
-    anything the RENDER surfaces print from a DB-sourced string is
-    whitespace-COLLAPSED (embedded newlines cannot forge a remedy line —
-    an attacker-shaped error_message or hold reason writing its own
-    'remedy: …' line is the rejected forgery) and BOUNDED (the length
-    cap the event-detail line already carries). The escape sequences
-    die in the collapse: an ANSI escape's carriage moves and line feeds
-    are whitespace like any other."""
+    """Strip ANSI CSI/OSC escapes and control characters, collapse whitespace, and cap length."""
     if text is None:
         return ""
-    import re as _re
+    from tors import strip_controls
 
-    # the ansi escapes first (an esc sequence is not whitespace — the
-    # collapse alone would carry the coloring/erasing bytes to the tty);
-    # then the control-character strip; then the whitespace collapse.
-    text = _re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", str(text))
-    text = "".join(ch for ch in text if ch == "\t" or ord(ch) >= 32)
-    text = " ".join(text.split())
-    if len(text) <= limit:
-        return text
-    remaining = len(text) - limit
+    cleaned = " ".join(strip_controls(_ANSI_ESCAPE_RE.sub("", str(text))).split())
+    if len(cleaned) <= limit:
+        return cleaned
+    remaining = len(cleaned) - limit
     suffix = f"... (+{remaining} characters)"
-    return text[: limit - len(suffix)] + suffix
+    return cleaned[: limit - len(suffix)] + suffix
 
 
 def stuck_lines(node: FlowNodeRow, run_id: str) -> list[str]:

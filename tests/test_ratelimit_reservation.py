@@ -213,7 +213,7 @@ async def test_sync_slots_insertion() -> None:
     clock = FakeClock(_START)
     table = _InMemorySlotTable(clock)
 
-    result = table.sync_slots("gpu", 4)
+    result = table.sync_slots("gpu", 4, keyed=False)
 
     assert len(result.inserted) == 4
     assert result.deleted == []
@@ -227,13 +227,31 @@ async def test_sync_slots_insertion() -> None:
     assert table.get_slot_count("gpu") == 4
 
 
+async def test_sync_slots_recreates_keyed_rows_as_fleet_reclaimable() -> None:
+    """The in-memory twin preserves a keyed reservation's lifecycle mark
+    when reconciliation recreates rows the fleet reclaimed."""
+    clock = FakeClock(_START)
+    table = _InMemorySlotTable(clock)
+    table.ensure_slots("gpu", 3, keyed=True)
+    reclaimed = table.sync_slots("gpu", 0, keyed=True)
+    assert len(reclaimed.deleted) == 3, "the fleet-reclaim fixture must empty the bucket"
+
+    recreated = table.sync_slots("gpu", 3, keyed=True)
+
+    assert len(recreated.inserted) == 3
+    assert [
+        table.get_slot("gpu", index).keyed  # type: ignore[union-attr]  # Why: every row was just recreated.
+        for index in range(3)
+    ] == [True, True, True]
+
+
 async def test_sync_slots_deletion() -> None:
     """sync_slots: deletion - 2 registered, 4 in table → 2 excess free deleted."""
     clock = FakeClock(_START)
     table = _InMemorySlotTable(clock)
     table.ensure_slots("gpu", 4)
 
-    result = table.sync_slots("gpu", 2)
+    result = table.sync_slots("gpu", 2, keyed=False)
 
     assert result.inserted == []
     assert len(result.deleted) == 2
@@ -253,7 +271,7 @@ async def test_sync_slots_skips_held() -> None:
     table.acquire("gpu", new_uuid(), held_worker, _LEASE)
     table.acquire("gpu", new_uuid(), held_worker, _LEASE)
 
-    result = table.sync_slots("gpu", 2)
+    result = table.sync_slots("gpu", 2, keyed=False)
 
     assert result.inserted == []
     deleted_indices = [i for _, i in result.deleted]
@@ -281,7 +299,7 @@ async def test_sync_slots_all_excess_live_held_shrink_deletes_nothing() -> None:
     for _ in range(4):
         table.acquire("gpu", new_uuid(), worker, _LEASE)
 
-    result = table.sync_slots("gpu", 2)
+    result = table.sync_slots("gpu", 2, keyed=False)
 
     assert result.inserted == []
     assert result.deleted == []
@@ -310,7 +328,7 @@ async def test_sync_slots_deletes_expired_lease_excess_slots() -> None:
     # Worker dies without releasing: every lease expires.
     clock.advance(_LEASE + timedelta(seconds=1))
 
-    result = table.sync_slots("gpu", 2)
+    result = table.sync_slots("gpu", 2, keyed=False)
 
     assert result.inserted == []
     assert result.skipped_held == []
@@ -336,7 +354,7 @@ async def test_sync_slots_skips_live_held_but_deletes_expired() -> None:
     # Only slot 2's (short) lease expires; slots 0/1/3 remain genuinely held.
     clock.advance(_LEASE + timedelta(seconds=1))
 
-    result = table.sync_slots("gpu", 2)
+    result = table.sync_slots("gpu", 2, keyed=False)
 
     assert [i for _, i in result.deleted] == [2]
     assert [i for _, i in result.skipped_held] == [3]
@@ -623,9 +641,9 @@ class _HungAcquireContext:
 
 
 async def test_sync_slots_timeout_bounds_a_wedged_store() -> None:
-    """sync_slots' pass costs one connection acquire plus a transaction of
-    statements PER reservation; against a store whose acquire never
-    returns, the caller-supplied timeout must raise TimeoutError instead
+    """sync_slots' pass costs one connection checkout and one statement
+    PER reservation; against a store whose acquire never returns, the
+    caller-supplied timeout must raise TimeoutError instead
     of parking the caller (the reservations page awaits it per render)."""
     clock = FakeClock(_START)
     reservation = _reservation(name="gpu", slots=4, clock=clock)

@@ -37,7 +37,6 @@ contract against real Postgres (row locks are server state).
 """
 
 import asyncio
-import inspect
 import time
 from collections.abc import Callable
 from datetime import timedelta
@@ -47,7 +46,11 @@ import pytest
 import structlog.testing
 
 from taskq._ids import new_base62
-from taskq.connections import lock_budget_command_timeout_secs
+from taskq.connections import (
+    ADMISSION_LOCK_BUDGET_FIELDS,
+    lock_budget_command_timeout_secs,
+    lock_budget_pairs,
+)
 from taskq.ratelimit import SlidingWindow, TokenBucket
 from taskq.ratelimit._lock_budget import (
     resolve_sliding_window_lock_timeout_ms,
@@ -60,10 +63,7 @@ from taskq.ratelimit._sliding_window_pg import (
 from taskq.ratelimit.token_bucket import DEFAULT_TOKEN_BUCKET_LOCK_TIMEOUT_MS
 from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import ModulePgSchema
-from taskq.worker.deps import (
-    _admission_lock_budget_pairs,  # pyright: ignore[reportPrivateUsage]  # Why: the pair-list seam is the exact input open_worker_deps derives the dispatcher pool's bound from - pinning it pins the reconciliation's wiring, not a reimplementation of it.
-    open_worker_deps,
-)
+from taskq.worker.deps import open_worker_deps
 
 
 def _fake_settings() -> WorkerSettings:
@@ -981,8 +981,7 @@ class TestAdmissionLockBudgetReDerivesTheDispatcherPoolBound:
     dispatcher pool's bound through
     ``taskq.connections.lock_budget_command_timeout_secs`` from the
     ``(configured, shipped-default)`` pairs that
-    ``_admission_lock_budget_pairs`` reads off the two admission budget
-    fields, with ``settings.dispatcher_command_timeout`` as the floor -
+    ``lock_budget_pairs`` reads off the two admission budget fields, with ``settings.dispatcher_command_timeout`` as the floor -
     the same machinery the client pool applies to the enqueue budgets
     (``taskq.client._taskq._ENQUEUE_LOCK_BUDGET_FIELDS``). At the shipped
     defaults the derived bound IS the configured value, so a deployment
@@ -1007,7 +1006,7 @@ class TestAdmissionLockBudgetReDerivesTheDispatcherPoolBound:
         configured and default value, and the derivation returns the
         configured floor untouched."""
         settings = _operator_settings()
-        pairs = _admission_lock_budget_pairs(settings)
+        pairs = lock_budget_pairs(settings, ADMISSION_LOCK_BUDGET_FIELDS)
         assert pairs == [
             (DEFAULT_TOKEN_BUCKET_LOCK_TIMEOUT_MS, DEFAULT_TOKEN_BUCKET_LOCK_TIMEOUT_MS),
             (DEFAULT_SLIDING_WINDOW_LOCK_TIMEOUT_MS, DEFAULT_SLIDING_WINDOW_LOCK_TIMEOUT_MS),
@@ -1047,7 +1046,7 @@ class TestAdmissionLockBudgetReDerivesTheDispatcherPoolBound:
         of passing by coincidence."""
         settings = _operator_settings(**{field: f"{widened_ms:g}"})
         derived = lock_budget_command_timeout_secs(
-            _admission_lock_budget_pairs(settings),
+            lock_budget_pairs(settings, ADMISSION_LOCK_BUDGET_FIELDS),
             floor_secs=settings.dispatcher_command_timeout,
         )
         expected_secs = widened_ms / 1000.0 / 0.8
@@ -1074,7 +1073,7 @@ class TestAdmissionLockBudgetReDerivesTheDispatcherPoolBound:
             sliding_window_lock_timeout_ms="12000",
         )
         derived = lock_budget_command_timeout_secs(
-            _admission_lock_budget_pairs(settings),
+            lock_budget_pairs(settings, ADMISSION_LOCK_BUDGET_FIELDS),
             floor_secs=settings.dispatcher_command_timeout,
         )
         assert derived == 12000.0 / 1000.0 / 0.8 == 15.0
@@ -1093,7 +1092,7 @@ class TestAdmissionLockBudgetReDerivesTheDispatcherPoolBound:
                 sliding_window_lock_timeout_ms=value,
             )
             derived = lock_budget_command_timeout_secs(
-                _admission_lock_budget_pairs(settings),
+                lock_budget_pairs(settings, ADMISSION_LOCK_BUDGET_FIELDS),
                 floor_secs=settings.dispatcher_command_timeout,
             )
             assert derived == settings.dispatcher_command_timeout, (
@@ -1101,26 +1100,28 @@ class TestAdmissionLockBudgetReDerivesTheDispatcherPoolBound:
                 f"configured floor; got {derived:g}s"
             )
 
-    def test_open_worker_deps_applies_the_derived_bound_to_the_dispatcher_pool(
+    @pytest.mark.integration
+    async def test_open_worker_deps_applies_the_derived_bound_to_the_dispatcher_pool(
         self,
+        module_pg_schema: ModulePgSchema,
     ) -> None:
-        """The derivation is wired, not dead code: ``open_worker_deps``
-        feeds the derived value into the dispatcher pool factory's
-        ``command_timeout``. A refactor that stopped applying it (the
-        original defect's shape - machinery present, admission fields
-        never wired in) fails here even though the derivation's own unit
-        tests still pass."""
-        src = inspect.getsource(open_worker_deps)
-        assert "lock_budget_command_timeout_secs(" in src, (
-            "open_worker_deps no longer derives any pool bound from the lock budgets"
-        )
-        assert "_admission_lock_budget_pairs(settings)" in src, (
-            "open_worker_deps no longer derives the dispatcher pool bound "
-            "from the admission lock budgets - a widened "
-            "token_bucket_lock_timeout_ms / sliding_window_lock_timeout_ms "
-            "is silently truncated by the pool's own command_timeout again"
-        )
-        assert "command_timeout=dispatcher_pool_command_timeout" in src, (
-            "the dispatcher pool factory no longer receives the derived "
-            "bound as its command_timeout"
-        )
+        """The real pools receive both widened budgets, not just the pure derivation.
+
+        Two constructions keep either budget from masking the other: an 8 s
+        admission budget requires a 10 s client bound, and a 12 s batch
+        statement budget requires 15 s. The assertion reads the kwargs the
+        driver actually used to build each dispatcher pool.
+        """
+        common = {
+            "pg_dsn": module_pg_schema.pg_dsn,
+            "schema_name": module_pg_schema.schema_name,
+        }
+        async with open_worker_deps(
+            _operator_settings(**common, token_bucket_lock_timeout_ms="8000")
+        ) as deps:
+            assert deps.dispatcher_pool._connect_kwargs["command_timeout"] == 10.0  # type: ignore[attr-defined]  # Why: asyncpg exposes no public command_timeout read-back; this is the constructor state the driver used.
+
+        async with open_worker_deps(
+            _operator_settings(**common, event_writer_statement_timeout_ms="12000")
+        ) as deps:
+            assert deps.dispatcher_pool._connect_kwargs["command_timeout"] == 15.0  # type: ignore[attr-defined]  # Why: same driver constructor read-back.

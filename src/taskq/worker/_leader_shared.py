@@ -8,6 +8,7 @@ here for the sweep loops' shared helpers and SQL. This module must not import
 from either of them.
 """
 
+import asyncio
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -26,7 +27,6 @@ from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend._sweeps import (
     SweepBatchSizer,
     _run_bounded_batch,  # pyright: ignore[reportPrivateUsage]  # Why: the prune family runs its batches through the same bounded-batch machinery as the backend sweeps (the transaction, the SET LOCAL batch-timeout, the failure arms); importing the runner (rather than restating its epilogue) is what keeps the two from drifting.
-    _validate_positive,  # pyright: ignore[reportPrivateUsage]  # Why: the single typed boundary for sweep bounds; a second validator here would drift from the backend's.
 )
 from taskq.backend.clock import Clock
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
@@ -37,6 +37,7 @@ from taskq.constants import (
     DEFAULT_PRUNE_RETENTION,
     DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     require_schema,
+    validate_positive,
 )
 from taskq.obs import (
     get_logger,
@@ -121,6 +122,12 @@ class SweepContext:
     # registry each tick, leader or not); None for ad-hoc SweepContext
     # constructions outside worker bootstrap → module-singleton fallback.
     rate_limit_registry: RateLimitRegistry | None = None
+    # Process-local mutex shared with ``MaintenanceLeader._wf_emit_capacity_drain_once``
+    # so the periodic ``wf_emit_intent_drain`` fallback never runs concurrently
+    # with the event/backfill drain arm on the same leader (avoiding duplicate
+    # pending-intent scans, ``wf_emit_intent_rotation`` races, and lock-stealing
+    # between multi-chunk transactions).
+    wf_emit_drain_lock: asyncio.Lock | None = None
 
 
 _HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
@@ -480,9 +487,12 @@ _WORKFLOW_LIVENESS_GUARD_SQL = (
     # insert nothing.
     #
     # The held set is computed once by the ``held`` CTE (see
-    # ``_workflow_root_hold_cte``) and excluded here. ``held.id`` is a
-    # primary key, so ``NOT IN`` has no NULL trap.
-    '   AND "{schema}".jobs.id NOT IN (SELECT id FROM held)'
+    # ``_workflow_root_hold_cte``) and excluded here. ``NOT EXISTS`` rather
+    # than ``NOT IN``: the planner builds an anti-join directly, and
+    # ``NOT IN`` carries the NULL trap - one NULL id in the held set would
+    # make it exclude every candidate instead of none.
+    "   AND NOT EXISTS ("
+    '       SELECT 1 FROM held h WHERE h.id = "{schema}".jobs.id)'
 )
 
 
@@ -775,7 +785,7 @@ _ARCHIVE_CTE_CORE_SQL = (
 # archiving it beneath live work.
 _ARCHIVE_CTE_SQL = _ARCHIVE_CTE_CORE_SQL.replace(
     "  FOR UPDATE SKIP LOCKED",
-    "  AND j.id NOT IN (SELECT id FROM held)\n  FOR UPDATE SKIP LOCKED",
+    "  AND NOT EXISTS (SELECT 1 FROM held h WHERE h.id = j.id)\n  FOR UPDATE SKIP LOCKED",
     1,
 ).replace(
     "WITH locked AS MATERIALIZED (",
@@ -902,12 +912,12 @@ async def _run_prune_batch(
     """Run one prune-family batch statement under the shared batch machinery.
 
     The batch runs inside one short transaction with a server-side
-    ``statement_timeout`` bound via ``SET LOCAL`` semantics (captured and
-    restored on the success path; the savepoint rollback restores it on
-    the error path), the same wrapper every bounded backend sweep in
-    :mod:`taskq.backend._sweeps` applies, so the prune family gets the
-    identical guarantee: one committed, server-bounded statement per
-    batch, whatever the backlog behind it.
+    ``statement_timeout`` and a cumulative ``transaction_timeout`` derived
+    from it and the statement count, the shared
+    :func:`taskq.backend._txn_gucs.bounded_batch_gucs` discipline every
+    bounded backend sweep in :mod:`taskq.backend._sweeps` applies, so the
+    prune family gets the identical guarantee: one committed,
+    server-bounded statement per batch, whatever the backlog behind it.
 
     Every aborted batch counts against *sizer* when given, and re-raises:
     a deadline-family abort (``QueryCanceledError`` from the server-side
@@ -930,6 +940,7 @@ async def _run_prune_batch(
         conn,
         lambda: conn.fetch(sql, *args),
         statement_timeout_ms=statement_timeout_ms,
+        statement_count=1,
         sweep_name=sweep_name,
         sizer=sizer,
     )
@@ -966,11 +977,13 @@ async def _run_prune_archive_batch(
     server-side ``statement_timeout`` machinery
     :func:`_run_prune_batch` applies.
 
-    Wall-clock bound: the transaction spans TWO statements, each under
-    its own ``statement_timeout``, so one batch can take up to
-    2x ``statement_timeout_ms`` (plus the timeout-probe round trips) -
-    callers sizing outer deadlines against a prune loop must budget the
-    2x bound, not one statement's.
+    Wall-clock bound: the transaction spans TWO batch statements, each under
+    its own ``statement_timeout``, plus the capture/bound statement, so one
+    batch can take up to 3x ``statement_timeout_ms`` (plus the commit margin)
+    - that is what the derived ``transaction_timeout``
+    (``3 * statement_timeout_ms`` plus a fixed margin) admits. Callers
+    sizing outer deadlines against a prune loop must budget the 3x bound,
+    not one statement's.
 
     Failure accounting mirrors :func:`_run_prune_batch`: every aborted
     batch (deadline family and any other exception alike) counts against
@@ -1001,6 +1014,7 @@ async def _run_prune_archive_batch(
         conn,
         work,
         statement_timeout_ms=statement_timeout_ms,
+        statement_count=2,
         sweep_name=sweep_name,
         sizer=sizer,
     )
@@ -1043,9 +1057,9 @@ async def prune_terminal_jobs(
     "Anchored to the database clock" comment in the body below.
     """
     require_schema(schema)
-    _validate_positive("statement_timeout_ms", statement_timeout_ms)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
     if sizer is None:
-        _validate_positive("batch_size", batch_size)
+        validate_positive("batch_size", batch_size)
     start = time.monotonic()
     total_deleted = 0
     total_archived = 0
@@ -1265,9 +1279,9 @@ async def archive_expiry_sweep(
     no-floor behavior.
     """
     require_schema(schema)
-    _validate_positive("statement_timeout_ms", statement_timeout_ms)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
     if sizer is None:
-        _validate_positive("batch_size", batch_size)
+        validate_positive("batch_size", batch_size)
     start = time.monotonic()
     total_deleted = 0
     by_status: dict[str, int] = {}

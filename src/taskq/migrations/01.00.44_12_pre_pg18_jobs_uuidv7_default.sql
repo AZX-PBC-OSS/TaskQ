@@ -1,0 +1,33 @@
+-- Server-side uuid7 default for the queue's primary key. Forward-only; there
+-- is no down migration. To revert, ALTER TABLE "{schema}".jobs ALTER COLUMN
+-- id DROP DEFAULT. The literal "{schema}" token is substituted at apply time
+-- by the migration runner.
+--
+-- WHY IT IS ITS OWN SINGLE-TABLE FILE. Every live runtime transaction locks
+-- `jobs` FIRST and a child/workflow table SECOND. 01.00.44_03 sets the same
+-- default on six child/workflow tables and therefore holds their ACCESS
+-- EXCLUSIVE locks to COMMIT; adding `jobs` to that transaction is the classic
+-- 40P01 inversion - a worker holding `jobs` and waiting for a workflow table
+-- deadlocks with the migration holding that table and waiting for `jobs`, and
+-- PostgreSQL picks a victim nondeterministically. Isolated here, the queue's
+-- ACCESS EXCLUSIVE is acquired with nothing else locked: a writer queues for
+-- one catalog write and nothing else in this transaction can wait on it.
+--
+-- WHY THE DEFAULT AT ALL. `jobs.id` keeps its APP-SIDE mint through
+-- `taskq._ids.new_job_id()` (a producer knows a job's id before the row
+-- exists: idempotency keys, batch and parent wiring, the client's handle), so
+-- this default changes no application path. It makes the column
+-- self-sufficient for SQL written outside the application - an operator's
+-- repair INSERT, a backfill, a psql row for debugging - where an omitted key
+-- then takes the time-ordered form the application uses instead of having to
+-- be supplied by hand (a v4 key would scatter the insert across the B-tree).
+--
+-- LOCK SCOPE (one transaction). ALTER COLUMN ... SET DEFAULT is a
+-- catalog-only write to pg_attrdef (no table rewrite, no scan) that takes
+-- ACCESS EXCLUSIVE on the table (measured: the only lock recorded for the
+-- statement) and holds it until COMMIT. The file is one statement, so the
+-- window is one catalog write. It is idempotent: re-running sets the same
+-- default. A bearer of an explicit id is unaffected, so a mixed fleet (old
+-- binaries binding ids, new binaries omitting them) is safe.
+
+ALTER TABLE "{schema}".jobs ALTER COLUMN id SET DEFAULT pg_catalog.uuidv7();

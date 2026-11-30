@@ -28,7 +28,7 @@ import asyncpg
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL
-from taskq.backend._sweeps import _apply_batch_statement_timeout, _restore_statement_timeout
+from taskq.backend._txn_gucs import bounded_batch_gucs
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import DEFAULT_EVENT_WRITER_BATCH_SIZE
@@ -73,50 +73,49 @@ async def section_event_insert(pool: asyncpg.Pool) -> dict[str, object]:
     async def one_round(conn: asyncpg.Connection, batch_ids: list[str]) -> None:
         nonlocal rows_written
         t0 = time.perf_counter()
-        await conn.execute(
-            sql,
-            batch_ids,
-            [DETAILS_JSON] * len(batch_ids),
-            "state_change",
-        )
+        # One bounded transaction per batch, the shape every TaskQ event
+        # writer runs: the batch's statement_timeout only means anything
+        # inside a transaction (a SET LOCAL in autocommit is discarded with
+        # the implicit transaction that issued it).
+        async with bounded_batch_gucs(conn, statement_timeout_ms=1750, statement_count=1):
+            await conn.execute(
+                sql,
+                batch_ids,
+                [DETAILS_JSON] * len(batch_ids),
+                "state_change",
+            )
         rows_written += len(batch_ids)
         latencies.append((time.perf_counter() - t0) * 1000)
 
     # Measure 200 batches of 100 under a hot table (10k rows already
     # written this second).
     async with pool.acquire() as conn:
-        prev_timeout = await _apply_batch_statement_timeout(conn, 1750)
-        try:
-            for i in range(0, 10_000, 100):
-                await one_round(conn, job_ids[(i // 100) % len(job_ids) :][:100])
-            for i in range(200):
-                await one_round(conn, job_ids[(i * 100) % 900 :][:100])
-        finally:
-            await _restore_statement_timeout(conn, prev_timeout)
+        for i in range(0, 10_000, 100):
+            await one_round(conn, job_ids[(i // 100) % len(job_ids) :][:100])
+        for i in range(200):
+            await one_round(conn, job_ids[(i * 100) % 900 :][:100])
 
     lat_sorted = sorted(latencies)
 
     # The monster: one 10k-row unnest INSERT (what an unbounded caller
     # would issue), same statement shape, same table.
     async with pool.acquire() as conn:
-        prev_timeout = await _apply_batch_statement_timeout(conn, 1750)
         # the monster's rows must reference real jobs: reuse the pool's ids
         monster_ids = [job_ids[i % len(job_ids)] for i in range(10_000)]
         t0 = time.perf_counter()
         try:
-            await conn.execute(
-                sql,
-                monster_ids,
-                [DETAILS_JSON] * 10_000,
-                "state_change",
-            )
+            async with bounded_batch_gucs(conn, statement_timeout_ms=1750, statement_count=1):
+                await conn.execute(
+                    sql,
+                    monster_ids,
+                    [DETAILS_JSON] * 10_000,
+                    "state_change",
+                )
             monster_ms = (time.perf_counter() - t0) * 1000
             monster_timed_out = False
         except asyncpg.QueryCanceledError:
             monster_ms = None
             monster_timed_out = True
-        finally:
-            await _restore_statement_timeout(conn, prev_timeout)
 
     return {
         "batch_rows": DEFAULT_EVENT_WRITER_BATCH_SIZE,

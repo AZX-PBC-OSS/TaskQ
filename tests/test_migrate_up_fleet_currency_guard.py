@@ -68,7 +68,7 @@ from __future__ import annotations
 
 import inspect
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import asyncpg
 import pytest
@@ -78,6 +78,7 @@ from taskq import migrate as migrate_mod
 from taskq._ids import new_uuid
 from taskq.cli import app
 from taskq.settings import TaskQSettings
+from tests._pg_capability_stub import server_version_metadata
 from tests.test_deployment_manifest_docs_contract import (
     test_manifest_init_container_applies_only_the_pre_phase as _docs_manifest_pre_pin,
 )
@@ -155,6 +156,10 @@ class TestOverlapWindowClosesOnlyByOperatorDecision:
         tests/test_cli_migrate.py; this pins the operator's close-out value.)
         """
         conn = AsyncMock()
+        # The migrate path probes the server's version before it takes the
+        # advisory lock; a bare AsyncMock has no metadata and answers the SQL
+        # fallback with another mock, so the double reports a supported server.
+        conn.get_server_version = Mock(return_value=server_version_metadata())
         monkeypatch.setattr(asyncpg, "connect", AsyncMock(return_value=conn))
         apply_mock = AsyncMock(return_value=[])
         monkeypatch.setattr(migrate_mod, "apply_pending", apply_mock)

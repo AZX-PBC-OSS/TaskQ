@@ -29,9 +29,12 @@ without someone writing down why.
 from __future__ import annotations
 
 import ast
+import json
+import os
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -45,6 +48,13 @@ _SETUP_ACTION = "./.github/actions/setup-uv-env"
 
 _WORKFLOWS = sorted(_WORKFLOW_DIR.glob("*.y*ml"))
 _ACTIONS = sorted(_ACTION_DIR.glob("*/action.y*ml"))
+# The repository's image definitions: the production worker image and the shipped
+# example image. Their `RUN uv sync` lines build the venv an image ships, so they
+# are held to the same lock discipline as a CI job - a `--frozen` sync there
+# ships an image silently missing a dependency that pyproject gained.
+_DOCKERFILES = sorted(
+    {*(_REPO_ROOT).glob("Dockerfile*"), *(_REPO_ROOT / "examples").glob("Dockerfile*")}
+)
 
 # uv flags that consume the following token as their value. Needed to tell a flag's value apart
 # from the command being run: in `uv run --python 3.12 pytest`, the flag list ends at `pytest`,
@@ -179,11 +189,14 @@ def _makefile_text() -> str:
 def _sources() -> list[tuple[str, str]]:
     """(location label, shell code) for every place in the repo that can invoke uv.
 
-    Only real shell: a workflow's and a composite action's ``run:`` scripts, plus the expanded
-    Makefile. Nothing else in a YAML file can execute a command, and everything else in these
-    particular files is prose explaining the very rules being checked.
+    Only real shell: a workflow's and a composite action's ``run:`` scripts, the image
+    definitions' ``RUN`` lines, plus the expanded Makefile. Nothing else in a YAML file
+    can execute a command, and everything else in these particular files is prose
+    explaining the very rules being checked.
     """
     sources: list[tuple[str, str]] = []
+    for path in _DOCKERFILES:
+        sources.append((path.relative_to(_REPO_ROOT).as_posix(), path.read_text(encoding="utf-8")))
     for path in _WORKFLOWS:
         for job_name, job in _jobs(path).items():
             for step in _steps(job):
@@ -242,6 +255,13 @@ def test_the_scanner_finds_real_invocations() -> None:
     assert any(name.startswith("ci.yaml:") for name, _ in runs), "no `uv run` seen in ci.yaml"
     assert any(name.startswith("setup-uv-env/") for name, _ in syncs), (
         "no `uv sync` seen in the shared setup action; the action scan has regressed"
+    )
+    assert any(name == "Dockerfile" for name, _ in syncs), (
+        "no `uv sync` seen in the production Dockerfile; the image scan has regressed and "
+        "its lock flags are unchecked"
+    )
+    assert any(name == "examples/Dockerfile" for name, _ in syncs), (
+        "no `uv sync` seen in the shipped example Dockerfile; the image scan has regressed"
     )
 
 
@@ -493,6 +513,727 @@ def test_a_postgres_version_matrix_job_feeds_the_matrix_into_the_test_harness() 
     )
 
 
+# --- the PostgreSQL support window's lanes ------------------------------------------------------
+#
+# The `cloud major - 1` support window is a CI property before it is a documented one: the majors
+# the lanes run ARE the versions the project supports, and each seam is silent when it rots. A
+# matrix leg that narrows leaves a documented major untested; a capability lane whose image drifts
+# off the major it claims tests a different server under the right name; and the host-provisioned
+# probes cluster falling back to Ubuntu's own `postgresql` package silently drops a major below the
+# floor the probes assume.
+
+_PG19_LANE = "pg19-capabilities"
+_PG186_LANE = "pg18-6-regression"
+_TIMESCALE_PREFIX = "timescale/timescaledb:"
+
+
+def _ci_job(name: str) -> _YamlMap:
+    ci = next(wf for wf in _WORKFLOWS if wf.name == "ci.yaml")
+    jobs = _jobs(ci)
+    assert name in jobs, f"ci.yaml no longer has a `{name}` job"
+    return jobs[name]
+
+
+def test_the_system_e2e_matrix_is_the_supported_postgres_window() -> None:
+    """The system-e2e matrix is the version-support claim in executable form: readme/docs point a
+    reader at it, and it is the tier that applies the full migration chain and drives real
+    subprocess workers per major. A leg for a retired major claims support the bundled migrations
+    no longer provide (they refuse below 18.6), and a missing 19 leg leaves the newest supported
+    major unproven at the one tier that exercises the whole SQL lifecycle."""
+    strategy = cast(_YamlMap, _ci_job("system-e2e").get("strategy") or {})
+    matrix = cast(_YamlMap, strategy.get("matrix") or {})
+    assert matrix.get("postgres-version") == ["18", "19"], (
+        "the system-e2e matrix must be exactly the supported majors (18 and 19), or the "
+        f"README/SUPPORT.md support window and the tested window disagree: {matrix!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("job_name", "image", "modules"),
+    [
+        pytest.param(
+            _PG19_LANE,
+            "postgres:19-alpine",
+            (
+                "tests/test_pg_capabilities.py",
+                "tests/test_pg19_capabilities.py",
+                "tests/test_wf_capability_exact_preflight.py",
+                "tests/test_pg18_returning_old_new.py",
+                "tests/test_pg18_uuidv7_and_max_uuid.py",
+                "tests/test_pg18_storage_and_skip_scan.py",
+                "tests/test_pg18_transaction_timeout.py",
+                "tests/test_pg18_copy_ddl_recovery.py",
+                "tests/test_enterprise_dsn_surfaces.py",
+                "tests/test_pg_modernization_assembled.py",
+                "tests/test_doctor_pg_engine.py",
+                "tests/test_dispatch_statement_cache_pg.py",
+                "tests/test_slot_pool.py",
+                "tests/test_ratelimit_reservation_pg.py",
+            ),
+            id="pg19",
+        ),
+        pytest.param(
+            _PG186_LANE,
+            "postgres:18.6-alpine",
+            (
+                "tests/test_pg_capabilities.py",
+                "tests/test_pg18_returning_old_new.py",
+                "tests/test_pg18_uuidv7_and_max_uuid.py",
+                "tests/test_pg18_storage_and_skip_scan.py",
+                "tests/test_pg18_transaction_timeout.py",
+                "tests/test_pg18_copy_ddl_recovery.py",
+                "tests/test_wf_capability_exact_preflight.py",
+                "tests/test_enterprise_dsn_surfaces.py",
+                "tests/test_pg_modernization_assembled.py",
+                "tests/test_doctor_pg_engine.py",
+                "tests/test_dispatch_statement_cache_pg.py",
+                "tests/test_slot_pool.py",
+                "tests/test_ratelimit_reservation_pg.py",
+            ),
+            id="pg18.6",
+        ),
+    ],
+)
+def test_a_postgres_capability_lane_pins_its_image_and_runs_outside_system_e2e(
+    job_name: str, image: str, modules: tuple[str, ...]
+) -> None:
+    """The two lanes the `system-e2e` matrix cannot serve.
+
+    ``system-e2e`` selects only ``tests/system_e2e``, so widening its matrix to 19 never executes
+    the capability modules: the PG 19 flags would be asserted nowhere but a version-override seam
+    on a PG 18 container. Each lane therefore pins its own image through the shared harness seam
+    and names its modules as explicit paths.
+    """
+    job = _ci_job(job_name)
+    env = cast(_YamlMap, job.get("env") or {})
+    assert env.get("TASKQ_TEST_PG_IMAGE") == image, (
+        f"ci.yaml:{job_name} must pin TASKQ_TEST_PG_IMAGE to {image!r} (the shared-container "
+        f"harness's image seam); it sets {env.get('TASKQ_TEST_PG_IMAGE')!r}"
+    )
+    assert job.get("timeout-minutes"), (
+        f"ci.yaml:{job_name} declares no explicit timeout-minutes: an unbounded job hangs the "
+        "required-checks set instead of failing it"
+    )
+    assert any("actions/setup-node" in str(step.get("uses", "")) for step in _steps(job)), (
+        f"ci.yaml:{job_name} runs pytest without the repository's Node 22 setup; every new "
+        "pytest lane must preserve the same runtime availability as the existing lanes"
+    )
+    scripts = _run_scripts(job)
+    assert "tests/system_e2e" not in scripts, (
+        f"ci.yaml:{job_name} selects tests/system_e2e, which is system-e2e's tier: it needs "
+        "--system-e2e to import its app and would collect nothing here"
+    )
+    for module in modules:
+        assert module in scripts, (
+            f"ci.yaml:{job_name} no longer runs {module}, so the major it exists to verify "
+            "goes unchecked"
+        )
+
+
+_PG19_REQUIRED_MODULES = (
+    "tests/test_pg_capabilities.py",
+    "tests/test_pg19_capabilities.py",
+    "tests/test_wf_capability_exact_preflight.py",
+    "tests/test_pg18_returning_old_new.py",
+    "tests/test_pg18_uuidv7_and_max_uuid.py",
+    "tests/test_pg18_storage_and_skip_scan.py",
+    "tests/test_pg18_transaction_timeout.py",
+    "tests/test_pg18_copy_ddl_recovery.py",
+    "tests/test_enterprise_dsn_surfaces.py",
+    "tests/test_pg_modernization_assembled.py",
+    "tests/test_doctor_pg_engine.py",
+    "tests/test_dispatch_statement_cache_pg.py",
+    "tests/test_index_audit.py",
+    "tests/test_slot_pool.py",
+    "tests/test_ratelimit_reservation_pg.py",
+)
+_PG186_REQUIRED_MODULES = (
+    "tests/test_pg_capabilities.py",
+    "tests/test_pg18_returning_old_new.py",
+    "tests/test_pg18_uuidv7_and_max_uuid.py",
+    "tests/test_pg18_storage_and_skip_scan.py",
+    "tests/test_pg18_transaction_timeout.py",
+    "tests/test_pg18_copy_ddl_recovery.py",
+    "tests/test_wf_capability_exact_preflight.py",
+    "tests/test_enterprise_dsn_surfaces.py",
+    "tests/test_pg_modernization_assembled.py",
+    "tests/test_doctor_pg_engine.py",
+    "tests/test_dispatch_statement_cache_pg.py",
+    "tests/test_slot_pool.py",
+    "tests/test_ratelimit_reservation_pg.py",
+)
+_TIMESCALE_REQUIRED_MODULES = (
+    "tests/test_timescaledb_hypertables.py",
+    "tests/test_timescale_retention_interplay.py",
+    "tests/test_attack_rt_retention_integration.py",
+    "tests/test_attempt_due_at.py",
+    "tests/test_insights.py",
+    "tests/test_archive_page_idx_migration_attacks.py",
+)
+_ADVERSARIAL_REQUIRED_MODULES = (
+    "tests/probes_admin_actions_under_fire.py",
+    "tests/probes_cli_races.py",
+    "tests/probes_coverage_closers.py",
+    "tests/probes_failed_parent_cascade.py",
+    "tests/probes_fanin_and_pruner.py",
+    "tests/probes_held_drive_livelock.py",
+    "tests/probes_hold_identity.py",
+    "tests/probes_loop_machinery.py",
+    "tests/probes_nothing_stuck_shapes.py",
+    "tests/probes_nothing_stuck_teeth.py",
+    "tests/probes_teardown_endstate.py",
+    "tests/probes_validator_rules.py",
+)
+_SCENARIO_REQUIRED_NODES = (
+    "tests/test_scenario_grounds.py::test_s1_the_fan_out_with_the_approval_hold",
+    "tests/test_scenario_grounds.py::test_s2_the_three_tenant_priority_split",
+    "tests/test_scenario_grounds.py::test_s3_the_max_concurrent_damper",
+    "tests/test_scenario_grounds.py::test_s4_the_reservation_guard",
+    "tests/test_scenario_grounds.py::test_s5_retention_live",
+    "tests/test_scenario_grounds.py::test_s6_the_retry_ladder",
+    "tests/test_scenario_grounds.py::test_s7_the_degraded_faces",
+)
+
+
+@pytest.mark.parametrize(
+    ("job_name", "step_name", "smallest_module", "expected_modules"),
+    [
+        pytest.param(
+            _PG19_LANE,
+            "Verify PostgreSQL 19 capabilities",
+            "tests/test_dispatch_statement_cache_pg.py",
+            _PG19_REQUIRED_MODULES,
+            id="pg19",
+        ),
+        pytest.param(
+            _PG186_LANE,
+            "Verify the PostgreSQL 18.6 managed-cloud baseline",
+            "tests/test_dispatch_statement_cache_pg.py",
+            _PG186_REQUIRED_MODULES,
+            id="pg18.6",
+        ),
+        pytest.param(
+            "test-timescale",
+            "Run the hypertable family",
+            "tests/test_archive_page_idx_migration_attacks.py",
+            _TIMESCALE_REQUIRED_MODULES,
+            id="timescale",
+        ),
+    ],
+)
+def test_each_capability_lane_reds_when_any_one_module_stops_contributing(
+    job_name: str,
+    step_name: str,
+    smallest_module: str,
+    expected_modules: tuple[str, ...],
+    tmp_path: Path,
+) -> None:
+    """Pytest's no-tests exit must belong to every required module, not their sum."""
+    step = next(step for step in _steps(_ci_job(job_name)) if step.get("name") == step_name)
+    script = str(step.get("run", ""))
+    assert re.findall(r"tests/[A-Za-z0-9_]+\.py", script) == list(expected_modules)
+    assert smallest_module in expected_modules
+    log = tmp_path / f"{job_name}-uv-calls.txt"
+    uv_double = """
+uv() {
+  printf '%s\\n' "$*" >> "${UV_CALL_LOG}"
+  case "$*" in
+    *"${UV_FAIL_ON}"*) return "${UV_FAIL_RC:-5}" ;;
+  esac
+  return 0
+}
+"""
+    env = {
+        **os.environ,
+        "UV_CALL_LOG": str(log),
+        "UV_FAIL_ON": "module-that-does-not-exist.py",
+        "UV_FAIL_RC": "5",
+    }
+    proc = subprocess.run(  # noqa: S603  # Why: execute the checked-in lane shell against a fixed uv double.
+        ["bash", "-c", uv_double + script],  # noqa: S607  # Why: the workflow runs this script with bash on PATH.
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env=env,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == len(expected_modules), calls
+    assert [re.findall(r"tests/[A-Za-z0-9_]+\.py", call) for call in calls] == [
+        [module] for module in expected_modules
+    ]
+    assert all("--fail-on-skip" in call for call in calls), (
+        f"{job_name} must pass --fail-on-skip to every required module so an all-skipped "
+        f"module fails closed instead of exiting 0: {calls}"
+    )
+
+    for fail_rc in ("5", "1"):
+        env["UV_FAIL_ON"] = smallest_module
+        env["UV_FAIL_RC"] = fail_rc
+        proc = subprocess.run(  # noqa: S603  # Why: same fixed shell double, modelling no-tests (5) and fail-on-skip (1).
+            ["bash", "-c", uv_double + script],  # noqa: S607  # Why: the workflow runs this script with bash on PATH.
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+            env=env,
+        )
+        assert proc.returncode != 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("files", "extra_args", "expected_rc"),
+    [
+        pytest.param(
+            {"test_ok.py": "def test_ok():\n    assert True\n"},
+            ("--fail-on-skip",),
+            0,
+            id="pass",
+        ),
+        pytest.param(
+            {
+                "test_s.py": (
+                    "import pytest\n@pytest.mark.skip(reason='gated')\ndef test_s():\n    pass\n"
+                )
+            },
+            ("--fail-on-skip",),
+            1,
+            id="marked-skip-fails-closed",
+        ),
+        pytest.param(
+            {
+                "test_s.py": (
+                    "import pytest\n@pytest.mark.skip(reason='gated')\ndef test_s():\n    pass\n"
+                )
+            },
+            (),
+            0,
+            id="marked-skip-allowed-without-flag",
+        ),
+        pytest.param(
+            {
+                "test_rt.py": (
+                    "import pytest\ndef test_runtime_skip():\n    pytest.skip('missing env')\n"
+                )
+            },
+            ("--fail-on-skip",),
+            1,
+            id="runtime-skip-fails-closed",
+        ),
+        pytest.param(
+            {
+                "test_ok.py": "def test_ok():\n    assert True\n",
+                "test_mod_skip.py": (
+                    "import pytest\npytest.skip('missing dep', allow_module_level=True)\n"
+                    "def test_never():\n    assert True\n"
+                ),
+            },
+            ("--fail-on-skip",),
+            1,
+            id="module-level-skip-fails-closed",
+        ),
+        pytest.param(
+            {
+                "test_x.py": (
+                    "import pytest\n"
+                    "@pytest.mark.xfail(reason='known')\ndef test_x():\n    assert False\n"
+                )
+            },
+            ("--fail-on-skip",),
+            0,
+            id="xfail-is-not-a-skip",
+        ),
+        pytest.param(
+            {
+                "test_ok.py": "def test_ok():\n    assert True\n",
+                "test_s.py": (
+                    "import pytest\n@pytest.mark.skip(reason='gated')\ndef test_s():\n    pass\n"
+                ),
+            },
+            ("-n", "2", "--fail-on-skip"),
+            1,
+            id="xdist-worker-skip-fails-closed",
+        ),
+        pytest.param(
+            {"test_ok.py": "def test_ok():\n    assert True\n"},
+            ("-n", "2", "--fail-on-skip"),
+            0,
+            id="xdist-pass-remains-green",
+        ),
+        pytest.param(
+            {
+                "test_ok.py": "def test_ok():\n    assert True\n",
+                "test_mod_skip.py": (
+                    "import pytest\npytest.skip('missing dep', allow_module_level=True)\n"
+                    "def test_never():\n    assert True\n"
+                ),
+            },
+            ("-n", "2", "--fail-on-skip"),
+            1,
+            id="xdist-module-skip-fails-closed",
+        ),
+    ],
+)
+def test_fail_on_skip_plugin_refuses_skipped_tests_and_modules(
+    files: dict[str, str],
+    extra_args: tuple[str, ...],
+    expected_rc: int,
+    tmp_path: Path,
+) -> None:
+    """The root conftest --fail-on-skip flag fails closed on any skip without log parsing."""
+    paths: list[str] = []
+    for name, source in files.items():
+        test_file = tmp_path / name
+        test_file.write_text(source, encoding="utf-8")
+        paths.append(str(test_file))
+    env = {**os.environ, "PYTHONPATH": str(_REPO_ROOT)}
+    proc = subprocess.run(  # noqa: S603  # Why: run pytest with the repo's root conftest plugin against temp test files.
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "conftest",
+            "--no-header",
+            "-q",
+            *extra_args,
+            *paths,
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+
+
+def test_adversarial_probes_panel_benchmark_and_scenario_grounds_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Adversarial probes, panel latency benchmark, and scenario grounds cannot lose
+    coverage silently via a shrinking wildcard glob or skipped tests."""
+    # 1. Adversarial probes: explicit module list matching every tests/probes_*.py file,
+    #    per-module --fail-on-skip invocation, and clean pg_ctl stop even on failure.
+    probe_step = next(
+        step for step in _steps(_ci_job("test")) if "ATTACK4_PG_DATA" in str(step.get("run", ""))
+    )
+    probe_script = str(probe_step.get("run", ""))
+    assert "tests/probes_*.py" not in probe_script, (
+        "Run the adversarial probes must enumerate probe modules explicitly instead of "
+        "using a wildcard glob that can silently shrink"
+    )
+    expected_probes = list(_ADVERSARIAL_REQUIRED_MODULES)
+    disk_probes = sorted(
+        f"tests/{path.name}" for path in (_REPO_ROOT / "tests").glob("probes_*.py")
+    )
+    assert disk_probes == expected_probes, (
+        f"adversarial probe corpus drifted from the required manifest: "
+        f"disk={disk_probes} required={expected_probes}"
+    )
+    listed_probes = re.findall(r"tests/probes_[A-Za-z0-9_]+\.py", probe_script)
+    assert listed_probes == expected_probes, (
+        f"adversarial probe list drifted from the required manifest: "
+        f"ci={listed_probes} required={expected_probes}"
+    )
+
+    # Run only the loop + teardown tail of the probe script against bash doubles.
+    loop_start = probe_script.index("modules=(")
+    loop_script = "pgroot=/tmp/fake-pg\n" + probe_script[loop_start:]
+    empty_loop_script = re.sub(
+        r"modules=\(\n(?:.*\n)*?\)",
+        "modules=()",
+        loop_script,
+        count=1,
+    )
+    assert empty_loop_script != loop_script
+    uv_log = tmp_path / "probes-uv.txt"
+    pg_log = tmp_path / "probes-pg.txt"
+    doubles = """
+uv() {
+  printf '%s\\n' "$*" >> "${UV_CALL_LOG}"
+  case "$*" in
+    *"${UV_FAIL_ON}"*) return "${UV_FAIL_RC:-1}" ;;
+  esac
+  return 0
+}
+pg_ctl() {
+  printf '%s\\n' "$*" >> "${PG_CALL_LOG}"
+  return 0
+}
+"""
+    env = {
+        **os.environ,
+        "UV_CALL_LOG": str(uv_log),
+        "PG_CALL_LOG": str(pg_log),
+        "UV_FAIL_ON": "no-such-probe.py",
+        "UV_FAIL_RC": "1",
+    }
+    ok_proc = subprocess.run(  # noqa: S603  # Why: fixed shell doubles over the checked-in loop.
+        ["bash", "-c", "set -euo pipefail\n" + doubles + loop_script],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env=env,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
+    probe_calls = uv_log.read_text(encoding="utf-8").splitlines()
+    assert len(probe_calls) == len(expected_probes), probe_calls
+    assert all("--fail-on-skip" in call for call in probe_calls), probe_calls
+    assert all("not load_sensitive" in call for call in probe_calls), probe_calls
+    assert "stop -m fast" in pg_log.read_text(encoding="utf-8")
+
+    pg_log.unlink()
+    empty_proc = subprocess.run(  # noqa: S603  # Why: prove an emptied evidence list cannot exit green.
+        ["bash", "-c", "set -euo pipefail\n" + doubles + empty_loop_script],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env=env,
+    )
+    assert empty_proc.returncode != 0, empty_proc.stdout + empty_proc.stderr
+    assert "stop -m fast" in pg_log.read_text(encoding="utf-8")
+
+    for fail_rc in ("1", "5"):
+        pg_log.unlink()
+        env["UV_FAIL_ON"] = expected_probes[-1]
+        env["UV_FAIL_RC"] = fail_rc
+        fail_proc = subprocess.run(  # noqa: S603  # Why: verify non-zero exit + pg_ctl teardown.
+            ["bash", "-c", "set -euo pipefail\n" + doubles + loop_script],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+            env=env,
+        )
+        assert fail_proc.returncode == int(fail_rc), fail_proc.stdout + fail_proc.stderr
+        assert "stop -m fast" in pg_log.read_text(encoding="utf-8")
+
+    # 2. Panel latency benchmark: exact node ID with --system-e2e and --fail-on-skip.
+    panel_step = next(
+        step
+        for step in _steps(_ci_job("load-sensitive"))
+        if step.get("name") == "Run the panel latency benchmark"
+    )
+    panel_run = str(panel_step.get("run", ""))
+    assert (
+        "tests/probes_admin_actions_under_fire.py::"
+        "test_the_panel_and_page_latency_on_a_200_child_map"
+    ) in panel_run
+    assert "--system-e2e" in panel_run
+    assert "--fail-on-skip" in panel_run
+
+    # 3. Scenario grounds: every test_* node in tests/test_scenario_grounds.py is
+    #    named explicitly and run with --fail-on-skip and TASKQ_SCENARIO_GROUNDS=1.
+    scenario_job = _ci_job("scenario-grounds")
+    scenario_env = cast(_YamlMap, scenario_job.get("env") or {})
+    assert scenario_env.get("TASKQ_SCENARIO_GROUNDS") == "1"
+    scenario_step = next(
+        step for step in _steps(scenario_job) if step.get("name") == "Run the scenario grounds"
+    )
+    scenario_run = str(scenario_step.get("run", ""))
+    scenario_ast = ast.parse(
+        (_REPO_ROOT / "tests" / "test_scenario_grounds.py").read_text(encoding="utf-8")
+    )
+    disk_nodes = [
+        f"tests/test_scenario_grounds.py::{node.name}"
+        for node in scenario_ast.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test_")
+    ]
+    expected_nodes = list(_SCENARIO_REQUIRED_NODES)
+    assert disk_nodes == expected_nodes, (
+        f"scenario-grounds corpus drifted from the required manifest: "
+        f"disk={disk_nodes} required={expected_nodes}"
+    )
+    listed_nodes = re.findall(r"tests/test_scenario_grounds\.py::test_[A-Za-z0-9_]+", scenario_run)
+    assert listed_nodes == expected_nodes, (
+        f"scenario-grounds node list drifted from the required manifest: "
+        f"ci={listed_nodes} required={expected_nodes}"
+    )
+    assert "--fail-on-skip" in scenario_run
+
+
+def test_the_full_suite_runs_enterprise_tls_on_the_floating_pg18() -> None:
+    """The third TLS version is the floating 18 line, not another 18.6 run.
+
+    The enterprise module defaults its dedicated containers to 18.6 when the
+    variable is absent. The full suite is where integration tests run on the
+    floating 18 image, so its step must make that image explicit; otherwise
+    18.6 and 19 are covered in their capability lanes but 18.7+ TLS is never
+    exercised anywhere in CI.
+    """
+    step = next(
+        step
+        for step in _steps(_ci_job("test"))
+        if str(step.get("name", "")).startswith("Run the suite")
+    )
+    env = cast(_YamlMap, step.get("env") or {})
+    assert env.get("TASKQ_TEST_PG_IMAGE") == "postgres:18-alpine", env
+
+
+def test_the_timescaledb_lane_image_matches_the_suite_default() -> None:
+    """An operative TimescaleDB pin must mean one thing. The CI lane's
+    ``TASKQ_TEST_TIMESCALEDB_IMAGE`` and the modules' own defaults are the same tag by
+    construction; a lane pinned ahead of (or behind) the default makes CI prove a different server
+    than a developer runs, and the docs then point at whichever one someone last read.
+
+    ``benchmarks/`` is deliberately outside this law: its image is the provenance of committed
+    result artifacts, so it moves only with a re-measurement."""
+    job = _ci_job("test-timescale")
+    declared: list[object] = [
+        cast(_YamlMap, job.get("env") or {}).get("TASKQ_TEST_TIMESCALEDB_IMAGE")
+    ]
+    declared += [
+        cast(_YamlMap, step.get("env") or {}).get("TASKQ_TEST_TIMESCALEDB_IMAGE")
+        for step in _steps(job)
+    ]
+    lane_images = {value for value in declared if value is not None}
+    assert len(lane_images) == 1, (
+        "the test-timescale lane must pin exactly one TimescaleDB image: "
+        f"{sorted(map(str, lane_images))}"
+    )
+    lane_image = lane_images.pop()
+    assert isinstance(lane_image, str) and lane_image.startswith(_TIMESCALE_PREFIX), (
+        f"the test-timescale lane no longer pins a TimescaleDB image: {lane_image!r}"
+    )
+    offenders: list[str] = []
+    for path in sorted((_REPO_ROOT / "tests").rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for tag in re.findall(_TIMESCALE_PREFIX + r"[\w.\-]+", text):
+            if tag != lane_image:
+                offenders.append(f"{path.relative_to(_REPO_ROOT).as_posix()}: {tag}")
+    assert not offenders, (
+        f"these test modules default to a TimescaleDB image other than the lane's {lane_image!r}:"
+        "\n" + "\n".join(offenders)
+    )
+
+
+def test_the_docs_job_executes_the_migrating_graph_guide_harness() -> None:
+    """The standalone harness is the regression gate for its documented flow calls.
+
+    It is not a pytest module and the fence runner does not import it, so an explicit CI call is
+    the only thing that can red when its ``create_flow`` / ``RunClaim`` usage or PostgreSQL image
+    drifts away from the built API it claims to verify.
+    """
+    scripts = _run_scripts(_ci_job("docs-examples"))
+    assert "uv run --no-sync python docs/guides/verify_guide.py" in scripts, (
+        "docs-examples no longer executes docs/guides/verify_guide.py; its 11 verdicts are the "
+        "only end-to-end regression coverage for the migrating-graph guide's own harness"
+    )
+
+
+def test_the_adversarial_probes_install_postgresql_18_from_pgdg() -> None:
+    """The probes provision their own cluster on the runner host. Ubuntu's own ``postgresql``
+    package is an older major, so installing it by name silently runs the probes against a server
+    below the product's floor: the probe outcomes would be judged on a version the migrations
+    refuse. The install is pinned to the PGDG repository's 18 and the binary path is asserted."""
+    probe_steps = [
+        str(step.get("run", ""))
+        for step in _steps(_ci_job("test"))
+        if "ATTACK4_PG_DATA" in str(step.get("run", ""))
+    ]
+    assert probe_steps, "the adversarial-probes step is gone from the test job"
+    script = "\n".join(probe_steps)
+    assert "apt.postgresql.org" in script, (
+        "the adversarial-probes step no longer adds the PGDG repository, so it provisions "
+        "whatever PostgreSQL Ubuntu ships rather than the product's baseline"
+    )
+    assert "postgresql-18" in script, (
+        "the adversarial-probes step no longer installs postgresql-18 by name"
+    )
+    assert "/usr/lib/postgresql/18/bin" in script, (
+        "the adversarial-probes step no longer selects the 18 binary directory, so a host that "
+        "already has another major on PATH wins"
+    )
+    assert re.search(r"apt-get install[^\n]*\bpostgresql\s*(?:$|\n)", script) is None, (
+        "the adversarial-probes step installs Ubuntu's bare `postgresql` package again"
+    )
+    # The install is on the critical path of a required check, against an external
+    # repository, and it decides which key the runner trusts for root-installed
+    # packages: bounded retries for the transient failures, and the key's own
+    # fingerprint for the one failure a retry must not paper over.
+    assert "--retry 3" in script and "--max-time 30" in script, (
+        "the PGDG key download must bound its retries and total time: an apt mirror "
+        "that stalls must fail this check quickly instead of holding the lane open"
+    )
+    assert "Acquire::Retries=3" in script, (
+        "apt-get update/install must retry a transient repository failure instead of "
+        "reding a required lane with nothing behind it"
+    )
+    assert "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8" in script, (
+        "the downloaded PGDG key is installed without checking its fingerprint, so an "
+        "intercepted download becomes a trusted root-repository key"
+    )
+    assert "gpg --show-keys" in script, (
+        "the key fingerprint check must read the downloaded key file itself"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "accepted"),
+    [
+        pytest.param("expected", True, id="expected-key"),
+        pytest.param("wrong", False, id="wrong-key"),
+        pytest.param("extra", False, id="additional-key-is-not-trusted"),
+    ],
+)
+def test_the_pgdg_key_check_covers_the_whole_downloaded_keyring(
+    mode: str, accepted: bool, tmp_path: Path
+) -> None:
+    """A valid first key must not whitewash a second key apt would also trust.
+
+    The workflow installs the whole file as apt's signed-by keyring. Checking
+    only the first fingerprint lets a valid PGDG key plus an attacker's key
+    through, making the later package signature check meaningless for that
+    second key. Execute the checked-in comparison against all three shapes.
+    """
+    import textwrap
+
+    probe_steps = [
+        str(step.get("run", ""))
+        for step in _steps(_ci_job("test"))
+        if "ATTACK4_PG_DATA" in str(step.get("run", ""))
+    ]
+    script = "\n".join(probe_steps)
+    match = re.search(
+        r"^\s*pgdg_key_fingerprint=.*?^\s*if \[ .*?^\s*fi$",
+        script,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, "the PGDG fingerprint-verification block is gone"
+    verification = textwrap.dedent(match.group(0))
+    expected = "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8"
+    wrong = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    fake_gpg = f"""
+gpg() {{
+  case "${{KEY_MODE}}" in
+    expected) printf 'fpr:::::::::%s:\\n' '{expected}' ;;
+    wrong) printf 'fpr:::::::::%s:\\n' '{wrong}' ;;
+    extra) printf 'fpr:::::::::%s:\\nfpr:::::::::%s:\\n' '{expected}' '{wrong}' ;;
+  esac
+}}
+"""
+    proc = subprocess.run(  # noqa: S603  # Why: execute the checked-in key comparison with a fixed gpg double.
+        ["bash", "-c", "set -euo pipefail\n" + fake_gpg + verification],  # noqa: S607  # Why: CI and the test host resolve bash on PATH.
+        cwd=tmp_path,
+        env={**os.environ, "KEY_MODE": mode},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert (proc.returncode == 0) is accepted, (
+        f"the {mode} keyring was {'accepted' if proc.returncode == 0 else 'refused'}: "
+        f"{proc.stdout}{proc.stderr}"
+    )
+
+
 # --- publish attestations gating ---------------------------------------------------------------
 #
 # `github.event_name` inside a called reusable workflow reflects the caller's triggering event,
@@ -526,6 +1267,10 @@ def test_publish_step_gates_on_the_attestations_input_not_the_caller_s_event_nam
         for step in _steps(publish_job)
         if "pypi-publish" in str(step.get("uses", ""))
         or "gh-action-pypi-publish" in str(step.get("uses", ""))
+    )
+    assert re.search(r"@[0-9a-f]{40}$", str(step.get("uses", ""))), (
+        "the PyPI publisher runs with id-token: write; a mutable action ref can "
+        "replace the code that publishes the release"
     )
     expression = str(cast(_YamlMap, step.get("with") or {}).get("attestations", ""))
     assert "inputs.attestations" in expression, (
@@ -1177,4 +1922,859 @@ def test_the_shard_partition_covers_the_default_tier_but_not_the_optin_lanes() -
         "default tier plus load-sensitive system-e2e modules: "
         f"missing={sorted(expected_with_sys - discovered_with_sys)}, "
         f"unexpected={sorted(discovered_with_sys - expected_with_sys)}"
+    )
+
+
+# --- release supply chain: SBOM artifact and container image scan ------------------------------
+
+
+def test_publish_generates_the_sbom_from_the_lockfile_outside_dist() -> None:
+    """The release SBOM must (a) come from the locked dependency set, (b) never land in
+    dist/ (that directory is fed straight to pypa/gh-action-pypi-publish, which must
+    see only the wheel and sdist), and (c) be uploaded as its own artifact."""
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    build_job = _jobs(publish)["build"]
+    scripts = [str(step.get("run", "")) for step in _steps(build_job)]
+    sbom_scripts = [s for s in scripts if "uv export" in s]
+    assert sbom_scripts, "publish.yml no longer generates a CycloneDX SBOM"
+    script = sbom_scripts[0]
+    assert "--format cyclonedx1.5" in script, "the SBOM is no longer CycloneDX 1.5"
+    assert "--locked" in script, (
+        "the SBOM export must be --locked: an unlocked export can describe a dependency "
+        "set uv.lock never resolved"
+    )
+    assert "--all-extras" in script, (
+        "the release SBOM must cover every runtime extra (`--all-extras`): `--no-dev` alone "
+        "describes a core-only install, so an adopter's otel/redis/fastapi install has no "
+        "bill of materials"
+    )
+    assert "--no-dev" in script, (
+        "uv export includes the default development group unless --no-dev disables it; "
+        "--all-extras controls optional runtime dependencies independently"
+    )
+    assert "sbom/" in script, "the SBOM must be written under sbom/, not dist/"
+
+    uploads = {
+        str(cast(_YamlMap, step.get("with") or {}).get("name", "")): str(
+            cast(_YamlMap, step.get("with") or {}).get("path", "")
+        )
+        for step in _steps(build_job)
+        if "upload-artifact" in str(step.get("uses", ""))
+    }
+    assert uploads.get("release-sbom") == "sbom/", (
+        f"the SBOM must ride its own release-sbom artifact; uploads={uploads!r}"
+    )
+    assert uploads.get("release-dist") == "dist/", (
+        f"release-dist must stay strictly dist/ for the PyPI publisher; uploads={uploads!r}"
+    )
+
+    retention = {
+        str(cast(_YamlMap, step.get("with") or {}).get("name", "")): cast(
+            _YamlMap, step.get("with") or {}
+        ).get("retention-days")
+        for step in _steps(build_job)
+        if "upload-artifact" in str(step.get("uses", ""))
+    }
+    assert retention.get("release-sbom") == 90, (
+        "the release SBOM must outlive the run that produced it (90 days): an operator "
+        f"auditing an installed release months later needs it; got {retention.get('release-sbom')!r}"
+    )
+
+
+def test_release_sbom_excludes_development_dependencies_and_includes_extras(
+    tmp_path: Path,
+) -> None:
+    """Inspect the exporter's output, not assumptions about independent uv flags.
+
+    The release bill of materials must cover every installable extra without listing
+    pytest, MkDocs, type checkers, and the rest of the development environment as
+    release runtime components.
+    """
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    script = next(
+        str(step.get("run", ""))
+        for step in _steps(_jobs(publish)["build"])
+        if "uv export" in str(step.get("run", ""))
+    )
+    command = next(
+        line.strip() for line in script.splitlines() if line.strip().startswith("uv export ")
+    )
+    output = tmp_path / "release.cdx.json"
+    command = command.replace("sbom/sbom.cdx.json", shlex.quote(str(output)))
+
+    proc = subprocess.run(  # noqa: S603  # Why: execute the checked-in export command against the locked project.
+        ["bash", "-c", command],  # noqa: S607  # Why: the workflow runs this shell on PATH.
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    document = json.loads(output.read_text(encoding="utf-8"))
+    components = {
+        str(component.get("name"))
+        for component in document.get("components", [])
+        if isinstance(component, dict)
+    }
+    assert {"asyncpg", "redis", "fastapi", "hvac"} <= components
+    assert components.isdisjoint({"pytest", "mkdocs", "pyright", "testcontainers", "ruff"}), (
+        "the release SBOM includes development-only components; --all-extras does not "
+        "disable uv's default dev group"
+    )
+
+
+def test_publish_attaches_the_sbom_to_the_github_release() -> None:
+    """An artifact nobody can find is not a released bill of materials.
+
+    The publish job downloads the release-sbom artifact and attaches it to the GitHub
+    release before publishing, so the SBOM sits beside the files an operator installed.
+    A tag push has no GitHub release yet (release-please owns creating it), so the step
+    reports that case rather than failing: the release-sbom artifact is the durable
+    copy there.
+    """
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    job = _jobs(publish)["publish"]
+    downloaded = {
+        str(cast(_YamlMap, step.get("with") or {}).get("name", ""))
+        for step in _steps(job)
+        if "download-artifact" in str(step.get("uses", ""))
+    }
+    assert "release-sbom" in downloaded, (
+        "the publish job never downloads the release SBOM, so it cannot attach it: "
+        f"downloads={sorted(downloaded)}"
+    )
+    attach_steps = [step for step in _steps(job) if "gh release upload" in str(step.get("run", ""))]
+    assert attach_steps, "publish.yml no longer attaches the SBOM to the GitHub release"
+    attach = str(attach_steps[0].get("run", ""))
+    assert "sbom/sbom.cdx.json" in attach, attach
+    assert "gh release view" in attach, (
+        "the attachment must tolerate a tag with no GitHub release yet (gh release "
+        "view), instead of failing the publish step or fabricating a release"
+    )
+    attach_env = cast(_YamlMap, attach_steps[0].get("env") or {})
+    assert attach_env.get("GH_REPO") == "${{ github.repository }}", (
+        "the publish job has no checkout, so gh cannot infer a repository from a git "
+        "remote; without GH_REPO the release lookup fails and the SBOM is never attached"
+    )
+    permissions = cast(_YamlMap, job.get("permissions") or {})
+    assert permissions.get("contents") == "write", (
+        "attaching a release asset needs contents: write on the publish job"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_returncode", "expected_uploads"),
+    [
+        pytest.param("exists", 0, 1, id="existing-release-is-attached"),
+        pytest.param("missing", 0, 0, id="absent-release-is-tolerated"),
+        pytest.param("lookup-error", 1, 0, id="lookup-error-stops-publish"),
+    ],
+)
+def test_sbom_attachment_distinguishes_a_missing_release_from_a_lookup_failure(
+    mode: str, expected_returncode: int, expected_uploads: int, tmp_path: Path
+) -> None:
+    """Only a genuinely absent release may take the artifact-only path.
+
+    A network error, an auth failure, or gh's inability to resolve a repository is
+    not evidence that the release is absent. The checked-in shell runs against a
+    fixed gh double so those outcomes cannot all collapse into a successful skip.
+    """
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    step = next(
+        step
+        for step in _steps(_jobs(publish)["publish"])
+        if "gh release upload" in str(step.get("run", ""))
+    )
+    calls = tmp_path / "gh-calls.txt"
+    gh = """
+gh() {
+  printf '%s\\n' "$*" >> "${GH_CALL_LOG}"
+  if [ "${1:-} ${2:-}" = "release view" ]; then
+    if [ "${GH_MODE}" = "exists" ]; then
+      return 0
+    fi
+    if [ "${GH_MODE}" = "missing" ]; then
+      echo "release not found" >&2
+    else
+      echo "error connecting to api.github.com" >&2
+    fi
+    return 1
+  fi
+  if [ "${1:-} ${2:-}" = "release upload" ]; then
+    return 0
+  fi
+  return 99
+}
+"""
+    proc = subprocess.run(  # noqa: S603  # Why: execute the reviewed release shell with a fixed gh double.
+        ["bash", "-c", gh + str(step.get("run", ""))],  # noqa: S607  # Why: the workflow itself runs this script with bash on PATH.
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "GH_CALL_LOG": str(calls),
+            "GH_MODE": mode,
+            "GH_REPO": "owner/repo",
+            "TAG_NAME": "v1.2.3",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == expected_returncode, proc.stdout + proc.stderr
+    recorded = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+    uploads = [call for call in recorded if call.startswith("release upload ")]
+    assert len(uploads) == expected_uploads, recorded
+    if mode == "exists":
+        assert uploads == ["release upload v1.2.3 sbom/sbom.cdx.json --clobber"]
+    if mode == "lookup-error":
+        assert "error connecting to api.github.com" in proc.stderr
+
+
+def test_publish_scans_the_container_image_in_a_job_that_never_sees_the_artifacts() -> None:
+    """The image vulnerability scan must run on the image the build produced, and the
+    third-party scanner action must not run in the job that produced the wheel and
+    sdist: a compromised scanner step would otherwise sit one step away from
+    ``upload-artifact dist/``, and a green scan would say nothing about the wheel that
+    was actually published."""
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    jobs = _jobs(publish)
+    assert "container-scan" in jobs, "publish.yml no longer builds and scans the release image"
+    assert jobs["container-scan"].get("timeout-minutes") is not None, (
+        "a wedged image build or scanner must not hold the release open for GitHub's "
+        "six-hour default"
+    )
+    scan_steps = _steps(jobs["container-scan"])
+    build_index = next(
+        i for i, step in enumerate(scan_steps) if "docker build" in str(step.get("run", ""))
+    )
+    scan_index = next(
+        (
+            i
+            for i, step in enumerate(scan_steps)
+            if "aquasecurity/trivy-action" in str(step.get("uses", ""))
+        ),
+        None,
+    )
+    assert scan_index is not None, "publish.yml no longer scans the release image"
+    assert scan_index > build_index, "the image scan must run after docker build"
+    scan = scan_steps[scan_index]
+    uses = str(scan.get("uses", ""))
+    assert re.search(r"@[0-9a-f]{40}$", uses), (
+        f"the scanner action is {uses!r}: a third-party action that can fail a release must "
+        "be pinned by commit SHA, not a mutable tag"
+    )
+    scan_with = cast(_YamlMap, scan.get("with") or {})
+    assert scan_with.get("version"), (
+        "the Trivy binary version must be pinned explicitly; the action otherwise installs "
+        "whatever its own release defaulted to, so the scanner can change under a fixed pin"
+    )
+    image_ref = str(scan_with.get("image-ref", ""))
+    assert image_ref == "taskq-worker:${{ github.sha }}", (
+        f"the scan targets {image_ref!r}, not the image docker build produces"
+    )
+    assert scan_with.get("exit-code") == "1", (
+        "a vulnerability scan without exit-code=1 is informational, not a release gate"
+    )
+    assert scan_with.get("severity") == "CRITICAL,HIGH"
+    assert scan_with.get("ignore-unfixed") is True
+
+    # The isolation itself: no step in the scan job touches the release artifacts.
+    for step in scan_steps:
+        run = str(step.get("run", ""))
+        assert "upload-artifact" not in str(step.get("uses", "")), step
+        assert "dist/" not in run, (
+            "the container-scan job must not read or write dist/: it exists so a "
+            f"third-party scanner cannot touch the artifacts the release publishes: {run!r}"
+        )
+    needs = jobs["publish"].get("needs")
+    assert isinstance(needs, list) and {
+        "build",
+        "container-scan",
+        "verify-ci-green",
+    } <= set(map(str, needs)), (
+        "publish must wait for the build, the container scan and the CI-green gate; "
+        f"needs={needs!r}"
+    )
+
+
+# --- the release gate -------------------------------------------------------------------------
+
+#: The lanes `ci.yaml`'s `build` job must wait for. The release path publishes an
+#: artifact only after `build` is green, so a lane outside this set can be red
+#: while a release ships.
+_REQUIRED_BUILD_NEEDS = frozenset(
+    {
+        "lint",
+        "typecheck",
+        "type-probes",
+        "test",
+        "security",
+        "coverage",
+        "load-sensitive",
+        "migrations",
+        "test-timescale",
+        "system-e2e",
+        "pg19-capabilities",
+        "pg18-6-regression",
+        "docs-examples",
+        "admin-css-drift",
+    }
+)
+
+
+def test_the_build_job_gates_on_every_modernization_lane() -> None:
+    """`build` is the check the release gate reads, so its `needs` IS the gate.
+
+    A lane left out of `needs` keeps its own red checkmark while `build` stays
+    green, and `verify-ci-green` then authorises a release whose modernized
+    surfaces are broken. Every declared lane must also still exist as a job -
+    a renamed job would otherwise silently stop gating anything.
+    """
+    ci = next(wf for wf in _WORKFLOWS if wf.name == "ci.yaml")
+    jobs = _jobs(ci)
+    needs = jobs["build"].get("needs")
+    assert isinstance(needs, list), f"ci.yaml:build no longer declares needs: {needs!r}"
+    declared = set(map(str, needs))
+    assert declared >= _REQUIRED_BUILD_NEEDS, (
+        "ci.yaml:build no longer waits for these modernization/regression lanes: "
+        f"{sorted(_REQUIRED_BUILD_NEEDS - declared)}"
+    )
+    missing = declared - set(jobs)
+    assert not missing, f"ci.yaml:build needs jobs that do not exist: {sorted(missing)}"
+
+
+def _verify_ci_green_step() -> _YamlMap:
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    jobs = _jobs(publish)
+    assert "verify-ci-green" in jobs, "publish.yml no longer verifies the tagged commit's CI run"
+    return next(
+        step
+        for step in _steps(jobs["verify-ci-green"])
+        if "Verify the tagged commit" in str(step.get("name", ""))
+    )
+
+
+def test_the_release_gate_is_event_driven_with_zero_polling() -> None:
+    """publish.yml triggers via workflow_run on green CI completion and verifies
+    CI in a single shot with no polling loop or multi-hour timeout."""
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    triggers = _on_triggers(publish)
+    workflow_run = cast(_YamlMap, triggers.get("workflow_run") or {})
+    assert workflow_run.get("workflows") == ["CI"], workflow_run
+    assert workflow_run.get("types") == ["completed"], workflow_run
+    assert workflow_run.get("branches") == ["main"], workflow_run
+
+    jobs = _jobs(publish)
+    verify_job = jobs["verify-ci-green"]
+    assert int(verify_job.get("timeout-minutes") or 0) <= 10, verify_job
+    step = _verify_ci_green_step()
+    env = cast(_YamlMap, step.get("env") or {})
+    script = str(step.get("run", ""))
+    assert "CI_GREEN_POLL_SECONDS" not in env, env
+    assert "sleep " not in script, script
+    assert "while " not in script, script
+
+    resolve_job = jobs["resolve-release"]
+    assert int(resolve_job.get("timeout-minutes") or 0) <= 10, resolve_job
+
+    # Build and container-scan must wait for the cheap verify-ci-green gate.
+    for job_name in ("build", "container-scan"):
+        job_needs = jobs[job_name].get("needs")
+        assert isinstance(job_needs, list) and "verify-ci-green" in map(str, job_needs), (
+            f"{job_name} must wait for verify-ci-green: needs={job_needs!r}"
+        )
+
+    # release-please-action holds write/id-token permissions and must be SHA-pinned.
+    release_please = next(wf for wf in _WORKFLOWS if wf.name == "release-please.yml")
+    rp_step = next(
+        step
+        for step in _steps(_jobs(release_please)["release-please"])
+        if "release-please-action" in str(step.get("uses", ""))
+    )
+    assert re.search(r"@[0-9a-f]{40}$", str(rp_step.get("uses", ""))), rp_step
+
+
+def test_the_release_gate_reads_its_permissions_and_fails_closed_by_construction() -> None:
+    """The gate's shape: the APIs it reads, and the workflow it reads them for.
+
+    By workflow FILE, not by check-run name: publish.yml has its own ``build``
+    job on the same commit, so a name match could read the other job's verdict.
+    """
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    job = _jobs(publish)["verify-ci-green"]
+    permissions = cast(_YamlMap, job.get("permissions") or {})
+    assert permissions.get("checks") == "read", permissions
+    assert permissions.get("actions") == "read", permissions
+    assert permissions.get("contents") == "read", permissions
+    release_please = next(wf for wf in _WORKFLOWS if wf.name == "release-please.yml")
+    caller_permissions = cast(_YamlMap, _load_yaml(release_please).get("permissions") or {})
+    assert caller_permissions.get("actions") == "read", caller_permissions
+    assert caller_permissions.get("checks") == "read", caller_permissions
+    script = str(_verify_ci_green_step().get("run", ""))
+    assert "actions/workflows/ci.yaml/runs" in script, script
+    assert 'select(.head_sha == $sha and .event == "push")' in script, script
+    assert "actions/runs/${run_id}/jobs" in script, script
+    assert 'select(.name == "build")' in script, (
+        "the gate must identify ci.yaml's build job by name inside the run it resolved"
+    )
+    assert 'select(.name == "build" and .app.slug' not in script, (
+        "a check-run name match cannot tell ci.yaml's build job from publish.yml's"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_returncode"),
+    [
+        pytest.param("green", 0, id="green-run-publishes"),
+        pytest.param("paged-green", 0, id="older-green-run-survives-pagination"),
+        pytest.param(
+            "green-then-cancelled",
+            0,
+            id="earlier-green-run-survives-newer-cancelled-rerun",
+        ),
+        pytest.param("no-run", 1, id="missing-run-fails-closed"),
+        pytest.param("run-red", 1, id="red-workflow-fails-closed"),
+        pytest.param("run-cancelled", 1, id="cancelled-workflow-fails-closed"),
+        pytest.param("build-red", 1, id="red-build-job-fails-closed"),
+        pytest.param("build-missing", 1, id="missing-build-job-fails-closed"),
+        pytest.param("other-sha-green", 1, id="another-commits-green-run-is-not-evidence"),
+        pytest.param("pull-request-green", 1, id="a-pr-merge-check-is-not-the-tagged-tree"),
+        pytest.param("in-progress", 1, id="in-progress-run-fails-fast-without-polling"),
+        pytest.param("api-error", 1, id="unreadable-api-fails-closed"),
+        pytest.param("jobs-api-error", 1, id="unreadable-jobs-api-fails-closed"),
+    ],
+)
+def test_the_release_gate_only_authorises_a_green_ci_build(
+    mode: str, expected_returncode: int, tmp_path: Path
+) -> None:
+    """Run the checked-in shell against a fixed gh double and a real tagged repo.
+
+    Every non-success outcome fails closed immediately (no polling): a failure,
+    a cancellation, a green workflow whose ``build`` job failed, no run at all,
+    an in-progress run, an unreadable API, and a pull-request run (whose
+    head_sha names the PR head while checkout tests the merge commit).
+    """
+    step = _verify_ci_green_step()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def _git(*args: str) -> None:
+        proc = subprocess.run(  # noqa: S603  # Why: fixed argv against a throwaway repo this test created.
+            ["git", "-C", str(repo), *args],  # noqa: S607  # Why: git from PATH, as the workflow's own checkout uses it.
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    _git("init", "-q")
+    (repo / "file.txt").write_text("x", encoding="utf-8")
+    _git("add", "file.txt")
+    _git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "c")
+    _git("tag", "v1.2.3")
+    sha = subprocess.run(  # noqa: S603  # Why: fixed argv against the test's own repo.
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],  # noqa: S607  # Why: git from PATH.
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    def _run(status: str, conclusion: str, *, event: str = "push") -> str:
+        return json.dumps(
+            {
+                "workflow_runs": [
+                    {
+                        "id": 77,
+                        "head_sha": sha,
+                        "event": event,
+                        "status": status,
+                        "conclusion": conclusion,
+                        "created_at": "2026-01-01T00:00:00Z",
+                    }
+                ]
+            }
+        )
+
+    empty = json.dumps({"workflow_runs": []})
+    gh = """
+gh() {
+  printf '%s\\n' "$*" >> "${GH_CALL_LOG}"
+  case "$*" in
+    *"/actions/workflows/ci.yaml/runs"*)
+      case "${GH_MODE}" in
+        no-run) printf '%s' "${GH_EMPTY_RUNS}" ;;
+        run-red) printf '%s' "${GH_RED_RUNS}" ;;
+        run-cancelled) printf '%s' "${GH_CANCELLED_RUNS}" ;;
+        other-sha-green) printf '%s' "${GH_OTHER_SHA_RUNS}" ;;
+        pull-request-green) printf '%s' "${GH_PR_GREEN_RUNS}" ;;
+        green-then-cancelled) printf '%s' "${GH_GREEN_THEN_CANCELLED_RUNS}" ;;
+        build-red|build-missing|jobs-api-error|green) printf '%s' "${GH_GREEN_RUNS}" ;;
+        paged-green) printf '%s' "${GH_PAGED_RUNS}" ;;
+        in-progress) printf '%s' "${GH_IN_PROGRESS_RUNS}" ;;
+        api-error) echo "error connecting to api.github.com" >&2; return 1 ;;
+      esac
+      return 0 ;;
+    *)
+      if [ "${GH_MODE}" = "jobs-api-error" ]; then
+        echo "error connecting to api.github.com" >&2
+        return 1
+      fi
+      printf '%s' "${GH_JOBS_JSON}"
+      return 0 ;;
+  esac
+}
+"""
+    facts = {
+        "GH_EMPTY_RUNS": empty,
+        "GH_RED_RUNS": _run("completed", "failure"),
+        "GH_CANCELLED_RUNS": _run("completed", "cancelled"),
+        "GH_GREEN_RUNS": _run("completed", "success"),
+        # A later cancelled re-run for the same commit must not hide the older
+        # green run that already proved it.
+        "GH_GREEN_THEN_CANCELLED_RUNS": json.dumps(
+            {
+                "workflow_runs": [
+                    {
+                        "id": 77,
+                        "head_sha": sha,
+                        "event": "push",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "created_at": "2026-01-01T00:00:00Z",
+                    },
+                    {
+                        "id": 78,
+                        "head_sha": sha,
+                        "event": "push",
+                        "status": "completed",
+                        "conclusion": "cancelled",
+                        "created_at": "2026-01-02T00:00:00Z",
+                    },
+                ]
+            }
+        ),
+        "GH_OTHER_SHA_RUNS": _run("completed", "success").replace(sha, "0" * 40),
+        # A pull_request run's head_sha is the PR head, but this workflow's
+        # default actions/checkout tests the ephemeral merge commit instead.
+        "GH_PR_GREEN_RUNS": _run("completed", "success", event="pull_request"),
+        "GH_IN_PROGRESS_RUNS": _run("in_progress", "none"),
+        # gh --paginate emits one JSON document per page. The first page has
+        # no evidence for this SHA; the green run is reachable on the next.
+        "GH_PAGED_RUNS": empty + "\n" + _run("completed", "success"),
+        "GH_JOBS_JSON": json.dumps(
+            {
+                "jobs": []
+                if mode == "build-missing"
+                else [
+                    {
+                        "name": "build",
+                        "status": "completed",
+                        "conclusion": "failure" if mode == "build-red" else "success",
+                    }
+                ]
+            }
+        ),
+    }
+    env = {
+        **os.environ,
+        "GH_CALL_LOG": str(tmp_path / "gh-calls.txt"),
+        "GH_MODE": mode,
+        "GH_REPO": "owner/repo",
+        "TAG_NAME": "v1.2.3",
+        **facts,
+    }
+    proc = subprocess.run(  # noqa: S603  # Why: execute the reviewed release shell with a fixed gh double.
+        ["bash", "-c", gh + str(step.get("run", ""))],  # noqa: S607  # Why: the workflow runs this script with bash on PATH.
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+    assert proc.returncode == expected_returncode, proc.stdout + proc.stderr
+    if expected_returncode == 0:
+        assert "refusing to publish" not in proc.stdout
+        calls = (tmp_path / "gh-calls.txt").read_text(encoding="utf-8")
+        assert "actions/runs/77/jobs?filter=latest&per_page=100" in calls
+        assert "api --paginate repos/owner/repo/actions/workflows/ci.yaml/runs" in calls
+    else:
+        assert "::error::" in proc.stdout, proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("event_name", "wf_event", "wf_conclusion", "tags", "pypi_status", "want_rc", "want_publish"),
+    [
+        pytest.param("push", "", "", ["v1.2.3"], "404", 0, "true", id="direct-tag-push"),
+        pytest.param(
+            "push", "", "", ["v1.2.3"], "200", 0, "false", id="direct-tag-already-on-pypi-skips"
+        ),
+        pytest.param(
+            "workflow_run",
+            "push",
+            "success",
+            ["v1.2.3"],
+            "404",
+            0,
+            "true",
+            id="green-ci-unpublished-tag",
+        ),
+        pytest.param(
+            "workflow_run",
+            "push",
+            "success",
+            [],
+            "404",
+            0,
+            "false",
+            id="green-ci-untagged-commit-skips",
+        ),
+        pytest.param(
+            "workflow_run",
+            "push",
+            "success",
+            ["v1.2.3"],
+            "200",
+            0,
+            "false",
+            id="green-ci-already-on-pypi-skips",
+        ),
+        pytest.param(
+            "workflow_run", "push", "failure", ["v1.2.3"], "404", 0, "false", id="red-ci-skips"
+        ),
+        pytest.param(
+            "workflow_run",
+            "pull_request",
+            "success",
+            ["v1.2.3"],
+            "404",
+            0,
+            "false",
+            id="pr-ci-skips",
+        ),
+        pytest.param(
+            "workflow_run",
+            "push",
+            "success",
+            ["v1.2.3", "v1.2.4"],
+            "404",
+            1,
+            None,
+            id="ambiguous-multi-tag-fails",
+        ),
+        pytest.param(
+            "workflow_run",
+            "push",
+            "success",
+            ["v1.2.3"],
+            "503",
+            1,
+            None,
+            id="pypi-outage-fails-closed",
+        ),
+    ],
+)
+def test_publish_resolve_release_handles_workflow_run_and_direct_events(
+    event_name: str,
+    wf_event: str,
+    wf_conclusion: str,
+    tags: list[str],
+    pypi_status: str,
+    want_rc: int,
+    want_publish: str | None,
+    tmp_path: Path,
+) -> None:
+    """Run resolve-release's checked-in shell against a real git repo and a fixed curl double."""
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    step = next(
+        step for step in _steps(_jobs(publish)["resolve-release"]) if step.get("id") == "resolve"
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (["init", "-q"],):
+        subprocess.run(  # noqa: S603  # Why: fixed argv against throwaway repo created by this test.
+            ["git", "-C", str(repo), *args],  # noqa: S607  # Why: git from PATH, matching workflow checkout.
+            check=True,
+        )
+    (repo / "file.txt").write_text("x", encoding="utf-8")
+    subprocess.run(  # noqa: S603  # Why: fixed argv against throwaway repo created by this test.
+        ["git", "-C", str(repo), "add", "file.txt"],  # noqa: S607  # Why: git from PATH.
+        check=True,
+    )
+    subprocess.run(  # noqa: S603  # Why: fixed argv against throwaway repo created by this test.
+        [  # noqa: S607  # Why: git from PATH.
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "c",
+        ],
+        check=True,
+    )
+    for tag in tags:
+        subprocess.run(  # noqa: S603  # Why: fixed argv against throwaway repo created by this test.
+            ["git", "-C", str(repo), "tag", tag],  # noqa: S607  # Why: git from PATH.
+            check=True,
+        )
+    sha = subprocess.run(  # noqa: S603  # Why: fixed argv against throwaway repo created by this test.
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],  # noqa: S607  # Why: git from PATH.
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    gh_output = tmp_path / "github_output.txt"
+    gh_output.write_text("", encoding="utf-8")
+    curl_stub = f'curl() {{ printf "%s" "{pypi_status}"; }}\n'
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(gh_output),
+        "EVENT_NAME": event_name,
+        "INPUT_TAG_NAME": "",
+        "GITHUB_REF_NAME": tags[0] if tags else "",
+        "WORKFLOW_RUN_EVENT": wf_event,
+        "WORKFLOW_RUN_CONCLUSION": wf_conclusion,
+        "WORKFLOW_RUN_SHA": sha,
+        "DIST_NAME": "taskq-py",
+    }
+    proc = subprocess.run(  # noqa: S603  # Why: execute reviewed workflow shell with a fixed curl double.
+        ["bash", "-c", curl_stub + str(step.get("run", ""))],  # noqa: S607  # Why: bash from PATH.
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == want_rc, proc.stdout + proc.stderr
+    if want_publish is not None:
+        outputs = dict(
+            line.split("=", 1)
+            for line in gh_output.read_text(encoding="utf-8").splitlines()
+            if "=" in line
+        )
+        assert outputs.get("should_publish") == want_publish, outputs
+        if want_publish == "true":
+            assert outputs.get("tag_name") == "v1.2.3", outputs
+
+
+@pytest.mark.parametrize(
+    ("ci_status", "ci_conclusion", "want_already_green"),
+    [
+        pytest.param("in_progress", "none", "false", id="in-progress-defers-to-workflow-run"),
+        pytest.param("completed", "success", "true", id="already-green-hands-off-directly"),
+        pytest.param("completed", "failure", "false", id="red-ci-does-not-hand-off"),
+    ],
+)
+def test_release_please_check_ci_hands_off_only_when_ci_already_green(
+    ci_status: str,
+    ci_conclusion: str,
+    want_already_green: str,
+    tmp_path: Path,
+) -> None:
+    """release-please checks ci.yaml in one shot (zero polling): if CI already
+    finished green it calls publish.yml immediately; otherwise it defers to
+    publish.yml's workflow_run trigger."""
+    release_please = next(wf for wf in _WORKFLOWS if wf.name == "release-please.yml")
+    step = next(
+        step
+        for step in _steps(_jobs(release_please)["release-please"])
+        if step.get("id") == "check-ci"
+    )
+    script = str(step.get("run", ""))
+    assert "sleep " not in script and "while " not in script, script
+
+    sha = "a" * 40
+    runs_json = json.dumps(
+        {
+            "workflow_runs": [
+                {
+                    "id": 91,
+                    "head_sha": sha,
+                    "event": "push",
+                    "status": ci_status,
+                    "conclusion": ci_conclusion,
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            ]
+        }
+    )
+    gh_output = tmp_path / "github_output.txt"
+    gh_output.write_text("", encoding="utf-8")
+    gh_stub = 'gh() { printf "%s" "${GH_RUNS_JSON}"; }\n'
+    proc = subprocess.run(  # noqa: S603  # Why: execute reviewed workflow shell with a fixed gh double.
+        ["bash", "-c", gh_stub + script],  # noqa: S607  # Why: bash from PATH.
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(gh_output),
+            "GH_REPO": "owner/repo",
+            "COMMIT_SHA": sha,
+            "GH_RUNS_JSON": runs_json,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    outputs = dict(
+        line.split("=", 1)
+        for line in gh_output.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert outputs.get("ci_already_green") == want_already_green, outputs
+
+
+# --- one uv across CI and the images ------------------------------------------------------------
+
+
+def test_ci_and_the_images_pin_the_same_uv_release() -> None:
+    """The uv the release path resolves with must be the uv the images build with.
+
+    A floating `astral-sh/setup-uv` installs whatever uv is newest at run time,
+    while the production Dockerfile, the shipped example image and the compose
+    admin service pin `0.13.10`. A resolution difference between those two
+    clients is invisible until a lock or a flag is interpreted differently, and
+    the job that would notice is on the release path. Both sides are read here,
+    in one place, so a bump has to move all of them together.
+    """
+    action = _ACTION_DIR / "setup-uv-env" / "action.yml"
+    install = next(
+        step
+        for step in _steps(cast(_YamlMap, _load_yaml(action).get("runs") or {}))
+        if "astral-sh/setup-uv" in str(step.get("uses", ""))
+    )
+    assert re.search(r"@[0-9a-f]{40}$", str(install.get("uses", ""))), (
+        "setup-uv itself must be pinned by commit: pinning only the uv binary "
+        "still lets a mutable action tag replace the installer"
+    )
+    pinned = str(cast(_YamlMap, install.get("with") or {}).get("version", ""))
+    assert re.fullmatch(r"\d+\.\d+\.\d+", pinned), (
+        "the shared setup action must pin a uv release through `version:`; without it "
+        f"setup-uv installs the newest release at run time (got {pinned!r})"
+    )
+
+    version_claim = re.compile(r"(?:astral-sh/uv:|uv==)\s*(\d+\.\d+\.\d+)")
+    claimed: dict[str, set[str]] = {}
+    for relative in ("Dockerfile", "examples/Dockerfile", "docker-compose.yml"):
+        text = (_REPO_ROOT / relative).read_text(encoding="utf-8")
+        found = set(version_claim.findall(text))
+        assert found, f"{relative} no longer pins a uv release this guard can read"
+        claimed[relative] = found
+    mismatched = {
+        relative: sorted(versions) for relative, versions in claimed.items() if versions != {pinned}
+    }
+    assert not mismatched, (
+        f"CI's uv ({pinned}) and the images disagree, so the release path and the shipped "
+        f"image build with different clients: {mismatched}"
     )

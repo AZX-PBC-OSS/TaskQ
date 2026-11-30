@@ -28,6 +28,188 @@ Mechanics live in the canonical guides (linked throughout); this page is about *
 
 ---
 
+## PostgreSQL support policy: `cloud major - 1`
+
+TaskQ's supported PostgreSQL window is one major behind the newest major that has reached
+majority managed-cloud GA adoption — and never older. The managed platforms (AWS RDS/Aurora,
+Azure Flexible Server, Google Cloud SQL) run PostgreSQL **18.6** today, so the window is
+**18.6+ and 19**: PG 18.6 is the floor, PG 19 is supported. The floor is the 18.6 PATCH level — the
+one the managed clouds run — not the 18.0 major release: earlier 18.x patch releases are refused
+too. PG 19 works with nothing to configure on your side; no environment variable decides which
+server generation you are on.
+
+Three consequences worth planning around:
+
+* **The floor is enforced, not just documented.** `taskq migrate`, `TaskQ.open()`, and worker
+  startup probe the server once (no extra round trip on a direct connection) and raise
+  `UnsupportedPostgresVersionError` below 18.6, naming the detected version, the 18.6 floor,
+  and the upgrade path. Each of those entry points refuses an older server before applying
+  migrations or starting queue work, so their pre-18 connections never meet a PG 18 syntax error
+  at the first claim.
+* **18.6 is the baseline to *test* on, not 18.7.** Managed clouds trail the community patch
+  releases, so a setting or statement that only works from a `.7` patch is a defect for hosted
+  users. TaskQ does not depend on those patches, and the dedicated `pg18-6-regression` CI lane
+  (which boots the exact 18.6 image, unlike the other lanes' floating `18-alpine`) is what pins
+  that.
+* **Between 18.6 and 19 nothing is a feature flag.** A PG 19 server is supported exactly like a
+  PG 18.6 one. On a direct connection, the one behaviour that differs is chosen from that
+  connection's own startup metadata; a declared transaction-mode pooler uses the safe PG 18.6
+  render instead of trusting the pooler's startup answer:
+
+  | | PostgreSQL 19 | PostgreSQL 18.6 |
+  |---|---|---|
+  | Idempotent `enqueue` / `enqueue_batch` on an existing key | 1 round trip (unlocked `ON CONFLICT ... DO SELECT`) | 2 round trips (`DO NOTHING` + read-back) |
+  | Workflow run-key claim of an existing run | 1 statement returns the existing run (see below) | 2 statements, and the read is a second snapshot |
+  | Emit-capacity stamp of an existing record | 1 statement returns the stored bound (see below) | 2 statements |
+
+  Those last two rows carry one qualification. Every workflow create runs inside a
+  transaction the statement helper does not own. On a declared **transaction-mode pooler**
+  (`TASKQ_PG_IS_POOLED`), the workflow bundle therefore selects the PG 18.6 floor render before
+  the write; it does not issue a version query or attempt a rejected PG 19 render inside the
+  caller's transaction. A direct pool (the default, and every deployment that does not declare a
+  pooler) trusts the connection's own handshake and pays no extra round trip. The same topology
+  rule applies to enqueue: pooler-facing bundles stay on the floor, while direct PG 19 bundles
+  use the one-round-trip render only on connections whose metadata reports PG 19.
+
+  None of these write on a collision — the arbiter skips the row — so neither generation pays
+  dead-tuple churn for a duplicate. `taskq doctor`'s engine line names which of the two you are
+  on. During a rolling upgrade, a direct pool can hold connections to both server versions and
+  chooses from each connection's metadata. A declared pooler deliberately keeps the floor render
+  for the whole bundle, including when its startup metadata claims PG 19; it does not re-probe or
+  retry a rejected render. Declare the pooler topology explicitly rather than relying on a
+  startup packet to identify the backend version.
+  Remaining
+  PG 19-only operations (`REPACK` and `WAIT FOR LSN`) are deliberately
+  **not** wrapped: TaskQ ships no `repack` CLI verb and no replica-router — they are DBA
+  operations run in `psql`, and the candid guidance for both lives in
+  [runbooks.md](runbooks.md#repacking-a-bloated-hot-table-on-pg-19-repack-concurrently) and
+  [runbooks.md: read-your-writes on a replica](runbooks.md#read-your-writes-on-a-read-replica-pg-19-wait-for-lsn).
+
+---
+
+## PostgreSQL 19 on the server: what changed under TaskQ
+
+PG 19 works with nothing configured on your side — everything below is automatic or
+optional tuning, verified against the 19.0 GA names. None of it is gated by a TaskQ
+setting; the one behaviour TaskQ itself varies (the idempotent enqueue statement above)
+is chosen per connection, never per configuration.
+
+**The engine improvements TaskQ already benefits from.**
+
+- **Targeted `NOTIFY` wakeups.** A `NOTIFY` wakes only the backends actually listening
+  on that channel, instead of every listener in the cluster. TaskQ's dispatch wakeups
+  (`taskq_wake_{schema_tag}` and the leader channel) get lower wakeup latency and less
+  thundering-herd load on a large fleet for free; no configuration, and the LISTEN-based
+  dispatch design is unchanged.
+- **`jit = off` is the server default.** PG 19 turns JIT compilation off by default,
+  which is the setting TaskQ already required for the queue role (the 45x dispatch
+  regression under `jit_above_cost` is documented in
+  [§4: Database performance knobs](#database-performance-knobs)). Keep the
+  `ALTER ROLE taskq SET jit = off` while your floor is 18.6 — on PG 18.6 the default is
+  still `on` and the safeguard is essential there. The repo's Compose file keeps
+  `-c jit=off` for the same reason.
+- **`max_locks_per_transaction` doubled to 128.** PostgreSQL 19's lock size allocation
+  changed, so doubling an explicitly tuned pre-19 value is the rule of thumb for
+  preserving its former shared-table capacity, not a free doubling of that capacity.
+  The default does double the fast-path groups available to eligible relation locks
+  (partitioned-table access included), but advisory locks never use that relation-only
+  fast path: TaskQ's per-actor, per-queue and sweep advisory locks still occupy the
+  shared lock table. PostgreSQL 19's `pg_stat_lock.fastpath_exceeded` counts, per lock
+  type, acquisitions that missed the fast-path slot limit. A growing count on relation
+  locks is a signal that raising this GUC at server start can help; it says nothing
+  about advisory-lock capacity.
+- **`io_min_workers` / `io_max_workers` replace `io_workers`.** Under
+  `io_method = worker` (the setting TaskQ standardises on —
+  [§4](#database-performance-knobs)), the PG 18 `io_workers` GUC is renamed and split
+  into a floor and a ceiling for the shared I/O worker pool, so a lightly-loaded server
+  no longer pays idle workers. Update any `ALTER SYSTEM SET io_workers` from a PG 18
+  tuning pass: on 19 it is not a valid name, and the equivalent is
+  `io_max_workers` (with `io_min_workers` for the warm floor).
+- **Parallel index autovacuum.** Autovacuum can now use parallel workers to build the
+  index vacuums of one table, which is exactly the shape of TaskQ's big archival tables
+  (`jobs_archive` carries several indexes and the most dead tuples). Two names, both
+  verified on 19.0:
+  - server-wide: `autovacuum_max_parallel_workers`, default **0** (off), reloadable —
+    `SELECT pg_reload_conf();` after `ALTER SYSTEM SET` — and further limited by
+    `max_parallel_workers` and available worker processes; raise that ceiling too when
+    the target exceeds that ceiling;
+  - per-table: the `autovacuum_parallel_workers` **storage parameter**, default `-1`
+    (inherit the server value). It can only lower or disable the table's effective
+    degree relative to the server cap — `0` disables it — never enable parallelism
+    while `autovacuum_max_parallel_workers = 0`. Use it to protect `jobs` or another
+    multi-index hot table while allowing a higher degree on the archival tables.
+    A storage parameter is per relation, which matters for the archive tables in
+    hypertable mode: plain PostgreSQL refuses it on a partitioned parent
+    (`cannot specify storage parameters for a partitioned table`, with the hint to
+    set it on the leaf partitions instead), so the value has to land on each chunk.
+    TimescaleDB propagates a hypertable `ALTER TABLE ... SET` to its chunks — the
+    behaviour the shipped `01.00.44_01` storage-tuning migration relies on — and
+    `jobs` itself is never a hypertable, so setting it there is a plain-table
+    `ALTER` in every mode.
+- **Read queries mark pages all-visible.** Plain `SELECT`s can now set the visibility
+  map's all-visible bit on pages they read, so the next autovacuum skips them. TaskQ's
+  read-heavy admin/insight scans of hot `jobs` pages reduce the vacuum work those pages
+  would otherwise owe; nothing to configure.
+- **Faster foreign-key checks against an unpartitioned referenced table.** The new
+  fast path applies when the referenced table is not partitioned: it bypasses SPI and
+  directly probes the referenced table's unique index instead of running the check
+  through a freshly planned SPI query. That makes TaskQ's own FK maintenance (and your
+  migration backfills against `jobs`-referencing tables) cheaper on 19; temporal
+  constraints and action triggers such as `CASCADE` keep the existing path.
+- **PG 18 context: eager freezing stays tuned the same way.**
+  `vacuum_max_eager_freeze_failure_rate` (PG 18) still governs how aggressively vacuum
+  eagerly freezes pages on the same copy of the budget logic; nothing about it changed
+  on 19, and the shipped migrations do not touch it.
+
+**Observability and plan stability on 19.**
+
+- `pg_stat_autovacuum_scores` shows each table's current vacuum and analyze score
+  components before maintenance fires. The `autovacuum_vacuum_score_weight` scales the
+  dead-tuple threshold component, `autovacuum_analyze_score_weight` scales the
+  modified-row analyze component, and `autovacuum_vacuum_insert_score_weight`
+  scales insert-driven vacuum activity. On a TaskQ fleet the view helps answer "is
+  `jobs` approaching a vacuum before the next sweep storm?" without waiting for the
+  vacuum's own log line; its snapshot can differ from the autovacuum worker's later
+  view, so it is prioritisation evidence, not a scheduling guarantee.
+- `pg_stat_lock` (with `fastpath_exceeded`, above) turns relation fast-path pressure
+  from a guess into a per-lock-type counter. `pg_stat_recovery` reports recovery
+  progress on a standby; it returns no row on a primary or without `pg_read_all_stats`.
+- `EXPLAIN (ANALYZE, IO)` reports prefetch-queue and issued-I/O request statistics
+  beside the plan, which can separate a dispatch-claim plan's I/O behaviour from lock
+  wait when read beside `pg_stat_activity`.
+- `pg_plan_advice` and `pg_stash_advice` are opt-in extensions for generating and
+  applying plan advice, not captured plans. Load `pg_plan_advice` before using
+  `EXPLAIN (PLAN_ADVICE)`; `pg_stash_advice` additionally needs `CREATE EXTENSION` and
+  must be loaded in every session that should apply its stash, normally through
+  `shared_preload_libraries` plus a restart. They can constrain and reproduce planner
+  choices on the admin reads and your own queries. TaskQ does not install or configure
+  either extension, and its direct dispatcher pool already pins
+  `plan_cache_mode = force_custom_plan` (the generic-plan hazard is documented in
+  [§4](#database-performance-knobs)).
+- **Wait-event renames.** Two `pg_stat_activity` pairs change, and on 19 both halves of
+  each pair change together: 18's type/event pair (`BufferPin`, `BufferPin`) is reported
+  as (`Buffer`, `BufferCleanup`), and 18's `LWLock` event `BufferContent` is replaced by
+  three more precise events under the new `Buffer` type — `BufferShared`,
+  `BufferShareExclusive`, and `BufferExclusive`. A dashboard or alert matching an 18-era
+  `wait_event_type`/`wait_event` pair exactly must update **both** columns before the
+  fleet upgrades, or it silently stops matching — swapping only the event name and
+  keeping `wait_event_type = 'LWLock'` matches nothing either. The strings the server you
+  are actually on reports are one query away: `SELECT type, name FROM pg_wait_events`,
+  available as the `pg_wait_events` view on every supported major (18.6+ and 19).
+
+**Why TaskQ's unlocked `INSERT ... ON CONFLICT DO SELECT` stays unlocked.** The
+statement omits every row-locking clause on purpose. In PostgreSQL 19, adding
+`FOR SHARE` / `FOR UPDATE` (or their weaker siblings) to an `ON CONFLICT DO SELECT`
+would, per `nodeModifyTable.c::ExecOnConflictLockRow`, raise
+`ERRCODE_CARDINALITY_VIOLATION` (`21000`) on in-batch duplicates (`[key1, key1]`), add
+tuple-lock heap and WAL write amplification (the zero-write-amp property is the point
+of the statement), require `UPDATE` privilege on the table, and block on running
+workers' row locks — falsely tripping `IdempotencyKeyLockTimeoutError` under
+`SET LOCAL lock_timeout`. The dedup answer comes from the arbiter's own uniqueness, not
+from a lock; nothing in the consumer path needs the row held.
+
+---
+
 ## Contents
 
 1. [The operating model in five minutes](#1-the-operating-model-in-five-minutes)
@@ -365,8 +547,20 @@ A worker holds **up to four pools plus dedicated connections**:
 | `leader_conn` | 1 | **direct** | advisory-lock election (every worker) |
 | leader-only monitor + cron | +2 | **direct** | only on the elected leader |
 
-- Idle floor: pools open with `min_size=1`, so an idle worker holds **5 sessions (7 as leader)**,
-  growing under load to the maxima.
+- Warm-up and idle expiry: the dispatcher, heartbeat, and worker pools open one warm connection
+  (`init_size=1`); the conditional slot pool instead fully warms its `max_concurrency + 1`
+  connections. At the default `TASKQ_POOL_MIN_SIZE=auto`, every pool MAINTAINS a floor of one
+  (the resolution is one per pool on a static DSN and zero when a credential provider is active,
+  where a pinned connection could
+  never rotate onto a fresh credential). A worker without the conditional slot pool therefore
+  settles at **5 sessions (7 as leader)**: one per role pool (dispatcher, heartbeat, worker), the
+  LISTEN connection, the election connection, plus the leader's monitor and cron connections. On
+  the per-slot path the maintained slot-pool floor makes it **6 sessions (8 as leader)** once
+  connections above that floor expire. The floor connections are
+  exempt from `TASKQ_POOL_MAX_INACTIVE_LIFETIME`; every connection above the floor expires after
+  that lifetime (jittered by up to ±25% per pool so a fleet booted together does not recycle on
+  one tick) and reopens on demand. Set `TASKQ_POOL_MIN_SIZE=0` for the older fully-recycling
+  shape, where the role pools drain to zero and the next caller pays the connect.
 - Default worker (`max_concurrency=8`): 10 direct + 12 pooled = **22 max**; 24 on the leader.
 - Per-slot path (LOOP-scope connection registered, `max_concurrency > 1`): add
   `max_concurrency + 1` direct; at the default `max_concurrency=8` that is **19 direct +
@@ -479,7 +673,7 @@ widening any of the three timeouts above raises this worst case by the same amou
 
 ### Database performance knobs
 
-Four Postgres-side settings worth deciding deliberately: each closes a measured incident class.
+Five Postgres-side settings worth deciding deliberately: each closes a measured incident class.
 
 **`jit = off` for the queue role.** During enqueue/dispatch churn the planner's cost model crosses
 `jit_above_cost` (measured at a planner cost of ~4.5M on a busy `jobs` table) and JIT compilation
@@ -491,7 +685,8 @@ ALTER ROLE taskq SET jit = off;
 
 or per-pool, with no role-level access, by appending
 `?options=-c%20jit%3Doff` (URL-encoded `-c jit=off`) to the DSN's query string. The repo's
-`docker-compose.yml` carries the equivalent commented block.
+`docker-compose.yml` passes `-c jit=off` on its Postgres service command, so the dev database has
+the safeguard without an operator remembering it.
 
 **Statement-cache sizing: set for you.** asyncpg caches prepared statements per connection in an
 LRU of `statement_cache_size` entries (asyncpg default: 100, evicted after
@@ -499,45 +694,134 @@ LRU of `statement_cache_size` entries (asyncpg default: 100, evicted after
 texts than 100 (`list_jobs` emits 384+ filter-combination variants, and the admin pages add more)
 so a client or dashboard whose filters vary thrashed the default cache: a measured **90-96 %
 steady-state miss rate**, *slower than disabling the cache entirely* (each miss re-pays the
-Parse/Describe round trips, +10-40 ms/call at managed-PG RTT). Every pool TaskQ builds now passes
-`statement_cache_size=512` and `max_cached_statement_lifetime=3600`, enough for the variant space
-with headroom, and no needless re-prepares on long-running workers. The write hot loop (dispatch,
-enqueue, terminal writes, sweeps) is textually stable and unaffected.
+Parse/Describe round trips, +10-40 ms/call at managed-PG RTT). TaskQ's role-aware builders pass
+`statement_cache_size=512` and `max_cached_statement_lifetime=3600` by default, enough for the
+variant space with headroom, subject to the pooler overrides below. The per-slot actor pool caps
+its cache at 32 entries because actor SQL is not a closed statement family; at the 128 KiB
+cacheable cap that bounds large-text retention to 4 MiB per slot rather than 64 MiB. The write hot
+loop (dispatch, enqueue, terminal writes, sweeps) is textually stable and unaffected.
 
 Both knobs are settings, not hard-coded constants: `TASKQ_STATEMENT_CACHE_SIZE` and
 `TASKQ_MAX_CACHED_STATEMENT_LIFETIME` (fields `statement_cache_size` / `max_cached_statement_lifetime`
 on `TaskQSettings`) flow into every pool TaskQ builds. `0` is meaningful on each: the cache
-disabled, or no lifetime cap. These knobs apply **only to pools TaskQ builds**: bring-your-own
-pools (`WorkerConnections` factories, a caller-supplied `pool=`) must set the same two
-`create_pool` kwargs themselves: TaskQ cannot resize a pool it did not build.
+disabled, or no lifetime cap.
 
-One deployment must set them to `0` regardless: behind a transaction-mode pooler
+**A third knob is what makes the largest statements cacheable at all.**
+`TASKQ_MAX_CACHEABLE_STATEMENT_SIZE` (bytes, default 128 KiB) is asyncpg's cap on the statement
+text it will prepare; its own default is 15 KiB, which is below the rendered dispatch claim
+(~20 KB comment-stripped; the reclaim sweep is ~5 KB), so the claim was re-parsed and re-planned on
+every round no matter what the cache size said. Those sizes are measured and pinned by
+`tests/test_sql_comment_strip.py`, not estimated. TaskQ's role-aware builders pass the raised cap explicitly. The
+standalone `make_pg_pool_factory` intentionally retains asyncpg's 15 KiB default because it has no
+role/topology argument: a standalone dispatcher must not cache that claim without the custom-plan
+guard. What the raised cap allows is bounded by
+`TASKQ_MAX_CACHEABLE_STATEMENT_SIZE x TASKQ_STATEMENT_CACHE_SIZE` per connection, and prepared
+statements invite PostgreSQL's generic-plan switch after five executions - a generic plan cannot
+see the bound values' selectivity, the shape that once made a claim round admit a few rows where
+fifty were due. Direct dispatcher connections therefore set `plan_cache_mode = force_custom_plan`
+at connect and again in the same batch as each release reset (no startup-packet parameter and no
+extra statement or round trip in the claim round). Behind a prepared-statement-capable transaction pooler the
+dispatcher instead keeps asyncpg's 15 KiB cacheable cap for the claim, so it remains an unnamed,
+custom-planned statement rather than depending on session state across a server remap. The round's
+row work is also bounded structurally under `force_generic_plan`
+(`tests/test_dispatch_fleet_scope_bound.py`). These knobs apply **only to pools TaskQ builds**: bring-your-own
+pools (`WorkerConnections` factories, a caller-supplied `pool=`) must set the same three
+`create_pool` kwargs themselves: TaskQ cannot resize a pool it did not build. A standalone
+`make_pg_pool_factory` caller raising the cacheable cap for a dispatcher must also install the
+`force_custom_plan` protection; `build_worker_connections` is the role-aware path that does both.
+
+One topology forces them to `0` regardless: behind a transaction-mode pooler
 (`TASKQ_PG_IS_POOLED=true`; PgBouncer `pool_mode=transaction` and friends remap server connections
 between statements, so a cached prepared statement's Parse and Bind can land on different server
 connections and fail with SQLSTATE `26000`). TaskQ then forces `statement_cache_size=0` and
-`max_cached_statement_lifetime=0` on every pool it builds, overriding these two knobs, and treats
-the pooler-remap statement errors as transient.
+`max_cached_statement_lifetime=0` on every pooler-facing pool it builds, overriding these two
+knobs, and treats the pooler-remap statement errors as transient. A genuinely split-DSN topology
+keeps the cache on the direct roles (`TASKQ_PG_DSN_DIRECT` names a different, non-pooler endpoint);
+a PgBouncer >= 1.21 configured with `max_prepared_statements > 0` can keep caching on the pooled
+roles too, via `TASKQ_PG_POOLER_PREPARED_STATEMENTS=true`.
 
-**Autovacuum overrides for the hot tables.** `jobs` and `job_events` turn over hard; the default
-`autovacuum_vacuum_scale_factor` (0.2 of the table) lets bloat accumulate until vacuums are rare
-and huge. Per-table overrides, tuned for queue churn:
+**Hot-table storage and autovacuum tuning ships as a migration.**
+`01.00.44_01_pre_pg18_storage_tuning.sql` sets per-table reloptions on the five
+high-churn in-place tables (`jobs`, `rate_limit_buckets`, `reservation_slots`,
+`wf_step_ledger`, `wf_signals`): `fillfactor` 80 on `jobs`, 70 on
+`rate_limit_buckets`/`reservation_slots`, 85 on
+`wf_step_ledger`/`wf_signals`, and vacuum arms of 1-2%
+with an explicit row threshold and a bounded
+`autovacuum_vacuum_max_threshold` (200k on `jobs`, where a whole-table scale factor would never
+fire on a queue that grows faster than it is vacuumed).
+`01.00.44_04_pre_pg18_event_storage_tuning.sql` sets the append-only
+`job_events` table's INSERT-driven vacuum arm; it is a separate file because,
+when `job_events` is a TimescaleDB hypertable, the setting propagates to
+every chunk and that walk must not hold the other tables' locks.
+`01.00.44_05`/`_06` apply the same vocabulary to the remaining hot and archive
+tables (`wf_node_progress`, `wf_emit_capacity`, `wf_outbox`, `wf_edge`,
+`wf_join_fire`, `wf_node_stream`, `wf_step_cache`, `job_attempts`,
+`rate_limit_window_entries`, `jobs_archive`, `job_attempts_archive`), the
+archive arm hypertable-isolated and guarded. The round's
+`01.00.44_07`..`_09` files move the large columns (payloads, results,
+tracebacks, signal/outbox documents) to LZ4 TOAST compression: values written
+from then on use lz4, existing rows convert as they are rewritten, and on a
+server built without LZ4 the files apply nothing.
+An adopter gets that tuning from
+`taskq migrate up`; there is nothing to copy, and hand-written `ALTER TABLE ... SET (...)` values
+override it. If you re-tune for your own churn, read the migration's per-table reasoning first and
+keep the bounded `autovacuum_vacuum_max_threshold`: the scale factor alone leaves a large table
+vacuumed too rarely.
+
+**Adding a `NOT NULL` column to a live hot table: two statements, no rewrite.** PostgreSQL 18
+separates "enforce this from now on" from "prove the existing rows already satisfy it", which is
+exactly what a table under write pressure needs. The syntax is a **constraint**, not a column
+alteration — `ALTER COLUMN ... SET NOT NULL NOT VALID` is a syntax error on every release:
 
 ```sql
-ALTER TABLE {schema}.jobs SET (autovacuum_vacuum_scale_factor = 0.01,
-                               autovacuum_vacuum_insert_scale_factor = 0.05,
-                               autovacuum_vacuum_cost_limit = 2000);
-ALTER TABLE {schema}.job_events SET (autovacuum_vacuum_scale_factor = 0.01,
-                                     autovacuum_vacuum_insert_scale_factor = 0.05,
-                                     autovacuum_vacuum_cost_limit = 2000);
+-- 1. AFTER the backfill, record the constraint without scanning existing rows. New inserts
+--    and updates carrying NULL are rejected immediately; the brief lock is catalogue-only
+--    (measured: AccessExclusiveLock).
+ALTER TABLE taskq.jobs
+  ADD CONSTRAINT jobs_tenant_id_nn NOT NULL tenant_id NOT VALID;
+
+-- 2. Prove the existing rows. This scan does NOT block reads or writes (measured:
+--    ShareUpdateExclusiveLock — it conflicts with VACUUM and other maintenance DDL, not DML).
+ALTER TABLE taskq.jobs VALIDATE CONSTRAINT jobs_tenant_id_nn;
 ```
 
-The *insert* scale factor is the one that matters for an append-heavy table: dead-tuple thresholds
-alone may never fire autovacuum (which also refreshes the statistics the planner needs).
+Order it around the backfill: deploy writers that populate the column, add the column
+(metadata-only, no rewrite without a `DEFAULT`), backfill in bounded batches **while it is still
+nullable**, then add and validate the constraint. Do not add the constraint before the backfill:
+`NOT VALID` skips the initial validation scan but still enforces on every later insert and update,
+so even an ordinary status transition on an existing NULL row fails (pinned on live PG 18 in
+`tests/test_pg18_storage_and_skip_scan.py`). A plain `ALTER COLUMN ... SET NOT NULL` instead takes
+`AccessExclusiveLock` and scans the whole table under it — on a 10M-row `jobs` that is a write
+outage for as long as the scan takes.
+
+On a TimescaleDB hypertable the same two statements run against the parent and TimescaleDB
+propagates them: measured on `timescale/timescaledb:2.32.1-pg18`, the `NOT VALID` constraint lands
+on every existing chunk (`convalidated = false` per chunk), `VALIDATE CONSTRAINT` on the parent
+validates the parent and all of its chunks, and a chunk created afterwards inherits the validated
+constraint. Plan the validation for a low-churn window anyway: it walks every chunk's rows.
+
+The verification is one row in `pg_constraint` — `convalidated = true` for the constraint on both
+the table and (on a hypertable) each chunk. `taskq doctor`'s hot-table health line is the
+independent signal that the table tolerated all of this: a new-page-update ratio that jumps after
+the change says the added column's writes no longer fit the fillfactor you tuned for.
+
+The *insert* scale factor is what matters for an append-only table: dead-tuple thresholds alone
+may never fire autovacuum (which also refreshes the statistics the planner needs), so
+`job_events` keeps its shipped `autovacuum_vacuum_insert_scale_factor`.
 
 **`fillfactor` (70-90): consider, don't copy.** Job rows are written once, then updated in place
 through their status transitions; a lowered `fillfactor` keeps those updates HOT (same page, no
 index churn). Try 80-90 on `jobs` only if profiling shows HOT-chain fragmentation; changing it
 rewrites the table (`VACUUM FULL` / `pg_repack`), so measure before and after.
+
+**`io_method = worker`, never `io_uring` as a fleet default.** PostgreSQL 18 added the
+`io_method` server setting, which selects how backends perform I/O (`sync`, `worker`, or
+`io_uring`). Leave it at the default `worker`: `io_uring` is not offered on Azure Flexible
+Server or AWS RDS, and Docker's default seccomp profile blocks the syscalls it needs, so a
+cluster tuned for it on bare metal then fails to start on the platform you actually deploy to.
+`worker` is what `docker-compose.yml` and every CI container run, and nothing in TaskQ needs
+anything else. If a host genuinely exposes `io_uring` and you have measured a win there, opt in
+per-deployment — do not make it the setting new clusters inherit.
 
 ---
 
@@ -1435,12 +1719,13 @@ The cells that matter to the decision framework below:
   number in this section (the 6.20x storage reduction, the 4.6x/9.3x cold-read wins, the
   decompression GUC prerequisite, the first-tick DML-decompression catch-up) — is
   **`timescale-tsl` only**. Under the `timescale-apache` license the server refuses every
-  compression API (measured on 2.30.1), and `vanilla` has no extension at all: in both, the
-  archive tables stay rowstore.
+  compression API (measured on the pinned `2.32.1-pg18` image), and `vanilla` has no extension
+  at all: in both, the archive tables stay rowstore.
 * **Policy-driven chunk-drop retention also exists in exactly one mode.** The retention
   policies — and therefore the policy floor, the faster drains, the first-run aged-tail drop,
   and the watermark gap — are **`timescale-tsl` only** too: the apache license refuses
-  `add_retention_policy` alongside the compression APIs (measured on 2.30.1).
+  `add_retention_policy` alongside the compression APIs (measured on the pinned `2.32.1-pg18`
+  image).
 * **In `timescale-apache` and `vanilla`, retention is the row-level sweeps, full-range** —
   bounded batch deletes, `expire_at` honored exactly, the event-prune watermark kept on every
   deletion. The two modes differ in one cell only: the apache mode's hypertables (faster
@@ -1506,8 +1791,8 @@ modes, so treat a count anomaly there with suspicion, not as an engine cost.
 4. **Raise the decompression budget before relying on the columnstore.**
    `timescaledb.max_tuples_decompressed_per_dml_transaction` defaults to 100000, and at that
    default the archive-expiry sweep hard-errors on compressed chunks with
-   `ConfigurationLimitExceededError` (measured: one 10k-row expiry batch decompressed 356633
-   tuples). The deploy probes the setting and logs
+   `ConfigurationLimitExceededError` (one 10k-row expiry batch decompressed 356633
+   tuples in the recorded run, whose image its own result file names). The deploy probes the setting and logs
    `hypertable-decompression-budget-at-default` when it sees the default — raise it (or set `0`
    = unlimited) server-wide, don't ignore the warning.
 5. **Bounded runs convert anyway.** `migrate up --phase pre`, `--target`, and `--max-steps` all
@@ -1535,7 +1820,7 @@ modes, so treat a count anomaly there with suspicion, not as an engine cost.
   durations collapse to the floor probe plus an empty-window index scan. "The expiry sweep
   deletes nothing" is the floor **working** on this mode — but it is not the ONLY zero, and the
   two must be told apart. On a compressed chunk, an expiry DELETE's **first execution can
-  silently skip the qualifying rows that chunk holds** (measured on 2.30.1, deterministic,
+  silently skip the qualifying rows that chunk holds** (deterministic,
   independent of `max_tuples_decompressed_per_dml_transaction` and of every
   `enable_dml_decompression`-family GUC: a probe with 40 qualifying rows — 12 in young chunks,
   28 in compressed ones — deleted 12 on the first execution, then 28 on the second, then 0;

@@ -176,13 +176,29 @@ async def test_reregistration_wins_when_the_pop_commits_in_the_arbiters_window(
     module_pg_schema: ModulePgSchema,
     module_pg_pool: asyncpg.Pool,
 ) -> None:
-    """Interleave 2: the pop commits between the arbiter's DO NOTHING and
-    the follow-up SELECT's snapshot. RED on main (RuntimeError), green
-    with the retry: the re-registration wins a NEW row."""
+    """Interleave 2: the pop commits after the arbiter decided.
+
+    On PostgreSQL 18 the arbiter's ``DO NOTHING`` is followed by a second
+    statement, and the pop commits inside that gap: the follow-up SELECT's
+    snapshot finds NOTHING and the unguarded code raised ``RuntimeError``
+    ("ON CONFLICT fired but follow-up SELECT found no row"). The retry makes the
+    re-registration win a NEW row — the pair really is free by then.
+
+    A server with ``ON CONFLICT DO SELECT`` asks once and cannot observe a
+    delete that commits after it, so there the arbiter's own row answers: the
+    dedup wins, and the handle names the (already succeeded, now archived) job.
+    That is the same answer a duplicate enqueue gets when it is not racing at
+    all, and it is the better one — re-running work that already succeeded is
+    not what a re-used idempotency key asks for. What must hold on both is the
+    contract this test exists for: no internal error, the archive row intact,
+    and never two live rows holding the pair.
+    """
     schema = module_pg_schema.schema_name
     holder_id = await _seed_terminal_holder(clean_pg_conn, schema)
     sql = render(schema)
-
+    reported = int(
+        await clean_pg_conn.fetchval("SELECT current_setting('server_version_num')::int")
+    )
     gate_started = threading.Event()
 
     def mark_wrote() -> None:
@@ -209,14 +225,19 @@ async def test_reregistration_wins_when_the_pop_commits_in_the_arbiters_window(
         await module_pg_pool.release(conn)
 
     assert gate_started.is_set(), "the window hook must have run"
-    assert row.id != holder_id, "the re-registration must be a NEW job, not the holder"
-    assert row.status in ("pending", "scheduled"), f"the new job must be live, got {row}"
     rows = await _pair_rows(clean_pg_conn, schema)
-    assert len(rows) == 1 and rows[0]["id"] == row.id, (
-        f"exactly one live row must hold the pair (the new one), got {rows}"
-    )
     archived = await clean_pg_conn.fetchval(
         f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1',
         holder_id,
     )
     assert archived == 1, "the archive row must stand"
+    if reported >= 190000:
+        assert row.id == holder_id, "one statement answers with the row the arbiter saw"
+        assert row.status == "succeeded"
+        assert rows == [], "the popped pair holds no live row"
+    else:
+        assert row.id != holder_id, "the re-registration must be a NEW job, not the holder"
+        assert row.status in ("pending", "scheduled"), f"the new job must be live, got {row}"
+        assert len(rows) == 1 and rows[0]["id"] == row.id, (
+            f"exactly one live row must hold the pair (the new one), got {rows}"
+        )

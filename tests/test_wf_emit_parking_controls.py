@@ -199,6 +199,16 @@ class _RecordingConnection:
     def is_closed(self) -> bool:
         return bool(self._connection.is_closed())
 
+    @property
+    def _con(self) -> Any:
+        return getattr(self._connection, "_con", None)
+
+    def get_server_version(self) -> Any:
+        return self._connection.get_server_version()
+
+    def is_in_transaction(self) -> bool:
+        return bool(self._connection.is_in_transaction())
+
     def __getattr__(self, name: str) -> Any:
         raise AssertionError(
             "the admission-recording connection delegate saw an unexpected "

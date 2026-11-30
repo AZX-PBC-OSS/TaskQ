@@ -16,15 +16,16 @@ from typing import Any, Final
 import asyncpg
 
 from taskq._sql_render import render as shared_render
+from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql_fragments import emit_park_marker_core
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
-from taskq.workflows._sql_claim import current_claim_join
+from taskq.workflows._sql_claim import current_claim_join, fence_current_claim_sql
 from taskq.workflows._sql_finalize import validated_reservation_width
 from taskq.workflows._sql_status import absorbed_exists
 from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
 
-__all__ = ["wf_conn_fetchval"]
+__all__ = ["cancel_run_nodes", "wf_conn_fetchval"]
 
 #: the two claim doors may not disagree — the fleet's dispatch refuses a
 #: terminal flow's rows, so the in-process door's claim refuses the same.
@@ -470,39 +471,27 @@ UPDATE {schema}.jobs SET status = 'running' WHERE id = $1 AND status = 'pending'
 """
 
 CANCEL_ROOT_SQL_TEMPLATE = """
--- THE PRE-UPDATE CAPTURE (A9.4's truthful old state): the target CTE
--- locks the root row (FOR UPDATE) and captures its ACTUAL pre-update
--- status before the flip — the event's from_state is the row's own
--- prior state (a pending root records 'pending', a running root
--- 'running'), never a hardcoded value. The lock is the old-state race's
--- own control (B-1): whichever writer locks first establishes the
--- transition; the other captures the committed winner state afterwards.
--- The root UPDATE itself remains the seat's first row lock and the
--- cancel's linearization point (root-before-nodes).
-WITH target AS (
-    SELECT j.id, j.status::text AS from_state
-    FROM {schema}.jobs AS j
-    WHERE j.id = $1
-      AND j.status NOT IN ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned')
-    FOR UPDATE
-), flipped AS (
+-- THE PRE-UPDATE CAPTURE (A9.4's truthful old state): the UPDATE itself
+-- is the root row lock and the cancel's linearization point
+-- (root-before-nodes), and its RETURNING reads the write's own OLD row —
+-- the event's from_state is the row's actual prior state (a pending root
+-- records 'pending', a running root 'running'), never a hardcoded value.
+-- The row lock is the old-state race's own control (B-1): whichever writer
+-- locks first establishes the transition; the other's EPQ re-check sees
+-- the committed winner state, and OLD reports THAT version, so the event
+-- never names the snapshot's stale pre-image. A separate `FOR UPDATE`
+-- pre-read would pay a second lock acquisition and a second round of EPQ
+-- for the same fact.
+WITH flipped AS (
     UPDATE {schema}.jobs SET status = 'cancelled',
         error_class = '{wf_cancelled_class}',
         error_message = $2,
         finished_at = clock_timestamp(),
-        -- THE OPERATOR'S RECORD ($3 — the bounded, redacted wf_cancel
-        -- document carrying the operator's reason and principal): the
-        -- run's own durable answer to "who cancelled this and why",
-        -- written on the linearization row. Its readers are the run-level
-        -- audit trail and the admin job page's metadata display (the
-        -- exhaustive copy lives on the nodes); no in-process hook polls
-        -- it, because the root leaves 'running' in this same statement.
-        -- No migration: it rides metadata (the one writer is bound as a
-        -- jsonb parameter).
         metadata = metadata || $3::jsonb
-    FROM target
-    WHERE {schema}.jobs.id = target.id
-    RETURNING {schema}.jobs.id, status::text AS to_state, target.from_state
+    WHERE {schema}.jobs.id = $1
+      AND status NOT IN ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned')
+    RETURNING {schema}.jobs.id, status::text AS to_state,
+              OLD.status::text AS from_state
 ), evt AS (
     -- THE AUDIT LEG (the operator's march's battery finding): the
     -- cancel's flip IS a mutation — the events reader gets the
@@ -530,34 +519,7 @@ def _rebrace(fragment: str) -> str:
 
 CANCEL_NODES_SQL_TEMPLATE = """
 -- THE PRE-UPDATE CAPTURE (A9.4's truthful old state + B-1's old-state
--- race control): the target CTE locks each candidate row (FOR UPDATE —
--- whichever writer locks first establishes the transition; the other
--- captures the committed winner state) and captures its ACTUAL
--- pre-update status and its validated old page-width reservation (the
--- §2.4 semantics: NULL when absent, fail-closed on a malformed key) —
--- the event's from_state and the additive released-width detail are the
--- row's own facts, never post-update reads.
-WITH targets AS (
-    SELECT j.id,
-           j.status::text AS from_state,
-           {wf_emit_validated_reservation_width}
-    FROM {schema}.jobs AS j
-    -- The run's NODES: the metadata link predicate and the step-key leg are
-    -- both restated here (not merely implied by the cast) so the qual matches
-    -- ``jobs_wf_flow_nodes_idx`` (``WHERE step_key IS NOT NULL AND metadata ?
-    -- 'flow_id'``) and vanilla rows — which may carry a free-form
-    -- ``metadata.flow_id`` with a NULL ``step_key`` — are never evaluated by
-    -- the ::uuid cast at all.
-    WHERE j.metadata ? 'flow_id'
-      AND j.step_key IS NOT NULL
-      AND (j.metadata->>'flow_id')::uuid = $1
-      AND status NOT IN ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned')
-      -- A materialized terminal effect owns an independent ordinary policy.
-      -- Its committed intent has already been granted this one physical job;
-      -- later run cancellation must not revoke that durable obligation.
-      AND NOT metadata ? 'wf_after_terminal_effect'
-    FOR UPDATE
-), flipped AS (
+WITH flipped AS (
     UPDATE {schema}.jobs
     SET status = CASE WHEN status = 'running' THEN status ELSE 'cancelled' END,
         finished_at = CASE WHEN status = 'running' THEN finished_at ELSE clock_timestamp() END,
@@ -584,10 +546,15 @@ WITH targets AS (
                         THEN metadata || '{"cancel_phase": "cooperative"}'::jsonb || $2::jsonb
                         ELSE (metadata - 'wf_emit_reservation')
                              || '{"cancel_phase": "cooperative"}'::jsonb || $2::jsonb END
-    FROM targets AS t
-    WHERE {schema}.jobs.id = t.id
-    RETURNING {schema}.jobs.id, (status::text) AS to_state, t.from_state,
-              t.released_emit_reservation_width,
+    WHERE metadata ? 'flow_id'
+      AND step_key IS NOT NULL
+      AND (metadata->>'flow_id')::uuid = $1
+      AND status NOT IN ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned')
+      AND NOT metadata ? 'wf_after_terminal_effect'
+    RETURNING {schema}.jobs.id, (status::text) AS to_state,
+              OLD.status::text AS from_state,
+              claim_epoch, step_key, map_index,
+              {wf_emit_validated_reservation_width} AS released_emit_reservation_width,
               {schema}.jobs.locked_by_worker AS locked_by_worker
 ), current_claim AS (
     -- THE CURRENT-CLAIM RESOLUTION (the ONE shared association core —
@@ -614,7 +581,6 @@ WITH targets AS (
     SELECT f.id AS job_id, l.id AS ledger_id, l.updated_at AS claimed_at,
            l.attempt AS claim_attempt
     FROM flipped AS f
-    JOIN {schema}.jobs AS j ON j.id = f.id
     JOIN {schema}.wf_step_ledger AS l
       ON {current_claim_join}
     WHERE f.to_state = 'cancelled'
@@ -653,20 +619,13 @@ WITH targets AS (
     LEFT JOIN current_claim AS c ON c.job_id = f.id
     WHERE f.to_state = 'cancelled'
 )
--- THE WAKE-UP SET: the rows still running (the cooperative phase-1 set)
--- and the worker holding each one. The caller fires its post-commit cancel
--- NOTIFY at those workers — the row's columns above are the request, the
--- knock is only what makes its observation sub-second.
-SELECT f.id, f.locked_by_worker
-FROM flipped AS f
-WHERE f.to_state = 'running'
-  AND f.locked_by_worker IS NOT NULL
+SELECT id, to_state, locked_by_worker FROM flipped
 """.replace(
     "{current_claim_join}",
-    current_claim_join("j", "l", ("running", "awaited", "crashed")),
+    current_claim_join("f", "l", ("running", "awaited", "crashed")),
 ).replace(
     "{wf_emit_validated_reservation_width}",
-    _rebrace(validated_reservation_width("j")) + " AS released_emit_reservation_width",
+    _rebrace(validated_reservation_width("OLD")),
 )
 
 #: The terminal read: the run's status + the terminal node's row. The
@@ -853,3 +812,52 @@ def render_sql(template: str, schema: str) -> str:
     nested jsonb literal is REAL SQL text here, never an escape — the
     un-doubling pass would truncate it)."""
     return shared_render(template, schema, subs=_SQL_TOKEN_SUBS)
+
+
+#: The cancel's node half is TWO statements, one transaction: the flip
+#: (`CANCEL_NODES_SQL_TEMPLATE`, whose own row locks are the race control)
+#: and then the post-win fence (`_sql_claim.fence_current_claim_sql`). The
+#: split is not an optimisation choice - it is what makes the fence
+#: correct. A statement's snapshot is fixed when it starts and EPQ
+#: refreshes only the row it locked, so a claim that commits while the
+#: flip waits for the job row is invisible to the flip's own ledger read
+#: even though its RETURNING reports the epoch the wait handed it; a
+#: terminal job would keep a live claim. The fence statement's snapshot
+#: follows the win, so it sees that claim. Both statements are rendered
+#: from constants; the caller owns the transaction (a rolled-back tx rolls
+#: both back).
+_CANCEL_NODES_FENCE_TEMPLATE: Final[str] = fence_current_claim_sql(
+    ("running", "awaited", "crashed")
+)
+
+
+async def cancel_run_nodes(
+    conn: ConnLike,
+    *,
+    schema: str,
+    flow_id: JobId,
+    cancel_record_param: str = "{}",
+) -> list[Any]:
+    """Flip non-terminal nodes of ``flow_id``, fence current claims for terminalised
+    rows, and return the still-running rows for post-commit cancel NOTIFY.
+
+    Precondition: *conn* must be inside a caller-owned transaction so the flip
+    and the ledger fence commit atomically.
+    """
+    flipped = await conn.fetch(
+        render_sql(CANCEL_NODES_SQL_TEMPLATE, schema),
+        flow_id,
+        cancel_record_param,
+    )
+    terminal = [row["id"] for row in flipped if str(row["to_state"]) == "cancelled"]
+    if terminal:
+        await conn.execute(
+            render_sql(_CANCEL_NODES_FENCE_TEMPLATE, schema),
+            terminal,
+            WORKFLOW_CANCELLED_CLASS,
+        )
+    return [
+        row
+        for row in flipped
+        if str(row["to_state"]) == "running" and row["locked_by_worker"] is not None
+    ]

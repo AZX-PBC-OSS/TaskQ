@@ -131,7 +131,7 @@ def _patch_db(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     class _FakeConn:
         async def close(self) -> None: ...
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         return _FakeConn()
 
     captured: dict[str, Any] = {}
@@ -165,7 +165,7 @@ def test_cli_ops_value_error_exits_cleanly(monkeypatch: pytest.MonkeyPatch) -> N
     class _FakeConn:
         async def close(self) -> None: ...
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         return _FakeConn()
 
     async def fake_set(
@@ -203,7 +203,7 @@ def test_cli_set_mode_rejects_a_colon_queue_name_actionably(
     """
     conn = _ClosableRecordingConn()
 
-    async def fake_connect(dsn: str) -> Any:
+    async def fake_connect(dsn: str, **_kwargs: object) -> Any:
         return conn
 
     monkeypatch.setattr("taskq.cli.asyncpg.connect", fake_connect)

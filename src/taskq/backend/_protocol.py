@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     import asyncpg
     from asyncpg.pool import PoolConnectionProxy
 
+    from taskq.backend._pg_capabilities import PgCapabilities
+
     type ConnLike = asyncpg.Connection | PoolConnectionProxy  # pyright: ignore[reportUnusedImport]  # Why: PoolConnectionProxy is only used in the type alias; pyright may not see it
 
 else:
@@ -1829,6 +1831,12 @@ class BackendSettings(Protocol):
     # default DEFAULT_MAX_RETRY_BACKOFF (24 h). Read where the sweep's
     # $4 ceiling parameter is bound.
     max_retry_backoff: timedelta
+    # Whether the worker DSN routes through a transaction-mode pooler
+    # (TASKQ_PG_IS_POOLED). Read where the backend probes the server's
+    # capabilities, so a pooler's own startup version answer is not
+    # mistaken for the server's; the read carries a ``False`` fallback for
+    # the same reason the enqueue lock budgets do.
+    pg_is_pooled: bool
 
 
 @runtime_checkable
@@ -1857,6 +1865,17 @@ class BackendDeps(Protocol):
         WorkerDeps provides a non-optional Pool.  Client-side usage
         (``_ClientDeps``) may provide ``None`` when no dispatcher pool
         is needed, the constructor handles this via ``getattr``.
+        """
+        ...
+
+    @property
+    def pg_capabilities(self) -> "PgCapabilities | None":
+        """Capabilities of the connected server, probed at startup.
+
+        ``WorkerDeps`` and ``_ClientDeps`` set it from their own
+        connection before the backend is constructed. A duck-typed deps
+        without it (settings plus pools, the test and embedder shape) is
+        accepted: the backend probes on first use.
         """
         ...
 

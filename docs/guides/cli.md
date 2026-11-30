@@ -493,8 +493,12 @@ the next `taskq migrate up` refuses; and a license downgrade — an
 apache-licensed server still carrying conversion-era policy jobs from an
 earlier timescale-license deployment (they fail on every run under the
 downgraded license, and the sweeps defer the aged end to them, so aged
-rows strand) gets named as drift with the license-restore remedy. The
-mode × capability
+rows strand) gets named as drift with the license-restore remedy. If the
+Apache policy-job catalog cannot be read, a **storage mode visibility** finding
+states that doctor cannot distinguish healthy Apache from a license downgrade;
+the empty probe is never presented as proof that no dead policies exist.
+Restore a missing catalog, or grant SELECT on `timescaledb_information.jobs`
+when the named cause is permissions, then re-run doctor. The mode × capability
 matrix is [timescaledb.md's support matrix](timescaledb.md#the-three-storage-modes-the-support-matrix).
 
 TaskQ refuses boot only on structural stored-config drift, so a whole
@@ -522,25 +526,43 @@ symptom is work that quietly does not happen. `doctor` names them together:
   (the queue binds first, so raising the actor cap changes nothing).
 
 The report's **environment family** sits upstream of all of these: every
-`TASKQ_`-prefixed environment variable that matches no settings field is a
-**typo applying its intended setting's default silently** (the settings
-loader reads only the names it defines — see
+`TASKQ_`-prefixed process-environment variable or `.env*` cascade key that
+matches no settings field is a **typo applying its intended setting's default
+silently** (the settings loader reads only the names it defines — see
 [configuration.md](configuration.md) for the full variable tables). Each
 finding names the offender, states the consequence, and offers the closest
 real setting name as the remedy hint (a typo is nearly always one character
 of drift). The wrong value was in force before any worker registered, so
 this family is checked before every stored-row condition in the report.
 
-The two stranded-jobs families mirror ONLY the leader's stranded-jobs
-sweep's two dispatch-invisible legs (a row whose actor has no
-`actor_config` row; a row whose routing queue no live worker serves) —
-the same computation for those two legs, issued here on demand: `doctor`
-is the surface an operator reaches for mid-incident, and it cannot wait
-on a leader tick. The sweep's dead-stamp leg (`stamp_unresolved` — repaired
-by the hold-stamp reconcile, not a routing condition) and its run-scoped
-`workflow_root_missing` leg are not mirrored here; the leader's tick owns
-them. The result is per actor, bounded by the distinct-actor count,
-never by backlog depth.
+The **stranded-work family** reads the same statement the leader's
+stranded-jobs sweep runs every tick (`taskq.insights.fetch_stranded_jobs`),
+issued here on demand — `doctor` is the surface an operator reaches for
+mid-incident, and it cannot wait on a leader tick. Because it is one
+statement, the report and the sweep cannot describe one fleet differently.
+Four shapes, one finding each, with the remedy the shape's repair needs
+([runbooks.md: TaskQStrandedJobs](runbooks.md#taskqstrandedjobs) is the
+incident guide):
+
+- pending/scheduled jobs whose actor has **no stored `actor_config` row**
+  are invisible to the dispatch capacity gate (re-register the actor and seed
+  its row, or purge the jobs if the actor was retired);
+- pending/scheduled jobs routed to a **queue no live worker serves** (start
+  a worker subscribed to the queue, or move the actor onto a served one) —
+  the queue tested is the one dispatch routes on, which for a re-pended row
+  is the actor's stored assignment, not the label it carries;
+- workflow jobs whose **run's `__flow__` root row is gone** — the statement's
+  `workflow_root_missing` shape — is control-plane corruption, not a routing
+  mistake: restore the exact missing root or quarantine the orphaned rows and
+  recreate the run (actor registration and queue moves do not repair it);
+- jobs waiting on a **dead hold stamp** (`stamp_unresolved`: the workflow
+  hold is no longer `held`): only the leader's hold-stamp reconcile clears
+  it, so the finding points at the leader and the `wf-hold-stamp-reclaimed`
+  event.
+
+The result is per actor, bounded by the distinct-actor count, never by
+backlog depth, and each row owns one reason (the statement's precedence:
+root-missing first, then the two routing shapes, then the dead stamp).
 
 When a live worker's `workers` row metadata carries a non-empty event-loop
 stall tally, `doctor` reports one finding per attributed actor: which
@@ -563,6 +585,82 @@ mid-teardown, degrading every shutdown to crash reclaim (leases expire,
 in-flight work re-runs); the report names the shortfall and the fix. The
 worker itself cannot see the platform's number, so this is the one check
 that needs the operator to supply it.
+
+### The PostgreSQL engine findings
+
+Second in every report, immediately after the storage mode, is what the
+connected server itself says about the three things TaskQ runs on. It is
+deliberately scoped to TaskQ's own tables and sessions: cluster-wide I/O and
+checkpointer byte counters belong in a monitoring agent (pgmetrics, pgwatch),
+where their baselines live, and they drift across PostgreSQL majors.
+
+- **Version and capability.** The detected `server_version_num`, its
+  `major.minor`, and the one capability flag `PgCapabilities` carries — whether
+  this server offers unlocked `INSERT ... ON CONFLICT DO SELECT` (PostgreSQL
+  19+). The line names the statements that vary on it: single and batch
+  enqueue, the workflow run-key claim, and the emit-capacity stamp return an
+  existing row in that one round trip on 19, and read it back with
+  `ON CONFLICT DO NOTHING` + `SELECT` on 18. It also distinguishes the topology
+  rule: behind a declared transaction-mode pooler (`TASKQ_PG_IS_POOLED`), the
+  statement bundle uses the safe PG 18.6 floor render instead of trusting the
+  pooler's startup metadata or attempting a rejected render inside a caller-owned
+  transaction. Direct PG 19 connections use the one-round-trip render without an
+  extra version query.
+  The answer comes from the
+  backend's own `probe_pg_capabilities`, asking the server over SQL only when
+  doctor's direct role actually reaches a declared pooler, so it is the version
+  this deployment's pools branch on, not a second opinion.
+- **Hot-table health** for `jobs` and `job_events`: live and dead tuples with
+  the dead ratio, in-place updates whose successor version landed on a NEW
+  page (the fillfactor headroom the shipped `01.00.44_01` tuning buys), and
+  the total time autovacuum has spent on the table. A finding fires when the
+  new-page share passes **50 %** of in-place updates (the table lost its free
+  space: check the fillfactor was not overridden, then vacuum it) or the dead
+  share passes **20 %** of live + dead tuples (autovacuum is not keeping up).
+  Both ratios are judged from a 500-row sample, so a statistics reset
+  cannot fire them. When `job_events` is a TimescaleDB hypertable the numbers
+  are summed across its chunks and the line says so — the parent relation's
+  own `pg_stat_all_tables` row stays at zero, and reading it as-is would
+  report the busiest table in the deployment as idle. If that aggregate cannot
+  be read (the role lacks `SELECT` on `timescaledb_information`, or the
+  catalog is gone under a detected extension), the report keeps the parent
+  numbers and states the cause beside them rather than presenting the zeros
+  as health. Restore a missing catalog, or grant the doctor role `SELECT` on the
+  `timescaledb_information` views when the named cause is permissions, then re-run
+  doctor to restore the aggregated line.
+- **The MVCC horizon.** The oldest pinned snapshot (`max(age(backend_xmin))`
+  over this database's other sessions) plus the database-level
+  `age(datfrozenxid)`. A snapshot held past **half** of
+  `autovacuum_freeze_max_age` is a finding (every vacuum it outlives reclaims
+  nothing it can still see, and the forced anti-wraparound vacuum lands
+  whenever the server decides); `age(datfrozenxid)` past **three quarters** is
+  its own finding even when no single snapshot looks old. PostgreSQL 18
+  reports `backend_xmin` for other sessions in the same database even to a
+  role with neither `pg_monitor` nor `pg_read_all_stats` (only `state`,
+  `query` and `backend_xid` are withheld), so on a restricted role a visible
+  pin is reported rather than swallowed; the residual ambiguous case — other
+  sessions present, no snapshot visible, no privilege to tell "nothing is
+  pinned" from "not permitted" — says exactly that and falls back to the
+  database age.
+- **The three TaskQ-relevant server settings**, with their observed values:
+  `transaction_timeout` (non-zero arms a timer on every transaction, so
+  TaskQ's bounded maintenance batches cannot arm their own derived bound and
+  log `batch-transaction-timeout-already-armed` — leave it `0` and let TaskQ
+  derive per batch), `jit` (on, PostgreSQL compiles the claim once its
+  estimated cost crosses `jit_above_cost`, the measured 45x dispatch
+  regression — `ALTER ROLE <queue role> SET jit = off;`), and `io_method`
+  (`io_uring` is refused by Azure Flexible Server, AWS RDS and Docker's default
+  seccomp profile, while `sync` disables asynchronous I/O; TaskQ's portable
+  baseline is `worker`). All three are the settings
+  [ops.md's database-performance knobs](ops.md#database-performance-knobs)
+  decide deliberately; the report tells you which of them this server has not
+  had decided.
+
+Every one of those reads is a SELECT on the report's own connection, and the
+whole read set runs inside a bounded budget: a `command_timeout` on each
+statement and a total wall-clock timeout around all of them, so a catalog read
+parked behind a lock surfaces as `doctor failed: <cause>` instead of a hung
+terminal.
 
 ### The operational-insight findings
 
@@ -1215,7 +1313,7 @@ All options fall back to the corresponding `TASKQ_*` environment variable when n
 uv add "taskq-py[fastapi]"
 ```
 
-The server creates a small asyncpg pool (`min_size=1, max_size=4`) and optionally a Redis client. The admin router is mounted at `/admin`. See [admin-ui.md](admin-ui.md) for the full UI reference.
+The server creates a small asyncpg pool (`min_size=1` on static DSNs or `0` on provider-backed pools by default, `max_size=4`) and optionally a Redis client. The admin router is mounted at `/admin`. See [admin-ui.md](admin-ui.md) for the full UI reference.
 
 **Example:**
 

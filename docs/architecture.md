@@ -673,13 +673,18 @@ operational advice is unchanged.
 The migration runner supports a per-migration opt-out
 from its default transaction wrapper: the `-- taskq:no-transaction` header
 directive, which unlocks `CONCURRENTLY` forms (see
-[Non-transactional migrations](guides/upgrading.md#non-transactional-migrations)),
-but bundled migrations deliberately remain transactional (pinned by
-`test_bundled_migrations_are_all_transactional`), so operators with a
+[Non-transactional migrations](guides/upgrading.md#non-transactional-migrations)).
+Bundled migrations stay transactional by default, with the exceptions named
+explicitly in the pin's allowlist
+(`test_bundled_migrations_are_transactional_except_the_allowlist`): an index
+BUILD deadlocks under the runner's serialized-migrator advisory lock, so index
+builds remain plain transactional `CREATE INDEX` and operators with a
 large/populated table should still run the equivalent `CREATE INDEX
 CONCURRENTLY` manually during a maintenance window (see the migration file
-for details). Future index migrations on hot tables can adopt the directive
-instead.
+for details). A concurrent index DROP does not carry that deadlock (it waits
+on the table's and index's lock holders, not on old snapshots), so
+`01.00.44_02` drops its redundant index `CONCURRENTLY` rather than taking
+`ACCESS EXCLUSIVE` on `jobs`; its header carries the measured evidence.
 
 Migration `01.00.06_01_pre_cancel_and_cascade_indexes.sql` follows the same
 precedent with the same caveat: its plain transactional `CREATE INDEX`

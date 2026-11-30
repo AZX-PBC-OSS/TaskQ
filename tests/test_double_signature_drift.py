@@ -60,55 +60,6 @@ _NARROWER_BY_DESIGN: Final[dict[tuple[str, str], str]] = {
     "test asserts exactly which statement-cache kwargs the DSN-built slot pool "
     "forwards, and the factory passes every argument by keyword.",
     (
-        "test_cli_doctor.py",
-        "taskq.cli.asyncpg.connect",
-    ): "Why: asyncpg.connect declares 23 parameters. Every CLI call site builds its "
-    "connection as connect(str(settings.pg_dsn)) with that single positional "
-    "argument and no kwargs, so the double covers the whole surface the command "
-    "under test can reach.",
-    (
-        "test_wf_3am_pins.py",
-        "taskq.cli.asyncpg.connect",
-    ): "Why: as the test_cli_doctor entry — the CLI call site under test builds its "
-    "connection as connect(str) with that single positional argument and no kwargs; "
-    "the double covers the whole surface the flows/job commands can reach.",
-    (
-        "test_wf_enginefaces_pins.py",
-        "taskq.cli.asyncpg.connect",
-    ): "Why: as the test_cli_doctor entry — the CLI call site under test builds its "
-    "connection as connect(str) with that single positional argument and no kwargs; "
-    "the double covers the whole surface the flows status command can reach.",
-    (
-        "test_heartbeat_isolate.py",
-        "asyncpg.connect",
-    ): "Why: asyncpg.connect declares 23 parameters. Modelling them to silence this "
-    "scan would be noise, not safety; the double covers dsn + timeout, the whole "
-    "surface the isolate path uses.",
-    (
-        "test_cli_actor_config.py",
-        "taskq.cli.asyncpg.connect",
-    ): "Why: as above - third-party breadth the CLI never uses.",
-    (
-        "test_cli_actor_config_diff_exit_code.py",
-        "taskq.cli.asyncpg.connect",
-    ): "Why: as above - third-party breadth the CLI never uses.",
-    (
-        "test_cli_actor_deregister.py",
-        "taskq.cli.asyncpg.connect",
-    ): "Why: as above - third-party breadth the CLI never uses.",
-    (
-        "test_actor_queue_move.py",
-        "taskq.cli.asyncpg.connect",
-    ): "Why: as above - third-party breadth the CLI never uses.",
-    (
-        "test_queue_ops_validation.py",
-        "taskq.cli.asyncpg.connect",
-    ): "Why: as above - third-party breadth the CLI never uses.",
-    (
-        "test_cli_job.py",
-        "taskq.cli.asyncpg.connect",
-    ): "Why: as above - third-party breadth the CLI never uses.",
-    (
         "test_cli_worker.py",
         "taskq.cli.importlib.import_module",
     ): "Why: the CLI never passes `package`; the double takes the name it asserts on.",
@@ -119,13 +70,6 @@ _NARROWER_BY_DESIGN: Final[dict[tuple[str, str], str]] = {
     "name + version. The double records the (name, version) pairs the memoization "
     "test asserts on and forwards the rest as **kwargs; _otel.get_tracer() passes "
     "only those two positional arguments.",
-    (
-        "test_cli_doctor_insights_pg.py",
-        "taskq.cli.asyncpg.connect",
-    ): "Why: as above - third-party breadth the CLI never uses. The double is the "
-    "read-only-contract recorder: it wraps the REAL connection (opened with the "
-    "same single positional dsn the CLI passes) and forwards every call, so the "
-    "scan runs against the actual statement set, not a fake.",
     (
         "test_settings_coverage.py",
         "asyncpg.create_pool",

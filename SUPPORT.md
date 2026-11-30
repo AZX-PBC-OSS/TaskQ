@@ -54,16 +54,26 @@ a community, best-effort basis through the channels above.
 Fully supported means exercised by the project's CI matrix:
 
 - **Python**: 3.12, 3.13, and 3.14.
-- **PostgreSQL**: 15–18. 15 is the minimum supported major; older majors may
-  work but are untested and unsupported. A direct connection is required —
-  PgBouncer in transaction-pooling mode will not work (advisory locks and
-  `LISTEN/NOTIFY`). See
+- **PostgreSQL**: 18.6+ and 19. 18.6 is the minimum supported patch level,
+  and TaskQ's support floor follows `cloud major - 1`:
+  the floor is one major behind the newest major that has reached
+  majority managed-cloud GA adoption, which today is PostgreSQL 18 (the
+  next floor, 19, arrives with PostgreSQL 20's adoption) — and within that
+  major, 18.6 is the enforced patch level: 18.0–18.5 is refused, because the
+  cancel and terminal paths read pre-update rows (`RETURNING OLD`) that
+  PostgreSQL reports correctly from 18.6 on. Older majors are
+  untested and unsupported — they are refused up front with
+  `UnsupportedPostgresVersionError`, never run blindly. A direct connection
+  is required for the session-scoped machinery (advisory locks and
+  `LISTEN/NOTIFY`): `TASKQ_PG_DSN` / `TASKQ_PG_DSN_DIRECT` must reach
+  PostgreSQL itself, while only the worker pool may traverse PgBouncer in
+  transaction mode (`TASKQ_PG_DSN_POOLED`) — naming a single transaction-mode
+  PgBouncer for every role will not work. See
   [Installation: prerequisites](docs/getting-started/installation.md#prerequisites).
 - **Optional extras** ([pyproject.toml](pyproject.toml) is the source of
   truth): `redis`, `fastapi`, `otel`, `prometheus`, `oidc`, `saml`, `aad`,
   `aws`, `vault`, `reload`, and `bench`.
 
-Everything else — other Python versions, older Postgres majors, other
-operating systems, and deployments outside the configurations above — is
-best-effort: it may work, but bug reports against unsupported configurations
-may be closed as `wontfix`.
+Everything else — other Python versions, other operating systems, and
+deployments outside the configurations above — is best-effort: it may work,
+but bug reports against unsupported configurations may be closed as `wontfix`.

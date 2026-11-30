@@ -51,6 +51,7 @@ from taskq.backend._protocol import Backend, JobId, JobRow
 from taskq.backend._sql import WORKER_REGISTRATION_SQL_TEMPLATE
 from taskq.backend.clock import Clock
 from taskq.client._enqueuer import SubJobEnqueuer, parent_tags
+from taskq.connections import role_reaches_pooler
 from taskq.constants import (
     require_schema,
 )
@@ -299,7 +300,7 @@ async def producer_loop(
     # Same getattr-with-default convention as notify_enabled above: the
     # producer-loop unit tests drive SimpleNamespace stand-ins for
     # WorkerSettings, and the pooled flag defaults to False (direct DSN).
-    pooled = bool(getattr(settings, "pg_is_pooled", False))
+    pooled = role_reaches_pooler(settings, direct_role=True)
     poll_interval = settings.notify_poll_interval if notify_enabled else settings.poll_interval
     rng_source = rng if rng is not None else _PRODUCER_RNG
     # Wakes this producer at the consumers' two slot-release points: a
@@ -1422,32 +1423,17 @@ async def _dispatch_flow_job(
     )
 
     async def _run() -> "FlowExecution":
-        # The pool this claim executes on is held for the claim's whole life,
-        # read and held in one suspension-free step (see ``ReloadGate``): a
-        # credential reload that swaps pools drains the claims admitted on the
-        # old one before closing it, so this claim keeps a live pool even when
-        # it was admitted while the reload was draining.
         async with deps.reload_gate.claim(deps.dispatcher_pool) as claim_pool:
             return await flow_execute(
                 pool=claim_pool,
                 schema=deps.settings.schema_name,
                 worker_id=JobId(worker_id),
                 job=job,
-                # the settings' value threaded to the door; the row's own stamp
-                # outranks it (the vanilla _effective_start_to_close chain's own
-                # order).
                 default_start_to_close=deps.settings.default_start_to_close,
-                # THIS attempt's live cancel carrier: the context registered
-                # above, so the shutdown orchestrator, the isolate path and the
-                # cancel controller stamp exactly the state the flow bodies
-                # observe.
                 cancel_state=ctx,
-                # The attempt's own operator-cancel terminal checkouts are
-                # bounded by the dispatcher's command timeout: this arm can run
-                # inside a shutdown window whose budget an exhausted pool must
-                # not outlive.
                 acquire_timeout=deps.settings.dispatcher_command_timeout,
                 on_node_classification=_classify_node,
+                prefer_sql=role_reaches_pooler(deps.settings, direct_role=True),
             )
 
     from taskq.worker.cancel import apply_node_classification

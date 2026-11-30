@@ -379,10 +379,20 @@ async def test_connection_loss_during_preflight(
         @asynccontextmanager
         async def acquire(self):
             mock_conn = AsyncMock()
+            from tests._pg_capability_stub import server_version_metadata
+
+            in_tx = False
+            mock_conn.get_server_version = lambda: server_version_metadata(180007)
+            mock_conn.is_in_transaction = lambda: in_tx
 
             @asynccontextmanager
             async def _mock_transaction():
-                yield
+                nonlocal in_tx
+                in_tx = True
+                try:
+                    yield
+                finally:
+                    in_tx = False
 
             mock_conn.transaction = _mock_transaction
             mock_conn.fetchrow.side_effect = asyncpg.PostgresConnectionError("connection killed")

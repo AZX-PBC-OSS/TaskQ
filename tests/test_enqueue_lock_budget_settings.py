@@ -60,6 +60,7 @@ from taskq.exceptions import (
 from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.jobs import make_enqueue_args, make_job_row
+from tests._pg_capability_stub import StubServerVersion, server_version_metadata
 
 _DSN = "postgresql://taskq:taskq@localhost:5432/taskq"
 _START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -208,6 +209,12 @@ class _ContendedFakeConn:
 
     def is_in_transaction(self) -> bool:
         return self._in_tx
+
+    def get_server_version(self) -> StubServerVersion:
+        # The backend's version guard probes any backend built outside the
+        # startup paths; answering from metadata keeps that probe off the
+        # statement path this fake records.
+        return server_version_metadata()
 
     def transaction(self) -> "_ContendedFakeConn._NullSavepoint":
         self.savepoint_opens += 1

@@ -56,7 +56,14 @@ from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.connections import (
     PoolFactory,
     WorkerConnections,
+    clamp_pool_min_size,
     connection_init_hook,
+    direct_tls_kwargs,
+    pool_connection_init,
+    pool_lifecycle_kwargs,
+    pool_size_kwargs,
+    resolve_pool_min_size,
+    role_reaches_pooler,
     statement_cache_kwargs,
 )
 from taskq.constants import (
@@ -71,6 +78,7 @@ from taskq.cron import (
 from taskq.exceptions import DIError, MissingProvider, UnknownQueueError
 from taskq.obs import (
     ErrorReporter,
+    clear_slot_pool_occupancy_source,
     get_meter,
     set_exception_message_max_chars,
     set_exception_redaction_enabled,
@@ -97,7 +105,11 @@ from taskq.worker._watchdog import (
 )
 from taskq.worker.cancel import ActiveJobRegistry, make_cancel_controller
 from taskq.worker.cron_loop import ActorFirePolicy
-from taskq.worker.deps import WorkerDeps, open_worker_deps
+from taskq.worker.deps import (
+    WorkerDeps,
+    _probe_pool_capabilities,  # pyright: ignore[reportPrivateUsage]  # Why: the slot pool is a worker role pool and must share the role probes' checkout/query bound, not grow a second timeout policy.
+    open_worker_deps,
+)
 from taskq.worker.health import HealthServer, HealthTcpBindError, HealthUnixBindCollisionError
 from taskq.worker.heartbeat import heartbeat_loop
 from taskq.worker.leader import MaintenanceLeader
@@ -378,6 +390,12 @@ def _caller_supplied_pg_pools(conns: WorkerConnections | None) -> bool:
     )
 
 
+# Actor SQL is not a closed TaskQ statement family. Keep its per-slot cache
+# small: 32 x the 128 KiB cacheable cap bounds large-text retention to 4 MiB
+# per connection instead of 64 MiB at the read pools' 512-entry tuning.
+_SLOT_STATEMENT_CACHE_SIZE = 32
+
+
 def _slot_pool_factory(
     settings: WorkerSettings,
     pg_credential_provider: PgCredentialProvider | None,
@@ -389,14 +407,16 @@ def _slot_pool_factory(
     Always TaskQ-built on the direct DSN, a pool routed through
     transaction-mode pooling would break every transaction boundary,
     which is what the ``loop_scope_conn_dsn_mismatch`` warning guards.
-    Sized ``max_concurrency + 1`` with ``min_size == max_size`` so the
-    pool is fully warmed at creation: one connection per consumer slot
-    plus one reserved for the readiness probe, and connection
-    establishment (plus, on a managed-identity deployment, a credential
-    fetch) never lands inside the dispatch hot path. The sizing is
-    captured at build time: ``max_concurrency`` is a boot-only setting
-    (no reload path re-reads settings), so a rebuilt pool keeps its
-    boot-time size across credential rotations.
+    Sized ``max_concurrency + 1`` with ``init_size == max_size`` and the
+    resolved maintained floor so the pool is fully warmed at creation - one
+    connection per consumer slot plus one reserved for the readiness
+    probe - and connection establishment (plus, on a managed-identity
+    deployment, a credential fetch) never lands inside the dispatch hot
+    path, while an idle slot connection still recycles through
+    ``max_inactive_connection_lifetime``. The sizing is captured at build
+    time: ``max_concurrency`` is a boot-only setting (no reload path
+    re-reads settings), so a rebuilt pool keeps its boot-time size across
+    credential rotations.
 
     Provider-backed when *pg_credential_provider* is given, the
     documented managed-identity path, so every physical connection
@@ -430,17 +450,50 @@ def _slot_pool_factory(
     """
     direct = str(settings.resolved_pg_dsn_direct)
     size = settings.max_concurrency + 1
-    lifetime = settings.pool_max_inactive_lifetime
-    command_timeout = settings.dispatcher_command_timeout
-    # Both branches pass the same statement-cache pair, resolved from
+    # TASKQ_SLOT_COMMAND_TIMEOUT, not dispatcher_command_timeout: that bound
+    # is the pool CHECKOUT, applied where a slot is acquired, and every
+    # actor's statement runs on the connection afterwards. Unset means no
+    # per-statement bound (job execution is bounded by start_to_close and
+    # the lease), which is what an actor already gets at
+    # max_concurrency=1, where no slot pool exists.
+    command_timeout = settings.slot_command_timeout
+    # Both branches pass the same statement-cache values, resolved from
     # settings so TASKQ_STATEMENT_CACHE_SIZE / TASKQ_MAX_CACHED_STATEMENT_LIFETIME
-    # apply. Forwarded as explicit kwargs (not splatted) so pyright can trace
-    # types through create_pool / make_pg_pool_factory.
-    stmt_kwargs = statement_cache_kwargs(settings)
+    # / TASKQ_MAX_CACHEABLE_STATEMENT_SIZE apply. Forwarded as explicit
+    # kwargs (not splatted) so pyright can trace types through create_pool /
+    # make_pg_pool_factory.
+    stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
+    stmt_kwargs["statement_cache_size"] = min(
+        stmt_kwargs["statement_cache_size"], _SLOT_STATEMENT_CACHE_SIZE
+    )
+    # The slot pool is dialed from the direct DSN (a per-actor transaction
+    # cannot survive a transaction-mode pooler), so its floor follows the
+    # static-DSN answer; a provider-backed slot pool re-authenticates on
+    # every replacement, so 'auto' keeps its floor at 0 (#1323).
+    slot_floor = resolve_pool_min_size(
+        settings.pool_min_size, provider_backed=pg_credential_provider is not None
+    )
+    # The slot pool's ceiling is max_concurrency + 1, not a setting, so a fleet
+    # floor that is valid for the role pools can still exceed it.
+    slot_floor = clamp_pool_min_size(slot_floor, size, pool_name="slot")
+    # Keepalive is the worker's socket policy, applied on every physical slot
+    # connection; the registered connection's own hook (codecs, session
+    # state) runs after it.
+    slot_init = pool_connection_init(
+        label="slot",
+        keepalive=settings.pg_tcp_keepalive,
+        first_generation_connections=size,
+        pooler=role_reaches_pooler(settings, direct_role=True),
+        probe_timeout=settings.pg_connect_timeout,
+        inner=init,
+    )
     # Absent rather than empty when there is nothing to carry: the driver
     # treats no mapping and an empty one alike, and a worker with nothing
     # to inherit builds exactly the pool it always built.
     inherited = dict(session_settings) if session_settings else None
+    # asyncpg applies one lifecycle to every holder in a pool, so each build
+    # draws its own jitter (see pool_lifecycle_kwargs); the factory callables
+    # below therefore resolve it per invocation, not once here.
     if pg_credential_provider is not None:
         # The slot pool is rebuilt by the same reload coordinator as the
         # role pools, on the same cadence: the operator's interval, else
@@ -451,12 +504,16 @@ def _slot_pool_factory(
             return make_pg_pool_factory(
                 direct,
                 pg_credential_provider,
-                min_size=size,
+                init_size=size,
                 max_size=size,
-                max_inactive_connection_lifetime=lifetime,
+                pool_min_size=slot_floor,
                 command_timeout=command_timeout,
                 statement_cache_size=stmt_kwargs["statement_cache_size"],
                 max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+                max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
+                lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
+                init=slot_init,
+                direct_tls=settings.pg_direct_tls,
                 reload_schedule=schedule,
             )
         # Explicit kwargs, never splatted (pyright traces the types
@@ -465,29 +522,36 @@ def _slot_pool_factory(
         return make_pg_pool_factory(
             direct,
             pg_credential_provider,
-            min_size=size,
+            init_size=size,
             max_size=size,
-            max_inactive_connection_lifetime=lifetime,
+            pool_min_size=slot_floor,
             command_timeout=command_timeout,
             statement_cache_size=stmt_kwargs["statement_cache_size"],
             max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+            max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
+            lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
             server_settings=inherited,
-            init=init,
+            init=slot_init,
+            direct_tls=settings.pg_direct_tls,
             reload_schedule=schedule,
         )
 
     async def _dsn_slot_pool_factory() -> asyncpg.Pool:
         pool = await asyncpg.create_pool(
             dsn=direct,
-            min_size=size,
-            max_size=size,
-            max_inactive_connection_lifetime=lifetime,
             command_timeout=command_timeout,
             statement_cache_size=stmt_kwargs["statement_cache_size"],
             max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+            max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
             server_settings=inherited,
-            init=init,  # pyright: ignore[reportArgumentType]  # Why: asyncpg-stubs types init as CoroutineType-returning (_InitCallback); the codebase-wide hook contract (make_pg_pool_factory, with_connection_init) is Awaitable-returning, and asyncpg awaits the result either way at runtime.
+            init=slot_init,
             connection_class=guarded_connection_class(),
+            # Per build, not captured once: the idle-lifetime jitter is
+            # meant to spread reconnect ticks across a fleet and across this
+            # pool's own rebuilds.
+            **pool_lifecycle_kwargs(settings),
+            **pool_size_kwargs(size, size, min_size=slot_floor),
+            **direct_tls_kwargs(settings.pg_direct_tls, dsn=direct),
         )
         assert pool is not None
         return pool
@@ -709,6 +773,18 @@ async def _maybe_open_slot_pool(
             "transaction connections must not boot. Check the direct DSN and "
             "credentials."
         ) from exc
+    try:
+        await _probe_pool_capabilities(
+            pool,
+            settings,
+            prefer_sql=role_reaches_pooler(settings, direct_role=True),
+            context="during worker startup (slot pool)",
+        )
+    except BaseException:
+        # The pool is TaskQ-owned and not yet on the exit stack: a refused or
+        # failed attestation must not leak its connections.
+        await close_pool_bounded(pool, "slot", CLOSE_TIMEOUT_SECS)
+        raise
 
     if session_state or inherited_init is not None:
         log.info(
@@ -752,7 +828,9 @@ async def _maybe_open_slot_pool(
     async def _close_slot_pool(p: asyncpg.Pool = pool) -> None:
         # Why default-arg binding and module-global reads at call time:
         # same loop-safety and monkeypatch seams as _resolve_pool's
-        # teardown callback in taskq.worker.deps.
+        # teardown callback in taskq.worker.deps. The identity-checked clear
+        # keeps a credential-reload replacement pool's gauge registered.
+        clear_slot_pool_occupancy_source(p)
         await close_pool_bounded(p, "slot", CLOSE_TIMEOUT_SECS)
 
     stack.push_async_callback(_close_slot_pool)
@@ -1625,11 +1703,10 @@ async def _refuse_boot_on_pending_migrations(deps: WorkerDeps, settings: WorkerS
     Why hand-rolled ``fetch``-only queries instead of reusing
     :func:`taskq.migrate.list_applied`: the boot path's established
     duck-typing contract. The unit tests' pool stubs
-    (``tests/conftest.py``'s ``_FakeConn``) implement exactly
-    ``fetch``/``execute``/``transaction``, the same surface
-    ``_apply_batch_statement_timeout`` documents as the complete
-    ConnLike wrapper contract, and ``list_applied`` needs
-    ``fetchval``. The EXISTS probe below therefore returns one row on
+    (``tests/conftest.py``'s ``_FakeConn``) implement the basic
+    ``fetch``/``execute``/``transaction`` surface the backend's batch helpers
+    use, and ``list_applied`` needs ``fetchval``. The EXISTS probe below
+    therefore returns one row on
     every real connection (``SELECT EXISTS`` always answers) and an
     empty list on a stub, which is precisely the queue-cap probe's own
     convention for "this connection cannot answer schema questions"

@@ -1,0 +1,38 @@
+-- Drop the primary-key-redundant per-job index on the archived attempt
+-- history. Forward-only; there is no down migration. To revert, recreate it
+-- with the definition below. The literal "{schema}" token is substituted at
+-- apply time by the migration runner.
+--
+-- WHY. job_attempts_archive's key is a prefix of its primary key: the vanilla
+-- shape's PK is (job_id, attempt) and the TimescaleDB shape's unique key is
+-- (job_id, attempt, started_at). `job_attempts_archive_job_id_idx (job_id)`
+-- adds no key beyond the prefix, so every read of the archive by job ("the
+-- attempts of this archived job", the archive-expiry cascade's child delete)
+-- is an index cond on the PK's leading column. The index costs a second
+-- entry on every archived attempt row, and archive inserts are a bulk
+-- per-wave write. The plans are pinned on live PostgreSQL by
+-- tests/test_index_audit.py: the per-job read is asserted to plan as a PK
+-- index scan, so the drop cannot turn it into a sequential scan.
+--
+-- ── Why a PLAIN drop and a transactional file ──
+-- job_attempts_archive may be a TimescaleDB hypertable, and TimescaleDB
+-- requires DROP INDEX CONCURRENTLY against a hypertable to be executed by its
+-- own maintenance path - the concurrent form is unsupported here (it is
+-- rejected for a hypertable, and the no-transaction wrapper a concurrent drop
+-- would need also makes an interrupted drop leave an INVALID index TimescaleDB
+-- has to repair). A plain DROP INDEX inside this file's own transaction is
+-- atomic and hypertable-safe: it either drops the parent index and every
+-- chunk's copy or rolls back whole, and it is idempotent through IF EXISTS.
+--
+-- The ACCESS EXCLUSIVE lock it takes is on an archive-only table: the archive
+-- sweep writes it and the expiry sweep deletes from it in bounded batches, and
+-- both take the live-queue locks before the archive table's, the same order
+-- this file holds - so a writer queues behind this drop for at most the
+-- bounded batch wait instead of forming a deadlock cycle. The same statement
+-- re-run is a clean no-op.
+--
+-- Revert DDL:
+--   CREATE INDEX IF NOT EXISTS job_attempts_archive_job_id_idx
+--       ON "{schema}".job_attempts_archive (job_id);
+
+DROP INDEX IF EXISTS "{schema}".job_attempts_archive_job_id_idx;

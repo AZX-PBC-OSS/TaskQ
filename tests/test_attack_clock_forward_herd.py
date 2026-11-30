@@ -662,6 +662,12 @@ async def test_reclaim_wake_is_one_notify_per_batch(
             def transaction(self) -> object:
                 return self._inner.transaction()
 
+            def is_in_transaction(self) -> bool:
+                return self._inner.is_in_transaction()
+
+            def is_closed(self) -> bool:
+                return self._inner.is_closed()
+
             async def fetch(self, query: str, *args: object) -> object:
                 return await self._inner.fetch(query, *args)  # type: ignore[arg-type]
 

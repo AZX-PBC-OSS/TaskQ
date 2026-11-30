@@ -149,7 +149,7 @@ class CtxTimerOps(WaitHost):
         itself resolves the hold (``fired_by='timer'``) with its own
         receipt, the node re-claims, and the BODY RESUMES.
 
-        INVERTED FACE ````(vs ``wait_signal``'s expiry): a deadline
+        INVERTED FACE (vs ``wait_signal``'s expiry): a deadline
         pass here is the WAKE, never the fail-close — the continuation
         is the timer's point. There is no ``Expired`` arm and no
         automatic re-arm: the hold fires exactly once, the wake is the
@@ -328,14 +328,18 @@ class CtxTimerOps(WaitHost):
             # wait — the held row stands (idempotent re-hold, never a
             # second registration of one wait). the map INDEX filter
             # (the map-index identity fix, the timer's leg): a
-            # sibling's held row is not this sibling's — a plain
-            # step's NULL keeps exact via is not DISTINCT FROM.
+            # sibling's held row is not this sibling's — the leg is the
+            # partial unique index's own spelling
+            # (wf_signals_hold_identity_uniq keys on resolved_at IS NULL),
+            # so a plain step's NULL map_index stays exact and the lookup
+            # keeps its index.
             held_row = await conn.fetchrow(
                 render_sql(
                     "SELECT id, signal_name, expires_at FROM {schema}.wf_signals "
                     "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = $3 "
-                    "AND map_index IS NOT DISTINCT FROM $4::bigint "
-                    "AND status = 'held' ORDER BY hold_epoch DESC LIMIT 1",
+                    "AND COALESCE(map_index, -1) = COALESCE($4::bigint, -1) "
+                    "AND status = 'held' AND resolved_at IS NULL "
+                    "ORDER BY hold_epoch DESC LIMIT 1",
                     self._wsql.schema,
                 ),
                 self.flow_id,

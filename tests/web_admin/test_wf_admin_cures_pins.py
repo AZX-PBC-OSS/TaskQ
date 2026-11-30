@@ -55,6 +55,8 @@ from taskq.web.admin.auth._session import IdentityClaims
 from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, map_source, step
 from taskq.workflows.api import GateDecl
 
+from . import bounded, revision_memo
+
 pytestmark = pytest.mark.integration
 
 MODULE_NAME = "p4_admin_cure_flows"
@@ -518,7 +520,14 @@ async def test_run_stream_generator_revoked_before_first_frame_yields_nothing(
         # The NULL uuid: the revoked check returns before ANY read — the
         # id is never bound (and a read the verifier never passes must
         # never touch the pool).
-        gen = _stream_generator(pool, module_pg_schema.schema_name, uuid.UUID(int=0), 0, _revoked)
+        gen = _stream_generator(
+            bounded(pool),
+            module_pg_schema.schema_name,
+            uuid.UUID(int=0),
+            0,
+            _revoked,
+            memo=revision_memo(),
+        )
         frames: list[str] = []
         async with asyncio.timeout(5.0):
             async for frame in gen:
@@ -548,7 +557,9 @@ async def test_run_stream_generator_flip_ends_at_next_tick(
             calls["n"] += 1
             return calls["n"] < 4
 
-        gen = _stream_generator(pool, schema, uuid.UUID(run_id), 0, _flip)
+        gen = _stream_generator(
+            bounded(pool), schema, uuid.UUID(run_id), 0, _flip, memo=revision_memo()
+        )
         frames: list[str] = []
         async with asyncio.timeout(10.0):
             async for frame in gen:

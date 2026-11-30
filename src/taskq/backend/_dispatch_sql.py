@@ -267,6 +267,7 @@ import structlog
 from opentelemetry.trace import SpanKind, StatusCode
 
 from taskq.backend._protocol import ConnLike
+from taskq.backend._sql import strip_sql_comments
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import QUEUE_CONCURRENCY_PREFIX, WF_LOOP_ESCALATION_STEP_KEY
 from taskq.obs import (
@@ -1449,9 +1450,12 @@ RETURNING j.*;
 # (actor, queue, COALESCE(fairness_key, '__null__')) prefix of
 # jobs_unrouted_round_robin_probe_idx (the producer-placed twin of
 # jobs_round_robin_probe_idx, partial on the marker so the walk never
-# reads a re-pended row). Postgres 18 has no native skip scan
-# (no enable_indexskipscan GUC exists), so `SELECT DISTINCT
-# fairness_key` over a pair's pending rows is a full scan of them --
+# reads a re-pended row). Postgres 18's B-tree Skip Scan does not
+# replace this recursion: skip scan is an index-scan alternative for a
+# query whose equality/range qual omits leading index columns, while
+# `SELECT DISTINCT fairness_key` carries no equality/range qual on that
+# trailing key, so its DISTINCT node is still computed over every pending
+# row of the pair --
 # exactly the depth-proportional read this CTE family must not do. The
 # recursion replaces it: the seed reads the first cohort key in index
 # order, and each step seeks the next strictly-greater
@@ -1941,7 +1945,7 @@ def _render_dispatch_sql(
     definition) contains no single quotes or braces, so the literal
     substitution is SQL-safe and ``str.format``-safe.
     """
-    return (
+    return strip_sql_comments(
         template.replace("__FAIRNESS_RANK_COLUMN__", fairness_rank_column)
         .replace("__KEYS_CTE__", keys_cte)
         .replace("__KEYS_SOURCE__", keys_source)
@@ -2058,7 +2062,8 @@ DISPATCH_ROUND_ROBIN_SQL: str = _render_dispatch_sql(
 # inner probes carry no ORDER BY: any
 # single matching row answers the question, so the cheapest first match
 # is the correct one.
-DISPATCH_CLAIMABLE_PROBE_SQL: str = """\
+DISPATCH_CLAIMABLE_PROBE_SQL: str = strip_sql_comments(
+    """\
 SELECT 1
 FROM "{schema}".actor_config ac
 WHERE EXISTS (
@@ -2100,6 +2105,7 @@ __WF_FENCE_J__
 )
 LIMIT 1
 """.replace("__WF_FENCE_J__", _wf_probe_fence("j"))
+)
 
 
 # The claimable probe with the claim cursor's id lower bound: the
@@ -2112,7 +2118,8 @@ LIMIT 1
 # same scalar the cursor-bounded claim statement receives - the oldest
 # live cursor among the round's queues); a queue without a cursor never
 # reaches this statement (the round runs the plain renders instead).
-DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL: str = """\
+DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL: str = strip_sql_comments(
+    """\
 SELECT 1
 FROM "{schema}".actor_config ac
 WHERE EXISTS (
@@ -2160,6 +2167,7 @@ __WF_FENCE_J__
 )
 LIMIT 1
 """.replace("__WF_FENCE_J__", _wf_probe_fence("j"))
+)
 
 
 async def dispatch_batch(

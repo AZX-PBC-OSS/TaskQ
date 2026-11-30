@@ -15,6 +15,7 @@ import pytest
 from taskq.testing.settings import make_integration_settings
 from taskq.worker import deps as deps_mod
 from taskq.worker.deps import open_worker_deps
+from tests._pg_capability_stub import pg_capability_checkout
 
 _DSN = "postgresql://taskq:taskq@127.0.0.1:1/taskq"
 _RAISED = 9.0
@@ -31,14 +32,6 @@ class _FakeConn:
         return False
 
 
-class _FakeAcquireCtx:
-    async def __aenter__(self) -> _FakeConn:
-        return _FakeConn()
-
-    async def __aexit__(self, *exc: object) -> None:
-        return None
-
-
 class _FakePool:
     async def __aenter__(self) -> Self:
         return self
@@ -52,8 +45,10 @@ class _FakePool:
     def is_closing(self) -> bool:
         return False
 
-    def acquire(self, timeout: float | None = None) -> _FakeAcquireCtx:
-        return _FakeAcquireCtx()
+    def acquire(self, timeout: float | None = None) -> Any:
+        # The startup capability probe's one checkout (see
+        # tests/_pg_capability_stub); nothing else acquires these pools.
+        return pg_capability_checkout()
 
 
 async def test_deps_heartbeat_pool_uses_the_configured_command_timeout(

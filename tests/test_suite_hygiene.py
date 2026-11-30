@@ -28,8 +28,10 @@ one input to a per-module hash - the sanctioned worker-qualified-hash
 pattern. ``src/taskq/testing/fixtures.py`` is allowlisted from the
 worker-id scan for the same reason (``_schema_name_from_module`` /
 ``_schema_name_from_test`` hash the worker id together with the module
-path / node id, so the name is never worker-only); every other file in
-the published package is fully scanned.
+path / node id, so the name is never worker-only).
+``_shared_containers.py`` is allowlisted for a non-name use: worker status
+selects whether the parent pid is an xdist controller or an unrelated shell.
+Every other file in the published package is fully scanned.
 
 The second half of the file guards a different hazard with the same shape:
 ``taskq[oidc]`` ships only ``httpx2`` (nothing under ``src/taskq`` imports
@@ -127,8 +129,9 @@ _TESTS_DIR = Path(__file__).parent
 _SELF = Path(__file__)
 _TESTING_PKG_DIR = _TESTS_DIR.parent / "src" / "taskq" / "testing"
 # Worker-qualified-hash exception: the worker id is one hash input among
-# several (module path / test node id), never the whole identifier.
-_TESTING_PKG_WORKER_ALLOWLIST = frozenset({"fixtures.py"})
+# several (module path / test node id), never the whole identifier. The shared
+# container module reads worker presence only to identify the controller's role.
+_TESTING_PKG_WORKER_ALLOWLIST = frozenset({"fixtures.py", "_shared_containers.py"})
 # tests/http_mock.py documents the retired bridge verbatim and is the one
 # module allowed to drive respx directly, so it is excluded alongside _SELF.
 _HTTP_MOCK = _TESTS_DIR / "http_mock.py"
@@ -189,14 +192,14 @@ def test_no_pytest_xdist_worker_derived_schema_names() -> None:
     the worker id to PARTITION EPHEMERAL PORTS (each xdist worker's
     probes draw from their own 100-port band - the bind-close
     allocation raced at -n 8 and the loser's exporter died EADDRINUSE).
-    A port is not a name: nothing persisted, nothing shared across
-    files, no isolation claim - the worker id only de-conflicts
-    simultaneous bind attempts within the one invocation. Any future
-    use that touches a schema, a table, an identifier, or anything a
-    database row remembers belongs NOWHERE in this list.
+    ``test_shared_containers.py`` sets/removes it to exercise xdist versus
+    serial owner-liveness behavior. Neither use derives a persisted name.
+    Any future use that touches a schema, a table, an identifier, or anything
+    a database row remembers belongs NOWHERE in this list.
     """
     allowlist = {
         "_prom_review.py",  # port-band partition only (see above)
+        "test_shared_containers.py",  # xdist/serial ownership probes only
     }
     offenders = [
         str(p.relative_to(_TESTS_DIR))
@@ -691,18 +694,30 @@ def test_pg_container_is_only_consumed_through_pg_dsn() -> None:
 # (regclass), which no other database's rows can match.
 
 
+_PG_STAT_ACTIVITY_QUERY_RE = re.compile(
+    r'\b(?:FROM|JOIN)\s+(?:(?:pg_catalog|"pg_catalog")\.)?'
+    r'(?:pg_stat_activity|"pg_stat_activity")(?![A-Za-z0-9_])',
+    re.IGNORECASE,
+)
+
+
 def _pg_stat_activity_string_constants(tree: ast.Module) -> list[str]:
-    """Every non-docstring string value in *tree* that mentions
-    pg_stat_activity. The parser folds implicit concatenation into one
-    constant, so one constant is one query; an f-string folds to the
-    concatenation of its literal chunks, with every chunk consumed by a
-    fold suppressed from the standalone-constant pass (ast.walk yields a
-    JoinedStr before its children, but only if the fold - not the walk -
-    owns the recursion does a nested f-string avoid being re-emitted as
-    a fragment). The scan therefore sees exactly the literal text of
-    every query: a table name or scope predicate smuggled in through an
-    interpolation or a variable is invisible to any static scan, which
-    is the honest limit of a source pin. Docstrings are prose (this
+    """Every non-docstring string value in *tree* that READS pg_stat_activity.
+
+    A relation in a ``FROM``/``JOIN`` clause, not a mention: prose and
+    assertion messages name the view without querying it (an operator-facing
+    message about the wait-event spellings it reports is not a query), and
+    treating those as unscoped reads would fail the scan on a string it exists
+    to keep accurate. The parser
+    folds implicit concatenation into one constant, so one constant is one
+    query; an f-string folds to the concatenation of its literal chunks, with
+    every chunk consumed by a fold suppressed from the standalone-constant
+    pass (ast.walk yields a JoinedStr before its children, but only if the
+    fold - not the walk - owns the recursion does a nested f-string avoid
+    being re-emitted as a fragment). The scan therefore sees exactly the
+    literal text of every query: a table name or scope predicate smuggled in
+    through an interpolation or a variable is invisible to any static scan,
+    which is the honest limit of a source pin. Docstrings are prose (this
     file's own included), not queries, and are skipped by node identity.
     """
     docstring_constant_ids: set[int] = set()
@@ -748,15 +763,33 @@ def _pg_stat_activity_string_constants(tree: ast.Module) -> list[str]:
             and isinstance(node.value, str)
             and id(node) not in docstring_constant_ids
             and id(node) not in consumed
-            and "pg_stat_activity" in node.value
+            and _PG_STAT_ACTIVITY_QUERY_RE.search(node.value) is not None
         ):
             queries.append(node.value)
     queries.extend(
         text
         for node_id, text in joined
-        if node_id not in docstring_joined_ids and "pg_stat_activity" in text
+        if node_id not in docstring_joined_ids
+        and _PG_STAT_ACTIVITY_QUERY_RE.search(text) is not None
     )
     return queries
+
+
+def test_pg_stat_activity_scan_recognizes_qualified_relations_but_not_prose() -> None:
+    """Qualifying the system view must not smuggle an unscoped read past the gate.
+
+    The relation filter exists to ignore assertion prose, not to narrow the
+    SQL spellings it audits: ``pg_catalog.pg_stat_activity`` and the quoted
+    form are the same cluster-wide view and need the same database fence.
+    """
+    qualified = "SELECT pid FROM pg_catalog.pg_stat_activity"
+    quoted = 'SELECT pid FROM "pg_catalog"."pg_stat_activity"'
+
+    assert _PG_STAT_ACTIVITY_QUERY_RE.search(qualified)
+    assert _PG_STAT_ACTIVITY_QUERY_RE.search(quoted)
+    assert not _PG_STAT_ACTIVITY_QUERY_RE.search(
+        "the wait-event spellings reported by pg_stat_activity"
+    )
 
 
 def test_pg_stat_activity_queries_are_scoped_to_the_current_database() -> None:
@@ -2517,13 +2550,20 @@ def _class_docstring(node: ast.ClassDef) -> str:
 
 
 def _is_default_answer_value(value: ast.AST) -> bool:
-    """Whether *value* is the blind-default answer shape: a bare constant,
-    an unscripted private-attribute answer (``self._x_result``), or the
-    sequential pop(0) script's next page."""
+    """Whether *value* is the blind-default answer shape: a bare constant, a
+    literal page (empty or not), a generated page, an unscripted
+    private-attribute answer (``self._x_result``), or the sequential pop(0)
+    script's next page.
+
+    A literal or generated container is the shape that made the original
+    predicate miss: ``return [{"relname": name} for name in (...)]`` answers
+    every unrecognised statement with a plausible page, which is exactly the
+    silent-default the fail-closed rule exists to catch.
+    """
     if isinstance(value, ast.Constant):
         return True
-    if isinstance(value, ast.List) and not value.elts:
-        return True  # the empty page the fake hands every unknown query
+    if isinstance(value, (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.ListComp)):
+        return True
     if isinstance(value, ast.Attribute):
         return (
             isinstance(value.value, ast.Name)
@@ -2543,14 +2583,123 @@ def _is_default_answer_value(value: ast.AST) -> bool:
     return False
 
 
+def _mentions_sql(node: ast.AST, sql_names: set[str]) -> bool:
+    """Whether *node* reads one of the statement's parameter names."""
+    return any(isinstance(inner, ast.Name) and inner.id in sql_names for inner in ast.walk(node))
+
+
+def _is_empty_needle_membership(test: ast.AST, sql_names: set[str]) -> bool:
+    """Whether *test* is ``'' in sql`` / ``'' not in sql``.
+
+    Empty-string membership is true for every string, so neither its positive
+    nor negative form distinguishes one statement from another.
+    """
+    if not isinstance(test, ast.Compare):
+        return False
+    if not isinstance(test.left, ast.Constant) or test.left.value != "":
+        return False
+    if not any(isinstance(op, (ast.In, ast.NotIn)) for op in test.ops):
+        return False
+    return any(_mentions_sql(side, sql_names) for side in test.comparators)
+
+
+def _is_fail_closed_assert(test: ast.AST, sql_names: set[str]) -> bool:
+    """Whether an assertion requires a recognised statement, not just a value.
+
+    ``assert sql != ''`` / ``assert sql.strip()`` only reject empty input and
+    still let every unknown non-empty statement reach the default. Positive
+    membership/equality and statement predicates are the assertions that
+    actually prove the fall-through was reached by a named match. The empty
+    string is not a membership needle: it matches every statement.
+    """
+    if not _mentions_sql(test, sql_names):
+        return False
+    if _is_empty_needle_membership(test, sql_names):
+        return False
+    if isinstance(test, ast.Compare):
+        return any(isinstance(op, (ast.In, ast.Eq)) for op in test.ops)
+    if isinstance(test, ast.Call):
+        if isinstance(test.func, ast.Attribute):
+            return test.func.attr in {"startswith", "endswith"}
+        if isinstance(test.func, ast.Name):
+            return test.func.id not in {"any", "all", "bool", "len", "str", "repr"}
+    return False
+
+
+def _is_fail_closed_raise(test: ast.AST, sql_names: set[str]) -> bool:
+    """Whether a raise guard refuses every statement but a recognised match.
+
+    ``if not sql: raise`` is the same wrong-pass as ``assert sql``: it rejects
+    only empty input and answers every unknown non-empty statement. The unary
+    ``not`` form therefore has to wrap an actual statement predicate. Negative
+    comparisons already have that meaning, except empty-string membership,
+    which can never fire.
+    """
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return _is_fail_closed_assert(test.operand, sql_names)
+    if isinstance(test, ast.Compare):
+        if _is_empty_needle_membership(test, sql_names):
+            return False
+        return _mentions_sql(test, sql_names) and any(
+            isinstance(op, (ast.NotIn, ast.NotEq, ast.IsNot)) for op in test.ops
+        )
+    return False
+
+
+def _has_fail_closed_guard(
+    item: ast.FunctionDef | ast.AsyncFunctionDef, sql_names: set[str]
+) -> bool:
+    """Whether the method refuses the statements its arms do NOT name.
+
+    The idiom: ``if "fragment" not in sql: raise AssertionError(...)`` (or its
+    ``if not _is_fragment(sql): raise`` spelling) before the final return, or the
+    equivalent ``assert "fragment" in sql`` statement. That guard is a NEGATIVE
+    match - it fires precisely for the statements no arm named - so the return
+    after it is a reached-by-proof answer, not a fall-through default. A raise
+    buried in a POSITIVE arm excuses nothing: it fires only for the statements
+    that arm names. Only TOP-LEVEL statements before the final return count:
+    the same negative match nested under a positive arm leaves every other
+    statement on the default path, and a guard after the return is unreachable.
+    """
+    # The caller has already established that the final statement is the
+    # default return. Looking only at its preceding top-level statements is
+    # what makes the guard dominate that return; ast.walk would also find
+    # nested, conditional, and unreachable lookalikes.
+    for node in item.body[:-1]:
+        if isinstance(node, ast.Assert):
+            # `assert "fragment" in sql` refuses every other statement;
+            # a truthiness/non-emptiness assertion proves nothing about the
+            # statement's identity and must not excuse the default.
+            if _is_fail_closed_assert(node.test, sql_names):
+                return True
+            continue
+        if not isinstance(node, ast.If):
+            continue
+        if not any(isinstance(stmt, ast.Raise) for stmt in node.body):
+            continue
+        if _is_fail_closed_raise(node.test, sql_names):
+            return True
+    return False
+
+
 def _method_discriminates_on_sql(item: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """Whether the method's control flow BRANCHES on the statement text:
     the sql parameter (or a helper predicate called on it) participates in
     a comparison or a call — the shape that can answer unmatched SQL from
     a fall-through default. A method that never reads the statement (a
     pure recorder: record + return the tag) cannot lie per-statement."""
+    return _method_sql_names(item) != set() and _method_reads_sql_in_branch(item)
+
+
+def _method_sql_names(item: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """The statement-parameter names the method declares."""
     params = {a.arg for a in item.args.args}
-    sql_names = params & {"sql", "query", "statement", "q"}
+    return params & {"sql", "query", "statement", "q"}
+
+
+def _method_reads_sql_in_branch(item: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether the statement text participates in a comparison or a call."""
+    sql_names = _method_sql_names(item)
     for n in ast.walk(item):
         # `if "fragment" in sql` / `sql == ...` / `sql.startswith(...)`
         if isinstance(n, ast.Compare):
@@ -2585,9 +2734,12 @@ def _fake_conn_default_answer_sites(tree: ast.Module) -> list[str]:
     fall-through: that raise fires only for the statements its arm
     names, and the fall-through still answers everything else (the
     recorded incident: the availability gate's probe matched nothing and
-    the fall-through fed it the next scripted batch anyway). A method
-    that never reads the statement text (a pure recorder — record +
-    return the tag) cannot lie per-statement; it is not an offender.
+    the fall-through fed it the next scripted batch anyway). The one
+    exception is a fail-closed guard (:func:`_has_fail_closed_guard`):
+    an ``if <negative match> : raise`` arm refuses exactly the statements
+    no other arm named, so the return after it is reached by proof. A
+    method that never reads the statement text (a pure recorder — record
+    + return the tag) cannot lie per-statement; it is not an offender.
     Returns offender descriptions."""
     offenders: list[str] = []
     for node in ast.walk(tree):
@@ -2609,6 +2761,8 @@ def _fake_conn_default_answer_sites(tree: ast.Module) -> list[str]:
             value = last.value
             if value is None or not _is_default_answer_value(value):
                 continue
+            if _has_fail_closed_guard(item, _method_sql_names(item)):
+                continue  # the unmatched statement is refused, not answered
             offenders.append(
                 f"{node.name}.{item.name} (line {item.lineno}): the fall-through "
                 f"answers from a silent default"
@@ -2720,6 +2874,84 @@ class _SyntheticConditionalRaiseDefault:
         return self._results.pop(0)
 '''
 
+_FAIL_CLOSED_SELF_NESTED_GUARD_DEFAULT = '''
+class _SyntheticNestedGuardDefault:
+    """A negative-match raise inside one positive arm is not a global guard."""
+
+    def __init__(self) -> None:
+        self._results: list[list[object]] = []
+
+    async def fetchrow(self, sql: str) -> object:
+        if "known" in sql:
+            if "unexpected" not in sql:
+                raise AssertionError(f"unmatched statement: {sql}")
+            return {"known": True}
+        return self._results.pop(0)
+'''
+
+
+_FAIL_CLOSED_SELF_ASSERT_TRUTHINESS_DEFAULT = '''
+class _SyntheticAssertTruthinessDefault:
+    """A non-empty-SQL assertion is not statement discrimination."""
+
+    def __init__(self) -> None:
+        self._results: list[list[object]] = []
+
+    async def fetchrow(self, sql: str) -> object:
+        if "known" in sql:
+            return {"known": True}
+        assert sql != ""
+        return self._results.pop(0)
+'''
+
+
+_FAIL_CLOSED_SELF_ASSERT_EMPTY_MEMBERSHIP_DEFAULT = '''
+class _SyntheticAssertEmptyMembershipDefault:
+    """Asserting empty-string membership accepts every SQL statement."""
+
+    def __init__(self) -> None:
+        self._results: list[list[object]] = []
+
+    async def fetchrow(self, sql: str) -> object:
+        if "known" in sql:
+            return {"known": True}
+        assert "" in sql
+        return self._results.pop(0)
+'''
+
+
+_FAIL_CLOSED_SELF_RAISE_TRUTHINESS_DEFAULT = '''
+class _SyntheticRaiseTruthinessDefault:
+    """Rejecting only empty SQL leaves every unknown non-empty statement answered."""
+
+    def __init__(self) -> None:
+        self._results: list[list[object]] = []
+
+    async def fetchrow(self, sql: str) -> object:
+        if "known" in sql:
+            return {"known": True}
+        if not sql:
+            raise AssertionError("empty SQL")
+        return self._results.pop(0)
+'''
+
+
+_FAIL_CLOSED_SELF_EMPTY_MEMBERSHIP_DEFAULT = '''
+class _SyntheticEmptyMembershipDefault:
+    """The empty string is a member of every SQL statement, not a discriminator."""
+
+    def __init__(self) -> None:
+        self._results: list[list[object]] = []
+
+    async def fetchrow(self, sql: str) -> object:
+        if "known" in sql:
+            return {"known": True}
+        if "" not in sql:
+            raise AssertionError("unreachable")
+        return self._results.pop(0)
+'''
+
+
 _FAIL_CLOSED_SELF_FAIL_CLOSED = '''
 class _SyntheticFailClosed:
     """Every shape a named match; the fall-through raises."""
@@ -2729,6 +2961,16 @@ class _SyntheticFailClosed:
             return {"hold_id": "h1"}
         raise AssertionError(f"unmatched statement: {sql}")
 '''
+
+_FAIL_CLOSED_SELF_ASSERT_GUARD = '''
+class _SyntheticAssertGuard:
+    """A positive statement assertion is a real fail-closed guard."""
+
+    async def fetchrow(self, sql: str) -> object:
+        assert "hold" in sql
+        return {"hold_id": "h1"}
+'''
+
 
 _FAIL_CLOSED_SELF_BARE_EXEMPT = '''
 class _SyntheticBareExempt:
@@ -2756,12 +2998,19 @@ class _SyntheticSubjectExempt:
 
 
 def test_fail_closed_guard_adversarial_self_check() -> None:
-    """The guard's five verdicts on its own synthetic estate: the same
+    """The guard's eleven verdicts on its own synthetic estate: the same
     AST walk the real guard runs must red the silent default, red the
-    conditional-raise-plus-default shape, pass the fail-closed class,
-    red the bare exempt marker, and pass the subject-carrying exempt."""
+    conditional-raise, nested-guard, truthiness, and empty-membership shapes,
+    pass positive assertion and raise guards, red the bare exempt marker, and
+    pass the subject-carrying exempt."""
     silent = ast.parse(_FAIL_CLOSED_SELF_SILENT_DEFAULT)
     conditional = ast.parse(_FAIL_CLOSED_SELF_CONDITIONAL_RAISE_DEFAULT)
+    nested_guard = ast.parse(_FAIL_CLOSED_SELF_NESTED_GUARD_DEFAULT)
+    truthiness_assert = ast.parse(_FAIL_CLOSED_SELF_ASSERT_TRUTHINESS_DEFAULT)
+    assert_empty_membership = ast.parse(_FAIL_CLOSED_SELF_ASSERT_EMPTY_MEMBERSHIP_DEFAULT)
+    truthiness_raise = ast.parse(_FAIL_CLOSED_SELF_RAISE_TRUTHINESS_DEFAULT)
+    empty_membership = ast.parse(_FAIL_CLOSED_SELF_EMPTY_MEMBERSHIP_DEFAULT)
+    assert_guard = ast.parse(_FAIL_CLOSED_SELF_ASSERT_GUARD)
     closed = ast.parse(_FAIL_CLOSED_SELF_FAIL_CLOSED)
     bare = ast.parse(_FAIL_CLOSED_SELF_BARE_EXEMPT)
     subject = ast.parse(_FAIL_CLOSED_SELF_SUBJECT_EXEMPT)
@@ -2770,6 +3019,29 @@ def test_fail_closed_guard_adversarial_self_check() -> None:
         "(b) the conditional-raise-plus-default shape must be an offender — "
         "the raise lives in one arm; the unmatched statement still reaches "
         "the answering fall-through"
+    )
+    assert _fail_closed_offenders(nested_guard), (
+        "(b2) a negative-match raise nested under a positive arm must not "
+        "excuse the default reached by every other statement"
+    )
+    assert _fail_closed_offenders(truthiness_assert), (
+        "(b3) asserting only that SQL is non-empty must not excuse a default "
+        "for every unrecognised non-empty statement"
+    )
+    assert _fail_closed_offenders(assert_empty_membership), (
+        "(b4) asserting empty-string membership must not excuse a default for "
+        "every unrecognised statement"
+    )
+    assert _fail_closed_offenders(truthiness_raise), (
+        "(b5) raising only for empty SQL must not excuse a default for every "
+        "unrecognised non-empty statement"
+    )
+    assert _fail_closed_offenders(empty_membership), (
+        "(b6) empty-string membership is true for every SQL statement and must "
+        "not excuse the default"
+    )
+    assert not _fail_closed_offenders(assert_guard), (
+        "(b7) a positive statement assertion must remain an accepted guard"
     )
     assert not _fail_closed_offenders(closed), (
         "(c) the fail-closed class (its fall-through raises) must pass"

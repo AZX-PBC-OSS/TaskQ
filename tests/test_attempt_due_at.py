@@ -317,8 +317,8 @@ async def test_deadline_sweep_stamps_the_rows_own_due_time(
 
 async def test_isolate_self_stamps_the_claim_time_due_time(pg_dsn: str) -> None:
     """The isolate path's HeartbeatLost attempt row carries the claim-time
-    due time: the snapshot SELECT reads scheduled_at before the arbiter's
-    re-pend reschedules the row (a blocked loop has no other writer)."""
+    due time: the batch statement's RETURNING reads scheduled_at off its own
+    pre-transition row, before the re-pend arm reschedules it."""
     import asyncio
 
     from taskq.testing.fixtures import _open_pg_backend
@@ -532,16 +532,22 @@ def timescale_container() -> Iterator[Any]:
 
     from testcontainers.community.postgres import PostgresContainer
 
-    from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
+    from taskq.testing._shared_containers import (
+        creator_labels,
+        skip_test_without_docker,
+        with_ephemeral_data,
+    )
 
     skip_test_without_docker()
-    image = os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE", "timescale/timescaledb:2.30.1-pg18")
-    with PostgresContainer(
-        image=image,
-        username="taskq",
-        password="taskq",
-        dbname="taskq",
-    ).with_kwargs(labels=creator_labels()) as container:
+    image = os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE", "timescale/timescaledb:2.32.1-pg18")
+    with with_ephemeral_data(
+        PostgresContainer(
+            image=image,
+            username="taskq",
+            password="taskq",
+            dbname="taskq",
+        ).with_kwargs(labels=creator_labels())
+    ) as container:
         yield container
 
 

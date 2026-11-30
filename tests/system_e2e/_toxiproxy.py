@@ -258,11 +258,14 @@ class Toxiproxy:
 
     def stop(self) -> None:
         """Stop the server container. Never raises: a teardown failure
-        must not mask the test's own failure."""
+        must not mask the test's own failure.
+
+        The flags are testcontainers' defaults spelled out; ``delete_volume`` is what
+        takes the image's declared data volume with the container."""
         with contextlib.suppress(Exception):
             self.clear_all_sync()
             self._proxies.clear()
-            cast("Any", self._container).stop()
+            cast("Any", self._container).stop(force=True, delete_volume=True)
 
 
 def start_toxiproxy() -> Toxiproxy:
