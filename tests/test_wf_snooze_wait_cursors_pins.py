@@ -1466,9 +1466,9 @@ async def test_an_older_worker_reads_no_marker_under_the_names_it_knows(
 # The park is the one refunding disposition that zeroes ``jobs.attempt``
 # instead of subtracting one. A ``chain_source`` row restores its logical
 # ordinal from the carrier the park persists, so a wait site there keeps its
-# attempt-ordered answer window and replays both delivered answers. The
-# plain-step shape is the limitation the module comment above
-# ``_CLAIM_MARKER_READ_SQL`` names.
+# attempt-ordered answer window and replays both delivered answers. Every
+# other node kind is refused at the emit face
+# (``EmitOutsideChainSourceError``), so it never reaches this park.
 
 
 class _FirstAnswer(BaseModel):

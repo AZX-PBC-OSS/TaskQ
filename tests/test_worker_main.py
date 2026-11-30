@@ -1593,7 +1593,7 @@ _ENTRYPOINT_MODULES = [
     "tests.system_e2e._kill_entry",
     "tests.system_e2e._wf_entry",
     "tests.system_e2e._worker_entry",
-    "tests.system_e2e._p2_saturation_worker",
+    "tests.system_e2e._emit_saturation_worker",
     "tests.system_e2e._wf_diag_entry",
 ]
 

@@ -59,10 +59,12 @@ logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 # leaves ``jobs.claim_epoch`` strictly monotonic, but it zeroes the ordinal
 # outright (``attempt = 0``); only ``chain_source`` nodes restore
 # ``wf_source_logical_attempt`` across that park, so only their ctx attempt
-# (and the attempt leg of their answer queue) survives it. A plain step
-# re-claims at attempt 1 after the park and its answers minted at attempt >=
-# 2 fall outside the ``1..attempt`` queue window. The epoch in the value is
-# what makes the marker belong to one execution either way.
+# (and the attempt leg of their answer queue) survives it. Every other node
+# kind is refused at the emit face (``EmitOutsideChainSourceError``) before
+# the park — a plain step cannot reach the attempt-1 re-claim that would put
+# its answers minted at attempt >= 2 outside the ``1..attempt`` queue window.
+# The epoch in the value is what makes the marker belong to one execution
+# either way.
 # The key names carry a leg the bare-integer keys never had, so a row
 # stamped by the previous release reads as no marker at all (the new claim
 # replays its queue from the start, which is what a from-the-top

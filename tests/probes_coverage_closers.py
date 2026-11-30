@@ -516,15 +516,35 @@ async def test_the_cursors_checkpoint_the_empty_then_the_decoded(
     module_pg_pool: Any, module_pg_schema: ModulePgSchema
 ) -> None:
     """``ctx.cursor()``: ``{}`` before the first emit; the committed
-    checkpoint decodes after (the resume law's read half)."""
+    checkpoint decodes after (the resume law's read half). The reader is
+    exercised on a real ``chain_source`` node — the one body kind the emit
+    face admits — so the assertions run against a page that committed."""
+    from taskq.workflows import Chain, chain_source, chain_start
+    from taskq.workflows.chain import Step
+
     schema = module_pg_schema.schema_name
     app = WorkflowApp()
 
-    async def src(ctx: Any, params: Ingest) -> list[Item]:
+    async def leaf(ctx: Any, item: dict[str, int]) -> dict[str, int]:
+        # The emitted chain start's per-item identity rides its child row into
+        # the step's ctx (the map_index contract the source's page stamps).
+        assert ctx.map_index == 0, f"the chain start's map_index did not arrive: {ctx.map_index!r}"
+        return item
+
+    chain = Chain(
+        name="attack4_cursor_chain",
+        start="leaf",
+        steps={"leaf": Step(body=leaf, outcomes=dict[str, int], route=None)},
+    )
+
+    async def src(ctx: Any) -> None:
         # the empty world: no emit has ever run for this node.
         before = await ctx.cursor()
         assert before == {}, f"an un-emitted source's cursor is {before!r}"
-        await ctx.emit_batch([Item(n=1).model_dump()], cursor={"page": 1})
+        await ctx.emit_batch(
+            [chain_start(chain, {"n": 1}, map_index=0, trace_id="attack4-cursor")],
+            cursor={"page": 1},
+        )
         after = await ctx.cursor()
         assert after.get("page") == 1, f"the checkpoint did not read back: {after!r}"
         # the str-decode arm: a raw pool's ctx reads the same checkpoint
@@ -538,24 +558,22 @@ async def test_the_cursors_checkpoint_the_empty_then_the_decoded(
             assert stamped.get("page") == 1, f"the str-decode arm lost the checkpoint: {stamped!r}"
         finally:
             await raw_pool.close()
-        return [Item(n=1)]
-
-    async def child(ctx: Any, n: int) -> dict[str, int]:
-        # The map child's ctx carries its map_index (the per-item identity).
-        assert ctx.map_index is not None
-        return {"n": n}
 
     @app.workflow("attack4_cursor_flow")
     def cursor_flow() -> Promise[object]:
-        from taskq.workflows import map_source
-
-        ingested = step(src, Ingest(doc_id="d1"), key="src")
-        return build(map_source(ingested, child))
+        return build(chain_source(chain, src, key="src"))
 
     runner = FlowRunner(app.get("attack4_cursor_flow"), module_pg_pool, schema)
     flow_id = (await runner.create_flow()).flow_id
-    outcome = await runner.drive(flow_id)
-    assert outcome == "terminal"
+    await runner.drive(flow_id)
+    # The page's chain start is the checkpoint read's real consumer: it must
+    # have run, or the assertions above never proved the commit.
+    status = await module_pg_pool.fetchval(
+        f'SELECT status::text FROM "{schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1::uuid AND step_key = 'leaf'",
+        flow_id,
+    )
+    assert status == "succeeded", f"the emitted chain step did not complete: {status!r}"
 
 
 def test_the_progress_emission_unwired_is_the_noop() -> None:

@@ -107,6 +107,23 @@ def test_map_index_schema_error_is_a_top_level_workflow_export() -> None:
     assert MapIndexSchemaError is types_module.MapIndexSchemaError
 
 
+def test_emit_outside_chain_source_error_is_a_top_level_workflow_export() -> None:
+    """``EmitOutsideChainSourceError`` is a top-level ``taskq.workflows``
+    export by the sibling deterministic emit-contract classes' convention
+    (``EmitReservationExceededError``): the API reference teaches the class
+    to the author who must catch it, so the package surface must carry it.
+    Importable from the root, IDENTICAL to its defining-module class (a
+    re-export, never a shadow), in ``__all__``, and a ``WorkflowRunError``
+    subclass (a caller guarding the runner's refusal family keeps working)."""
+    import taskq.workflows as wf
+    import taskq.workflows.api._runner_errors as runner_errors
+    from taskq.workflows import EmitOutsideChainSourceError
+
+    assert "EmitOutsideChainSourceError" in wf.__all__
+    assert EmitOutsideChainSourceError is runner_errors.EmitOutsideChainSourceError
+    assert issubclass(EmitOutsideChainSourceError, runner_errors.WorkflowRunError)
+
+
 def test_duplicate_substep_error_is_a_top_level_workflow_export() -> None:
     """``DuplicateSubstepError`` is a top-level ``taskq.workflows`` export by
     the same convention: both guides teach the class to the author who must

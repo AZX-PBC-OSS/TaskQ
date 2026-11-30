@@ -125,6 +125,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
     from taskq.workflows.api._runner_errors import (
         ClaimEpochMissingError,
         DuplicateSubstepError,
+        EmitOutsideChainSourceError,
         SkippedFanOutSourceError,
         VanishedNodeError,
         WorkflowResultDetailUnavailableError,
@@ -155,6 +156,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         ClaimEpochMissingError,
         VanishedNodeError,
         DuplicateSubstepError,
+        EmitOutsideChainSourceError,
         SkippedFanOutSourceError,
         WorkflowResultDetailUnavailableError,
     )

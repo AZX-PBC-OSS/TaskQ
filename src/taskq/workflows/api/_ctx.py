@@ -3,7 +3,8 @@ concerns-separate law): :class:`StepContext` is the annotation every
 workflow body declares — bodies read ``ctx.input`` and run side effects
 through ``ctx.substep`` (the ledger's replay contract), report progress
 through ``ctx.progress``, and stream pages through ``ctx.emit_batch``
-(step bodies only: a loop body carries no emit claim view — see
+(``chain_source`` bodies only: the claim view is necessary and
+``chain_source`` ownership is additionally required — see
 :func:`build_step_context`).
 
 The wait/deliver face (``wait_signal``/``signal`` — the HITL machinery)
@@ -39,7 +40,11 @@ from taskq.workflows.api._ctx_cancel import (
 )
 from taskq.workflows.api._ctx_timer import CtxTimerOps
 from taskq.workflows.api._ctx_wait import CtxWaitOps
-from taskq.workflows.api._runner_errors import DuplicateSubstepError, WorkflowRunError
+from taskq.workflows.api._runner_errors import (
+    DuplicateSubstepError,
+    EmitOutsideChainSourceError,
+    WorkflowRunError,
+)
 from taskq.workflows.api._sql_runner import SOURCE_CURSOR_SQL_TEMPLATE, render_sql
 from taskq.workflows.context import WorkflowSteps
 
@@ -62,6 +67,7 @@ def build_step_context(
     workflow_name: str = "",
     redact: Callable[[str], str] | None = None,
     worker_id: JobId | None = None,
+    is_chain_source: bool = False,
     progress: ProgressEmitter | None = None,
     max_in_flight: int | None = None,
     flow_name: str | None = None,
@@ -80,9 +86,13 @@ def build_step_context(
     * the STEP path (:meth:`FlowRunner._execute_claimed_tail`) supplies
       the full claim view — ``worker_id``, ``physical_attempt``,
       ``map_index``, ``max_in_flight`` and the run's resolved
-      ``run_priority`` — so ``ctx.emit_batch`` is available: its cursor
-      checkpoint fences on the claim, and each child it materializes
-      carries the run's override;
+      ``run_priority`` — and declares whether the claimed node is a
+      compiled ``chain_source`` (``is_chain_source``). ``ctx.emit_batch``
+      needs BOTH: its cursor checkpoint fences on the claim, and the
+      node must be the ``chain_source`` that owns the durable logical
+      attempt and the capacity park the emit resumes from. Every other
+      step body is refused with :class:`EmitOutsideChainSourceError`
+      before a single child row is written;
     * the LOOP path (:meth:`LoopOps._drive_loop`) supplies the loop's own
       state, the queue and the budget read, but carries NO claim view:
       ``worker_id``, ``physical_attempt`` (the context falls back to
@@ -115,6 +125,7 @@ def build_step_context(
         _workflow_name=workflow_name,
         _redact=redact,
         _worker_id=worker_id,
+        _is_chain_source=is_chain_source,
         _progress=progress,
         _max_in_flight=max_in_flight,
         claim_epoch=claim_epoch,
@@ -191,6 +202,11 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
     #: the workflow's declared admission control, handed to every
     #: ``ctx.emit_batch`` (``None`` = the explicit unbounded).
     _max_in_flight: int | None = None
+    #: whether the claimed node is a compiled ``chain_source`` — the emitter
+    #: half of the contract (see :class:`EmitOutsideChainSourceError`).
+    #: Fail-closed by default: only the node kind the compiler declares as the
+    #: durable logical-source carrier may write a page.
+    _is_chain_source: bool = False
     # the emission op's buffer: the attempt's own ProgressEmitter — the runner
     # wires it at the claim seam. None when unwired (direct testing):
     # ctx.progress then validates the shape (the typed door is the authoring
@@ -356,6 +372,8 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
                 "emit's cursor checkpoint fences on the claim (worker, "
                 "attempt, epoch), which this context does not carry"
             )
+        if not self._is_chain_source:
+            raise EmitOutsideChainSourceError(self.node_key)
         return await _emit_batch(
             self._pool,
             self._wsql,

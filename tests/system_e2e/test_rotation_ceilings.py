@@ -1,48 +1,13 @@
-"""The contract §9 control 8: the flow_600 estate and the >100-flow
-rotation obey the ceilings and rotate.
+"""Drain chunk ceilings and pending-flow rotation under real worker load.
 
-*Part A — the flow_600 estate.* A constructible bound of
-``600*(1+W) = 1200`` (``W=1``, every waiter width 1) carries 600 SEEDED
-park rows — the §9.2 "SEEDED, never engine-born" pattern: the complete
-§2.2 metadata as exact literal values, no other keys — so the estate is
-complete before any pod boots and the real drain over real OS workers
-MUST chunk. The control holds the flow's own session admission lock
-from BEFORE the victim's spawn (every drain arm queues; no chunk runs
-unguarded), pins the victim's dispatcher pool to 2 connections (at most
-two 200-win chunks interleave before a queued chunk-2 transaction
-freezes), and releases. The contract's test-only hook
-(``TASKQ_TEST_DRAIN_CHUNK_PAUSE_S``, documented in
-:mod:`taskq.workflows._emit`) then freezes a chunk-2 transaction at the
-ROOT position of the root(admission) → intent → node order — the hook
-fires only after a FULL 200-win chunk of the same invocation committed,
-so its firing is itself the ceiling's proof. The freeze position is
-exactly ``600 - 200k`` parked rows; the trajectory is densely polled
-and every observation must lie on that 200 lattice (a wider
-per-transaction bound lands off it, red). A ``pg_locks`` sample shows
-the frozen transaction holds ONLY the flow's admission advisory lock —
-no ``jobs`` tuple locks, no ``wf_emit_capacity`` row locks. The
-SIGKILL there leaves that state durable; the replacement PID completes
-the estate from real rows — full coverage: all 600 waiters completed
-exactly once, the intent handled, zero failures.
+The 600-waiter scenario proves that each drain transaction commits at most 200
+promotions, that a kill between chunks preserves committed wins, and that a
+replacement finishes every waiter exactly once. The rotation scenario uses 120
+pending flows to prove cursor advancement, bounded selections, and isolation
+of a malformed park width to its owning flow.
 
-*Part B — the rotation above 100 pending flows.* 120 minimal seeded
-flows, every intent pending. The early flow (third by ``flow_id``) is
-POISONED: its waiter's stored ``page_width`` is a non-numeric literal,
-which the shared validated-park-width scalar refuses (fail-closed) — the
-poisoned flow's own drain raises and is absorbed by the rotation's
-per-flow error arm. The asserts: the first selection offers the first
-100 flows in ``ORDER BY flow_id`` order and persists the 100th flow's
-id as the rotation cursor (cursor advancement past the poisoned prefix);
-the later flows are all offered within the stated rotation bound
-``ceil(120/100) + 1 = 2`` selections; no unrelated flow aborts (every
-non-poisoned flow's drain completed — the intents handled, the waiters
-promoted exactly once, zero failed rows); the poisoned flow's own intent
-stays pending and is retried on a later selection, never dropped.
-
-Both parts are genuinely load-heavy estates over real PostgreSQL with
-real OS worker processes where fleet claims are claimed: the control is
-marked ``load_sensitive`` and runs in that lane, not the default system
-selection.
+Both scenarios use real PostgreSQL state and operating-system workers, so they
+run in the load-sensitive system lane.
 """
 
 # ruff: noqa: S608  # Why: every query's schema identifier comes from the fixture-validated schema name and every value is $-bound; only the f-string interpolation of the schema is flagged.
@@ -58,7 +23,7 @@ import asyncpg
 import pytest
 
 from taskq.testing.fixtures import ModulePgSchema
-from tests.system_e2e import _p2_saturation_worker as entry
+from tests.system_e2e import _emit_saturation_worker as entry
 
 pytestmark = [pytest.mark.system, pytest.mark.integration, pytest.mark.load_sensitive]
 
@@ -68,8 +33,7 @@ _DEFERRED_AT = "2026-11-15T09:30:00.123456Z"
 
 
 def _park_meta(flow: str, bound: int) -> dict[str, Any]:
-    """The complete §2.2 park row's metadata as exact literal values —
-    every key and value, NO other metadata key."""
+    """Return the complete parked-row metadata with no additional keys."""
     return {
         "flow_id": flow,
         "blocking_reason": "backpressure",
@@ -137,8 +101,8 @@ async def _spawn(
         pg_dsn,
         schema,
         tag=tag,
-        entry="tests.system_e2e._p2_saturation_worker",
-        log_sink=str(log_dir / f"p2-system-{tag}.worker.log"),
+        entry="tests.system_e2e._emit_saturation_worker",
+        log_sink=str(log_dir / f"emit-saturation-system-{tag}.worker.log"),
         extra_env=extra_env,
     )
 
@@ -150,7 +114,7 @@ async def _census_grants_at_least(
     last: dict[str, int] = {}
     while True:
         content = await asyncio.to_thread(log_path.read_text)
-        lines = [ln for ln in content.splitlines() if '"p2sat-census"' in ln]
+        lines = [ln for ln in content.splitlines() if '"emit-saturation-census"' in ln]
         if lines:
             raw = _json.loads(lines[-1])
             last = {k: int(v) for k, v in raw.items() if type(v) is int}
@@ -162,10 +126,10 @@ async def _census_grants_at_least(
         await asyncio.sleep(1.0)
 
 
-async def test_flow600_obies_the_200_win_ceiling_rotates_and_covers_fully(
+async def test_rotation_ceiling_kill_recovers_all_600_waiters(
     pg_dsn: str, module_pg_schema: ModulePgSchema, log_dir: Any
 ) -> None:
-    """The flow_600 estate: the real drain over real OS workers chunks at
+    """The 600-waiter estate: the real drain over real OS workers chunks at
     the 200-win per-transaction ceiling, the test-only hook freezes the
     SECOND chunk's transaction at the root position of the
     root(admission) -> intent -> node order, the SIGKILL there leaves the
@@ -193,11 +157,13 @@ async def test_flow600_obies_the_200_win_ceiling_rotates_and_covers_fully(
     victim = replacement = None
     try:
         await pool.execute(
-            f'CREATE TABLE IF NOT EXISTS "{schema}".p2sat_c4_gate ('
+            f'CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_mid_chunk_child_gate ('
             "flow_id uuid NOT NULL, map_index bigint NOT NULL, "
             "PRIMARY KEY (flow_id, map_index))"
         )
-        runner = FlowRunner(entry.p2sat_app.get("c4_flow600"), pool, schema)
+        runner = FlowRunner(
+            entry.emit_saturation_app.get("rotation_ceiling_drain_flow"), pool, schema
+        )
         flow_id = str((await runner.create_flow()).flow_id)
         source_id = str(
             await pool.fetchval(
@@ -225,7 +191,7 @@ async def test_flow600_obies_the_200_win_ceiling_rotates_and_covers_fully(
                 flow_id,
             )
             await pool.execute(
-                f'INSERT INTO "{schema}".p2sat_c4_gate (flow_id, map_index) VALUES ($1::uuid, $2)',
+                f'INSERT INTO "{schema}".emit_saturation_mid_chunk_child_gate (flow_id, map_index) VALUES ($1::uuid, $2)',
                 flow_id,
                 i,
             )
@@ -238,7 +204,10 @@ async def test_flow600_obies_the_200_win_ceiling_rotates_and_covers_fully(
             "constructible_bound_600x(1+W)": 1200,
             "ceiling_wins_notifies_per_tx": 200,
         }
-        print("FLOW600-PRE-REGISTRATION " + _json.dumps(pre_registered, sort_keys=True), flush=True)
+        print(
+            "ROTATION-CEILING-PRE-REGISTRATION " + _json.dumps(pre_registered, sort_keys=True),
+            flush=True,
+        )
 
         # THE SEAM FIRST: the flow's own admission lock, session-held from
         # BEFORE the spawn — every drain arm (the terminal's own trigger
@@ -255,9 +224,9 @@ async def test_flow600_obies_the_200_win_ceiling_rotates_and_covers_fully(
             conn,
             pg_dsn,
             schema,
-            tag="f600-victim",
-            entry="tests.system_e2e._p2_saturation_worker",
-            log_sink=str(log_dir / "p2-system-f600-victim.worker.log"),
+            tag="rotation-ceiling-victim",
+            entry="tests.system_e2e._emit_saturation_worker",
+            log_sink=str(log_dir / "emit-saturation-system-rotation-ceiling-victim.worker.log"),
             extra_env={
                 "TASKQ_QUEUES": _QUEUES,
                 "TASKQ_MAX_CONCURRENCY": "32",
@@ -282,7 +251,7 @@ async def test_flow600_obies_the_200_win_ceiling_rotates_and_covers_fully(
         # THE RELEASE: the queued drains race; the trajectory is densely
         # polled from the first instant.
         await conn.execute("SELECT pg_advisory_unlock(hashtext($1::text))", flow_id)
-        print("FLOW600-RELEASED", flush=True)
+        print("ROTATION-CEILING-RELEASED", flush=True)
 
         trajectory: list[int] = []
         frozen_pid: int | None = None
@@ -322,7 +291,7 @@ async def test_flow600_obies_the_200_win_ceiling_rotates_and_covers_fully(
         wins_committed = 600 - freeze_at
         assert wins_committed in (200, 400), (wins_committed, trajectory)
         print(
-            f"FLOW600-FROZEN parked={freeze_at} committed_wins={wins_committed} "
+            f"ROTATION-CEILING-FROZEN parked={freeze_at} committed_wins={wins_committed} "
             f"trajectory={trajectory}",
             flush=True,
         )
@@ -357,7 +326,7 @@ async def test_flow600_obies_the_200_win_ceiling_rotates_and_covers_fully(
         )
         assert int(backend) == 1, frozen_pid
         print(
-            f"FLOW600-PGLOCKS-SAMPLE advisory_pid={frozen_pid} "
+            f"ROTATION-CEILING-PGLOCKS-SAMPLE advisory_pid={frozen_pid} "
             "jobs_tuple_locks=0 wf_emit_capacity_row_locks=0 "
             "order=root_admission_before_intent_before_node",
             flush=True,
@@ -384,7 +353,9 @@ async def test_flow600_obies_the_200_win_ceiling_rotates_and_covers_fully(
         assert after["parked"] == freeze_at, (after, freeze_at)
         assert after["failed"] == 0 and after["crashed"] == 0, after
 
-        replacement = await _spawn(conn, pg_dsn, schema, log_dir, "f600-replacement", hook=False)
+        replacement = await _spawn(
+            conn, pg_dsn, schema, log_dir, "rotation-ceiling-replacement", hook=False
+        )
         assert replacement.proc.pid != victim_pid
 
         async def _done() -> bool:
@@ -395,7 +366,7 @@ async def test_flow600_obies_the_200_win_ceiling_rotates_and_covers_fully(
             )
             return root == "succeeded"
 
-        await _wait_for(_done, 0.5, 900, "the replacement never completed the flow_600 estate")
+        await _wait_for(_done, 0.5, 900, "the replacement never completed the 600-waiter estate")
 
         # FULL COVERAGE: all 600 waiters completed exactly once, the
         # intent handled, zero failures.
@@ -420,10 +391,12 @@ async def test_flow600_obies_the_200_win_ceiling_rotates_and_covers_fully(
             intent["wake_generation"]
         ), intent
         census = await _census_grants_at_least(
-            log_dir / "p2-system-f600-replacement.worker.log", 1, 30.0
+            log_dir / "emit-saturation-system-rotation-ceiling-replacement.worker.log",
+            1,
+            30.0,
         )
         print(
-            f"FLOW600-RECOVERED victim_pid={victim_pid} "
+            f"ROTATION-CEILING-RECOVERED victim_pid={victim_pid} "
             f"replacement_pid={replacement.proc.pid} R=2 "
             f"committed_wins={wins_committed} census="
             f"{_json.dumps(census, sort_keys=True)}",

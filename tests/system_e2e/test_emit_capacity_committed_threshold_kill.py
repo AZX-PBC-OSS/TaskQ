@@ -1,66 +1,15 @@
-"""The contract §9 control 4: the committed threshold survives a SIGKILL and
-recovers on a second real PID.
+"""Emit-capacity recovery across real worker-process kills.
 
-The contract's sentence, satisfied window by window: *pause after
-terminal+generation COMMIT before drain, SIGKILL, elect a different real
-PID, and prove one reservation/claim from unchanged cursor, exact
-children, no duplicates, preserved ``awaited``, and no logical-attempt
-spend. Cover park-before-ack, rollback, ambiguous commit, mid-chunk kill,
-notification suppression/loss, and pre-register actual initial+replacement
-``R`` before execution.*
+Each scenario pauses at a durable transaction boundary, kills the producing
+worker, and proves that a replacement reconciles from PostgreSQL rows without
+duplicate children or logical-attempt loss. The windows cover committed
+terminal/generation state, park-before-ack, emit rollback, and a drain paused
+between committed chunks. Durable intents, not notifications from the dead
+process, drive recovery.
 
-THE DETERMINISTIC SEAMS (no sleeping and hoping):
-
-* **The committed-threshold window** — the product's own flow admission
-  lock. The drain transaction's first contention is
-  ``pg_advisory_xact_lock(hashtext(flow_id))``; the terminal's finalize
-  transaction and the park transaction NEVER take it. The control holds
-  the SESSION-level lock: the terminal + generation COMMIT lands, every
-  drain arm of the producing pod blocks BEFORE the promotion CAS, and the
-  intent is durably pending — the exact pause point, observed in SQL, no
-  product seam required.
-* **The park-before-ack window** — the same seam the tier's existing
-  ``test_sigkill_after_park_before_postcheck_converges_without_source_retry``
-  uses: the producing pod parks and blocks inside the post-park root
-  check on the control's ``FOR UPDATE`` of the flow's root row; the
-  park's own ack never happens; the control kills there and proves the
-  marker plus the refund survived, then that exactly one later promotion
-  completes the run with no attempt inflation.
-* **The rollback window** — the same admission lock, held while the
-  source's EMIT transaction is in flight: the kill rolls the emit back
-  (nothing durable), and the control proves no park ever committed, the
-  reclaim runs once (the physical attempt's documented +1), and the
-  logical attempt never spends.
-* **The mid-chunk window** — the product gives no deterministic pause
-  between a full ``FLOW_DRAIN_MAX_WINS`` chunk commit and the next
-  chunk's own first observation, so this control adds the CONTRACT'S
-  test-only fault injection point: ``TASKQ_TEST_DRAIN_CHUNK_PAUSE_S``, an
-  env-gated hook inside the drain's NEXT chunk transaction (after a
-  previous chunk of the same invocation committed its wins), documented
-  test-only in :mod:`taskq.workflows._emit` and never a production
-  default. The hook holds the flow's admission lock while paused, so the
-  WHOLE estate freezes with the first chunk's wins committed and the
-  generation pending; the control SIGKILLs the draining pod there.
-* **Ambiguous commit** is the committed-threshold window itself (the
-  commit landed, the caller never learned the drain's outcome): the
-  recovery reconciles from the ROWS — asserted by the unchanged cursor,
-  the exact children, and zero duplicate emits (no re-emit).
-* **Notification suppression/loss** — the killed pod's promotion notify
-  never fires (the drain never ran) and its own listener arms die with
-  the process; the replacement PID recovers from the DURABLE intent with
-  no notification participating.
-
-THE MANY-WAITER ESTATE (the mid-chunk arm's flow): 400 park rows are
-SEEDED at the flow's constructible bound — ``waiters * (1 + W)`` = 800
-with W=1, the app's own declared ``max_in_flight`` and every seeded
-marker/intent bound — so a 201st candidate still fits at the 200-win
-chunk ceiling: the released drain MUST chunk (chunk 1 commits 200 wins,
-the generation stays pending, and chunk 2 opens under it).
-
-THE R PRE-REGISTRATION (printed before execution, never changed after
-observation): the victim pod's initial leadership assumption R=1 and the
-replacement pod's own assumption R=1 — R=2 per scenario. The measured
-replacement census is printed beside it.
+The mid-chunk scenario seeds 400 waiters at bound 800 so a 201st candidate
+still fits after the 200-win chunk ceiling. Its replacement must drain every
+remaining waiter exactly once.
 """
 
 # ruff: noqa: S608  # Why: every query's schema identifier comes from the fixture-validated schema name and every value is $-bound; only the f-string interpolation of the schema is flagged.
@@ -77,23 +26,20 @@ import pytest
 
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.testing.fixtures import ModulePgSchema
-from tests.system_e2e import _p2_saturation_worker as entry
+from tests.system_e2e import _emit_saturation_worker as entry
 
 pytestmark = [pytest.mark.system, pytest.mark.integration]
 
 _KILL_WAIT_S = 10.0
 _QUEUES = f"{entry.SOURCE_QUEUE},{entry.LEAF_QUEUE},{entry.SIBLING_QUEUE}"
 
-#: THE RUNS' OWN EXPECTED CHILD SETS, derived from the estates' own page
-#: declarations (the bodies' one truth — never a re-counted literal): the
-#: readiness predicates below compare the durable children rows against
-#: THESE sets, so a predicate and the assertion that follows it can never
-#: drift apart about how many children the run owes.
-_C4_KILL_CHILDREN: Final[frozenset[int]] = frozenset(
-    m for page in entry.C4_KILL_PAGES for m in page
+#: Readiness predicates and final assertions share the source declarations'
+#: expected child sets, so an incomplete recovery cannot pass as "none pending".
+_KILL_RECOVERY_CHILDREN: Final[frozenset[int]] = frozenset(
+    m for page in entry.KILL_RECOVERY_PAGES for m in page
 )
-_C4_PARK_CHILDREN: Final[frozenset[int]] = frozenset(
-    m for page in entry.C4_PARK_PAGES for m in page
+_PARK_RECOVERY_CHILDREN: Final[frozenset[int]] = frozenset(
+    m for page in entry.PARK_RECOVERY_PAGES for m in page
 )
 
 
@@ -241,8 +187,8 @@ async def _spawn_pod(
         pg_dsn,
         schema,
         tag=tag,
-        entry="tests.system_e2e._p2_saturation_worker",
-        log_sink=str(log_dir / f"p2-system-{tag}.worker.log"),
+        entry="tests.system_e2e._emit_saturation_worker",
+        log_sink=str(log_dir / f"emit-saturation-system-{tag}.worker.log"),
         extra_env=extra_env,
     )
 
@@ -250,7 +196,7 @@ async def _spawn_pod(
 async def _census_of(log_path: Any) -> dict[str, int]:
     """The pod's own last census snapshot (its periodic WARNING line)."""
     content = await asyncio.to_thread(log_path.read_text)
-    lines = [ln for ln in content.splitlines() if '"p2sat-census"' in ln]
+    lines = [ln for ln in content.splitlines() if '"emit-saturation-census"' in ln]
     assert lines, f"the pod never logged its census snapshot ({log_path})"
     raw = _json.loads(lines[-1])
     return {key: int(value) for key, value in raw.items() if type(value) is int}
@@ -280,7 +226,7 @@ async def _census_grants_at_least(
 
 def _print_r(pre_registered_r: dict[str, int]) -> None:
     print(
-        "P2SAT-KILL-R-PRE-REGISTRATION " + _json.dumps(pre_registered_r, sort_keys=True),
+        "EMIT-CAPACITY-KILL-R-PRE-REGISTRATION " + _json.dumps(pre_registered_r, sort_keys=True),
         flush=True,
     )
 
@@ -304,7 +250,9 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
     conn = await asyncpg.connect(pg_dsn)
     victim = replacement = None
     try:
-        runner = FlowRunner(entry.p2sat_app.get("c4_kill_recovery_flow"), pool, schema)
+        runner = FlowRunner(
+            entry.emit_saturation_app.get("emit_capacity_kill_recovery_flow"), pool, schema
+        )
         flow_id = str((await runner.create_flow()).flow_id)
 
         # THE PRE-REGISTERED R, printed BEFORE execution: the victim's
@@ -319,7 +267,7 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
         # the control must hold the admission lock BEFORE the children's
         # terminals fire their drains.
         spawn_task = asyncio.create_task(
-            _spawn_pod(conn, pg_dsn, schema, log_dir, "c4-kill-victim")
+            _spawn_pod(conn, pg_dsn, schema, log_dir, "emit-capacity-kill-victim")
         )
 
         # The source parks on its page-1 emit (page 0's two children hold
@@ -381,7 +329,9 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
 
         # THE SECOND PID: release the lock; the replacement recovers.
         await conn.execute(_admission_unlock_sql(), flow_id)
-        replacement = await _spawn_pod(conn, pg_dsn, schema, log_dir, "c4-kill-replacement")
+        replacement = await _spawn_pod(
+            conn, pg_dsn, schema, log_dir, "emit-capacity-kill-replacement"
+        )
         assert replacement.proc.pid != victim_pid, "the replacement must be a DIFFERENT real PID"
 
         # THE PRESERVED-REST PAIR'S OWN WINDOW: read BEFORE the full
@@ -393,7 +343,7 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
         # PHANTOM_REAP_SQL) fences every nonterminal ledger row of a
         # TERMINAL flow at the sweep cadence — the preserved 'awaited'
         # rest is its subject the moment the run's root derives terminal
-        # (the pin-15 rows-alone law), which is exactly the race this
+        # (the terminal-root reaper's precondition), which is exactly the race this
         # read must not run. The claim this read rests on, stated
         # exactly: the window is STRUCTURALLY PINNED by the live child —
         # the root cannot terminalize while a child is live, so the
@@ -416,7 +366,7 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
         assert [r["status"] for r in ledgers] == ["awaited", "succeeded"], ledgers
         assert [int(r["attempt"]) for r in ledgers] == [1, 1], ledgers
 
-        # THE READINESS LAW (the round-19 flake's own lesson): the wait
+        # THE READINESS LAW: the wait
         # completes only when EVERY fact the assertions below read is
         # stable — the source succeeded AND the durable children rows
         # settle onto the run's own expected child set (exactly, terminal)
@@ -424,7 +374,7 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
         # success is NOT that state: its body returns after the final
         # page's emit, so the source can terminalise while the last
         # child is still pending (the source-success instant is the
-        # round-19 red's exact race). The intent leg is a CONSERVATIVE
+        # source-success race). The intent leg is a CONSERVATIVE
         # gate, not a claimed re-arm: a terminal's arm is gated on the
         # exact-park marker probe (`WF_EMIT_PARK_EXISTS_SQL`), and once
         # the source's promotion has removed the marker there is no park
@@ -439,7 +389,7 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
             if row["status"] != "succeeded":
                 return False
             kids = await _children(pool, schema, str(row["id"]))
-            if not _children_settled(kids, _C4_KILL_CHILDREN):
+            if not _children_settled(kids, _KILL_RECOVERY_CHILDREN):
                 return False
             intent = await _intent_row(pool, schema, flow_id)
             return intent["handled"] == intent["wake"]
@@ -472,11 +422,13 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
         # pod's own 10s-cadence snapshot; the control kills the pod
         # before its shutdown line).
         census = await _census_grants_at_least(
-            log_dir / "p2-system-c4-kill-replacement.worker.log", 1, 30.0
+            log_dir / "emit-saturation-system-emit-capacity-kill-replacement.worker.log",
+            1,
+            30.0,
         )
         assert census.get("flow_drains", 0) >= 1, census
         print(
-            f"P2SAT-KILL-RECOVERED victim_pid={victim_pid} "
+            f"EMIT-CAPACITY-KILL-RECOVERED victim_pid={victim_pid} "
             f"replacement_pid={replacement.proc.pid} R={pre_registered_r['total']} "
             f"census={_json.dumps(census, sort_keys=True)}",
             flush=True,
@@ -508,14 +460,16 @@ async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
     blocker_tx: Any = None
     victim = replacement = None
     try:
-        runner = FlowRunner(entry.p2sat_app.get("c4_park_kill_flow"), pool, schema)
+        runner = FlowRunner(
+            entry.emit_saturation_app.get("emit_capacity_park_kill_flow"), pool, schema
+        )
         flow_id = str((await runner.create_flow()).flow_id)
 
         pre_registered_r = {"initial": 1, "replacement": 1, "total": 2}
         _print_r(pre_registered_r)
 
         spawn_task = asyncio.create_task(
-            _spawn_pod(conn, pg_dsn, schema, log_dir, "c4-park-victim")
+            _spawn_pod(conn, pg_dsn, schema, log_dir, "emit-capacity-park-victim")
         )
 
         async def _parked() -> bool:
@@ -565,7 +519,9 @@ async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
         assert [r["status"] for r in ledgers] == ["awaited"], ledgers
         assert [int(r["attempt"]) for r in ledgers] == [1], ledgers
 
-        replacement = await _spawn_pod(conn, pg_dsn, schema, log_dir, "c4-park-replacement")
+        replacement = await _spawn_pod(
+            conn, pg_dsn, schema, log_dir, "emit-capacity-park-replacement"
+        )
         assert replacement.proc.pid != victim_pid
 
         # THE PRESERVED-REST PAIR'S OWN WINDOW: read BEFORE the full
@@ -577,7 +533,7 @@ async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
         # PHANTOM_REAP_SQL) fences every nonterminal ledger row of a
         # TERMINAL flow at the sweep cadence — the preserved 'awaited'
         # rest is its subject the moment the run's root derives terminal
-        # (the pin-15 rows-alone law), which is exactly the race the
+        # (the terminal-root reaper's precondition), which is exactly the race the
         # lane red exposed. The claim this read rests on, stated
         # exactly: the window is STRUCTURALLY PINNED by the live child —
         # the root cannot terminalize while a child is live, so the
@@ -620,7 +576,7 @@ async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
             if row["status"] != "succeeded":
                 return False
             kids = await _children(pool, schema, str(row["id"]))
-            if not _children_settled(kids, _C4_PARK_CHILDREN):
+            if not _children_settled(kids, _PARK_RECOVERY_CHILDREN):
                 return False
             intent = await _intent_row(pool, schema, flow_id)
             return intent["handled"] == intent["wake"]
@@ -650,16 +606,18 @@ async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
         # values are the run's own page declaration (the one truth the
         # readiness predicate reads), not a second spelling of it.
         children = await _children(pool, schema, str(source["id"]))
-        assert [int(r["m"]) for r in children] == sorted(_C4_PARK_CHILDREN), children
+        assert [int(r["m"]) for r in children] == sorted(_PARK_RECOVERY_CHILDREN), children
         assert {r["status"] for r in children} == {"succeeded"}, children
-        assert len({r["idempotency_key"] for r in children}) == len(_C4_PARK_CHILDREN)
+        assert len({r["idempotency_key"] for r in children}) == len(_PARK_RECOVERY_CHILDREN)
         counts = await _flow_counts(pool, schema, flow_id)
         assert counts["failed"] == 0, counts
         census = await _census_grants_at_least(
-            log_dir / "p2-system-c4-park-replacement.worker.log", 1, 30.0
+            log_dir / "emit-saturation-system-emit-capacity-park-replacement.worker.log",
+            1,
+            30.0,
         )
         print(
-            f"P2SAT-PARK-KILL-RECOVERED victim_pid={victim_pid} "
+            f"EMIT-CAPACITY-PARK-KILL-RECOVERED victim_pid={victim_pid} "
             f"replacement_pid={replacement.proc.pid} R={pre_registered_r['total']} "
             f"census={_json.dumps(census, sort_keys=True)}",
             flush=True,
@@ -690,7 +648,9 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
     conn = await asyncpg.connect(pg_dsn)
     victim = replacement = None
     try:
-        runner = FlowRunner(entry.p2sat_app.get("c4_kill_recovery_flow"), pool, schema)
+        runner = FlowRunner(
+            entry.emit_saturation_app.get("emit_capacity_kill_recovery_flow"), pool, schema
+        )
         flow_id = str((await runner.create_flow()).flow_id)
 
         pre_registered_r = {"initial": 1, "replacement": 1, "total": 2}
@@ -702,7 +662,7 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
         await conn.execute(_admission_lock_sql(), flow_id)
 
         spawn_task = asyncio.create_task(
-            _spawn_pod(conn, pg_dsn, schema, log_dir, "c4-roll-victim")
+            _spawn_pod(conn, pg_dsn, schema, log_dir, "emit-rollback-victim")
         )
 
         async def _claimed() -> bool:
@@ -732,14 +692,14 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
         )
         assert int(children_after_kill) == 0, children_after_kill
 
-        replacement = await _spawn_pod(conn, pg_dsn, schema, log_dir, "c4-roll-replacement")
+        replacement = await _spawn_pod(conn, pg_dsn, schema, log_dir, "emit-rollback-replacement")
         assert replacement.proc.pid != victim_pid
 
-        # THE READINESS LAW (the round-19 red's own control): the source
+        # THE READINESS LAW: the source
         # is the flow's EMITTER — its body returns after the final page's
         # emit and its own terminal lands in its own transaction, while
         # the page's children are still being claimed and terminalised
-        # (the round-19 flake read child m=2 PENDING at the source-success
+        # (a premature read can observe child m=2 PENDING at the source-success
         # instant). The assertions below read the children's terminal set
         # and the whole-flow failed count, so the wait completes only
         # when the source succeeded AND the durable children rows have
@@ -750,7 +710,7 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
             if row["status"] != "succeeded":
                 return False
             kids = await _children(pool, schema, str(row["id"]))
-            return _children_settled(kids, _C4_KILL_CHILDREN)
+            return _children_settled(kids, _KILL_RECOVERY_CHILDREN)
 
         await _wait_for(_done, 0.5, 300, "the reclaim never completed the run")
 
@@ -761,7 +721,7 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
         meta = _meta(source)
         assert source["status"] == "succeeded"
         # The workflow row's disown RE-MINTS the physical attempt (the
-        # control-5 refund/re-mint rule): the reclaim re-claims at the
+        # claim refund/re-mint rule): the reclaim re-claims at the
         # same attempt 1 — the ledger pair below is the evidence; the
         # logical attempt never spends.
         assert int(source["attempt"]) == 1, source
@@ -780,7 +740,7 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
         counts = await _flow_counts(pool, schema, flow_id)
         assert counts["failed"] == 0, counts
         print(
-            f"P2SAT-ROLLBACK-RECLAIMED victim_pid={victim_pid} "
+            f"EMIT-CAPACITY-ROLLBACK-RECLAIMED victim_pid={victim_pid} "
             f"replacement_pid={replacement.proc.pid} R={pre_registered_r['total']}",
             flush=True,
         )
@@ -798,46 +758,18 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
 async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
     pg_dsn: str, module_pg_schema: ModulePgSchema, log_dir: Any
 ) -> None:
-    """The mid-chunk window over the seeded 400-waiter estate.
+    """A kill between committed drain chunks preserves every win.
 
-    THE ESTATE'S OWN PREMISE (the constructible bound, the flow_600
-    precedent): 400 waiters at width W=1 with the constructible bound
-    ``waiters * (1 + W)`` = 800 — the app's own declared
-    ``max_in_flight`` and every seeded marker/intent bound. The bound
-    must leave a 201st candidate FITTING at the 200-win ceiling (the
-    200th win's own charge is the live source plus 200 promoted rows
-    with reservations): then the ceiling transaction commits its 200
-    wins, leaves the generation pending, and opens chunk 2 — the
-    freeze/kill window the control exists to test actually exists. A
-    tighter bound (the estate's original 400) exhausts admission right
-    after the 200th win, so the drain's final observation finds no
-    fitting candidate and completes the invocation in ONE transaction —
-    the freeze never lands and the control reds on its own premise, not
-    on the product.
+    Four hundred width-1 waiters use bound 800, leaving a 201st candidate
+    fitting after the first 200-win transaction. Chunk 1 therefore commits
+    with work remaining, and the test-only pause hook holds chunk 2 open with
+    the generation pending. Seeding the intent pending prevents a competing
+    source-terminal drain from consuming that stable window.
 
-    THE INTENT IS SEEDED PENDING (wake 5 > handled 2, bound 800): the
-    pod's leadership backfill is the drain's FIRST and only racing arm.
-    With an engine-created intent the source's own terminal event fires
-    the terminal route's drain trigger CONCURRENTLY with the backfill,
-    and the second arm's chunk 1 consumes the unpromoted half within a
-    second of the first arm's chunk 1 — the 200-parked state is a
-    sub-second transient no poll can observe. Seeding the intent
-    pending makes the source's terminal event a no-op (the intent is
-    already pending — nothing created, nothing notified), the freeze
-    plateau at exactly 200 parked rows lasts as long as the hook
-    sleeps, and the control observes it.
-
-    The estate's park rows are SEEDED, never engine-born (the §9.2
-    pattern: the complete §2.2 metadata as exact literal values, no other
-    keys), so the estate exists COMPLETE before any pod boots — no park
-    race, no self-draining trigger cascade. The real drain over the real
-    pods MUST chunk: chunk 1 promotes 200 waiters to COMMIT; the
-    contract's test-only hook (``TASKQ_TEST_DRAIN_CHUNK_PAUSE_S``) then
-    pauses inside chunk 2's transaction holding the flow's admission
-    lock — the estate freezes with the committed wins and the pending
-    generation; the SIGKILL there leaves exactly that state durable, and
-    the replacement PID completes the estate from real rows — every A
-    succeeded exactly once, the intent handled, zero failures."""
+    The replacement reconciles from the durable rows: every waiter succeeds
+    exactly once, every promotion counter is one, the intent is handled, and
+    no row fails.
+    """
     from taskq._ids import new_uuid
     from taskq.workflows import FlowRunner
 
@@ -850,11 +782,13 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
         # are pre-stamped (the seeded A's "already ran their first
         # runs"), so each A's first claim after promotion completes.
         await pool.execute(
-            f'CREATE TABLE IF NOT EXISTS "{schema}".p2sat_c4_gate ('
+            f'CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_mid_chunk_child_gate ('
             "flow_id uuid NOT NULL, map_index bigint NOT NULL, "
             "PRIMARY KEY (flow_id, map_index))"
         )
-        runner = FlowRunner(entry.p2sat_app.get("c4_seed_flow"), pool, schema)
+        runner = FlowRunner(
+            entry.emit_saturation_app.get("seeded_mid_chunk_drain_flow"), pool, schema
+        )
         flow_id = str((await runner.create_flow()).flow_id)
         source_id = str(
             await pool.fetchval(
@@ -864,7 +798,7 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
             )
         )
 
-        # THE SEEDED ESTATE: 400 exact-§2.2 park rows (width 1, bound
+        # THE SEEDED ESTATE: 400 complete parked rows (width 1, bound
         # 800 = the constructible waiters*(1+W), deferrals 1, wakes 0) +
         # their gate rows + THE PENDING INTENT RECORD, SEEDED PENDING
         # (bound 800 — the app's own declared max_in_flight — wake 5 >
@@ -880,7 +814,7 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
         # at the 200-win ceiling, so chunk 2 exists and the freeze/kill
         # window lands there.
         deferred_at = "2026-11-15T09:30:00.123456Z"
-        chunk_bound = entry.CHUNK_ESTATE * 2
+        chunk_bound = entry.MID_CHUNK_ESTATE * 2
         await pool.execute(
             f'INSERT INTO "{schema}".wf_emit_capacity '
             "(flow_id, bound, wake_generation, handled_generation) "
@@ -937,7 +871,7 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
                 flow_id,
             )
             await pool.execute(
-                f'INSERT INTO "{schema}".p2sat_c4_gate (flow_id, map_index) VALUES ($1::uuid, $2)',
+                f'INSERT INTO "{schema}".emit_saturation_mid_chunk_child_gate (flow_id, map_index) VALUES ($1::uuid, $2)',
                 flow_id,
                 i,
             )
@@ -956,7 +890,7 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
                 pg_dsn,
                 schema,
                 log_dir,
-                "c4-chunk-victim",
+                "mid-chunk-drain-victim",
                 chunk_pause=True,
             )
         finally:
@@ -998,7 +932,7 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
         assert after["parked"] == 200, after
         assert after["failed"] == 0, after
 
-        replacement = await _spawn_pod(conn, pg_dsn, schema, log_dir, "c4-chunk-replacement")
+        replacement = await _spawn_pod(conn, pg_dsn, schema, log_dir, "mid-chunk-drain-replacement")
         assert replacement.proc.pid != victim_pid
 
         # THE READINESS LAW: the assertions below read the intent's
@@ -1081,10 +1015,12 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
         # half stayed exactly 200).
         wins = sum(1 for r in a_rows if int(r["a"]) == 1)
         census = await _census_grants_at_least(
-            log_dir / "p2-system-c4-chunk-replacement.worker.log", 1, 30.0
+            log_dir / "emit-saturation-system-mid-chunk-drain-replacement.worker.log",
+            1,
+            30.0,
         )
         print(
-            f"P2SAT-MIDCHUNK-RECOVERED victim_pid={victim_pid} "
+            f"MID-CHUNK-DRAIN-RECOVERED victim_pid={victim_pid} "
             f"replacement_pid={replacement.proc.pid} R={pre_registered_r['total']} "
             f"parked_at_kill=200 committed_wins={wins} "
             f"census={_json.dumps(census, sort_keys=True)}",
@@ -1108,16 +1044,13 @@ def families_min_ok(total: dict[str, int]) -> bool:
 async def test_two_worker_healthy_lane_counters_within_the_preregistered_pin(
     pg_dsn: str, module_pg_schema: ModulePgSchema, log_dir: Any
 ) -> None:
-    """§4.2 control 3's healthy two-OS-worker lane: two real OS workers,
-    the two-page/one-source healthy flow (P=2, S=1), the initial
-    leadership assumption counted (R=1, no direct runner: B=0), no
-    failures (J=C=0). The pre-registration prints the standalone
-    acceptance caps — 60 lane against 60 general — BEFORE execution;
-    the pods' own census snapshots (the WARNING-level
-    ``p2sat-census`` lines) are the measurement — the fleet's V is the
-    SUM of the pods' own operation instances. The red predicates: the
-    measured V exceeding the lane acceptance cap 60 (and V_lane >
-    V_general is impossible here — equality)."""
+    """Two healthy workers stay within the operation-count budget.
+
+    The two-page flow has one source, one initial leadership assumption, no
+    direct runner, and no failures. Before execution, the test records the
+    analytical envelope and acceptance cap. After both workers stop cleanly,
+    their final census snapshots are summed and checked against that budget.
+    """
     from taskq.workflows import FlowRunner
 
     schema = module_pg_schema.schema_name
@@ -1128,7 +1061,7 @@ async def test_two_worker_healthy_lane_counters_within_the_preregistered_pin(
         # THE PRE-REGISTRATION, printed BEFORE execution: P=2, S=1,
         # R=1 (the initial leadership assumption; no later recoveries —
         # a healthy lane), B=0 (no direct runner), J=C=0. The corrected
-        # analytical envelopes (A10) and the standalone acceptance caps
+        # analytical envelopes and the standalone acceptance caps
         # are separately labelled: the caps are literals, never the value
         # of a current polynomial (the former 19P+18S+4R+4B+J+C aggregate
         # and its lane form are superseded historical derivations).
@@ -1150,11 +1083,13 @@ async def test_two_worker_healthy_lane_counters_within_the_preregistered_pin(
         assert pre_registered["acceptance cap V_general"] == 60, pre_registered
         assert pre_registered["acceptance cap V_lane"] <= pre_registered["acceptance cap V_general"]
         print(
-            "C3-TWO-WORKER-PRE-REGISTRATION " + _json.dumps(pre_registered, sort_keys=True),
+            "TWO-WORKER-PRE-REGISTRATION " + _json.dumps(pre_registered, sort_keys=True),
             flush=True,
         )
 
-        runner = FlowRunner(entry.p2sat_app.get("c4_kill_recovery_flow"), pool, schema)
+        runner = FlowRunner(
+            entry.emit_saturation_app.get("emit_capacity_kill_recovery_flow"), pool, schema
+        )
         flow_id = str((await runner.create_flow()).flow_id)
 
         # THE TWO OS WORKERS: both consume the flow's queues; the first
@@ -1172,7 +1107,7 @@ async def test_two_worker_healthy_lane_counters_within_the_preregistered_pin(
 
         await _wait_for(_done, 0.5, 300, "the two-worker lane never completed the run")
 
-        # THE MEASUREMENT READS THE GUARANTEED FINAL SNAPSHOT (F5): the
+        # THE MEASUREMENT READS THE GUARANTEED FINAL SNAPSHOT: the
         # pods are GRACEFULLY STOPPED (SIGTERM → the worker's own
         # termination → its `finally` writes the final census snapshot)
         # AND REAPED FIRST, and only then are the logs read. Reading the
@@ -1191,7 +1126,7 @@ async def test_two_worker_healthy_lane_counters_within_the_preregistered_pin(
         # fleet's own operation instances. A follower that never ran an
         # operation has no census line and contributes zero (legal: the
         # leadership's own arms are the leader's; the R=1 term IS its
-        # assumption's own count). THE MEASUREMENT MUST EXIST (N8): at
+        # assumption's own count). THE MEASUREMENT MUST EXIST: at
         # least one pod logged a census, the FINAL line exists for every
         # pod that logged at all, and it is LATER than (cumulatively at
         # least) every periodic line used as diagnostic history — a
@@ -1200,7 +1135,7 @@ async def test_two_worker_healthy_lane_counters_within_the_preregistered_pin(
         for pod in pods:
             pod_log = Path(pod.log_path)
             content = await asyncio.to_thread(pod_log.read_text)
-            lines = [ln for ln in content.splitlines() if '"p2sat-census"' in ln]
+            lines = [ln for ln in content.splitlines() if '"emit-saturation-census"' in ln]
             if not lines:
                 continue
             docs = [_json.loads(ln) for ln in lines]
@@ -1208,7 +1143,7 @@ async def test_two_worker_healthy_lane_counters_within_the_preregistered_pin(
                 {key: int(value) for key, value in doc.items() if type(value) is int}
                 for doc in docs
             ]
-            # THE GUARANTEED FINAL LINE (F5): the pod's own shutdown
+            # THE GUARANTEED FINAL LINE: the pod's own shutdown
             # `finally` writes its snapshot with `final=True` — the LAST
             # census line MUST be that final one (a suppressed final is
             # red: reading only a periodic line is the false measurement).
@@ -1244,7 +1179,7 @@ async def test_two_worker_healthy_lane_counters_within_the_preregistered_pin(
             + total.get("candidate_reads", 0)
         )
         print(
-            "C3-TWO-WORKER-MEASURED V="
+            "TWO-WORKER-MEASURED V="
             + _json.dumps(
                 {"V": families, "families": total, "pin": pre_registered},
                 sort_keys=True,
