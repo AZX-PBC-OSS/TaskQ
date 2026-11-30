@@ -43,8 +43,16 @@ class _RecordingPoolProxy:
 
     Every call delegates to the real pool's real connection untouched; the
     proxy only counts the statement shapes the wiring under test owns:
-    the event-retention DELETE, the keyed-row-reclaim DELETE, and the
-    pending-reclaim drain's DELETEs (one batch per tick each)."""
+    the event-retention DELETE, the keyed-row-reclaim sweep DELETE, and
+    the pending-reclaim drain's slice DELETEs (one batch per tick each).
+
+    Both statement surfaces are intercepted, because the two reclaim
+    paths do not share one: the fleet sweep and the drain issue their
+    whole-bucket/slice writes through ``fetch`` (they need ``RETURNING``),
+    while the single-statement retention sweeps issue theirs through
+    ``execute``. Counting only ``execute`` would silently stop seeing the
+    drain's writes, leaving the assertion below satisfied by an unrelated
+    statement."""
 
     def __init__(self, pool: asyncpg.Pool, schema: str) -> None:
         self._pool = pool
@@ -53,6 +61,31 @@ class _RecordingPoolProxy:
         self.keyed_reclaim_deletes = 0
         self.reclaim_drain_deletes = 0
         self.total_statements = 0
+
+    def _classify(self, sql: str) -> None:
+        """Count one statement by the write shape and relation it names.
+
+        The drain's two arms are the only writes bound by
+        ``bucket_name = ANY($1)`` (a bounded slice of names it recorded
+        itself); the fleet reclaim sweep instead names its candidates
+        through a windowing CTE joined on ``bucket_name``, so the two are
+        distinguishable by shape and the drain's own write cannot be
+        confused with the sweep's.
+        """
+        if "DELETE FROM" not in sql:
+            return
+        if ".job_events" in sql:
+            self.event_retention_deletes += 1
+        elif "bucket_name = ANY" in sql and (
+            ".rate_limit_buckets" in sql or ".reservation_slots" in sql
+        ):
+            # A pending-reclaim drain slice write - the rows this
+            # process evicted and recorded, deleted on the same tick.
+            self.reclaim_drain_deletes += 1
+        elif ".rate_limit_buckets" in sql and "last_used_at" in sql:
+            # The keyed-row-reclaim sweep's aged-row window (LIMIT-ed
+            # batch, no name slice).
+            self.keyed_reclaim_deletes += 1
 
     @asynccontextmanager
     async def acquire(
@@ -65,23 +98,13 @@ class _RecordingPoolProxy:
             class _RecordingConn:
                 async def execute(self, sql: str, *args: object) -> str:
                     outer.total_statements += 1
-                    # The CTE-form statements open with ... DELETE; the
-                    # plain ones start DELETE. Classified by relation:
-                    if "DELETE FROM" in sql and ".job_events" in sql:
-                        outer.event_retention_deletes += 1
-                    elif (
-                        "DELETE FROM" in sql
-                        and ".rate_limit_buckets" in sql
-                        and "last_used_at" in sql
-                    ):
-                        # the keyed-row-reclaim window (the drain's slice
-                        # DELETE binds bucket_name = any, no last_used_at)
-                        outer.keyed_reclaim_deletes += 1
-                    elif "DELETE FROM" in sql and (
-                        ".rate_limit_buckets" in sql or ".reservation_slots" in sql
-                    ):
-                        outer.reclaim_drain_deletes += 1
+                    outer._classify(sql)  # pyright: ignore[reportPrivateUsage]  # Why: closure over the proxy under test.
                     return await conn.execute(sql, *args)
+
+                async def fetch(self, sql: str, *args: object) -> list[object]:
+                    outer.total_statements += 1
+                    outer._classify(sql)  # pyright: ignore[reportPrivateUsage]  # Why: closure over the proxy under test.
+                    return [*await conn.fetch(sql, *args)]
 
                 def __getattr__(self, name: str) -> object:
                     return getattr(conn, name)

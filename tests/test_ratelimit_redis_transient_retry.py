@@ -128,7 +128,7 @@ class _DuckPgConn:
 
     async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
         if "tokens_after" in sql:
-            return {"tokens_after": 4.0, "granted": True}
+            return {"tokens_after": 4.0, "granted": True, "last_used_at": None}
         raise AssertionError(f"unexpected statement: {sql[:80]}")
 
     async def execute(self, sql: str, *args: object) -> str:

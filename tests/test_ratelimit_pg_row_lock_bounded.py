@@ -147,8 +147,9 @@ class _RowLockFakeConn:
                 raise asyncpg.LockNotAvailableError("simulated server lock_timeout")
             if "tokens_after" in sql:
                 # token-bucket fused acquire: the final token count and
-                # the decision bit the statement carried home.
-                row = {"tokens_after": 4.0, "granted": True}
+                # the decision bit the statement carried home, plus the row
+                # stamp (not modelled here).
+                row = {"tokens_after": 4.0, "granted": True, "last_used_at": None}
             else:
                 # gcra fused acquire: the advanced tat and the statement
                 # clock the arithmetic used.

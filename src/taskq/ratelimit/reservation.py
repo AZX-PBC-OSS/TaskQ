@@ -99,7 +99,10 @@ WHERE reservation_slots.keyed OR EXCLUDED.keyed"""
 # reservation_holdings / reservation_headroom CTEs) clamps an actor's
 # admission to the free count of the buckets its running jobs hold,
 # using this same predicate (on statement_timestamp(), the claim's
-# two-clock doctrine); ``sync_slots``' statement deletes the excess rows
+# two-clock doctrine) - though reservation_holdings counts a holder only
+# when it is worker-leased (``held_by_worker_id IS NOT NULL``), since a
+# durable non-worker hold is not something a claim can ever compete for;
+# ``sync_slots``' statement deletes the excess rows
 # it admits (``_SYNC_SLOTS_SQL_TEMPLATE``) and its in-memory twin
 # (``_SlotState.is_free``) classifies the same way; and ``peek`` counts
 # free rows with it. If this definition ever changes, those copies must
@@ -183,44 +186,34 @@ SELECT slot_index FROM "{schema}".reservation_slots
 WHERE bucket_name = $1
 ORDER BY slot_index"""
 
-# One statement, one bucket, three row sets: the pre-statement snapshot,
-# the rows actually inserted, and the rows actually deleted. Every arm is
-# lock-free: the insert's PK conflict is resolved by ``ON CONFLICT DO
-# NOTHING``, the delete takes only its own bucket's row locks and
-# re-evaluates its predicate after a concurrent acquire/release committed
-# under it (EPQ), and the snapshot is this statement's MVCC view, so it
-# sees neither this statement's own inserts nor its deletes. ``existing``
-# is what the planner classifies, ``inserted``/``deleted`` are what
-# actually happened, and the excess rows ``deleted`` does not contain are
-# the shrink's report. A concurrent reconcile can make the snapshot and
-# outcome sets overlap; the outcomes still describe this statement's own
-# writes.
+# One statement, one bucket, three row sets: pre-statement rows, true inserts,
+# and deleted excess rows. The upsert attempts EVERY desired row in slot order,
+# matching ensure_slots: it reports inserts, converges ``keyed`` toward false,
+# and refreshes staleness whenever either side is keyed.
 #
-# ``statement_timestamp()``, not ``clock_timestamp()``: the free predicate
-# is evaluated once per candidate row and again on every EPQ re-check, and
-# one instant for the whole statement keeps "free" meaning the same thing
-# in all of them.
+# The conflict arm is also the concurrency guard. Every production grower (this
+# statement and ensure_slots) locks existing rows, so a grower either commits
+# before reclaim's locking read (which then sees its latest marks/stamps) or
+# waits behind reclaim and re-inserts the complete configured set afterwards.
+# A snapshot-only UPDATE or DO-NOTHING insert cannot provide that invariant.
 #
-# THE KEYED MARK IS PRESERVED ON EVERY RECREATED ROW ($3 = the reservation's
-# own lifecycle class): a keyed reservation's rows are fleet-reclaimable, and a
-# sync that re-materialised a missing keyed reservation's slots as
-# ``keyed = false`` handed the fleet sweep a bucket it can never reclaim again
-# (the orphan becomes permanent). ``ON CONFLICT DO NOTHING`` leaves an existing
-# row's mark untouched - only the rows this statement actually creates carry
-# the bound class. ``last_used_at`` is stamped on every created row like
-# ``ensure_slots`` does (the column is NOT NULL): the mark, not the stamp, is
-# what makes the bucket reclaimable.
+# Desired-row upserts and excess-row deletes are disjoint. The delete uses one
+# statement_timestamp() for consistent EPQ re-checks; ``existing`` remains the
+# pre-statement snapshot used for the held-excess report.
 _SYNC_SLOTS_SQL_TEMPLATE = """\
 WITH snapshot AS (
     SELECT coalesce(array_agg(slot_index), array[]::int[]) AS existing
     FROM "{schema}".reservation_slots
     WHERE bucket_name = $1
 ),
-inserted AS (
+upserted AS (
     INSERT INTO "{schema}".reservation_slots (bucket_name, slot_index, keyed, last_used_at)
     SELECT $1, generate_series(0, $2::int - 1), $3::bool, clock_timestamp()
-    ON CONFLICT (bucket_name, slot_index) DO NOTHING
-    RETURNING slot_index
+    ON CONFLICT (bucket_name, slot_index) DO UPDATE SET
+        keyed = reservation_slots.keyed AND EXCLUDED.keyed,
+        last_used_at = clock_timestamp()
+    WHERE reservation_slots.keyed OR EXCLUDED.keyed
+    RETURNING slot_index, OLD.slot_index IS NULL AS was_inserted
 ),
 deleted AS (
     DELETE FROM "{schema}".reservation_slots
@@ -230,19 +223,62 @@ deleted AS (
     RETURNING slot_index
 )
 SELECT snapshot.existing,
-       (SELECT coalesce(array_agg(slot_index), array[]::int[]) FROM inserted) AS inserted,
+       (SELECT coalesce(array_agg(slot_index), array[]::int[])
+        FROM upserted WHERE was_inserted) AS inserted,
        (SELECT coalesce(array_agg(slot_index), array[]::int[]) FROM deleted) AS deleted
 FROM snapshot"""
 
+# Reclaim a bounded name slice WHOLE or not at all. ``expected`` makes
+# SKIP LOCKED safe: any skipped row vetoes the bucket instead of letting free
+# siblings look like a complete set. ``bool_and`` also requires keyed ownership
+# and every row free or explicitly expired (never a NULL-leased hold).
+#
+# The delete joins on the primary key, not ctid, so EPQ can follow a row moved
+# by a concurrent release. Production growers upsert and lock every desired row
+# (see sync_slots/ensure_slots), which serialises growth with this statement
+# without a second verification round trip.
 _RECLAIM_SLICE_DELETE_SQL_TEMPLATE = """\
-DELETE FROM "{schema}".reservation_slots
-WHERE bucket_name = ANY($1)
-  AND (job_id IS NULL OR lease_expires_at < clock_timestamp())
-RETURNING bucket_name, slot_index"""
+WITH expected AS MATERIALIZED (
+    SELECT bucket_name, count(*) AS total_rows
+    FROM "{schema}".reservation_slots
+    WHERE bucket_name = ANY($1)
+    GROUP BY bucket_name
+),
+locked AS MATERIALIZED (
+    SELECT bucket_name, slot_index, job_id, lease_expires_at, keyed
+    FROM "{schema}".reservation_slots
+    WHERE bucket_name = ANY($1)
+    ORDER BY bucket_name, slot_index
+    FOR UPDATE SKIP LOCKED
+),
+reclaimable AS MATERIALIZED (
+    SELECT l.bucket_name
+    FROM locked l
+    JOIN expected e ON e.bucket_name = l.bucket_name
+    GROUP BY l.bucket_name, e.total_rows
+    HAVING count(*) = e.total_rows
+       AND bool_and(l.keyed)
+       AND bool_and(
+             l.job_id IS NULL
+             OR (l.lease_expires_at IS NOT NULL AND l.lease_expires_at < clock_timestamp())
+           )
+)
+DELETE FROM "{schema}".reservation_slots r
+USING reclaimable c, locked l
+WHERE r.bucket_name = l.bucket_name
+  AND r.slot_index = l.slot_index
+  AND l.bucket_name = c.bucket_name
+RETURNING r.bucket_name, r.slot_index"""
 
+# Rotate only LIVE worker-leased survivors: release or lease expiry can make
+# their next pass succeed. Durable holds, expired leases, static vetoes, and
+# lock-skipped buckets leave the local rotation and defer to the fleet sweep.
 _RECLAIM_SLICE_EXISTING_SQL_TEMPLATE = """\
 SELECT DISTINCT bucket_name FROM "{schema}".reservation_slots
-WHERE bucket_name = ANY($1)"""
+WHERE bucket_name = ANY($1)
+  AND held_by_worker_id IS NOT NULL
+  AND job_id IS NOT NULL
+  AND (lease_expires_at IS NULL OR lease_expires_at >= clock_timestamp())"""
 
 
 class SlotLease(int):
@@ -583,9 +619,9 @@ class _InMemorySlotTable:
         held-slot-preserving shrinks), delete excess free slots, and report
         the excess rows a live lease holds. Slot indices are persistent
         keys and never shift, matching the PG model. *keyed* is the bucket's
-        lifecycle class, stamped on every slot this call creates and on no
-        existing one — the PG statement's ``$3`` / ``ON CONFLICT DO
-        NOTHING`` contract, so a recreated keyed row stays fleet-reclaimable.
+        lifecycle class, stamped on every slot this call creates. Existing
+        rows below the cap keep their mark on a keyed sync and converge to
+        false on every static sync, matching the PG upsert.
         """
         now = self._clock.now()
         with self._lock:
@@ -595,6 +631,17 @@ class _InMemorySlotTable:
                 {i for i, slot in bucket.items() if not slot.is_free(now)},
                 desired_slots,
             )
+            if not keyed:
+                for i in range(desired_slots):
+                    slot = bucket.get(i)
+                    if slot is not None and slot.keyed:
+                        bucket[i] = _SlotState(
+                            job_id=slot.job_id,
+                            worker_id=slot.worker_id,
+                            acquired_at=slot.acquired_at,
+                            lease_expires_at=slot.lease_expires_at,
+                            keyed=False,
+                        )
             for i in plan.insert:
                 bucket[i] = _SlotState(keyed=keyed)
             for i in plan.delete:
@@ -1023,7 +1070,7 @@ class ConcurrencyReservation:
         peek_sql = (
             f"SELECT count(*) FILTER (WHERE job_id IS NULL OR lease_expires_at < clock_timestamp()) AS free_count, "  # noqa: S608
             f"count(*) AS total_slots, "
-            f"count(*) FILTER (WHERE job_id IS NOT NULL AND lease_expires_at >= clock_timestamp()) AS held_count "
+            f"count(*) FILTER (WHERE job_id IS NOT NULL AND (lease_expires_at IS NULL OR lease_expires_at >= clock_timestamp())) AS held_count "
             f'FROM "{schema}".reservation_slots WHERE bucket_name = $1'
         )
         async with pool.acquire() as conn:

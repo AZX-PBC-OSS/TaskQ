@@ -43,7 +43,7 @@ class _FakeConn:
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         normalized = " ".join(sql.split())
-        if normalized.startswith('DELETE FROM "taskq".reservation_slots'):
+        if "DELETE FROM" in normalized and 'FROM "taskq".reservation_slots' in normalized:
             return []  # the slice matched no rows: no survivors
         if normalized.startswith("SELECT") and 'FROM "taskq".reservation_slots' in normalized:
             return []  # the survivor probe: nothing exists

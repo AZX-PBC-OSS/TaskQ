@@ -3,7 +3,10 @@
 Each tick acquires one connection from heartbeat_pool, opens a single
 transaction, and atomically extends workers.last_seen_at, jobs lock /
 heartbeat columns, and reservation_slots leases for jobs locked by this
-worker, except the jobs the worker has disowned (``WorkerDeps.disowned_jobs``:
+worker (worker-leased rows only: a non-worker-leased hold carries no lease
+to renew, and stamping one onto it would hand the abandonment signal a hold
+nobody renews again), except the jobs the worker has disowned
+(``WorkerDeps.disowned_jobs``:
 finished with, outcome unrecordable), whose leases must lapse so the
 reclaim sweep can hand them back. The tick's whole command sequence runs
 under one command-timeout budget (see the tick block and
