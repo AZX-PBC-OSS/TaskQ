@@ -574,33 +574,51 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
 
 ## TaskQRunningLeaseExpired
 
-**What fired.** `taskq_jobs_running_lease_expired > 0` for 5 minutes: running jobs whose lock lease is past expiry, sustained, with no cancel in flight (rows in a cancel phase (`cancel_phase != 0`) are carved out of the gauge, because the reclaim sweep deliberately waits cancel grace + cleanup grace + 60 s past expiry for a cancelling row before it pre-empts it), so an expired lease mid-cancel is the cancellation protocol working, not an incident (a cancel that never completes pages elsewhere: [TaskQAbandonedJobs](#taskqabandonedjobs) when its worker is alive to escalate through the phases, `TaskQHeartbeatMisses` when it died mid-cancel; the reclaim sweep honors the row to `cancelled` either way). A healthy fleet reads 0: the leader's reclaim sweep (`sweep_name="expired_locks"`) drains expired leases within a tick or two of expiry, so a sustained non-zero count means reclaim is not draining. Work is claimed and stuck in `running` while health probes stay green: the zombie-running shape.
+**What fired.** `taskq_jobs_running_lease_expired > 0` for 5 minutes: running jobs whose lock lease is past expiry, sustained, with no cancel in flight that recovery still owes grace (rows in a cancel phase — `cancel_phase != 0` on the column, or a workflow node carrying the pre-column `metadata.cancel_phase` mark — are carved out of the gauge *only while they are inside* the grace ladder, `cancel grace + cleanup grace + 60 s` past lease expiry, because recovery deliberately waits that long for a cancelling row before it pre-empts it; a cancelling row *past* the whole ladder is counted, since at that point the cancel is genuinely stuck). So an expired lease mid-cancel is the cancellation protocol working, not an incident (a cancel that never completes pages elsewhere: for a VANILLA claim, [TaskQAbandonedJobs](#taskqabandonedjobs) when its worker is alive to escalate through the phases; for a WORKFLOW node, whose terminal belongs to the engine and never reaches `mark_abandoned`, the `cancel-abandon-not-applied` WARNING while the holder is live and then the leader's `wf_cancelled_claims` arm, which settles it once the grace ladder has elapsed; `TaskQHeartbeatMisses` when the worker died mid-cancel; the reclaim sweep honors the row to `cancelled` either way). The ladder bound matters because this sampler runs on every worker while `wf_cancelled_claims` is leader-gated: without it a leaderless window hides a stranded cancel. A healthy fleet reads 0: the leader's reclaim sweep (`sweep_name="expired_locks"`) drains expired leases within a tick or two of expiry, so a sustained non-zero count means reclaim is not draining. Work is claimed and stuck in `running` while health probes stay green: the zombie-running shape.
 
 **How to confirm.**
 
-- Metric: `taskq_jobs_running_lease_expired` (sampled by every worker, so one flapping series is a sampling artifact; the alert fires on the sustained value). Cross-check the reclaim sweep's health: `taskq_maintenance_leader_sweep_last_success_seconds{sweep_name="expired_locks"}` fresh means the sweep runs but rows regrow faster than it drains (workers dying or wedging mid-run); a stale stamp means the sweep itself is stopped (see [TaskQPromotionStalled](#taskqpromotionstalled): the same signature, different sweep).
-- SQL: the zombies and their holders (the gauge's own predicate, cancel phases excluded):
+- Metric: `taskq_jobs_running_lease_expired` (sampled by every worker, so one flapping series is a sampling artifact; the alert fires on the sustained value). Cross-check both recovery owners' health: `taskq_maintenance_leader_sweep_last_success_seconds{sweep_name="expired_locks"}` and `taskq_maintenance_leader_sweep_last_success_seconds{sweep_name="wf_cancelled_claims"}`. A fresh stamp means the sweep runs but rows regrow faster than it drains (workers dying or wedging mid-run); a stale stamp means the sweep itself is stopped (see [TaskQPromotionStalled](#taskqpromotionstalled): the same signature, different sweep). The `wf_cancelled_claims` arm is leader-gated, so its stamp going stale across a leaderless window is the ordinary explanation for cancel-marked workflow nodes climbing the gauge.
+- SQL: the zombies and their holders (the gauge's own predicate, ladder included):
 
   ```sql
   SELECT id, actor, locked_by_worker, lock_expires_at,
          now() - lock_expires_at AS overdue_by, attempt, max_attempts
   FROM taskq.jobs
-  WHERE status = 'running' AND lock_expires_at < clock_timestamp()
-    AND cancel_phase = 0
+  WHERE status = 'running' AND lock_expires_at < statement_timestamp()
+    AND (
+          (cancel_phase = 0
+           AND (NOT (metadata ? 'flow_id' AND step_key IS NOT NULL
+                     AND step_key <> '__flow__')
+                OR NOT metadata ? 'cancel_phase'))
+       OR lock_expires_at < statement_timestamp()
+              - interval '30 seconds' - interval '10 seconds' - interval '60 seconds'
+        )
   ORDER BY lock_expires_at;
   ```
 
-  Cancelling rows the sweep is still waiting out (expected, not zombies: the same grace ladder the reclaim sweep applies):
+  Cancelling rows the sweep is still waiting out (expected, not zombies: inside the same grace ladder the reclaim sweep and the `wf_cancelled_claims` arm apply, on either cancel carrier):
 
   ```sql
   SELECT id, actor, cancel_phase, cancel_requested_at, lock_expires_at
   FROM taskq.jobs
-  WHERE status = 'running' AND lock_expires_at < clock_timestamp()
-    AND cancel_phase != 0
+  WHERE status = 'running' AND lock_expires_at < statement_timestamp()
+    AND (cancel_phase != 0
+         OR (metadata ? 'flow_id' AND step_key IS NOT NULL
+             AND step_key <> '__flow__' AND metadata ? 'cancel_phase'))
+    AND lock_expires_at >= statement_timestamp()
+          - interval '30 seconds' - interval '10 seconds' - interval '60 seconds'
   ORDER BY lock_expires_at;
   ```
 
-- The admin `/jobs` page renders the same state per row (Lease column): a red `expired` badge with the holding worker.
+- The admin `/jobs` page shows the per-row lease facts and holding worker. Its display-only `expired` badge is the immediate `lock_expires_at`/`cancel_phase` check, not the gauge's grace-ladder predicate, so a cancelling row inside the ladder can carry the badge without being a zombie.
+
+- If the stuck rows are workflow nodes with a cancel in flight, the workflow
+  engine's own failures are named: `workflow-cancel-terminal-failed` (the
+  operator-cancel terminal rolled back) and `workflow-cancel-write-failed` (the
+  shutdown release could not reach the workflow door), each carrying the
+  settlement `stage` and the pool-checkout bound `acquire_timeout_s`. See
+  [observability.md §Key log events](observability.md#key-log-events).
 
   A note on the two clocks this runbook lives between: a holder can read as
   **dead** on the liveness surfaces (the admin banner, `taskq doctor`'s
@@ -835,7 +853,7 @@ A pre-upgrade estate that already carries these rows pays a dispatch cost while 
 
 **How to remediate.**
 
-1. `no_actor_config`: run a worker that registers the actor (registration writes the row at boot), or, if the actor is gone for good, cancel the rows (`JobsClient.cancel_where(JobFilter(actor=...))`, `taskq job cancel-where`, or the embedded admin UI's cancel action) so they stop counting.
+1. `no_actor_config`: run a worker that registers the actor (registration writes the row at boot), or, if the actor is gone for good, cancel the rows (`JobsClient.cancel_where(JobFilter(actor=...))`, `taskq job cancel-where`, or the embedded admin UI's cancel action) so they stop counting. That bulk verb skips workflow rows — a workflow node or `__flow__` root belongs to the workflow cancel door, and the admin job page offers the run link instead of the generic cancel form — so cancel those runs with `cancel_workflow_run(flow_id=...)` / `taskq flows cancel <flow_id>`. `wf_after_terminal_effect` leaf jobs and vanilla jobs carrying a coincidental `metadata.flow_id` are ordinary matches and are cancelled by the bulk verb as usual.
 2. `unserved_queue`: follow [TaskQQueueUnserved](#taskqqueueunserved): subscribe a live worker to the named queue, or move the actor's assignment with `taskq actor-config move-queue`.
 3. `workflow_root_missing` (control-plane recovery, never a worker knob): restore the exact missing `__flow__` root row and its original flow identity through a validated database recovery/restore procedure after stopping the affected writers, and investigate the destructive path that dropped it. If faithful restoration is impossible, stop every writer for the affected run and have the application owner review the exact orphan set before any write. The following PostgreSQL recipe targets only non-root, nonterminal, non-after-terminal-effect rows whose `metadata->>'flow_id'` is the reviewed run id and whose `__flow__` root is still absent. It locks and prints the target set before mutation; **ROLL BACK if that set is not exactly the approved set**. It then terminalises those orphans as `cancelled`, fences only their exact current claims, and writes one state-change event per winner in the same transaction. The example assumes the default `taskq` schema and `psql`; for a non-default schema the application owner must review the schema-qualified names before running it. Substitute the reviewed UUID for `<reviewed-flow-uuid>`.
 

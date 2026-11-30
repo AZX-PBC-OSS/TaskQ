@@ -201,6 +201,7 @@ async def _tick_source(
         dict(rows[0]),
         attempt=int(rows[0]["attempt"]),
         claim_epoch=int(rows[0]["claim_epoch"]),
+        cancel_state=None,
     )
     assert outcome == "succeeded", outcome
 
@@ -389,6 +390,7 @@ async def test_two_real_claimants_enforce_reserved_target_and_release_all_slots(
                 claimed_dict,
                 attempt=job.attempt,
                 claim_epoch=job.claim_epoch,
+                cancel_state=None,
             )
             assert outcome == "succeeded"
             return outcome
@@ -454,6 +456,7 @@ async def test_two_real_claimants_enforce_reserved_target_and_release_all_slots(
                     claimed_dict,
                     attempt=int(claimed[0]["attempt"]),
                     claim_epoch=int(claimed[0]["claim_epoch"]),
+                    cancel_state=None,
                 )
                 assert outcome == "succeeded"
                 return outcome
@@ -589,6 +592,7 @@ async def test_late_policy_priority_beats_older_backlog_under_two_workers(
             source_row,
             attempt=int(source_row["attempt"]),
             claim_epoch=int(source_row["claim_epoch"]),
+            cancel_state=None,
         )
     )
     try:
@@ -604,6 +608,7 @@ async def test_late_policy_priority_beats_older_backlog_under_two_workers(
                 first,
                 attempt=int(first["attempt"]),
                 claim_epoch=int(first["claim_epoch"]),
+                cancel_state=None,
             )
             == "succeeded"
         )
@@ -623,6 +628,7 @@ async def test_late_policy_priority_beats_older_backlog_under_two_workers(
                 second,
                 attempt=int(second["attempt"]),
                 claim_epoch=int(second["claim_epoch"]),
+                cancel_state=None,
             )
             == "succeeded"
         )

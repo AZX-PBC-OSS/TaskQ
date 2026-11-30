@@ -34,7 +34,8 @@ their homes without the tax:
   F7 fix: the docs' path said "private" while the docs blessed it —
   the public re-export is the one tax paid, the private module stays
   the home).
-* ``chain`` owns the chain surface; ``context`` owns ``ctx.step``;
+* ``chain`` owns the chain surface; ``context`` owns ``WorkflowSteps.step``
+  (the substep ledger machinery ``StepContext.substep`` delegates to);
   ``definitions`` owns the registered-definition registry;
   ``ledger`` the step-ledger claim + the run-key arbiter; ``engine`` the
   finalize mechanics; ``_sweep`` the sweep arms; ``_types`` the wire
@@ -42,6 +43,7 @@ their homes without the tax:
   progress plumbing; ``_status`` the derivation.
 """
 
+from taskq.context import CancelOrigin
 from taskq.workflows._childflow import (
     DEFAULT_SPAWN_MAX_DEPTH,
     ChildCancelled,
@@ -87,6 +89,7 @@ from taskq.workflows.api import (
     sink,
     step,
 )
+from taskq.workflows.api._ctx_cancel import CancelState
 from taskq.workflows.api._ctx_timer import TimerWake
 from taskq.workflows.api._ctx_wait import Expired, LoopWaitShapeError
 from taskq.workflows.api._deps_factory import DepsRotation
@@ -132,6 +135,8 @@ __all__ = [
     "DEFAULT_SPAWN_MAX_DEPTH",
     "DONE",
     "Backfilled",
+    "CancelOrigin",
+    "CancelState",
     "Chain",
     "ChildCancelled",
     "ChildFailed",

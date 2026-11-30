@@ -384,6 +384,7 @@ async def test_escalation_consumer_dispatches_through_the_fleet_claim(
         },
         attempt=int(job["attempt"]),
         claim_epoch=int(job["claim_epoch"]),
+        cancel_state=None,
     )
     assert outcome == "succeeded", outcome
     consumer = await wf_conn.fetchrow(

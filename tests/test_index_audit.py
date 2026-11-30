@@ -822,7 +822,12 @@ async def test_backlog_running_lease_expired_sampler_is_index_bounded(
     schema, _ = audit_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
-        plan = await _explain(conn, _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE.format(schema=schema))
+        plan = await _explain(
+            conn,
+            _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE.format(schema=schema),
+            timedelta(seconds=0),
+            timedelta(seconds=0),
+        )
         _assert_index_cond(
             plan,
             "jobs_running_lock_expires_idx",

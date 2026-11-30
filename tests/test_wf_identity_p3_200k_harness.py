@@ -43,6 +43,7 @@ from taskq.workflows import FlowRunner
 from taskq.workflows import _emit as emit_module
 from taskq.workflows import _worker_execution as wf_worker_execution
 from taskq.workflows import definitions as wf_definitions
+from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._sql_runner import ITEM_KEY
 from tests._fleet import Pod
 from tests._ns_patch import patch_ns
@@ -519,6 +520,7 @@ async def test_inner_timeout_cancels_and_awaits_all_step_tasks_before_teardown(
         attempt: int,
         claim_epoch: int,
         run_priority: int | None = None,
+        cancel_state: CancelCarrier | None = None,
     ) -> Any:
         nonlocal record_calls, real_record_calls
         if row["step_key"] != "record":
@@ -529,6 +531,7 @@ async def test_inner_timeout_cancels_and_awaits_all_step_tasks_before_teardown(
                 attempt=attempt,
                 claim_epoch=claim_epoch,
                 run_priority=run_priority,
+                cancel_state=cancel_state,
             )
         record_calls += 1
         call_index = record_calls
@@ -548,6 +551,7 @@ async def test_inner_timeout_cancels_and_awaits_all_step_tasks_before_teardown(
                 attempt=attempt,
                 claim_epoch=claim_epoch,
                 run_priority=run_priority,
+                cancel_state=cancel_state,
             )
         if call_index == 1 or call_index % 5:
             # Mirrors a coroutine queued on ``pool.acquire()``: it cancels on the
@@ -738,6 +742,7 @@ async def test_claimed_step_failure_cancels_and_awaits_sibling_tasks(
         attempt: int,
         claim_epoch: int,
         run_priority: int | None = None,
+        cancel_state: CancelCarrier | None = None,
     ) -> Any:
         nonlocal record_calls
         if row["step_key"] != "record":
@@ -748,6 +753,7 @@ async def test_claimed_step_failure_cancels_and_awaits_sibling_tasks(
                 attempt=attempt,
                 claim_epoch=claim_epoch,
                 run_priority=run_priority,
+                cancel_state=cancel_state,
             )
         record_calls += 1
         if record_calls == 1:
@@ -828,6 +834,7 @@ async def test_both_pods_share_every_claimed_page(
         attempt: int,
         claim_epoch: int,
         run_priority: int | None = None,
+        cancel_state: CancelCarrier | None = None,
     ) -> Any:
         nonlocal record_steps_entered
         # Hold every record batch until both pods hold record work. The
@@ -844,6 +851,7 @@ async def test_both_pods_share_every_claimed_page(
             attempt=attempt,
             claim_epoch=claim_epoch,
             run_priority=run_priority,
+            cancel_state=cancel_state,
         )
 
     monkeypatch.setattr(Pod, "claim", spying_claim)

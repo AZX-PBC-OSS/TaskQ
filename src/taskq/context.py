@@ -110,6 +110,8 @@ class JobContext[P: BaseModel]:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     _abort_requested: threading.Event = field(default_factory=threading.Event)
     _cancel_origin: CancelOrigin = CancelOrigin.NONE
+    _cancel_reason: str | None = None
+    _cancel_principal: str | None = None
     _progress_buffers: dict[UUID, _ProgressBuffer] | None = None
     _redis_client: redis_async.Redis | None = None  # type: ignore[type-arg]  # Why: redis-py stubs expose Redis as an unparameterised generic; type arg cannot be supplied without a stubs update.
     _worker_settings: WorkerSettings | None = None
@@ -133,13 +135,39 @@ class JobContext[P: BaseModel]:
         Read it alongside :attr:`cancellation_requested` when the two
         answers differ in what the actor should do: on a shutdown
         (:attr:`CancelOrigin.SHUTDOWN`) the attempt is released back to the
-        fleet with its budget refunded, so an actor that can checkpoint
+        fleet without a failed outcome (the spent claim increment stands), so an actor that can checkpoint
         should prefer to stash progress and raise rather than return a
         partial result; on an operator cancel
         (:attr:`CancelOrigin.OPERATOR`) the job terminalises, so returning
         the partial result is the only way to keep it.
         """
         return self._cancel_origin
+
+    @property
+    def cancel_reason(self) -> str | None:
+        """The operator's stated reason for an operator cancel, ``None``
+        otherwise (a shutdown and an un-cancelled attempt both carry no
+        reason). Operator metadata only: it is stamped on the operator
+        cancel path, never by a shutdown or by actor code."""
+        return self._cancel_reason
+
+    @property
+    def cancel_principal(self) -> str | None:
+        """Who asked for an operator cancel, ``None`` otherwise — the
+        companion of :attr:`cancel_reason`."""
+        return self._cancel_principal
+
+    def _set_cancel_metadata(self, *, reason: str | None, principal: str | None) -> None:
+        """Stamp the operator cancel metadata (the reason and the
+        principal), called by the cancel controller alongside the origin
+        stamp and ``cancel_event.set()``, never by actor code. Latest write
+        wins, so metadata arriving after the origin is still observed.
+
+        ``object.__setattr__`` because the dataclass is frozen: the metadata
+        is process state that arrives after construction, exactly as the
+        origin stamp does."""
+        object.__setattr__(self, "_cancel_reason", reason)
+        object.__setattr__(self, "_cancel_principal", principal)
 
     def _set_cancel_origin(self, origin: CancelOrigin) -> None:
         """Stamp the cancel origin. Called by the cancel controller and the

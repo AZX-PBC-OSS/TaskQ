@@ -13,6 +13,7 @@ import errno
 import os
 import pathlib
 import socket
+import sys
 import time
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
@@ -433,7 +434,16 @@ async def test_a_directory_at_the_socket_path_with_a_port_set_reports_the_real_c
         with pytest.raises(HealthUnixBindCollisionError) as excinfo:
             await server.start(_make_deps(settings))
         assert excinfo.value.path == dir_path
-        assert excinfo.value.errno == errno.EISDIR
+        # Linux's bind() over a directory reports EISDIR; macOS's kernel
+        # refuses the same path shape with EPERM/EACCES. Keep Linux's original
+        # strict pin: accepting the macOS spellings on every OS would hide a
+        # Linux regression in the error cause this test exists to surface.
+        expected_errnos = (
+            {errno.EPERM, errno.EACCES} if sys.platform == "darwin" else {errno.EISDIR}
+        )
+        assert excinfo.value.errno in expected_errnos, (
+            f"the directory-shape bind failure reported unexpected errno {excinfo.value.errno}"
+        )
         assert "live peer" not in str(excinfo.value), (
             "the peer-collision message was shown for a path that is a directory"
         )

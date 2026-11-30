@@ -419,6 +419,7 @@ async def test_missing_root_fleet_executor_passes_the_exact_class_through(
             row,
             attempt=1,
             claim_epoch=1,
+            cancel_state=None,
         )
     assert not isinstance(exc_info.value, WorkflowBodyUnresolvableError), type(
         exc_info.value

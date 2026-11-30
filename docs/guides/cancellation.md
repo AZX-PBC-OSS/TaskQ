@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-Cancellation in TaskQ is a request, not an immediate kill. When a caller invokes `JobsClient.cancel()`, the library records the request and, for jobs that are not yet running, immediately moves them to `cancelled`. For a running job, the worker must cooperate: the heartbeat loop polls Postgres on every tick, detects the cancel flag, and signals the actor via `JobContext.cancel_event`. If the actor does not exit within `cancellation_grace_period` seconds, the worker escalates by raising `asyncio.CancelledError` inside the actor task. If the actor still does not exit within the subsequent `cleanup_grace_period`, the job is marked `abandoned`. This cooperative-then-forced sequence is the three-phase cancellation protocol (`COOPERATIVE` → `FORCED` → `ABANDON_PENDING`).
+Cancellation in TaskQ is a request, not an immediate kill. When a caller invokes `JobsClient.cancel()`, the library records the request and, for jobs that are not yet running, immediately moves them to `cancelled`. For a running job, the worker must cooperate: the heartbeat loop polls Postgres on every tick, detects the cancel flag, and signals the actor via `JobContext.cancel_event`. If the actor does not exit within `cancellation_grace_period` seconds, the worker escalates by raising `asyncio.CancelledError` inside the actor task. If the actor still does not exit within the subsequent `cleanup_grace_period`, the job is terminalised: a vanilla job is marked `abandoned`, while a workflow node is settled as `cancelled` through the workflow engine (its terminal owns a step ledger, a reservation and completion wake-ups that `mark_abandoned` would settle around — see [§8](#8-job-statuses-and-cancellation)). This cooperative-then-forced sequence is the three-phase cancellation protocol (`COOPERATIVE` → `FORCED` → `ABANDON_PENDING`).
 
 ---
 
@@ -57,6 +57,30 @@ affected IDs. See [jobs-clients.md](jobs-clients.md#cancel_where) for the full A
 
 When `cancellation_initiated=False`, the job was already in a terminal state and the cancel request had no effect. A second `cancel()` call on the same job after it is already `cancelled` returns `cancellation_initiated=False`.
 
+### Workflow rows are cancelled as a run, never as a node
+
+These are the generic surfaces, and they own the vanilla estate only. A row
+belonging to a workflow graph — a node with a `step_key` under a `flow_id`, or
+the `__flow__` root — is refused rather than half-cancelled:
+
+- `cancel()` / `JobHandle.cancel()` on a non-terminal workflow row raises
+  `WorkflowCancellationRequiredError`, naming the run and the verb that owns
+  it. Nothing is written: the row keeps its status, its `cancel_phase` and its
+  `wf_step_ledger` claim.
+- `cancel_where()` **skips** those rows; they never appear in the returned
+  `BulkCancelResult`.
+
+Cancel the run instead: `cancel_workflow_run(flow_id=...)`, `taskq flows cancel
+<flow_id>`, or `POST /api/runs/<flow_id>/cancel`. A generic write would
+terminalise a node around its ledger and its dependents, and a
+`cancel_phase=1` stamped on a node or root that no workflow cancel controller
+is watching would lie to the operator forever.
+
+Two shapes that look like workflow rows stay generic on purpose:
+`wf_after_terminal_effect` jobs (independent durable leaf obligations outside
+the graph) and vanilla jobs whose free-form `metadata` happens to carry a
+`flow_id` with no `step_key`. Both are cancelled by these surfaces as usual.
+
 ---
 
 ## 3. The three-phase cancellation protocol
@@ -96,7 +120,7 @@ When `asyncio.CancelledError` propagates out of the actor, the consumer catches 
 
 This is an in-process sentinel. It is never persisted to Postgres (the `cancel_phase` column has a `CHECK (cancel_phase BETWEEN 0 AND 2)` constraint).
 
-If `loop.time() - cancel_observed_at >= cancellation_grace_period + cleanup_grace_period` (defaults: 30 s + 10 s = 40 s), the job is queued into `_pending_abandons`. After the heartbeat transaction commits and its row lock is released, `run_post_tx()` drains the queue: for each entry it writes the entry's terminal verdict under `shield_with_retrieval`, then deregisters the job from `ActiveJobRegistry`. The verdict follows the cancel's ownership: an UNHELD entry (no registry entry - the unheld walk's orphan) and a held entry while the worker runs normally (the holder-ignored-the-cancel expiry) get `backend.mark_abandoned()`; a held entry while the shutdown orchestration is active gets `backend.mark_cancelled()` - the operator's OWN verdict, the same fenced write the unwinding consumer and the orchestrator's RELEASING phase race, so the row reads `cancelled` whichever of the two commits. See [Shutdown is not an operator cancel](#shutdown-is-not-an-operator-cancel-ctxcancel_origin).
+If `loop.time() - cancel_observed_at >= cancellation_grace_period + cleanup_grace_period` (defaults: 30 s + 10 s = 40 s), the job is queued into `_pending_abandons`. After the heartbeat transaction commits and its row lock is released, `run_post_tx()` drains the queue: for each entry it writes the entry's terminal verdict under `shield_with_retrieval`, then deregisters the job from `ActiveJobRegistry`. The verdict follows the cancel's ownership: an UNHELD entry (no registry entry - the unheld walk's orphan) and a held entry while the worker runs normally (the holder-ignored-the-cancel expiry) get `backend.mark_abandoned()`; a held entry while the shutdown orchestration is active gets `backend.mark_cancelled()` - the operator's OWN verdict, the same fenced write the unwinding consumer and the orchestrator's RELEASING phase race, so the row reads `cancelled` whichever of the two commits. `mark_abandoned` belongs to the vanilla estate only: a workflow node is handed to `terminalize_workflow_operator_cancel` first (the workflow seam), so its row settles `cancelled` through the engine's fenced finalize and never `abandoned` - a generic row write would leave its `wf_step_ledger` claim, its reservation and its completion wake-ups behind. See [Shutdown is not an operator cancel](#shutdown-is-not-an-operator-cancel-ctxcancel_origin).
 
 `mark_abandoned`/`mark_cancelled` use a separate pool connection, which is why neither can run inside the heartbeat transaction (doing so would self-deadlock on the row lock).
 
@@ -181,7 +205,7 @@ async def exporter(payload: Payload, ctx: JobContext[Payload]) -> Result:
         return Result(partial=True, rows_written=n)
 ```
 
-The read model: on `SHUTDOWN` the attempt is retried by another pod with its budget intact, so prefer to checkpoint (progress state is carried onto the released row) and raise; on `OPERATOR` the job terminalises, so a partial result you return is kept. The distinction is by origin, not by exception type; the row itself is the final arbiter, so an operator cancel that races a deploy still ends the job.
+The read model: on `SHUTDOWN` the attempt is retried by another pod without writing a failed workflow-ledger row (the spent job-attempt increment stands), so prefer to checkpoint (progress state is carried onto the released row) and raise; on `OPERATOR` the job terminalises, so a partial result you return is kept. The distinction is by origin, not by exception type; the row itself is the final arbiter, so an operator cancel that races a deploy still ends the job.
 
 ---
 
@@ -257,7 +281,7 @@ except JobFailed as exc:
 | Status | Meaning in cancellation context |
 |---|---|
 | `cancelled` | The job was cancelled successfully via the cooperative or forced path. |
-| `abandoned` | The actor did not exit within `cancellation_grace_period + cleanup_grace_period` after an *operator's* cancel request; the worker wrote `abandoned` via `mark_abandoned` (the holder-ignored expiry, and the unheld orphan class whose body exited before the ladder terminalised the row). Shutdown never writes `abandoned`: an operator-cancelled row the process dies with is terminalised at release with the operator's OWN verdict (`mark_cancelled`, forced - the same fenced write the unwinding consumer races), and an interruption with no operator cancel behind it is always released, never abandoned. |
+| `abandoned` | A *vanilla* job whose actor did not exit within `cancellation_grace_period + cleanup_grace_period` after an *operator's* cancel request; the worker wrote `abandoned` via `mark_abandoned` (the holder-ignored expiry, and the unheld orphan class whose body exited before the ladder terminalised the row). A workflow node never lands here: its terminal routes through `terminalize_workflow_operator_cancel` and the workflow engine, which settles the row as `cancelled`. Shutdown never writes `abandoned` for anything: an operator-cancelled row the process dies with is terminalised at release with the operator's OWN verdict (`mark_cancelled`, forced - the same fenced write the unwinding consumer races), and an interruption with no operator cancel behind it is always released, never abandoned. |
 | `failed` | The job failed before the cancel request was processed. A `cancel()` call on a `failed` job returns `cancellation_initiated=False`. |
 | `crashed` | The worker's lock expired and the recovery sweep reclaimed the job. The cancel request, if any, was not processed. |
 
@@ -288,6 +312,13 @@ Cancellation does not consume retry budget. Once a job transitions to `cancelled
 An interruption by shutdown spends the interrupted attempt: the claim's increment is **not** refunded (the attempt started executing, so it counts against `max_attempts`; `interrupt_count` on the row counts the release). A job interrupted on every deploy therefore walks toward `max_attempts` one attempt per deploy; give such jobs `schedule_to_close` (the release never parks a row past it) or checkpoint via progress state. This keeps the attempt epoch monotonic, which is what fences a delayed (zombie) handler's terminal write out of a re-dispatched attempt; the fence itself is the row's `claim_epoch` beside the attempt number (see `01.00.18_02_pre_claim_epoch.sql` for the invariant).
 
 This is distinct from a `TimeoutError` or unhandled exception, both of which go through the normal retry decision logic (`decide_after_failure`) and may reschedule the job if budget remains.
+
+### If the worker dies mid-cancel
+
+A worker that dies during the cancellation protocol leaves the row `running` with the cancel columns set. Two crash recoveries pick it up, and which one owns the row depends on what the row is:
+
+- **Vanilla jobs** — Sweep 1 (`reclaim_expired_locks`, leader) and the worker's own `isolate_self` settle them, the cancel leg first: the row lands `cancelled` keeping its `cancel_phase`/`cancel_requested_at` as the audit trail. Their two grace budgets differ, deliberately. Sweep 1 waits a flat extra 60 s on top of `cancellation_grace_period + cleanup_grace_period`, **measured from `lock_expires_at`** (not from the cancel request), so a merely-slow cancellation is not mistaken for a crash. `isolate_self` applies the cancel branch **immediately** with no grace headroom: it means this worker's own heartbeat connection is gone and it is walking away now, so there is no lock holder left to finish the cooperative protocol — the same deliberate asymmetry [architecture.md](../architecture.md#crash-reclaim-interaction) documents.
+- **Workflow nodes** — excluded from both of those legs. A node's terminal belongs to the workflow engine (its `wf_step_ledger` row, its reservation, its completion wake-ups), so the owning recovery is the leader's `wf_cancelled_claims` arm, which settles the node through the same fenced operator-cancel door the cancel ladder uses once the request has outlived `lock_lease + cancellation_grace_period + cleanup_grace_period + 60 s`. It is leader-gated and gated on the backend implementing the workflow sweep surface (`workflow_sweeps_capable`, a class-level constant on `PostgresBackend`); see [architecture.md](../architecture.md#crash-reclaim-interaction).
 
 ---
 

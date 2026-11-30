@@ -279,6 +279,7 @@ class ProgressEmitter:
         self._pending_n = 0
         self._flush_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        self._closed = False
 
     @property
     def schema_decl(self) -> type[Any] | None:
@@ -307,8 +308,9 @@ class ProgressEmitter:
         message: str | None,
         data: dict[str, Any] | None,
     ) -> None:
-        """Buffer one ALREADY-VALIDATED emission (latest-wins) and arm the
-        cadence flush. Sync. PRIVATE BY LAW: the PUBLIC op is :meth:`emit` (``ctx.progress``'s delegate)
+        """Buffer one ALREADY-VALIDATED emission (latest-wins) and, unless the
+        emitter is already closed, arm the cadence flush. Sync. PRIVATE BY LAW:
+        the PUBLIC op is :meth:`emit` (``ctx.progress``'s delegate)
         and it VALIDATES — the buffer write was once a public ``submit``
         that validated nothing, and the rejected hole is exactly what a
         public unvalidated door admits: a ``pct=999`` persisted to the
@@ -319,7 +321,38 @@ class ProgressEmitter:
         gate."""
         self.emitted += 1
         if not self._enabled:
-            return  # counted, written nowhere (the best-effort asymmetry)
+            return
+        if self._closed:
+            # ONE close per emitter: ``aclose`` marks the emitter closed before
+            # its last drain, and every production emitter is closed exactly
+            # once (each ``aclose`` site sits in a mutually exclusive exit
+            # branch). A submission arriving after that mark therefore belongs
+            # to no drain at all — a deadline-managed body outliving its
+            # attempt's close, or a stale writer racing the terminal — so it is
+            # dropped LOUDLY and counted, never buffered for a second close
+            # that never comes, and never allowed to arm another cadence task
+            # against the released claim.
+            self.write_errors += 1
+            if self.write_errors == 1:
+                logger.warning(
+                    "progress-flush-lost",
+                    kind="progress-flush-lost",
+                    flow_id=str(self._flow_id),
+                    node_id=str(self._node_id),
+                    phase="post_close",
+                    note="the emitter is closed: this emission has no drain "
+                    "left, and the node's correctness is unaffected",
+                )
+            else:
+                logger.debug(
+                    "progress-flush-lost",
+                    kind="progress-flush-lost",
+                    flow_id=str(self._flow_id),
+                    node_id=str(self._node_id),
+                    phase="post_close",
+                    write_errors=self.write_errors,
+                )
+            return
         self._pending = {"pct": pct, "message": message, "data": data}
         self._pending_n += 1
         if self._flush_task is None or self._flush_task.done():
@@ -443,7 +476,17 @@ class ProgressEmitter:
         are logged and suppressed before finalization. Each wait allows
         1.0s, and the cancellation's completion may add unwind time past
         that bound. The caller's cancellation propagates. The caller
-        runs this before the finalize tx1, never inside it."""
+        runs this before the finalize tx1, never inside it.
+
+        ONE close per emitter: every production emitter is closed exactly
+        once, by the attempt that owns it. A submission arriving after the
+        close started is dropped and counted there and then (see
+        :meth:`_submit`), never deferred to a later close, and a second
+        ``aclose`` is an idempotent no-op.
+        """
+        if self._closed:
+            return
+        self._closed = True
         if self._flush_task is not None and not self._flush_task.done():
             try:
                 # No shield: the wait's timeout and the caller's

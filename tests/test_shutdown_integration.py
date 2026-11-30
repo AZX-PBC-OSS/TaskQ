@@ -830,17 +830,19 @@ async def test_noop_release_writes_the_operators_verdict_on_a_real_row(
         f"{row.status!r} - 'pending' would resurrect the execution the "
         f"operator killed, 'abandoned' is the competing verdict #596 fixed"
     )
-    # The releasing summary reports the row where the audit reconciles:
-    # the fence declined (noop) and the operator verdict tallied.
+    # The releasing summary reports the row where the audit reconciles: one
+    # entry, one disposition - the operator verdict's (the fence refusal is
+    # that entry's story, not a second disposition).
     summaries = [
         e
         for e in captured
         if e.get("event") == "shutdown-phase" and e.get("phase") == "RELEASING" and "cancelled" in e
     ]
     assert len(summaries) == 1
-    assert summaries[0]["noop"] == 1
     assert summaries[0]["cancelled"] == 1
+    assert summaries[0]["noop"] == 0
     assert summaries[0]["released"] == 0
+    assert summaries[0]["unsettled"] == 0
 
 
 async def test_tc2_pg_unavailable_drain(

@@ -1009,13 +1009,16 @@ class _FakePool:
 
 
 class _FakeConn:
-    """Stub asyncpg.Connection with no-op execute/fetch/transaction."""
+    """Stub asyncpg.Connection with no-op execute/fetch/fetchrow/transaction."""
 
     async def execute(self, *args: object, **kwargs: object) -> str:
         return "OK"
 
     async def fetch(self, *args: object, **kwargs: object) -> list[object]:
         return []
+
+    async def fetchrow(self, *args: object, **kwargs: object) -> None:
+        return None
 
     def transaction(self) -> "_FakeConnCtx":
         return _FakeConnCtx(self)

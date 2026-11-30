@@ -41,6 +41,18 @@
                context). #}
             {% if admin_actions_enabled and backend_configured %}
             {% if job.status not in terminal_statuses %}
+            {% if workflow_cancel_required %}
+            {# A workflow node's cancel belongs to its run: the generic cancel
+               route refuses these rows, so offering the form would be a dead
+               button. Name the run and both doors that do own it. #}
+            <div class="text-sm text-slate-600 dark:text-slate-400 max-w-xs text-right">
+                This job is part of workflow run
+                <a href="{{ base_path }}/workflows/{{ workflow_run_id }}"
+                   class="text-blue-600 dark:text-blue-400 hover:underline">{{ workflow_run_id }}</a>.
+                Cancel the run instead: <code>taskq flows cancel {{ workflow_run_id }}</code>
+                or <code>POST {{ base_path }}/api/runs/{{ workflow_run_id }}/cancel</code>.
+            </div>
+            {% else %}
             <form method="post" action="{{ base_path }}/jobs/{{ job.id }}/cancel" class="inline-flex items-center gap-2">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 {# The reason lands in the audit trail and the job's event log, so the
@@ -54,6 +66,7 @@
                     Cancel Job
                 </button>
             </form>
+            {% endif %}
             {% endif %}
             {% if job.status in terminal_statuses and not is_archived %}
             <form method="post" action="{{ base_path }}/jobs/{{ job.id }}/retry" class="inline">

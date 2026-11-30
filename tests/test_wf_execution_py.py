@@ -565,6 +565,7 @@ async def test_the_intercept_absorbs_the_childs_cancellation() -> None:
     helper = asyncio.create_task(
         _dispatch_flow_job(
             deps=deps,
+            backend=_backend_stub(),
             job=job,
             worker_id=new_uuid(),
             enqueuer=SubJobEnqueuer(loop_scope_resolved=None, worker_pool=None, backend=None),

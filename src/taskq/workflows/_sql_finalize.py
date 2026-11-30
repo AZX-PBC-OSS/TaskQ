@@ -154,6 +154,14 @@ WITH target AS (
         error_class = $5,
         error_message = $6,
         error_traceback = $7,
+        -- THE TERMINAL RELEASES THE LEASE (the vanilla mark_succeeded /
+        -- mark_failed / mark_cancelled doctrine, `_sql_fragments`): a
+        -- finished row holds no lock, so the claim's lock columns clear
+        -- while `last_heartbeat_at` stays as the finished attempt's audit
+        -- trail. A terminal row left locked is a lease the reaper has to
+        -- age out before the row is even readable as finished.
+        locked_by_worker = NULL,
+        lock_expires_at = NULL,
         -- THE TERMINAL REMOVES THE RESERVATION KEY (§2.4): no key survives
         -- a terminal row for re-arm; a row without one is unchanged.
         metadata = metadata - 'wf_emit_reservation',
@@ -1326,8 +1334,9 @@ RETURNING j.id, j.deps_pending
 #     cancel in flight wins over the deferral" — on either carrier: the wf
 #     cancel's own mark vocabulary, ``CANCEL_NODES_SQL_TEMPLATE``'s
 #     ``metadata.cancel_phase``, and the vanilla cancel's own column mark
-#     — the admin job-page cancel's ``cancel_running`` arm,
-#     ``cancel_requested_at = now, cancel_phase = 1`` on the running row —
+#     — ``PostgresBackend.write_cancel_request``'s ``cancel_request``
+#     template, ``cancel_requested_at = now, cancel_phase = 1`` on the
+#     running row —
 #     a mark a wf node row can carry like any job): a row carrying either
 #     mark must never match the deferral arm — the merge below would
 #     otherwise read as never-cancelled and the operator's request would
@@ -1469,9 +1478,10 @@ deferred AS (
       AND j.claim_epoch = (SELECT claim_epoch FROM params)
       -- THE CANCEL FENCE (the wf cancel's own mark — the block
       -- comment), on EITHER carrier: the wf cancel's metadata stamp
-      -- AND the vanilla cancel's own COLUMN mark (the admin job-page
-      -- cancel's cancel_running arm — cancel_requested_at = now,
-      -- cancel_phase = 1 on the running row). An operator cancel in
+      -- AND the vanilla cancel's own COLUMN mark (the
+      -- write_cancel_request's cancel_request template —
+      -- cancel_requested_at = now, cancel_phase = 1 on the running
+      -- row). An operator cancel in
       -- flight WINS over the deferral on both faces; the resets above
       -- can therefore only ever land on a clean row (never laundry).
       AND j.cancel_phase = 0

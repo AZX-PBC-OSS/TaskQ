@@ -216,6 +216,43 @@ def test_cancel_rejects_a_malformed_job_id(monkeypatch: pytest.MonkeyPatch) -> N
     assert opened == [], "a malformed id must not cost a connection"
 
 
+def test_cancel_of_a_workflow_node_prints_the_run_guidance_and_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow row's generic cancel is refused, not half-applied.
+
+    The backend raises ``WorkflowCancellationRequiredError``; the CLI must print
+    the refusal's own guidance (it names the run and the verb that owns it) on
+    stderr and exit non-zero, so a scripted cancel never reads the refusal as
+    success. Exit code 1 with no traceback is the same contract the terminal-row
+    refusal keeps.
+    """
+    from taskq.exceptions import WorkflowCancellationRequiredError
+
+    class _RefusingTaskQ(_FakeTaskQ):
+        async def cancel(self, job_id: UUID, reason: str | None = None) -> CancelResult:
+            raise WorkflowCancellationRequiredError(
+                job_id=job_id, step_key="source", flow_id="0199f19a-7c10-7000-8000-0f"
+            )
+
+    fake = _RefusingTaskQ(rows=[SimpleNamespace(status="running")])
+    _patch_ops_client(monkeypatch, fake)
+
+    result = runner.invoke(app, ["job", "cancel", str(_JOB_ID)])
+
+    assert result.exit_code == 1, f"stdout: {result.stdout}"
+    stderr = plain_cli_output(result.stderr)
+    assert "0199f19a-7c10-7000-8000-0f" in stderr, (
+        f"the refusal must name the run to cancel: {stderr!r}"
+    )
+    assert "taskq flows cancel" in stderr, (
+        f"the refusal must name the verb that owns the row: {stderr!r}"
+    )
+    assert result.exception is None or isinstance(result.exception, SystemExit), (
+        f"the refusal must not surface as a traceback: {result.exception!r}"
+    )
+
+
 # ── job retry ──────────────────────────────────────────────────────────
 
 
@@ -326,6 +363,38 @@ def test_cancel_where_dry_run_counts_without_writing(
         assert str(job_id) in plain_cli_output(result.output)
     assert fake.cancel_where_calls == [], "a dry run must not write"
     assert opened == [], "a dry run must not open the write client"
+
+
+def test_cancel_where_dry_run_applies_the_workflow_ownership_partition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The preview must count what the write would actually touch.
+
+    `cancel_where` never windows a workflow graph node or a `__flow__` root, so
+    a dry run that counted one would over-report the match set: the operator
+    would read "N matching jobs" for rows the run answered 0 on. Both sides
+    splice the same `WORKFLOW_CANCEL_EXCLUDED_ROW_SQL` fragment, and this pin
+    holds the preview to it.
+    """
+    from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
+
+    seen: list[str] = []
+
+    def _capture(sql: str) -> dict[str, object]:
+        seen.append(sql)
+        return {"total": 0, "sample_ids": []}
+
+    _patch_reads(monkeypatch, fetchrow=_capture)
+    _patch_ops_client(monkeypatch, _FakeTaskQ())
+
+    result = runner.invoke(app, ["job", "cancel-where", "--queue", "default", "--dry-run"])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert len(seen) == 1
+    assert WORKFLOW_CANCEL_EXCLUDED_ROW_SQL in seen[0], (
+        "the dry run's match set must apply the same workflow exclusion the "
+        "bulk write applies, or the preview counts rows the cancel will skip"
+    )
 
 
 def test_cancel_where_bulk_cancels_and_prints_the_split(

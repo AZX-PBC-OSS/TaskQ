@@ -41,6 +41,7 @@ from taskq.workflows._obs import (
     run_span_name,
 )
 from taskq.workflows.api._app import CompiledWorkflow
+from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._runner import FlowRunner, WorkflowRunError
 from taskq.workflows.ledger import RunClaim
 
@@ -85,6 +86,7 @@ async def run(
     deps_factory: Callable[..., object] | None = None,
     deps_teardown: Callable[[object], object] | None = None,
     priority: int | None = None,
+    cancel_state: CancelCarrier | None = None,
 ) -> WorkflowRunResult:
     """Create the run (the typed claim — *key* is the
     run key, the G2 arbiter's rememberer), drive it to ``until``
@@ -126,6 +128,11 @@ async def run(
     (the default) = no override — the pre-fix byte-identical shape.
     The domain is the smallint column's (``check_priority_domain`` — the
     same refusal at every layer that accepts a priority).
+
+    *cancel_state* is the DIRECT DOOR's live cancel carrier (see
+    :mod:`taskq.workflows.api._ctx_cancel`): pass a ``CancelState`` to
+    signal the bodies this call drives, or leave it ``None`` and every
+    context carries a fresh unset event at ``CancelOrigin.NONE``.
     """
     from taskq.constants import check_priority_domain
 
@@ -137,7 +144,13 @@ async def run(
     elif run_key is not None and run_key != key:
         raise ValueError("run(): key= and run_key= are both given and disagree — pass key= only")
     runner = FlowRunner(
-        flow, pool, schema, deps=deps, deps_factory=deps_factory, deps_teardown=deps_teardown
+        flow,
+        pool,
+        schema,
+        deps=deps,
+        deps_factory=deps_factory,
+        deps_teardown=deps_teardown,
+        cancel_state=cancel_state,
     )
     # a root (``new_root=True``, the producer-link pattern — linked, never
     # parented, to the ambient trace), created at the flow's first claim — the

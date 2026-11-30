@@ -117,6 +117,7 @@ from taskq.workflows._types import (
 
 __all__ = [
     "DISPATCH_EXCLUSION_CLAUSE",
+    "ConcurrentLedgerFenceError",
     "DeadlockRetriesExhaustedError",
     "FinalizeResult",
     "fan_in_skip",
@@ -142,6 +143,24 @@ _DEADLOCK_BACKOFF_BASE_S: Final[float] = 0.05
 
 class DeadlockRetriesExhaustedError(RuntimeError):
     """The deadlock-retry budget exhausted (the loud failure)."""
+
+
+class ConcurrentLedgerFenceError(RuntimeError):
+    """A cancelled terminal's exact-claim ledger write lost to a peer fence.
+
+    Raised when the ledger row the terminal write targeted is already
+    ``fenced`` by a concurrent recovery pass: the newer instant is not this
+    claim's record, so the transaction rolls back and the next recovery pass
+    adopts the fenced row and settles it. A racing pass is ordinary and
+    recoverable, which is exactly why the recovery owner catches this class
+    per candidate instead of letting the rollback abort its whole batch.
+
+    Deliberately a plain ``RuntimeError`` and **not** a
+    :class:`~taskq.workflows.api._runner_errors.WorkflowRunError`: the
+    execution door translates that family into the deterministic
+    ``WorkflowBodyUnresolvableError`` (parking the row), which would mislabel
+    a transient race that the next pass repairs as an unresolvable run.
+    """
 
 
 def render_workflow_sql(schema: str) -> WorkflowSql:
@@ -263,6 +282,9 @@ def _jsonb_len(value: dict[str, object] | None) -> int | None:
 @dataclass(frozen=True, slots=True)
 class _Tx1Outcome:
     applied: bool
+    #: The verdict tx1 actually committed after any cancelled-run conversion.
+    #: Tx2 and the caller must inherit this, never the body's requested outcome.
+    outcome: Literal["succeeded", "failed", "cancelled", "crashed", "abandoned"] | None = None
     intent_created: bool = False
 
 
@@ -272,6 +294,7 @@ async def _classify_own_ledger_no_match(
     ledger_id: JobId,
     flow_id: JobId,
     step_key: str,
+    outcome: str,
 ) -> None:
     """The admitted terminal write matched nothing: classify the no-match
     on the row's OWN current state (one keyed read, only on this rare
@@ -287,6 +310,16 @@ async def _classify_own_ledger_no_match(
         "WHERE id = $1",
         ledger_id,
     )
+    if row is not None and row["status"] == "fenced" and outcome == "cancelled":
+        # A phantom fence can land after the recovery read re-stamped nothing
+        # and before this terminal write. Its newer instant is not an
+        # idempotent cancelled record. Roll the jobs terminal back with this
+        # raise; the next recovery pass adopts the fenced row and settles it.
+        raise ConcurrentLedgerFenceError(
+            f"the workflow ledger's cancelled terminal lost its exact claim "
+            f"(flow {flow_id}, step {step_key!r}, ledger {ledger_id}) to a "
+            "concurrent fence; the transaction rolled back so recovery can retry"
+        )
     if row is not None and row["status"] not in ("running", "awaited", "crashed"):
         logger.info(
             "wf.ledger-terminal-idempotent-nomatch",
@@ -320,7 +353,7 @@ async def _run_tx1(
     worker_id: JobId,
     attempt: int,
     claim_epoch: int | None,
-    outcome: str,
+    outcome: Literal["succeeded", "failed", "cancelled", "crashed", "abandoned"],
     result: dict[str, object] | None,
     error_class: str | None,
     error_message: str | None,
@@ -360,19 +393,36 @@ async def _run_tx1(
             f"SELECT metadata ? 'wf_after_terminal_effect' FROM {wsql.schema}.jobs WHERE id = $1",
             job_id,
         )
+        orig_outcome = outcome
         if (
             root is not None
             and root["status"] == "cancelled"
-            and outcome == "failed"
+            and outcome in ("failed", "succeeded")
             and durable_effect is not True
         ):
-            # Cancel before the winning terminal CAS has no exhaustion effect
-            # and cannot leave the body failure as a second causal verdict.
+            # Cancel before the winning terminal CAS owns the verdict: the
+            # body's outcome cannot become a second causal story beside the
+            # operator's. A FAILED body has no exhaustion effect — and a
+            # body that IGNORED the cancellation flag and returned a result
+            # must not land `succeeded` on a cancelled run (or fork its
+            # children, or publish a result the cancelled run never
+            # produced): the cancel is the run's final word, and the node
+            # records it as `cancelled`. The materialized
+            # `wf_after_terminal_effect` row stays exempt — its committed
+            # intent is a durable obligation the cancel must not revoke.
             outcome = "cancelled"
             error_class = "WorkflowCancelled"
-            error_message = "workflow run was cancelled before terminal exhaustion"
+            error_message = (
+                "workflow run was cancelled before terminal exhaustion"
+                if orig_outcome == "failed"
+                else "workflow run was cancelled before the node's result committed"
+            )
             error_traceback = None
             capture = None
+            result = None
+            # The result was never the run's to publish, so nothing downstream
+            # is forked on the strength of it.
+            fork = None
         rec = await conn.fetchrow(
             wsql.terminal_mark,
             job_id,
@@ -430,7 +480,9 @@ async def _run_tx1(
             # (the logged no-op behavior), or the running-ledger PHANTOM the
             # fence exists to prevent (raise; the tx rolls back).
             if written != "UPDATE 1":
-                await _classify_own_ledger_no_match(conn, wsql, ledger_id, flow_id, step_key)
+                await _classify_own_ledger_no_match(
+                    conn, wsql, ledger_id, flow_id, step_key, outcome
+                )
 
         if fork is not None:
             await insert_fork(
@@ -497,7 +549,7 @@ async def _run_tx1(
             from taskq.workflows._emit import emit_capacity_event
 
             intent_created = await emit_capacity_event(conn, wsql, flow_id=flow_id, probe=True)
-        return _Tx1Outcome(applied=True, intent_created=intent_created)
+        return _Tx1Outcome(applied=True, outcome=outcome, intent_created=intent_created)
 
 
 async def _fire_and_deliver(
@@ -975,6 +1027,8 @@ async def finalize_node(
     applied = tx1.applied
     if not applied:
         return FinalizeResult(applied=False, attempt=None)
+    committed_outcome = tx1.outcome
+    assert committed_outcome is not None  # every applied tx1 returns its committed verdict
 
     async def _tx2() -> tuple[tuple[DecrementHit, ...], tuple[FiredJoin, ...]]:
         async with pool.acquire() as conn:
@@ -984,7 +1038,7 @@ async def finalize_node(
                 flow_id=flow_id,
                 parent_id=job_id,
                 reducers=reducers,
-                outcome=outcome,
+                outcome=committed_outcome,
                 step_key=step_key,
                 map_index=map_index,
                 error_class=error_class,
@@ -996,6 +1050,7 @@ async def finalize_node(
     return FinalizeResult(
         applied=True,
         attempt=attempt,
+        outcome=committed_outcome,
         decremented=hits,
         fired=fired,
         intent_created=tx1.intent_created,

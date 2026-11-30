@@ -88,6 +88,7 @@ from taskq.backend._filter_sql import (
     build_filter_conditions,  # pyright: ignore[reportPrivateUsage]  # Why: the one filter-to-WHERE builder shared by the client's list and cancel_where; the cancel-where dry-run must preview the exact predicate set the write will apply, so re-deriving the conditions in the CLI would let the two drift.
 )
 from taskq.backend._protocol import JobFilter, JobId, parse_retry_kind
+from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.client import TaskQ
 from taskq.connections import ConnFactory, PoolFactory, RedisFactory, WorkerConnections
@@ -100,6 +101,7 @@ from taskq.exceptions import (
     ActorDeregistrationError,
     ActorNotFoundError,
     EmptyFilterError,
+    WorkflowCancellationRequiredError,
 )
 from taskq.insights import (
     INSIGHTS_WINDOWS,
@@ -3736,8 +3738,14 @@ async def _job_cancel(settings: TaskQSettings, job_id: str, reason: str | None) 
                 err=True,
             )
             raise typer.Exit(code=1)
-        result = await tq.cancel(JobId(parsed), reason)
-
+        try:
+            result = await tq.cancel(JobId(parsed), reason)
+        except WorkflowCancellationRequiredError as exc:
+            # A workflow row is cancelled as a run, never as a node: print the
+            # refusal's own guidance (it names the run and the verb) and exit
+            # non-zero, so a scripted cancel cannot read the refusal as done.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
     typer.echo(f"job: {result.job_id}")
     typer.echo(f"previous_status: {result.previous_status}")
     typer.echo(f"new_status: {result.new_status}")
@@ -3999,7 +4007,10 @@ async def _cancel_where_dry_run(settings: TaskQSettings, job_filter: JobFilter) 
 
     The conditions come from ``build_filter_conditions`` -- the same
     builder ``cancel_where`` itself will apply -- so the preview can
-    never describe a match set the write disagrees with.
+    never describe a match set the write disagrees with. The ownership
+    partition is part of that predicate set: a workflow graph node or
+    ``__flow__`` root is never a match for a generic cancel, so the
+    preview must not count one.
     """
     if not _IDENT_RE.match(settings.schema_name):
         typer.echo(f"invalid schema name: {settings.schema_name!r}", err=True)
@@ -4009,7 +4020,7 @@ async def _cancel_where_dry_run(settings: TaskQSettings, job_filter: JobFilter) 
     count_sql = (
         "WITH matching AS MATERIALIZED ( "  # noqa: S608  # Why: schema is identifier-validated above; the conditions are the shared bound-parameter filter builder's output, every value bound by asyncpg.
         f'SELECT id, created_at FROM "{settings.schema_name}".jobs '
-        f"WHERE {conditions_str}"
+        f"WHERE {conditions_str} AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}"
         " ) "
         "SELECT (SELECT count(*)::int FROM matching) AS total, "
         "(SELECT array_agg(id ORDER BY created_at DESC, id) "

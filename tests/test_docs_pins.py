@@ -937,3 +937,272 @@ def test_deps_close_docs_scope_ordering_and_direct_failure_behavior() -> None:
         "the guide applies the close bound to a late factory acquisition's "
         "release, which is not the owner-initiated bounded close"
     )
+
+
+# ── the workflow cancellation surface's docs contract ──────────
+
+#: The guide's cancellation-surface section (the body-visible members, the
+#: disposition table, the two-channel pattern, the latency guarantee).
+_CANCEL_GUIDE_SECTION = re.compile(
+    r"## The cancellation surface \(what a body observes when a run is stopped\)\n(.*?)(?=\n## )",
+    re.DOTALL,
+)
+#: The api-reference's matching contracts section.
+_CANCEL_API_REF_SECTION = re.compile(
+    r"## The body context's cancellation surface \(`StepContext`\)\n(.*?)(?=\n## )",
+    re.DOTALL,
+)
+
+
+def _cancel_surface_members() -> set[str]:
+    """Every public cancellation member the body context actually ships.
+
+    Walked from the cancellation mixin (the face that carries exactly the
+    cancellation members, nothing else) so a member landing there without
+    its docs row reds the same way a rename does.
+    """
+    from taskq.workflows.api._ctx_cancel import CancelOps
+
+    members = {name for name in dir(CancelOps) if not name.startswith("_")}
+    assert {"cancellation_requested", "cancel_event", "wait_cancelled"} <= members, (
+        f"the cancellation mixin rotted — its public face is now {sorted(members)}"
+    )
+    return members
+
+
+def test_wf_cancel_guide_names_the_body_visible_surface() -> None:
+    """The guide's cancellation-surface section documents EVERY public
+    member of the shipped cancellation face, walked mechanically from
+    ``CancelOps`` (a new member landing without its row reds the same way
+    a rename does). The witness asserts the section exists and the import
+    path is the package root's, so a deleted section reds loud, never
+    vacuous."""
+    section = _CANCEL_GUIDE_SECTION.search(_GUIDE.read_text())
+    assert section is not None, (
+        "the guide's cancellation-surface section is missing — the witness "
+        "fails loud (the section exists at the pinned head)"
+    )
+    documented = " ".join(section.group(1).split())
+    rows = set(
+        re.findall(
+            r"^\| `(?:await )?(?:ctx\.)?([a-z_]+)(?:\(\))?`",
+            section.group(1),
+            re.MULTILINE,
+        )
+    )
+    missing = sorted(_cancel_surface_members() - rows)
+    assert not missing, (
+        f"the guide's cancellation-surface table has no row for {missing} — "
+        "naming a member elsewhere in the section does not document its contract"
+    )
+    assert "from taskq.workflows import CancelOrigin, StepContext" in documented, (
+        "the guide no longer teaches the package-root import path the re-export pins"
+    )
+
+
+def test_wf_cancel_guide_states_the_drain_vs_operator_dispositions() -> None:
+    """The disposition table's law, pinned cell by cell: SHUTDOWN releases
+    (never terminalizes) with the retry budget intact and the three resume
+    contracts named by their shipped keys; OPERATOR terminalizes
+    ``cancelled``; an operator cancel that races the drain wins through the
+    release's fence. The ``not refunded`` phrase keeps the guide consistent
+    with the cancellation guide's own pinned law (the spent attempt stands)."""
+    section = _CANCEL_GUIDE_SECTION.search(_GUIDE.read_text())
+    assert section is not None, "the cancellation-surface section is missing"
+    body = " ".join(section.group(1).split())
+    assert "Drain vs operator cancel" in body, "the disposition table is gone"
+    assert "On the fleet path" in body, (
+        "the disposition table must be scoped to worker-dispatched attempts: "
+        "an injected direct-door CancelState signals bodies but does not flip "
+        "the run root or invoke the worker's shutdown release"
+    )
+    rows: dict[str, tuple[str, str]] = {}
+    for line in section.group(1).splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) == 3:
+            rows[cells[0]] = (cells[1], cells[2])
+    assert {
+        "The attempt's end",
+        "Retry budget",
+        "Resume contract on re-claim",
+        "Who wins a race",
+    } <= rows.keys(), f"the disposition table's rows rotted: {sorted(rows)}"
+    shutdown_end, operator_end = rows["The attempt's end"]
+    assert "Released" in shutdown_end and "mark_interrupted" in shutdown_end
+    assert "Terminalized `cancelled`" not in shutdown_end
+    assert "Terminalized `cancelled`" in operator_end
+    shutdown_budget, _operator_budget = rows["Retry budget"]
+    assert "ZERO `failed` `wf_step_ledger` rows" in shutdown_budget
+    assert "not refunded" in shutdown_budget
+    shutdown_resume, operator_resume = rows["Resume contract on re-claim"]
+    for contract in ("substep", "emit_cursor", "iteration"):
+        assert contract in shutdown_resume, f"the SHUTDOWN resume cell no longer names {contract!r}"
+    assert "None" in operator_resume
+    shutdown_race, operator_race = rows["Who wins a race"]
+    assert "noop" in shutdown_race and "operator" in shutdown_race.lower()
+    assert "never downgrades" in operator_race
+
+
+def test_wf_cancel_guide_carries_the_two_channel_example() -> None:
+    """The section carries a fence that distinguishes the two origins'
+    body-level exits: OPERATOR (close/clean up the domain record and exit)
+    vs SHUTDOWN (checkpoint and raise for the fleet reclaim). A fence that
+    loses one arm — or teaches raise-on-OPERATOR, the partial-result-"
+    "destroying inversion — reds here."""
+    text = _GUIDE.read_text()
+    section = _CANCEL_GUIDE_SECTION.search(text)
+    assert section is not None, "the cancellation-surface section is missing"
+    two_channel = [
+        fence
+        for fence in re.findall(r"```python no-exec[^\n]*\n(.*?)```", section.group(1), re.DOTALL)
+        if "CancelOrigin.OPERATOR" in fence
+        and "CancelOrigin.SHUTDOWN" in fence
+        and "cancellation_requested" in fence
+    ]
+    assert two_channel, (
+        "the two-channel example is missing or no longer reads the origin — "
+        "the pattern that tells a body how to exit per channel"
+    )
+    arms = two_channel[0].split("    # CancelOrigin.SHUTDOWN:", 1)
+    assert len(arms) == 2, (
+        "the two-channel example lost the `# CancelOrigin.SHUTDOWN:` arm marker the pin "
+        "splits on — the SHUTDOWN exit (checkpoint and raise) is no longer pinned"
+    )
+    operator_arm, shutdown_arm = arms
+    assert "archive" in operator_arm
+    assert re.search(r"^\s+return$", operator_arm, re.MULTILINE), (
+        "the OPERATOR arm must return after closing the domain record"
+    )
+    assert "raise asyncio.CancelledError" not in operator_arm, (
+        "the OPERATOR arm must close the domain record and return, not raise"
+    )
+    assert "ctx.substep" in shutdown_arm, (
+        "the SHUTDOWN arm must checkpoint through the durable, memoized substep "
+        "ledger; ctx.progress is best-effort observability and may be lost"
+    )
+    assert "raise asyncio.CancelledError" in shutdown_arm, (
+        "the SHUTDOWN arm no longer checkpoints-and-raises for the fleet reclaim"
+    )
+
+
+def test_wf_cancel_guide_states_the_observation_latency_guarantee() -> None:
+    """The latency paragraph states the whole contract: cooperative
+    best-effort, the sub-second pg_notify wake (the suite's <= 1.0 s bound
+    over the real chain), the heartbeat poll backstop NOTIFY loss degrades
+    to, and the database fences remaining authoritative."""
+    section = _CANCEL_GUIDE_SECTION.search(_GUIDE.read_text())
+    assert section is not None, "the cancellation-surface section is missing"
+    body = " ".join(section.group(1).split())
+    assert "COOPERATIVE" in body and "BEST-EFFORT" in body, (
+        "the latency paragraph no longer states the cooperative best-effort contract"
+    )
+    assert "SUB-SECOND" in body and "pg_notify" in body and "<= 1.0 s" in body, (
+        "the sub-second pg_notify wake (and its measured bound) is no longer stated"
+    )
+    assert "heartbeat_interval" in body and "backstop" in body, (
+        "the poll backstop NOTIFY loss degrades to is no longer named"
+    )
+    assert "DATABASE FENCES" in body and "authoritative" in body, (
+        "the paragraph no longer subordinates the body's observation to the "
+        "database fences (the rows decide)"
+    )
+    assert "cancellation_grace_period" in body and "forcing" in body.lower(), (
+        "the guide must name the operator grace and shutdown forcing that "
+        "interrupt a body which ignores the cooperative signal"
+    )
+    assert "same `start_to_close` machinery" not in body, (
+        "cancel escalation is not the start_to_close deadline: conflating them "
+        "tells authors the wrong configuration controls forced cancellation"
+    )
+
+
+def test_wf_cancel_api_reference_documents_the_surface_and_the_reexport() -> None:
+    """The api-reference's cancellation section documents every shipped
+    member and the package-root ``CancelOrigin`` re-export — and the
+    documented import path is the TRUTH (the re-export is checked live
+    against ``taskq.context``), so a moved enum reds here instead of
+    teaching an import that no longer resolves."""
+    import taskq.workflows as wf
+    from taskq.context import CancelOrigin as _Home
+
+    assert "CancelOrigin" in wf.__all__, (
+        "CancelOrigin left taskq.workflows.__all__ — the re-export the docs teach is gone"
+    )
+    assert wf.CancelOrigin is _Home, (
+        "taskq.workflows.CancelOrigin stopped being taskq.context's enum — "
+        "the documented import path names a different object now"
+    )
+    section = _CANCEL_API_REF_SECTION.search(_API_REF.read_text())
+    assert section is not None, (
+        "the api-reference's cancellation section is missing — the witness "
+        "fails loud (the section exists at the pinned head)"
+    )
+    body = " ".join(section.group(1).split())
+    rows = set(
+        re.findall(
+            r"^\| `([a-z_]+)(?:\(\))?`",
+            section.group(1),
+            re.MULTILINE,
+        )
+    )
+    missing = sorted(_cancel_surface_members() - rows)
+    assert not missing, f"the api-reference's cancellation table has no row for {missing}"
+    assert "from taskq.workflows import CancelOrigin, StepContext" in body, (
+        "the api-reference no longer states the package-root import path"
+    )
+    assert "cancel_state=" in body, (
+        "the CancelState paragraph does not name the run(...)/FlowRunner "
+        "injection parameter an embedder must pass"
+    )
+    assert "does not flip the run root" in body and "cancel_workflow_run" in body, (
+        "direct injection must not be presented as the fleet's durable cancel "
+        "or shutdown disposition: it only signals the bodies"
+    )
+
+
+def test_wf_cancelled_claims_ownership_is_documented_everywhere_it_bites() -> None:
+    """The cancelled-workflow-claim recovery owner's contract is stated in
+    every doc a crash-recovery reader lands on: ``wf_cancelled_claims`` is
+    named, Sweep 1 and ``isolate_self`` are documented to EXCLUDE
+    cancel-flagged workflow nodes, and the ladder latency
+    (``lease + cancel_grace + cleanup_grace + 60s``) is stated — so an
+    operator is never told the generic sweep settles a workflow node's
+    cancelled terminal."""
+    architecture = " ".join((_REPO / "docs" / "architecture.md").read_text().split())
+    sweeps = " ".join((_REPO / "docs" / "guides" / "maintenance-sweeps.md").read_text().split())
+    cancel_guide = " ".join((_REPO / "docs" / "guides" / "cancellation.md").read_text().split())
+    workflows_guide = " ".join(_GUIDE.read_text().split())
+
+    for name, body in (
+        ("architecture.md", architecture),
+        ("maintenance-sweeps.md", sweeps),
+        ("cancellation.md", cancel_guide),
+        ("workflows.md", workflows_guide),
+    ):
+        assert "wf_cancelled_claims" in body, (
+            f"{name} no longer names the cancelled-workflow-claim recovery owner"
+        )
+
+    assert "WORKFLOW_NODE_ROW_SQL" in architecture, (
+        "architecture.md no longer names the workflow-node predicate the generic "
+        "reclaim legs exclude on"
+    )
+    assert "workflow_sweeps_capable" in architecture or ("workflow-capable" in architecture), (
+        "architecture.md must state the workflow-capability gate on the recovery arm"
+    )
+    for term in ("cancel_grace", "cleanup_grace", "60 s"):
+        assert term in architecture, (
+            f"architecture.md's crash-reclaim section lost the ladder term {term!r} "
+            "— the latency an operator must budget for is unstated"
+        )
+    assert "isolate_self" in architecture and "exclude" in architecture.lower(), (
+        "architecture.md no longer states that Sweep 1 / isolate_self exclude "
+        "cancel-flagged workflow nodes"
+    )
+    assert "workflow node" in cancel_guide.lower() and "wf_cancelled_claims" in cancel_guide, (
+        "the cancellation guide's crash-recovery note must scope the generic "
+        "sweeps to vanilla jobs and name the workflow owner"
+    )
+    assert "leader" in sweeps and "wf_cancelled_claims" in sweeps, (
+        "the maintenance-sweeps table must state the arm's leader gate"
+    )

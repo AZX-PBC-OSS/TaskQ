@@ -275,7 +275,7 @@ async def test_flush_failure_never_fails_the_body(wf_sql: Any, wf_schema: str) -
     from taskq.workflows._progress import ProgressEmitter
 
     class BrokenPool:
-        async def acquire(self) -> Any:
+        def acquire(self) -> Any:
             raise ConnectionError("the pool is broken (the simulated outage)")
 
     emitter = ProgressEmitter(

@@ -105,9 +105,9 @@ async def test_reserved_row_terminalizes_through_each_family_exactly_once(
     await _seed_reserved_running(wf_conn, wf_schema, flow2)
     from taskq.workflows.api._sql_runner import CANCEL_NODES_SQL_TEMPLATE, render_sql
 
-    # The statement's CTE does the flip; the outer SELECT's tag is not a
-    # rowcount — the row state is the assertion.
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow2)
+    # The statement's CTE does the flip; the outer SELECT's rows are the
+    # wake-up set (no operator record here — the empty metadata patch).
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow2, "{}")
     live, reservations = await _observation(wf_conn, wf_sql, flow2)
     assert (live, reservations) == (1, 3), (
         "the cooperative phase-1 mark is not a terminal: the key is retained"
@@ -131,7 +131,7 @@ async def test_reserved_row_terminalizes_through_each_family_exactly_once(
         f'SELECT status::text AS status FROM "{wf_schema}".jobs WHERE id = $1', job2b
     )
     assert probe is not None and probe["status"] == "pending", probe
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow2b)
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow2b, "{}")
     live, reservations = await _observation(wf_conn, wf_sql, flow2b)
     assert (live, reservations) == (0, 0), "the cancel's winning flip moved charge exactly once"
     row = await wf_conn.fetchrow(f'SELECT metadata FROM "{wf_schema}".jobs WHERE id = $1', job2b)

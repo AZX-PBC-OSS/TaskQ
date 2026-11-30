@@ -40,7 +40,8 @@ from pydantic import BaseModel
 
 from taskq._ids import new_job_id
 from taskq.backend._protocol import JobId, JobRow
-from taskq.backend.clock import Clock
+from taskq.backend.clock import Clock, SystemClock
+from taskq.backend.postgres import PostgresBackend
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.reservation import ConcurrencyReservation, sync_slots
 from taskq.settings import WorkerSettings
@@ -95,6 +96,16 @@ def _deps(real_pool: asyncpg.Pool, schema: str) -> WorkerDeps:
         worker_pool=real_pool,
         notify_conn=None,
         leader_conn=None,
+    )
+
+
+def _backend(deps: WorkerDeps) -> PostgresBackend:
+    """The claim's release writer, over the fixture's own pool."""
+    return PostgresBackend(
+        deps,
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(0),
+        cleanup_grace_period=timedelta(0),
     )
 
 
@@ -327,8 +338,10 @@ async def test_two_flow_rows_sharing_a_reservation_run_one_body_at_a_time(
             assert snooze_stamp["released_bucket"] == GUARD_NAME
             return "snoozed"
         assert gate.acquired and gate.registry is not None
+        door_deps = _deps(wf_pool, wf_schema)
         return await _dispatch_flow_job(
-            deps=_deps(wf_pool, wf_schema),
+            deps=door_deps,
+            backend=_backend(door_deps),
             job=job,
             worker_id=CAPABLE_WORKER,
             enqueuer=_NoEnqueuer(),
@@ -381,8 +394,10 @@ async def test_two_flow_rows_sharing_a_reservation_run_one_body_at_a_time(
     )
     assert retry_gate.denied is None and retry_gate.acquired, "the release re-opens the gate"
     assert retry_gate.registry is not None
+    door_deps = _deps(wf_pool, wf_schema)
     first_outcome = await _dispatch_flow_job(
-        deps=_deps(wf_pool, wf_schema),
+        deps=door_deps,
+        backend=_backend(door_deps),
         job=claimed[0],
         worker_id=CAPABLE_WORKER,
         enqueuer=_NoEnqueuer(),

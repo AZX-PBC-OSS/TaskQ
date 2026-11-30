@@ -4,6 +4,7 @@
 # identifier, and every value is $-bound (the tests/web_admin/test_batch_detail_pg.py
 # header's own rule for the real-PG seeding this file carries).
 
+import re
 import uuid
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
@@ -25,6 +26,26 @@ from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin.jobs import _normalize_row, _truncate_traceback
 
 from . import StubConnection, StubRecord, _StubPool
+
+#: The marker, with its optional own-line separator. The separator counts
+#: toward the marker's width, so it is matched with the marker.
+_MARKER = re.compile(r"\n?\.\.\. \((\d+) more characters\)")
+
+#: The two shipped bounds whose markers this file pins.
+_REASON_LIMIT = 500
+_DISPLAY_LIMIT = 2000
+
+
+def _assert_marker_reports_the_cut(name: str, bounded: str, total: int) -> None:
+    """The marker's count must equal the characters the bound actually dropped."""
+    marker = _MARKER.search(bounded)
+    assert marker is not None, f"{name}: no marker on an over-cap value: {bounded[-40:]!r}"
+    kept = bounded[: marker.start()]
+    assert int(marker.group(1)) == total - len(kept), (
+        f"{name}: the marker claims {marker.group(1)} dropped while the bound kept "
+        f"{len(kept)} of {total} characters"
+    )
+
 
 # ── Job detail route: discovery and registration ───────────────────────
 
@@ -365,12 +386,12 @@ def test_truncate_traceback_none() -> None:
 
 
 def test_truncate_traceback_long() -> None:
-    """Traceback over 2000 chars is truncated with remainder count, total <= 2000."""
+    """Traceback over the display bound is cut, and the marker names the cut."""
     long_tb = "x" * 2500
     result = _truncate_traceback(long_tb)
     assert result is not None
     assert len(result) <= 2000
-    assert "500 more characters" in result
+    _assert_marker_reports_the_cut("job traceback", result, len(long_tb))
 
 
 def test_truncate_traceback_exactly_2000() -> None:
@@ -381,12 +402,62 @@ def test_truncate_traceback_exactly_2000() -> None:
 
 
 def test_truncate_traceback_2001() -> None:
-    """Traceback 2001 chars is truncated to exactly 2000 chars including suffix."""
+    """A 2001-char traceback is bounded to 2000 and the marker names the
+    characters the cut actually dropped.
+
+    Keeping ``limit - len(marker)`` characters drops the marker's own width
+    on top of the ``len - limit`` the naive count reports, so the marker used
+    to claim ``1 more characters`` while hiding 25. The marker is the reader's
+    only signal that the traceback is not the whole one, so its count must be
+    the cut, not an estimate of it.
+    """
     tb_2001 = "x" * 2001
     result = _truncate_traceback(tb_2001)
     assert result is not None
     assert len(result) == 2000
-    assert "1 more characters" in result
+    _assert_marker_reports_the_cut("job traceback", result, len(tb_2001))
+
+
+def test_the_truncation_marker_reports_the_exact_dropped_count_everywhere() -> None:
+    """All bounds that carry the ``... (N more characters)`` marker report the
+    text they actually dropped, at every decimal-width rollover.
+
+    The audit reason bound and the two display bounds (a job's traceback and a
+    workflow node's error text) had each grown their own copy of the naive
+    arithmetic, so all four under-reported by the marker's own width: a
+    2500-char traceback claimed 500 characters were missing while 526 were.
+    One leaf now solves the cut and the marker's width together; this pin holds
+    every consumer to it, at the lengths where a one-shot ``len - limit``
+    correction lands off by one (a two-digit count widening to three).
+    """
+    from taskq._text import truncate_with_dropped_count
+    from taskq.audit import bound_reason
+    from taskq.web.admin._wf_rows import _truncate_error_text
+
+    def _shared(text: str) -> str:
+        return truncate_with_dropped_count(text, _REASON_LIMIT)
+
+    def _reason(text: str) -> str:
+        return bound_reason(text, _REASON_LIMIT) or ""
+
+    def _node_text(text: str) -> str:
+        return _truncate_error_text(text) or ""
+
+    def _traceback(text: str) -> str:
+        return _truncate_traceback(text) or ""
+
+    for name, bound, build in (
+        ("shared leaf", _REASON_LIMIT, _shared),
+        ("audit reason", _REASON_LIMIT, _reason),
+        ("job traceback", _DISPLAY_LIMIT, _traceback),
+        ("node error text", _DISPLAY_LIMIT, _node_text),
+    ):
+        for total in (bound + 1, bound + 25, bound + 100, bound * 6):
+            bounded = build("z" * total)
+            assert len(bounded) <= bound, (
+                f"{name}: the {bound}-character bound overshot: {len(bounded)}"
+            )
+            _assert_marker_reports_the_cut(name, bounded, total)
 
 
 # ── XSS prevention: autoescape on job detail fields ──────────────────────

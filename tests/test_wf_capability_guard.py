@@ -371,6 +371,7 @@ async def test_capable_fleet_claim_executes_the_guarded_body_and_preserves_requi
             row,
             attempt=row["attempt"],
             claim_epoch=row["claim_epoch"],
+            cancel_state=None,
         )
         == "succeeded"
     )
@@ -383,7 +384,10 @@ async def test_capable_fleet_claim_executes_the_guarded_body_and_preserves_requi
     assert dict(node) == {
         "status": "succeeded",
         "required_worker_schema": WORKFLOW_EXECUTION_SCHEMA,
-        "locked_by_worker": worker_id,
+        # A terminal write releases the claim's lease (the vanilla terminal
+        # doctrine): the row records who executed it in its attempt row, not
+        # by holding a lock it no longer needs.
+        "locked_by_worker": None,
     }
 
 

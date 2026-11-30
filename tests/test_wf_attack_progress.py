@@ -25,11 +25,13 @@ storage).
 # ruff: noqa: S608  # Why: every f-string SQL below interpolates only the module fixture's own throwaway schema identifier (validated against the fixtures' _IDENT_RE) or renders the engine's own named constants with a named mutation; all values are $n-bound.
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
 import asyncpg
 import pytest
+import structlog
 from pydantic import BaseModel
 
 from taskq.workflows import FlowRunner, Promise, StepContext, WorkflowApp, build, step
@@ -280,6 +282,70 @@ async def test_f_prog_4_the_refusal_classifies_permanent(
     )
 
 
+async def test_a_submission_during_close_is_dropped_and_counted(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A detached body's emission during the attempt's close must not ride
+    the cadence flush that close is reaping — and, the emitter having exactly
+    one close, it is not buffered for a phantom second one either: it is
+    dropped, COUNTED on ``write_errors``, and reported once at warning. A
+    later ``aclose`` is an idempotent no-op."""
+    flow = await seed_flow(wf_conn, wf_schema)
+    node = await seed_running_node(wf_conn, wf_schema, flow)
+    emitter = ProgressEmitter(wf_pool, wf_sql, flow_id=flow, node_id=node, cadence_s=0)
+    first_flush_started = asyncio.Event()
+    release_first_flush = asyncio.Event()
+    real_flush_once = emitter._flush_once  # pyright: ignore[reportPrivateUsage]
+    flush_calls = 0
+
+    async def _gated_flush_once() -> None:
+        nonlocal flush_calls
+        flush_calls += 1
+        if flush_calls == 1:
+            first_flush_started.set()
+            await release_first_flush.wait()
+        await real_flush_once()
+
+    monkeypatch.setattr(emitter, "_flush_once", _gated_flush_once)
+    await emitter.emit(10, "before-close", None)
+    closer = asyncio.create_task(emitter.aclose())
+    await asyncio.wait_for(first_flush_started.wait(), timeout=5.0)
+
+    # The close is now reaping an already-armed cadence flush. This is the
+    # detached body's unwind window, not a new emission after close returned.
+    await emitter.emit(90, "during-close", None)
+    release_first_flush.set()
+    await asyncio.wait_for(closer, timeout=5.0)
+
+    async def _messages() -> list[str | None]:
+        rows = await wf_conn.fetch(
+            f"SELECT payload->>'message' AS message FROM \"{wf_schema}\".wf_node_stream "
+            "WHERE node_id = $1 AND kind = 'progress' ORDER BY seq",
+            node,
+        )
+        return [row["message"] for row in rows]
+
+    assert await _messages() == ["before-close"], (
+        "a submission made during close rode the flush being reaped"
+    )
+    assert emitter.write_errors >= 1, (
+        "the post-close drop was silent: it was neither flushed nor counted"
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        await emitter.aclose()
+    assert await _messages() == ["before-close"], (
+        "a second aclose() must be an idempotent no-op: the emitter has exactly one close"
+    )
+    assert not [entry for entry in logs if entry.get("event") == "progress-flush-lost"], (
+        "an idempotent second close reported a loss it did not suffer"
+    )
+
+
 # ── the guards (the recorded repros of laws that held — green, forever) ──
 
 
@@ -367,9 +433,12 @@ async def test_guard_the_progress_lie_never_flips_the_terminal_state(
         ledger_id=node_ledger,
         ledger_claimed_at=node_claimed_at,
     )
-    # a late emission lands after the terminal (the aclose race).
-    await emitter.emit(100, "really done", None)
-    await emitter.aclose()
+    # a late emission from a STALE writer lands after the terminal (the real
+    # straggler shape: a competing emitter on the same node, not a second
+    # close of the closed one).
+    straggler = ProgressEmitter(wf_pool, wf_sql, flow_id=flow, node_id=node)
+    await straggler.emit(100, "really done", None)
+    await straggler.aclose()
 
     # face 1 — the connect shape: failed, with the 100% inside it.
     display = await run_display(wf_pool, wf_sql, flow)

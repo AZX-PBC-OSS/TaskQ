@@ -53,6 +53,7 @@ from taskq.worker.cancel import (
     make_cancel_controller,
 )
 from taskq.worker.deps import WorkerDeps
+from tests._cancel_ctx import PollRow
 from tests.conftest import _FakePool
 
 _FAKE_DSN = "postgresql://fake:fake@fake:5432/fake"
@@ -70,8 +71,8 @@ def _make_settings(cancel_grace: float, cleanup_grace: float) -> WorkerSettings:
     )
 
 
-class _MockRow(dict[str, object]):
-    """Dict subclass so ``row["id"]`` and ``row["cancel_phase"]`` work."""
+#: The poll projection's row (shared with the other cancel-watch suites).
+_MockRow = PollRow
 
 
 class _Recorder:

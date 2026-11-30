@@ -31,6 +31,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -518,12 +519,13 @@ async def _spawn_worker(
     schema: str,
     dsn: str,
     tmp_path: Path,
+    sock: str,
     *extra_args: str,
 ) -> tuple[subprocess.Popen[str], Path]:
     """Boot a real worker subprocess (deployment.md's container shape, on the
     host), logging to a file: a PIPE would fill while the worker runs and
-    block it mid-boot."""
-    sock = str(tmp_path / "walkthrough.sock")
+    block it mid-boot. *sock* is the health socket path the caller will probe
+    (see :func:`_walkthrough_sock_path`)."""
     log_path = tmp_path / "worker.log"
     env = _cli_env(schema, dsn, TASKQ_HEALTH_SOCKET_PATH=sock)
     log_file = log_path.open("w", encoding="utf-8")
@@ -576,6 +578,19 @@ async def _await_liveness(
         await asyncio.sleep(0.5)
 
 
+def _walkthrough_sock_path() -> str:
+    """The walkthrough worker's health socket path.
+
+    ``<system-temp>/tq-walkthrough-<pid>.sock``: pytest's ``tmp_path`` sits
+    under the long per-user scratch directory, where ``<tmp>/walkthrough.sock``
+    overruns the AF_UNIX ``sun_path`` limit (104 bytes on macOS) and the
+    worker's health listener never binds. The pid scopes the path across
+    concurrent test processes; the server unlinks it on stop, and a crashed
+    run's leftover is pid-stale by construction.
+    """
+    return f"{tempfile.gettempdir()}/tq-walkthrough-{os.getpid()}.sock"
+
+
 async def test_flow3_worker_fleet_bootstrap_health_verify(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: Any,
@@ -613,9 +628,9 @@ async def test_flow3_worker_fleet_bootstrap_health_verify(
     assert "config OK, 2 worker(s)" in r.stdout, f"validate output drifted:\n{r.stdout}"
 
     # Boot a real worker and walk the health surfaces.
-    sock = str(tmp_path / "walkthrough.sock")
+    sock = _walkthrough_sock_path()
     proc, log_path = await _spawn_worker(
-        schema, dsn, tmp_path, "--worker-label", "walkthrough-fleet"
+        schema, dsn, tmp_path, sock, "--worker-label", "walkthrough-fleet"
     )
     try:
         await _await_liveness(schema, dsn, sock, proc, log_path)

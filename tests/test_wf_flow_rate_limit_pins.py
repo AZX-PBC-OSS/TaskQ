@@ -51,7 +51,8 @@ from pydantic import BaseModel
 
 from taskq._ids import new_job_id
 from taskq.backend._protocol import JobId, JobRow
-from taskq.backend.clock import Clock
+from taskq.backend.clock import Clock, SystemClock
+from taskq.backend.postgres import PostgresBackend
 from taskq.ratelimit.registry import (
     RateLimitRegistry,
     queue_concurrency_reservation_name,
@@ -97,6 +98,16 @@ class Approval(BaseModel):
 def _queue(pin: str) -> str:
     """Each pin's own queue (its own cap bucket, its own slot rows)."""
     return f"pin-wf-{pin}"
+
+
+def _backend(deps: WorkerDeps) -> PostgresBackend:
+    """The claim's release writer, over the fixture's own pool."""
+    return PostgresBackend(
+        deps,
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(0),
+        cleanup_grace_period=timedelta(0),
+    )
 
 
 def _settings(schema: str) -> WorkerSettings:
@@ -354,8 +365,10 @@ async def test_the_door_releases_the_slot_while_the_flow_holds(
     assert gate.acquired, "the capped queue admits the first flow attempt"
     assert gate.registry is not None
 
+    door_deps = _deps(wf_pool, wf_schema)
     execution = await _dispatch_flow_job(
-        deps=_deps(wf_pool, wf_schema),
+        deps=door_deps,
+        backend=_backend(door_deps),
         job=_flow_job("hold", JobId(flow_id), JobId(node["id"]), payload),
         worker_id=CAPABLE_WORKER,
         enqueuer=_NoEnqueuer(),
@@ -384,8 +397,10 @@ async def test_the_door_releases_the_slot_while_the_flow_holds(
         registry, clock, next_job, CAPABLE_WORKER, _deps(wf_pool, wf_schema), job_log=JOB_LOG
     )
     assert wake_gate.acquired and wake_gate.registry is not None
+    wake_deps = _deps(wf_pool, wf_schema)
     execution = await _dispatch_flow_job(
-        deps=_deps(wf_pool, wf_schema),
+        deps=wake_deps,
+        backend=_backend(wake_deps),
         job=_flow_job(
             "hold", JobId(flow_id), JobId(node["id"]), payload, attempt=2
         ),  # the wake re-claims: the attempt incremented (the resume's own grant)

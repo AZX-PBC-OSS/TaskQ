@@ -48,6 +48,7 @@ from taskq.settings import WorkerSettings
 from taskq.testing.actor import FakeBackend
 from taskq.worker.cancel import CancelController, make_cancel_controller
 from taskq.worker.deps import WorkerDeps
+from tests._cancel_ctx import PollRow
 from tests.conftest import _FakePool
 
 _FAKE_DSN = "postgresql://fake:fake@fake:5432/fake"
@@ -64,8 +65,8 @@ def _ws(**overrides: float | str) -> WorkerSettings:
     return WorkerSettings.load_from_dict(data)
 
 
-class _MockRow(dict[str, object]):
-    """Dict subclass so row["id"] / row["cancel_phase"] work like asyncpg Records."""
+#: The poll projection's row (shared with the other cancel-watch suites).
+_MockRow = PollRow
 
 
 class _Recorder:

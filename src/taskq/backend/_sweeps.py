@@ -118,6 +118,8 @@ from taskq.backend._retention_floor import retention_policy_floor
 from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL, WAKE_NOTIFY_SQL
 from taskq.backend._sql_fragments import (
     DEADLINE_EXCEEDED_MESSAGE,
+    RECLAIM_CANCEL_LADDER_SQL,
+    WORKFLOW_NODE_ROW_SQL,
     double_braces,
     emit_park_marker_core,
 )
@@ -143,6 +145,8 @@ from taskq.obs import (
 )
 
 __all__ = [
+    "RECLAIM_CANCEL_LADDER_SQL",
+    "WORKFLOW_NODE_ROW_SQL",
     "_RECLAIM_DISPOSITIONS",
     "_RECLAIM_UNKNOWN_DISPOSITION",
     "_SWEEP_1_SQL",
@@ -231,6 +235,12 @@ Held as one fragment because the reclaim statement asks the same question
 three times (which status to write, whether to reschedule, whether to
 stamp a finish), and three hand-maintained copies is how the
 ``indefinite`` kind came to match none of them."""
+
+# ``RECLAIM_CANCEL_LADDER_SQL`` is re-exported from
+# :mod:`taskq.backend._sql_fragments`, where it now lives: the workflow and
+# worker packages splice this same text, and a fragment defined here would
+# make this sweep implementation a template dependency for them.
+
 
 # The exponent clamp mirrors taskq.retry's _MAX_BACKOFF_EXPONENT exactly
 # (that module's comment carries the full derivation).  In short: 67 is
@@ -504,12 +514,31 @@ _SWEEP_1_BODY = """\
 -- to complete on its own before the crash-recovery path pre-empts it,
 -- so a merely-slow (not actually crashed) cancellation isn't mistaken
 -- for a crash. The heartbeat arm's carve-out uses the same grace ladder
--- applied to its own deadline expression.
+-- applied to its own deadline expression; the ladder text itself is the
+-- RECLAIM_CANCEL_LADDER_SQL constant, shared with the workflow estate's
+-- cancelled-claim arm so the two recovery owners cannot drift.
+--
+-- THE WORKFLOW HAND-OFF: WORKFLOW_NODE_ROW_SQL requires a flow link and
+-- a non-root step key; a vanilla row's free-form flow_id stays generic.
+-- A workflow node's terminal is the workflow engine's — the fenced finalize
+-- that settles the step ledger, the reservation and the lease together,
+-- under the vocabulary the cancel wrote. This statement cannot write
+-- that (it is SQL over jobs; the engine's finalize is a pool-bound
+-- per-node transaction), so a cancel-flagged workflow node is not
+-- admitted by the cancel leg at all: it belongs to the workflow estate's
+-- own cancelled-claim arm, which routes it through the same
+-- operator-cancel terminal the worker's cancel ladder uses. The legacy
+-- cancel leg keeps the vanilla cohort whole; it never lands a generic
+-- 'cancelled' around a workflow node's ledger. Only the cancel leg moves:
+-- a workflow node whose holder simply died carries no cancel mark (no
+-- column phase, no metadata stamp) and is reclaimed here exactly as
+-- before.
 --
 -- Cancel-state handling on reclaim (operator intent outranks retry
 -- budget, the pinned ordering):
--- * Cancel branch (cancel_phase != 0, ANY budget): the row is
---   terminalised 'cancelled', NOT re-pended: the lock-holding
+-- * Cancel branch (cancel_phase != 0, ANY budget, VANILLA rows only:
+--   a cancel-flagged workflow NODE is the hand-off above): the
+--   row is terminalised 'cancelled', NOT re-pended: the lock-holding
 --   worker is the only writer that could honour the request
 --   cooperatively, and the carve-out above already gave that
 --   worker cancel_grace + cleanup_grace + 60s to finish; past it
@@ -634,8 +663,17 @@ WITH lease_arm AS MATERIALIZED (
     FROM "{schema}".jobs
     WHERE status = 'running'
       AND lock_expires_at < statement_timestamp()
+      -- The mark rides EITHER carrier (the estate's fences read both:
+      -- the column and the metadata stamp a cancel writes beside it),
+      -- so a workflow node marked on either belongs to the workflow
+      -- estate's cancelled-claim arm, never this statement's arms.
+      -- Vanilla rows are untouched: metadata alone moves nothing
+      -- generic.
+      AND (NOT {workflow_node}
+           OR NOT metadata ? 'cancel_phase')
       AND (cancel_phase = 0
-           OR lock_expires_at < statement_timestamp() - $1::interval - $2::interval - interval '60 seconds')
+           OR (NOT {workflow_node}
+               AND lock_expires_at < {cancel_ladder}))
     ORDER BY lock_expires_at
     LIMIT $3
     FOR UPDATE SKIP LOCKED
@@ -648,9 +686,12 @@ heartbeat_arm AS MATERIALIZED (
       AND lock_expires_at >= statement_timestamp()
       AND last_heartbeat_at < statement_timestamp()
       AND last_heartbeat_at + heartbeat_timeout < statement_timestamp()
+      -- The lease arm's dual-carrier exclusion, same contract.
+      AND (NOT {workflow_node}
+           OR NOT metadata ? 'cancel_phase')
       AND (cancel_phase = 0
-           OR last_heartbeat_at + heartbeat_timeout
-                  < statement_timestamp() - $1::interval - $2::interval - interval '60 seconds')
+           OR (NOT {workflow_node}
+               AND last_heartbeat_at + heartbeat_timeout < {cancel_ladder}))
     ORDER BY last_heartbeat_at
     LIMIT $3
     FOR UPDATE SKIP LOCKED
@@ -788,8 +829,10 @@ RETURNING j.id, j.status, j.attempt, j.started_at, j.actor,
 #: batch LIMIT.
 _SWEEP_1_SQL = (
     _SWEEP_1_BODY.replace("{has_budget}", _RECLAIM_HAS_BUDGET_SQL)
+    .replace("{workflow_node}", WORKFLOW_NODE_ROW_SQL)
     .replace("{reclaim_delay}", _RECLAIM_DELAY_SQL)
     .replace("{max_backoff_seconds}", "$4")
+    .replace("{cancel_ladder}", RECLAIM_CANCEL_LADDER_SQL)
     .replace("{lock_expired_message}", _ATTEMPT_MESSAGES["lock_expired"])
     .replace("{heartbeat_timeout_message}", _ATTEMPT_MESSAGES["heartbeat_timeout"])
     .replace("{worker_crashed_class}", ERROR_CLASS_WORKER_CRASHED)
@@ -1598,11 +1641,14 @@ async def sweep_expired_locks(
     ``statement_timeout`` included); repeated calls drain the eligible
     backlog a batch at a time.  For each reclaimed job:
 
-    - If a cancel request was in-flight (``cancel_phase != 0``):
-      transition to ``'cancelled``: the caller's explicit request is
-      the honest terminal label, whatever the retry budget; the row
-      keeps its cancel columns as the audit trail of the honoured
-      request.
+    - If a cancel request was in-flight (``cancel_phase != 0``) on a
+      vanilla row: transition to ``'cancelled``: the caller's explicit
+      request is the honest terminal label, whatever the retry budget;
+      the row keeps its cancel columns as the audit trail of the honoured
+      request. A cancel-flagged WORKFLOW_NODE_ROW_SQL match is NOT this
+      sweep's: it is a workflow node, whose terminal is the workflow
+      engine's (see ``_SWEEP_1_SQL``'s hand-off note), and the workflow
+      estate's cancelled-claim arm settles it.
     - Else, if attempts remain and retry is allowed: transition to
       ``'pending'`` with ``scheduled_at = clock_timestamp() + <delay>``,
       the delay derived from the row's own stamped retry curve (see

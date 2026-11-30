@@ -34,6 +34,8 @@ from taskq.backend._sql_fragments import (
     LEASE_CLEAR_SQL,
     MIN_DEFERRAL_INTERVAL_SQL,
     PROGRESS_MERGE_SQL,
+    WORKFLOW_CANCEL_EXCLUDED_ROW_SQL,
+    WORKFLOW_NODE_ROW_SQL,
 )
 from taskq.constants import (
     BUDGET_EXHAUSTED_MESSAGE,
@@ -947,6 +949,14 @@ snoozed AS (
       -- conjunct is trivially true and the deferral semantics are
       -- unchanged.
       AND j.cancel_phase = 0
+      -- The workflow NODE's pre-column cancel carrier: a node cancelled by
+      -- the rolling deploy's metadata shape (metadata.cancel_phase, column
+      -- still 0) is the workflow engine's to terminalise. Matching this arm's
+      -- resets would launder the operator's request and strand the node
+      -- outside both recovery owners; the noop routes it to the
+      -- workflow-aware terminal instead. Vanilla rows (no flow link / no
+      -- step_key) and uncancelled nodes match exactly as before.
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       -- The reschedule point is the ONLY admission condition: a deferral
       -- that never ran spends nothing, so nothing but the job's own
       -- deadline can refuse it.
@@ -972,6 +982,11 @@ deadline_cancelled AS (
     -- survive untouched as the audit trail, the doctrine every
     -- terminal cancel path carries. The lease-clear trio matches the
     -- deadline arm below: the row's claim is released either way.
+    -- A workflow NODE is excluded outright: its cancelled terminal owns the
+    -- step ledger, the reservation release and the completion wake-ups, so a
+    -- generic status='cancelled' here would settle the row around them. The
+    -- noop hands it to the workflow-aware terminal instead; vanilla rows
+    -- (no flow link / no step_key) are unaffected.
     UPDATE "{s}".jobs j
     SET status = 'cancelled',
         -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
@@ -984,6 +999,8 @@ deadline_cancelled AS (
     WHERE j.id = (SELECT job_id FROM params)
       {JOB_FENCE_SQL}
       AND j.cancel_phase != 0
+      -- The workflow-node cancellation above: see this arm's comment.
+      AND NOT {WORKFLOW_NODE_ROW_SQL}
       AND j.schedule_to_close IS NOT NULL
       AND clock_timestamp() + (SELECT effective_delay FROM params) > j.schedule_to_close
       AND NOT EXISTS (SELECT 1 FROM snoozed)
@@ -1015,6 +1032,7 @@ deadline_failed AS (
       -- conjuncts are no-ops given the arm order, kept as
       -- defence-in-depth against direct-SQL shapes.
       AND j.cancel_phase = 0
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND NOT EXISTS (SELECT 1 FROM deadline_cancelled)
       AND j.schedule_to_close IS NOT NULL
       AND clock_timestamp() + (SELECT effective_delay FROM params) > j.schedule_to_close
@@ -1621,6 +1639,12 @@ released AS (
     WHERE j.id = (SELECT job_id FROM params)
       {JOB_FENCE_SQL}
       AND j.cancel_phase = 0
+      -- A workflow node's cancel channel is the workflow engine's: a node
+      -- cancelled through the rolling deploy's metadata-only shape must not be
+      -- released out from under its operator (the resets above would launder
+      -- the request and the rescue is the engine's cancelled terminal, not a
+      -- re-pend). Vanilla rows and uncancelled nodes match as before.
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND (j.schedule_to_close IS NULL
            OR clock_timestamp() + (SELECT effective_hold FROM params) <= j.schedule_to_close)
     RETURNING j.*, 'released'::text AS outcome_branch, clock_timestamp() AS now_ts
@@ -1639,6 +1663,7 @@ deadline_failed AS (
     WHERE j.id = (SELECT job_id FROM params)
       {JOB_FENCE_SQL}
       AND j.cancel_phase = 0
+      AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase')
       AND j.schedule_to_close IS NOT NULL
       AND clock_timestamp() + (SELECT effective_hold FROM params) > j.schedule_to_close
       AND NOT EXISTS (SELECT 1 FROM released)
@@ -1716,17 +1741,25 @@ UPDATE "{s}".jobs
 -- state_change event detail keeps its {{from_state, to_state}} shape ,
 -- a from_state of pending/scheduled already says the job never ran, and
 -- the differential suite pins that detail exactly.
+-- The ownership partition rides the WHERE: a pending/scheduled workflow
+-- graph node or `__flow__` root belongs to `cancel_workflow_run`, which
+-- settles it against its ledger, so the generic verb matches nothing there.
 SET status = 'cancelled', finished_at = clock_timestamp(),
     -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
     metadata = metadata - 'wf_emit_reservation',
     error_class = '{CANCEL_ORIGIN_PENDING}'
 FROM prev
 WHERE "{s}".jobs.id = $1 AND "{s}".jobs.status IN ('pending', 'scheduled')
+  AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
 RETURNING prev.prev_status""",
         cancel_running=f"""\
+-- Same ownership partition as `cancel_pending_scheduled`: a running
+-- workflow node is settled by `write_cancel_request`'s typed refusal and
+-- the run's own cancel door, never by this generic stamp.
 UPDATE "{s}".jobs
 SET cancel_requested_at = clock_timestamp(), cancel_phase = 1
 WHERE id = $1 AND status = 'running' AND cancel_phase = 0
+  AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
 RETURNING locked_by_worker""",
         # write_cancel_request's single arbiter statement, fused for the
         # same reason every mark_* here is one statement. Its two-statement
@@ -1765,9 +1798,27 @@ RETURNING locked_by_worker""",
         # - terminal rows, abandoned rows, and rows already carrying a
         #   phase match nothing: the False contract is unchanged, and a
         #   False now means only "there was nothing left to cancel".
+        # - workflow graph nodes and `__flow__` roots match nothing either:
+        #   those rows belong to the workflow cancel door, which settles them
+        #   against their ledger. `write_cancel_request` turns the unmatched
+        #   observation into a typed refusal (see its docstring) rather than
+        #   the False a no-op vanilla row returns.
         cancel_request=f"""\
 WITH prev AS (
-    SELECT status AS prev_status, cancel_phase
+    -- One reading of the target row, locked from probe through UPDATE.
+    -- The ownership partition is decided here, in the single-relation
+    -- subquery: `upd` cannot splice the exclusion fragment itself because
+    -- `prev` also exposes `step_key`, and the outer statement carries two
+    -- relations. Deciding it inside `prev` keeps the answer atomic with the
+    -- row lock (no second round trip, no TOCTOU between a check and the
+    -- write) and keeps every outer reference unambiguous. The projection
+    -- also carries what the refusal needs to be actionable: which step this
+    -- is, and which run owns it (a `__flow__` root owns itself, so the
+    -- root's own id is the run when metadata does not say).
+    SELECT status AS prev_status, cancel_phase,
+           {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL} AS is_workflow_excluded,
+           step_key,
+           COALESCE(metadata->>'flow_id', id::text) AS flow_ref
     FROM "{s}".jobs WHERE id = $1 FOR UPDATE
 ),
 upd AS (
@@ -1778,12 +1829,20 @@ upd AS (
                            THEN clock_timestamp() ELSE j.finished_at END,
         error_class = CASE WHEN p.prev_status IN ('pending', 'scheduled')
                            THEN '{CANCEL_ORIGIN_PENDING}' ELSE j.error_class END,
+        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY, the same removal
+        -- every other cancel terminal performs (_cancel_where's batch arm,
+        -- cancel_pending_scheduled): no held page-width reservation may
+        -- survive a cancelled row for re-arm. Gated on the arm because the
+        -- running arm writes no terminal state and owns no reservation.
+        metadata = CASE WHEN p.prev_status IN ('pending', 'scheduled')
+                        THEN j.metadata - 'wf_emit_reservation' ELSE j.metadata END,
         cancel_requested_at = CASE WHEN p.prev_status = 'running' AND j.cancel_phase = 0
                                    THEN clock_timestamp() ELSE j.cancel_requested_at END,
         cancel_phase = CASE WHEN p.prev_status = 'running' AND j.cancel_phase = 0
                             THEN 1 ELSE j.cancel_phase END
     FROM prev p
     WHERE j.id = $1
+      AND NOT p.is_workflow_excluded
       AND (p.prev_status IN ('pending', 'scheduled')
            OR (p.prev_status = 'running' AND p.cancel_phase = 0))
     RETURNING j.*, p.prev_status AS prev_status
@@ -1817,7 +1876,9 @@ events AS (
            jsonb_strip_nulls(jsonb_build_object('reason', $2::text))
     FROM upd u CROSS JOIN evt_ts
 )
-SELECT u.prev_status, u.locked_by_worker FROM upd u""",
+SELECT p.prev_status, p.is_workflow_excluded, p.step_key, p.flow_ref,
+       u.prev_status AS applied_status, u.locked_by_worker
+FROM prev p LEFT JOIN upd u ON TRUE""",
         cancel_escalation=CANCEL_ESCALATION_SQL.format(schema=s),
         # ── Enqueue SQL templates ──────────────────────────────────
         # schedule_to_close is single-domain server-side on this arm: the

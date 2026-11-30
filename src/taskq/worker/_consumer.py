@@ -1060,6 +1060,9 @@ async def _release_unstarted_row(
     noop_kind: str,
     released_event: str | None,
     released_kind: str | None,
+    cancel_fallback: (
+        Callable[[], Awaitable[Literal["cancelled", "noop", "failed", "not_workflow"]]] | None
+    ) = None,
 ) -> str | None:
     """Release a pre-registration row and finish any cancel fall-through.
 
@@ -1087,6 +1090,14 @@ async def _release_unstarted_row(
     Returns the snooze outcome on success, ``"cancelled"`` when the
     fall-through terminalised the row, ``"noop"`` when the fence declined it,
     or ``None`` when a write failed and the row was disowned.
+
+    ``cancel_fallback`` overrides the vanilla terminal writer for a caller
+    whose row belongs to another terminal protocol (the workflow dispatcher's
+    fenced engine finalize). It runs only after the release's cancel fence
+    declines, and answers the same outcome vocabulary plus ``"not_workflow"``:
+    that answer means the substituted protocol refused the row (it is not one
+    of its own after all), so this release's generic fenced terminal is the
+    writer and runs in its place.
 
     The caller owns this whole sequence through cancellation
     (:func:`taskq._shield.shield_until_complete`); neither write is detached
@@ -1140,18 +1151,28 @@ async def _release_unstarted_row(
             )
         return release_outcome
     log.debug(noop_event, kind=noop_kind, job_id=str(job.id), actor=job.actor)
-    outcome = await _settle_unstarted_cancel(
-        backend,
-        job,
-        worker_id,
-        log=log,
-        redis_client=redis_client,
-        settings=settings,
-        progress_buffers=progress_buffers,
-        disowned_jobs=disowned_jobs,
-        failed_event=cancel_failed_event,
-        failed_kind=f"{kind_prefix}_cancel_failed",
-    )
+
+    async def _generic_terminal() -> Literal["cancelled", "noop", "failed"]:
+        return await _settle_unstarted_cancel(
+            backend,
+            job,
+            worker_id,
+            log=log,
+            redis_client=redis_client,
+            settings=settings,
+            progress_buffers=progress_buffers,
+            disowned_jobs=disowned_jobs,
+            failed_event=cancel_failed_event,
+            failed_kind=f"{kind_prefix}_cancel_failed",
+        )
+
+    outcome = await (cancel_fallback() if cancel_fallback is not None else _generic_terminal())
+    if outcome == "not_workflow":
+        # The substituted protocol refused the row (a workflow seam answering
+        # NOT_WORKFLOW for a vanilla row carrying a user flow_id): the generic
+        # fenced terminal is this release's own writer, so the row does not
+        # stay running with nobody owning it.
+        outcome = await _generic_terminal()
     if outcome == "cancelled":
         return "cancelled"
     return None if outcome == "failed" else "noop"

@@ -28,6 +28,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from tests.e2e.test_progress import _shutdown_admin
 
 
@@ -65,6 +67,7 @@ def _wait_ready(ready_marker: Path, proc: subprocess.Popen[str], cap_secs: float
     raise TimeoutError(f"the child's ready marker never appeared within {cap_secs}s")
 
 
+@pytest.mark.load_sensitive
 def test_live_child_exits_promptly_on_sigterm_without_sigkill(tmp_path: Path) -> None:
     """A live child with a graceful SIGTERM handler exits promptly through
     that handler - no 10s ``communicate`` stall, no SIGKILL escalation."""
@@ -103,6 +106,7 @@ def test_live_child_exits_promptly_on_sigterm_without_sigkill(tmp_path: Path) ->
     assert elapsed < 5.0
 
 
+@pytest.mark.load_sensitive
 def test_live_default_disposition_child_dies_to_sigterm(tmp_path: Path) -> None:
     """A live child with no handler dies by the kernel's default SIGTERM
     death - promptly, without the helper's SIGKILL escalation."""
@@ -134,6 +138,7 @@ def test_live_default_disposition_child_dies_to_sigterm(tmp_path: Path) -> None:
     assert elapsed < 5.0
 
 
+@pytest.mark.load_sensitive
 def test_already_exited_child_is_drained_without_terminate() -> None:
     """An already-dead child is only drained: buffered output is returned and
     nothing is signaled or waited on."""

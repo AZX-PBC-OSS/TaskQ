@@ -697,6 +697,13 @@ class FinalizeResult:
     #: crossed the threshold and created the durable promotion intent (the
     #: direct route's acknowledged post-COMMIT drain trigger).
     intent_created: bool = False
+    #: The outcome the terminal CAS actually committed. This can differ from
+    #: the caller's requested outcome when an already-cancelled run converts a
+    #: late body result to ``cancelled``; success-only projections, cache
+    #: writes, and fork bookkeeping must read this rather than assuming the
+    #: requested outcome won. Appended after the established positional fields
+    #: so existing construction keeps its meaning.
+    outcome: Literal["succeeded", "failed", "cancelled", "crashed", "abandoned"] | None = None
 
 
 # ── The wire-shape helpers (one home; engine, fork and sweep import) ────

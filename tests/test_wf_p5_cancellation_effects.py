@@ -129,6 +129,7 @@ async def _execute(
         claimed,
         attempt=int(claimed["attempt"]),
         claim_epoch=int(claimed["claim_epoch"]),
+        cancel_state=None,
     )
     return claimed, outcome
 

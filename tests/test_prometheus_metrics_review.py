@@ -36,6 +36,7 @@ band) and run in the serial load-sensitive lane.
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -248,7 +249,19 @@ class TestLeaderGauges:
         assert series, "the sweep-last-success gauge is absent from the live scrape"
         sweep_names = {_scopeless(s.labels).get("sweep_name") for s in series}
         assert "scheduled_to_pending" in sweep_names, sweep_names
-        start = live.series("process_start_time_seconds")[0].value
+        start_series = live.series("process_start_time_seconds")
+        if not start_series and sys.platform != "linux":
+            pytest.skip(
+                "the wall-clock reference is prometheus_client's "
+                "process_start_time_seconds, and its process collector exports no "
+                "series on this platform (it reads Linux's /proc), so the exposition "
+                "carries no process start time to compare the sweep stamps against"
+            )
+        assert start_series, (
+            "Linux's process collector must export the wall-clock reference; "
+            "its disappearance is not a platform skip"
+        )
+        start = start_series[0].value
         stamps = [s.value for s in series]
         assert all(stamp > start for stamp in stamps), (
             "sweep stamps are not wall-clock epoch seconds (the "

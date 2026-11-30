@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -318,6 +319,12 @@ def test_unix_socket_dsn_round_trips_through_settings() -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="the live socket-shape DSN needs a bind-mounted Unix socket: Docker Desktop's "
+    "macOS file sharing surfaces the socket pathname but not the endpoint (it lives in the "
+    "VM), so a host-side connect is refused. Linux hosts run this pin",
+)
 async def test_unix_socket_dsn_connects_through_a_pool_and_a_rewriter(
     socket_pg_dsn: str,
 ) -> None:

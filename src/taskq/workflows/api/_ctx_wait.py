@@ -6,7 +6,7 @@ The deliver boundary itself (the admin/hitl client's side) lives in
 
 the RESUME CONTRACT (documented ON the wait method —
 disposition): **the body re-executes FROM the TOP on resume** — make it
-idempotent; pre-wait side effects are ``ctx.step``-ledgered and replay
+idempotent; pre-wait side effects are ``ctx.substep``-ledgered and replay
 cheap.
 """
 

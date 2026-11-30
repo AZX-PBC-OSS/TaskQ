@@ -537,10 +537,22 @@ class _GatedRegisterRegistry(ActiveJobRegistry):
         self.gate = asyncio.Event()
 
     async def register(
-        self, job_id: JobId, task: asyncio.Task[object], ctx: JobContext[BaseModel]
+        self,
+        job_id: JobId,
+        task: asyncio.Task[object],
+        ctx: JobContext[BaseModel],
+        *,
+        workflow_claim: bool = False,
+        operator_record_claim: bool = True,
     ) -> _ActiveJob:
         await self.gate.wait()
-        return await super().register(job_id, task, ctx)
+        return await super().register(
+            job_id,
+            task,
+            ctx,
+            workflow_claim=workflow_claim,
+            operator_record_claim=operator_record_claim,
+        )
 
 
 async def test_state2_late_registration_torn_down_by_the_shutdown_requeues(

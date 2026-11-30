@@ -30,10 +30,10 @@ import contextlib
 import random
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, assert_never, cast
 from uuid import UUID
 
 import asyncpg
@@ -54,8 +54,8 @@ from taskq.client._enqueuer import SubJobEnqueuer, parent_tags
 from taskq.constants import (
     require_schema,
 )
-from taskq.context import JobContext
-from taskq.exceptions import MissingProvider, ReservationUnavailable
+from taskq.context import CancelOrigin, JobContext
+from taskq.exceptions import MissingProvider, ReservationUnavailable, settlement_stage_of
 from taskq.obs import (
     ConsumedOutcome,
     bind_job_context,
@@ -72,10 +72,14 @@ from taskq.worker._bootstrap import run_worker_to_exit, worker_main, worker_main
 from taskq.worker._consumer import (
     _RATE_LIMIT_DEPENDENCY_EXCEPTIONS,
     _acquire_for_actor_with_denial_retry,
+    _interrupted_actor_hold,
     _release_unstarted_row,
 )
 from taskq.worker._handlers import (  # pyright: ignore[reportPrivateUsage]  # Why: the SlotPoolAcquireError arm disowns the claimed row exactly as dispatch's terminal-write-infra arm does; same private-seam rationale.
+    _TERMINAL_WRITE_INFRA_EXCEPTIONS,
     _disown_job,
+    _log_terminal_write_failed,
+    _terminal_write_with_retry,
 )
 from taskq.worker._registration import (
     worker_registration_params,
@@ -84,6 +88,11 @@ from taskq.worker._transient import (
     TRANSIENT_PG_ERRORS,
     UnexpectedLoopErrorGuard,
     is_transient_pg_error,
+)
+from taskq.worker._wf_seam import (
+    WorkflowCancelVerdict,
+    terminalize_workflow_operator_cancel,
+    workflow_execution_seam,
 )
 from taskq.worker.cancel import make_cancel_controller
 from taskq.worker.deps import WorkerDeps
@@ -760,24 +769,10 @@ async def _stub_terminal_write(
 #: worker core never imports the workflows package at module scope; the
 #: intercept's hook seam does, lazily, and remembers — a worker that
 #: never installed ``taskq[flows]`` resolves ``None`` and keeps paying
-#: nothing).
-_workflow_execution_seam_cache: "dict[str, ModuleType] | None" = None
-
-
-def _workflow_execution_seam() -> ModuleType | None:
-    """The lazily-imported ``taskq.workflows._worker_execution`` module,
-    or ``None`` when the workflows extra is absent. Resolved once: the
-    import outcome is process-stable."""
-    global _workflow_execution_seam_cache
-    if _workflow_execution_seam_cache is not None:
-        return _workflow_execution_seam_cache.get("module")
-    try:
-        from taskq.workflows import _worker_execution
-    except ImportError:  # the extra-less deployment — the vanilla shape
-        _workflow_execution_seam_cache = {}
-        return None
-    _workflow_execution_seam_cache = {"module": _worker_execution}
-    return _worker_execution
+#: nothing). The resolution itself lives in ``taskq.worker._wf_seam``
+#: because the cancel ladder and the shutdown orchestration ask the same
+#: question; this module keeps its historical name for the call site.
+_workflow_execution_seam = workflow_execution_seam
 
 
 #: The flow attempt's consumed-message outcome map: the execution tail's
@@ -1064,6 +1059,104 @@ async def _flow_rate_limit_gate(
     return _FlowSlotGate(acquired, rl_registry, None, None)
 
 
+async def _terminalize_flow_operator_claim(
+    deps: WorkerDeps,
+    worker_id: UUID,
+    job: JobRow,
+    *,
+    failure_event: str,
+) -> WorkflowCancelVerdict | None:
+    """Write the workflow's fenced operator verdict without losing cancellation."""
+    try:
+        return await shield_with_retrieval(
+            terminalize_workflow_operator_cancel(
+                deps,
+                worker_id,
+                job_id=job.id,
+                attempt=job.attempt,
+                claim_epoch=job.claim_epoch,
+            )
+        )
+    except Exception as exc:  # Why: the cancellation this handler owns is the real signal and must survive; the terminal's failure is logged with its cause, and the cancel ladder's later workflow-aware write is the retry that owns it.
+        _consumer_log.warning(
+            failure_event,
+            job_id=str(job.id),
+            actor=job.actor,
+            error_type=type(exc).__name__,
+            stage=settlement_stage_of(exc) or "terminalize_workflow_operator_cancel",
+            acquire_timeout_s=deps.settings.dispatcher_command_timeout,
+            error=str(exc)[:200],
+        )
+        return None
+
+
+async def _cancel_fenced_unstarted_flow(
+    deps: WorkerDeps, worker_id: UUID, job: JobRow
+) -> Literal["cancelled", "noop", "failed", "not_workflow"]:
+    """Settle an operator-cancelled workflow row that never registered.
+
+    Returns ``"not_workflow"`` when the seam refuses the row as a workflow
+    node: the dispatch intercept enters on ``metadata.flow_id`` alone, and a
+    vanilla row may carry a user ``flow_id`` with no ``step_key``. The
+    release's own generic cancel fall-through owns that row, so this door
+    hands it back rather than reporting a noop nothing wrote.
+    """
+    verdict = await _terminalize_flow_operator_claim(
+        deps, worker_id, job, failure_event="unstarted-flow-cancel-failed"
+    )
+    if verdict is None:
+        _disown_job(deps.disowned_jobs, job)
+        return "failed"
+    if verdict is WorkflowCancelVerdict.NOT_WORKFLOW:
+        return "not_workflow"
+    match verdict:
+        case WorkflowCancelVerdict.APPLIED:
+            return "cancelled"
+        case WorkflowCancelVerdict.FENCED:
+            return "noop"
+        case _ as unreachable:
+            # A member added to the closed enum without a routing decision is
+            # a compile-time error here, never a silent no-op write.
+            assert_never(unreachable)
+
+
+async def _terminalize_generic_claim(
+    deps: WorkerDeps, backend: Backend, job: JobRow, worker_id: UUID
+) -> bool | None:
+    """Write the generic claim-fenced ``mark_cancelled`` for a claimed row.
+
+    The fallback every workflow door takes when the seam answers
+    ``WorkflowCancelVerdict.NOT_WORKFLOW``: the dispatch intercept enters on
+    ``metadata.flow_id`` alone, so a vanilla row may carry a user flow id with
+    no ``step_key`` and the generic terminal is its writer. Same contract as
+    the vanilla cancel arms: one fenced write, bounded retry, an infra failure
+    logged with its cause and the row disowned to the lease reclaim, and a
+    cancellation disowned before it propagates.
+
+    Returns whether this call terminalised the row, ``None`` when the write
+    failed and the row was disowned.
+    """
+    try:
+        return await _terminal_write_with_retry(
+            lambda: backend.mark_cancelled(
+                job.id,
+                worker_id,
+                attempt=job.attempt,
+                claim_epoch=job.claim_epoch,
+            ),
+            log=_consumer_log,
+            job=job,
+            write_name="mark_cancelled",
+        )
+    except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
+        _log_terminal_write_failed(_consumer_log, job, None, infra_exc)
+        _disown_job(deps.disowned_jobs, job)
+        return None
+    except asyncio.CancelledError:
+        _disown_job(deps.disowned_jobs, job)
+        raise
+
+
 async def _release_unstarted_claim_write(
     backend: Backend,
     job: JobRow,
@@ -1073,6 +1166,9 @@ async def _release_unstarted_claim_write(
     event_prefix: str,
     snooze_for: timedelta,
     metadata_update: dict[str, object],
+    cancel_fallback: (
+        Callable[[], Awaitable[Literal["cancelled", "noop", "failed", "not_workflow"]]] | None
+    ) = None,
 ) -> str | None:
     """Hand a claimed-but-never-started row back, terminalising a cancel.
 
@@ -1087,9 +1183,12 @@ async def _release_unstarted_claim_write(
     under this worker's lock with no writer at all (the ladder's unheld walk
     later abandons it as ``failed``, or the worker shuts down first). A noop
     therefore falls through to the fenced ``mark_cancelled`` the consumer's
-    other cancellation arms use: an operator's row terminalises ``cancelled``
-    now (and publishes the terminal transition), while a row that really
-    moved no-ops the fence.
+    other cancellation arms use by default: an operator's row terminalises
+    ``cancelled`` now (and publishes the terminal transition), while a row
+    that really moved no-ops the fence. ``cancel_fallback`` substitutes the
+    workflow engine's fenced terminal where the row's protocol requires it;
+    a fallback that answers ``"not_workflow"`` (the row is not a workflow
+    node after all) falls through to that same generic terminal.
 
     Returns the snooze outcome (``"cancelled"`` when the fall-through
     terminalised the row, ``None`` when a write failed and the row was
@@ -1121,6 +1220,7 @@ async def _release_unstarted_claim_write(
         noop_kind=f"{event_prefix.replace('-', '_')}_release_noop",
         released_event=None,
         released_kind=None,
+        cancel_fallback=cancel_fallback,
     )
 
 
@@ -1133,6 +1233,7 @@ async def _release_unstarted_claim(
     event_prefix: str,
     snooze_for: timedelta,
     metadata_update: dict[str, object],
+    workflow_cancel: bool = False,
 ) -> str | None:
     """Keep the complete release-and-cancel sequence owned through teardown.
 
@@ -1151,13 +1252,105 @@ async def _release_unstarted_claim(
             event_prefix=event_prefix,
             snooze_for=snooze_for,
             metadata_update=metadata_update,
+            cancel_fallback=(
+                (lambda: _cancel_fenced_unstarted_flow(deps, worker_id, job))
+                if workflow_cancel
+                else None
+            ),
         )
     )
+
+
+async def _release_flow_shutdown_claim(
+    *,
+    backend: Backend,
+    deps: WorkerDeps,
+    job: JobRow,
+    worker_id: UUID,
+    ctx: JobContext[BaseModel],
+) -> None:
+    """Release a shutdown-cancelled workflow claim back to the fleet.
+
+    The workflow node's SHUTDOWN disposition: the attempt is interrupted, not
+    judged. ``mark_interrupted`` is the same claim-epoch-scoped release the
+    vanilla consumer's arm writes — the spent attempt stands, ``interrupt_count``
+    bumps, the lock columns clear, and the row lands back ``pending`` — and,
+    because it writes no ``wf_step_ledger`` row, the workflow retry ladder's
+    budget, the ``chain_source``'s logical attempt and the loop's iteration
+    ledger are all untouched: the reclaim resumes from the flow's documented
+    checkpoint. A successful SHUTDOWN release records no operator terminal.
+
+    The hold is earned the vanilla way (``_interrupted_actor_hold``): a body
+    that has provably unwound releases immediately; one still unwinding inside
+    the deadline enforcement's detached task holds the row until this process
+    is gone, so no peer touches what may still write.
+
+    ``mark_interrupted``'s ``cancel_phase = 0`` fence is the operator's win: a
+    ``"noop"`` there means an operator cancel (or a reclaim) reached the row
+    first, so the row — not this attempt — is the arbiter, and the operator's
+    own workflow-aware terminal is written instead. A failed write leaves the
+    row running and disowned, the same lease-expiry backstop every terminal
+    write's infra failure takes.
+    """
+    hold = await _interrupted_actor_hold(ctx, deps=deps, settings=deps.settings)
+    try:
+        outcome = await _terminal_write_with_retry(
+            lambda: backend.mark_interrupted(
+                job.id,
+                worker_id,
+                attempt=job.attempt,
+                claim_epoch=job.claim_epoch,
+                hold=hold,
+            ),
+            log=_consumer_log,
+            job=job,
+            write_name="mark_interrupted",
+        )
+    except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
+        # Best-effort, exactly like the vanilla release arm: the row stays
+        # running and disowned, and lock-lease expiry reclaims it. The
+        # CancelledError this handler already owns keeps propagating.
+        _log_terminal_write_failed(_consumer_log, job, None, infra_exc)
+        _disown_job(deps.disowned_jobs, job)
+        return
+    except asyncio.CancelledError:
+        _disown_job(deps.disowned_jobs, job)
+        raise
+    if outcome != "noop":
+        _consumer_log.info(
+            "flow-shutdown-released",
+            job_id=str(job.id),
+            actor=job.actor,
+            outcome=outcome,
+            hold_seconds=hold.total_seconds(),
+        )
+        return
+    # The fence declined. The row is the arbiter of what happened: an operator
+    # cancel landed on it first (the operator's verdict wins), the RELEASING
+    # phase already released it while this arm waited for its unwound body, or
+    # a peer re-claimed it. Route to the workflow-aware cancelled terminal —
+    # it re-checks the row's owner and status, so a row that moved (or is
+    # already re-pended) refuses and nothing is written.
+    verdict = await _terminalize_flow_operator_claim(
+        deps, worker_id, job, failure_event="flow-shutdown-cancel-terminal-failed"
+    )
+    if verdict is not None:
+        _consumer_log.info(
+            "flow-shutdown-release-fenced",
+            job_id=str(job.id),
+            actor=job.actor,
+            verdict=verdict.value,
+        )
+    if verdict is WorkflowCancelVerdict.NOT_WORKFLOW:
+        # The row is not a workflow node at all, so the seam wrote nothing:
+        # the generic fenced terminal is the writer this release displaced.
+        await _terminalize_generic_claim(deps, backend, job, worker_id)
 
 
 async def _dispatch_flow_job(
     *,
     deps: WorkerDeps,
+    backend: Backend,
     job: JobRow,
     worker_id: UUID,
     enqueuer: SubJobEnqueuer,
@@ -1175,13 +1368,45 @@ async def _dispatch_flow_job(
     label; the consumption metric records with the vanilla path's
     vocabulary.
 
+    *backend* carries the claim's non-terminal release writes; *deps* the
+    shutdown observables the same dispositions route on.
+
     *flow_slot* is the QUEUE'S RATE-LIMIT SLOT the intercept acquired
     (the one-mechanism law: the same queue-cap reservation the vanilla
-    path prepends). Released in the door's own finally — a HELD outcome
-    releases too (the wait is not occupancy), and a cancelled/laddered
-    attempt never leaks the slot.
+    path prepends). Released once on every exit path — a HELD outcome
+    releases too (the wait is not occupancy), and a cancelled, laddered or
+    shutdown-handed-back attempt never leaks the slot.
     """
     flow_execute = flow_seam.execute_flow_job
+
+    async def _release_slot() -> None:
+        if flow_slot is not None:
+            acquired_slot, slot_registry = flow_slot
+            await slot_registry.release_for_actor(acquired_slot)
+
+    _shutdown_started = getattr(deps, "shutdown_started_at", None)
+    if isinstance(_shutdown_started, float):
+        # The take-to-register shutdown seam (the vanilla consumer's own):
+        # the row was claimed before this door got here, and the shutdown
+        # ladder only cancels and releases REGISTERED entries, so a body
+        # started now would run past the drain or die unattended. Hand the
+        # fresh claim back budget-free instead — a release that never
+        # reached a body, so the workflow retry ladder is untouched.
+        try:
+            released = await _release_unstarted_claim(
+                backend,
+                job,
+                worker_id,
+                deps,
+                event_prefix="dispatch-flow-shutdown",
+                snooze_for=timedelta(seconds=10),
+                metadata_update={"released_reason": "shutdown"},
+                workflow_cancel=True,
+            )
+        finally:
+            await shield_until_complete(_release_slot())
+        return "cancelled" if released == "cancelled" else "scheduled"
+
     ctx: JobContext[BaseModel] = JobContext(
         job_id=job.id,
         actor=job.actor,
@@ -1212,45 +1437,159 @@ async def _dispatch_flow_job(
                 # outranks it (the vanilla _effective_start_to_close chain's own
                 # order).
                 default_start_to_close=deps.settings.default_start_to_close,
+                # THIS attempt's live cancel carrier: the context registered
+                # above, so the shutdown orchestrator, the isolate path and the
+                # cancel controller stamp exactly the state the flow bodies
+                # observe.
+                cancel_state=ctx,
+                # The attempt's own operator-cancel terminal checkouts are
+                # bounded by the dispatcher's command timeout: this arm can run
+                # inside a shutdown window whose budget an exhausted pool must
+                # not outlive.
+                acquire_timeout=deps.settings.dispatcher_command_timeout,
+                on_node_classification=_classify_node,
             )
 
+    from taskq.worker.cancel import apply_node_classification
+
+    classification: list[bool] = []
+
+    def _classify_node(is_workflow_node: bool) -> None:
+        classification.append(is_workflow_node)
+        current = deps.active_jobs.get(job.id)
+        if current is not None and current.ctx is ctx:
+            apply_node_classification(current, is_workflow_node=is_workflow_node)
+
     task = asyncio.create_task(_run(), name=f"flow-attempt:{job.id}")
-    entry = await deps.active_jobs.register(job.id, task, ctx)
+    entry = None
     try:
-        execution = await task
-    except asyncio.CancelledError:
-        # Route by who was cancelled (the vanilla dispatch's own split):
-        # this helper's caller cancelling (a shutdown signal's loop
-        # teardown) re-raises — the loop dies with its job. The child
-        # alone being cancelled (an operator cancel's phase-2 escalation,
-        # or a force-cancel) is absorbed: the flow row stays running
-        # under this worker's lock with no terminal, and the same
-        # recovery machinery that owns every interrupted attempt owns it
-        # (the lost-claim reconcile's refund, the reclaim sweep's
-        # re-claim; the ledger's arbiter dedupes the completed
-        # side effects — at-least-once body execution, the ledger's
-        # stated boundary).
-        current = asyncio.current_task()
-        if (
-            (current is not None and current.cancelling() > 0)
-            or deps.producer_stop_event.is_set()
-            or deps.shutdown_phase is not ShutdownPhase.NONE
-        ):
+        try:
+            entry = await deps.active_jobs.register(
+                job.id,
+                task,
+                ctx,
+                workflow_claim=True,
+                # The execution door must prove this is a real node before
+                # the poll may consume metadata.wf_cancel: the intercept also
+                # admits vanilla rows with a coincidental user flow_id.
+                operator_record_claim=False,
+            )
+            if classification:
+                apply_node_classification(entry, is_workflow_node=classification[-1])
+        except BaseException:
+            # The take-to-register WINDOW GUARD: a cancellation delivered while
+            # the registration awaited would leave the child unattended and the
+            # slot unreleased. Cancel and settle the child first. There is no
+            # registry entry for the ordinary arm below, and execute_flow_job
+            # writes only OPERATOR cancellations, so this frame owns the
+            # shutdown release itself before re-raising the registration's
+            # failure.
+            task.cancel()
+            # The child's unwind outcome (a cancellation) is not the failure
+            # that ended this attempt; the bare raise below propagates it.
+            with contextlib.suppress(BaseException):
+                await task
+            if deps.shutdown_phase is not ShutdownPhase.NONE:
+                ctx._set_cancel_origin(CancelOrigin.SHUTDOWN)  # pyright: ignore[reportPrivateUsage]  # Why: the door stamps its own context when the orchestration's teardown cancellation arrived before registration.
+                await _release_flow_shutdown_claim(
+                    backend=backend,
+                    deps=deps,
+                    job=job,
+                    worker_id=worker_id,
+                    ctx=ctx,
+                )
             raise
-        _consumer_log.info(
-            "flow-force-cancelled-slot-continues",
-            job_id=str(job.id),
-            actor=job.actor,
-        )
-        return "cancelled"
+        if not task.done() and isinstance(getattr(deps, "shutdown_started_at", None), float):
+            # The child was created before registration and could run while
+            # that await was suspended. If shutdown began in the interval, a
+            # successful late registration must not let it run past the drain:
+            # the orchestration's stamping pass missed this entry, so stamp
+            # and cancel it here; the ordinary arm below owns the disposition.
+            if entry.cancel_origin is CancelOrigin.NONE:
+                entry.cancel_origin = CancelOrigin.SHUTDOWN
+                ctx._set_cancel_origin(CancelOrigin.SHUTDOWN)  # pyright: ignore[reportPrivateUsage]  # Why: the door completes the shutdown stamp for an entry the orchestration's pass could not see.
+            ctx.cancel_event.set()
+            task.cancel()
+        try:
+            execution = await task
+        except asyncio.CancelledError:
+            # Route by who was cancelled (the vanilla dispatch's own split):
+            # this helper's caller cancelling (a shutdown signal's loop
+            # teardown) re-raises — the loop dies with its job. The child
+            # alone being cancelled (an operator cancel's phase-2 escalation,
+            # or a force-cancel) is absorbed after the live origin's
+            # disposition: OPERATOR terminalises through the workflow engine,
+            # and SHUTDOWN releases the claim. A cancellation with NO origin
+            # outside a shutdown (the stamping pass never saw it and no phase
+            # is running) releases nothing here: the row stays running and
+            # locked until lease expiry, which is the reclaim backstop — this
+            # frame writes no interrupted-attempt release for it.
+            entry_origin = entry.cancel_origin
+            if entry_origin is CancelOrigin.NONE and deps.shutdown_phase is not ShutdownPhase.NONE:
+                # A registration that landed after the shutdown's stamping
+                # pass is torn down by the orchestration's own delivery with
+                # no origin recorded — and while the orchestration runs it is
+                # the only canceler that could be driving this task. Stamp the
+                # interruption so the routing below releases the attempt back
+                # to the fleet instead of treating it as an operator's. The
+                # row stays the final arbiter: an operator cancel already on it
+                # fences the release and keeps the operator's verdict.
+                entry_origin = CancelOrigin.SHUTDOWN
+                entry.cancel_origin = CancelOrigin.SHUTDOWN
+                ctx._set_cancel_origin(CancelOrigin.SHUTDOWN)  # pyright: ignore[reportPrivateUsage]  # Why: the door is the designated writer of its own context's origin stamp when it completes the orchestration's missed stamp (set alongside the registry entry's, per the field's contract).
+            if entry_origin is CancelOrigin.SHUTDOWN:
+                # The node row's disposition is the SHUTDOWN channel's: a
+                # claim-epoch-scoped interruption back to the fleet, never a
+                # terminal. OPERATOR takes the sibling arm below.
+                await _release_flow_shutdown_claim(
+                    backend=backend,
+                    deps=deps,
+                    job=job,
+                    worker_id=worker_id,
+                    ctx=ctx,
+                )
+            elif entry_origin is CancelOrigin.OPERATOR:
+                # Usually execute_flow_job has already written this verdict.
+                # The door repeats the fenced write because cancellation can
+                # land during the child's initial pool acquisition / row read,
+                # before that function's own CancelledError handler exists.
+                verdict = await _terminalize_flow_operator_claim(
+                    deps, worker_id, job, failure_event="flow-operator-cancel-terminal-failed"
+                )
+                if verdict is WorkflowCancelVerdict.NOT_WORKFLOW:
+                    # The seam refused the row as a workflow node (a vanilla row
+                    # carrying a user flow id): the generic terminal is the
+                    # writer that keeps the operator's cancel from being lost.
+                    await _terminalize_generic_claim(deps, backend, job, worker_id)
+            current = asyncio.current_task()
+            if (
+                (current is not None and current.cancelling() > 0)
+                or deps.producer_stop_event.is_set()
+                or deps.shutdown_phase is not ShutdownPhase.NONE
+            ):
+                raise
+            _consumer_log.info(
+                "flow-force-cancelled-slot-continues",
+                job_id=str(job.id),
+                actor=job.actor,
+            )
+            return "cancelled"
     finally:
-        await deps.active_jobs.deregister(job.id, entry)
-        # the flow attempt is over — succeeded, laddered, held (the wait is not
-        # occupancy), cancelled — the queue's capacity is back before this
-        # worker claims again.
-        if flow_slot is not None:
-            acquired_slot, slot_registry = flow_slot
-            await slot_registry.release_for_actor(acquired_slot)
+
+        async def _cleanup() -> None:
+            try:
+                if entry is not None:
+                    await deps.active_jobs.deregister(job.id, entry)
+            finally:
+                # The flow attempt is over — succeeded, laddered, held (the
+                # wait is not occupancy), cancelled — the queue's capacity is
+                # back before this worker claims again, even if deregistration
+                # itself fails.
+                await _release_slot()
+
+        # A second cancel (the loop's teardown racing shutdown forcing) must
+        # not interrupt this attempt's only registry/slot cleanup.
+        await shield_until_complete(_cleanup())
     consumed = _FLOW_OUTCOME_TO_CONSUMED.get(execution.outcome)
     if consumed is not None:
         record_consumed_message(job.actor, job.queue, outcome=consumed)
@@ -1668,6 +2007,7 @@ async def di_consumer_loop(
                                 _flow_gate.denied,
                                 parked_kind=_flow_gate.parked_kind,
                             ),
+                            workflow_cancel=True,
                         )
                     finally:
                         deps.active_jobs.resolve_claim(job.id, _claim)
@@ -1677,6 +2017,7 @@ async def di_consumer_loop(
                 try:
                     _flow_outcome = await _dispatch_flow_job(
                         deps=deps,
+                        backend=backend,
                         job=job,
                         worker_id=worker_id,
                         enqueuer=enqueuer,
@@ -1721,6 +2062,7 @@ async def di_consumer_loop(
                             event_prefix="dispatch-workflow-root-missing",
                             snooze_for=timedelta(seconds=10),
                             metadata_update={"released_reason": "workflow-root-missing"},
+                            workflow_cancel=True,
                         )
                     finally:
                         deps.active_jobs.resolve_claim(job.id, _claim)
@@ -1746,6 +2088,7 @@ async def di_consumer_loop(
                             event_prefix="dispatch-workflow-unresolvable",
                             snooze_for=timedelta(seconds=10),
                             metadata_update={"released_reason": "workflow-body-unresolvable"},
+                            workflow_cancel=True,
                         )
                     finally:
                         deps.active_jobs.resolve_claim(job.id, _claim)

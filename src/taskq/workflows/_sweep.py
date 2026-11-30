@@ -88,6 +88,7 @@ __all__ = [
     "prune_wf_step_ledger_rootless",
     "reap_nodeless_roots",
     "reap_phantom_ledger",
+    "reclaim_cancelled_claims",
     "sweep_hold_stamps",
     "sweep_join_rederive",
     "sweep_progress_ring_prune",
@@ -670,6 +671,107 @@ async def reap_phantom_ledger(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
     return len(rows)
 
 
+async def reclaim_cancelled_claims(
+    pool: asyncpg.Pool,
+    wsql: WorkflowSql,
+    *,
+    cancellation_grace: timedelta,
+    cleanup_grace: timedelta,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
+) -> int:
+    """The operator-cancelled claims' crash recovery: a held workflow node
+    whose cancel request outlived the whole grace ladder terminalises
+    THROUGH THE ENGINE (the fenced ``cancelled`` finalize that settles the
+    jobs row, the step ledger, the reservation and the lease together — the
+    same door the worker's cancel ladder and shutdown orchestration use),
+    never through a generic job-row write.
+
+    This arm is the owning half of a two-part contract: the generic reclaim
+    sweep (``taskq/backend/_sweeps.py``) excludes workflow node rows from its
+    cancel leg precisely because a workflow node's terminal is not a plain
+    job write. Both deadlines that leg covers are covered here — a lapsed
+    lease, and a silent holder past its per-job heartbeat while the lease
+    still holds — so no cancelled workflow claim falls between the two
+    owners.
+
+    Bounded: one pass reads at most *batch_size* candidates and the leader's
+    drain loop pulls the remainder (each settled node leaves the predicate).
+    A candidate that a peer settles first, or whose claim moved on, answers
+    ``fenced``/``not_workflow`` from the door; the row's own state is the
+    record and nothing else is written. Returns the count this pass settled.
+
+    *acquire_timeout* bounds every pool checkout — the candidate read and the
+    door's own settlement writes. ``None`` resolves to
+    :data:`taskq.constants.DEFAULT_DISPATCHER_COMMAND_TIMEOUT` rather than an
+    unbounded wait: an exhausted pool must not park the leader's sole
+    recovery owner of a cancelled workflow claim forever.
+    """
+    # The door pulls the workflow execution graph (the runner, the engine);
+    # the sweep module stays free of it until this arm actually runs.
+    from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT
+    from taskq.workflows._worker_execution import terminalize_operator_cancelled_claim
+    from taskq.workflows.engine import ConcurrentLedgerFenceError
+
+    bound = DEFAULT_DISPATCHER_COMMAND_TIMEOUT if acquire_timeout is None else acquire_timeout
+    async with pool.acquire(timeout=bound) as conn:
+        claims = await conn.fetch(
+            wsql.cancelled_claim_candidates,
+            cancellation_grace,
+            cleanup_grace,
+            batch_size,
+        )
+    settled = 0
+    for claim in claims:
+        job_id = JobId(claim["id"])
+        try:
+            verdict = await terminalize_operator_cancelled_claim(
+                pool,
+                schema=wsql.schema,
+                worker_id=JobId(claim["locked_by_worker"]),
+                job_id=job_id,
+                attempt=claim["attempt"],
+                claim_epoch=claim["claim_epoch"],
+                acquire_timeout=bound,
+            )
+        except ConcurrentLedgerFenceError:
+            # A peer fence landed inside this door's read-to-terminal window:
+            # the candidate's transaction rolled back so its jobs terminal
+            # never commits without the matching ledger terminal, and the
+            # next pass adopts the fenced row and settles it. Per candidate,
+            # not per batch: the other candidates in this batch are unrelated
+            # and must keep settling, and an uncaught rollback here would
+            # surface as an unexpected loop error that skips the rest of the
+            # tick's sweep arms.
+            logger.info(
+                "wf.cancelled-claim-fence-race",
+                kind="wf_cancelled_claim_fence_race",
+                node=str(job_id),
+                note="a concurrent fence took the ledger claim; the transaction "
+                "rolled back and the next recovery pass will adopt the row",
+            )
+            continue
+        if verdict != "applied":
+            # Another writer owns the row now (a peer's ladder, a shutdown
+            # release, an already-terminal row): the door wrote nothing and
+            # this arm must not add a verdict of its own.
+            logger.info(
+                "wf.cancelled-claim-fenced",
+                kind="wf_cancelled_claim_fenced",
+                node=str(job_id),
+                verdict=verdict,
+            )
+            continue
+        settled += 1
+    if settled:
+        logger.warning(
+            "wf.cancelled-claims-settled",
+            kind="wf_cancelled_claims_settled",
+            count=settled,
+        )
+    return settled
+
+
 async def sweep_hold_stamps(
     pool: asyncpg.Pool,
     wsql: WorkflowSql,
@@ -1139,10 +1241,11 @@ async def sweep_loop_budget(
     row; the clock comparison is PG's own.
 
     The pass is SET-BASED (the sweep_join_rederive fire arm's shape): the
-    driving statement selects the batch under lock WITH its wall columns
-    and the flow root's workflow name (one round trip), the exhaust runs
-    once over the batch's parallel arrays (the claim identity's fence
-    bound per row), the outbox rows are one ``executemany`` — three
+    driving statement selects the batch WITH its wall columns and the flow
+    root's workflow name (one round trip), without taking a node lock ahead
+    of the cancel's root lock. The exhaust locks each root and runs once over
+    the batch's parallel arrays (the claim identity's fence bound per row),
+    the outbox rows are one ``executemany`` — three
     statements per pass, never four per loop row.
 
     Returns the number of loops exhausted."""
@@ -1210,12 +1313,11 @@ async def sweep_loop_budget(
             # would rewrite a sibling ctx.substep claim's row).
             step_keys.append(loop_row["step_key"])
             map_indexes.append(loop_row["map_index"])
-            # the identity was read under THIS arm's own row lock (FOR UPDATE —
-        # stable to statement end), so the exhaust lands exactly on the row the
-        # lock admitted — a stale identity is unrepresentable here by
-        # construction; the fence's refusal shape (a zombie driver) is the
-        # DRIVER's finding, and the legs make the statement ONE vocabulary. The
-        # refusals fall out of the RETURNING.
+            # The candidate read takes no node lock: the batch statement locks
+            # each run root before its node writes, then these worker/attempt/epoch
+            # legs fence the exact claim. A candidate that moved on loses the CAS;
+            # a racing operator cancel serializes on the root rather than forming
+            # a root-vs-node deadlock. Refusals fall out of the RETURNING.
         winners = await conn.fetch(
             render_loop_sql(LOOP_EXHAUST_BATCH_SQL, wsql.schema),
             ids,
@@ -1281,7 +1383,9 @@ async def sweep_loop_budget(
         if exhausted:
             from taskq.workflows._emit import emit_capacity_event
 
-            for terminal_flow in sorted({JobId(row["flow_id"]) for row in winners}):
+            for terminal_flow in sorted(
+                {JobId(row["flow_id"]) for row in winners if row["flow_id"] is not None}
+            ):
                 # The sweep serves every flow and holds no declaration: a
                 # missing capacity record is an UNBOUNDED run (no feature
                 # tax, nothing to notify), not corruption.

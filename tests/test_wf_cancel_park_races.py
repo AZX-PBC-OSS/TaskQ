@@ -7,12 +7,17 @@ job-wide or flow-wide match). Real PostgreSQL; the real cancel path."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import enum
 import json as _json
+from datetime import timedelta
 from typing import Any
 
 import asyncpg
 import pytest
 
+from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
 from taskq.workflows._sql import WorkflowSql
 
@@ -126,8 +131,9 @@ async def test_cancel_before_park_and_after_park_never_reenters_and_spares_sibli
 
     # CANCEL BEFORE the park's own resolution: the operator's flip marks
     # the cooperative phase (the root's own terminal follows its
-    # cooperative unwind) and TERMINALIZES the parked row.
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+    # cooperative unwind) and TERMINALIZES the parked row. ``{}`` is the
+    # empty operator record (this file drives the row mechanics).
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
     root = await wf_conn.fetchrow(
         f"SELECT status::text AS status, metadata->>'cancel_phase' AS phase "
         f'FROM "{wf_schema}".jobs WHERE id = $1',
@@ -255,7 +261,7 @@ async def test_park_and_cancel_race_resolves_by_row_state(
     # The cancel lands on the parked row: the exact awaited claim fences.
     from taskq.workflows.api._sql_runner import CANCEL_NODES_SQL_TEMPLATE
 
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
     source_row = await wf_conn.fetchrow(
         f'SELECT status::text AS status, attempt::int AS attempt FROM "{wf_schema}".jobs WHERE id = $1',
         source,
@@ -382,7 +388,7 @@ async def test_operator_cancel_of_nonrunning_targets_is_claim_exact(
     )
     before_stamps = {str(r["id"]): str(r["updated_at"]) for r in before}
 
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
 
     row = await wf_conn.fetchrow(
         f"""SELECT status::text AS status, error_class, metadata FROM "{wf_schema}".jobs
@@ -507,7 +513,7 @@ async def test_operator_cancel_after_refunded_deferrals_fences_the_current_claim
         # THE CANCEL: the exact current claim fences (no attempt-equality
         # narrowing), with the truthful from_state ('scheduled' — the
         # deferred row) and the non-narrowing claim_attempt=1 detail.
-        await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+        await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
         fenced = await wf_conn.fetchval(
             f'SELECT status::text FROM "{wf_schema}".wf_step_ledger WHERE id = $1',
             claim.ledger_id,
@@ -553,7 +559,7 @@ async def test_deadline_repend_failed_history_is_never_fenced(
         failed_id,
     )
     assert before is not None
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
     after = await wf_conn.fetchrow(
         f"""SELECT status::text AS status, error_class, updated_at
             FROM "{wf_schema}".wf_step_ledger WHERE id = $1""",
@@ -903,7 +909,7 @@ async def test_duplicate_attempt_estate_fences_exactly_one_row_and_writes_one_ev
     events_before = await wf_conn.fetchval(
         f'SELECT count(*) FROM "{wf_schema}".job_events WHERE job_id = $1', job
     )
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow)
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), flow, "{}")
 
     cancelled = await wf_conn.fetchval(
         f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1', job
@@ -978,3 +984,328 @@ async def test_duplicate_attempt_estate_fences_exactly_one_row_and_writes_one_ev
     assert awaited_by_attempt[1] == "awaited", (
         f"exactly ONE awaited row fences for the parked winner: {awaited_by_attempt}"
     )
+
+
+# ── the #718 interaction: cancellation of a backpressured chain_source ────
+
+
+async def _parked_source_flow(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    suffix: str,
+    children: tuple[int, ...],
+) -> JobId:
+    """A bounded chain_source driven into the real EmitBackpressure park:
+    the second page cannot fit under ``max_in_flight=1`` so the runner parks
+    the source before any write."""
+    from taskq.workflows import (
+        Chain,
+        FlowRunner,
+        Promise,
+        Step,
+        WorkflowApp,
+        build,
+        chain_source,
+        chain_start,
+    )
+
+    class _Outcome(enum.Enum):
+        OK = "ok"
+
+    async def screen(ctx: Any, item: object) -> _Outcome:
+        return _Outcome.OK  # never reached before the cancel
+
+    chain = Chain(
+        name=f"park-cancel-{suffix}",
+        start="screen",
+        steps={"screen": Step(body=screen, outcomes=_Outcome)},
+    )
+
+    async def source(ctx: Any) -> None:
+        await ctx.emit_batch(
+            [chain_start(chain, {"record_id": children[0]}, map_index=children[0], trace_id="r0")],
+            cursor={"page": 0},
+        )
+        await ctx.emit_batch(
+            [chain_start(chain, {"record_id": children[1]}, map_index=children[1], trace_id="r1")],
+            cursor={"page": 1},
+        )
+
+    app = WorkflowApp()
+
+    @app.workflow(f"park_cancel_{suffix}", max_in_flight=1)
+    def flow() -> Promise[object]:
+        return build(chain_source(chain, source, key="source"))
+
+    runner = FlowRunner(app.get(f"park_cancel_{suffix}"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.tick(flow_id) is True, "the source body never ran"
+    return flow_id
+
+
+async def test_a_parked_chain_source_is_cancelled_with_no_reservation_or_lease(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """#718 interaction: a chain_source parked on ``EmitBackpressure`` is
+    terminalised ``cancelled`` immediately by ``cancel_workflow_run`` — the
+    reservation key, the lease and the remaining in-flight children all
+    settle in the same cancel, leaving nothing stale behind."""
+    from taskq.workflows._emit import observe_emit_capacity
+    from taskq.workflows.api._runner_exit import cancel_workflow_run
+
+    flow_id = await _parked_source_flow(wf_pool, wf_schema, new_uuid_str()[:8], children=(10, 11))
+    parked = await wf_conn.fetchrow(
+        f"SELECT status::text AS status, attempt::int AS attempt, metadata, "
+        "locked_by_worker, lock_expires_at "
+        f"FROM \"{wf_schema}\".jobs WHERE (metadata->>'flow_id')::uuid = $1 "
+        "AND step_key = 'source'",
+        flow_id,
+    )
+    assert parked is not None
+    meta = (
+        _json.loads(parked["metadata"])
+        if isinstance(parked["metadata"], str)
+        else parked["metadata"]
+    )
+    assert parked["status"] == "scheduled", dict(parked)
+    assert meta.get("blocking_reason") == "backpressure", meta
+    before = await observe_emit_capacity(_Conn(wf_pool), wf_sql, flow_id=flow_id)
+    assert before.live_rows >= 1, before
+
+    await cancel_workflow_run(
+        wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+    )
+
+    source = await wf_conn.fetchrow(
+        f"SELECT status::text AS status, metadata, locked_by_worker, lock_expires_at "
+        f"FROM \"{wf_schema}\".jobs WHERE (metadata->>'flow_id')::uuid = $1 "
+        "AND step_key = 'source'",
+        flow_id,
+    )
+    assert source is not None
+    source_meta = (
+        _json.loads(source["metadata"])
+        if isinstance(source["metadata"], str)
+        else source["metadata"]
+    )
+    assert source["status"] == "cancelled", dict(source)
+    assert source["locked_by_worker"] is None and source["lock_expires_at"] is None, dict(source)
+    assert "wf_emit_reservation" not in source_meta, source_meta
+    after = await observe_emit_capacity(_Conn(wf_pool), wf_sql, flow_id=flow_id)
+    assert after.live_rows == 0 and after.reservations == 0, after
+    assert not after.waiter_present, after
+    ledger = await wf_conn.fetch(
+        f'SELECT status::text AS status FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key = 'source'",
+        flow_id,
+    )
+    assert [row["status"] for row in ledger] == ["fenced"], ledger
+
+
+@pytest.mark.load_sensitive  # Why: asserts a wall-clock <= 1.0s observation bound; CI runs the load_sensitive lane serially.
+async def test_a_running_chain_source_observes_an_operator_cancel_within_the_bound(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+    module_pg_schema: Any,
+) -> None:
+    """#718 interaction, the running half: a chain_source retrying a
+    backpressured page observes ``cancellation_requested`` +
+    ``CancelOrigin.OPERATOR`` through the real NOTIFY wake and cancel-poll
+    chain within the documented bound, and the node terminalises ``cancelled``
+    with no held lease or stale reservation."""
+    from contextlib import AsyncExitStack
+
+    from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL, dispatch_batch
+    from taskq.backend._records import _job_row_from_record
+    from taskq.backend.clock import SystemClock
+    from taskq.backend.postgres import PostgresBackend
+    from taskq.client._enqueuer import SubJobEnqueuer
+    from taskq.context import CancelOrigin
+    from taskq.testing.settings import make_integration_settings
+    from taskq.worker.cancel import make_cancel_controller
+    from taskq.worker.deps import open_worker_deps
+    from taskq.worker.notify import notify_listener_loop
+    from taskq.worker.run import _dispatch_flow_job
+    from taskq.workflows import (
+        Chain,
+        FlowRunner,
+        Promise,
+        Step,
+        StepContext,
+        WorkflowApp,
+        build,
+        chain_source,
+        chain_start,
+    )
+    from taskq.workflows import _worker_execution as seam
+    from taskq.workflows._emit import EmitBackpressure, EmitFencedError, observe_emit_capacity
+    from taskq.workflows.api._runner_exit import cancel_workflow_run
+
+    class _Outcome(enum.Enum):
+        OK = "ok"
+
+    suffix = new_uuid_str()[:8]
+    body_started = asyncio.Event()
+    observed = asyncio.Event()
+    seen: list[tuple[CancelOrigin, str | None, str | None]] = []
+
+    async def screen(ctx: Any, item: object) -> _Outcome:
+        return _Outcome.OK  # the gated child never runs; it only holds capacity
+
+    chain = Chain(
+        name=f"running-cancel-{suffix}",
+        start="screen",
+        steps={"screen": Step(body=screen, outcomes=_Outcome)},
+    )
+
+    async def source(ctx: StepContext) -> None:
+        await ctx.emit_batch(
+            [chain_start(chain, {"record_id": 0}, map_index=0, trace_id="r0")],
+            cursor={"page": 0},
+        )
+        body_started.set()
+        # The mid-body/retrying-emits shape: the page never fits while the
+        # emitted child is outstanding, so the body retries it and watches the
+        # attempt's live cancellation between attempts — the documented
+        # "shutdown: checkpoint and raise" pattern.
+        while True:
+            if ctx.cancellation_requested:
+                seen.append((ctx.cancel_origin, ctx.cancel_reason, ctx.cancel_principal))
+                observed.set()
+                raise asyncio.CancelledError
+            try:
+                await ctx.emit_batch(
+                    [chain_start(chain, {"record_id": 1}, map_index=1, trace_id="r1")],
+                    cursor={"page": 1},
+                )
+            except EmitBackpressure:
+                await asyncio.sleep(0.02)
+            except EmitFencedError:
+                # The operator's request fences the claim: the next loop turn
+                # reads the cancellation it carries.
+                await asyncio.sleep(0.02)
+
+    app = WorkflowApp()
+
+    @app.workflow(f"running_cancel_{suffix}", max_in_flight=1)
+    def flow() -> Promise[object]:
+        return build(chain_source(chain, source, key="source"))
+
+    settings = make_integration_settings(module_pg_schema.pg_dsn, SCHEMA_NAME=wf_schema)
+    stack = AsyncExitStack()
+    deps = await stack.enter_async_context(open_worker_deps(settings))
+    shutdown_event = asyncio.Event()
+    listener: asyncio.Task[None] | None = None
+    dispatch: asyncio.Task[str] | None = None
+    try:
+        deps.workflow_execution_capable = True
+        worker_uuid = new_uuid()
+        backend = PostgresBackend(deps, SystemClock(), timedelta(0), timedelta(0))
+        for config in seam.project_workflow_actor_configs():
+            await wf_conn.execute(
+                f'INSERT INTO "{wf_schema}".actor_config (actor, queue) VALUES ($1, $2) '
+                "ON CONFLICT (actor) DO NOTHING",
+                config.actor,
+                config.queue,
+            )
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".workers (id, hostname, pid, queues, metadata) '
+            "VALUES ($1, 'park-cancel', 1, '{default}', '{\"workflow_execution\": true}'::jsonb)",
+            worker_uuid,
+        )
+        compiled = app.get(f"running_cancel_{suffix}")
+        flow_id = (await FlowRunner(compiled, wf_pool, wf_schema).create_flow()).flow_id
+        dispatched = await dispatch_batch(
+            wf_conn,
+            sql=DISPATCH_STRICT_FIFO_SQL.format(schema=wf_schema),
+            queues=["default"],
+            limit_n=5,
+            worker_id=worker_uuid,
+            lock_lease=timedelta(seconds=30),
+        )
+        claimed = [
+            row
+            for row in dispatched
+            if (
+                _json.loads(row["metadata"])
+                if isinstance(row["metadata"], str)
+                else row["metadata"]
+            ).get("flow_id")
+            == str(flow_id)
+        ]
+        assert len(claimed) == 1, f"the source was not claimed exactly once: {dispatched}"
+
+        listener = asyncio.create_task(
+            notify_listener_loop(deps, backend, shutdown_event, worker_uuid)
+        )
+        dispatch = asyncio.create_task(
+            _dispatch_flow_job(
+                deps=deps,
+                backend=backend,
+                job=_job_row_from_record(claimed[0]),
+                worker_id=worker_uuid,
+                enqueuer=SubJobEnqueuer(
+                    loop_scope_resolved=None, worker_pool=None, backend=backend
+                ),
+                flow_seam=seam,
+            )
+        )
+        await asyncio.wait_for(body_started.wait(), 20.0)
+
+        async with backend.subscribe_cancel_wake() as wake:
+            loop = asyncio.get_running_loop()
+            started_at = loop.time()
+            await cancel_workflow_run(
+                wf_pool,
+                schema=wf_schema,
+                flow_id=flow_id,
+                reason="operator stop",
+                principal="ops",
+            )
+            # The production wake chain: the post-commit NOTIFY sets the
+            # worker's cancel wake, the heartbeat's next poll observes the row
+            # and stamps the live carrier — then the body's own next retry
+            # reads it.
+            await asyncio.wait_for(wake.wait(), 1.0)
+            controller = make_cancel_controller(deps, worker_uuid, backend)
+            async with deps.worker_pool.acquire(timeout=5.0) as tick_conn, tick_conn.transaction():
+                await controller.run_in_tx(tick_conn)
+            await controller.run_post_tx()
+            await asyncio.wait_for(observed.wait(), 1.0)
+            latency = loop.time() - started_at
+
+        assert latency <= 1.0, f"observation took {latency:.3f}s"
+        assert seen == [(CancelOrigin.OPERATOR, "operator stop", "ops")], seen
+        assert await asyncio.wait_for(dispatch, 20.0) == "cancelled"
+
+        node = await wf_conn.fetchrow(
+            f"SELECT status::text AS status, metadata, locked_by_worker, lock_expires_at "
+            f"FROM \"{wf_schema}\".jobs WHERE (metadata->>'flow_id')::uuid = $1 "
+            "AND step_key = 'source'",
+            flow_id,
+        )
+        assert node is not None
+        node_meta = (
+            _json.loads(node["metadata"]) if isinstance(node["metadata"], str) else node["metadata"]
+        )
+        assert node["status"] == "cancelled", dict(node)
+        assert node["locked_by_worker"] is None and node["lock_expires_at"] is None, dict(node)
+        assert "wf_emit_reservation" not in node_meta, node_meta
+        final = await observe_emit_capacity(_Conn(wf_pool), wf_sql, flow_id=flow_id)
+        assert final.live_rows == 0 and final.reservations == 0, final
+        assert deps.active_jobs.count() == 0, "the cancelled attempt's registry entry leaked"
+    finally:
+        if dispatch is not None and not dispatch.done():
+            dispatch.cancel()
+        if listener is not None:
+            listener.cancel()
+        shutdown_event.set()
+        if listener is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await listener
+        await stack.aclose()

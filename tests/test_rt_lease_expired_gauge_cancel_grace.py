@@ -6,9 +6,10 @@ cancelling row (`cancel_phase >= 1`) a grace window before it reclaims
 an expired lease -- cancel grace + cleanup grace + 60 seconds
 (`_sweeps.py`'s lease_arm predicate), so an actor finishing its
 cooperative cancel does not get its in-flight work double-run. The
-gauge's predicate now carves those rows out
-(`status='running' AND lock_expires_at < now AND cancel_phase = 0`),
-so `TaskQRunningLeaseExpired` pages only on genuinely stuck rows: a
+gauge's predicate now carves those rows out on either carrier
+(`status='running' AND lock_expires_at < now AND cancel_phase = 0`, plus the
+workflow-node-scoped `NOT metadata ? 'cancel_phase'` leg for the pre-column
+shape), so `TaskQRunningLeaseExpired` pages only on genuinely stuck rows: a
 cancel that never completes pages elsewhere: TaskQAbandonedJobs when
 its worker is alive to escalate through the phases, TaskQHeartbeatMisses
 when it died mid-cancel, and the reclaim sweep honors the row to
@@ -33,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -62,19 +64,25 @@ async def _seed_running_job(
     locked_by_worker: UUID | None,
     lock_expires_at: datetime | None,
     cancel_phase: int = 0,
+    metadata: dict[str, object] | None = None,
+    step_key: str | None = None,
+    fairness_key: str | None = None,
 ) -> UUID:
     job_id = new_uuid()
     await conn.execute(
         f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '  # noqa: S608  # Why: schema is the module fixture's validated identifier; no user input.
         "retry_kind, status, priority, scheduled_at, locked_by_worker, "
-        "lock_expires_at, cancel_phase) "
+        "lock_expires_at, cancel_phase, metadata, step_key, fairness_key) "
         "VALUES ($1, 'test_actor', 'default', '{}'::jsonb, 1, 'non_retryable', "
-        "'running', 0, $2, $3, $4, $5)",
+        "'running', 0, $2, $3, $4, $5, $6::jsonb, $7, $8)",
         job_id,
         datetime.now(UTC),
         locked_by_worker,
         lock_expires_at,
         cancel_phase,
+        json.dumps(metadata or {}),
+        step_key,
+        fairness_key,
     )
     return job_id
 
@@ -222,6 +230,57 @@ async def test_gauge_excludes_a_lone_cancelling_row(
         "reclaim grace window read as an expired lease - the gauge's "
         "cancel_phase carve-out is gone and TaskQRunningLeaseExpired fires "
         "on the cancellation protocol working as designed"
+    )
+
+
+async def test_gauge_excludes_only_legacy_cancelled_workflow_nodes(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The metadata-only rolling-deploy carrier is not a zombie, scoped to nodes.
+
+    A vanilla row may carry identical free-form metadata; it must stay in the
+    generic gauge beside a genuinely stuck row, or the fence would hide real
+    stuck work behind a coincidental key.
+    """
+    schema = module_pg_schema.schema_name
+    now = datetime.now(UTC)
+    worker = new_uuid()
+    flow_id = str(new_uuid())
+    legacy_cancel = {
+        "flow_id": flow_id,
+        "cancel_phase": "cooperative",
+    }
+    await _seed_running_job(
+        clean_pg_conn,
+        schema,
+        locked_by_worker=worker,
+        lock_expires_at=now - timedelta(seconds=5),
+        metadata=legacy_cancel,
+        step_key="run",
+        fairness_key=flow_id,
+    )
+    await _seed_running_job(
+        clean_pg_conn,
+        schema,
+        locked_by_worker=worker,
+        lock_expires_at=now - timedelta(seconds=5),
+        metadata=legacy_cancel,
+        fairness_key=flow_id,
+    )
+    await _seed_running_job(
+        clean_pg_conn,
+        schema,
+        locked_by_worker=worker,
+        lock_expires_at=now - timedelta(seconds=60),
+    )
+
+    expired_lease = await _drive_one_sample(_pg_ctx(clean_pg_conn, schema=schema))
+
+    assert expired_lease == 2, (
+        "a metadata-cancelled workflow node belongs to the workflow recovery "
+        "ladder, not the zombie gauge; the vanilla metadata collision and the "
+        f"genuinely stuck row must still count (observed {expired_lease!r}, expected 2)"
     )
 
 

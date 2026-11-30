@@ -971,8 +971,17 @@ async def test_zombie_advance_and_exhaust_are_refused_reclaim_advances_once(
         None,
     )
     assert exhausted is not None and exhausted["loop_exhausted"] == 1
-    status = await wf_conn.fetchval(f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', loop_id)
-    assert status == "failed"
+    terminal = await wf_conn.fetchrow(
+        f'SELECT status, locked_by_worker, lock_expires_at FROM "{wf_schema}".jobs WHERE id = $1',
+        loop_id,
+    )
+    assert terminal is not None and terminal["status"] == "failed"
+    # The exhaust is a terminal write like any other: a finished row holds no
+    # lock (a lease left on a terminal row is a claim nothing can honour or
+    # release).
+    assert (terminal["locked_by_worker"], terminal["lock_expires_at"]) == (None, None), dict(
+        terminal
+    )
 
 
 async def test_wrong_shape_body_is_named_loop_body_shape_error_never_fabricated(

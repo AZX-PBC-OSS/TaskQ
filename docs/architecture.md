@@ -450,7 +450,10 @@ Coverage note: the feed carries both reclaim writers.  The leader's sweep
 rows name the deadline that fired (`lock_expired` / `heartbeat_timeout`);
 `isolate_self` (worker heartbeat loss) performs the same `running →
 pending` / `running → crashed` transitions -- and, like the sweep, its own
-`running → cancelled` when a cancel was in flight -- and writes the same
+`running → cancelled` when a cancel was in flight (VANILLA rows: cancel-flagged
+workflow nodes are excluded from both, and settle through the leader's
+`wf_cancelled_claims` arm — see [Crash-reclaim interaction](#crash-reclaim-interaction))
+-- and writes the same
 `reason='lock_expired'` event with `cause='isolate_self'` (see the isolate
 asymmetries under
 [Crash-reclaim interaction](#crash-reclaim-interaction)).  The attempt row
@@ -902,8 +905,9 @@ tick:
 
 **Phase 1: Cooperative**
 
-The heartbeat reads `cancel_requested_at IS NOT NULL AND status='running'` rows for
-this worker via `POLL_CANCEL_FLAGS_SQL`. On first observation of `db_phase >= 1`:
+The heartbeat reads this worker's `status='running'` rows carrying either
+`cancel_requested_at` or a genuine workflow node's legacy `metadata.cancel_phase`
+mark via `POLL_CANCEL_FLAGS_SQL`. On first observation of `db_phase >= 1`:
 - Sets `active.ctx.cancel_event.set()` (signals the actor).
 - Records `cancel_observed_at = loop.time()` (monotonic, not wall clock).
 - Sets local `cancel_phase = COOPERATIVE`. No PG write in this phase.
@@ -950,6 +954,44 @@ The consumer skips `mark_cancelled` when `cancel_phase >= ABANDON_PENDING` (phas
 both the consumer and the heartbeat attempt a terminal write.
 
 ### Crash-reclaim interaction
+
+**Workflow nodes are not Sweep 1's to reclaim when a cancel is in flight.**
+Sweep 1's cancel leg and `isolate_self` both exclude the cancel-flagged
+workflow node rows (`WORKFLOW_NODE_ROW_SQL`: a `metadata.flow_id` with a
+non-null, non-`__flow__` `step_key`) — a node's terminal is the workflow
+engine's to write (the `wf_step_ledger` terminal, the reservation release, the
+dependent/completion wake-ups), never a generic `jobs`-row write. The owning
+recovery is the leader's `wf_cancelled_claims` arm
+(`taskq.workflows._sweep.reclaim_cancelled_claims`): it is leader-gated and
+gated on the backend implementing the workflow sweep surface
+(`workflow_sweeps_capable`, a class-level constant on `PostgresBackend`), runs
+every `sweep_interval` as a
+drain (`event_writer_batch_size` candidates per pass), and only picks a node up
+once its cancel request has outlived the whole ladder — a lapsed lease, or a
+silent holder past its per-job heartbeat, **plus**
+`cancel_grace + cleanup_grace + 60 s` — before settling it through the same
+fenced operator-cancel door the cancel ladder and the shutdown use. Both the
+lease and the heartbeat deadlines Sweep 1 covers are covered by that arm, so no
+cancelled workflow claim falls between the two owners. `isolate_self`'s
+immediate cancel branch applies to vanilla rows only, on the same exclusion.
+
+**The same partition governs the generic CANCEL verbs.** `cancel_where` (bulk)
+and `write_cancel_request` (single job) both refuse to touch these rows:
+`WORKFLOW_CANCEL_EXCLUDED_ROW_SQL` excludes the `__flow__` root and every graph
+node that is not an independent `wf_after_terminal_effect` leaf, so a bulk
+drain does not match a node (its keyset `matching` CTE and its EPQ-safe
+target both carry the predicate) and a single-job cancel raises
+`WorkflowCancellationRequiredError` naming the run. That decision is made
+inside the existing `prev ... FOR UPDATE` statement, so there is no
+check/write window. `wf_after_terminal_effect` leaves stay generically
+cancellable, and so does a vanilla job carrying a coincidental
+`metadata.flow_id` (NULL `step_key`) — the two shapes
+`WORKFLOW_NODE_ROW_SQL` distinguishes. The
+reason is the same one this section opens with: terminalising a graph node
+around its `wf_step_ledger` claim strands its dependents, and stamping
+`cancel_phase` on a node or root that no workflow cancel controller watches
+leaves a request nothing acts on. Runs are cancelled as runs
+(`cancel_workflow_run`, `taskq flows cancel`, `POST /api/runs/<id>/cancel`).
 
 The phases above only ever advance on the lock-holding worker. If that worker
 dies mid-protocol, Sweep 1 (`reclaim_expired_locks`) eventually reclaims the job
@@ -1119,6 +1161,15 @@ keeps winning.
    `sweep_expired_results`, `cleanup_stale_workers`,
    `sweep_expired_events`, `sweep_idle_keyed_rows`, and
    `complete_stale_batches` (see [Batch Subsystem](#batch-subsystem)). The
+   workflow recovery arms ride the same leader-only loop, gated on the backend
+   implementing the workflow sweep surface (`workflow_sweeps_capable`, a
+   class-level constant on `PostgresBackend` — not on the worker having
+   compiled a workflow app): the cancelled-claim arm
+   `wf_cancelled_claims` (Sweep 1's owner for cancel-flagged workflow nodes —
+   see [Crash-reclaim interaction](#crash-reclaim-interaction)), the phantom
+   ledger reaper, the hold-stamp reconcile, the loop-budget sweep and the
+   nodeless-root reap.
+   The
    keyed machinery also has a second, deliberately **not** leader-gated half
    on this same loop: every worker evicts its own registry's idle keyed
    reservations and rate limits and drains the pending reservation-reclaim
@@ -1849,7 +1900,7 @@ values and their transitions are in [State Machine](#state-machine).
 | `tags` | `text[] NOT NULL DEFAULT '{}'` | Free-form labels for filtering and `cancel_where`; GIN-indexed. |
 | `snooze_count` | `int NOT NULL DEFAULT 0` (migration `01.00.08`) | "Coalesced count of non-consuming deferrals (Snooze, RetryAfter(consume_budget=False)) since enqueue." |
 | `rate_limit_blocked_count` | `int NOT NULL DEFAULT 0` (migration `01.00.08`) | "Coalesced count of admission denials (reservation/rate-limit) since enqueue." |
-| `interrupt_count` | `int NOT NULL DEFAULT 0` (migration `01.00.12_02`) | "Times a running attempt of this job was released back to the queue by a worker shutdown, with the claim's attempt increment refunded." |
+| `interrupt_count` | `int NOT NULL DEFAULT 0` (migration `01.00.12_02`) | "Times a running attempt of this job was released back to the queue by a worker shutdown." The released claim's attempt increment is **spent, not refunded** — the attempt started executing, so it stands; see the `running → pending/scheduled` row above and `guides/retries.md`. |
 | `assignment_routed` | `boolean NOT NULL DEFAULT false` (migration `01.00.12_05`) | Workgroup assignment-routing marker. |
 | `parent_id` | `uuid` (migration `01.00.23_01`) | The fan-out ledger: the enqueuing parent's job id, stamped by every child enqueue made under a parent's context (the sibling of tag inheritance, set at worker entry). **Plain column, deliberately no foreign key**: an FK would key-share-lock the parent row per child insert and block a retention purge of a parent while children pend; a dangling `parent_id` (parent purged, children pending) is a defined, harmless state — the pending-children count never joins to the parent row. Served by the partial index `jobs_parent_pending_idx` (`WHERE status IN ('pending','scheduled') AND parent_id IS NOT NULL`), the predicate the client's `backpressure()` count repeats verbatim. Mirrored into `jobs_archive`. |
 

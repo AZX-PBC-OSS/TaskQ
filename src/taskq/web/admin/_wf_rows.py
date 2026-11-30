@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from taskq._humantime import split_seconds
 from taskq._json import loads as _json_loads
+from taskq._text import truncate_with_dropped_count
 from taskq.backend._protocol import ConnLike
 
 if TYPE_CHECKING:
@@ -458,14 +459,13 @@ _TRACEBACK_DISPLAY_LIMIT: int = 2000
 def _truncate_error_text(text: str | None) -> str | None:
     """The node panel's error-field bound (the jobs page's own
     ``_truncate_traceback`` convention, re-derived here — the import law
-    keeps the module free of the jobs-page import)."""
+    keeps the module free of the jobs-page import). The count the marker
+    reports is the text it actually dropped: the shared leaf solves the cut
+    and the marker's own width together (:func:`taskq._text.
+    truncate_with_dropped_count`)."""
     if text is None:
         return None
-    if len(text) <= _TRACEBACK_DISPLAY_LIMIT:
-        return text
-    remaining = len(text) - _TRACEBACK_DISPLAY_LIMIT
-    suffix = f"... ({remaining} more characters)"
-    return text[: _TRACEBACK_DISPLAY_LIMIT - len(suffix)] + suffix
+    return truncate_with_dropped_count(text, _TRACEBACK_DISPLAY_LIMIT)
 
 
 def _run_view_from_rows(

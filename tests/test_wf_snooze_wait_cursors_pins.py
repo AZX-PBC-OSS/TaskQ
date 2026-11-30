@@ -466,6 +466,7 @@ async def test_fleet_dispatch_snooze_after_answered_wait_signal_replays_without_
             row,
             attempt=int(row["attempt"]),
             claim_epoch=int(row["claim_epoch"]),
+            cancel_state=None,
         )
 
     # Claim 1: fleet claims and parks on hold_epoch=1.

@@ -417,9 +417,11 @@ If the job has already been pruned to `jobs_archive`, the page loads from the ar
 
 The job detail page includes a **Cancel** button (for non-terminal jobs) and a **Retry** button (for jobs in any terminal state: `succeeded`, `failed`, `cancelled`, `crashed`, or `abandoned`). Both are CSRF-protected POST forms guarded by a browser `confirm()` dialog, so a double-click or stray Enter cannot fire the write. The forms render only when the deployment can serve them: with `admin_actions_enabled` `false` (the default) the page renders the disabled-actions banner and no forms; with no Backend on the bundle the backend-mediated forms are hidden the same way. On a disabled deployment a direct POST still answers the actionable `403` naming the setting.
 
+**A non-terminal workflow row renders no Cancel button.** Its cancel belongs to the run, not the node, so the button is replaced by a run-door panel naming the workflow run, its page link, and both doors that do own the cancel (`taskq flows cancel <run_id>` and `POST /api/runs/<run_id>/cancel`), with the workflow page link and `POST` path prefixed by the admin `base_path` when the router is mounted under one. A vanilla job whose `metadata` happens to carry a `flow_id` (with no `step_key`) still gets the ordinary form.
+
 ### `POST /admin/jobs/{job_id}/cancel`
 
-Cancels a non-terminal job by writing a cancel request via `backend.write_cancel_request`. The heartbeat loop will observe the cancel flag and drive the three-phase cancellation protocol. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is already in a terminal state, and `503` when no Backend is configured on `app.state.backend` — which is always the case under the standalone `taskq ui serve`. Redirects to the job detail page on success.
+Cancels a non-terminal job by writing a cancel request via `backend.write_cancel_request`. The heartbeat loop will observe the cancel flag and drive the three-phase cancellation protocol. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is already in a terminal state **or is a non-terminal workflow row** (the body names the run and the door that owns it — cancel the run), and `503` when no Backend is configured on `app.state.backend` — which is always the case under the standalone `taskq ui serve`. Redirects to the job detail page on success.
 
 ### `POST /admin/jobs/{job_id}/retry`
 

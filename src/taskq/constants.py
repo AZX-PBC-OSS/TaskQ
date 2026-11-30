@@ -23,6 +23,7 @@ __all__ = [
     "CANCEL_ORIGIN_PENDING",
     "CANCEL_ORIGIN_UNREQUESTED",
     "DEFAULT_CHUNK_SIZE",
+    "DEFAULT_DISPATCHER_COMMAND_TIMEOUT",
     "DEFAULT_EVENT_RETENTION_BATCH_SIZE",
     "DEFAULT_EVENT_RETENTION_PERIOD",
     "DEFAULT_EVENT_WRITER_BATCH_SIZE",
@@ -63,6 +64,9 @@ __all__ = [
     "TERMINAL_WRITE_BUDGET_SECS",
     "WAKE_CHANNEL_FMT",
     "WATCHDOG_METRICS_FLUSH_TIMEOUT_SECS",
+    "WF_CANCEL_METADATA_KEY",
+    "WF_CANCEL_PRINCIPAL_KEY",
+    "WF_CANCEL_REASON_KEY",
     "WF_EMIT_CAPACITY_CHANNEL_FMT",
     "WF_LOOP_ESCALATION_STEP_KEY",
     "WORKER_CHANNEL_FMT",
@@ -398,6 +402,19 @@ point eviction is vetoed until the drain empties it. The heal-stamp
 dicts sit at or below the tracked-entry count (they ride the
 registration lifecycle). Named here so the settings default and the
 registry fallback cannot drift apart.
+"""
+
+DEFAULT_DISPATCHER_COMMAND_TIMEOUT: Final[float] = 5.0
+"""Default per-query timeout for the dispatcher pool and leader connections.
+
+The effective value is ``WorkerSettings.dispatcher_command_timeout``; this
+constant is that setting's default and the finite fallback used by recovery
+paths constructed without a settings object (the cancelled-claim sweep and
+``FlowRunner``'s out-of-band settlement). ``asyncpg.Pool.acquire`` waits
+forever without one, so an exhausted pool would park the leader's sole
+recovery owner of a cancelled workflow claim with no timeout, metric, or
+warning. Named here so the setting's default and those fallbacks cannot
+drift apart.
 """
 
 DEFAULT_PRUNE_BATCH_SIZE: Final[int] = 10000
@@ -1062,6 +1079,30 @@ pages-a-human duty). Backend must not import workflows (the import
 law), so the fence substitutes this constant as a token; the two
 faces cannot drift.
 """
+
+WF_CANCEL_METADATA_KEY: Final[str] = "wf_cancel"
+"""The ``jobs.metadata`` key an operator's workflow-run cancel stamps onto
+the run's root and every node row it targets (``CANCEL_ROOT_SQL_TEMPLATE`` /
+``CANCEL_NODES_SQL_TEMPLATE`` in ``taskq.workflows.api._sql_runner``).
+
+Lives HERE — the cross-cutting constants home — because two layers that may
+not import each other read it: the workflow engine writes the record
+(``taskq.workflows.api._runner_exit``, which bounds and redacts the
+operator-supplied strings before they reach the jsonb bind) and the
+BACKEND's cancel poll (``taskq.backend._sql.POLL_CANCEL_FLAGS_SQL``) reads
+it so the holding worker can stamp the run's ``cancel_reason`` /
+``cancel_principal`` onto the live attempt. No schema migration carries it:
+the record rides ``metadata``, a free-form jsonb document.
+"""
+
+WF_CANCEL_REASON_KEY: Final[str] = "reason"
+"""The operator's reason inside :data:`WF_CANCEL_METADATA_KEY` (bounded and
+control-escaped by ``taskq.audit.bound_reason`` before it is stored)."""
+
+WF_CANCEL_PRINCIPAL_KEY: Final[str] = "principal"
+"""The operator's principal inside :data:`WF_CANCEL_METADATA_KEY` (resolved
+and redacted through ``taskq.audit.principal_subject`` before it is
+stored)."""
 
 QUEUE_CONCURRENCY_PREFIX: Final[str] = "taskq:global:queue:"
 """Reserved namespace for fleet-wide per-queue concurrency cap reservations.

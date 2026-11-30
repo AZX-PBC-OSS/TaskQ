@@ -212,7 +212,11 @@ async def test_long_cancel_drain_does_not_read_as_stale_heartbeat_loop() -> None
         assert entry is not None
         entry.cancel_phase = CancelPhase.COOPERATIVE
         entry.cancel_observed_at = asyncio.get_running_loop().time() - 1.0
-        poll_rows.append({"id": job_id, "cancel_phase": 1})
+        # the poll's row shape, including the operator metadata columns (NULL
+        # here: a vanilla job).
+        poll_rows.append(
+            {"id": job_id, "cancel_phase": 1, "cancel_reason": None, "cancel_principal": None}
+        )
 
     # The heartbeat loop's own registration, as heartbeat_loop issues it.
     liveness.tick("heartbeat", period=10.0)

@@ -130,6 +130,14 @@ def _fork_body_actor():
 
 # ── 1 + 2: the inheritance inventory and the live refusal ────────────
 
+#: The inheritance inventory walks ``/proc/self/fd``: a Linux-only kernel
+#: interface. Without it the child's fd table cannot be read, so the pin's
+#: precondition does not exist on platforms that export no /proc.
+_needs_proc_fds = pytest.mark.skipif(
+    not os.path.isdir("/proc/self/fd"),
+    reason="the inheritance inventory reads /proc/self/fd; this platform does not expose it",
+)
+
 
 def _socket_inodes() -> set[str]:
     """The inode ids of every socket fd THIS process holds."""
@@ -144,6 +152,7 @@ def _socket_inodes() -> set[str]:
     return inodes
 
 
+@_needs_proc_fds
 async def test_forked_child_inherits_the_pools_sockets_and_is_refused(pg_dsn: str) -> None:
     """One pin, two halves: the child's fd table carries the pool's sockets
     (the inventory, made real), and the child's use of the inherited

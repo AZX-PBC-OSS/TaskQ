@@ -1,7 +1,7 @@
 """The body's RUNTIME CONTEXT (the split of ``api/_runner`` — §7b's
 concerns-separate law): :class:`StepContext` is the annotation every
 workflow body declares — bodies read ``ctx.input`` and run side effects
-through ``ctx.step`` (the ledger's replay contract), report progress
+through ``ctx.substep`` (the ledger's replay contract), report progress
 through ``ctx.progress``, and stream pages through ``ctx.emit_batch``
 (step bodies only: a loop body carries no emit claim view — see
 :func:`build_step_context`).
@@ -9,8 +9,10 @@ through ``ctx.progress``, and stream pages through ``ctx.emit_batch``
 The wait/deliver face (``wait_signal``/``signal`` — the HITL machinery)
 lives in ``_ctx_wait`` and composes in; the DURABLE TIMER
 (``wait_until`` — the hold whose resolver is the clock) lives in
-``_ctx_timer`` beside it; the runner builds the context at the claim
-seam (``_runner``).
+``_ctx_timer`` beside it; the CANCELLATION face (``cancel_event``,
+``cancellation_requested``, ``cancel_origin``, ``wait_cancelled()``, the
+operator metadata) lives in ``_ctx_cancel``; the runner builds the
+context at the claim seam (``_runner``).
 """
 
 from __future__ import annotations
@@ -29,6 +31,12 @@ from taskq.workflows._childflow import CtxSpawnOps
 from taskq.workflows._progress import ProgressEmitter, validate_emission
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._types import EmitChild
+from taskq.workflows.api._ctx_cancel import (
+    BodyTaskCarrier,
+    CancelCarrier,
+    CancelOps,
+    CancelState,
+)
 from taskq.workflows.api._ctx_timer import CtxTimerOps
 from taskq.workflows.api._ctx_wait import CtxWaitOps
 from taskq.workflows.api._runner_errors import DuplicateSubstepError, WorkflowRunError
@@ -63,6 +71,7 @@ def build_step_context(
     physical_attempt: int | None = None,
     run_priority: int | None = None,
     loop_iteration: int | None = None,
+    cancel_state: CancelCarrier | None = None,
 ) -> StepContext:
     """The one context construction (the claim seam's factory). Both the
     runner's step path and the loop driver's iteration path build through
@@ -82,7 +91,15 @@ def build_step_context(
       ``ctx.emit_batch`` — the guard refuses loudly ("without this node's
       claim view") before a single child row is written. A loop-sourced
       map's children are forked by the driver's success finalizes, which
-      resolve the run's stamp there, not here."""
+      resolve the run's stamp there, not here.
+
+    ``cancel_state`` is the LIVE cancel carrier the body observes
+    (:mod:`taskq.workflows.api._ctx_cancel`): the worker's own
+    ``JobContext`` when the fleet dispatched this attempt (so a shutdown
+    or an operator cancel mid-body is visible through the frozen
+    context), an embedder's ``CancelState`` on the direct door when one
+    was injected, and ``None`` — a fresh unset event at
+    ``CancelOrigin.NONE`` — for a direct/unit run that injected none."""
     return StepContext(
         flow_id=flow_id,
         job_id=job_id,
@@ -107,20 +124,24 @@ def build_step_context(
         budget_remaining_ms=budget_remaining_ms,
         _claim_attempt=attempt if physical_attempt is None else physical_attempt,
         _run_priority=run_priority,
+        _cancel=cancel_state if cancel_state is not None else CancelState(),
     )
 
 
 @dataclass(frozen=True, slots=True)
-class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps):
+class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
     """The body's runtime context: the run's identity + the input (cut
     #7) + the memoized step runner. Bodies read ``ctx.input`` and run
-    side effects through ``ctx.step`` (the ledger's replay contract);
+    side effects through ``ctx.substep`` (the ledger's replay contract);
     spawn + join sub-flows through ``ctx.spawn_flow`` (the child
     flows' face, the join the HITL hold's own shape).
 
     The two WAIT faces compose in: the HUMAN hold (``ctx.wait_signal``
     — the HITL machinery) and the DURABLE TIMER (``ctx.wait_until`` —
-    the hold whose resolver is the clock).
+    the hold whose resolver is the clock). The CANCELLATION face composes
+    in beside them (``ctx.cancellation_requested``,
+    ``ctx.cancel_origin``, ``await ctx.wait_cancelled()``) — live reads
+    through to the attempt's cancel carrier, never a snapshot.
 
     A workflow body declares its context as
     ``ctx: StepContext`` — the checker verifies the body's ``ctx.*``
@@ -219,6 +240,13 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps):
     # Earliest-wins, and the rescue's cancelled arm reads it on either
     # face.
     _actor_body_outcome: tuple[object, BaseException | None] | None = None
+    #: This attempt's LIVE cancel carrier (see
+    #: :mod:`taskq.workflows.api._ctx_cancel`): the worker's ``JobContext``
+    #: when the fleet dispatched this attempt, an injected ``CancelState``
+    #: on the direct door, a fresh unset one otherwise. The cancellation
+    #: properties read THROUGH it, so mid-body transitions are observed
+    #: without this frozen context being rebuilt.
+    _cancel: CancelCarrier = field(default_factory=CancelState)
 
     def _set_actor_body_task(self, task: asyncio.Task[object]) -> None:
         """Record the deadline-enforced body task. Called by the
@@ -230,12 +258,16 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps):
         deadline can win over whatever the body does after expiry (a
         cancellation-absorbing return, a hostile ``finally``); the task
         then unwinds ASYNCHRONOUSLY — the handle is the wf face's own
-        record of that detached unwind. ``object.__setattr__`` because
-        the dataclass is frozen; the handle is enforcement state that
-        arrives after construction, exactly as the vanilla ctx's
-        handles do.
+        record of that detached unwind. A carrier supporting the dispatch
+        hold receives the same handle: on a fleet claim that is the worker
+        JobContext whose shutdown release must wait before re-pending the row.
+        ``object.__setattr__`` because the dataclass is frozen; the handle
+        is enforcement state that arrives after construction, exactly as
+        the vanilla ctx's handles do.
         """
         object.__setattr__(self, "_actor_body_task", task)
+        if isinstance(self._cancel, BodyTaskCarrier):
+            self._cancel._set_actor_body_task(task)  # pyright: ignore[reportPrivateUsage]  # Why: StepContext is the enforcement's designated mirror onto the fleet carrier's shutdown-hold handle.
 
     def _record_actor_body_finished_at(self, when: float) -> None:
         """Record the body's real finish time on the loop's monotonic

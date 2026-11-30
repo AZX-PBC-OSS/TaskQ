@@ -70,7 +70,7 @@ import taskq.worker.cancel as cancel_mod
 import taskq.worker.shutdown as shutdown_mod
 from taskq._ids import new_job_id, new_uuid
 from taskq.actor_config import ActorConfig
-from taskq.backend._protocol import Backend, CancelPhase, EnqueueArgs, JobId
+from taskq.backend._protocol import Backend, CancelFlag, CancelPhase, EnqueueArgs, JobId
 from taskq.backend.clock import SystemClock
 from taskq.constants import CANCEL_ORIGIN_FORCED
 from taskq.context import CancelOrigin, JobContext
@@ -124,6 +124,9 @@ class _MinimalDeps:
         self.owns_leader_conn = False
         self.dispatcher_pool: Any = None
         self.worker_pool: Any = None
+        # The boot-resolved workflow capability (WorkerDeps' field): these
+        # harnesses are vanilla-only shells.
+        self.workflow_execution_capable = False
         self.redis_client: Any = None
         self.pending_publish_tasks: set[asyncio.Task[Any]] = set()
         self.liveness = _MinimalLiveness()
@@ -238,7 +241,16 @@ class _FakeCancelConn:
         row = await self._backend.get(self._job_id)
         if row is None or row.status != "running" or row.cancel_phase == 0:
             return []
-        return [{"id": self._job_id, "cancel_phase": row.cancel_phase}]
+        return [
+            {
+                "id": self._job_id,
+                "cancel_phase": row.cancel_phase,
+                # The operator metadata columns the poll carries (NULL here:
+                # this row is a vanilla job, not a workflow run's node).
+                "cancel_reason": None,
+                "cancel_principal": None,
+            }
+        ]
 
     async def execute(self, sql: str, *args: object) -> str:
         if "SET cancel_phase = 2" in sql:
@@ -1229,7 +1241,9 @@ class _ForcedRowConn:
         self._job_id = job_id
 
     async def fetch(self, *args: object, **kwargs: object) -> list[dict[str, object]]:
-        return [{"id": self._job_id, "cancel_phase": 2}]
+        return [
+            {"id": self._job_id, "cancel_phase": 2, "cancel_reason": None, "cancel_principal": None}
+        ]
 
     async def execute(self, sql: str, *args: object) -> str:
         return "UPDATE 0"
@@ -1289,6 +1303,240 @@ async def test_forcing_probe_counts_the_operator_cancel_once(
     )
     controller = make_cancel_controller(deps, new_uuid(), backend)
     await controller.run_in_tx(cast("Any", _ForcedRowConn(job.job_id)))
+    assert sum(int(p["amount"]) for p in counter.points) == 1, counter.points
+
+
+async def test_forcing_probe_and_heartbeat_count_their_shared_observation_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A heartbeat observing during the probe's metadata read owns the count.
+
+    The probe yields to ``hydrate_operator_record`` before it restamps the
+    origin. If the heartbeat observes in that window, it is the first observer
+    and the probe must not record a second first observation when it resumes.
+    """
+    counter = _CountingCounter()
+    monkeypatch.setattr(otel_mod, "_cancels_actored", counter)
+
+    job = _make_fake_active_job(job_id=new_uuid())
+    registry = _LadderRegistry([job])
+    settings = _orchestrator_settings(cancellation_grace=0.05, cleanup_grace=0.05)
+    deps = _make_deps(registry=registry, settings=settings)
+
+    backend = AsyncMock(spec=Backend)
+    backend.write_cancel_escalation = AsyncMock(return_value=True)
+    backend.mark_interrupted = AsyncMock(return_value="scheduled")
+    backend.mark_cancelled = AsyncMock(return_value=True)
+
+    monkeypatch.setattr(shutdown_mod, "drain_local_queue_to_pending", AsyncMock(return_value=0))
+    _patch_clock(monkeypatch, FakeClock(), Mock())
+
+    reading = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _blocked_hydrate(*args: object, **kwargs: object) -> None:
+        reading.set()
+        await release.wait()
+
+    monkeypatch.setattr(cancel_mod, "hydrate_operator_record", _blocked_hydrate)
+    orchestrator = asyncio.create_task(
+        orchestrate_shutdown(deps, settings, new_uuid(), asyncio.Event(), None, backend=backend)
+    )
+    await asyncio.wait_for(reading.wait(), 5.0)
+
+    controller = make_cancel_controller(deps, new_uuid(), backend)
+    await controller.run_in_tx(cast("Any", _ForcedRowConn(job.job_id)))
+    assert sum(int(p["amount"]) for p in counter.points) == 1, (
+        "precondition: the heartbeat was the first observer in the probe's read window"
+    )
+
+    release.set()
+    rc = await asyncio.wait_for(orchestrator, 5.0)
+
+    assert rc == 0
+    assert job.cancel_origin is CancelOrigin.OPERATOR
+    assert sum(int(p["amount"]) for p in counter.points) == 1, (
+        "the probe recorded a second first observation after the heartbeat had "
+        f"already taken the operator takeover: {counter.points!r}"
+    )
+
+
+async def test_late_forcing_probe_takes_an_unstamped_operator_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A probe can win before CANCELLING ever stamped the late entry.
+
+    The escalation write proves an operator request regardless of whether the
+    entry's origin is SHUTDOWN or still NONE. Treating only SHUTDOWN as a
+    probe-win leaves a late registration on the deploy's release path.
+    """
+    counter = _CountingCounter()
+    monkeypatch.setattr(otel_mod, "_cancels_actored", counter)
+
+    job = _make_fake_active_job(job_id=new_uuid())
+
+    class _LateRegistry(_LadderRegistry):
+        def __init__(self) -> None:
+            super().__init__([job])
+            self._all_calls = 0
+
+        def all(self) -> list[Any]:
+            self._all_calls += 1
+            # CANCELLING sees no entry; its origin-count read and every later
+            # phase see the late registration with its original NONE origin.
+            return [] if self._all_calls == 1 else list(self._jobs)
+
+    registry = _LateRegistry()
+    settings = _orchestrator_settings(cancellation_grace=0.0, cleanup_grace=0.0)
+    deps = _make_deps(registry=registry, settings=settings)
+    backend = AsyncMock(spec=Backend)
+    backend.write_cancel_escalation = AsyncMock(return_value=True)
+    backend.mark_interrupted = AsyncMock(return_value="scheduled")
+    backend.mark_cancelled = AsyncMock(return_value=True)
+    monkeypatch.setattr(shutdown_mod, "drain_local_queue_to_pending", AsyncMock(return_value=0))
+    _patch_clock(monkeypatch, FakeClock(), Mock())
+
+    rc = await orchestrate_shutdown(
+        deps, settings, new_uuid(), asyncio.Event(), None, backend=backend
+    )
+
+    assert rc == 0
+    assert job.cancel_origin is CancelOrigin.OPERATOR
+    assert job.ctx.cancel_event.is_set()
+    assert job.ctx._abort_requested.is_set()  # pyright: ignore[reportPrivateUsage]  # Why: verify late-probe promotion stamps sync abort flag beside cancel_origin.
+    assert sum(int(p["amount"]) for p in counter.points) == 1, counter.points
+    backend.mark_cancelled.assert_awaited_once()
+    backend.mark_interrupted.assert_not_called()
+
+
+async def test_a_forced_row_probe_recovers_an_unstamped_operator_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A false escalation can mean PG already reached FORCED, not no request.
+
+    When the probe loses to an earlier escalation, the row still proves the
+    operator's request. The shutdown must read that state rather than leave a
+    late entry on the deploy's release path.
+    """
+    counter = _CountingCounter()
+    monkeypatch.setattr(otel_mod, "_cancels_actored", counter)
+
+    job = _make_fake_active_job(job_id=new_uuid())
+
+    class _LateRegistry(_LadderRegistry):
+        def __init__(self) -> None:
+            super().__init__([job])
+            self._all_calls = 0
+
+        def all(self) -> list[Any]:
+            self._all_calls += 1
+            return [] if self._all_calls == 1 else list(self._jobs)
+
+    registry = _LateRegistry()
+    settings = _orchestrator_settings(cancellation_grace=0.0, cleanup_grace=0.0)
+    deps = _make_deps(registry=registry, settings=settings)
+    backend = AsyncMock(spec=Backend)
+    backend.write_cancel_escalation = AsyncMock(return_value=False)
+    backend.poll_cancel_flags = AsyncMock(
+        return_value=[CancelFlag(job_id=job.job_id, cancel_phase=CancelPhase.FORCED)]
+    )
+    backend.mark_interrupted = AsyncMock(return_value="noop")
+    backend.mark_cancelled = AsyncMock(return_value=True)
+    monkeypatch.setattr(shutdown_mod, "drain_local_queue_to_pending", AsyncMock(return_value=0))
+    _patch_clock(monkeypatch, FakeClock(), Mock())
+
+    rc = await orchestrate_shutdown(
+        deps, settings, new_uuid(), asyncio.Event(), None, backend=backend
+    )
+
+    assert rc == 0
+    assert job.cancel_origin is CancelOrigin.OPERATOR
+    assert job.ctx.cancel_event.is_set()
+    assert job.ctx._abort_requested.is_set()  # pyright: ignore[reportPrivateUsage]  # Why: verify fallback-poll promotion stamps sync abort flag beside cancel_origin.
+    assert sum(int(p["amount"]) for p in counter.points) == 1, counter.points
+    backend.mark_cancelled.assert_awaited_once()
+    backend.mark_interrupted.assert_not_called()
+
+
+async def test_forcing_probe_coalesces_fallback_poll_and_reports_none_on_poll_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multiple probes seeing escalated=False share one fallback poll, and a
+    failing fallback poll counts as a probe failure (None, never False)."""
+    # 1. Coalescing: three ordinary shutdown jobs trigger exactly one fallback poll.
+    jobs = [_make_fake_active_job(job_id=new_uuid()) for _ in range(3)]
+    settings = _orchestrator_settings(cancellation_grace=0.0, cleanup_grace=0.0)
+    deps = _make_deps(registry=_LadderRegistry(jobs), settings=settings)
+    backend = AsyncMock(spec=Backend)
+    backend.write_cancel_escalation = AsyncMock(return_value=False)
+    backend.poll_cancel_flags = AsyncMock(return_value=[])
+    backend.mark_interrupted = AsyncMock(return_value="scheduled")
+    backend.mark_cancelled = AsyncMock(return_value=True)
+    monkeypatch.setattr(shutdown_mod, "drain_local_queue_to_pending", AsyncMock(return_value=0))
+    _patch_clock(monkeypatch, FakeClock(), Mock())
+
+    rc = await orchestrate_shutdown(
+        deps, settings, new_uuid(), asyncio.Event(), None, backend=backend
+    )
+    assert rc == 0
+    assert backend.poll_cancel_flags.await_count == 1, (
+        f"expected 1 coalesced fallback poll for 3 jobs, got {backend.poll_cancel_flags.await_count}"
+    )
+
+    # 2. Error contract: a failing fallback poll returns None (counted in probes_failed)
+    #    and never emits a false force-cancel-escalation-unmatched warning.
+    failing_job = _make_fake_active_job(job_id=new_uuid())
+    deps_err = _make_deps(registry=_LadderRegistry([failing_job]), settings=settings)
+    backend_err = AsyncMock(spec=Backend)
+    backend_err.write_cancel_escalation = AsyncMock(return_value=False)
+
+    async def _poll_fails(_worker_id: object) -> list[CancelFlag]:
+        # Simulate heartbeat flipping origin to OPERATOR while poll fails.
+        failing_job.cancel_origin = CancelOrigin.OPERATOR
+        raise RuntimeError("pool closed")
+
+    backend_err.poll_cancel_flags = AsyncMock(side_effect=_poll_fails)
+    backend_err.mark_interrupted = AsyncMock(return_value="scheduled")
+    backend_err.mark_cancelled = AsyncMock(return_value=True)
+
+    with structlog.testing.capture_logs() as logs:
+        rc_err = await orchestrate_shutdown(
+            deps_err, settings, new_uuid(), asyncio.Event(), None, backend=backend_err
+        )
+    assert rc_err == 0
+    forcing_summaries = [
+        r for r in logs if r.get("event") == "shutdown-phase" and r.get("phase") == "FORCING"
+    ]
+    assert forcing_summaries and forcing_summaries[-1].get("probes_failed") == 1, forcing_summaries
+    assert not [r for r in logs if r.get("event") == "force-cancel-escalation-unmatched"], logs
+
+
+async def test_forced_fast_advance_does_not_recount_an_operator_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A forced row observed after the probe must not count the request twice.
+
+    A late registration can still have local phase NONE when the probe has
+    already stamped OPERATOR and recorded the request. The heartbeat's forced
+    fast-advance must use that origin as the first-observation fence, not the
+    local phase alone.
+    """
+    counter = _CountingCounter()
+    monkeypatch.setattr(otel_mod, "_cancels_actored", counter)
+
+    job = _make_fake_active_job(job_id=new_uuid())
+    job.cancel_origin = CancelOrigin.OPERATOR
+    job.ctx._set_cancel_origin(CancelOrigin.OPERATOR)  # pyright: ignore[reportPrivateUsage]  # Why: model the probe's completed first observation.
+    counter.points.append({"amount": 1, "attributes": {"actor": job.ctx.actor}})
+    deps = _make_deps(
+        registry=_LadderRegistry([job]),
+        settings=_orchestrator_settings(cancellation_grace=0.05, cleanup_grace=0.05),
+    )
+    controller = make_cancel_controller(deps, new_uuid(), AsyncMock(spec=Backend))
+
+    await controller.run_in_tx(cast("Any", _ForcedRowConn(job.job_id)))
+
+    assert job.cancel_phase is CancelPhase.FORCED
     assert sum(int(p["amount"]) for p in counter.points) == 1, counter.points
 
 

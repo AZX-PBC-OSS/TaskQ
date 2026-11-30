@@ -109,17 +109,53 @@ RETURNING (metadata->>'iteration')::int AS iteration
 #: own claim identity holds. A zombie driver's exhaust (its claim lapsed, the
 #: loop reclaimed and healthy under a new driver) is refused — it can no longer
 #: kill the reclaimed loop, write its escalation row, or fire the named state
-#: from a stale view. The sweep's arm binds the identity it read under its own
-#: row lock (``FOR UPDATE`` — stable to statement end); the worker leg's
+#: from a stale view. The sweep's batch binds the candidate identity to the
+#: same CAS after taking the run root's arbitration lock; the worker leg's
 #: NULL-tolerant form matches a never-claimed/reclaimed row exactly (see
-#: LOOP_ADVANCE_SQL's note).
+#: LOOP_ADVANCE_SQL's note). When the run's operator cancel has already
+#: committed, the statement writes nothing and answers the ``cancelled``
+#: flag instead: the caller then applies the engine's own cancelled terminal
+#: (the body-shaped failure is never a second verdict beside the operator's).
 LOOP_EXHAUST_SQL = """\
-WITH loop_row AS (
+WITH root_state AS MATERIALIZED (
+    -- THE RUN'S OWN VERDICT, read before the loop's terminal: when an
+    -- operator cancel has already committed, the loop's failure write does
+    -- NOT run — the node's terminal is the engine's own cancelled finalize
+    -- (the door every other cancelled claim takes: the ledger, the attempt,
+    -- the event, the reservation release and the wake-ups, under the
+    -- cancel's vocabulary), which the caller applies on this flag. Writing
+    -- the body-shaped failure here would be a second verdict beside the
+    -- operator's, which the engine's own rule (`_run_tx1`'s cancelled-run
+    -- conversion) never allows any other terminal writer to record.
+    --
+    -- The root's FOR UPDATE is the arbitration point, before this statement
+    -- takes the loop row: the cancel takes that same root lock before its
+    -- node cascade. Whichever transaction takes it first commits its verdict
+    -- first; the other then reads the committed state. A plain snapshot read
+    -- would let a cancel commit while this statement waited on the loop row,
+    -- after which the stale `cancelled = false` could still record a failure.
+    --
+    -- COALESCE keeps the algebra total: a node with no flow root (a
+    -- hand-built row, a pruned root) reads `false` and keeps the failure
+    -- shape it always had.
+    SELECT COALESCE((
+        SELECT r.status = 'cancelled'
+        FROM {schema}.jobs r
+        WHERE r.id = (SELECT (j.metadata->>'flow_id')::uuid
+                      FROM {schema}.jobs j WHERE j.id = $1)
+        FOR UPDATE
+    ), false) AS cancelled
+),
+loop_row AS (
     UPDATE {schema}.jobs
     SET status = 'failed',
         error_class = $2,
         error_message = $4,
         finished_at = clock_timestamp(),
+        -- THE TERMINAL RELEASES THE LEASE: a finished row holds no lock
+        -- (the same leg every other terminal write carries).
+        locked_by_worker = NULL,
+        lock_expires_at = NULL,
         -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY.
         metadata = (metadata - 'wf_emit_reservation') || $3::jsonb
     WHERE id = $1
@@ -127,6 +163,7 @@ WITH loop_row AS (
       AND locked_by_worker IS NOT DISTINCT FROM $5::uuid
       AND attempt IS NOT DISTINCT FROM $6::int
       AND claim_epoch IS NOT DISTINCT FROM $7::bigint
+      AND NOT (SELECT cancelled FROM root_state)
     RETURNING id, (metadata->>'flow_id')::uuid AS flow_id
 ),
 -- THE LEDGER-TRUTH LAW at the loop's own exhaustion: the winning CAS's
@@ -164,7 +201,10 @@ flow_terminal AS (
     RETURNING f.id
 )
 SELECT (SELECT count(*) FROM loop_row) AS loop_exhausted,
-       (SELECT count(*) FROM flow_terminal) AS flow_terminalized
+       (SELECT count(*) FROM flow_terminal) AS flow_terminalized,
+       -- The cancellation read: true means this exhaustion wrote nothing and
+       -- the caller applies the engine's cancelled terminal instead.
+       (SELECT cancelled FROM root_state) AS cancelled
 """
 
 #: the named state is the record; the escalation actor's enqueue rides the same
@@ -194,12 +234,35 @@ WITH batch AS (
                 $5::uuid[], $6::int[], $7::bigint[], $8::text[], $9::bigint[])
         WITH ORDINALITY AS b(loop_id, error_class, exhaust_meta, message, worker, attempt, claim_epoch, step_key, map_index, ord)
 ),
+root_state AS MATERIALIZED (
+    -- Root-before-node arbitration for the batch, exactly as the keyed
+    -- exhaust and the engine's finalize do it. The candidate read takes no
+    -- node lock: holding one here while the cancel holds the root and waits
+    -- for that node would deadlock the terminal against the operator. This
+    -- CTE takes each run root first, in candidate order; the loop UPDATE's
+    -- claim CAS below remains the node-write fence. A root the cancel
+    -- already flipped suppresses the failure write even when the candidate
+    -- was read before that cancel committed.
+    SELECT b.loop_id,
+           COALESCE((
+               SELECT r.status = 'cancelled'
+               FROM {schema}.jobs r
+               WHERE r.id = (SELECT (j.metadata->>'flow_id')::uuid
+                             FROM {schema}.jobs j WHERE j.id = b.loop_id)
+               FOR UPDATE
+           ), false) AS cancelled
+    FROM batch b
+    ORDER BY b.ord
+),
 loop_row AS (
     UPDATE {schema}.jobs j
     SET status = 'failed',
         error_class = b.error_class,
         error_message = b.message,
         finished_at = clock_timestamp(),
+        -- THE TERMINAL RELEASES THE LEASE: a finished row holds no lock.
+        locked_by_worker = NULL,
+        lock_expires_at = NULL,
         -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY.
         metadata = (j.metadata - 'wf_emit_reservation') || b.exhaust_meta
     FROM batch b
@@ -208,6 +271,7 @@ loop_row AS (
       AND j.locked_by_worker IS NOT DISTINCT FROM b.worker
       AND j.attempt IS NOT DISTINCT FROM b.attempt
       AND j.claim_epoch IS NOT DISTINCT FROM b.claim_epoch
+      AND NOT (SELECT rs.cancelled FROM root_state rs WHERE rs.loop_id = b.loop_id)
     RETURNING j.id, (j.metadata->>'flow_id')::uuid AS flow_id, b.error_class, b.ord
 ),
 -- THE LEDGER-TRUTH LAW at the batched exhaustion: each winner's OWN ledger
@@ -249,6 +313,40 @@ flow_terminal AS (
 )
 SELECT id, flow_id FROM loop_row
 """
+#: The value-shape guard for a loop row's ``metadata.flow_id`` link. The
+#: key is caller-settable (``jobs.enqueue(metadata=...)`` validates shape,
+#: never which keys a caller may use), so the text is NOT castable to uuid on
+#: trust. Restate both conjuncts the partial expression index
+#: (``jobs_wf_flow_nodes_idx``) carries, so the qual matches the index and a
+#: vanilla-shaped row's free-form link is never cast at all — then guard the
+#: cast by value shape for the rows a GIN scan on ``metadata`` reaches before
+#: any ``WHERE`` leg does. One expression for both the projection and the
+#: ``LEFT JOIN`` predicate: a second hand-written spelling is exactly the
+#: drift that leaves one of the two casts unguarded.
+LOOP_FLOW_LINK_UUID_SQL = (
+    "CASE WHEN j.metadata ? 'flow_id' "
+    "AND (j.metadata->>'flow_id') ~"
+    " '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' "
+    "THEN (j.metadata->>'flow_id')::uuid ELSE NULL END"
+)
+
+#: The same value-shape discipline for the loop counters the arm casts to
+#: ``int``: ``iteration`` and ``max_iterations`` are as caller-settable as the
+#: link above, and one non-numeric value would abort every pass of the only
+#: enforcer of every loop's budget. Absent or malformed reads as NULL, which
+#: the sweep's ``cap_hit`` test already treats as "no cap" — never an error.
+LOOP_COUNTER_SQL = (
+    "CASE WHEN (j.metadata->>'{key}') ~ '^-?[0-9]+$' "
+    "AND length(j.metadata->>'{key}') <= 11 THEN "
+    # The outer CASE makes the length check precede the widening cast. Every
+    # accepted string fits bigint; the range check then makes the int cast
+    # total, including a syntactically numeric value such as 2147483648.
+    "CASE WHEN (j.metadata->>'{key}')::bigint "
+    "BETWEEN -2147483648 AND 2147483647 "
+    "THEN (j.metadata->>'{key}')::int ELSE NULL END "
+    "ELSE NULL END"
+)
+
 #: the arm's heart is ``and not budget_paused`` — a loop holding on a human is
 #: invisible to the wall even when its deadline is forced into the past (the
 #: consume-budget guard; the arm missing the leg is the mutation the pin
@@ -257,44 +355,60 @@ SELECT id, flow_id FROM loop_row
 #: sweep — an ``if`` in the body would red the crash pin (the worker dies, the
 #: body never runs, the cap never fires). The clock comparison is PG's
 #: ``clock_timestamp()`` (the DB-clock doctrine). The claim identity columns
-#: ride the select: the sweep's exhaust binds the identity it read under this
-#: lock (the fence's under-lock read — the exhaust statement's legs). the wall
-#: columns and the policy's source ride the driving query: the which-wall read
-#: (iteration vs max_iterations) is a read of the row this statement locked
-#: (FOR UPDATE — stable to statement end, so the separate per-row wall fetch it
-#: replaced could never see a different value), and the workflow name — the
-#: registered definition's key — is the flow root's own metadata, one LEFT JOIN
-#: against the root row. One statement, one round trip: the per-row wall fetch
-#: and the per-row name fetch they replaced were the un-batched shape.
-LOOP_BUDGET_SWEEP_SQL = """\
+#: ride the candidate read into the batch's CAS. This read deliberately takes
+#: NO node lock: the batch's root_state CTE takes the run root first, then the
+#: exhaust's worker/attempt/epoch legs admit the node write. A stale candidate
+#: therefore loses the CAS, and a cancel racing the candidate serializes on
+#: the root instead of deadlocking root-vs-node. The wall columns and policy
+#: source still ride this one read; the terminal statement's fresh root lock
+#: and claim CAS, not a stale candidate snapshot, own the write decision.
+LOOP_BUDGET_SWEEP_SQL = (
+    """\
 WITH loops AS (
-    SELECT j.id, (j.metadata->>'flow_id')::uuid AS flow_id, j.step_key,
+    SELECT j.id, __flow_link__ AS flow_id, j.step_key,
            j.locked_by_worker, j.attempt, j.claim_epoch, j.map_index,
-           (j.metadata->>'iteration')::int AS iteration,
-           (j.metadata->>'max_iterations')::int AS max_iterations,
+           __iteration__ AS iteration,
+           __max_iterations__ AS max_iterations,
            root.metadata->>'workflow' AS workflow_name
     FROM {schema}.jobs j
-    LEFT JOIN {schema}.jobs root ON root.id = (j.metadata->>'flow_id')::uuid
+    LEFT JOIN {schema}.jobs root ON root.id = __flow_link__
     WHERE j.metadata @> '{{"kind": "loop"}}'::jsonb
       AND j.status = 'running'
       AND NOT j.budget_paused
+      -- A loop NODE, never merely a row whose caller-set metadata says
+      -- ``kind: loop``: a vanilla job carries a NULL ``step_key`` and its
+      -- ``flow_id`` is a fairness cohort, not a run link. Without this leg a
+      -- vanilla row that lapsed its lease and claims a lapsed cap is failed
+      -- by the wall as if it were a loop.
+      AND j.step_key IS NOT NULL
+      AND j.step_key <> '__flow__'
+      -- THE CANCELLED-RUN EXCLUSION: a loop whose run already carries the
+      -- operator's cancelled verdict is not this arm's to fail — the
+      -- operator's cancel owns it, and the cancelled-claims arm settles it
+      -- through the engine's own cancelled terminal once the cancel
+      -- protocol's grace ladder has elapsed (a cancelled run's claimed
+      -- nodes carry the mark on either carrier, so that arm sees them).
+      -- IS DISTINCT FROM keeps a rootless loop row (a LEFT JOIN NULL)
+      -- inside this arm: the wall still fires for it.
+      AND root.status IS DISTINCT FROM 'cancelled'
       AND (
         (j.budget_deadline IS NOT NULL AND j.budget_deadline <= clock_timestamp())
         OR (
             (j.lock_expires_at IS NULL OR j.lock_expires_at < clock_timestamp())
             AND j.metadata ? 'max_iterations'
-            AND COALESCE((j.metadata->>'iteration')::int, 0)
-                >= (j.metadata->>'max_iterations')::int
+            AND COALESCE(__iteration__, 0) >= __max_iterations__
         )
       )
     ORDER BY j.id
     LIMIT $1
-    FOR UPDATE OF j SKIP LOCKED
 )
 SELECT l.id, l.flow_id, l.step_key, l.locked_by_worker, l.attempt, l.claim_epoch,
        l.map_index, l.iteration, l.max_iterations, l.workflow_name
 FROM loops l
-"""
+""".replace("__flow_link__", LOOP_FLOW_LINK_UUID_SQL)
+    .replace("__iteration__", LOOP_COUNTER_SQL.format(key="iteration"))
+    .replace("__max_iterations__", LOOP_COUNTER_SQL.format(key="max_iterations"))
+)
 
 #: holds are free. computed FROM PG'S clock on every resume — the deadline is
 #: not burning while the loop waits on a human; the remaining is a read of the
@@ -343,15 +457,11 @@ ORDER BY id
 #: The index-driven plan's assert target (the ≤ 5 ms-class band — the
 #: gate class): the arm's plan must walk the budget predicate from an
 #: index, never a seq scan of the jobs table (the EXPLAIN pin's subject).
-LOOP_BUDGET_EXPLAIN_SQL = """\
-EXPLAIN (FORMAT JSON)
-SELECT j.id FROM {schema}.jobs j
-WHERE j.metadata @> '{{"kind": "loop"}}'::jsonb
-  AND j.status = 'running'
-  AND NOT j.budget_paused
-  AND j.budget_deadline IS NOT NULL
-  AND j.budget_deadline <= clock_timestamp()
-"""
+#: Derived FROM the production statement itself, never restated: a
+#: hand-copied predicate drifts (this constant once lacked the cancelled-run
+#: exclusion the sweep had gained), and the plan being audited has to be the
+#: plan that ships.
+LOOP_BUDGET_EXPLAIN_SQL = "EXPLAIN (FORMAT JSON) " + LOOP_BUDGET_SWEEP_SQL
 
 #: The named states' vocabulary (the loop's error + events face — a
 #: defined ledger record, never a silent stop).

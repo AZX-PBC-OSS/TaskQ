@@ -892,6 +892,7 @@ async def test_two_registered_fleet_claimants_release_source_and_wake(
             first[0],
             attempt=int(first[0]["attempt"]),
             claim_epoch=first_epoch,
+            cancel_state=None,
         )
         == "deferred"
     )
@@ -916,6 +917,7 @@ async def test_two_registered_fleet_claimants_release_source_and_wake(
                 child,
                 attempt=int(child["attempt"]),
                 claim_epoch=int(child["claim_epoch"]),
+                cancel_state=None,
             )
             == "succeeded"
         )
@@ -934,6 +936,7 @@ async def test_two_registered_fleet_claimants_release_source_and_wake(
             resumed[0],
             attempt=1,
             claim_epoch=int(resumed[0]["claim_epoch"]),
+            cancel_state=None,
         )
         == "succeeded"
     )
@@ -948,6 +951,7 @@ async def test_two_registered_fleet_claimants_release_source_and_wake(
                 child,
                 attempt=int(child["attempt"]),
                 claim_epoch=int(child["claim_epoch"]),
+                cancel_state=None,
             )
             == "succeeded"
         )

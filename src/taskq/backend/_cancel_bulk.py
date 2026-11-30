@@ -62,8 +62,19 @@ timeout is the enforcement, with one batched ``unnest`` INSERT per
 event kind, never one round trip per row.
 
 NOTIFY is sent by the caller (``PostgresBackend.cancel_where``) after the
-drain completes, because the ``taskq.cancel.notify_sent`` counter lives
-in ``postgres.py``.
+drain completes; the ``taskq.cancel.notify_sent`` counter it bumps lives in
+``backend/_cancel_notify.py`` (:func:`record_cancel_notify_sent`).
+
+Both arms skip the ownership partition: workflow graph nodes and ``__flow__``
+roots are never windowed, never updated, and never reported in the result.
+Those rows are cancelled through the workflow door, which settles them against
+their ``wf_step_ledger`` claim; a bulk drain that terminalised a node would
+leave its run waiting on a dependents/ledger it no longer matches, and one
+that stamped ``cancel_phase`` on a node or root would write a flag the workflow
+engine does not read.
+``wf_after_terminal_effect`` leaves and vanilla rows carrying a coincidental
+``metadata.flow_id`` stay generic, exactly as
+``WORKFLOW_CANCEL_EXCLUDED_ROW_SQL`` defines.
 """
 
 import asyncio
@@ -75,10 +86,12 @@ from uuid import UUID
 
 import asyncpg
 
+from taskq._json import sanitize_nul_str, sanitize_surrogates
 from taskq.backend._filter_sql import build_filter_conditions
 from taskq.backend._protocol import BulkCancelResult, ConnLike, JobFilter
 from taskq.backend._records import jsonb_param
 from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL
+from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
 from taskq.backend._sql_templates import SqlTemplates
 from taskq.backend._sweeps import (
     _apply_batch_statement_timeout,  # pyright: ignore[reportPrivateUsage]  # Why: the batch statement_timeout capture/restore is shared verbatim by every event-writer batch path; re-defining it here would let the two disciplines drift.
@@ -319,6 +332,11 @@ async def _cancel_where(
     # (docs/architecture.md §Identifier validation), construction-time
     # validation alone is single-point.
     require_schema(schema)
+    # The reason's shape law, the same one every cancel surface applies: a lone
+    # surrogate is escaped to its visible form before the jsonb bind (see
+    # ``sanitize_surrogates``). ``backslashreplace`` is the identity for every
+    # encodable string, so no ordinary reason's bytes move; without it the bind
+    # refuses the whole bulk cancel.
     # LIMIT 0 is a legal rowless query that would otherwise stall the
     # drain forever (an empty window never falls below it); a zero
     # statement_timeout disables the batch's safety net outright.
@@ -353,6 +371,11 @@ async def _cancel_where(
         FROM "{schema}".jobs
         WHERE {conditions_str}
           AND status IN ('pending', 'scheduled')
+          -- The ownership partition: workflow graph nodes and `__flow__` roots
+          -- are not the bulk drain's to cancel. The predicate is in the window
+          -- as well as on the UPDATE, so an excluded row is not counted as a
+          -- match.
+          AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
           AND id > ${cursor_ph}::uuid
         ORDER BY id
         LIMIT ${limit_ph}
@@ -405,6 +428,10 @@ async def _cancel_where(
             metadata = metadata - 'wf_emit_reservation'
         WHERE j.id = ANY ((SELECT ids FROM batch_ids)::uuid[])
           AND j.status IN ('pending', 'scheduled')
+          -- EPQ re-checked on the target: a row that became a workflow graph
+          -- node between the snapshot and this row lock must not be
+          -- terminalised here either.
+          AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
         RETURNING j.id
     ),
     -- prev_status is recovered by joining the affected ids back to the
@@ -441,6 +468,10 @@ async def _cancel_where(
         WHERE {conditions_str}
           AND status = 'running'
           AND cancel_phase = 0
+          -- Same ownership partition as the pending/scheduled arm: a running
+          -- node's cancel is acted on by the workflow engine, so a phase stamped
+          -- here is never read.
+          AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
           AND id > ${cursor_ph}::uuid
         ORDER BY id
         LIMIT ${limit_ph}
@@ -465,6 +496,7 @@ async def _cancel_where(
         WHERE j.id = ANY ((SELECT ids FROM batch_ids)::uuid[])
           AND j.status = 'running'
           AND j.cancel_phase = 0
+          AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
         RETURNING j.id
     ),
     -- locked_by_worker recovered from the batch-sized snapshot rather
@@ -483,7 +515,9 @@ async def _cancel_where(
     """
 
     event_batch_sql = INSERT_EVENTS_DETAIL_BATCH_SQL.format(schema=schema)
-    cr_detail = jsonb_param({"reason": reason} if reason is not None else {})
+    cr_detail = jsonb_param(
+        {"reason": sanitize_nul_str(sanitize_surrogates(reason))} if reason is not None else {}
+    )
 
     cancelled_ids: list[UUID] = []
     cancel_requested_ids: list[UUID] = []

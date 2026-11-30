@@ -1014,6 +1014,39 @@ class EmptyFilterError(TaskQError):
         )
 
 
+class WorkflowCancellationRequiredError(TaskQError):
+    """A generic cancel was aimed at a workflow graph row or a flow root.
+
+    Workflow rows belong to the workflow cancel door: terminalising a graph
+    node behind its ``wf_step_ledger`` claim strands the run around its
+    dependents, and stamping ``cancel_phase`` on a node or root the workflow
+    engine is not watching leaves a cancel request nothing will ever act on.
+    The generic surfaces therefore refuse instead of half-cancelling, and
+    name the verb that does own the row.
+
+    ``flow_id`` is the run to cancel — the root row's own id for a
+    ``__flow__`` root, the owning run otherwise. A root's ``step_key`` is
+    ``"__flow__"``.
+    """
+
+    def __init__(
+        self,
+        job_id: UUID,
+        step_key: str | None,
+        flow_id: str,
+    ) -> None:
+        self.job_id = job_id
+        self.step_key = step_key
+        self.flow_id = flow_id
+        role = "the flow root" if step_key == "__flow__" else f"step {step_key!r}"
+        super().__init__(
+            f"job {job_id} is {role} of workflow run {flow_id}; workflow rows are "
+            "cancelled by the workflow cancel door, not by a generic job cancel: "
+            f"call cancel_workflow_run(flow_id={flow_id!r}) or run "
+            f"`taskq flows cancel {flow_id}`"
+        )
+
+
 class ScopedIdempotencyMigrationPendingError(TaskQError):
     """``idempotency_scope`` was used, but the schema has not yet had
     ``01.00.03_01_post_idempotency_scope_drop_old_index.sql`` applied.
@@ -1493,3 +1526,27 @@ class ReservedTimerNamespaceError(TaskQError):
     fit a human payload model). The refusal is at the MINT — no row is
     written; the fix is named in the message (rename the payload model /
     choose a key outside the reserved namespace)."""
+
+
+#: The attribute a bounded settlement step tags its failure with, so the
+#: logger that sees only the escaping exception can name WHICH step of a
+#: multi-statement write failed. The class is never altered (the typed
+#: ``TimeoutError``/Postgres error stays exactly what it was); the stage is
+#: carried beside it, the way a traceback is.
+_SETTLEMENT_STAGE_ATTR: str = "settlement_stage"
+
+
+def tag_settlement_stage(exc: BaseException, stage: str) -> None:
+    """Name the settlement step *exc* escaped from (see the attribute above)."""
+    setattr(exc, _SETTLEMENT_STAGE_ATTR, stage)
+
+
+def settlement_stage_of(exc: BaseException) -> str | None:
+    """The settlement step *exc* was tagged with, or ``None`` when untagged.
+
+    Lets a caller that only holds the exception (a shutdown arm logging a
+    failed operator-cancel write) report the stage without importing the
+    engine module that performed it.
+    """
+    stage = getattr(exc, _SETTLEMENT_STAGE_ATTR, None)
+    return stage if isinstance(stage, str) else None

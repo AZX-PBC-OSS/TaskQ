@@ -175,7 +175,13 @@ async def _reclaim_expired_locks(
     *,
     batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
 ) -> int:
-    # Mirrors PostgresBackend._SWEEP_1_SQL exactly, in both directions:
+    # Mirrors PostgresBackend._SWEEP_1_SQL in both directions, with ONE
+    # documented asymmetry: the in-memory JobRow carries no ``step_key``
+    # column, so the Postgres arm's cancel-owner exclusion for cancel-flagged
+    # WORKFLOW nodes (``WORKFLOW_NODE_ROW_SQL`` — those belong to
+    # ``wf_cancelled_claims``) has no equivalent here. The twin is the vanilla
+    # estate's twin; a workflow node's cancelled-claim recovery is exercised
+    # against Postgres only.
     # * eligibility arms, the lease arm (lock_expires_at passed) and the
     #   heartbeat arm (a per-job heartbeat_timeout whose holder has been
     #   silent past it while the lease is still valid), disjoint by the

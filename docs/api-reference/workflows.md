@@ -414,7 +414,7 @@ ID-ADDRESSED doors that need no `FlowRunner` in hand):
 
 - `run(flow, pool, schema, *, input=None, key=None, run_key=None,
   until="terminal", max_ticks=5000, execute=True, deps=None,
-  deps_factory=None, deps_teardown=None, priority=None) →
+  deps_factory=None, deps_teardown=None, priority=None, cancel_state=None) →
   WorkflowRunResult` — the ONE-CALL door: create the run (*key* is the
   run key; `run_key=` rides as the alias), drive it to `until`, and return
   the claim + the drive's outcome + the decoded result. `execute=True`
@@ -457,6 +457,48 @@ finalize is the engine's two-tx shape; a body exception ladders
 (attempt failures emit NO terminal — P3 rule 7) with `retry_kind`
 routing (`"permanent"` takes no ladder) and per-node `max_attempts`.
 
+## The body context's cancellation surface (`StepContext`)
+
+`StepContext` composes the cancellation mixin: the members below are the
+body-visible face of an operator cancel (`cancel_workflow_run`, above) or
+a deploy's drain. Every read is LIVE through the attempt's cancel carrier
+(the worker's `JobContext` on the fleet path; an injected `CancelState`
+on the direct door), never a snapshot — a mid-body origin transition is
+observed the instant it lands.
+
+| Member | Signature | Contract |
+|---|---|---|
+| `cancellation_requested` | `bool` property | the live "is a cancel in flight" read (`cancel_event.is_set()`) — non-blocking, safe in tight loops |
+| `cancel_event` | `asyncio.Event` | set the moment a shutdown, an isolate or an operator cancel reaches this attempt. **Read-only for step bodies**: await it, hand it to `asyncio.wait`/`TaskGroup`, never `set()` it — the writers stamp the origin first, and a body-set event raises `RuntimeError` from `cancel_origin`/`wait_cancelled` rather than reporting a cancel nobody owns |
+| `wait_cancelled()` | `async () → CancelOrigin` | suspends until cancellation, returns the origin at WAKE time. Every writer stamps the origin and then sets the event in one step, so the waiter wakes on the transition itself; a wake after an operator cancel over an earlier shutdown signal reports `OPERATOR` |
+| `cancel_origin` | `CancelOrigin` | who asked — `NONE` / `OPERATOR` / `SHUTDOWN`, the live read; `RuntimeError` if the event was set with `NONE` |
+| `cancel_reason` | `str \| None` | the operator's reason, `None` when no operator metadata is present. **UNTRUSTED INPUT**: operator free text. The fleet record is shape-bounded only (control characters escaped, length capped by `bound_reason`); a direct-door `CancelState` carries its embedder's values as supplied. Neither path output-encodes — escape it for the sink that renders it |
+| `cancel_principal` | `str \| None` | who asked for the operator cancel, same rule — fleet-bounded or embedder-supplied, and the same untrusted-input terms |
+
+The origin vocabulary rides the package root — `from taskq.workflows
+import CancelOrigin, StepContext` (`CancelOrigin` is the `taskq.context`
+enum re-exported: `NONE = 0`, `OPERATOR = 1`, `SHUTDOWN = 2`). The
+disposition each origin routes to — the drain's release-vs-terminalize
+law, the resume contracts, the observation-latency guarantee — is the
+[workflows guide's cancellation surface section](../guides/workflows.md#the-cancellation-surface-what-a-body-observes-when-a-run-is-stopped);
+the vanilla-row face of the same channels is
+[cancellation.md](../guides/cancellation.md#shutdown-is-not-an-operator-cancel-ctxcancel_origin).
+
+`CancelState` — the direct door's mutable carrier — is exported for
+embedders driving `run(...)` / `FlowRunner` without a worker. Pass it as
+`cancel_state=` to either door, then call
+`request_cancel(origin, *, reason=None, principal=None)`: that stamps the
+origin BEFORE the event sets (a woken body always reads coherent state),
+is repeatable, refuses `CancelOrigin.NONE`, and never downgrades an
+operator origin to a later shutdown signal.
+
+Direct injection is an observation seam, not the durable operator verb: it
+does not flip the run root, write a cancel request, or invoke the worker's
+shutdown release. An embedder that needs the operator's terminal verdict
+must call `cancel_workflow_run` for the durable request and signal the
+carrier to wake the direct body; the guide's release-vs-terminalize table
+is the fleet path's contract.
+
 ## The deps seam (`deps=` / `deps_factory=`)
 
 The body's dependency door (the DI capability): declare a deps type per app,
@@ -474,7 +516,7 @@ The declaration surfaces and their deps-binding kwargs:
   read it from the compiled object).
 - `FlowRunner(compiled, pool, schema, *, worker_id=None, deps=None,
   deps_factory=None, deps_teardown=None, deps_generation=None,
-  default_start_to_close=None)` — the direct door: an explicit `deps=` /
+  default_start_to_close=None, cancel_state=None)` — the direct door: an explicit `deps=` /
   `deps_factory=` OVERRIDES the compiled binding (the E12 validation re-runs
   against the effective binding); passing both is refused.
 - `run(flow, pool, schema, *, …, deps=None, deps_factory=None,

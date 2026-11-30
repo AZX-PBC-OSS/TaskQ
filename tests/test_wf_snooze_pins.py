@@ -1480,6 +1480,7 @@ async def test_the_loops_zombie_fence_cannot_mark_a_reminted_live_row(
         node.loop_body,
         claim_epoch=5,
         ledger_claimed_at=zombie_claim.claimed_at,
+        cancel_state=None,
     )
     # the zombie's deferral is reported as "fenced" (the loop route's own
     # label for its claim fence), never the "loop" echo of a drive that ended

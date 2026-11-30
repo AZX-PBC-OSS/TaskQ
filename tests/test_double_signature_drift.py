@@ -168,18 +168,19 @@ def _params_from_signature(fn: object) -> _Params | None:
     for p in sig.parameters.values():
         if p.name == "self":
             continue
-        names.append(p.name)
-        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
-            positional += 1
-            if p.default is p.empty:
-                required_pos_names.append(p.name)
-        elif p.kind is p.KEYWORD_ONLY:
-            if p.default is p.empty:
-                required_kwonly.add(p.name)
-        elif p.kind is p.VAR_POSITIONAL:
+        if p.kind is p.VAR_POSITIONAL:
             var_pos = True
         elif p.kind is p.VAR_KEYWORD:
             var_kw = True
+        elif p.kind is p.KEYWORD_ONLY:
+            names.append(p.name)
+            if p.default is p.empty:
+                required_kwonly.add(p.name)
+        else:
+            names.append(p.name)
+            positional += 1
+            if p.default is p.empty:
+                required_pos_names.append(p.name)
     return _Params(
         tuple(names),
         positional,
@@ -359,6 +360,10 @@ def _narrower(real: _Params, stub: _Params) -> bool:
     """
     if stub.accepts_var_positional and stub.accepts_var_keyword:
         return False
+    if real.accepts_var_positional and not stub.accepts_var_positional:
+        # The real callable takes any number of extra positionals; a stub that
+        # neither declares ``*args`` nor matches the arity cannot accept them.
+        return True
     if real.positional > stub.positional and not stub.accepts_var_positional:
         return True
     # Keyword-only parameters the stub has no name for and no **kwargs to

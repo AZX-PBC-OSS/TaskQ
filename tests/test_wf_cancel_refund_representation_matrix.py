@@ -459,7 +459,25 @@ async def _drive_heartbeat_reconcile(
             job,
         )
     deps = _heartbeat_deps(_dsn_by_schema[schema], schema, pool)
-    await _one_tick(deps, worker)
+    # A tick that times out under a loaded full-suite host is a failed beat,
+    # not a successful reconcile: heartbeat_loop retries it promptly. Drive
+    # the real loop until the committed refund is visible, but never excuse a
+    # successful tick that leaves the orphan charged.
+    for _tick in range(4):
+        await _one_tick(deps, worker)
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f'SELECT attempt::int AS attempt, started_at FROM "{schema}".jobs WHERE id = $1',
+                job,
+            )
+        assert row is not None
+        if int(row["attempt"]) == 0 and row["started_at"] is None:
+            return
+        assert deps.heartbeat_failures > 0, (
+            "a successful heartbeat tick left the lost claim unreconciled",
+            dict(row),
+        )
+    raise AssertionError("the lost claim remained charged after four real heartbeat ticks")
 
 
 async def _drive_reclaim_crashed(
@@ -783,7 +801,9 @@ async def test_cancel_of_every_refund_representation_is_claim_exact(
     # THE SEAT.
     failed_parent: Any = None
     if seat == "operator":
-        await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), estate.flow)
+        # ``{}`` is the empty operator record: this matrix drives the row
+        # mechanics, not the wf_cancel metadata document.
+        await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), estate.flow, "{}")
     else:
         from taskq.workflows.engine import _resolve_failed_parent, render_workflow_sql
 
@@ -1005,7 +1025,7 @@ async def test_duplicate_attempt_estate_inside_the_matrix_fences_exactly_one(
         estate.key,
     )
 
-    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), estate.flow)
+    await wf_conn.execute(render_sql(CANCEL_NODES_SQL_TEMPLATE, wf_schema), estate.flow, "{}")
 
     statuses = await wf_conn.fetch(
         f"""SELECT id, attempt::int AS attempt, status::text AS status, error_class
