@@ -8,6 +8,7 @@ here for the sweep loops' shared helpers and SQL. This module must not import
 from either of them.
 """
 
+import asyncio
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -121,6 +122,12 @@ class SweepContext:
     # registry each tick, leader or not); None for ad-hoc SweepContext
     # constructions outside worker bootstrap → module-singleton fallback.
     rate_limit_registry: RateLimitRegistry | None = None
+    # Process-local mutex shared with ``MaintenanceLeader._wf_emit_capacity_drain_once``
+    # so the periodic ``wf_emit_intent_drain`` fallback never runs concurrently
+    # with the event/backfill drain arm on the same leader (avoiding duplicate
+    # pending-intent scans, ``wf_emit_intent_rotation`` races, and lock-stealing
+    # between multi-chunk transactions).
+    wf_emit_drain_lock: asyncio.Lock | None = None
 
 
 _HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")

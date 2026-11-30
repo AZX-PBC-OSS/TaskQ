@@ -707,6 +707,21 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         from taskq.workflows._emit import drain_pending_emit_intents
         from taskq.workflows.engine import render_workflow_sql
 
+        lock = ctx.wf_emit_drain_lock
+        if lock is not None:
+            # The periodic sweep is a fallback for missed notifications. If
+            # the leader's event/backfill drain arm is already running a pass,
+            # skip this tick rather than contending on the same rotation cursor
+            # and per-flow advisory locks (or stalling the rest of _sweep_loop).
+            if lock.locked():
+                return 0
+            async with lock:
+                return await drain_pending_emit_intents(
+                    ctx.deps.dispatcher_pool,
+                    render_workflow_sql(ctx.deps.settings.schema_name),
+                    # The maintenance-interval selection (the M family's own read).
+                    trigger="interval",
+                )
         return await drain_pending_emit_intents(
             ctx.deps.dispatcher_pool,
             render_workflow_sql(ctx.deps.settings.schema_name),

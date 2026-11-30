@@ -259,3 +259,86 @@ class TestWfEmitCapacitySubscriptionLifecycle:
         # Event.wait task would still be pending here.
         residual = [task for task in recorded if not task.done()]
         assert not residual, residual
+
+    async def test_event_drain_and_interval_sweep_share_drain_mutex(
+        self,
+        clean_jobs_app: JobsApp,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The event/backfill drain arm and ``_sweep_loop``'s periodic
+        ``wf_emit_intent_drain`` fallback share a single ``asyncio.Lock`` on
+        ``MaintenanceLeader`` so they never run concurrently on the same pod:
+        while the event arm holds the lock, the periodic fallback skips cleanly
+        without overlapping; once released, the next sweep tick drains normally."""
+        import taskq.workflows._emit as emit_mod
+        from taskq._ids import new_uuid
+        from taskq.backend.clock import SystemClock
+        from taskq.worker._leader_sweeps import _sweep_loop
+        from taskq.worker.leader import MaintenanceLeader
+
+        leader = MaintenanceLeader(
+            clean_jobs_app.deps,
+            worker_id=new_uuid(),
+            backend=clean_jobs_app.backend,
+            clock=SystemClock(),
+        )
+        assert leader._sweep_ctx.wf_emit_drain_lock is leader._wf_emit_drain_lock
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        interval_ran = asyncio.Event()
+        active = 0
+        max_active = 0
+        triggers: list[str] = []
+
+        async def _fake_drain(pool: Any, wsql: Any, *, trigger: str = "notification") -> int:
+            nonlocal active, max_active
+            del pool, wsql
+            active += 1
+            max_active = max(max_active, active)
+            triggers.append(trigger)
+            try:
+                if trigger == "notification":
+                    entered.set()
+                    await release.wait()
+                elif trigger == "interval":
+                    interval_ran.set()
+                return 1
+            finally:
+                active -= 1
+
+        monkeypatch.setattr(emit_mod, "drain_pending_emit_intents", _fake_drain)
+        monkeypatch.setattr(clean_jobs_app.deps, "leading", lambda: True)
+
+        event_task = asyncio.create_task(leader._wf_emit_capacity_drain_once())
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+
+        # While the event arm holds the mutex, a sweep pass must skip the
+        # interval fallback rather than running concurrently.
+        shutdown = asyncio.Event()
+
+        async def _stop_after_one_tick() -> None:
+            await asyncio.sleep(0.15)
+            shutdown.set()
+
+        stopper = asyncio.create_task(_stop_after_one_tick())
+        await asyncio.wait_for(_sweep_loop(leader._sweep_ctx, shutdown), timeout=10.0)
+        await stopper
+        assert triggers == ["notification"], triggers
+        assert max_active == 1
+
+        release.set()
+        await asyncio.wait_for(event_task, timeout=5.0)
+
+        # After the event arm releases the mutex, the interval fallback runs.
+        shutdown2 = asyncio.Event()
+
+        async def _stop_after_interval() -> None:
+            await asyncio.wait_for(interval_ran.wait(), timeout=5.0)
+            shutdown2.set()
+
+        stopper2 = asyncio.create_task(_stop_after_interval())
+        await asyncio.wait_for(_sweep_loop(leader._sweep_ctx, shutdown2), timeout=10.0)
+        await stopper2
+        assert "interval" in triggers, triggers
+        assert max_active == 1

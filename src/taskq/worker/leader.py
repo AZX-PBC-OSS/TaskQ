@@ -474,12 +474,14 @@ class MaintenanceLeader:
         # without a full restart. None (tests, spec-less deployments) runs
         # no takeover pass.
         self._cron_specs = list(cron_specs) if cron_specs else []
+        self._wf_emit_drain_lock = asyncio.Lock()
         self._sweep_ctx = SweepContext(
             deps=deps,
             backend=backend,
             clock=clock,
             worker_id=worker_id,
             rate_limit_registry=rate_limit_registry,
+            wf_emit_drain_lock=self._wf_emit_drain_lock,
         )
         self._leader_monitor_conn: asyncpg.Connection | None = None
         self._cron_conn: asyncpg.Connection | None = None
@@ -2445,10 +2447,11 @@ class MaintenanceLeader:
         from taskq.workflows._emit import drain_pending_emit_intents
         from taskq.workflows.engine import render_workflow_sql
 
-        await drain_pending_emit_intents(
-            self._sweep_ctx.deps.dispatcher_pool,
-            render_workflow_sql(self._sweep_ctx.deps.settings.schema_name),
-        )
+        async with self._wf_emit_drain_lock:
+            await drain_pending_emit_intents(
+                self._sweep_ctx.deps.dispatcher_pool,
+                render_workflow_sql(self._sweep_ctx.deps.settings.schema_name),
+            )
 
     async def _wf_emit_capacity_drain_loop(self, shutdown: asyncio.Event) -> None:
         """The #718 capacity drain's event arm: a committed capacity

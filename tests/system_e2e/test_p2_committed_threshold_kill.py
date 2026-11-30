@@ -944,16 +944,23 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
         pre_registered_r = {"initial": 1, "replacement": 1, "total": 2}
         _print_r(pre_registered_r)
 
-        # THE VICTIM carries the test-only chunk-pause hook (the seam the
-        # product lacked; documented in taskq.workflows._emit).
-        victim = await _spawn_pod(
-            conn,
-            pg_dsn,
-            schema,
-            log_dir,
-            "c4-chunk-victim",
-            chunk_pause=True,
-        )
+        # Hold the flow's session admission lock across victim boot so
+        # spawn_joined_worker's readiness/heartbeat check cannot consume the
+        # 45s mid-chunk freeze window before the test begins polling.
+        await conn.execute(_admission_lock_sql(), flow_id)
+        try:
+            # THE VICTIM carries the test-only chunk-pause hook (the seam the
+            # product lacked; documented in taskq.workflows._emit).
+            victim = await _spawn_pod(
+                conn,
+                pg_dsn,
+                schema,
+                log_dir,
+                "c4-chunk-victim",
+                chunk_pause=True,
+            )
+        finally:
+            await conn.execute(_admission_unlock_sql(), flow_id)
 
         # THE FREEZE: the estate's real drain runs chunk 1 (200 wins) to
         # COMMIT, then the hook pauses inside chunk 2 holding ONLY the
