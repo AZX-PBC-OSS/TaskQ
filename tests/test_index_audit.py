@@ -1389,7 +1389,7 @@ async def test_archive_candidate_outbox_hold_is_a_hashed_subplan(
                 if candidate_sql is _ARCHIVE_CANDIDATE_ACTOR_SQL:
                     args += ("test_actor",)
                 plan = await _explain(conn, candidate_sql.format(schema=schema), *args)
-                subplan_id = _subplan_id_containing(plan, "Scan on wf_outbox")
+                subplan_id = _subplan_id_containing(plan, "on wf_outbox wf_ob")
                 assert re.search(rf"hashed SubPlan {re.escape(subplan_id)}\b", plan), (
                     "the undelivered-outbox guard became a correlated per-root "
                     f"probe instead of one hashed set (SubPlan {subplan_id}):\n{plan}"
@@ -1425,7 +1425,7 @@ async def test_archive_candidate_vanilla_rows_skip_root_hold_subplans(
             _BATCH,
         )
         plan = "\n".join(r["QUERY PLAN"] for r in rows)
-        for marker in ("Scan on wf_outbox", "on jobs wf_ch"):
+        for marker in ("on wf_outbox wf_ob", "on jobs wf_ch"):
             scans = [line for line in plan.splitlines() if marker in line]
             assert scans and all("never executed" in line for line in scans), plan
     finally:
