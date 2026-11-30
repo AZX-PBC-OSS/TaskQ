@@ -60,6 +60,7 @@ from taskq.workflows._sql_finalize import (
     EMIT_CURSOR_SQL,
     EMIT_EDGES_SQL,
     EMIT_ROOT_LOCK_SQL,
+    EMIT_ROOT_LOCKS_SQL,
     FAIL_CLOSED_CASCADE_SQL,
     FIRE_SQL,
     FLOW_STATUS_SQL,
@@ -232,6 +233,7 @@ class WorkflowSql:
     emit_cursor: str
     emit_admission_lock: str
     emit_root_lock: str
+    emit_root_locks: str
     emit_park_exists: str
     emit_capacity_observation: str
     emit_candidate: str
@@ -391,6 +393,7 @@ class WorkflowSql:
             emit_cursor=render(EMIT_CURSOR_SQL),
             emit_admission_lock=render(EMIT_ADMISSION_LOCK_SQL),
             emit_root_lock=render(EMIT_ROOT_LOCK_SQL),
+            emit_root_locks=render(EMIT_ROOT_LOCKS_SQL),
             emit_park_exists=render(WF_EMIT_PARK_EXISTS_SQL),
             emit_capacity_observation=render(WF_EMIT_CAPACITY_OBSERVATION_SQL),
             emit_candidate=render(WF_EMIT_CANDIDATE_SQL),

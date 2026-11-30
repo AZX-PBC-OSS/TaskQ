@@ -441,6 +441,18 @@ async def test_join_failure_policy_terminality_one_number_apart(
     assert await fire_count(wf_conn, wf_schema, collect_join) == 1, (
         "the child that failed M-1 attempts then succeeded MUST collect"
     )
+    # The collect map's FIRED join is claimable work on this run (a fired join
+    # at ``deps_pending = 0`` is not a blocked representation), so the run-level
+    # liveness predicate holds the root until it resolves. This estate runs no
+    # worker loop: claim it and run its body to completion — the collect arm's
+    # own terminal, exactly what a dispatch would produce.
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'running', locked_by_worker = $2, "
+        "lock_expires_at = now() + interval '90 seconds' WHERE id = $1",
+        collect_join,
+        new_uuid(),
+    )
+    await _succeed_now(module_pg_pool, wf_sql, wf_conn, wf_schema, collect_join, "map_join")
 
     # the M+1 case, adjacent (a second map under the same flow): the child
     # exhausts its ladder — the required variant blocks + cascades.
@@ -471,8 +483,13 @@ async def test_join_failure_policy_terminality_one_number_apart(
         f'SELECT status, error_class, metadata FROM "{wf_schema}".jobs WHERE id = $1',
         required_children[1],
     )
-    assert peer is not None and peer["status"] == "cancelled", (
-        "the failed-parent propagation's decided rule: a required-join failure peer-cancels the running peers"
+    # The peer is a RUNNING body at the cascade instant, so it takes the
+    # cooperative phase-1 mark (its row and claim stay its own writer's) and
+    # the recorded cause is the same peer-failure record every other
+    # cancellation representation carries.
+    assert peer is not None and peer["status"] == "running", (
+        "the failed-parent propagation's decided rule: a required-join failure "
+        "cooperatively cancels the running peers"
     )
     peer_meta = (
         peer["metadata"]
@@ -480,6 +497,30 @@ async def test_join_failure_policy_terminality_one_number_apart(
         else json.loads(peer["metadata"] or "{}")
     )
     assert peer_meta.get("peer_cancel", {}).get("by") == "peer_failure"
+    assert peer_meta.get("cancel_phase") == "cooperative", peer_meta
+    # The root's failure is withheld until that body unwinds; its own terminal
+    # writer then records the cancelled peer (the engine's cooperative
+    # conversion keeps the peer's cause, never the body's outcome).
+    assert (await node_state(wf_conn, wf_schema, flow_id))["status"] == "running"
+    await _fail_terminal_now(
+        module_pg_pool, wf_sql, wf_conn, wf_schema, required_children[1], "r1", "peer-unwound"
+    )
+    flow_state = await node_state(wf_conn, wf_schema, flow_id)
+    assert flow_state["status"] == "running", (
+        "a peer's own terminal after the cascade leaves the root to the "
+        "maintenance leg — the run is not failed by a peer's writer"
+    )
+    # The estate's other required children are still executing; their own
+    # unwinds record the same cancelled peer terminal, and then the run
+    # terminalizes through the maintenance leg.
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled', "
+        "error_class = 'CancelledByPeerFailure', finished_at = clock_timestamp() "
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND status = 'running' "
+        "AND step_key = 'r' || (map_index)::text",
+        flow_id,
+    )
+    await sweep_join_rederive(module_pg_pool, wf_sql)
     flow_state = await node_state(wf_conn, wf_schema, flow_id)
     assert flow_state["status"] == "failed", "the flow fails closed"
     _ = collect_join

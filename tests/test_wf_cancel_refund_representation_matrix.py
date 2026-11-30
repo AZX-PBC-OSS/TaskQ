@@ -870,6 +870,50 @@ async def test_cancel_of_every_refund_representation_is_claim_exact(
         )
         return
 
+    if estate.resting_status == "running" and seat == "peer":
+        # THE COOPERATIVE PEER ARM (the heartbeat x peer cell): the cascade
+        # never terminalizes a peer whose body is still executing. The row
+        # keeps its status, its claim and its reservation, takes the peer
+        # cause plus the cooperative marker, and writes NO terminal event —
+        # its own terminal writer records the running-to-terminal event.
+        row = await wf_conn.fetchrow(
+            f"""SELECT status::text AS status, error_class, metadata, cancel_phase
+                FROM "{wf_schema}".jobs WHERE id = $1""",
+            estate.job,
+        )
+        assert row is not None
+        assert row["status"] == "running", (rep, dict(row))
+        assert row["error_class"] is None, (rep, dict(row))
+        assert int(row["cancel_phase"]) == 1, (rep, dict(row))
+        meta = _detail(row["metadata"])
+        assert meta.get("cancel_phase") == "cooperative", meta
+        assert meta.get("peer_cancel") == {
+            "by": "peer_failure",
+            "cascade_from": str(failed_parent),
+        }, meta
+        assert "wf_emit_reservation" in meta, meta
+        events_after = await wf_conn.fetchval(
+            f'SELECT count(*) FROM "{wf_schema}".job_events WHERE job_id = $1',
+            estate.job,
+        )
+        assert int(events_after) == int(events_before), (rep, events_after)
+        outer_now = await wf_conn.fetchrow(
+            f"""SELECT status::text AS status, error_class, updated_at
+                FROM "{wf_schema}".wf_step_ledger WHERE id = $1""",
+            estate.outer,
+        )
+        assert outer_now is not None
+        assert outer_now["status"] == estate.claim_status, (rep, dict(outer_now))
+        assert outer_now["error_class"] is None, dict(outer_now)
+        await _assert_decoys_untouched(wf_conn, wf_schema, estate, before_stamps)
+        independent_after = await _independent_capacity(wf_conn, wf_schema, estate.flow)
+        assert independent_after == independent_before, (
+            rep,
+            independent_before,
+            independent_after,
+        )
+        return
+
     # THE TERMINAL TRANSITION (every other cell).
     expected_class = "WorkflowCancelled" if seat == "operator" else "CancelledByPeerFailure"
     row = await wf_conn.fetchrow(

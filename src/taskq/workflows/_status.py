@@ -59,6 +59,10 @@ from typing import Final, Literal
 
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.workflows._sql import WorkflowSql
+from taskq.workflows._sql_status import (
+    CLAIMABLE_MARKERS_AT_ZERO_DEPS,
+    ordinary_member_predicate,
+)
 
 __all__ = [
     "NodeView",
@@ -128,7 +132,7 @@ class NodeView:
             return True
         if self.blocking_reason is None:
             return False
-        return self.blocking_reason not in ("join", "body_unavailable")
+        return self.blocking_reason not in CLAIMABLE_MARKERS_AT_ZERO_DEPS
 
     @property
     def counts_failed(self) -> bool:
@@ -218,12 +222,15 @@ _NEVER_GRANTED_CLASS: Final[frozenset[str]] = frozenset({"cancelled"}) | _TERMIN
 
 _NEVER_GRANTED_SQL = (
     """\
-SELECT id, step_key, status
-FROM {schema}.jobs
-WHERE (metadata->>'flow_id')::uuid = $1::uuid
-  AND metadata ? 'flow_id'
-  AND step_key <> '__flow__'
-  AND status IN ("""
+SELECT j.id, j.step_key, j.status
+FROM {schema}.jobs j
+WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
+  AND j.metadata ? 'flow_id'
+  AND j.step_key <> '__flow__'
+  AND """
+    + ordinary_member_predicate("j")
+    + """
+  AND j.status IN ("""
     + ", ".join(f"'{status}'" for status in sorted(_NEVER_GRANTED_CLASS))
     + """)
 """

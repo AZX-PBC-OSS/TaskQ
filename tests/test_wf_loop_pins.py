@@ -235,8 +235,10 @@ async def test_paused_loop_invisible_to_the_budget_sweep(
     runner = await _runner_of(app, name, wf_pool, wf_schema)
     flow_id = (await runner.create_flow()).flow_id
     # Both loop rows: 'running', deadline forced into the past.
+    loop_ids: dict[bool, Any] = {}
     for paused in (True, False):
         loop_id = new_uuid()
+        loop_ids[paused] = loop_id
         await wf_conn.execute(
             f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, max_attempts, '
             "retry_kind, status, step_key, metadata, fairness_key, budget_deadline, budget_paused) "
@@ -257,11 +259,12 @@ async def test_paused_loop_invisible_to_the_budget_sweep(
         # the paused row is invisible; the un-paused row fires. (Run the arm on a
     # pool — the function manages its own tx.)
     await sweep_loop_budget(wf_pool, runner.wsql)
+    # The two rows this test seeded — the run also carries create_flow's own
+    # static counter node, which is not this pin's subject.
     states = await wf_conn.fetch(
         f"SELECT budget_paused, status, metadata->>'iteration_state' AS state "
-        f"FROM \"{wf_schema}\".jobs WHERE (metadata->>'flow_id')::uuid = $1 "
-        "AND step_key = 'counter' ORDER BY budget_paused",
-        flow_id,
+        f'FROM "{wf_schema}".jobs WHERE id = ANY($1::uuid[])',
+        [loop_ids[True], loop_ids[False]],
     )
     by_paused = {r["budget_paused"]: r for r in states}
     assert len(by_paused) == 2

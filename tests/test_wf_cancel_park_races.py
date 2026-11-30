@@ -200,7 +200,10 @@ async def test_cancel_before_park_and_after_park_never_reenters_and_spares_sibli
         flow,
     )
     by_key = {r["step_key"]: r["status"] for r in rows}
-    assert by_key["sibling"] == "failed", by_key
+    # The sibling returns a failed body AFTER the operator's cooperative mark
+    # landed, so the cancel owns the verdict (the run's final word) and the
+    # node's terminal records 'cancelled'.
+    assert by_key["sibling"] == "cancelled", by_key
     assert by_key["sibling.sub"] == "running", (
         f"the sibling's terminal never rewrites the substep's own claim row: {by_key}"
     )
@@ -753,7 +756,6 @@ async def test_fail_closed_peer_cancel_is_a_complete_root_ordered_transition(
     for peer, expected_from in (
         (pending_peer, "pending"),
         (parked_peer, "scheduled"),
-        (running_peer, "running"),
         (reserved_peer, "pending"),
     ):
         row = await wf_conn.fetchrow(
@@ -800,14 +802,44 @@ async def test_fail_closed_peer_cancel_is_a_complete_root_ordered_transition(
         else:
             assert "released_emit_reservation_width" not in detail, detail
 
-    # THE EXACT LEDGER FENCES: the running and parked peers' OWN current
-    # claims are fenced; the SAME JOB's substep decoy row keeps its prior
+    # THE RUNNING PEER: cooperative phase-1 only. Its row stays running with
+    # the mark, its current claim stays running (its own terminal writer owns
+    # that row), and it records NO premature event.
+    running_row = await wf_conn.fetchrow(
+        f"""SELECT status::text AS status, error_class, metadata, cancel_phase,
+                   cancel_requested_at FROM "{wf_schema}".jobs WHERE id = $1""",
+        running_peer,
+    )
+    assert running_row is not None
+    assert running_row["status"] == "running", dict(running_row)
+    assert running_row["error_class"] is None, dict(running_row)
+    assert int(running_row["cancel_phase"]) == 1, dict(running_row)
+    assert running_row["cancel_requested_at"] is not None, dict(running_row)
+    running_meta = (
+        _json.loads(running_row["metadata"])
+        if isinstance(running_row["metadata"], str)
+        else dict(running_row["metadata"])
+    )
+    assert running_meta.get("cancel_phase") == "cooperative", running_meta
+    assert running_meta.get("peer_cancel", {}).get("cascade_from") == str(failed_parent), (
+        running_meta
+    )
+    running_events = await wf_conn.fetchval(
+        f"""SELECT count(*) FROM "{wf_schema}".job_events
+            WHERE job_id = $1 AND kind = 'state_change'""",
+        running_peer,
+    )
+    assert int(running_events) == 0, running_events
+
+    # THE EXACT LEDGER FENCES: the parked and reserved peers' OWN current
+    # claims are fenced; the RUNNING peer keeps its claim (its own terminal
+    # writer records it) and the SAME JOB's substep decoy row keeps its prior
     # state (the step_key leg's own direction).
     running_ledger = await wf_conn.fetchval(
         f'SELECT status::text FROM "{wf_schema}".wf_step_ledger WHERE id = $1',
         running_claim.ledger_id,
     )
-    assert running_ledger == "fenced", running_ledger
+    assert running_ledger == "running", running_ledger
     parked_fenced = await wf_conn.fetchval(
         f"""SELECT status::text FROM "{wf_schema}".wf_step_ledger
             WHERE job_id = $1 AND step_key = 'peer_parked' LIMIT 1""",
@@ -836,11 +868,12 @@ async def test_fail_closed_peer_cancel_is_a_complete_root_ordered_transition(
     )
     assert int(never_rows) == 0, never_rows
 
-    # THE DERIVED CAPACITY after: the three non-park live peers' rows and
-    # the reserved peer's reservation are gone, each moved exactly once;
-    # the blocked-stamped join remains the run's own live row.
+    # THE DERIVED CAPACITY after: the two RESTING non-park peers' rows and the
+    # reserved peer's reservation are gone, each moved exactly once; the
+    # running peer is still a live row (its own terminal settles it), and the
+    # blocked-stamped join remains the run's own live row.
     after_obs = await observe_emit_capacity(_Conn(wf_pool), wsql, flow_id=flow)
-    assert before_obs.live_rows - after_obs.live_rows == 3, (before_obs, after_obs)
+    assert before_obs.live_rows - after_obs.live_rows == 2, (before_obs, after_obs)
     assert before_obs.reservations == 2 and after_obs.reservations == 0, (
         before_obs,
         after_obs,

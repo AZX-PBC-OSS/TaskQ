@@ -704,6 +704,13 @@ class FinalizeResult:
     #: requested outcome won. Appended after the established positional fields
     #: so existing construction keeps its meaning.
     outcome: Literal["succeeded", "failed", "cancelled", "crashed", "abandoned"] | None = None
+    #: The error class the terminal CAS actually committed — the authoritative
+    #: value for every caller's projection. A cancelled-run conversion replaces
+    #: the body's class (a peer-cancelled node records
+    #: ``CancelledByPeerFailure``, an operator-cancelled one
+    #: ``WorkflowCancelled``), so a caller that echoes its own requested class
+    #: would publish a story the durable row does not carry.
+    error_class: str | None = None
 
 
 # ── The wire-shape helpers (one home; engine, fork and sweep import) ────

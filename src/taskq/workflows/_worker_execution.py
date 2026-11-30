@@ -59,7 +59,7 @@ import asyncpg
 from taskq._shield import shield_with_retrieval
 from taskq.actor_config import ActorConfig
 from taskq.backend._protocol import JobId, JobRow
-from taskq.constants import resolve_priority_stamp
+from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE, resolve_priority_stamp
 from taskq.context import CancelOrigin
 from taskq.exceptions import settlement_stage_of, tag_settlement_stage
 from taskq.obs import get_logger
@@ -165,6 +165,12 @@ SELECT CASE WHEN j.step_key IS NOT NULL AND j.step_key <> '__flow__'
        j.step_key, j.map_index, j.status::text AS status,
        root.metadata->>'workflow' AS workflow,
        j.attempt, j.claim_epoch, j.locked_by_worker,
+       -- THE DURABLE CAUSE of a cooperative cancel: a node a peer's failure
+       -- (or a loop's exhaustion) marked while the run's root still runs
+       -- records the peer cause, never the operator's class. An operator
+       -- cancel that flipped the root keeps its own vocabulary.
+       (j.metadata ? 'peer_cancel'
+        AND root.status IS DISTINCT FROM 'cancelled') AS peer_cancelled,
        l.id AS ledger_id, l.updated_at AS ledger_claimed_at
 FROM {schema}.jobs AS j
 LEFT JOIN {schema}.jobs AS root ON root.id = CASE
@@ -1388,6 +1394,12 @@ async def terminalize_operator_cancelled_claim(
         claim_epoch = cast(int, rec["claim_epoch"])
     ledger_id = JobId(rec["ledger_id"]) if rec["ledger_id"] is not None else None
     ledger_claimed_at = rec["ledger_claimed_at"]
+    # THE COMMITTED CAUSE: a peer-cancelled node records the peer cause on its
+    # job row, its ledger row and its terminal projection; only an operator
+    # cancel (or an unmarked cancellation) records ``WorkflowCancelled``.
+    from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
+
+    cancel_class = CANCEL_ORIGIN_PEER_FAILURE if rec["peer_cancelled"] else WORKFLOW_CANCELLED_CLASS
     if ledger_id is None:
         # THE CLAIM-TO-LEDGER WINDOW: the fleet's dispatch claims the jobs row
         # (running, the epoch bumped, the lock taken) BEFORE
@@ -1425,6 +1437,7 @@ async def terminalize_operator_cancelled_claim(
             step_key=str(rec["step_key"]),
             attempt=attempt,
             claim_epoch=claim_epoch,
+            error_class=cancel_class,
             acquire_timeout=acquire_timeout,
         )
     applied = await _write_cancelled_terminal(
@@ -1440,6 +1453,7 @@ async def terminalize_operator_cancelled_claim(
         claim_epoch=claim_epoch,
         ledger_id=ledger_id,
         ledger_claimed_at=ledger_claimed_at,
+        error_class=cancel_class,
         acquire_timeout=acquire_timeout,
     )
     return "applied" if applied else "fenced"
@@ -1454,6 +1468,7 @@ async def _fence_operator_cancelled_nested_claims(
     step_key: str,
     attempt: int,
     claim_epoch: int,
+    error_class: str,
     acquire_timeout: float | None = None,
 ) -> None:
     """Fence every live nested claim before the outer terminal.
@@ -1465,7 +1480,6 @@ async def _fence_operator_cancelled_nested_claims(
     the outer terminal after a failed cleanup would knowingly strand the very
     phantom this fence exists to settle, so the caller's normal retry owns it.
     """
-    from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
     from taskq.workflows.engine import render_workflow_sql
 
     wsql = render_workflow_sql(schema)
@@ -1485,7 +1499,7 @@ async def _fence_operator_cancelled_nested_claims(
             await conn.execute(
                 wsql.ledger_fence_by_id,
                 claim["id"],
-                WORKFLOW_CANCELLED_CLASS,
+                error_class,
                 claim["updated_at"],
             )
 
@@ -1551,9 +1565,10 @@ async def _write_cancelled_terminal(
     claim_epoch: int,
     ledger_id: JobId | None,
     ledger_claimed_at: Any,
+    error_class: str,
     acquire_timeout: float | None = None,
 ) -> bool:
-    """The operator-cancel terminal, once for every door that reaches it.
+    """The workflow cooperative-cancel terminal, once for every door that reaches it.
 
     Returns whether the fenced terminal landed. A refusal (an absent claim
     identity, a row a peer now owns, an already-terminal row) writes nothing
@@ -1569,7 +1584,6 @@ async def _write_cancelled_terminal(
     """
     from taskq.workflows._emit import run_pays_emit_capacity, wake_emit_backpressure
     from taskq.workflows._progress import KIND_NODE_TERMINAL, project_auto_event
-    from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
     from taskq.workflows.engine import finalize_node, render_workflow_sql
 
     # An applied terminal without its claim's ledger record would leave the
@@ -1605,8 +1619,12 @@ async def _write_cancelled_terminal(
             attempt=attempt,
             claim_epoch=claim_epoch,
             outcome="cancelled",
-            error_class=WORKFLOW_CANCELLED_CLASS,
-            error_message="cancelled by an operator before the node completed",
+            error_class=error_class,
+            error_message=(
+                "cancelled by a peer's failure before the node completed"
+                if error_class == CANCEL_ORIGIN_PEER_FAILURE
+                else "cancelled by an operator before the node completed"
+            ),
             map_index=map_index,
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
@@ -1639,7 +1657,10 @@ async def _write_cancelled_terminal(
                 payload={
                     "outcome": "cancelled",
                     "step_key": step_key,
-                    "error_class": WORKFLOW_CANCELLED_CLASS,
+                    # The committed class, read off the finalize result: a
+                    # peer-cancelled node projects the peer cause, matching its
+                    # job and ledger rows.
+                    "error_class": final.error_class or error_class,
                 },
             ),
             stage="project_auto_event",

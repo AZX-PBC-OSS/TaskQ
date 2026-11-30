@@ -15,8 +15,196 @@ from __future__ import annotations
 from typing import Final
 
 from taskq._sql_render import render as shared_render
+from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE
+from taskq.workflows._sql_claim import current_claim_join
+from taskq.workflows._sql_finalize import validated_reservation_width
+from taskq.workflows._sql_status import CLAIMABLE_MARKERS_SQL, ordinary_member_predicate
 
 __all__ = ["render_loop_sql"]
+
+#: The ordinary graph-member exclusion composed into both exhaust
+#: statements' sibling scans. The predicate is brace-free, so the loop
+#: family's renderer shares the same spelling as every other run-level read.
+_LOOP_ORDINARY_MEMBER_SQL: Final[str] = ordinary_member_predicate("s")
+
+#: The peer-failure cause stamped on a sibling the exhaustion cancels: the
+#: same cancel-origin vocabulary the fail-closed cascade writes, so a sibling
+#: settled here reads ``CancelledByPeerFailure`` on every surface (the
+#: exhausting loop is the peer that failed). ``b.cause_id`` is the winning
+#: loop row's id, projected by each statement's sibling scan.
+_LOOP_PEER_CANCEL_RECORD_SQL: Final[str] = (
+    "jsonb_build_object('peer_cancel', jsonb_build_object("
+    "'by', 'peer_failure', 'cascade_from', b.cause_id::text))"
+)
+
+
+_LOOP_SIBLING_SCAN_SQL: Final[str] = """\
+    SELECT s.id, s.status::text AS status, s.locked_by_worker, lr.id AS cause_id,
+           (s.metadata->>'flow_id')::uuid AS flow_id,
+           ((s.metadata ? 'blocking_reason')
+            AND (s.deps_pending > 0
+                 OR s.metadata->>'blocking_reason'
+                    NOT IN (__CLAIMABLE_MARKERS__))) AS resolved_representation
+    FROM {schema}.jobs s
+__sibling_association__
+    WHERE s.metadata ? 'flow_id'
+__sibling_exclusion__
+      AND s.step_key IS NOT NULL
+      AND s.step_key <> '__flow__'
+      AND __ordinary_member__
+      AND s.status IN ('pending', 'scheduled', 'running')
+    ORDER BY s.id
+    FOR UPDATE
+""".replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
+
+
+def _sibling_scan_sql(*, association: str, exclusion: str) -> str:
+    """Render the sibling selection both exhaust statements settle from — one
+    authoritative spelling of *which* rows are the run's other graph members.
+
+    The selection is the run's non-terminal ORDINARY members (the shared
+    predicate, never a private re-derivation), locked in ascending id order
+    after the root and after the statement won its loop row. The status filter
+    admits every non-terminal member, so a concurrent dispatch claim (an
+    uncommitted pending-to-running move) is waited for and then re-read
+    post-wait: the settle branches on what the lock actually handed it, never
+    on the statement's older snapshot. Without it the flow root flipped
+    'failed' under a sibling whose body was already dispatching.
+
+    Only the association to the winning loop row differs between the keyed and
+    the batched statement, so each supplies exactly that: ``association`` names
+    each sibling's flow and its cause loop row, ``exclusion`` drops the loop
+    row(s) themselves. Every other leg — the projection the settle and the
+    wake-up targets read, the ordering, and the lock — is rendered here."""
+    return (
+        _LOOP_SIBLING_SCAN_SQL.replace("__sibling_association__", association)
+        .replace("__sibling_exclusion__", exclusion)
+        .replace("__ordinary_member__", _LOOP_ORDINARY_MEMBER_SQL)
+    )
+
+
+#: The sibling settle's write set, shared by both exhaust statements: the
+#: statement's own RUNNABLE non-terminal ordinary graph members (a resolved
+#: resting representation — a join-wait row, a blocked row, a capacity park —
+#: is its own owner's and is skipped by the scan's predicate). A sibling the
+#: exhaustion wins is settled here — a running one takes only the cooperative
+#: phase-1 mark (its body is still executing; its own terminal writer records
+#: the running-to-terminal event and releases its reservation), a resting one
+#: is cancelled outright. The scan rides ``jobs_wf_flow_nodes_idx`` (the
+#: ``metadata ? 'flow_id'`` + ``step_key <> '__flow__'`` legs are restated
+#: verbatim), so its bound is one run's graph — never the jobs backlog.
+_LOOP_SIBLING_SETTLE_SQL: Final[str] = (
+    """
+settled AS (
+    UPDATE {schema}.jobs s
+    SET status = CASE
+            WHEN b.status = 'running' THEN s.status
+            ELSE 'cancelled'
+        END,
+        finished_at = CASE
+            WHEN b.status = 'running' THEN s.finished_at
+            ELSE clock_timestamp()
+        END,
+        error_class = CASE
+            WHEN b.status = 'running' THEN s.error_class
+            ELSE '__peer_cancel_class__'
+        END,
+        cancel_phase = CASE
+            WHEN b.status = 'running' THEN GREATEST(s.cancel_phase, 1)
+            ELSE s.cancel_phase
+        END,
+        cancel_requested_at = CASE
+            WHEN b.status = 'running'
+                THEN COALESCE(s.cancel_requested_at, clock_timestamp())
+            ELSE s.cancel_requested_at
+        END,
+        metadata = CASE
+            WHEN b.status = 'running'
+                THEN s.metadata || '{{"cancel_phase": "cooperative"}}'::jsonb
+                     || __peer_cancel_record__
+            ELSE (s.metadata - 'wf_emit_reservation') || __peer_cancel_record__
+        END
+    FROM siblings b
+    WHERE s.id = b.id
+      -- The settled set is the run's RUNNABLE resting work plus every running
+      -- member. One shape is left to its own owner: a RESOLVED resting
+      -- representation — a join-wait row, a blocked row, a capacity park (see
+      -- the scan's own predicate). A fired join's retained ``join`` marker and
+      -- a ``body_unavailable`` loudness record are NOT resolutions when
+      -- ``deps_pending = 0``: those rows are claimable work, so the exhaust
+      -- must cancel them rather than strand them on a dead root.
+      --
+      -- The park is deliberately NOT settled: the capacity contract makes the
+      -- terminal root the park's owner (the promotion CAS refuses a terminal
+      -- root, the source stays scheduled with zero wakes, and the pending
+      -- intent is the operator-facing record). Settling it here would rewrite
+      -- that contract from the wrong seat. What must NOT survive is the rest
+      -- of the run's resting work: the terminal-root dispatch fence never
+      -- claims it, so leaving it would strand it forever.
+      -- The skipped shapes are still LOCKED by the scan above, so a concurrent
+      -- promotion of one is serialized on this statement.
+      AND (
+          b.status = 'running'
+          OR NOT b.resolved_representation
+      )
+    RETURNING s.id, b.status AS from_state, (b.status = 'running') AS cooperative,
+              b.cause_id, b.flow_id, s.locked_by_worker, s.claim_epoch, s.step_key, s.map_index,
+              __validated_reservation_width__ AS released_emit_reservation_width
+),
+cancelled_siblings AS MATERIALIZED (
+    SELECT * FROM settled WHERE NOT cooperative
+),
+-- The settled siblings' exact current claims: the same association core
+-- every other cancel-fence seat renders (job id + claim epoch + step key +
+-- null-safe map index), read in THIS statement's snapshot for the first
+-- fence only. A claim that commits while this statement waits on a sibling's
+-- row lock is invisible here, so the caller runs the post-win fence over
+-- ``cancelled_sibling_ids`` in the same transaction — one authority per
+-- snapshot, exactly once per winner.
+cancelled_sibling_claims AS MATERIALIZED (
+    SELECT f.id AS job_id, l.id AS ledger_id, l.updated_at AS claimed_at,
+           l.attempt AS claim_attempt
+    FROM cancelled_siblings f
+    JOIN {schema}.wf_step_ledger l
+      ON __current_claim_join__
+),
+fenced_ledger AS (
+    UPDATE {schema}.wf_step_ledger l
+    SET status = 'fenced', error_class = '__peer_cancel_class__',
+        updated_at = clock_timestamp()
+    FROM cancelled_sibling_claims c
+    WHERE l.id = c.ledger_id
+      AND l.updated_at = c.claimed_at
+    RETURNING l.id
+),
+evt AS (
+    -- Every resting sibling this settle actually terminalized gets exactly
+    -- one truthful transition, including a never-claimed pending row (the
+    -- optional claim association only adds detail). A cooperatively marked
+    -- running sibling is absent: its own terminal writer owns that event.
+    INSERT INTO {schema}.job_events
+    (job_id, occurred_at, kind, detail)
+    SELECT f.id, clock_timestamp(), 'state_change',
+           jsonb_strip_nulls(jsonb_build_object(
+               'from_state', f.from_state,
+               'to_state', 'cancelled',
+               'error_class', '__peer_cancel_class__',
+               'peer_cancel', jsonb_build_object(
+                   'by', 'peer_failure', 'cascade_from', f.cause_id::text),
+               'claim_attempt', c.claim_attempt,
+               'released_emit_reservation_width', f.released_emit_reservation_width
+           ))
+    FROM cancelled_siblings f
+    LEFT JOIN cancelled_sibling_claims c ON c.job_id = f.id
+),
+""".replace("__peer_cancel_class__", CANCEL_ORIGIN_PEER_FAILURE)
+    .replace("__peer_cancel_record__", _LOOP_PEER_CANCEL_RECORD_SQL)
+    .replace("__validated_reservation_width__", validated_reservation_width("OLD"))
+    .replace(
+        "__current_claim_join__",
+        current_claim_join("f", "l", ("running", "awaited", "crashed")),
+    )
+)
 
 
 def render_loop_sql(template: str, schema: str) -> str:
@@ -118,7 +306,8 @@ RETURNING (metadata->>'iteration')::int AS iteration
 #: committed, the statement writes nothing and answers the ``cancelled``
 #: flag instead: the caller then applies the engine's own cancelled terminal
 #: (the body-shaped failure is never a second verdict beside the operator's).
-LOOP_EXHAUST_SQL = """\
+LOOP_EXHAUST_SQL = (
+    """\
 WITH root_state AS MATERIALIZED (
     -- THE RUN'S OWN VERDICT, read before the loop's terminal: when an
     -- operator cancel has already committed, the loop's failure write does
@@ -168,6 +357,11 @@ loop_row AS (
       AND NOT (SELECT cancelled FROM root_state)
     RETURNING id, (metadata->>'flow_id')::uuid AS flow_id
 ),
+siblings AS MATERIALIZED (
+    -- THE RUN'S OTHER ORDINARY GRAPH MEMBERS (the shared scan body); the
+    -- cause of each settle is this statement's own winning loop row.
+__sibling_scan__),
+__sibling_settle__
 -- THE LEDGER-TRUTH LAW at the loop's own exhaustion: the winning CAS's
 -- terminal record rides THIS statement — the LOOP'S OWN ledger row takes
 -- the 'failed' terminal with the exhaust's own named class, keyed on the
@@ -193,6 +387,10 @@ loop_ledger AS (
       AND l.status IN ('running', 'awaited', 'crashed')
 ),
 flow_terminal AS (
+    -- THE GATED ROOT FAILURE: the root fails only once NO settled sibling is
+    -- still running. A cooperatively marked sibling withholds the failure, and
+    -- the run's maintenance leg finalizes the root once that body unwinds —
+    -- the same deferred-failure contract the fail-closed cascade carries.
     UPDATE {schema}.jobs f
     SET status = 'failed',
         error_class = $2,
@@ -200,14 +398,39 @@ flow_terminal AS (
     WHERE (SELECT flow_id FROM loop_row) IS NOT NULL
       AND f.id = (SELECT flow_id FROM loop_row)
       AND f.status NOT IN {terminal}
+      AND NOT EXISTS (SELECT 1 FROM settled WHERE cooperative)
     RETURNING f.id
 )
 SELECT (SELECT count(*) FROM loop_row) AS loop_exhausted,
        (SELECT count(*) FROM flow_terminal) AS flow_terminalized,
        -- The cancellation read: true means this exhaustion wrote nothing and
        -- the caller applies the engine's cancelled terminal instead.
-       (SELECT cancelled FROM root_state) AS cancelled
-"""
+       (SELECT cancelled FROM root_state) AS cancelled,
+       -- THE SETTLED SIBLINGS for the caller's in-transaction post-win fence:
+       -- a claim that committed while this statement waited on a sibling's row
+       -- lock is invisible to the fence above.
+       (SELECT coalesce(array_agg(id), '{}'::uuid[]) FROM cancelled_siblings)
+           AS cancelled_sibling_ids,
+       -- THE POST-COMMIT WAKE-UP TARGETS: the workers holding a sibling this
+       -- statement cooperatively marked, so a body learns of the mark without
+       -- waiting for the next heartbeat cancel poll (the durable backstop).
+       (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                   'id', id, 'locked_by_worker', locked_by_worker)), '[]'::jsonb)
+        FROM settled
+        WHERE cooperative AND locked_by_worker IS NOT NULL)
+           AS notify_targets
+""".replace("__ordinary_member__", _LOOP_ORDINARY_MEMBER_SQL)
+    .replace("__sibling_settle__", _LOOP_SIBLING_SETTLE_SQL)
+    .replace(
+        "__sibling_scan__",
+        _sibling_scan_sql(
+            association=(
+                "    JOIN loop_row lr\n      ON (s.metadata->>'flow_id')::uuid = lr.flow_id"
+            ),
+            exclusion="      AND s.id <> lr.id",
+        ),
+    )
+)
 
 #: the named state is the record; the escalation actor's enqueue rides the same
 #: outbox the fired joins use (no second delivery mechanism).
@@ -228,7 +451,8 @@ VALUES ($1, $2, $3, $4, $5::jsonb)
 #: is the FIRST winner's in the batch's order (DISTINCT ON the flow id by
 #: ordinal), the same first-writer-wins the sequential per-row statements
 #: produced.
-LOOP_EXHAUST_BATCH_SQL = """\
+LOOP_EXHAUST_BATCH_SQL = (
+    """\
 WITH batch AS (
     SELECT b.loop_id, b.error_class, b.exhaust_meta, b.message,
            b.worker, b.attempt, b.claim_epoch, b.step_key, b.map_index, b.ord
@@ -236,25 +460,40 @@ WITH batch AS (
                 $5::uuid[], $6::int[], $7::bigint[], $8::text[], $9::bigint[])
         WITH ORDINALITY AS b(loop_id, error_class, exhaust_meta, message, worker, attempt, claim_epoch, step_key, map_index, ord)
 ),
-root_state AS MATERIALIZED (
+batch_roots AS MATERIALIZED (
+    SELECT b.loop_id, b.ord,
+           (SELECT (j.metadata->>'flow_id')::uuid
+            FROM {schema}.jobs j WHERE j.id = b.loop_id) AS flow_id
+    FROM batch b
+),
+distinct_roots AS MATERIALIZED (
+    SELECT DISTINCT flow_id FROM batch_roots WHERE flow_id IS NOT NULL
+),
+locked_roots AS MATERIALIZED (
     -- Root-before-node arbitration for the batch, exactly as the keyed
     -- exhaust and the engine's finalize do it. The candidate read takes no
     -- node lock: holding one here while the cancel holds the root and waits
     -- for that node would deadlock the terminal against the operator. This
-    -- CTE takes each run root first, in candidate order; the loop UPDATE's
-    -- claim CAS below remains the node-write fence. A root the cancel
-    -- already flipped suppresses the failure write even when the candidate
-    -- was read before that cancel committed.
-    SELECT b.loop_id,
-           COALESCE((
-               SELECT r.status = 'cancelled'
-               FROM {schema}.jobs r
-               WHERE r.id = (SELECT (j.metadata->>'flow_id')::uuid
-                             FROM {schema}.jobs j WHERE j.id = b.loop_id)
-               FOR UPDATE
-           ), false) AS cancelled
-    FROM batch b
-    ORDER BY b.ord
+    -- CTE takes each DISTINCT run root ONCE, in ASCENDING ROOT ID ORDER —
+    -- the canonical order every other root-locking transaction uses, so a
+    -- batch whose candidate array happens to arrive in a different order can
+    -- no longer invert the lock order against them. The `cancelled` verdict
+    -- is read INSIDE the locking statement: when an operator cancel commits
+    -- while this statement waits for the root, the post-wait re-read decides
+    -- from the committed row, so `root_state` below (which reads no jobs row
+    -- of its own) cannot resurrect the pre-wait snapshot's answer.
+    SELECT r.id AS flow_id,
+           (r.status = 'cancelled') AS cancelled
+    FROM {schema}.jobs r
+    WHERE r.id IN (SELECT flow_id FROM distinct_roots)
+    ORDER BY r.id
+    FOR UPDATE
+),
+root_state AS MATERIALIZED (
+    SELECT br.loop_id,
+           COALESCE(lr.cancelled, false) AS cancelled
+    FROM batch_roots br
+    LEFT JOIN locked_roots lr ON lr.flow_id = br.flow_id
 ),
 loop_row AS (
     UPDATE {schema}.jobs j
@@ -276,6 +515,12 @@ loop_row AS (
       AND NOT (SELECT rs.cancelled FROM root_state rs WHERE rs.loop_id = b.loop_id)
     RETURNING j.id, (j.metadata->>'flow_id')::uuid AS flow_id, b.error_class, b.ord
 ),
+siblings AS MATERIALIZED (
+    -- THE WINNING RUNS' OTHER ORDINARY GRAPH MEMBERS (the shared scan body).
+    -- The cause of each settle is the flow's FIRST winning loop row in the
+    -- batch's order (the same first-writer-wins the root's error class uses).
+__sibling_scan__),
+__sibling_settle__
 -- THE LEDGER-TRUTH LAW at the batched exhaustion: each winner's OWN ledger
 -- row takes the 'failed' terminal with the exhaust's own class, keyed on
 -- the LEDGER ARBITER (flow, step_key, COALESCE(map_index,-1), attempt,
@@ -312,9 +557,50 @@ flow_terminal AS (
     ) w
     WHERE f.id = w.flow_id
       AND f.status NOT IN {terminal}
+      -- THE GATED ROOT FAILURE: a flow whose sibling was cooperatively marked
+      -- stays running until that body unwinds; the maintenance leg finalizes it
+      -- then (the deferred-failure contract the fail-closed cascade shares).
+      AND NOT EXISTS (
+          SELECT 1 FROM settled st
+          WHERE st.cooperative AND st.flow_id = f.id
+      )
 )
-SELECT id, flow_id FROM loop_row
-"""
+SELECT id, flow_id,
+       -- THE SETTLED SIBLINGS for the caller's in-transaction post-win fence.
+       -- Scope each aggregate to THIS winner's flow: the caller concatenates
+       -- the winners' sets, so a batch-wide aggregate repeated on every row
+       -- would fence and notify the same sibling once per winning loop.
+       (SELECT coalesce(array_agg(cs.id), '{}'::uuid[])
+        FROM cancelled_siblings cs
+        WHERE cs.flow_id = loop_row.flow_id)
+           AS cancelled_sibling_ids,
+       -- THE POST-COMMIT WAKE-UP TARGETS: the workers holding a sibling this
+       -- statement cooperatively marked in THIS winner's flow.
+       (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                   'id', st.id, 'locked_by_worker', st.locked_by_worker)), '[]'::jsonb)
+        FROM settled st
+        WHERE st.flow_id = loop_row.flow_id
+          AND st.cooperative AND st.locked_by_worker IS NOT NULL)
+           AS notify_targets
+FROM loop_row
+""".replace("__ordinary_member__", _LOOP_ORDINARY_MEMBER_SQL)
+    .replace("__sibling_settle__", _LOOP_SIBLING_SETTLE_SQL)
+    .replace(
+        "__sibling_scan__",
+        _sibling_scan_sql(
+            association=(
+                "    JOIN LATERAL (\n"
+                "        SELECT l.id\n"
+                "        FROM loop_row l\n"
+                "        WHERE l.flow_id = (s.metadata->>'flow_id')::uuid\n"
+                "        ORDER BY l.ord\n"
+                "        LIMIT 1\n"
+                "    ) lr ON TRUE"
+            ),
+            exclusion="      AND NOT (s.id = ANY(ARRAY(SELECT id FROM loop_row)))",
+        ),
+    )
+)
 #: The value-shape guard for a loop row's ``metadata.flow_id`` link. The
 #: key is caller-settable (``jobs.enqueue(metadata=...)`` validates shape,
 #: never which keys a caller may use), so the text is NOT castable to uuid on
