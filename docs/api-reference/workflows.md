@@ -136,6 +136,23 @@ excluded — once outside the transaction, then again inside it under the
 run's intent/admission lock, so concurrent emitters of one run cannot both
 admit past the bound.
 
+Only a compiled `chain_source` node owns this face. It is the one node kind
+carrying the durable `wf_source_logical_attempt` the park restores, so its
+replay resumes at the same `ctx.attempt` the run's wait answers were minted
+under. Calling `ctx.emit_batch` from any other body (`step`, a `map_source`
+source or item, a `route` source or arm, or a `Chain` step) — or letting an
+`EmitBackpressure` escape one, directly, inside an `ExceptionGroup`, or
+through an explicit `__cause__` — fails closed deterministically with
+`taskq.workflows.EmitOutsideChainSourceError`: no emit child, edge, or cursor
+is written, nothing parks, and the node terminal-fails on its first attempt
+with that class on the record (unless another deterministic authoring failure
+in the same exception tree takes precedence). A `loop` body carries no claim
+view at all, so `ctx.emit_batch` there raises `WorkflowRunError`
+(`"without this node's claim view"`) before
+the emit face, and a raised `EmitBackpressure` exhausts the loop as a body
+failure whose record names `EmitOutsideChainSourceError`. The remedy is in
+the message: move the emit into a `chain_source(...)` body.
+
 When the page does not fit, `emit_batch` raises
 `taskq.workflows.EmitBackpressure` — a typed capacity control, not an error:
 no child, edge, or cursor row exists when it escapes. The source runner then

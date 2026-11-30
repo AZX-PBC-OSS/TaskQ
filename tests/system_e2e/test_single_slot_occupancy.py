@@ -1,38 +1,12 @@
 # ruff: noqa: S608  # Why: every query's schema identifier comes from the fixture-validated schema name and every value is $-bound; only the f-string interpolation of the schema is flagged.
-"""The §9 control 7: the occupancy at the cap — `max_in_flight=1`, the
-consuming child's own `max_concurrent=1` (the actor's own capacity gate,
-seeded on the child cohort's `actor_config` row), all slots occupied by
-same-run children plus one parked source. Terminalizing one child makes
-progress WITHOUT a free slot for the wake (the promotion is the drain's
-own row flip under the run's locks — a wake is never a worker task), the
-next single-record page emits and the run completes, and UNRELATED work
-on the same capped actor progresses through the same gate.
+"""A parked source must wake without consuming a capped child actor slot.
 
-RATIONALE (the contract's own naming): this is the occupancy failure
-Kestra/Argo-class engines exhibit — the wake of a blocked run is
-delivered BY a worker task that consumes the same capacity the run's own
-children hold; with every slot occupied by same-run children the wake's
-own task queues behind the children, and the run can never make
-progress. TaskQ's park/wake pair is slot-free by construction: the park
-releases the source's claim entirely (no owner, no lease, no slot), and
-the promotion is a row flip the drain performs — the control proves the
-law at the cap.
-
-THE DURABLE PROOFS (no live-window race):
-* **the cap's own serial law**: every child of the capped actor ran
-  inside a pairwise-DISJOINT ``[started_at, finished_at]`` interval —
-  read from the rows after the fact; a second concurrent child under
-  ``max_concurrent=1`` is the cap's own violation, and any occupancy
-  deadlock (the wake needing a slot) shows as a run that never
-  completes;
-* **the park/wake record**: the source's own ``wakes`` counter (a wake
-  follows only a park) with the logical attempt unchanged — the run's
-  own park → wake → next-page cycle happened under the cap;
-* **the unrelated work's own progress**: the second run's child ran and
-  completed THROUGH the same capped actor.
-
-Both one-worker and two-worker variants run the same shape: the pod
-count changes who executes the bodies, never the wake's slot-free law.
+With `max_in_flight=1` and the child actor at `max_concurrent=1`, one child
+terminal promotes the source through a database row flip rather than a worker
+task. The next page then emits and both the original and an unrelated run
+complete through the same capped actor. Durable child intervals prove serial
+execution, while the source's wake counter and unchanged logical attempt prove
+the park/wake cycle. One- and two-worker variants exercise the same contract.
 """
 
 from __future__ import annotations
@@ -46,19 +20,19 @@ import asyncpg
 import pytest
 
 from taskq.testing.fixtures import ModulePgSchema
-from tests.system_e2e import _p2_saturation_worker as entry
+from tests.system_e2e import _emit_saturation_worker as entry
 
 pytestmark = [pytest.mark.system, pytest.mark.integration]
 
-_QUEUES = f"{entry.SOURCE_QUEUE},{entry.C7_CHILD_QUEUE}"
+_QUEUES = f"{entry.SOURCE_QUEUE},{entry.OCCUPANCY_CHILD_QUEUE}"
 
 
 async def _seed_gate(pool: asyncpg.Pool, schema: str, hold_s: float) -> None:
     await pool.execute(
-        f'CREATE TABLE IF NOT EXISTS "{schema}".p2sat_c7_gate (id int PRIMARY KEY, hold_s float8)'
+        f'CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_occupancy_gate (id int PRIMARY KEY, hold_s float8)'
     )
     await pool.execute(
-        f'INSERT INTO "{schema}".p2sat_c7_gate (id, hold_s) VALUES (1, $1) '
+        f'INSERT INTO "{schema}".emit_saturation_occupancy_gate (id, hold_s) VALUES (1, $1) '
         "ON CONFLICT (id) DO UPDATE SET hold_s = $1",
         hold_s,
     )
@@ -81,19 +55,21 @@ async def _run_variant(
         # control (the shipped operator-side pattern; the projection's
         # default capacity_owner='operator' never overwrites an
         # operator's own capacity).
-        runner = FlowRunner(entry.p2sat_app.get("c7_occupancy_flow"), pool, schema)
+        runner = FlowRunner(
+            entry.emit_saturation_app.get("single_slot_occupancy_flow"), pool, schema
+        )
         flow_id = str((await runner.create_flow()).flow_id)
         await pool.execute(
             f"""INSERT INTO "{schema}".actor_config (actor, queue, max_concurrent, metadata)
                 VALUES ($1, $2, 1, $3::jsonb)
                 ON CONFLICT (actor) DO UPDATE SET max_concurrent = 1""",
-            "p2sat_c7_child",
-            entry.C7_CHILD_QUEUE,
+            "emit_saturation_occupancy_child",
+            entry.OCCUPANCY_CHILD_QUEUE,
             _json.dumps({"workflow_actor": True}),
         )
         row = await pool.fetchrow(
             f'SELECT max_concurrent FROM "{schema}".actor_config WHERE actor = $1',
-            "p2sat_c7_child",
+            "emit_saturation_occupancy_child",
         )
         assert row is not None and int(row["max_concurrent"]) == 1, row
         # THE UNRELATED WORK: a second run on the SAME capped actor — its
@@ -107,9 +83,11 @@ async def _run_variant(
                     conn,
                     pg_dsn,
                     schema,
-                    tag=f"c7-occ-{workers}w-{index}",
-                    entry="tests.system_e2e._p2_saturation_worker",
-                    log_sink=str(log_dir / f"p2-system-c7-occ-{workers}w-{index}.worker.log"),
+                    tag=f"occupancy-{workers}w-{index}",
+                    entry="tests.system_e2e._emit_saturation_worker",
+                    log_sink=str(
+                        log_dir / f"emit-saturation-system-occupancy-{workers}w-{index}.worker.log"
+                    ),
                     extra_env={
                         "TASKQ_QUEUES": _QUEUES,
                         "TASKQ_MAX_CONCURRENCY": "4",
@@ -152,7 +130,7 @@ async def _run_variant(
             f"""SELECT (metadata->>'flow_id')::uuid AS f, map_index::int AS m,
                        started_at, finished_at
                 FROM "{schema}".jobs
-                WHERE actor = 'p2sat_c7_child' AND status = 'succeeded'
+                WHERE actor = 'emit_saturation_occupancy_child' AND status = 'succeeded'
                 ORDER BY started_at"""
         )
         assert len(kids) >= 4, len(kids)
@@ -185,7 +163,7 @@ async def _run_variant(
             assert all(r["started_at"] is not None for r in run_kids)
 
         print(
-            f"C7-OCCUPANCY-COMPLETE workers={workers} children={len(kids)} "
+            f"OCCUPANCY-COMPLETE workers={workers} children={len(kids)} "
             "cap_serial_law=pairwise_disjoint park_wake_cycle=completed",
             flush=True,
         )

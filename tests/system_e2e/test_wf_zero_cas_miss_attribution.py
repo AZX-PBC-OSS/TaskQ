@@ -1,33 +1,12 @@
 # ruff: noqa: S608  # Why: every query's schema identifier comes from the fixture-validated schema name and every value is $-bound; only the f-string interpolation of the schema is flagged.
-"""The §9 control 11: the zero-CAS miss does not spin or yield forever,
-and the next arms are the bounded ones — never a harness-invoked extra
-drain.
+"""A lost promotion CAS must terminate cleanly and attribute later work.
 
-* **The zero-CAS miss (the race).** A SEEDED bounded estate (the §9.2
-  pattern: the exact §2.2 park row with its un-moved cursor, one live
-  child, one pending intent) makes the parked source FIT — the real
-  promotion primitive :func:`wake_emit_backpressure` (the same function
-  every arm calls) reads the fitting candidate and its CAS lands on the
-  park row. The control holds the park row's own lock, starts a
-  cancel-shaped row flip (the same terminal shape the vanilla cancel writes
-  for a never-started row — its lock request enqueues FIRST; the generic
-  cancel verb itself now skips workflow nodes by design), then the drain
-  (its CAS enqueues SECOND), releases
-  when both are queued (the census's own candidate-read receipt + the
-  queued waiters), and the cancel wins the row: the CAS re-evaluates
-  the moved row and matches ZERO — the miss. Asserts: zero promotions,
-  the generation still pending, the drain ENDED (no spin), the source
-  cancelled with its key removed (§2.4's own cancel law), and an
-  unrelated flow draining normally right after.
-* **The attributed next arms (a second real OS process).** The second
-  process runs the real direct driver to its verdict over the SAME
-  flow: its own initial backfill (the §5.3 B term) observes the real
-  rows (the source is cancelled — no fitting candidate), marks
-  ``handled_generation = wake_generation``, and completes the intent;
-  the live child's own body runs and terminalizes THERE. The process
-  prints its own census: EXACTLY the bounded arms (one drain — the
-  backfill — with zero fitted grants), never a third unattributed arm,
-  and the intent's handled generation equals its wake generation.
+A cancel-shaped row flip wins the lock race against a fitting parked source,
+so the promotion CAS re-evaluates the moved row and matches nothing. The drain
+must return with zero promotions and leave the intent pending without spinning.
+A second operating-system process then drives the same flow: its initial
+backfill settles the intent without another promotion, the live child finishes,
+and an unrelated flow drains normally.
 """
 
 from __future__ import annotations
@@ -285,8 +264,8 @@ async def _race_phase(
             with contextlib.suppress(asyncio.CancelledError):
                 await cancel_task
 
-    # THE MISS'S OWN STATE: the source cancelled, the key removed (the
-    # §2.4 cancel law); the generation STILL pending.
+    # THE MISS'S OWN STATE: the source cancelled with its reservation key
+    # removed; the generation is still pending.
     src = await pool.fetchrow(
         f'SELECT status::text AS status, metadata FROM "{schema}".jobs WHERE id = $1::uuid',
         source_id,
@@ -320,23 +299,23 @@ async def _race_phase(
     # THE ATTRIBUTED NEXT ARMS: a SECOND REAL OS PROCESS drives the run
     # to its verdict — its own initial backfill + its own producing
     # bodies. No harness-invoked drain exists.
-    driver_script = tmp_path / "c11_driver.py"
+    driver_script = tmp_path / "zero_cas_driver.py"
     await asyncio.to_thread(
         driver_script.write_text,
         "import asyncio, json, sys\n"
         "import asyncpg\n"
         f"sys.path.insert(0, {_WORKTREE_SRC!r})\n"
         f"sys.path.insert(0, {os.getcwd()!r})\n"
-        "from tests.system_e2e import _p2_saturation_worker as entry\n"
+        "from tests.system_e2e import _emit_saturation_worker as entry\n"
         "from taskq.workflows import FlowRunner\n"
         "\n"
         "async def main() -> None:\n"
         "    flow_id, dsn, schema = sys.argv[1], sys.argv[2], sys.argv[3]\n"
         "    pool = await asyncpg.create_pool(dsn, min_size=2, max_size=4)\n"
-        "    runner = FlowRunner(entry.p2sat_app.get('c4_kill_recovery_flow'), pool, schema)\n"
+        "    runner = FlowRunner(entry.emit_saturation_app.get('emit_capacity_kill_recovery_flow'), pool, schema)\n"
         "    verdict = await runner.drive(flow_id, tick=0.05, max_ticks=200)\n"
         "    from taskq.workflows._emit import COUNTERS\n"
-        "    print('C11-DRIVER-CENSUS ' + json.dumps(\n"
+        "    print('ZERO-CAS-DRIVER-CENSUS ' + json.dumps(\n"
         "        {'verdict': verdict, 'census': COUNTERS.snapshot()}), flush=True)\n"
         "    await pool.close()\n"
         "\n"
@@ -354,7 +333,7 @@ async def _race_phase(
         stderr=asyncio.subprocess.STDOUT,
     )
     stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=240)
-    lines = [ln for ln in stdout.decode().splitlines() if ln.startswith("C11-DRIVER-CENSUS")]
+    lines = [ln for ln in stdout.decode().splitlines() if ln.startswith("ZERO-CAS-DRIVER-CENSUS")]
     assert lines, stdout.decode()[-2000:]
     payload = _json.loads(lines[-1].split(" ", 1)[1])
     assert payload["verdict"] == "terminal", payload
@@ -365,7 +344,7 @@ async def _race_phase(
     # the cancelled source was never resurrected.
     assert int(census.get("flow_drains", 0)) == 1, census
     assert int(census.get("fitted_grants", 0)) == 0, census
-    # THE READ FAMILY'S OWN IDENTITY ON THE MISS SHAPE (A10): one entered
+    # THE READ FAMILY'S OWN IDENTITY ON THE MISS SHAPE: one entered
     # drain transaction, zero grants — the read pair is exactly
     # 2 * (G + D) = 2 (the miss ends the invocation at its first CAS).
     assert (

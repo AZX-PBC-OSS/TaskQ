@@ -132,6 +132,7 @@ from taskq.workflows.api._runner_codec import (
 )
 from taskq.workflows.api._runner_defer import DeferOps
 from taskq.workflows.api._runner_errors import (
+    EmitOutsideChainSourceError,
     SkippedFanOutSourceError,
     VanishedNodeError,
     WorkflowRunCancelledError,
@@ -1853,7 +1854,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         result: dict[str, object] | None = None
         collected: list[object] | None = None  # the join's full pack before the cap (#744)
         logical_attempt = attempt
-        if node is not None and node.kind == "chain_source":
+        is_chain_source = node is not None and node.kind == "chain_source"
+        if is_chain_source:
             from taskq.workflows.api._attempt import resolve_source_logical_attempt
 
             # The durable carrier is the only public source attempt authority;
@@ -1872,6 +1874,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 map_index=row["map_index"],
                 ledger_id=ledger_id,
                 worker_id=self._worker_id,
+                is_chain_source=is_chain_source,
                 workflow_name=self.compiled.name,
                 redact=self._redact_hook(),
                 progress=emitter,
@@ -1894,6 +1897,39 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # after its claim is released.
             await emitter.aclose()
             raise
+
+        async def _route_deterministic_refusal(exc: Exception) -> str:
+            """Route a deterministic authoring refusal to the ladder.
+
+            The identity/schema/fan-in refusals and the emit face's
+            :class:`EmitOutsideChainSourceError` are deterministic authoring
+            failures: routing them through the machinery reclaim boundary
+            would re-crash the same statement forever. They terminal-fail on
+            the first attempt with the named class on the record. The emitter
+            closes first — the refusal can arrive straight from the body
+            boundary, where the buffer is still armed (the close is an
+            idempotent no-op for the finalize seats, which already closed it)."""
+            await emitter.aclose()
+            route = await self._ladder_or_fail(
+                flow_id,
+                row,
+                attempt,
+                node,
+                exc,
+                claim_epoch=claim_epoch,
+                ledger_id=ledger_id,
+                ledger_claimed_at=ledger_claimed_at,
+            )
+            if route == "deferred":
+                return "deferred"
+            if route in ("cancelled", "fenced"):
+                # A fenced attempt wrote no terminal: it is not a laddered
+                # failure and must not emit the ladder's retried=False event
+                # (the caller's label echoes the ledger row, which says fenced).
+                return route
+            record_step_laddered(trace.get_current_span(), exc, retried=route == "retried")
+            return "laddered"
+
         try:
             # the parents' results' read and the arg resolution ran before the
             # try — a resolution failure (a parent with no result yet, a
@@ -2134,8 +2170,23 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             return "fenced"
         except EmitBackpressure as exc:
             # Ordinary whole-page capacity is control flow, never an error
-            # ladder. The dedicated park commits before the one fresh recheck;
+            # ladder — but only for the node kind that can resume from it. A
+            # ``chain_source`` owns the durable logical attempt the refunded
+            # park restores, so its replay keeps the ``call:1..attempt`` answer
+            # window. Any other body re-claims at attempt 1 with no carrier
+            # (the answers delivered at attempt >= 2 fall out of the window),
+            # so its page emit or forged park is the deterministic authoring
+            # refusal. The dedicated park commits before the one fresh recheck;
             # cancellation still uses the existing claim-fenced terminal door.
+            # The direct catch must apply the same deterministic-first rule as
+            # the generic embedded arm: an explicit deterministic __cause__ is
+            # the authoring failure to record, not the backpressure wrapper.
+            if is_deterministic_authoring_failure(exc):
+                return await _route_deterministic_refusal(exc)
+            if not is_chain_source:
+                return await _route_deterministic_refusal(
+                    EmitOutsideChainSourceError(row["step_key"], cause=exc)
+                )
             await emitter.aclose()
             return await self._defer_step(
                 flow_id,
@@ -2209,13 +2260,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # direct catch above — the park door receives the ACTUAL leaf
             # object (its validated page/bound/outstanding facts), the
             # exact same close/park/post-commit path, never the generic
-            # ladder's three-attempt burn of the identical page. An
-            # exception with no such leaf follows the old generic route.
+            # ladder's three-attempt burn of the identical page. Outside a
+            # ``chain_source`` it is instead the same authoring refusal the
+            # direct catch names. An exception with no such leaf follows the
+            # old generic route.
             from taskq.workflows._emit import EmitBackpressure as _EmitBackpressure
 
             if not is_deterministic_authoring_failure(exc):
                 embedded_bp = find_embedded_exception(exc, (_EmitBackpressure,))
                 if embedded_bp is not None:
+                    if not is_chain_source:
+                        return await _route_deterministic_refusal(
+                            EmitOutsideChainSourceError(row["step_key"], cause=exc)
+                        )
                     return await self._defer_step(
                         flow_id,
                         row,
@@ -2250,34 +2307,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
         from taskq.workflows._emit import MapIndexExhaustedError
         from taskq.workflows._types import MapIndexSchemaError
-
-        async def _route_finalize_refusal(exc: Exception) -> str:
-            """Route a deterministic finalize-face refusal to the ladder.
-
-            The identity/schema/fan-in refusals are deterministic authoring
-            failures: routing them through the machinery reclaim boundary would
-            re-crash the same statement forever. They terminal-fail on the first
-            attempt with the named class on the record."""
-            await emitter.aclose()
-            route = await self._ladder_or_fail(
-                flow_id,
-                row,
-                attempt,
-                node,
-                exc,
-                claim_epoch=claim_epoch,
-                ledger_id=ledger_id,
-                ledger_claimed_at=ledger_claimed_at,
-            )
-            if route == "deferred":
-                return "deferred"
-            if route in ("cancelled", "fenced"):
-                # A fenced attempt wrote no terminal: it is not a laddered
-                # failure and must not emit the ladder's retried=False event
-                # (the caller's label echoes the ledger row, which says fenced).
-                return route
-            record_step_laddered(trace.get_current_span(), exc, retried=route == "retried")
-            return "laddered"
 
         try:
             # everything from here to the return is the machinery's own
@@ -2328,7 +2357,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     MapIndexSchemaError,
                     _EngineRouterNotTotal,
                 ) as exc:
-                    return await _route_finalize_refusal(exc)
+                    return await _route_deterministic_refusal(exc)
                 return _committed_success_label(chain_final)
             if cache_hit is not None:
                 # a fault escaping this finalize is the machinery's seat, never
@@ -2359,7 +2388,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     MapIndexSchemaError,
                     _RouteForkMissingError,
                 ) as exc:
-                    return await _route_finalize_refusal(exc)
+                    return await _route_deterministic_refusal(exc)
                 if final.applied and final.outcome == "succeeded":
                     await self._write_cache_receipt(
                         JobId(row["id"]), row["step_key"], flow_id, cache_hit
@@ -2396,7 +2425,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 MapIndexSchemaError,
                 _RouteForkMissingError,
             ) as exc:
-                return await _route_finalize_refusal(exc)
+                return await _route_deterministic_refusal(exc)
                 # the miss ran the body — the cache fill happens only on the
             # terminal that actually landed (a fenced write is a zombie's,
             # never a terminal-succeeded). The CAS inside the store keeps one

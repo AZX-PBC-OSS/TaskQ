@@ -28,6 +28,7 @@ from taskq.constants import ERROR_CLASS_MAX_ATTEMPTS_EXCEEDED
 from taskq.context import CancelOrigin
 from taskq.exceptions import RetryAfter, Snooze
 from taskq.obs import get_logger
+from taskq.workflows._emit import EmitBackpressure
 from taskq.workflows._progress import MESSAGE_TERMINAL_MAX, ProgressEmitter
 from taskq.workflows._types import FinalizeResult
 from taskq.workflows.api._attempt import AttemptClaim, repend_attempt
@@ -35,9 +36,11 @@ from taskq.workflows.api._ctx import build_step_context
 from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
 from taskq.workflows.api._runner_codec import encode_result, jsonable
-from taskq.workflows.api._runner_errors import WorkflowRunError
+from taskq.workflows.api._runner_errors import EmitOutsideChainSourceError, WorkflowRunError
 from taskq.workflows.api._runner_ladder import (
     deterministic_failure_leaf,
+    find_embedded_exception,
+    is_deterministic_authoring_failure,
     is_infra_fault,
 )
 from taskq.workflows.ledger import LedgerClaim
@@ -768,7 +771,18 @@ class LoopOps(_LoopHost):
                     # A deterministic refusal wrapped in an ExceptionGroup is
                     # recorded from its own leaf, so the message names the
                     # class and the colliding name the remedy needs (#743 W-1).
+                    # Otherwise an ``EmitBackpressure`` leaf — raised directly or
+                    # carried by a group / ``__cause__`` — is the emit face's
+                    # authoring refusal: a loop body owns no emit claim view and
+                    # no durable logical attempt, so the park would reset this
+                    # row's attempt window instead of resuming anything.
                     recorded = deterministic_failure_leaf(exc)
+                    if (
+                        recorded is exc
+                        and not is_deterministic_authoring_failure(exc)
+                        and find_embedded_exception(exc, (EmitBackpressure,)) is not None
+                    ):
+                        recorded = EmitOutsideChainSourceError(row["step_key"], cause=exc)
                     return await self._exhaust_loop(
                         flow_id,
                         row,

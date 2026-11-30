@@ -11,6 +11,7 @@ from typing import Final, Literal, get_args
 __all__ = [
     "ClaimEpochMissingError",
     "DuplicateSubstepError",
+    "EmitOutsideChainSourceError",
     "RootMissingSeat",
     "SkippedFanOutSourceError",
     "VanishedNodeError",
@@ -115,6 +116,43 @@ class DuplicateSubstepError(WorkflowRunError):
     names. Fix the collision rather than retrying the node: the running
     call is not cancelled, so a retry can run its effect again while the
     first call is still inside ``fn``."""
+
+
+class EmitOutsideChainSourceError(WorkflowRunError):
+    """A body that is NOT a compiled ``chain_source`` reached the emit face:
+    ``ctx.emit_batch`` ran in it, or an ``EmitBackpressure`` reached the
+    runner's park door from it (directly, or as a leaf of an
+    ``ExceptionGroup`` / ``__cause__`` chain).
+
+    DETERMINISTIC BY CONSTRUCTION (registered in
+    :func:`_deterministic_classes`): only a ``chain_source`` node enters the
+    durable logical-attempt carrier domain
+    (``metadata.wf_source_logical_attempt``) and the emit-capacity
+    accounting. The backpressure park refunds the row to ``attempt = 0``;
+    a ``chain_source`` restores its logical ordinal on the next claim, so
+    the replay keeps its ``call:1..attempt`` wait-answer window. Any other
+    node kind re-claims at ``attempt = 1`` with no such carrier, so answers
+    already delivered at attempt >= 2 fall outside that window — the park
+    would silently drop them and mint duplicate holds, and under open
+    capacity it would promote the row straight back into an unbounded
+    claim-park loop instead. No retry, re-run, or later tick can change
+    what the node was compiled as, so the ladder's retry budget is never
+    spent on it: the node terminal-FAILS on its first attempt with this
+    class on the record. The remedy is in the message: move the emit into a
+    ``chain_source(...)`` body, or stop raising ``EmitBackpressure`` here."""
+
+    def __init__(self, step_key: str, *, cause: BaseException | None = None) -> None:
+        self.step_key = step_key
+        super().__init__(
+            "ctx.emit_batch and EmitBackpressure parking are valid only inside a "
+            "chain_source node, which owns the durable logical attempt the emit's "
+            "cursor checkpoint and its capacity park fence on; anywhere else the "
+            "park would reset the row's attempt window. Move the emit into a "
+            "chain_source(...) body, or do not raise EmitBackpressure from a body "
+            f"that is not one. Offending node: {step_key!r}"
+        )
+        if cause is not None:
+            self.__cause__ = cause
 
 
 class SkippedFanOutSourceError(WorkflowRunError):

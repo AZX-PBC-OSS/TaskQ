@@ -1,4 +1,4 @@
-"""P2/#718 real two-OS-worker saturation and bounded recovery proofs.
+"""Real two-worker emit saturation and bounded recovery proofs.
 
 The healthy case genuinely holds the first full page for 600 wall-clock seconds.
 Only the committed PostgreSQL ``deferred_at`` marker may release that gate: no
@@ -30,13 +30,13 @@ from taskq import TaskQ
 from taskq.constants import wake_channel
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.workflows import FlowRunner, cancel_workflow_run
-from tests.system_e2e import _p2_saturation_worker as sample
+from tests.system_e2e import _emit_saturation_worker as sample
 from tests.system_e2e._harness import WorkerProc, graceful_stop, reap, spawn_joined_worker
 from tests.system_e2e._wf_harness import row_lock_waiters
 
 pytestmark = [pytest.mark.system, pytest.mark.integration]
 
-_ENTRY: Final = "tests.system_e2e._p2_saturation_worker"
+_ENTRY: Final = "tests.system_e2e._emit_saturation_worker"
 _GATE_S: Final = 600
 _SAMPLE_S: Final = 0.1  # 10 Hz production sampling; acceptance requires >=5 Hz measured.
 _QUEUES: Final = f"{sample.SOURCE_QUEUE},{sample.LEAF_QUEUE},{sample.SIBLING_QUEUE}"
@@ -58,13 +58,15 @@ def _save(name: str, value: object) -> None:
     # The observed facts print to the run's own output; no generated evidence
     # file leaves the test process.
     document = json.dumps(value, indent=2, sort_keys=True, default=str)
-    print(f"[p2-system] {name}: {document}", flush=True)
+    print(f"[emit-saturation-system] {name}: {document}", flush=True)
 
 
 def _named_dsn(dsn: str, schema: str, label: str) -> str:
     parsed = urlparse(dsn)
     old = f"{parsed.query}&" if parsed.query else ""
-    return urlunparse(parsed._replace(query=f"{old}application_name={schema}-p2-{label}"))
+    return urlunparse(
+        parsed._replace(query=f"{old}application_name={schema}-emit-saturation-{label}")
+    )
 
 
 async def _spawn_one(
@@ -84,11 +86,11 @@ async def _spawn_one(
             conn,
             dsn,
             schema,
-            tag=f"p2-{scenario}-{label}",
+            tag=f"emit-saturation-{scenario}-{label}",
             entry=_ENTRY,
-            log_sink=str(log_dir / f"p2-system-{scenario}-{label}.worker.log"),
+            log_sink=str(log_dir / f"emit-saturation-system-{scenario}-{label}.worker.log"),
             extra_env={
-                "P2_SATURATION_SCENARIO": scenario,
+                "EMIT_SATURATION_SCENARIO": scenario,
                 "TASKQ_PG_DSN": _named_dsn(dsn, schema, label),
                 "TASKQ_QUEUES": queues,
                 "TASKQ_MAX_CONCURRENCY": str(concurrency),
@@ -210,20 +212,22 @@ async def _source_id(pool: asyncpg.Pool, schema: str, flow_id: str) -> str:
 
 
 async def _create_run(pool: asyncpg.Pool, schema: str, scenario: str) -> str:
-    runner = FlowRunner(sample.p2sat_app.get(sample.FLOW_NAME), pool, schema)
+    runner = FlowRunner(sample.emit_saturation_app.get(sample.FLOW_NAME), pool, schema)
     # Create only.  All execution belongs to the two production workers.
-    return str((await runner.create_flow(run_key=f"p2:{scenario}")).flow_id)
+    return str((await runner.create_flow(run_key=f"emit-saturation:{scenario}")).flow_id)
 
 
 async def _announce_environment(pool: asyncpg.Pool) -> None:
     version = await pool.fetchval("SELECT version()")
-    print(f"[p2-system] python={sys.version.split()[0]} postgres={version}", flush=True)
+    print(
+        f"[emit-saturation-system] python={sys.version.split()[0]} postgres={version}", flush=True
+    )
 
 
 async def _initialize_observer(pool: asyncpg.Pool, schema: str) -> None:
     await pool.execute(
         f"""
-        CREATE TABLE "{schema}".p2sat_observations (
+        CREATE TABLE "{schema}".emit_saturation_observations (
             id bigserial PRIMARY KEY,
             observed_at timestamptz NOT NULL,
             released boolean NOT NULL,
@@ -247,8 +251,8 @@ async def _initialize_observer(pool: asyncpg.Pool, schema: str) -> None:
             idle_provider_transactions integer NOT NULL,
             unrelated_succeeded bigint NOT NULL
         );
-        CREATE TABLE "{schema}".p2sat_leaf_observations (
-            sample_id bigint NOT NULL REFERENCES "{schema}".p2sat_observations(id) ON DELETE CASCADE,
+        CREATE TABLE "{schema}".emit_saturation_leaf_observations (
+            sample_id bigint NOT NULL REFERENCES "{schema}".emit_saturation_observations(id) ON DELETE CASCADE,
             observed_at timestamptz NOT NULL,
             job_id uuid NOT NULL,
             status text NOT NULL,
@@ -256,7 +260,7 @@ async def _initialize_observer(pool: asyncpg.Pool, schema: str) -> None:
             heartbeat_at timestamptz,
             lock_expires_at timestamptz
         );
-        CREATE TABLE "{schema}".p2sat_notifications (
+        CREATE TABLE "{schema}".emit_saturation_notifications (
             id bigserial PRIMARY KEY,
             channel text NOT NULL,
             payload text NOT NULL,
@@ -284,7 +288,7 @@ async def _notification_listener(
             except TimeoutError:
                 continue
             await pool.execute(
-                f'INSERT INTO "{schema}".p2sat_notifications '
+                f'INSERT INTO "{schema}".emit_saturation_notifications '
                 "(channel, payload, notifying_pid) VALUES ($1, $2, $3)",
                 channel,
                 payload,
@@ -315,7 +319,7 @@ async def _run_probe_batch(
         latest = await pool.fetchval(
             f"""
             SELECT count(DISTINCT j.id)::int FROM "{schema}".jobs j
-            JOIN "{schema}".p2sat_probe_runs p ON p.job_id = j.id
+            JOIN "{schema}".emit_saturation_probe_runs p ON p.job_id = j.id
             WHERE j.tags @> ARRAY[$1::text, 'probe'::text]
               AND p.ordinal = ANY($2::int[]) AND j.status = 'succeeded'
             """,
@@ -329,7 +333,7 @@ async def _run_probe_batch(
                     WHERE j.tags @> ARRAY[$1::text, 'probe'::text]
                       AND j.metadata IS NOT NULL
                       AND EXISTS (
-                        SELECT 1 FROM "{schema}".p2sat_probe_runs p
+                        SELECT 1 FROM "{schema}".emit_saturation_probe_runs p
                         WHERE p.job_id = j.id AND p.ordinal = ANY($2::int[])
                       )""",
                 scenario,
@@ -360,7 +364,7 @@ async def _ordinary_producer(
     ordinal = first_ordinal
     while True:
         released = await pool.fetchval(
-            f'SELECT release_at IS NOT NULL FROM "{schema}".p2sat_control WHERE scenario=$1',
+            f'SELECT release_at IS NOT NULL FROM "{schema}".emit_saturation_control WHERE scenario=$1',
             scenario,
         )
         if released:
@@ -399,27 +403,27 @@ async def _observe_and_release(
             row = await pool.fetchrow(
                 f"""
                 WITH controller AS (
-                    SELECT release_at FROM "{schema}".p2sat_control WHERE scenario=$1
+                    SELECT release_at FROM "{schema}".emit_saturation_control WHERE scenario=$1
                 ), source AS (
                     SELECT * FROM "{schema}".jobs WHERE id=$3::uuid
                 ), root AS (
                     SELECT status::text AS status FROM "{schema}".jobs WHERE id=$2::uuid
                 ), provider AS (
                     SELECT fetch_calls, pages_returned, records_returned
-                    FROM "{schema}".p2sat_provider_scenario WHERE scenario_id=$1
+                    FROM "{schema}".emit_saturation_provider_scenario WHERE scenario_id=$1
                 ), counts AS (
                     SELECT
-                      (SELECT count(*) FROM "{schema}".p2sat_source_entries
+                      (SELECT count(*) FROM "{schema}".emit_saturation_source_entries
                        WHERE scenario=$1 AND flow_id=$2::uuid) AS entries,
-                      (SELECT count(*) FROM "{schema}".p2sat_fetches f
-                       JOIN "{schema}".p2sat_source_entries e ON e.id=f.source_entry_id
+                      (SELECT count(*) FROM "{schema}".emit_saturation_fetches f
+                       JOIN "{schema}".emit_saturation_source_entries e ON e.id=f.source_entry_id
                        WHERE e.scenario=$1 AND e.flow_id=$2::uuid) AS fetches,
                       (SELECT count(*) FROM "{schema}".jobs
                        WHERE tags @> ARRAY[$1::text,'probe'::text] AND status='succeeded') AS probes,
                       (SELECT count(*) FROM pg_stat_activity
                        WHERE datname = current_database() AND application_name LIKE $4
                          AND state='active'
-                         AND query ILIKE '%p2sat_%'
+                         AND query ILIKE '%emit_saturation_%'
                          -- The STUCK signature, derived: every fixture
                          -- statement's service is sub-millisecond and the
                          -- leaf gate's own poll period is 1s, so a fixture
@@ -433,9 +437,9 @@ async def _observe_and_release(
                          -- Idle-in-transaction is itself the leak: no fixture
                          -- statement leaves a transaction open.
                          AND state='idle in transaction'
-                         AND query ILIKE '%p2sat_%') AS idle_provider
+                         AND query ILIKE '%emit_saturation_%') AS idle_provider
                 )
-                INSERT INTO "{schema}".p2sat_observations (
+                INSERT INTO "{schema}".emit_saturation_observations (
                     observed_at, released, root_status, source_status, source_attempt,
                     source_claim_epoch, source_scheduled_at, source_locked_by,
                     source_lock_expires_at, source_heartbeat_at, source_metadata,
@@ -459,12 +463,12 @@ async def _observe_and_release(
                 scenario,
                 flow_id,
                 source_id,
-                f"{schema}-p2-%",
+                f"{schema}-emit-saturation-%",
             )
             assert row is not None
             samples += 1
             await pool.execute(
-                f"""INSERT INTO "{schema}".p2sat_leaf_observations
+                f"""INSERT INTO "{schema}".emit_saturation_leaf_observations
                     SELECT $1, $2, j.id, j.status::text, w.pid, j.last_heartbeat_at, j.lock_expires_at
                     FROM "{schema}".jobs j LEFT JOIN "{schema}".workers w ON w.id=j.locked_by_worker
                     WHERE j.parent_id=$3::uuid""",
@@ -477,7 +481,7 @@ async def _observe_and_release(
             if not row["released"]:
                 promoted = await pool.fetchrow(
                     f"""
-                    UPDATE "{schema}".p2sat_control AS c
+                    UPDATE "{schema}".emit_saturation_control AS c
                     SET release_at=clock_timestamp(), updated_at=clock_timestamp()
                     FROM "{schema}".jobs AS s
                     WHERE c.scenario=$1 AND c.release_at IS NULL AND s.id=$2::uuid
@@ -516,7 +520,7 @@ async def _healthy_assertions(
     meta = source["metadata"]
     pressure = _document(meta.get("wf_emit_backpressure"))
     records = await pool.fetch(
-        f'SELECT record_id, content, applied_by_pid FROM "{schema}".p2sat_records_applied '
+        f'SELECT record_id, content, applied_by_pid FROM "{schema}".emit_saturation_records_applied '
         "WHERE scenario=$1 AND flow_id=$2::uuid ORDER BY record_id",
         scenario,
         flow_id,
@@ -531,24 +535,24 @@ async def _healthy_assertions(
     )
     entries = await pool.fetch(
         f"SELECT id, pid, logical_attempt, claim_epoch, entered_at, body_returned_at "
-        f'FROM "{schema}".p2sat_source_entries '
+        f'FROM "{schema}".emit_saturation_source_entries '
         "WHERE scenario=$1 AND flow_id=$2::uuid ORDER BY id",
         scenario,
         flow_id,
     )
     fetches = await pool.fetch(
         f"SELECT f.id, f.source_entry_id, f.cursor_in, f.cursor_out, f.record_ids, f.fetched_at "
-        f'FROM "{schema}".p2sat_fetches f '
-        f'JOIN "{schema}".p2sat_source_entries e ON e.id=f.source_entry_id '
+        f'FROM "{schema}".emit_saturation_fetches f '
+        f'JOIN "{schema}".emit_saturation_source_entries e ON e.id=f.source_entry_id '
         "WHERE e.scenario=$1 AND e.flow_id=$2::uuid ORDER BY f.id",
         scenario,
         flow_id,
     )
     observations = await pool.fetch(
         f"""SELECT *, (observed_at < $3::timestamptz) AS before_release
-            FROM "{schema}".p2sat_observations
+            FROM "{schema}".emit_saturation_observations
             WHERE observed_at >= (
-                SELECT min(entered_at) FROM "{schema}".p2sat_source_entries
+                SELECT min(entered_at) FROM "{schema}".emit_saturation_source_entries
                 WHERE scenario=$1 AND flow_id=$2::uuid
             ) ORDER BY id""",
         scenario,
@@ -610,8 +614,8 @@ async def _healthy_assertions(
         assert row["active_provider_calls"] == 0 and row["idle_provider_transactions"] == 0
 
     leaf_samples = await pool.fetch(
-        f"""SELECT l.* FROM "{schema}".p2sat_leaf_observations l
-            JOIN "{schema}".p2sat_observations o ON o.id=l.sample_id
+        f"""SELECT l.* FROM "{schema}".emit_saturation_leaf_observations l
+            JOIN "{schema}".emit_saturation_observations o ON o.id=l.sample_id
             WHERE o.observed_at < $1 ORDER BY l.sample_id, l.job_id""",
         release_at,
     )
@@ -637,7 +641,7 @@ async def _healthy_assertions(
             FROM (
               SELECT observed_at,
                      extract(epoch FROM (observed_at-lag(observed_at) OVER (ORDER BY id))) AS gap_s
-              FROM "{schema}".p2sat_observations
+              FROM "{schema}".emit_saturation_observations
               WHERE observed_at < $1
             ) q""",
         release_at,
@@ -662,7 +666,7 @@ async def _healthy_assertions(
     assert failed_ledgers == 0
     provider_final = await pool.fetchrow(
         f"SELECT fetch_calls, pages_returned, records_returned, "
-        f'fault_gates_tripped FROM "{schema}".p2sat_provider_scenario WHERE scenario_id=$1',
+        f'fault_gates_tripped FROM "{schema}".emit_saturation_provider_scenario WHERE scenario_id=$1',
         scenario,
     )
     assert provider_final is not None
@@ -713,7 +717,7 @@ async def _healthy_assertions(
         str(pressure["last_wake_at"]).removesuffix("Z") + "+00:00"
     )
     wake_notices = await pool.fetch(
-        f"""SELECT payload, received_at, notifying_pid FROM "{schema}".p2sat_notifications
+        f"""SELECT payload, received_at, notifying_pid FROM "{schema}".emit_saturation_notifications
             WHERE received_at >= $1::timestamptz AND received_at < $2::timestamptz
             ORDER BY id""",
         terminal_at,
@@ -722,13 +726,13 @@ async def _healthy_assertions(
     assert any(row["payload"] == sample.SOURCE_QUEUE for row in wake_notices), wake_notices
     assert not any(row["payload"] == sample.SIBLING_QUEUE for row in wake_notices), wake_notices
     sibling_notices = await pool.fetchval(
-        f'SELECT count(*) FROM "{schema}".p2sat_notifications WHERE payload=$1',
+        f'SELECT count(*) FROM "{schema}".emit_saturation_notifications WHERE payload=$1',
         sample.SIBLING_QUEUE,
     )
     assert sibling_notices == 0
     admission = await pool.fetch(
         f"SELECT source_status, in_transaction, outstanding, occurred_at, pid "
-        f'FROM "{schema}".p2sat_admission_reads '
+        f'FROM "{schema}".emit_saturation_admission_reads '
         "WHERE scenario=$1 AND flow_id=$2::uuid ORDER BY id",
         scenario,
         flow_id,
@@ -797,18 +801,18 @@ async def _healthy_assertions(
     assert facts["separate_os_workers"]
     if log_dir is None:
         return facts
-    # THE §4.2 CENSUS (the two proof pods' own shutdown snapshots, one log
+    # THE OPERATION CENSUS (the two proof pods' own shutdown snapshots, one log
     # line each): the families' measured sums against the pre-registered
     # V_lane = 60. The fleet's V is the SUM of the pods' own operation
     # instances — the drain runs on the pods, not in this process.
-    worker_logs_600 = {}
+    worker_logs = {}
     for label in fleet:
-        path600 = log_dir / f"p2-system-{scenario}-{label}.worker.log"
-        worker_logs_600[label] = await asyncio.to_thread(path600.read_text)
+        log_path = log_dir / f"emit-saturation-system-{scenario}-{label}.worker.log"
+        worker_logs[label] = await asyncio.to_thread(log_path.read_text)
     census_total: dict[str, int] = {}
     census_by_pod: dict[str, dict[str, int]] = {}
-    for label, content in worker_logs_600.items():
-        lines = [ln for ln in content.splitlines() if '"p2sat-census"' in ln]
+    for label, content in worker_logs.items():
+        lines = [ln for ln in content.splitlines() if '"emit-saturation-census"' in ln]
         assert lines, f"pod {label} never logged its census snapshot"
         snapshot = json.loads(lines[-1])
         census_by_pod[label] = {
@@ -846,14 +850,14 @@ async def _healthy_assertions(
     facts["census_total"] = census_total
     facts["V_measured"] = families_v
     # The standalone pre-registered acceptance CAP (a literal, never the
-    # value of a current polynomial — A10: the corrected analytical
+    # value of a current polynomial — the corrected analytical
     # envelopes are 73/73 at this shape; the caps stay deliberately
     # stricter at 60/60).
     facts["V_lane_cap"] = 60
     facts["E_measured"] = event_e
     facts["E_bound_2T_plus_K"] = event_bound
     print(
-        f"P2SAT-V-MEASURED V={families_v} V_lane_cap={facts['V_lane_cap']} "
+        f"EMIT-SATURATION-V-MEASURED V={families_v} V_lane_cap={facts['V_lane_cap']} "
         f"E={event_e} 2T+K={event_bound} census={json.dumps(census_total, sort_keys=True)}",
         flush=True,
     )
@@ -870,7 +874,7 @@ async def _healthy_assertions(
 async def _resource_closure_facts(
     pool: asyncpg.Pool, schema: str, scenario: str, fleet: dict[str, WorkerProc]
 ) -> dict[str, Any]:
-    app_names = [f"{schema}-p2-{label}" for label in fleet]
+    app_names = [f"{schema}-emit-saturation-{label}" for label in fleet]
     remaining = await pool.fetch(
         "SELECT pid, application_name, state FROM pg_stat_activity "
         "WHERE datname = current_database() AND application_name=ANY($1::text[])",
@@ -898,18 +902,18 @@ async def _flow_facts(pool: asyncpg.Pool, schema: str, flow_id: str) -> dict[str
 
 @pytest.mark.load_sensitive
 @pytest.mark.timeout(900)
-async def test_two_os_workers_saturation_600_seconds_and_healthy_wake(
+async def test_two_workers_saturation_window_and_healthy_wake(
     pg_dsn: str, module_pg_schema: ModulePgSchema, log_dir: Path
 ) -> None:
     """The actual required ten-minute, two-process, continuously observed gate.
 
-    THE §4.2 PRE-REGISTRATION (printed here, before execution; neither the
+    THE OPERATION-BUDGET PRE-REGISTRATION (printed here, before execution; neither the
     counts nor the labels change after observation): the healthy two-OS
     -worker two-page/one-source lane's shape is P=2, S=1, R=1 (initial
     maintenance-leadership reconciliation), B=0, J=C=0, so the fixed family
     ceilings are admission P+K ≤ 3, claims 2P+2S+J+C ≤ 6, grants ≤ 3,
     intents ≤ 6, per-flow drains ≤ 3P+3S+R+B = 10, global/direct drains
-    ≤ 5P+5S+2R+2B = 10, reads ≤ 8P+8S+2R+2B = **26** (A10's actual-SQL
+    ≤ 5P+5S+2R+2B = 10, reads ≤ 8P+8S+2R+2B = **26** (actual-SQL
     -query-execution units: each drain read point is one shared aggregate
     observation plus one fitting-candidate query — the former 4P+4S+R+B=9
     is a superseded historical derivation) — and the corrected analytical
@@ -921,14 +925,13 @@ async def test_two_os_workers_saturation_600_seconds_and_healthy_wake(
     superseded historical derivations).
     The red predicates: cap V_lane > cap V_general is red (impossible here
     — equality), and measured V > cap V_lane is red."""
-    # The lane's own family counts (the contract's own labels; the
-    # lowercase locals feed the pre-registered literals below).
-    p_workers, s_probe, r_recon, b_backfill = 2, 1, 1, 0
+    # The lane's own family counts feed the pre-registered literals below.
+    page_count, source_count, leadership_reconciliations, direct_backfills = 2, 1, 1, 0
     pre_registration = {
-        "P": p_workers,
-        "S": s_probe,
-        "R": r_recon,
-        "B": b_backfill,
+        "P": page_count,
+        "S": source_count,
+        "R": leadership_reconciliations,
+        "B": direct_backfills,
         "J": 0,
         "C": 0,
         "admission_decisions <= P+K": 3,
@@ -937,18 +940,18 @@ async def test_two_os_workers_saturation_600_seconds_and_healthy_wake(
         "new_intents <= 2P+2S": 6,
         "flow_drains <= 3P+3S+R+B": 10,
         "global_drains <= 5P+5S+2R+2B": 10,
-        "candidate_reads <= 8P+8S+2R+2B": 8 * p_workers
-        + 8 * s_probe
-        + 2 * r_recon
-        + 2 * b_backfill,
-        "V_general_envelope = 23P+22S+5R+5B+J+C": 23 * p_workers
-        + 22 * s_probe
-        + 5 * r_recon
-        + 5 * b_backfill,
-        "V_lane_envelope = 23P+22S+5R+B+J+C": 23 * p_workers
-        + 22 * s_probe
-        + 5 * r_recon
-        + b_backfill,
+        "candidate_reads <= 8P+8S+2R+2B": 8 * page_count
+        + 8 * source_count
+        + 2 * leadership_reconciliations
+        + 2 * direct_backfills,
+        "V_general_envelope = 23P+22S+5R+5B+J+C": 23 * page_count
+        + 22 * source_count
+        + 5 * leadership_reconciliations
+        + 5 * direct_backfills,
+        "V_lane_envelope = 23P+22S+5R+B+J+C": 23 * page_count
+        + 22 * source_count
+        + 5 * leadership_reconciliations
+        + direct_backfills,
         "acceptance cap V_lane": 60,
         "acceptance cap V_general": 60,
     }
@@ -962,9 +965,12 @@ async def test_two_os_workers_saturation_600_seconds_and_healthy_wake(
     assert (
         pre_registration["acceptance cap V_lane"] <= pre_registration["acceptance cap V_general"]
     ), pre_registration
-    print("P2SAT-V-PRE-REGISTRATION " + json.dumps(pre_registration, sort_keys=True), flush=True)
+    print(
+        "EMIT-SATURATION-V-PRE-REGISTRATION " + json.dumps(pre_registration, sort_keys=True),
+        flush=True,
+    )
     schema = module_pg_schema.schema_name
-    scenario = "healthy600"
+    scenario = "healthy-saturation-window"
     pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=24)
     fleet: dict[str, WorkerProc] = {}
     listener_stop = asyncio.Event()
@@ -1054,11 +1060,11 @@ async def test_two_os_workers_saturation_600_seconds_and_healthy_wake(
             # Persist all raw native witnesses before semantic assertions, so
             # an observer defect cannot erase the completed ten-minute window.
             raw_observations = await pool.fetch(
-                f'SELECT * FROM "{schema}".p2sat_observations ORDER BY id'
+                f'SELECT * FROM "{schema}".emit_saturation_observations ORDER BY id'
             )
             _save(f"{scenario}-observations", [dict(row) for row in raw_observations])
             raw_admissions = await pool.fetch(
-                f'SELECT * FROM "{schema}".p2sat_admission_reads WHERE scenario=$1 ORDER BY id',
+                f'SELECT * FROM "{schema}".emit_saturation_admission_reads WHERE scenario=$1 ORDER BY id',
                 scenario,
             )
             _save(f"{scenario}-admissions", [dict(row) for row in raw_admissions])
@@ -1101,7 +1107,7 @@ async def test_two_os_workers_saturation_600_seconds_and_healthy_wake(
             )
             _save(f"{scenario}-facts", facts)
             observations = await pool.fetch(
-                f'SELECT * FROM "{schema}".p2sat_observations ORDER BY id'
+                f'SELECT * FROM "{schema}".emit_saturation_observations ORDER BY id'
             )
             _save(f"{scenario}-observations", [dict(row) for row in observations])
     except BaseException:
@@ -1129,7 +1135,7 @@ async def test_two_os_workers_saturation_600_seconds_and_healthy_wake(
 
 async def _release_children(pool: asyncpg.Pool, schema: str, scenario: str) -> datetime:
     row = await pool.fetchrow(
-        f'UPDATE "{schema}".p2sat_control SET release_at=clock_timestamp() '
+        f'UPDATE "{schema}".emit_saturation_control SET release_at=clock_timestamp() '
         "WHERE scenario=$1 AND release_at IS NULL RETURNING release_at",
         scenario,
     )
@@ -1137,7 +1143,7 @@ async def _release_children(pool: asyncpg.Pool, schema: str, scenario: str) -> d
         await pool.execute("SELECT pg_notify($1,$2)", sample.gate_channel(schema), scenario)
         return cast("datetime", row["release_at"])
     existing = await pool.fetchval(
-        f'SELECT release_at FROM "{schema}".p2sat_control WHERE scenario=$1',
+        f'SELECT release_at FROM "{schema}".emit_saturation_control WHERE scenario=$1',
         scenario,
     )
     assert existing is not None
@@ -1260,7 +1266,7 @@ async def test_notify_and_inline_wake_failure_use_real_bounded_sweep(
         facts["fallback_terminal_to_reclaim_s"] = facts["wake_latency_s"]
         worker_logs: dict[str, str] = {}
         for label in fleet:
-            path = log_dir / f"p2-system-{scenario}-{label}.worker.log"
+            path = log_dir / f"emit-saturation-system-{scenario}-{label}.worker.log"
             worker_logs[label] = await asyncio.to_thread(path.read_text)
         # THE MACHINERY'S OWN FAILURE EVIDENCE: the killed drain backends'
         # connection errors must surface in some worker's log (the direct
@@ -1327,18 +1333,18 @@ async def _healthy_terminal_common(
     )
     assert failed == 0
     records = await pool.fetch(
-        f'SELECT record_id FROM "{schema}".p2sat_records_applied WHERE scenario=$1 AND flow_id=$2::uuid',
+        f'SELECT record_id FROM "{schema}".emit_saturation_records_applied WHERE scenario=$1 AND flow_id=$2::uuid',
         scenario,
         flow_id,
     )
     assert {row["record_id"] for row in records} == {f"record-{n}" for n in range(4)}
     attempts = await pool.fetchval(
-        f'SELECT count(*) FROM "{schema}".p2sat_source_entries WHERE scenario=$1 AND flow_id=$2::uuid',
+        f'SELECT count(*) FROM "{schema}".emit_saturation_source_entries WHERE scenario=$1 AND flow_id=$2::uuid',
         scenario,
         flow_id,
     )
     logical = await pool.fetch(
-        f'SELECT DISTINCT logical_attempt FROM "{schema}".p2sat_source_entries '
+        f'SELECT DISTINCT logical_attempt FROM "{schema}".emit_saturation_source_entries '
         "WHERE scenario=$1 AND flow_id=$2::uuid",
         scenario,
         flow_id,
@@ -1410,7 +1416,7 @@ async def test_sigkill_after_the_park_commit_converges_without_source_retry(
         )
         assert all(row["status"] == "pending" and row["attempt"] == 0 for row in _leaves)
         entries = await pool.fetch(
-            f'SELECT pid, logical_attempt, claim_epoch FROM "{schema}".p2sat_source_entries '
+            f'SELECT pid, logical_attempt, claim_epoch FROM "{schema}".emit_saturation_source_entries '
             "WHERE scenario=$1 AND flow_id=$2::uuid",
             scenario,
             flow_id,
@@ -1435,7 +1441,7 @@ async def test_sigkill_after_the_park_commit_converges_without_source_retry(
         await _require_graph_succeeded(pool, schema, flow_id)
         facts = await _healthy_terminal_common(pool, schema, scenario, flow_id)
         entries_after = await pool.fetch(
-            f'SELECT pid, logical_attempt FROM "{schema}".p2sat_source_entries '
+            f'SELECT pid, logical_attempt FROM "{schema}".emit_saturation_source_entries '
             "WHERE scenario=$1 AND flow_id=$2::uuid ORDER BY id",
             scenario,
             flow_id,
@@ -1448,7 +1454,7 @@ async def test_sigkill_after_the_park_commit_converges_without_source_retry(
         victim_backend = await pool.fetchval(
             "SELECT count(*) FROM pg_stat_activity "
             "WHERE datname = current_database() AND application_name=$1",
-            f"{schema}-p2-a",
+            f"{schema}-emit-saturation-a",
         )
         assert victim_backend == 0
         facts["killed_pid"] = old_pid
@@ -1492,7 +1498,7 @@ async def test_cancel_parked_source_never_resurrects_or_emits_later_page(
             deadline_s=90,
         )
         before_entries = await pool.fetchval(
-            f'SELECT count(*) FROM "{schema}".p2sat_source_entries WHERE scenario=$1 AND flow_id=$2::uuid',
+            f'SELECT count(*) FROM "{schema}".emit_saturation_source_entries WHERE scenario=$1 AND flow_id=$2::uuid',
             scenario,
             flow_id,
         )
@@ -1539,7 +1545,7 @@ async def test_cancel_parked_source_never_resurrects_or_emits_later_page(
         await asyncio.sleep(2.0)
         rows = await _job_rows(pool, schema, flow_id)
         after_entries = await pool.fetchval(
-            f'SELECT count(*) FROM "{schema}".p2sat_source_entries WHERE scenario=$1 AND flow_id=$2::uuid',
+            f'SELECT count(*) FROM "{schema}".emit_saturation_source_entries WHERE scenario=$1 AND flow_id=$2::uuid',
             scenario,
             flow_id,
         )

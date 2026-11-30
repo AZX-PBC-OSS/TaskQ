@@ -1,5 +1,5 @@
 # ruff: noqa: S608,ASYNC109  # Why: the schema is the settings-validated identifier and every data value is $-bound; the transparent observer mirrors asyncpg's native fetchval(timeout=...) surface.
-"""Private two-process worker entry for the P2 real-saturation proof.
+"""Private two-process worker entry for the real emit-saturation proof.
 
 This module also OWNS the small synthetic source/leaf/probe declarations and
 their minimal durable gates: a keyset-paged record stream whose leaves wait on
@@ -48,27 +48,27 @@ from taskq.workflows import (
     chain_start,
 )
 
-FLOW_NAME: Final = "p2_saturation_stream"
-SOURCE_QUEUE: Final = "p2sat_source"
-LEAF_QUEUE: Final = "p2sat_record"
-SIBLING_QUEUE: Final = "p2sat_sibling"
+FLOW_NAME: Final = "emit_saturation_stream"
+SOURCE_QUEUE: Final = "emit_saturation_source"
+LEAF_QUEUE: Final = "emit_saturation_record"
+SIBLING_QUEUE: Final = "emit_saturation_sibling"
 PAGE_WIDTH: Final = 2
 RECORD_COUNT: Final = 4
 
-_SOURCE_ACTOR: Final = "p2sat_source_worker"
-_LEAF_ACTOR: Final = "p2sat_record_worker"
+_SOURCE_ACTOR: Final = "emit_saturation_source_worker"
+_LEAF_ACTOR: Final = "emit_saturation_record_worker"
 
 
 def _scenario_name() -> str:
-    scenario = os.environ.get("P2_SATURATION_SCENARIO")
+    scenario = os.environ.get("EMIT_SATURATION_SCENARIO")
     if not scenario:
-        raise RuntimeError("P2_SATURATION_SCENARIO must name this local scenario")
+        raise RuntimeError("EMIT_SATURATION_SCENARIO must name this local scenario")
     return scenario
 
 
 def gate_channel(schema: str) -> str:
     """Real cross-process cooperative release channel for the local scenario."""
-    return f"p2sat_gate_{schema}"
+    return f"emit_saturation_gate_{schema}"
 
 
 async def write_record(ctx: StepContext, item: dict[str, object]) -> str:
@@ -88,7 +88,7 @@ async def write_record(ctx: StepContext, item: dict[str, object]) -> str:
 
     try:
         await conn.execute(
-            f'INSERT INTO "{schema}".p2sat_leaf_runs '
+            f'INSERT INTO "{schema}".emit_saturation_leaf_runs '
             "(scenario, flow_id, job_id, map_index, record_id, pid, attempt) "
             "VALUES ($1, $2, $3, $4, $5, $6, $7)",
             scenario,
@@ -107,7 +107,7 @@ async def write_record(ctx: StepContext, item: dict[str, object]) -> str:
         while True:
             released.clear()
             released_at = await conn.fetchval(
-                f'SELECT release_at FROM "{schema}".p2sat_control WHERE scenario = $1',
+                f'SELECT release_at FROM "{schema}".emit_saturation_control WHERE scenario = $1',
                 scenario,
             )
             if released_at is not None:
@@ -115,7 +115,7 @@ async def write_record(ctx: StepContext, item: dict[str, object]) -> str:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(released.wait(), timeout=1.0)
         await conn.execute(
-            f'INSERT INTO "{schema}".p2sat_records_applied '
+            f'INSERT INTO "{schema}".emit_saturation_records_applied '
             "(scenario, flow_id, job_id, record_id, content, applied_by_pid) "
             "VALUES ($1, $2, $3, $4, $5, $6)",
             scenario,
@@ -126,7 +126,7 @@ async def write_record(ctx: StepContext, item: dict[str, object]) -> str:
             os.getpid(),
         )
         await conn.execute(
-            f'UPDATE "{schema}".p2sat_leaf_runs '
+            f'UPDATE "{schema}".emit_saturation_leaf_runs '
             "SET released_at = clock_timestamp(), body_returned_at = clock_timestamp() "
             "WHERE scenario = $1 AND job_id = $2",
             scenario,
@@ -139,7 +139,7 @@ async def write_record(ctx: StepContext, item: dict[str, object]) -> str:
 
 
 RECORD_CHAIN: Final = Chain(
-    name="p2sat-record-work",
+    name="emit-saturation-record-work",
     start="write_record",
     steps={"write_record": Step(body=write_record, outcomes=str)},
     actor=_LEAF_ACTOR,
@@ -159,7 +159,7 @@ async def _fetch_page(
     fully-consumed set terminates without an empty fetch."""
     after = int(cursor) if cursor is not None else 0
     rows = await conn.fetch(
-        f'SELECT ordinal, record_id, content FROM "{schema}".p2sat_records '
+        f'SELECT ordinal, record_id, content FROM "{schema}".emit_saturation_records '
         "WHERE scenario_id = $1 AND ordinal >= $2 ORDER BY ordinal LIMIT $3",
         scenario,
         after,
@@ -168,13 +168,13 @@ async def _fetch_page(
     page = [dict(row) for row in rows]
     last = int(page[-1]["ordinal"]) if page else after - 1
     remaining = await conn.fetchval(
-        f'SELECT count(*) FROM "{schema}".p2sat_records WHERE scenario_id = $1 AND ordinal > $2',
+        f'SELECT count(*) FROM "{schema}".emit_saturation_records WHERE scenario_id = $1 AND ordinal > $2',
         scenario,
         last,
     )
     next_cursor = str(last + 1) if page and int(remaining or 0) > 0 else None
     await conn.execute(
-        f'UPDATE "{schema}".p2sat_provider_scenario '
+        f'UPDATE "{schema}".emit_saturation_provider_scenario '
         "SET fetch_calls = fetch_calls + 1, pages_returned = pages_returned + 1, "
         "records_returned = records_returned + $2 "
         "WHERE scenario_id = $1",
@@ -191,7 +191,7 @@ async def stream_pages(ctx: StepContext) -> None:
     conn = await asyncpg.connect(os.environ["TASKQ_PG_DSN"])
     try:
         entry_id = await conn.fetchval(
-            f'INSERT INTO "{schema}".p2sat_source_entries '
+            f'INSERT INTO "{schema}".emit_saturation_source_entries '
             "(scenario, flow_id, job_id, pid, logical_attempt, claim_epoch) "
             "VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
             scenario,
@@ -207,7 +207,7 @@ async def stream_pages(ctx: StepContext) -> None:
         while True:
             page, next_cursor = await _fetch_page(conn, schema, scenario, cursor)
             await conn.execute(
-                f'INSERT INTO "{schema}".p2sat_fetches '
+                f'INSERT INTO "{schema}".emit_saturation_fetches '
                 "(scenario, source_entry_id, cursor_in, cursor_out, record_ids) "
                 "VALUES ($1, $2, $3, $4, $5::jsonb)",
                 scenario,
@@ -241,7 +241,7 @@ async def stream_pages(ctx: StepContext) -> None:
                 break
             cursor = next_cursor
         await conn.execute(
-            f'UPDATE "{schema}".p2sat_source_entries '
+            f'UPDATE "{schema}".emit_saturation_source_entries '
             "SET body_returned_at = clock_timestamp() WHERE id = $1",
             entry_id,
         )
@@ -249,69 +249,69 @@ async def stream_pages(ctx: StepContext) -> None:
         await conn.close()
 
 
-p2sat_app: Final = WorkflowApp()
+emit_saturation_app: Final = WorkflowApp()
 
 
-# ── the §9 control 4's own declarations (the pods resolve the flow's rows
-# through THIS entry's registry; a test-local WorkflowApp is invisible to
-# them) ────────────────────────────────────────────────────────────────────
-class C4Ok(enum.Enum):
+# The worker subprocesses resolve these flows through this module's registry;
+# a WorkflowApp local to the test process would be invisible to them.
+class SaturationOutcome(enum.Enum):
     OK = "ok"
 
 
-_C4_GATE_S: Final = 3.0
+_CHILD_SLOT_HOLD_S: Final = 3.0
 
-#: THE C4 ESTATES' OWN PAGE DECLARATIONS (one truth per flow): each
-#: source body emits exactly these pages, and the controls' readiness
-#: predicates derive the run's EXPECTED CHILD SET from the same constants
-#: — never a re-counted literal that can drift from the estate the bodies
-#: actually emit.
-C4_KILL_PAGES: Final = ((0, 1), (2,))
-C4_PARK_PAGES: Final = ((0,), (1,))
+#: Each source emits exactly these pages. Readiness predicates derive the
+#: expected child set from the same constants so the declarations and their
+#: controls cannot drift apart.
+KILL_RECOVERY_PAGES: Final = ((0, 1), (2,))
+PARK_RECOVERY_PAGES: Final = ((0,), (1,))
 
 
-async def _c4_screen(ctx: StepContext, item: object) -> C4Ok:
+async def _hold_kill_recovery_child_slot(ctx: StepContext, item: object) -> SaturationOutcome:
     del item
-    # Every child of the kill estate holds its slot for the gate's own
-    # span, each gate with its own reader: the page-0 children's gates
-    # hold the bound so the page-1 emit refuses and the source parks
-    # (the committed-threshold window's precondition); the resumed
-    # page-1 child's gate holds the run LIVE past the source's own
-    # terminal — the control reads the preserved 'awaited'/'succeeded'
-    # ledger pair in that window, where the terminal-flow reaper's
-    # precondition (a TERMINAL flow root) cannot yet exist.
+    # Page-0 children hold the bound so page 1 parks its source. The resumed
+    # page-1 child then keeps the run live past the source terminal, exposing
+    # the preserved awaited/succeeded ledger pair before the run can terminalize.
     if ctx.map_index is not None:
-        await asyncio.sleep(_C4_GATE_S)
-    return C4Ok.OK
+        await asyncio.sleep(_CHILD_SLOT_HOLD_S)
+    return SaturationOutcome.OK
 
 
-async def _c4_source_body(ctx: Any) -> None:
+async def _emit_kill_recovery_pages(ctx: Any) -> None:
     cursor = await ctx.cursor()
     start_page = int(cursor.get("page", -1)) + 1
-    for page in range(start_page, len(C4_KILL_PAGES)):
+    for page in range(start_page, len(KILL_RECOVERY_PAGES)):
         await ctx.emit_batch(
             [
-                chain_start(_C4_CHAIN, {"app_id": m}, map_index=m, trace_id=f"app-{m}")
-                for m in C4_KILL_PAGES[page]
+                chain_start(_KILL_RECOVERY_CHAIN, {"app_id": m}, map_index=m, trace_id=f"app-{m}")
+                for m in KILL_RECOVERY_PAGES[page]
             ],
             cursor={"page": page},
         )
 
 
-_C4_CHAIN: Final = Chain(
-    name=f"c4-{new_uuid()}",
+_KILL_RECOVERY_CHAIN: Final = Chain(
+    name=f"kill-recovery-{new_uuid()}",
     start="screen",
     queue=SOURCE_QUEUE,
-    steps={"screen": Step(body=_c4_screen, outcomes=C4Ok, route=Route({C4Ok.OK: DONE}))},
+    steps={
+        "screen": Step(
+            body=_hold_kill_recovery_child_slot,
+            outcomes=SaturationOutcome,
+            route=Route({SaturationOutcome.OK: DONE}),
+        )
+    },
 )
 
 
-@p2sat_app.workflow("c4_kill_recovery_flow", queue=SOURCE_QUEUE, max_in_flight=2)
-def c4_kill_recovery_flow() -> Promise[object]:
+@emit_saturation_app.workflow(
+    "emit_capacity_kill_recovery_flow", queue=SOURCE_QUEUE, max_in_flight=2
+)
+def emit_capacity_kill_recovery_flow() -> Promise[object]:
     return build(
         chain_source(
-            _C4_CHAIN,
-            _c4_source_body,
+            _KILL_RECOVERY_CHAIN,
+            _emit_kill_recovery_pages,
             key="source",
             actor=_SOURCE_ACTOR,
             max_attempts=2,
@@ -320,49 +320,49 @@ def c4_kill_recovery_flow() -> Promise[object]:
     )
 
 
-async def _c4b_screen(ctx: StepContext, item: object) -> C4Ok:
+async def _hold_park_recovery_child_slot(ctx: StepContext, item: object) -> SaturationOutcome:
     del item
-    # Every child of the park estate holds its slot for the gate's own
-    # span (the same one-truth rule the kill estate's `_c4_screen` gate
-    # follows — the estate's page declarations own the emitted sets),
-    # each gate with its own reader: the page-0 child's gate holds the
-    # bound so the page-1 emit refuses and the source parks; the resumed
-    # page-1 child's gate holds the run LIVE past the source's own
-    # terminal — the control reads the preserved 'awaited'/'succeeded'
-    # ledger pair in that window, where the terminal-flow reaper's
-    # precondition (a TERMINAL flow root) cannot yet exist.
+    # Page-0 holds the bound so page 1 parks its source. The resumed page-1
+    # child keeps the run live past the source terminal, exposing the preserved
+    # awaited/succeeded ledger pair before the run can terminalize.
     if ctx.map_index is not None:
-        await asyncio.sleep(_C4_GATE_S)
-    return C4Ok.OK
+        await asyncio.sleep(_CHILD_SLOT_HOLD_S)
+    return SaturationOutcome.OK
 
 
-async def _c4b_source_body(ctx: Any) -> None:
+async def _emit_park_recovery_pages(ctx: Any) -> None:
     cursor = await ctx.cursor()
     start_page = int(cursor.get("page", -1)) + 1
-    for page in range(start_page, len(C4_PARK_PAGES)):
+    for page in range(start_page, len(PARK_RECOVERY_PAGES)):
         await ctx.emit_batch(
             [
-                chain_start(_C4B_CHAIN, {"app_id": m}, map_index=m, trace_id=f"app-{m}")
-                for m in C4_PARK_PAGES[page]
+                chain_start(_PARK_RECOVERY_CHAIN, {"app_id": m}, map_index=m, trace_id=f"app-{m}")
+                for m in PARK_RECOVERY_PAGES[page]
             ],
             cursor={"page": page},
         )
 
 
-_C4B_CHAIN: Final = Chain(
-    name=f"c4b-{new_uuid()}",
+_PARK_RECOVERY_CHAIN: Final = Chain(
+    name=f"park-recovery-{new_uuid()}",
     start="screen",
     queue=SOURCE_QUEUE,
-    steps={"screen": Step(body=_c4b_screen, outcomes=C4Ok, route=Route({C4Ok.OK: DONE}))},
+    steps={
+        "screen": Step(
+            body=_hold_park_recovery_child_slot,
+            outcomes=SaturationOutcome,
+            route=Route({SaturationOutcome.OK: DONE}),
+        )
+    },
 )
 
 
-@p2sat_app.workflow("c4_park_kill_flow", queue=SOURCE_QUEUE, max_in_flight=1)
-def c4_park_kill_flow() -> Promise[object]:
+@emit_saturation_app.workflow("emit_capacity_park_kill_flow", queue=SOURCE_QUEUE, max_in_flight=1)
+def emit_capacity_park_kill_flow() -> Promise[object]:
     return build(
         chain_source(
-            _C4B_CHAIN,
-            _c4b_source_body,
+            _PARK_RECOVERY_CHAIN,
+            _emit_park_recovery_pages,
             key="source",
             actor=_SOURCE_ACTOR,
             max_attempts=2,
@@ -371,29 +371,24 @@ def c4_park_kill_flow() -> Promise[object]:
     )
 
 
-# ── the §9 control 4's MID-CHUNK estate (the many-waiter flow): the
-# source emits CHUNK_ESTATE A-children at the flow's full bound; each A's
-# own body raises the product's own EmitBackpressure on its FIRST run
-# (the real body-seam park path — the runner's step-body catch), so every
-# A parks deterministically; the post-promotion re-run sees the A's own
-# gate row (the effect table) and completes. The gate rows are committed
-# autonomously by the body before the raise, so the park's rollback never
-# erases the discriminator. ────────────────────────────────────────────
-CHUNK_ESTATE: Final = 400
+# The mid-chunk source emits MID_CHUNK_ESTATE children. Seeded controls
+# pre-stamp every child's gate row, so each promoted child completes without
+# requesting capacity control. A child without a pre-stamped gate raises
+# EmitBackpressure from a Chain step; only a chain_source may park, so the
+# runner fails that step deterministically with EmitOutsideChainSourceError.
+MID_CHUNK_ESTATE: Final = 400
 
 
-async def _c4c_spawn(ctx: StepContext, item: object) -> C4Ok:
+async def _run_mid_chunk_child(ctx: StepContext, item: object) -> SaturationOutcome:
     del item
-    # The FIRST run holds its claim briefly (the control's admission-lock
-    # seam lands in this window, before any park exists), then stamps the
-    # gate row (committed autonomously — the park's rollback never erases
-    # the discriminator) and parks through the product's own park path.
+    # Seeded controls find their pre-stamped gate and return below. An A
+    # without one stamps it autonomously before requesting capacity control.
     conn = await asyncpg.connect(os.environ["TASKQ_PG_DSN"])
     try:
         inserted = await conn.fetchval(
             'INSERT INTO "'
             + os.environ["TASKQ_SCHEMA_NAME"]
-            + '".p2sat_c4_gate (flow_id, map_index) VALUES ($1::uuid, $2) '
+            + '".emit_saturation_mid_chunk_child_gate (flow_id, map_index) VALUES ($1::uuid, $2) '
             "ON CONFLICT DO NOTHING RETURNING 1",
             str(ctx.flow_id),
             int(ctx.map_index if ctx.map_index is not None else 0),
@@ -401,24 +396,20 @@ async def _c4c_spawn(ctx: StepContext, item: object) -> C4Ok:
     finally:
         await conn.close()
     if inserted is None:
-        # The re-run after the promotion: this A's gate row exists, so
-        # the estate's park window is over and this A completes.
-        return C4Ok.OK
+        # A pre-stamped gate lets this A complete without requesting a park.
+        return SaturationOutcome.OK
     await asyncio.sleep(2.0)
-    # The FIRST run: park this A through the product's own park path —
-    # the outstanding is this body's own honest read of the live estate,
-    # and the bound is THIS flow's own declared max_in_flight read off
-    # the wired ctx (the shared chain serves estates declaring different
-    # bounds — c4_chunk_flow 400, c4_seed_flow 800 — so a hard-coded
-    # constant drifts the estate's declaration and the body's raise apart;
-    # the ctx wiring is the declaration's own runtime face).
+    # An A without a pre-stamped gate requests backpressure with this flow's
+    # own declared bound. The shared chain serves estates declaring different
+    # bounds — mid_chunk_drain_flow 400, seeded_mid_chunk_drain_flow 800 — so a hard-coded
+    # constant would drift the estate's declaration and the body's raise apart.
     declared = ctx._max_in_flight
     if declared is None:
         # The explicit unbounded declaration has no park bound to raise
         # with; fabricating one would be exactly the drift this body
         # refuses. Fail closed.
         raise RuntimeError(
-            "the c4 spawn estate's flow declared no max_in_flight; "
+            "the mid-chunk child estate's flow declared no max_in_flight; "
             "the park raise has no declared bound to present"
         )
     conn2 = await asyncpg.connect(os.environ["TASKQ_PG_DSN"])
@@ -441,30 +432,38 @@ async def _c4c_spawn(ctx: StepContext, item: object) -> C4Ok:
     )
 
 
-_C4C_CHAIN: Final = Chain(
-    name=f"c4c-{new_uuid()}",
+_MID_CHUNK_CHAIN: Final = Chain(
+    name=f"mid-chunk-{new_uuid()}",
     start="spawn",
     queue=SOURCE_QUEUE,
-    steps={"spawn": Step(body=_c4c_spawn, outcomes=C4Ok, route=Route({C4Ok.OK: DONE}))},
+    steps={
+        "spawn": Step(
+            body=_run_mid_chunk_child,
+            outcomes=SaturationOutcome,
+            route=Route({SaturationOutcome.OK: DONE}),
+        )
+    },
 )
 
 
-async def _c4c_source_body(ctx: Any) -> None:
+async def _emit_mid_chunk_children(ctx: Any) -> None:
     await ctx.emit_batch(
         [
-            chain_start(_C4C_CHAIN, {"app_id": i}, map_index=i, trace_id=f"c4c-{i}")
-            for i in range(CHUNK_ESTATE)
+            chain_start(_MID_CHUNK_CHAIN, {"app_id": i}, map_index=i, trace_id=f"mid-chunk-{i}")
+            for i in range(MID_CHUNK_ESTATE)
         ],
         cursor={"page": 0},
     )
 
 
-@p2sat_app.workflow("c4_chunk_flow", queue=SOURCE_QUEUE, max_in_flight=CHUNK_ESTATE)
-def c4_chunk_flow() -> Promise[object]:
+@emit_saturation_app.workflow(
+    "mid_chunk_drain_flow", queue=SOURCE_QUEUE, max_in_flight=MID_CHUNK_ESTATE
+)
+def mid_chunk_drain_flow() -> Promise[object]:
     return build(
         chain_source(
-            _C4C_CHAIN,
-            _c4c_source_body,
+            _MID_CHUNK_CHAIN,
+            _emit_mid_chunk_children,
             key="source",
             actor=_SOURCE_ACTOR,
             max_attempts=2,
@@ -473,28 +472,21 @@ def c4_chunk_flow() -> Promise[object]:
     )
 
 
-async def _c4seed_source_body(ctx: Any) -> None:
-    """The seeded estate's own source: the estate's park rows are SEEDED
-    (the §9.2 "SEEDED, never engine-born" pattern), so the source's only
-    work is to terminalize."""
+async def _finish_seeded_mid_chunk_source(ctx: Any) -> None:
+    """Terminalize after the seeded mid-chunk park rows have been installed."""
     del ctx
 
 
-FLOW600_ESTATE: Final = 600  # the §9 control 8's flow_600 waiter estate
+ROTATION_CEILING_ESTATE: Final = 600
 
 
-# ── the §9 control 7's occupancy estate: the consuming child's own actor
-# (its own queue + the projected cohort) — the actor's own capacity gate
-# (actor_config.max_concurrent = 1, seeded by the control) serialises the
-# children; the source's park + the wake must never need a slot. ────────
-C7_CHILD_QUEUE: Final = "p2sat_c7_child"
+# A one-slot child actor serialises the occupancy estate. Source parking and
+# wake-up must make progress without requiring a slot on that actor.
+OCCUPANCY_CHILD_QUEUE: Final = "emit_saturation_occupancy_child"
 
 
-async def _c7_child_body(ctx: StepContext, item: object) -> C4Ok:
+async def _hold_occupancy_child_slot(ctx: StepContext, item: object) -> SaturationOutcome:
     del item
-    # The occupancy's own hold: the child holds its actor's ONE slot for
-    # the gate's span (the control passes the span through the gate
-    # table).
     import asyncio as _aio
 
     conn = await asyncpg.connect(os.environ["TASKQ_PG_DSN"])
@@ -502,21 +494,27 @@ async def _c7_child_body(ctx: StepContext, item: object) -> C4Ok:
         hold = await conn.fetchval(
             'SELECT hold_s FROM "'
             + os.environ["TASKQ_SCHEMA_NAME"]
-            + '".p2sat_c7_gate WHERE id = 1'
+            + '".emit_saturation_occupancy_gate WHERE id = 1'
         )
     finally:
         await conn.close()
     if hold is not None:
         await _aio.sleep(float(hold))
-    return C4Ok.OK
+    return SaturationOutcome.OK
 
 
-_C7_CHAIN: Final = Chain(
-    name=f"c7-{new_uuid()!s}",
+_OCCUPANCY_CHAIN: Final = Chain(
+    name=f"occupancy-{new_uuid()!s}",
     start="child",
-    actor="p2sat_c7_child",
-    queue=C7_CHILD_QUEUE,
-    steps={"child": Step(body=_c7_child_body, outcomes=C4Ok, route=Route({C4Ok.OK: DONE}))},
+    actor="emit_saturation_occupancy_child",
+    queue=OCCUPANCY_CHILD_QUEUE,
+    steps={
+        "child": Step(
+            body=_hold_occupancy_child_slot,
+            outcomes=SaturationOutcome,
+            route=Route({SaturationOutcome.OK: DONE}),
+        )
+    },
 )
 
 
@@ -526,28 +524,25 @@ def _aio_monotonic() -> float:
     return _t.monotonic()
 
 
-async def _c7_source_body(ctx: Any) -> None:
+async def _emit_occupancy_pages(ctx: Any) -> None:
     cursor = await ctx.cursor()
     start_page = int(cursor.get("page", -1)) + 1
     for page in range(start_page, 2):
         await ctx.emit_batch(
             [
                 chain_start(
-                    _C7_CHAIN,
+                    _OCCUPANCY_CHAIN,
                     {"app_id": page},
                     map_index=page,
-                    trace_id=f"c7-app-{page}",
+                    trace_id=f"occupancy-app-{page}",
                 )
             ],
             cursor={"page": page},
         )
         if page == 0:
-            # The occupancy's own shape: the FIRST child must be LIVE
-            # (claimed, holding its actor's one slot) when the second
-            # page's admission runs — the source OBSERVES the fleet's own
-            # dispatch (the child's row flips running) instead of guessing
-            # a duration; the page-1 emit then sees charge 1 and parks
-            # the source deterministically.
+            # Wait for the first child to hold its actor's only slot before
+            # emitting page 1. The second admission then observes charge 1 and
+            # parks the source without guessing at a dispatch delay.
             conn = await asyncpg.connect(os.environ["TASKQ_PG_DSN"])
             try:
                 schema_name = os.environ["TASKQ_SCHEMA_NAME"]
@@ -567,12 +562,12 @@ async def _c7_source_body(ctx: Any) -> None:
                 await conn.close()
 
 
-@p2sat_app.workflow("c7_occupancy_flow", queue=SOURCE_QUEUE, max_in_flight=1)
-def c7_occupancy_flow() -> Promise[object]:
+@emit_saturation_app.workflow("single_slot_occupancy_flow", queue=SOURCE_QUEUE, max_in_flight=1)
+def single_slot_occupancy_flow() -> Promise[object]:
     return build(
         chain_source(
-            _C7_CHAIN,
-            _c7_source_body,
+            _OCCUPANCY_CHAIN,
+            _emit_occupancy_pages,
             key="source",
             actor=_SOURCE_ACTOR,
             max_attempts=2,
@@ -581,18 +576,19 @@ def c7_occupancy_flow() -> Promise[object]:
     )
 
 
-async def _c4f600_source_body(ctx: Any) -> None:
-    """The flow_600 estate's own source: the 600 park rows are SEEDED (the
-    §9.2 pattern); the source only terminalizes."""
+async def _finish_rotation_ceiling_source(ctx: Any) -> None:
+    """Terminalize after the 600 rotation-ceiling park rows are installed."""
     del ctx
 
 
-@p2sat_app.workflow("c4_flow600", queue=SOURCE_QUEUE, max_in_flight=FLOW600_ESTATE * 2)
-def c4_flow600() -> Promise[object]:
+@emit_saturation_app.workflow(
+    "rotation_ceiling_drain_flow", queue=SOURCE_QUEUE, max_in_flight=ROTATION_CEILING_ESTATE * 2
+)
+def rotation_ceiling_drain_flow() -> Promise[object]:
     return build(
         chain_source(
-            _C4C_CHAIN,
-            _c4f600_source_body,
+            _MID_CHUNK_CHAIN,
+            _finish_rotation_ceiling_source,
             key="source",
             actor=_SOURCE_ACTOR,
             max_attempts=2,
@@ -601,12 +597,14 @@ def c4_flow600() -> Promise[object]:
     )
 
 
-@p2sat_app.workflow("c4_seed_flow", queue=SOURCE_QUEUE, max_in_flight=CHUNK_ESTATE * 2)
-def c4_seed_flow() -> Promise[object]:
+@emit_saturation_app.workflow(
+    "seeded_mid_chunk_drain_flow", queue=SOURCE_QUEUE, max_in_flight=MID_CHUNK_ESTATE * 2
+)
+def seeded_mid_chunk_drain_flow() -> Promise[object]:
     return build(
         chain_source(
-            _C4C_CHAIN,
-            _c4seed_source_body,
+            _MID_CHUNK_CHAIN,
+            _finish_seeded_mid_chunk_source,
             key="source",
             actor=_SOURCE_ACTOR,
             max_attempts=2,
@@ -615,8 +613,8 @@ def c4_seed_flow() -> Promise[object]:
     )
 
 
-@p2sat_app.workflow(FLOW_NAME, queue=SOURCE_QUEUE, max_in_flight=PAGE_WIDTH)
-def p2_saturation_stream() -> Promise[object]:
+@emit_saturation_app.workflow(FLOW_NAME, queue=SOURCE_QUEUE, max_in_flight=PAGE_WIDTH)
+def emit_saturation_stream() -> Promise[object]:
     return build(
         chain_source(
             RECORD_CHAIN,
@@ -640,7 +638,7 @@ async def _probe(payload: ProbePayload, ctx: JobContext[ProbePayload]) -> dict[s
     try:
         schema = os.environ["TASKQ_SCHEMA_NAME"]
         await conn.execute(
-            f'INSERT INTO "{schema}".p2sat_probe_runs '
+            f'INSERT INTO "{schema}".emit_saturation_probe_runs '
             "(scenario, ordinal, job_id, actor, queue, pid, attempt) "
             "VALUES ($1, $2, $3, $4, $5, $6, $7)",
             payload.scenario,
@@ -656,9 +654,9 @@ async def _probe(payload: ProbePayload, ctx: JobContext[ProbePayload]) -> dict[s
     return {"ordinal": payload.ordinal}
 
 
-source_probe = actor(name="p2sat_source_probe", queue=SOURCE_QUEUE)(_probe)
-leaf_probe = actor(name="p2sat_record_probe", queue=LEAF_QUEUE)(_probe)
-sibling_probe = actor(name="p2sat_sibling_probe", queue=SIBLING_QUEUE)(_probe)
+source_probe = actor(name="emit_saturation_source_probe", queue=SOURCE_QUEUE)(_probe)
+leaf_probe = actor(name="emit_saturation_record_probe", queue=LEAF_QUEUE)(_probe)
+sibling_probe = actor(name="emit_saturation_sibling_probe", queue=SIBLING_QUEUE)(_probe)
 
 
 async def initialize_sample(
@@ -670,12 +668,12 @@ async def initialize_sample(
     """Initialize observer/control tables and the synthetic record scenario."""
     await pool.execute(
         f"""
-        CREATE TABLE IF NOT EXISTS "{schema}".p2sat_control (
+        CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_control (
             scenario text PRIMARY KEY,
             release_at timestamptz,
             updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
         );
-        CREATE TABLE IF NOT EXISTS "{schema}".p2sat_provider_scenario (
+        CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_provider_scenario (
             scenario_id text PRIMARY KEY,
             record_count integer NOT NULL,
             fetch_calls integer NOT NULL DEFAULT 0,
@@ -684,14 +682,14 @@ async def initialize_sample(
             fault_gates_tripped integer NOT NULL DEFAULT 0,
             updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
         );
-        CREATE TABLE IF NOT EXISTS "{schema}".p2sat_records (
+        CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_records (
             scenario_id text NOT NULL,
             ordinal integer NOT NULL,
             record_id text NOT NULL,
             content text NOT NULL,
             PRIMARY KEY (scenario_id, ordinal)
         );
-        CREATE TABLE IF NOT EXISTS "{schema}".p2sat_source_entries (
+        CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_source_entries (
             id bigserial PRIMARY KEY,
             scenario text NOT NULL,
             flow_id uuid NOT NULL,
@@ -702,7 +700,7 @@ async def initialize_sample(
             entered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             body_returned_at timestamptz
         );
-        CREATE TABLE IF NOT EXISTS "{schema}".p2sat_fetches (
+        CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_fetches (
             id bigserial PRIMARY KEY,
             scenario text NOT NULL,
             source_entry_id bigint NOT NULL,
@@ -711,7 +709,7 @@ async def initialize_sample(
             record_ids jsonb NOT NULL,
             fetched_at timestamptz NOT NULL DEFAULT clock_timestamp()
         );
-        CREATE TABLE IF NOT EXISTS "{schema}".p2sat_leaf_runs (
+        CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_leaf_runs (
             id bigserial PRIMARY KEY,
             scenario text NOT NULL,
             flow_id uuid NOT NULL,
@@ -725,7 +723,7 @@ async def initialize_sample(
             body_returned_at timestamptz,
             UNIQUE (scenario, job_id, attempt)
         );
-        CREATE TABLE IF NOT EXISTS "{schema}".p2sat_records_applied (
+        CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_records_applied (
             scenario text NOT NULL,
             flow_id uuid NOT NULL,
             job_id uuid NOT NULL,
@@ -735,7 +733,7 @@ async def initialize_sample(
             applied_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             PRIMARY KEY (scenario, flow_id, record_id)
         );
-        CREATE TABLE IF NOT EXISTS "{schema}".p2sat_probe_runs (
+        CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_probe_runs (
             scenario text NOT NULL,
             ordinal integer NOT NULL,
             job_id uuid NOT NULL,
@@ -746,7 +744,7 @@ async def initialize_sample(
             occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             PRIMARY KEY (scenario, actor, ordinal)
         );
-        CREATE TABLE IF NOT EXISTS "{schema}".p2sat_admission_reads (
+        CREATE TABLE IF NOT EXISTS "{schema}".emit_saturation_admission_reads (
             id bigserial PRIMARY KEY,
             scenario text NOT NULL,
             pid integer NOT NULL,
@@ -760,23 +758,23 @@ async def initialize_sample(
         """,
     )
     await pool.execute(
-        f'INSERT INTO "{schema}".p2sat_control (scenario) VALUES ($1) '
+        f'INSERT INTO "{schema}".emit_saturation_control (scenario) VALUES ($1) '
         "ON CONFLICT (scenario) DO NOTHING",
         scenario,
     )
     await pool.execute(
-        f'INSERT INTO "{schema}".p2sat_provider_scenario '
+        f'INSERT INTO "{schema}".emit_saturation_provider_scenario '
         "(scenario_id, record_count) VALUES ($1, $2) "
         "ON CONFLICT (scenario_id) DO UPDATE SET updated_at = clock_timestamp()",
         scenario,
         RECORD_COUNT,
     )
     await pool.execute(
-        f'DELETE FROM "{schema}".p2sat_records WHERE scenario_id = $1',
+        f'DELETE FROM "{schema}".emit_saturation_records WHERE scenario_id = $1',
         scenario,
     )
     await pool.execute(
-        f'INSERT INTO "{schema}".p2sat_records (scenario_id, ordinal, record_id, content) '
+        f'INSERT INTO "{schema}".emit_saturation_records (scenario_id, ordinal, record_id, content) '
         "SELECT $1, ordinal, 'record-' || ordinal, 'value-' || ordinal "
         "FROM generate_series(0, $2 - 1) AS ordinal",
         scenario,
@@ -816,10 +814,10 @@ async def _observed_fetchval(
         witness = await asyncpg.connect(os.environ["TASKQ_PG_DSN"])
         try:
             await witness.execute(
-                f'INSERT INTO "{schema}".p2sat_admission_reads '  # settings-validated identifier only
+                f'INSERT INTO "{schema}".emit_saturation_admission_reads '  # settings-validated identifier only
                 "(scenario, pid, flow_id, source_id, outstanding, source_status, in_transaction) "
                 "VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                os.environ["P2_SATURATION_SCENARIO"],
+                os.environ["EMIT_SATURATION_SCENARIO"],
                 os.getpid(),
                 args[0],
                 args[1],
@@ -837,7 +835,7 @@ async def _run() -> int:
     # other system worker retain the untouched method.
     asyncpg.Connection.fetchval = _observed_fetchval  # type: ignore[method-assign]  # Why: process-local transparent observation only.
     settings = WorkerSettings.load()
-    # THE §4.2 CENSUS, logged PERIODICALLY by this proof pod: the counts
+    # THE OPERATION CENSUS, logged PERIODICALLY by this proof pod: the counts
     # are cumulative, so the LAST census line in the pod's log is its
     # end-of-run census (within the cadence's tail). The lane's
     # pre-registered V reads the two pods' last snapshots from their worker
@@ -850,8 +848,8 @@ async def _run() -> int:
     async def _census_logger() -> None:
         while True:
             await asyncio.sleep(10.0)
-            structlog.get_logger("p2sat.census").warning(
-                "p2sat-census",
+            structlog.get_logger("emit_saturation.census").warning(
+                "emit-saturation-census",
                 **{key: int(value) for key, value in COUNTERS.snapshot().items()},
             )
 
@@ -860,9 +858,9 @@ async def _run() -> int:
         code = await _main(
             settings,
             actor_registry={
-                "p2sat_source_probe": source_probe,
-                "p2sat_record_probe": leaf_probe,
-                "p2sat_sibling_probe": sibling_probe,
+                "emit_saturation_source_probe": source_probe,
+                "emit_saturation_record_probe": leaf_probe,
+                "emit_saturation_sibling_probe": sibling_probe,
             },
         )
     finally:
@@ -872,8 +870,8 @@ async def _run() -> int:
         # own discriminator — the control asserts this line EXISTS for
         # every pod and reads IT (never a periodic line) as the pod's
         # census.
-        structlog.get_logger("p2sat.census").warning(
-            "p2sat-census",
+        structlog.get_logger("emit_saturation.census").warning(
+            "emit-saturation-census",
             final=True,
             **{key: int(value) for key, value in COUNTERS.snapshot().items()},
         )
