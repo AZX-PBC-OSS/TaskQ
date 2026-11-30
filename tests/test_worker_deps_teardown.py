@@ -305,7 +305,7 @@ async def test_teardown_never_closes_caller_owned_resources() -> None:
 
 async def test_teardown_unregisters_caller_owned_pools_from_occupancy() -> None:
     """Leaving a caller pool open must not leave it registered as a live worker role."""
-    from taskq.obs._otel import _pool_occupancy_sources  # pyright: ignore[reportPrivateUsage]
+    import taskq.obs._otel as otel_mod
 
     settings = _make_settings()
     conns = WorkerConnections(
@@ -317,9 +317,9 @@ async def test_teardown_unregisters_caller_owned_pools_from_occupancy() -> None:
     )
 
     async with open_worker_deps(settings, connections=conns):
-        assert "dispatcher" in _pool_occupancy_sources
+        assert "dispatcher" in otel_mod._pool_occupancy_sources  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
 
-    assert "dispatcher" not in _pool_occupancy_sources
+    assert "dispatcher" not in otel_mod._pool_occupancy_sources  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
 
 
 async def test_teardown_lifo_order_conns_before_pools() -> None:

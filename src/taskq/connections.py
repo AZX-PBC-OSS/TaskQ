@@ -197,14 +197,17 @@ def _pg_endpoint(dsn: object) -> tuple[str, int, str] | None:
                 port = int(pgport)
     except (TypeError, ValueError):
         return None
-    if parsed.path:
+    if parsed.path and parsed.path != "/":
         database = unquote(parsed.path.lstrip("/"))
-    elif "dbname" in query:
+    elif "dbname" in query and query["dbname"][-1]:
         database = query["dbname"][-1]
-    elif "database" in query:
+    elif "database" in query and query["database"][-1]:
         database = query["database"][-1]
     else:
-        database = ""
+        # Unspecified database defaults to $PGDATABASE or the username at
+        # connect time; treat as ambiguous so same_pg_endpoint fails closed
+        # toward pooler-safe settings rather than falsely splitting one pooler.
+        return None
     return host, port, database
 
 
@@ -249,7 +252,7 @@ def role_reaches_pooler(settings: TaskQSettings, *, direct_role: bool) -> bool:
     a pool dialed from the direct DSN, ``False`` for one dialed from the
     pooled DSN (the worker pool, the client pool).
     """
-    if not settings.pg_is_pooled:
+    if not getattr(settings, "pg_is_pooled", False):
         return False
     if not direct_role:
         return True
@@ -280,7 +283,7 @@ def statement_cache_kwargs(
     direct DSN (see :func:`role_reaches_pooler`); it only matters under
     ``TASKQ_PG_IS_POOLED``. *dispatch_role* marks the dispatcher itself:
     when a transaction pooler is allowed to keep prepared statements, its
-    large claim stays below asyncpg's own cacheable cap (and therefore
+    large claim stays above asyncpg's own cacheable cap (and therefore
     custom-planned) instead of relying on a session GUC across remaps.
     *pooler* overrides the topology derivation for builders whose explicit
     DSN arguments, rather than the loaded settings, determine the endpoint.

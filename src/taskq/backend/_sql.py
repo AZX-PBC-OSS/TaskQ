@@ -243,8 +243,14 @@ def strip_sql_comments(sql: str) -> str:
     still points at the same clause.
     """
     out: list[str] = []
+    literal_floor = 0
     i = 0
     n = len(sql)
+
+    def _trim_non_literal_tail() -> None:
+        while len(out) > literal_floor and out[-1] in (" ", "\t", "\r"):
+            out.pop()
+
     while i < n:
         ch = sql[i]
         if ch == "'":
@@ -269,6 +275,7 @@ def strip_sql_comments(sql: str) -> str:
                     i += 1
                     break
                 i += 1
+            literal_floor = len(out)
             continue
         if ch == '"':
             out.append(ch)
@@ -283,6 +290,7 @@ def strip_sql_comments(sql: str) -> str:
                     i += 1
                     break
                 i += 1
+            literal_floor = len(out)
             continue
         if ch == "$":
             opener = _DOLLAR_TAG_RE.match(sql, i)
@@ -295,8 +303,10 @@ def strip_sql_comments(sql: str) -> str:
                     # concerned: copy it verbatim rather than risk eating
                     # what looks like a comment inside it.
                     out.append(sql[i:])
+                    literal_floor = len(out)
                     break
                 out.append(sql[i : close + len(tag)])
+                literal_floor = len(out)
                 i = close + len(tag)
                 continue
         if ch == "-" and i + 1 < n and sql[i + 1] == "-":
@@ -321,20 +331,18 @@ def strip_sql_comments(sql: str) -> str:
                     continue
                 i += 1
             out.append(sql[start:i])
+            literal_floor = len(out)
+            continue
+        if ch == "\n":
+            _trim_non_literal_tail()
+            out.append(ch)
+            literal_floor = len(out)
+            i += 1
             continue
         out.append(ch)
         i += 1
-    return _rstrip_lines("".join(out)).strip("\n")
-
-
-def _rstrip_lines(sql: str) -> str:
-    """Trim trailing spaces per line without changing the line count.
-
-    Removed comments leave indentation behind; dropping only the trailing
-    whitespace keeps the statement's line numbering (what a server error's
-    position points at) intact.
-    """
-    return "\n".join(line.rstrip() for line in sql.split("\n"))
+    _trim_non_literal_tail()
+    return "".join(out).strip("\n")
 
 
 def parse_rowcount(tag: str) -> int:

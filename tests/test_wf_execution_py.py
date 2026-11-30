@@ -410,7 +410,7 @@ async def test_the_door_fence_the_wrong_epoch_never_lands(
     """The epoch threading's receipt: a terminal write fenced on an epoch
     the row no longer carries (the row was re-claimed between this worker's
     dispatch read and its finalize) updates NOTHING: the row stays running,
-    the ledger records 'fenced' — the epoch parameter is load-bearing, not
+    the ledger records 'fenced' — the epoch parameter is enforced, not
     decoration.
 
     The re-claim lands AFTER the entry claim, which is the real ordering: the

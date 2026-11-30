@@ -254,10 +254,9 @@ async def _cancel_one_run(
         )
         if flipped is None:
             return 0  # already terminal — idempotent
-        # only the rows this statement terminalised (the running row's
-        # cooperative phase-1 keeps it running — its own terminal write carries
-        # Flip non-terminal nodes, fence current claims for terminalised rows,
-        # and return the still-running rows for post-commit cancel NOTIFY.
+        # Flip non-terminal nodes and fence current claims for terminalised
+        # rows in this same transaction; rows left running (cooperative
+        # phase-1) are returned as the post-commit cancel NOTIFY wake-up set.
         notify_targets = await cancel_run_nodes(
             conn,
             schema=schema,

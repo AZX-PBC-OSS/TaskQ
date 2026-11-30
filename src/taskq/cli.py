@@ -1106,11 +1106,14 @@ async def _disable_hypertables(
     conn: asyncpg.Connection | None = None
     try:
         conn = await _open_migrate_conn(settings, conn_factory)
-        async with migrate_mod.migration_advisory_lock(
+        async with migrate_mod._migration_advisory_lock_with_capabilities(  # pyright: ignore[reportPrivateUsage]  # Why: share the single pre-lock capability probe with disable_hypertables' scratch rebuild.
             conn, schema=settings.schema_name, prefer_sql=settings.pg_is_pooled
-        ):
+        ) as capabilities:
             report = await disable_hypertables(
-                conn, schema=settings.schema_name, settings=WorkerSettings.load()
+                conn,
+                schema=settings.schema_name,
+                settings=WorkerSettings.load(),
+                _pg_capabilities=capabilities,
             )
     except TimescaleDBUnavailableError as exc:
         # A capability refusal, not a schema failure: the error already
@@ -1370,6 +1373,16 @@ async def _actor_config_deregister(
 ) -> None:
     conn = await _connect_pg(settings)
     try:
+        if force:
+            # --force executes RETURNING OLD in _DEREGISTER_CANCEL_PENDING_SQL;
+            # enforce the PG 18.6+ floor before writing.
+            async with asyncio.timeout(settings.pg_connect_timeout):
+                require_supported_pg(
+                    await probe_pg_capabilities(
+                        conn, prefer_sql=role_reaches_pooler(settings, direct_role=True)
+                    ),
+                    context="during actor-config deregister --force",
+                )
         result = await deregister_actor(
             conn,
             actor,

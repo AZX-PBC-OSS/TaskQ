@@ -326,9 +326,7 @@ def test_no_rendered_sql_template_uses_now() -> None:
         # template text (str) and column-name tuples (checked too, so a future
         # template field of either shape is covered). The rest are the
         # get-or-create capability attestations that SELECT which conflict
-        # clause to render - ``on_conflict_do_select_pinned`` (bool | None),
-        # ``on_conflict_do_select_reprobe`` (Callable | None) and
-        # ``on_conflict_do_select_force_floor`` (bool). They carry no SQL text,
+        # clause to render - ``supports_on_conflict_do_select`` (bool). It carries no SQL text,
         # so there is nothing here to police; the DO SELECT arms they select
         # between are real str fields (``enqueue_do_select``,
         # ``enqueue_batch_do_select``) and ARE walked below. Skipping them is

@@ -627,3 +627,27 @@ async def test_apply_pending_locked_bounds_hung_unlock_execute(monkeypatch: Any)
 
     assert [m.key for m in applied] == ["01.00.00_01:pre"]
     assert conn.closed is True
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "DROP INDEX CONCURRENTLY IF EXISTS taskq.jobs_old_idx",
+            "DROP INDEX IF EXISTS taskq.jobs_old_idx",
+        ),
+        (
+            "-- leading note\n/* block */ CREATE UNIQUE INDEX CONCURRENTLY idx ON taskq.jobs (id)",
+            "-- leading note\n/* block */ CREATE UNIQUE INDEX idx ON taskq.jobs (id)",
+        ),
+        (
+            "INSERT INTO taskq.notes(body) VALUES ('DROP INDEX CONCURRENTLY IF EXISTS x')",
+            "INSERT INTO taskq.notes(body) VALUES ('DROP INDEX CONCURRENTLY IF EXISTS x')",
+        ),
+    ],
+)
+def test_strip_concurrently_for_scratch_anchors_to_leading_ddl_keyword(
+    raw: str, expected: str
+) -> None:
+    """Only leading CREATE/DROP INDEX CONCURRENTLY DDL is rewritten; string literals are untouched."""
+    assert migrate_mod._strip_concurrently_for_scratch(raw) == expected  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the anchored SQL-rewrite helper directly.

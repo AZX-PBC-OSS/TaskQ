@@ -1740,3 +1740,11 @@ def test_query_port_does_not_name_the_endpoint_asyncpg_dials() -> None:
     )
     assert role_reaches_pooler(settings, direct_role=True) is True
     assert statement_cache_kwargs(settings, direct_role=True)["statement_cache_size"] == 0
+
+
+def test_omitted_database_dsn_fails_closed_toward_pooler() -> None:
+    """Omitting the database name relies on $PGDATABASE/user at connect time and must not false-split a pooler."""
+    assert same_pg_endpoint(
+        "postgresql://app:pw@bouncer:6432",
+        "postgresql://app:pw@bouncer:6432/app",
+    )

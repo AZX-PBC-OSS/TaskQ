@@ -203,6 +203,9 @@ class FakeConn:
         # in tests/test_reload_credentials.py).
         self.closed_event = asyncio.Event()
 
+    def get_server_version(self) -> asyncpg.types.ServerVersion:
+        return asyncpg.types.ServerVersion(18, 0, 6, "final", 0)
+
     async def fetchval(self, sql: str, *args: object) -> object:
         self.fetchval_calls.append((sql, args))
         if self._on_fetchval is not None:

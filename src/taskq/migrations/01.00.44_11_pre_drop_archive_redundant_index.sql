@@ -30,5 +30,9 @@
 -- this file holds - so a writer queues behind this drop for at most the
 -- bounded batch wait instead of forming a deadlock cycle. The same statement
 -- re-run is a clean no-op.
+--
+-- Revert DDL:
+--   CREATE INDEX IF NOT EXISTS job_attempts_archive_job_id_idx
+--       ON "{schema}".job_attempts_archive (job_id);
 
 DROP INDEX IF EXISTS "{schema}".job_attempts_archive_job_id_idx;

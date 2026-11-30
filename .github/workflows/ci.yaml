@@ -176,7 +176,7 @@ jobs:
       - name: Execute the docs' python fences
         env:
           TASKQ_DOCS_EXAMPLES: "1"
-        run: uv run --no-sync pytest tests/test_docs_examples.py tests/test_docs_no_exec_apis.py -q --timeout=300
+        run: uv run --no-sync pytest tests/test_docs_examples.py tests/test_docs_no_exec_apis.py --fail-on-skip -q --timeout=300
 
       # This standalone harness is not a pytest module or a docs fence. Its
       # 11 verdicts are the regression gate for the migrating-graph guide's
@@ -790,7 +790,7 @@ jobs:
       # run would ask uv to sync a second time, and the point of --no-sync is
       # that the environment the sync built is the environment the tests get.
       - name: Run e2e tests
-        run: uv run --no-sync pytest --e2e -m e2e tests/e2e --timeout=900 -q
+        run: uv run --no-sync pytest --e2e -m e2e tests/e2e --fail-on-skip --timeout=900 -q
 
   system-e2e:
     # System-e2e tier: stateful, multi-process lifecycle simulations
@@ -852,7 +852,7 @@ jobs:
       - name: Run the system-e2e tier
         env:
           TASKQ_TEST_PG_IMAGE: postgres:${{ matrix.postgres-version }}-alpine
-        run: uv run --no-sync pytest --system-e2e -m "system and not load_sensitive" tests/system_e2e --timeout=900 -n 2 -q
+        run: uv run --no-sync pytest --system-e2e -m "system and not load_sensitive" tests/system_e2e --fail-on-skip --timeout=900 -n 2 -q
 
   pg19-capabilities:
     # PostgreSQL 19 capability verification, OUTSIDE tests/system_e2e.

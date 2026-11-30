@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - "v*"
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
   workflow_call:
     inputs:
       tag_name:
@@ -25,17 +29,98 @@ on:
         required: true
         type: string
 
+concurrency:
+  group: publish-${{ inputs.tag_name || github.event.workflow_run.head_sha || github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
+  resolve-release:
+    # Event-driven handoff from ci.yaml without burning a runner in a polling
+    # loop: on workflow_run, publish only when the green push commit carries a
+    # v* release tag that is not yet on PyPI. Direct tag pushes, workflow_call
+    # (when CI finished before release-please), and workflow_dispatch resolve
+    # straight to their explicit tag.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+    steps:
+      - name: Check out the green CI commit to inspect its release tags
+        if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      - name: Resolve whether this trigger has an unpublished release tag
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          WORKFLOW_RUN_EVENT: ${{ github.event.workflow_run.event }}
+          WORKFLOW_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          DIST_NAME: taskq-py
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "workflow_run" ]; then
+            tag="${INPUT_TAG_NAME:-${GITHUB_REF_NAME}}"
+            if [ -z "${tag}" ]; then
+              echo "::error::could not resolve release tag for event ${EVENT_NAME}"
+              exit 1
+            fi
+          else
+            if [ "${WORKFLOW_RUN_EVENT}" != "push" ] || [ "${WORKFLOW_RUN_CONCLUSION}" != "success" ]; then
+              echo "ci.yaml completed with event=${WORKFLOW_RUN_EVENT}, conclusion=${WORKFLOW_RUN_CONCLUSION}; skipping publish"
+              printf 'should_publish=false\ntag_name=\n' >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+
+            tags=()
+            while IFS= read -r line; do
+              [ -n "${line}" ] && tags+=("${line}")
+            done < <(git tag --points-at "${WORKFLOW_RUN_SHA}" 'v*')
+            if [ "${#tags[@]}" -eq 0 ]; then
+              echo "commit ${WORKFLOW_RUN_SHA} carries no v* release tag; skipping publish"
+              printf 'should_publish=false\ntag_name=\n' >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            if [ "${#tags[@]}" -gt 1 ]; then
+              echo "::error::commit ${WORKFLOW_RUN_SHA} carries multiple v* tags (${tags[*]}); refusing ambiguous publish"
+              exit 1
+            fi
+            tag="${tags[0]}"
+          fi
+
+          version="${tag#v}"
+          status_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "https://pypi.org/pypi/${DIST_NAME}/${version}/json")"
+          if [ "${status_code}" = "200" ]; then
+            echo "::notice::${DIST_NAME} ${version} is already published on PyPI; skipping duplicate publish"
+            printf 'should_publish=false\ntag_name=%s\n' "${tag}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [ "${status_code}" != "404" ]; then
+            echo "::error::PyPI lookup for ${DIST_NAME} ${version} returned HTTP ${status_code}; refusing to guess publish state"
+            exit 1
+          fi
+
+          echo "resolved unpublished release tag ${tag}"
+          printf 'should_publish=true\ntag_name=%s\n' "${tag}" >> "${GITHUB_OUTPUT}"
+
   build:
+    needs: [resolve-release, verify-ci-green]
+    if: needs.resolve-release.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag_name || github.ref }}
+          ref: ${{ needs.resolve-release.outputs.tag_name }}
 
       # See the uv discipline comment at the top of ci.yaml. The version check
       # below reads installed distribution metadata, so the project has to be
@@ -50,7 +135,7 @@ jobs:
 
       - name: Verify tag matches project version
         env:
-          TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
+          TAG_NAME: ${{ needs.resolve-release.outputs.tag_name }}
           DIST_NAME: taskq-py
         run: |
           set -euo pipefail
@@ -122,12 +207,14 @@ jobs:
     # itself (the action otherwise installs whatever its own release defaulted to), at
     # the release this action version was cut against; bump the SHA and the version
     # together.
+    needs: [resolve-release, verify-ci-green]
+    if: needs.resolve-release.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag_name || github.ref }}
+          ref: ${{ needs.resolve-release.outputs.tag_name }}
 
       - name: Build container image (no push)
         run: docker build -t taskq-worker:${{ github.sha }} .
@@ -148,13 +235,14 @@ jobs:
           exit-code: "1"
 
   verify-ci-green:
-    # Release gate: the tagged commit must have a completed green ci.yaml push
-    # run whose `build` job succeeded. release-please starts this job on the
-    # same push as CI, so the gate waits for that run instead of mistaking its
-    # initial in-progress state for missing evidence. The 90-minute poll covers
-    # slow-suite's 70-minute cap plus queue time; the job cap leaves headroom.
+    # Single-shot, fail-closed release gate (zero polling): the tagged commit
+    # must already have a completed green ci.yaml push run whose `build` job
+    # succeeded. Automated releases arrive via workflow_run after ci.yaml
+    # finishes (or via release-please's instant handoff if CI finished first).
+    needs: resolve-release
+    if: needs.resolve-release.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 5
     permissions:
       contents: read
       checks: read
@@ -162,65 +250,54 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag_name || github.ref }}
+          ref: ${{ needs.resolve-release.outputs.tag_name }}
           fetch-depth: 0
 
       - name: Verify the tagged commit's ci.yaml build check succeeded
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
-          CI_GREEN_POLL_SECONDS: "5400"
-          CI_GREEN_POLL_INTERVAL_SECONDS: "15"
+          TAG_NAME: ${{ needs.resolve-release.outputs.tag_name }}
         run: |
           set -euo pipefail
           sha="$(git rev-parse --verify "${TAG_NAME}^{commit}")"
           echo "release tag ${TAG_NAME} -> commit ${sha}"
-          deadline=$(( $(date +%s) + CI_GREEN_POLL_SECONDS ))
-          while :; do
-            if ! runs="$(gh api --paginate "repos/${GH_REPO}/actions/workflows/ci.yaml/runs?head_sha=${sha}&event=push&per_page=100")"; then
-              echo "::error::could not read ci.yaml's runs for ${sha}; refusing to publish without a verified build"
-              exit 1
-            fi
-            read -r run_id run_status run_conclusion <<<"$(printf '%s' "${runs}" | jq -rs \
-              --arg sha "${sha}" '
-                [ .[].workflow_runs[] | select(.head_sha == $sha and .event == "push") ] as $runs
-                | [ $runs[] | select(.status == "completed" and .conclusion == "success") ] as $green
-                | [ $runs[] | select(.status != "completed") ] as $active
-                | [ $runs[] | select(.status == "completed") ] as $done
-                | (if ($green | length) > 0 then ($green | sort_by(.created_at) | last)
-                   elif ($active | length) > 0 then ($active | sort_by(.created_at) | last)
-                   elif ($done | length) > 0 then ($done | sort_by(.created_at) | last)
-                   elif ($runs | length) > 0 then ($runs | sort_by(.created_at) | last)
-                   else null end) as $run
-                | (($run // {}) | [(.id // 0), (.status // "none"), (.conclusion // "none")] | @tsv)')"
-            if [ "${run_id}" != "0" ] && [ "${run_status}" = "completed" ] && [ "${run_conclusion}" != "success" ]; then
-              echo "::error::ci.yaml run ${run_id} is '${run_status}/${run_conclusion}' on ${sha}; refusing to publish"
-              exit 1
-            fi
-            if [ "${run_id}" != "0" ] && [ "${run_status}" = "completed" ] && [ "${run_conclusion}" = "success" ]; then
-              if ! jobs="$(gh api --paginate "repos/${GH_REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100")"; then
-                echo "::error::could not read run ${run_id}'s jobs for ${sha}; refusing to publish without a verified build"
-                exit 1
-              fi
-              read -r build_status build_conclusion <<<"$(printf '%s' "${jobs}" | jq -rs \
-                '[.[].jobs[] | select(.name == "build")] | first | [(.status // "none"), (.conclusion // "none")] | @tsv')"
-              if [ "${build_status}" = "completed" ] && [ "${build_conclusion}" = "success" ]; then
-                echo "ci.yaml run ${run_id} passed, including its build job"
-                exit 0
-              fi
-              echo "::error::ci.yaml's build job is '${build_status}/${build_conclusion}' on ${sha}; refusing to publish"
-              exit 1
-            fi
-            if [ "$(date +%s)" -ge "${deadline}" ]; then
-              echo "::error::no green ci.yaml build check for ${sha} within ${CI_GREEN_POLL_SECONDS}s (run '${run_id}', status '${run_status}/${run_conclusion}')"
-              exit 1
-            fi
-            sleep "${CI_GREEN_POLL_INTERVAL_SECONDS}"
-          done
+          if ! runs="$(gh api --paginate "repos/${GH_REPO}/actions/workflows/ci.yaml/runs?head_sha=${sha}&event=push&per_page=100")"; then
+            echo "::error::could not read ci.yaml's runs for ${sha}; refusing to publish without a verified build"
+            exit 1
+          fi
+          read -r run_id run_status run_conclusion <<<"$(printf '%s' "${runs}" | jq -rs \
+            --arg sha "${sha}" '
+              [ .[].workflow_runs[] | select(.head_sha == $sha and .event == "push") ] as $runs
+              | [ $runs[] | select(.status == "completed" and .conclusion == "success") ] as $green
+              | [ $runs[] | select(.status != "completed") ] as $active
+              | [ $runs[] | select(.status == "completed") ] as $done
+              | (if ($green | length) > 0 then ($green | sort_by(.created_at) | last)
+                 elif ($active | length) > 0 then ($active | sort_by(.created_at) | last)
+                 elif ($done | length) > 0 then ($done | sort_by(.created_at) | last)
+                 elif ($runs | length) > 0 then ($runs | sort_by(.created_at) | last)
+                 else null end) as $run
+              | (($run // {}) | [(.id // 0), (.status // "none"), (.conclusion // "none")] | @tsv)')"
+          if [ "${run_id}" = "0" ] || [ "${run_status}" != "completed" ] || [ "${run_conclusion}" != "success" ]; then
+            echo "::error::no completed green ci.yaml push run for ${sha} (run '${run_id}', status '${run_status}/${run_conclusion}'); refusing to publish"
+            exit 1
+          fi
+          if ! jobs="$(gh api --paginate "repos/${GH_REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100")"; then
+            echo "::error::could not read run ${run_id}'s jobs for ${sha}; refusing to publish without a verified build"
+            exit 1
+          fi
+          read -r build_status build_conclusion <<<"$(printf '%s' "${jobs}" | jq -rs \
+            '[.[].jobs[] | select(.name == "build")] | first | [(.status // "none"), (.conclusion // "none")] | @tsv')"
+          if [ "${build_status}" = "completed" ] && [ "${build_conclusion}" = "success" ]; then
+            echo "ci.yaml run ${run_id} passed, including its build job"
+            exit 0
+          fi
+          echo "::error::ci.yaml's build job is '${build_status}/${build_conclusion}' on ${sha}; refusing to publish"
+          exit 1
 
   publish:
-    needs: [build, container-scan, verify-ci-green]
+    needs: [resolve-release, build, container-scan, verify-ci-green]
+    if: needs.resolve-release.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
@@ -255,7 +332,7 @@ jobs:
           # This job downloads artifacts without checking out the tag. gh cannot
           # infer the repository from a git remote here, so provide it explicitly.
           GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
+          TAG_NAME: ${{ needs.resolve-release.outputs.tag_name }}
         run: |
           set -euo pipefail
           # Only "release not found" is the tolerated direct-tag case. A network,
@@ -278,7 +355,8 @@ jobs:
           # workflow: the Sigstore certificate's Build Config URI records the
           # top-level workflow, and PyPI verifies it against the trusted
           # publisher (publish.yml). release-please.yml therefore passes
-          # attestations: false; direct tag pushes and manual dispatches run
+          # attestations: false when it invokes publish.yml directly;
+          # workflow_run, direct tag pushes, and manual dispatches run
           # top-level and keep full attestations via the input default.
           attestations: ${{ inputs.attestations }}
 
@@ -287,16 +365,14 @@ jobs:
 #   Repository: AZX-PBC-OSS/TaskQ
 #   Workflow: publish.yml
 #   Environment: (Any)
-# This workflow is invoked three ways:
-#   1. Direct push of a v* tag (manual fallback path) — attestations ON.
-#   2. workflow_call from release-please.yml after release-please creates a
-#      release (tags made with GITHUB_TOKEN don't trigger push workflows, so
-#      release-please.yml calls this workflow explicitly) — attestations OFF,
-#      passed explicitly by the caller. NB: inside a reusable workflow the
-#      github context belongs to the CALLER (github.event_name is the
-#      caller's trigger event), so this workflow cannot detect the case
-#      itself; the decision must arrive as an input.
-#   3. workflow_dispatch with an existing tag name (manual republish, e.g.
+# This workflow is invoked four ways:
+#   1. workflow_run on CI completion for `main` (primary automated release
+#      path after release-please tags the commit) — zero polling, attestations ON.
+#   2. Direct push of a v* tag (manual fallback path) — attestations ON.
+#   3. workflow_call from release-please.yml ONLY when CI already finished
+#      green before release-please created the tag (covers the reverse-order
+#      race without polling) — attestations OFF, passed explicitly by the caller.
+#   4. workflow_dispatch with an existing tag name (manual republish, e.g.
 #      recovering a failed automated publish) — attestations ON.
 # The PyPI publisher stays valid for all paths because it targets
 # publish.yml — the file containing the publish job. For reusable-workflow

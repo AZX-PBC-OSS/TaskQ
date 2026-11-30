@@ -142,7 +142,7 @@ _NO_TRANSACTION_DIRECTIVE_RE = re.compile(r"--\s*taskq:no-transaction\b", re.IGN
 # equivalent, and anything PostgreSQL still refuses (a future no-transaction
 # statement that is not index DDL) aborts loudly instead of being rewritten.
 _INDEX_CONCURRENTLY_RE = re.compile(
-    r"\b(CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+CONCURRENTLY\b", re.IGNORECASE
+    r"\A(CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+CONCURRENTLY\b", re.IGNORECASE
 )
 
 _DOLLAR_TAG_RE = re.compile(
@@ -669,7 +669,7 @@ def _strip_concurrently_for_scratch(statement: str) -> str:
     CONCURRENTLY IF EXISTS`` on a private schema).
     """
     head = _skip_sql_trivia(statement, 0)
-    return statement[:head] + _INDEX_CONCURRENTLY_RE.sub(r"\1", statement[head:])
+    return statement[:head] + _INDEX_CONCURRENTLY_RE.sub(r"\1", statement[head:], count=1)
 
 
 def _read_sql_word(sql: str, i: int) -> tuple[str, int]:
@@ -1090,63 +1090,89 @@ async def apply_pending(
         ledger_ready = True
 
     applied_now: list[Migration] = []
-    for migration in effective:
-        try:
-            if migration.use_transaction:
-                async with _lock_bounded_transaction(conn, ddl_lock_timeout):
-                    try:
-                        await conn.execute(migration.render(schema))
-                    except asyncpg.LockNotAvailableError as exc:
-                        raise MigrationLockTimeoutError(migration, ddl_lock_timeout) from exc
-                    if not ledger_ready:
-                        # Inside the migration's own transaction: the bound
-                        # above already covers the ledger alter.
-                        await _ensure_ledger_use_transaction_column(conn, schema)
-                        ledger_ready = True
-                    await _record_applied(conn, schema, migration)
-            else:
-                # No wrapping transaction: each statement commits on its own, so
-                # the ledger is written only after every statement succeeds. A
-                # failure leaves earlier statements in place and nothing recorded;
-                # idempotency makes the re-run safe (see module docstring).
-                logger.warning(
-                    "migration-no-transaction",
-                    key=migration.key,
-                    filename=migration.filename,
-                )
-                statements = split_statements(migration.render(schema))
-                _reject_transaction_control(migration, statements)
-                if _transactional_scratch:
-                    # The caller's transaction cannot host CONCURRENTLY. The
-                    # scratch schema is private and empty, so the plain form of
-                    # the same index DDL is equivalent; the savepoint keeps the
-                    # caller's transaction intact and PostgreSQL still refuses
-                    # any statement that genuinely requires its own transaction.
+    current_migration_key: list[str] = [""]
+
+    def _on_server_log(_conn: object, message: object) -> None:
+        severity = str(
+            getattr(message, "severity_en", None) or getattr(message, "severity", "NOTICE")
+        )
+        text = str(getattr(message, "message", message))
+        logger.info(
+            "migration-server-notice",
+            migration=current_migration_key[0],
+            severity=severity,
+            message=text,
+        )
+
+    add_log_listener = getattr(conn, "add_log_listener", None)
+    remove_log_listener = getattr(conn, "remove_log_listener", None)
+    listener_registered = False
+    if callable(add_log_listener) and callable(remove_log_listener):
+        add_log_listener(_on_server_log)
+        listener_registered = True
+
+    try:
+        for migration in effective:
+            current_migration_key[0] = migration.key
+            try:
+                if migration.use_transaction:
                     async with _lock_bounded_transaction(conn, ddl_lock_timeout):
-                        for statement in statements:
-                            await conn.execute(_strip_concurrently_for_scratch(statement))
+                        try:
+                            await conn.execute(migration.render(schema))
+                        except asyncpg.LockNotAvailableError as exc:
+                            raise MigrationLockTimeoutError(migration, ddl_lock_timeout) from exc
                         if not ledger_ready:
+                            # Inside the migration's own transaction: the bound
+                            # above already covers the ledger alter.
                             await _ensure_ledger_use_transaction_column(conn, schema)
                             ledger_ready = True
                         await _record_applied(conn, schema, migration)
-                    applied_now.append(migration)
-                    continue
-                for statement in statements:
-                    await conn.execute(statement)
-                if not ledger_ready:
-                    await _upgrade_ledger_bounded(conn, schema, ddl_lock_timeout)
-                    ledger_ready = True
-                await _record_applied(conn, schema, migration)
-        except Exception as exc:
-            # Why tag and re-raise: diagnose_apply_failure's first-unrecorded
-            # heuristic misattributes the failure under --phase (an
-            # earlier-version pending migration of the other phase sorts
-            # first in discover() order). The exception object itself is the
-            # reliable channel to the diagnosis, tagging, not wrapping, so
-            # the caller-visible exception type is unchanged.
-            exc.__dict__["taskq_failed_migration"] = migration
-            raise
-        applied_now.append(migration)
+                else:
+                    # No wrapping transaction: each statement commits on its own, so
+                    # the ledger is written only after every statement succeeds. A
+                    # failure leaves earlier statements in place and nothing recorded;
+                    # idempotency makes the re-run safe (see module docstring).
+                    logger.warning(
+                        "migration-no-transaction",
+                        key=migration.key,
+                        filename=migration.filename,
+                    )
+                    statements = split_statements(migration.render(schema))
+                    _reject_transaction_control(migration, statements)
+                    if _transactional_scratch:
+                        # The caller's transaction cannot host CONCURRENTLY. The
+                        # scratch schema is private and empty, so the plain form of
+                        # the same index DDL is equivalent; the savepoint keeps the
+                        # caller's transaction intact and PostgreSQL still refuses
+                        # any statement that genuinely requires its own transaction.
+                        async with _lock_bounded_transaction(conn, ddl_lock_timeout):
+                            for statement in statements:
+                                await conn.execute(_strip_concurrently_for_scratch(statement))
+                            if not ledger_ready:
+                                await _ensure_ledger_use_transaction_column(conn, schema)
+                                ledger_ready = True
+                            await _record_applied(conn, schema, migration)
+                        applied_now.append(migration)
+                        continue
+                    for statement in statements:
+                        await conn.execute(statement)
+                    if not ledger_ready:
+                        await _upgrade_ledger_bounded(conn, schema, ddl_lock_timeout)
+                        ledger_ready = True
+                    await _record_applied(conn, schema, migration)
+            except Exception as exc:
+                # Why tag and re-raise: diagnose_apply_failure's first-unrecorded
+                # heuristic misattributes the failure under --phase (an
+                # earlier-version pending migration of the other phase sorts
+                # first in discover() order). The exception object itself is the
+                # reliable channel to the diagnosis, tagging, not wrapping, so
+                # the caller-visible exception type is unchanged.
+                exc.__dict__["taskq_failed_migration"] = migration
+                raise
+            applied_now.append(migration)
+    finally:
+        if listener_registered and callable(remove_log_listener):
+            remove_log_listener(_on_server_log)
     return applied_now
 
 

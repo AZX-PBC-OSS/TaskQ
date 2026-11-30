@@ -328,21 +328,12 @@ async def _sleep_interruptible(shutdown: asyncio.Event, seconds: float) -> None:
 def _is_deadline_family(exc: BaseException) -> bool:
     """Whether *exc* is the deadline family (client deadline or server cancel).
 
-    Why ``type(exc) is``, not ``isinstance``: ``TimeoutError`` is an
-    ``OSError`` subclass, ``isinstance`` would also match a raw ``OSError``
-    (socket death), which is a different failure family with different
-    remediation.
-
-    A batch's cumulative ``transaction_timeout`` (FATAL 25P04) belongs to
-    this family too: it is the bound firing, not infrastructure breaking,
-    and it reaches the loop as the socket death it causes, so the class
-    test has to follow the cause chain
-    (:func:`taskq.backend._txn_gucs.is_transaction_timeout`).
+    Includes ``TimeoutError`` subclasses, server-side ``QueryCanceledError``,
+    and cumulative ``transaction_timeout`` aborts (FATAL 25P04) carried on the
+    exception cause chain.
     """
-    return (
-        type(exc) is TimeoutError
-        or isinstance(exc, asyncpg.QueryCanceledError)
-        or is_transaction_timeout(exc)
+    return isinstance(exc, (TimeoutError, asyncpg.QueryCanceledError)) or is_transaction_timeout(
+        exc
     )
 
 

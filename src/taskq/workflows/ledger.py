@@ -529,44 +529,46 @@ async def insert_flow_run(
         root_metadata["workflow"] = entry.name
     if extra_metadata:
         root_metadata.update(extra_metadata)
-    inserted = await wsql.claim_flow_run(
-        conn,
-        (
-            flow_id,
-            entry.actor,
-            entry.queue,
-            entry.payload
-            if isinstance(entry.payload, str)
-            else dumps_jsonb_str(entry.payload or {}),
-            entry.max_attempts,
-            retry_kind,
-            entry.trace_id,
-            dumps_jsonb_str(root_metadata),
-            run_idempotency_scope(entry.name),
-            run_key,
-            required_worker_schema,
-        ),
+    scope = run_idempotency_scope(entry.name)
+    claim_params = (
+        flow_id,
+        entry.actor,
+        entry.queue,
+        entry.payload if isinstance(entry.payload, str) else dumps_jsonb_str(entry.payload or {}),
+        entry.max_attempts,
+        retry_kind,
+        entry.trace_id,
+        dumps_jsonb_str(root_metadata),
+        scope,
+        run_key,
+        required_worker_schema,
     )
-    if inserted is not None:
-        # ``existed`` is the arbiter's own verdict in both renders: a
-        # PostgreSQL 19 conflict returns the existing run's row in the same
-        # round trip, so the read below runs only on the PostgreSQL 18 render,
-        # whose DO NOTHING returns nothing for a conflict.
-        return RunClaim(
-            flow_id=JobId(inserted["id"]),
-            created=not inserted["existed"],
-            status=inserted["status"],
-            required_worker_schema=inserted["required_worker_schema"],
-        )
+    for _ in range(2):
+        inserted = await wsql.claim_flow_run(conn, claim_params)
+        if inserted is not None:
+            # ``existed`` is the arbiter's own verdict in both renders: a
+            # PostgreSQL 19 conflict returns the existing run's row in the same
+            # round trip, so the read below runs only on the PostgreSQL 18 render,
+            # whose DO NOTHING returns nothing for a conflict.
+            return RunClaim(
+                flow_id=JobId(inserted["id"]),
+                created=not inserted["existed"],
+                status=inserted["status"],
+                required_worker_schema=inserted["required_worker_schema"],
+            )
 
-    # The arbiter's conflict path: the existing run's id + status, never a
-    # second silent run (the founding-incident shape — "202 + a new run" —
-    # is the rejected variant; the pin keeps its rejection honest).
-    existing = await conn.fetchrow(wsql.flow_run_read, run_idempotency_scope(entry.name), run_key)
-    assert existing is not None  # the arbiter conflict implies the row exists
-    return RunClaim(
-        flow_id=JobId(existing["id"]),
-        created=False,
-        status=existing["status"],
-        required_worker_schema=existing["required_worker_schema"],
+        # Conflict path on PG 18 DO NOTHING: read back the conflicting row. If a
+        # concurrent prune/archive removed the terminal root between the two
+        # READ COMMITTED snapshots, retry the claim once.
+        existing = await conn.fetchrow(wsql.flow_run_read, scope, run_key)
+        if existing is not None:
+            return RunClaim(
+                flow_id=JobId(existing["id"]),
+                created=False,
+                status=existing["status"],
+                required_worker_schema=existing["required_worker_schema"],
+            )
+    raise RuntimeError(
+        f"flow run claim conflicted on ({scope!r}, {run_key!r}) but the conflicting "
+        "row vanished concurrently on read-back"
     )

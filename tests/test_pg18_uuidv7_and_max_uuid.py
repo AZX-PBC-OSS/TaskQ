@@ -735,7 +735,7 @@ async def test_the_fire_row_cannot_be_inserted_without_the_default(
     module_pg_pool: asyncpg.Pool,
     wf_sql: WorkflowSql,
 ) -> None:
-    """The default is load-bearing, proved by removing it: with
+    """The default is required, proved by removing it: with
     ``wf_join_fire.id``'s default dropped, the same sweep pass fails on the
     NOT NULL column instead of silently firing. Restored in ``finally`` so
     the module's later tests see the migrated schema."""

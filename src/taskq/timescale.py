@@ -160,6 +160,7 @@ from taskq.constants import (
 from taskq.migrate import apply_pending
 
 if TYPE_CHECKING:
+    from taskq.backend._pg_capabilities import PgCapabilities
     from taskq.settings import WorkerSettings
 
 __all__ = [
@@ -972,12 +973,12 @@ async def _register_retention_policies(
             archive_retention,
         )
         registered.append(f"{table}:{_format_interval(archive_retention)}")
+    await conn.execute(
+        "SELECT remove_retention_policy($1::regclass, if_exists => TRUE)",
+        f'"{schema}"."job_events"',
+    )
     if settings.event_retention_period > timedelta(0):
         event_retention = settings.event_retention_period
-        await conn.execute(
-            "SELECT remove_retention_policy($1::regclass, if_exists => TRUE)",
-            f'"{schema}"."job_events"',
-        )
         await conn.execute(
             "SELECT add_retention_policy($1::regclass, $2::interval, if_not_exists => TRUE)",
             f'"{schema}"."job_events"',
@@ -1860,6 +1861,7 @@ async def disable_hypertables(
     *,
     schema: str,
     settings: WorkerSettings,
+    _pg_capabilities: PgCapabilities | None = None,
 ) -> HypertableReport:
     """The mirror of :func:`enable_hypertables`: every hypertable back to
     its plain vanilla self, every row preserved, every traded-away
@@ -1952,6 +1954,7 @@ async def disable_hypertables(
         conn,
         schema=staging,
         prefer_sql=settings.pg_is_pooled,
+        _pg_capabilities=_pg_capabilities,
         # Inside a caller-owned transaction the CONCURRENTLY index drops cannot
         # run; the scratch schema is private and empty, so the plain form is
         # equivalent and a savepoint keeps the caller's transaction intact.

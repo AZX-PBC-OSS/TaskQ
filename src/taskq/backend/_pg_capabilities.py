@@ -51,10 +51,9 @@ class PgCapabilities:
 
     @property
     def version_text(self) -> str:
-        major, rest = divmod(self.server_version_num, 10000)
-        if major < 10:
-            return f"{major}.{rest // 100}.{rest % 100}"
-        return f"{major}.{rest}"
+        if self.major < 10:
+            return f"{self.major}.{self.minor}.{self.server_version_num % 100}"
+        return f"{self.major}.{self.minor}"
 
 
 FLOOR_CAPABILITIES: Final[PgCapabilities] = PgCapabilities.from_server_version_num(
@@ -101,13 +100,9 @@ async def _version_num_from_sql(conn: VersionSource) -> int:
 async def probe_pg_capabilities(
     conn: VersionSource,
     *,
-    version_override: int | None = None,
     prefer_sql: bool = False,
 ) -> PgCapabilities:
     """Detect server capabilities from startup metadata or (when pooled/unusable) via SQL."""
-    if version_override is not None:
-        return PgCapabilities.from_server_version_num(version_override)
-
     source = "metadata"
     version_num = None if prefer_sql else _version_num_from_metadata(conn)
     if version_num is None:
@@ -115,7 +110,7 @@ async def probe_pg_capabilities(
         version_num = await _version_num_from_sql(conn)
 
     capabilities = PgCapabilities.from_server_version_num(version_num)
-    logger.info(
+    logger.debug(
         "pg-capabilities-detected",
         server_version_num=capabilities.server_version_num,
         version=capabilities.version_text,
@@ -130,12 +125,15 @@ def conn_supports_on_conflict_do_select(conn: VersionSource) -> bool:
     return version_num is not None and version_num >= _PG19_VERSION_NUM
 
 
-def require_supported_pg(capabilities: PgCapabilities) -> PgCapabilities:
+def require_supported_pg(
+    capabilities: PgCapabilities, *, context: str | None = None
+) -> PgCapabilities:
     """Raise ``UnsupportedPostgresVersionError`` if below ``MIN_PG_VERSION_NUM``."""
     if capabilities.server_version_num < MIN_PG_VERSION_NUM:
         raise UnsupportedPostgresVersionError(
             detected_version=capabilities.server_version_num,
             minimum_version=MIN_PG_VERSION_NUM,
             detected_text=capabilities.version_text,
+            context=context,
         )
     return capabilities

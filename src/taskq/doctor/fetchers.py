@@ -267,10 +267,17 @@ async def _collect_reads(conn: asyncpg.Connection, settings: TaskQSettings) -> D
     # The insight families over the doctor's 24h window (the derivation sits
     # on DOCTOR_INSIGHTS_WINDOW): every one a pure-read statement from
     # taskq/insights.py.
-    imbalance_rows = await fetch_queue_imbalance(conn, schema=schema)
+    imbalance_rows = await fetch_queue_imbalance(
+        conn,
+        schema=schema,
+        worker_liveness_seconds=settings.admin_worker_liveness_seconds,
+    )
     wait_rows = await fetch_wait_distribution(conn, schema=schema, window=DOCTOR_INSIGHTS_WINDOW)
     overprovisioning_rows = await fetch_overprovisioning(
-        conn, schema=schema, window=DOCTOR_INSIGHTS_WINDOW
+        conn,
+        schema=schema,
+        window=DOCTOR_INSIGHTS_WINDOW,
+        worker_liveness_seconds=settings.admin_worker_liveness_seconds,
     )
     drain_rows = await fetch_drain_estimates(conn, schema=schema, window=DOCTOR_INSIGHTS_WINDOW)
     cron_rows = await fetch_cron_ledger(conn, schema=schema, window=DOCTOR_INSIGHTS_WINDOW)
@@ -471,8 +478,20 @@ async def list_worker_stall_tallies(
                 # library's orjson-only doctrine (taskq/_json.py).
                 metadata = json_loads(metadata)
             except ValueError:
+                logger.warning(
+                    "doctor-worker-metadata-unreadable",
+                    schema=schema,
+                    worker_id=str(row["id"]),
+                    reason="invalid-json",
+                )
                 continue
         if not isinstance(metadata, dict):
+            logger.warning(
+                "doctor-worker-metadata-unreadable",
+                schema=schema,
+                worker_id=str(row["id"]),
+                reason="non-dict",
+            )
             continue
         metadata_map: dict[str, object] = cast("dict[str, object]", metadata)
         tally = metadata_map.get("loop_stalls")

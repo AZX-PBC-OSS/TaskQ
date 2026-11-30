@@ -1063,10 +1063,12 @@ class UnsupportedPostgresVersionError(TaskQError):
         detected_version: int,
         minimum_version: int,
         detected_text: str,
+        context: str | None = None,
     ) -> None:
         self.detected_version = detected_version
         self.minimum_version = minimum_version
         self.detected_text = detected_text
+        self.context = context
         floor_major, floor_minor = divmod(minimum_version, 10000)
         floor = f"{floor_major}.{floor_minor}"
         if detected_version // 10000 == floor_major:
@@ -1082,8 +1084,9 @@ class UnsupportedPostgresVersionError(TaskQError):
                 "your cloud provider's major-version upgrade, or a new major-version "
                 "cluster, then retry."
             )
+        where = f" ({context})" if context else ""
         super().__init__(
-            f"TaskQ requires PostgreSQL {floor} or newer, but the server reports "
+            f"TaskQ requires PostgreSQL {floor} or newer, but the server{where} reports "
             f"{detected_text} (server_version_num {detected_version}). {remedy}"
         )
 

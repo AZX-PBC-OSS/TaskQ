@@ -1175,7 +1175,7 @@ verb, and the version gate is the server's, not TaskQ's.
     span the repack on a table anyone reads concurrently. This is the property that
     makes it unsuitable to ever run automatically from a job runner.
 
-The operation and its preconditions, verified against 19.0:
+The operation and its preconditions on PostgreSQL 19:
 
 ```sql
 -- Set a lock budget FIRST: the command takes short locks repeatedly, and an
@@ -1244,7 +1244,7 @@ the top-level `WAIT FOR LSN` command for the standby. TaskQ ships **no wrapper a
 HTTP LSN-routing service** for this — it is session-level `psql`/driver discipline,
 run by the application that needs the guarantee.
 
-The pattern, verified against 19.0:
+The pattern on PostgreSQL 19:
 
 ```sql
 -- 1. On the PRIMARY, after the commit you must read, capture the insert LSN:

@@ -305,7 +305,7 @@ def _pool_min_size_validator(value: str, ctx: ValidatorContext) -> str:
     text = str(value).strip().lower()
     if text == POOL_MIN_SIZE_AUTO:
         return POOL_MIN_SIZE_AUTO
-    if text.isdigit():
+    if text.isdecimal():
         return text
     raise ValueError(
         f"{ctx.field_name} must be '{POOL_MIN_SIZE_AUTO}' or a non-negative "

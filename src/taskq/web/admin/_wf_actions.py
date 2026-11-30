@@ -164,7 +164,7 @@ class _RevisionEntry:
     pool: object
 
 
-#: ``(id(pool), schema, run_id)``: the two axes a revision answer is valid for,
+#: ``(id(pool), schema, run_id)``: the three axes a revision answer is valid for,
 #: plus the identity of the pool that produced it.
 type _RevisionKey = tuple[int, str, uuid.UUID]
 

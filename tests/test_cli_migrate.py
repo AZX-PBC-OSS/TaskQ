@@ -499,7 +499,7 @@ async def test_migrate_disable_hypertables_capability_timeout_skips_diagnostics(
 
     conn = _HungPoolerConn()
     monkeypatch.setattr(cli_mod.asyncpg, "connect", AsyncMock(return_value=conn))
-    original_lock = cli_mod.migrate_mod.migration_advisory_lock
+    original_lock = cli_mod.migrate_mod._migration_advisory_lock_with_capabilities
     prefer_sql_calls: list[bool] = []
 
     def _bounded_lock(
@@ -515,7 +515,9 @@ async def test_migrate_disable_hypertables_capability_timeout_skips_diagnostics(
         prefer_sql_calls.append(prefer_sql)
         return original_lock(conn, 0.05, schema=schema, prefer_sql=prefer_sql)  # type: ignore[arg-type]  # Why: hand-rolled pooler-shaped connection.
 
-    monkeypatch.setattr(cli_mod.migrate_mod, "migration_advisory_lock", _bounded_lock)
+    monkeypatch.setattr(
+        cli_mod.migrate_mod, "_migration_advisory_lock_with_capabilities", _bounded_lock
+    )
     settings = TaskQSettings.load_from_dict(
         {
             "TASKQ_PG_DSN": "postgresql://u:p@localhost:1/taskq",

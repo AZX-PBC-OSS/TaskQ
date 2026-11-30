@@ -18,7 +18,7 @@ idle queue, 22 executions on one warm connection - and read
 contract are observed on real PostgreSQL rather than assumed:
 
 * the claim statement really is a prepared statement (and is *not* one with
-  asyncpg's default cap, which is what makes the raised cap load-bearing);
+  asyncpg's default cap, which is why the raised cap is required);
 * PostgreSQL keeps it on custom plans across the whole run.
 
 If a future statement shape ever makes the planner prefer a generic plan here,

@@ -23,6 +23,7 @@ from testcontainers.community.postgres import PostgresContainer
 import taskq.migrate
 from taskq._close import CLOSE_TIMEOUT_SECS, close_pool_bounded
 from taskq.testing._shared_containers import (
+    creator_labels,
     with_ephemeral_data,  # pyright: ignore[reportPrivateUsage]  # Why: the suite's one tmpfs-over-VOLUME helper, so this guide's container writes nothing to the Docker VM disk either.
 )
 from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, map_source, step
@@ -109,7 +110,9 @@ def batch_build() -> Promise[object]:
 
 
 async def main() -> None:
-    pg = with_ephemeral_data(PostgresContainer("postgres:18-alpine"))
+    pg = with_ephemeral_data(
+        PostgresContainer("postgres:18-alpine").with_kwargs(labels=creator_labels())
+    )
     pg.start()
     pool = None
     try:

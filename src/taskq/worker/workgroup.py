@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib
+import re
 import signal
 import sys
 import time
@@ -1107,6 +1108,7 @@ _HEALTH_POOL_COMMAND_TIMEOUT_SECS: Final[float] = 5.0
 
 
 _HEALTH_POOL_FIELDS: Final[tuple[str, ...]] = (
+    "schema_name",
     "pg_direct_tls",
     "pg_tcp_keepalive",
     "pg_is_pooled",
@@ -1179,16 +1181,11 @@ async def run_forever(config_path: Path) -> None:
         try:
             if scfg.health_pg_dsn:
                 pg_dsn = scfg.health_pg_dsn
-                pg_schema = scfg.health_pg_schema or "taskq"
                 # No full WorkerSettings load for an explicit health DSN: the
                 # supervisor must not fail on a worker-only field it never
                 # reads (tests/test_workgroup.py pins that). Only the pool's
-                # own knobs are resolved, through the same env/.env cascade,
-                # so this pool cannot silently split its cache, lifecycle or
-                # keepalive policy from the worker fleet. The endpoint is
-                # folded in as the DSN, so the load validates the direct-TLS
-                # mode against the DSN this pool actually dials rather than
-                # against an unset default.
+                # own knobs (plus schema_name) are resolved through the same
+                # env/.env cascade.
                 overlay = _health_pool_overlay()
                 overlay["TASKQ_PG_DSN"] = pg_dsn
                 if scfg.health_pg_direct_tls is not None:
@@ -1199,15 +1196,15 @@ async def run_forever(config_path: Path) -> None:
                 pg_direct_tls = settings.pg_direct_tls
             else:
                 settings = WorkerSettings.load()
-                pg_schema = settings.schema_name
                 pg_dsn = str(settings.resolved_pg_dsn_direct)
-                pg_direct_tls = settings.pg_direct_tls
+                pg_direct_tls = (
+                    scfg.health_pg_direct_tls
+                    if scfg.health_pg_direct_tls is not None
+                    else settings.pg_direct_tls
+                )
+            pg_schema = scfg.health_pg_schema or settings.schema_name
             stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
-            command_timeout = (
-                settings.dispatcher_command_timeout
-                if isinstance(settings, WorkerSettings)
-                else _HEALTH_POOL_COMMAND_TIMEOUT_SECS
-            )
+            command_timeout = _HEALTH_POOL_COMMAND_TIMEOUT_SECS
             pg_pool = await asyncpg.create_pool(
                 pg_dsn,
                 command_timeout=command_timeout,
@@ -1233,13 +1230,9 @@ async def run_forever(config_path: Path) -> None:
                 ),
                 **direct_tls_kwargs(pg_direct_tls, dsn=pg_dsn),
             )
-            # The supervisor's health queries assume PG 18+ SQL, and this pool
-            # is its own session family (an explicit health DSN can point
-            # somewhere else entirely), so it gets the same floor check as the
-            # worker pools before the first health tick reads it. The probe is
-            # a startup wait on a pooled connection, so it runs inside the
-            # pool's own per-command budget: a wedged server fails the
-            # supervisor's boot instead of parking it with no signal.
+            # Enforce the fleet's PG 18.6+ floor on the health pool too (an
+            # explicit health DSN can point at a different server) before the
+            # first health tick runs, bounded by the pool's command timeout.
             try:
                 async with asyncio.timeout(command_timeout):
                     async with _bounded_checkout(pg_pool, "pg-capabilities") as caps_conn:
@@ -1247,7 +1240,8 @@ async def run_forever(config_path: Path) -> None:
                             await probe_pg_capabilities(
                                 caps_conn,
                                 prefer_sql=role_reaches_pooler(settings, direct_role=True),
-                            )
+                            ),
+                            context="during workgroup health pool startup",
                         )
             except BaseException as exc:
                 # The refusal below exits the whole supervisor, so this fresh
@@ -1268,7 +1262,10 @@ async def run_forever(config_path: Path) -> None:
                 workers=[w.name for w in health_workers],
             )
         except Exception as exc:
-            logger.critical("workgroup.health_pool_failed", error=str(exc))
+            from taskq.obs._redact_exc import mask_credentials
+
+            safe_err = re.sub(r"Value:\s*'[^']*'", "Value: '***'", mask_credentials(str(exc)))
+            logger.critical("workgroup.health_pool_failed", error=safe_err)
             sys.exit(1)
 
     # ── Build child state machines ────────────────────────────────────

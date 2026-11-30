@@ -1262,28 +1262,19 @@ _pool_occupancy_sources: dict[str, _PoolOccupancySource] = {}
 
 
 def set_pool_occupancy_source(role: str, pool: _PoolOccupancySource | None) -> None:
-    """Point the role-pool occupancy gauge at *role*'s live pool.
-
-    Called where the pool is opened and again whenever a credential reload
-    swaps it, so the gauge always reads the pool currently serving the
-    role. ``None`` removes the role (a pool that has been closed).
-    """
+    """Point the role-pool occupancy gauge at *role*'s live pool (copy-on-write)."""
+    global _pool_occupancy_sources
     if pool is None:
-        _pool_occupancy_sources.pop(role, None)
+        if role in _pool_occupancy_sources:
+            _pool_occupancy_sources = {
+                k: v for k, v in _pool_occupancy_sources.items() if k != role
+            }
         return
-    _pool_occupancy_sources[role] = pool
+    _pool_occupancy_sources = {**_pool_occupancy_sources, role: pool}
 
 
 def _pool_in_use(pool: _PoolOccupancySource) -> int | None:
-    """The pool's checked-out connection count, or ``None`` if unreadable.
-
-    Why defensive: a registered pool can have been closed by teardown
-    between the swap and this collection, and a scrape must never raise
-    into the SDK's export path.
-    """
-    # Why the broad catch: any read of a torn-down pool (teardown raced the
-    # scrape) must degrade to "no observation", never raise into the SDK's
-    # export path - see the docstring.
+    """The pool's checked-out connection count, or ``None`` if unreadable."""
     try:
         return pool.get_size() - pool.get_idle_size()
     except Exception:
@@ -1291,18 +1282,14 @@ def _pool_in_use(pool: _PoolOccupancySource) -> int | None:
 
 
 def clear_pool_occupancy_source(role: str, pool: _PoolOccupancySource) -> None:
-    """Remove *role*'s occupancy source if it is still *pool*.
-
-    Called at teardown. The identity check is the point: a credential reload
-    may already have pointed the role at a newer pool, and closing the old
-    one must not unregister the live one.
-    """
+    """Remove *role*'s occupancy source if it is still *pool* (copy-on-write)."""
+    global _pool_occupancy_sources
     if _pool_occupancy_sources.get(role) is pool:
-        _pool_occupancy_sources.pop(role, None)
+        _pool_occupancy_sources = {k: v for k, v in _pool_occupancy_sources.items() if k != role}
 
 
 def _observe_pool_occupancy(options: CallbackOptions) -> Iterable[Observation]:
-    for role, pool in tuple(_pool_occupancy_sources.items()):
+    for role, pool in _pool_occupancy_sources.items():
         in_use = _pool_in_use(pool)
         if in_use is None:
             continue
@@ -1313,10 +1300,8 @@ _pool_occupancy_gauge = get_meter().create_observable_gauge(
     name="taskq.pool.connections_in_use",
     description=(
         "Connections of one TaskQ-built role pool currently checked out. "
-        "Divide by the role's size for utilisation; a role pinned at its "
-        "ceiling is the saturation signal the acquire path only shows "
-        "once callers start timing out. One dimension: role (dispatcher, "
-        "heartbeat, worker)."
+        "Compare against the role's configured pool ceiling for saturation; "
+        "one dimension: role (dispatcher, heartbeat, worker)."
     ),
     unit="1",
     callbacks=[_observe_pool_occupancy],
@@ -1326,13 +1311,10 @@ _pool_occupancy_gauge = get_meter().create_observable_gauge(
 _pool_reconnects = get_meter().create_counter(
     "taskq.pool.reconnects_total",
     description=(
-        "Physical connections a TaskQ-built role pool opened after its "
-        "warm-up set, i.e. reconnects: idle recycling, max_queries "
-        "cycling, dropped backends and credential reloads. Each one pays "
-        "a TCP connect, a TLS handshake and (on a credential-provider "
-        "deployment) a token fetch, so a rate far above the configured "
-        "recycling cadence is connection churn worth chasing. One "
-        "dimension: role (dispatcher, heartbeat, worker)."
+        "Physical connections a TaskQ-built role pool opened after its first "
+        "generation (warm set plus initial growth up to pool ceiling), i.e. "
+        "idle recycling, max_queries cycling, and dropped-backend replacements. "
+        "One dimension: role (dispatcher, heartbeat, worker)."
     ),
     unit="1",
 )

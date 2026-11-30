@@ -108,9 +108,11 @@ from opentelemetry.metrics import CallbackOptions, Observation
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._json import dumps_str
 from taskq._reaper import reap_cancelled_child
+from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
 from taskq.backend._protocol import Backend
 from taskq.backend._sql import WAKE_NOTIFY_SQL
 from taskq.backend.clock import Clock
+from taskq.connections import role_reaches_pooler
 from taskq.constants import (
     LEADER_RESIGNED_EVENT,
     leader_wake_channel,
@@ -812,24 +814,37 @@ class MaintenanceLeader:
             # owns the credential, TaskQ owns the socket policy.
             if self._deps.settings.pg_tcp_keepalive:
                 apply_keepalive_to_conn(conn, label="leader")
-            return conn
-        dsn = self._deps.settings.pg_dsn_direct
-        if dsn is None:
-            # Why: open_worker_deps validates this at startup, so None here
-            # means deps were built by hand - fail fast instead of letting
-            # asyncpg.connect(str(None)) dns-retry the host "None" forever.
-            raise RuntimeError(
-                "no leader_conn_factory and pg_dsn_direct is None - "
-                "cannot rebuild leader connection"
+        else:
+            dsn = self._deps.settings.pg_dsn_direct
+            if dsn is None:
+                # Why: open_worker_deps validates this at startup, so None here
+                # means deps were built by hand - fail fast instead of letting
+                # asyncpg.connect(str(None)) dns-retry the host "None" forever.
+                raise RuntimeError(
+                    "no leader_conn_factory and pg_dsn_direct is None - "
+                    "cannot rebuild leader connection"
+                )
+            conn = await open_dedicated_conn(
+                str(dsn),
+                label="leader",
+                apply_keepalive=self._deps.settings.pg_tcp_keepalive,
+                command_timeout=self._deps.settings.dispatcher_command_timeout,
+                connect_timeout=self._deps.settings.pg_connect_timeout,
+                direct_tls=self._deps.settings.pg_direct_tls,
             )
-        return await open_dedicated_conn(
-            str(dsn),
-            label="leader",
-            apply_keepalive=self._deps.settings.pg_tcp_keepalive,
-            command_timeout=self._deps.settings.dispatcher_command_timeout,
-            connect_timeout=self._deps.settings.pg_connect_timeout,
-            direct_tls=self._deps.settings.pg_direct_tls,
-        )
+        try:
+            async with asyncio.timeout(self._deps.settings.pg_connect_timeout):
+                require_supported_pg(
+                    await probe_pg_capabilities(
+                        conn,
+                        prefer_sql=role_reaches_pooler(self._deps.settings, direct_role=True),
+                    ),
+                    context="during leader connection open",
+                )
+        except BaseException:
+            await close_conn_bounded(conn, "leader-rejected", CLOSE_TIMEOUT_SECS)
+            raise
+        return conn
 
     async def _open_dedicated_conn(self, label: str) -> asyncpg.Connection:
         """Open a leader-owned dedicated connection (monitor / cron).

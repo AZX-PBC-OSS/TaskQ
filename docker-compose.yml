@@ -79,7 +79,7 @@ services:
       redis:
         condition: service_healthy
     command: >
-      sh -c "uv sync --locked --no-group dev --extra fastapi --extra redis && uv run taskq ui serve --migrate --host 0.0.0.0 --port 8080"
+      sh -c "uv sync --locked --no-group dev --extra fastapi --extra redis && uv run --no-sync taskq ui serve --migrate --host 0.0.0.0 --port 8080"
 
 volumes:
   postgres-data:

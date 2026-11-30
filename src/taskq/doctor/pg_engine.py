@@ -173,10 +173,10 @@ def _capability_summary(snapshot: PgEngineSnapshot) -> str:
     if snapshot.on_conflict_do_select:
         capability = (
             "INSERT ... ON CONFLICT DO SELECT is available: idempotent enqueue returns an "
-            "existing row in one round trip with no heap update, and the workflow run-key "
-            "claim and emit-capacity stamp do the same on direct PG 19 connections; declared "
-            "pooler-facing bundles use the PG 18.6 floor render instead of trusting startup "
-            "metadata or attempting a rejected render in a transaction"
+            "existing row in one round trip with no heap update, and worker/child workflow "
+            "run-key claims and emit-capacity stamps do the same on direct PG 19 connections "
+            "(taskq.workflows.run() defaults to the PG 18.6 floor unless prefer_sql=False); "
+            "declared pooler-facing bundles use the PG 18.6 floor render"
         )
     else:
         capability = (

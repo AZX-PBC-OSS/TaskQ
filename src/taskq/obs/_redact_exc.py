@@ -110,14 +110,15 @@ _PG_DETAIL_ESCAPED_RE = re.compile(
 _TORS_LOG_RULES_WITH_DETAIL: Final[tuple[str, ...]] = (
     "pg_detail_lines",
     "uri_userinfo",
-    "uri_query_creds",
+    "uri_query_creds_extended",
     "libpq_conninfo_creds",
 )
 _TORS_LOG_RULES_CREDS_ONLY: Final[tuple[str, ...]] = (
     "uri_userinfo",
-    "uri_query_creds",
+    "uri_query_creds_extended",
     "libpq_conninfo_creds",
 )
+_GITHUB_FINE_GRAINED_PAT_RE = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")
 
 #: ``Authorization: <scheme> <token>`` in any casing and loose around the colon
 #: and spaces, for the scheme words a credential header carries: ``bearer``,
@@ -312,23 +313,28 @@ _JWT_RE = re.compile(r"\b[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{1
 #: ``&`` and ``,``/``;`` like the other parameter-value classes.
 #: ``ignorecase``: the parameter casing is whatever the signer emitted.
 _SECRET_HEAD_TRIGGERS: Final[tuple[str, ...]] = (
-    # A necessary condition for tors.scrub_secrets to match at all: every
-    # family it models is anchored on a literal head (aws access keys,
-    # Slack/Stripe tokens, GitHub token heads, the pem block header), so a
-    # field carrying none of these substrings cannot be changed by the
-    # pass and skips it. Mirrors the per-pattern prefilter discipline the
-    # regex passes below run on. must track tors's rule set: the
-    # differential pin in tests/test_tors_scrub_secrets_composition.py
-    # reds if a family's head goes missing from this list.
+    # Prefilter for tors.scrub_secrets: every anchored vendor secret family
+    # (AWS access keys, Slack/Stripe tokens, modern GitHub token prefixes, PEM
+    # headers) carries one of these literal heads, so clean text skips the Rust
+    # pass. Bare 40-hex legacy GitHub tokens are intentionally omitted here so
+    # git commit SHAs and SHA-1 digests in exception text are not rewritten to
+    # ``github~…``. Must track tors's anchored rule set: the differential pin
+    # in tests/test_tors_scrub_secrets_composition.py reds if a registered head
+    # stops arming the pass.
     "AKIA",  # aws access key id
     "ASIA",  # aws temporary/assumed-role key id
     "xoxb",  # Slack bot token
     "xoxa",  # Slack workspace/app token
     "xoxp",  # Slack user token
+    "xoxr",  # Slack refresh token
+    "xoxo",  # Slack legacy OAuth token
     "xoxs",  # Slack session token
     "sk_live_",  # Stripe live secret key
     "sk_test_",  # Stripe test secret key
     "pk_live_",  # Stripe live publishable key
+    "pk_test_",  # Stripe test publishable key
+    "rk_live_",  # Stripe live restricted key
+    "rk_test_",  # Stripe test restricted key
     "ghp_",  # GitHub personal access token
     "gho_",  # GitHub oauth token
     "ghu_",  # GitHub user-to-server token
@@ -390,6 +396,8 @@ def _scrub_text(text: str) -> str:
         text = _PG_DETAIL_ESCAPED_RE.sub("", text)
     if any(trigger in text for trigger in _SECRET_HEAD_TRIGGERS):
         text = scrub_secrets(text)
+        if "github_pat_" in text:
+            text = _GITHUB_FINE_GRAINED_PAT_RE.sub("github_pat_***", text)
     lowered = text.lower()
     if "bearer" in lowered or "token" in lowered or "basic" in lowered:
         text = _BEARER_TOKEN_RE.sub(r"\1***", text)
@@ -410,21 +418,14 @@ def _scrub_text(text: str) -> str:
 
 
 def mask_credentials(text: str) -> str:
-    """The credential masks of :func:`_scrub_text`, for a plain string that
-    crosses a trust boundary outside the exception-rendering paths.
+    """Apply :func:`_scrub_text` to a plain string crossing a trust boundary.
 
-    Same chain, same unconditional application (the ``_redaction_enabled``
-    guard covers only the PG-DETAIL drop, which never applies here): the
-    ``Authorization:`` header frame for the ``bearer``/``token``/``basic``
-    scheme words, the bare scheme word (``Bearer <token>`` -- the raw
-    header VALUE, length floor 16 plus a digit requirement, see
-    :data:`_BEARER_SCHEME_RE`), OAuth-named token values, standalone JWT
-    shapes, presigned-URL signature parameters, URI userinfo,
-    password-family connection parameters, and the tors token families.
-    Clean text pays only the substring prefilters and returns unchanged -
-    so callers can compare before/after to DETECT credential material (the
-    audit subject's redact-and-log binding) without a second
-    detector to keep in sync with this chain.
+    Runs surrogate sanitization, vendor-secret scrubbing (``tors.scrub_secrets``),
+    bearer/OAuth/JWT/presigned-URL masks, and ``tors.scrub_log_text`` (URI
+    userinfo, extended URI query credentials, libpq conninfo passwords).
+    Note: lone UTF-16 surrogates are replaced with U+FFFD before crossing into
+    Rust, so callers checking ``masked != raw`` must treat that as "modified by
+    sanitization or credential masking".
     """
     return _scrub_text(text)
 

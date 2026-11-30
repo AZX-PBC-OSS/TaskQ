@@ -16,7 +16,7 @@ from typing import Any, Final
 import asyncpg
 
 from taskq._sql_render import render as shared_render
-from taskq.backend._protocol import JobId
+from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql_fragments import emit_park_marker_core
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
@@ -832,14 +832,18 @@ _CANCEL_NODES_FENCE_TEMPLATE: Final[str] = fence_current_claim_sql(
 
 
 async def cancel_run_nodes(
-    conn: Any,
+    conn: ConnLike,
     *,
     schema: str,
     flow_id: JobId,
     cancel_record_param: str = "{}",
 ) -> list[Any]:
     """Flip non-terminal nodes of ``flow_id``, fence current claims for terminalised
-    rows, and return the still-running rows for post-commit cancel NOTIFY."""
+    rows, and return the still-running rows for post-commit cancel NOTIFY.
+
+    Precondition: *conn* must be inside a caller-owned transaction so the flip
+    and the ledger fence commit atomically.
+    """
     flipped = await conn.fetch(
         render_sql(CANCEL_NODES_SQL_TEMPLATE, schema),
         flow_id,

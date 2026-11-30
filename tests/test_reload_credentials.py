@@ -224,9 +224,7 @@ async def test_reload_swaps_factory_backed_pools() -> None:
 
 async def test_reload_cancellation_keeps_occupancy_on_each_published_pool() -> None:
     """Cancelling a later role must not leave an earlier role gauging its drained pool."""
-    from taskq.obs._otel import (
-        _pool_occupancy_sources,  # pyright: ignore[reportPrivateUsage]  # Why: the registry is the production gauge's only reader; this pin observes the wiring cancellation leaves behind.
-    )
+    import taskq.obs._otel as otel_mod
 
     old_dispatcher = _FakePool("old-dispatcher")
     new_dispatcher = _FakePool("new-dispatcher")
@@ -259,8 +257,8 @@ async def test_reload_cancellation_keeps_occupancy_on_each_published_pool() -> N
             await reload_task
         await _wait_until_closed(old_dispatcher)
 
-        assert _pool_occupancy_sources["dispatcher"] is new_dispatcher
-        assert _pool_occupancy_sources["heartbeat"] is old_heartbeat
+        assert otel_mod._pool_occupancy_sources["dispatcher"] is new_dispatcher  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
+        assert otel_mod._pool_occupancy_sources["heartbeat"] is old_heartbeat  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
 
 
 async def test_reload_swaps_slot_pool_and_preserves_boot_time_sizing() -> None:
@@ -363,7 +361,7 @@ async def test_reload_skips_caller_owned_pools() -> None:
 
 async def test_teardown_unregisters_a_reloaded_pool_from_occupancy() -> None:
     """The gauge must not keep reading the closed replacement after teardown."""
-    from taskq.obs._otel import _pool_occupancy_sources  # pyright: ignore[reportPrivateUsage]
+    import taskq.obs._otel as otel_mod
 
     settings = _make_settings()
     conns = WorkerConnections(
@@ -376,9 +374,9 @@ async def test_teardown_unregisters_a_reloaded_pool_from_occupancy() -> None:
 
     async with open_worker_deps(settings, connections=conns) as deps:
         await reload_credentials(deps, drain_timeout=0.5)
-        assert _pool_occupancy_sources.get("dispatcher") is deps.dispatcher_pool
+        assert otel_mod._pool_occupancy_sources.get("dispatcher") is deps.dispatcher_pool  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
 
-    assert "dispatcher" not in _pool_occupancy_sources
+    assert "dispatcher" not in otel_mod._pool_occupancy_sources  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
 
 
 async def test_reload_continues_past_one_failed_pool_factory() -> None:

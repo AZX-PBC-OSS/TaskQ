@@ -58,6 +58,7 @@ from taskq.connections import (
 from taskq.constants import wake_channel
 from taskq.obs import (
     clear_pool_occupancy_source,
+    clear_slot_pool_occupancy_source,
     get_logger,
     set_pool_occupancy_source,
     set_slot_pool_occupancy_source,
@@ -979,11 +980,11 @@ async def open_worker_deps(
         # problem it is, naming the upgrade path, not as the first
         # statement's syntax error. The role pools are open, so the
         # failure unwinds them through the exit stacks above. Every role pool
-        # is probed and recorded, not just the worker pool: a split topology
-        # can point the roles at different endpoints, and each pool's
-        # checkouts must be answered by the server it actually reaches.
-        # Probe each role pool once at startup: direct roles keep the zero-RTT
-        # metadata read while pooled roles query server_version_num over SQL.
+        # is floor-checked at startup, not just the worker pool: a split
+        # topology can point the roles at different endpoints, and each pool
+        # must meet the PG 18.6 floor. The worker pool's capabilities are
+        # recorded on `deps.pg_capabilities` (direct roles use zero-RTT startup
+        # metadata; pooled roles query `server_version_num` over SQL).
         pg_capabilities: PgCapabilities | None = None
         for _label, _pool in (
             ("dispatcher", dispatcher_pool),
@@ -1361,7 +1362,8 @@ async def _probe_pool_capabilities(
         async with asyncio.timeout(settings.dispatcher_command_timeout):
             async with _bounded_checkout(pool, "pg-capabilities") as caps_conn:
                 return require_supported_pg(
-                    await probe_pg_capabilities(caps_conn, prefer_sql=prefer_sql)
+                    await probe_pg_capabilities(caps_conn, prefer_sql=prefer_sql),
+                    context=context,
                 )
     except TimeoutError as exc:
         raise TimeoutError(
@@ -1610,7 +1612,10 @@ async def reload_credentials(
                     # the pool loop, a late-bound capture of new_pool/label
                     # would close the last iteration's pool N times and leak
                     # the rest.
-                    clear_pool_occupancy_source(lbl, p)
+                    if lbl == "slot":
+                        clear_slot_pool_occupancy_source(p)
+                    else:
+                        clear_pool_occupancy_source(lbl, p)
                     await close_pool_bounded(p, lbl, CLOSE_TIMEOUT_SECS)
 
                 # Same bounded-teardown contract as _resolve_pool: never an

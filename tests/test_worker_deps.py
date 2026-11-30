@@ -634,9 +634,7 @@ async def test_role_pools_publish_occupancy_and_count_reconnects(
     than a race against an idle timer.
     """
     import taskq.obs as obs_mod
-    from taskq.obs._otel import (
-        _pool_occupancy_sources,  # pyright: ignore[reportPrivateUsage]  # Why: the registry is the wiring under test; the gauge callback is its only public reader.
-    )
+    import taskq.obs._otel as otel_mod
 
     counted: list[str] = []
     monkeypatch.setattr(obs_mod, "record_pool_reconnect", counted.append)
@@ -647,9 +645,9 @@ async def test_role_pools_publish_occupancy_and_count_reconnects(
     # wave can be replacements.
     settings = make_integration_settings(pg_dsn, POOL_MAX_QUERIES="1", MAX_CONCURRENCY="2")
     async with open_worker_deps(settings) as deps:
-        assert _pool_occupancy_sources.get("dispatcher") is deps.dispatcher_pool
-        assert _pool_occupancy_sources.get("heartbeat") is deps.heartbeat_pool
-        assert _pool_occupancy_sources.get("worker") is deps.worker_pool
+        assert otel_mod._pool_occupancy_sources.get("dispatcher") is deps.dispatcher_pool  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
+        assert otel_mod._pool_occupancy_sources.get("heartbeat") is deps.heartbeat_pool  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
+        assert otel_mod._pool_occupancy_sources.get("worker") is deps.worker_pool  # pyright: ignore[reportPrivateUsage]  # Why: read module attribute after copy-on-write rebind.
 
         async def _one() -> None:
             async with deps.worker_pool.acquire() as conn:

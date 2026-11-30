@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from functools import lru_cache
-from typing import Any, Final
+from typing import Any
 from urllib.parse import quote_plus
 from uuid import UUID
 
@@ -160,59 +160,16 @@ def _log_safe_text(value: str) -> str:
     return value.translate(_LOG_CONTROL_ESCAPES)
 
 
-_RL_LOCK_TIMEOUT_FIELDS: Final[tuple[str, str]] = (
-    "token_bucket_lock_timeout_ms",
-    "sliding_window_lock_timeout_ms",
-)
-
-
-def _rl_lock_timeout_values() -> dict[str, str]:
-    """The rate-limit lock budgets the process cascade resolves, by field name.
-
-    The admin UI's own model is :class:`TaskQSettings`, which does not carry the
-    rate-limit knobs; the store delegates read them off :class:`WorkerSettings`.
-    Resolving them through the worker's cascade keeps the UI's reset bound in
-    step with the worker's instead of silently using the shipped default.
-    """
-    from dotenvmodel.loading import get_env_var_name
-
-    fields = WorkerSettings.get_fields()
-    env_names = {
-        field: get_env_var_name(field, fields[field][1].alias, WorkerSettings.env_prefix)
-        for field in _RL_LOCK_TIMEOUT_FIELDS
-    }
-    resolved = WorkerSettings.resolve_cascade_values(env_names.values())
-    return {field: resolved[env] for field, env in env_names.items() if resolved.get(env)}
-
-
 @lru_cache(maxsize=8)
-def _rl_settings_for_schema(
-    schema: str,
-    token_bucket_lock_timeout_ms: str = "",
-    sliding_window_lock_timeout_ms: str = "",
-) -> WorkerSettings:
+def _rl_settings_for_schema(schema: str) -> WorkerSettings:
     """The rate-limit store delegates' settings view, built once per schema.
 
-    ``RateLimitRegistry.peek_all`` / ``reset`` hand ``settings`` to the
-    per-primitive delegates, which read ``schema_name``
-    (``taskq.ratelimit._dependency_guards``) and the two lock budgets
-    (``taskq.ratelimit._lock_budget``). Loading a whole ``WorkerSettings`` on
-    every rate-limit page view or reset was paid model validation per request,
-    so the answer is cached on exactly the fields the delegates read - a
-    rotation or reload of anything else cannot make it stale.
-
-    Keyed on the route's schema rather than reusing ``app.state.settings``:
-    that object is the process's env-loaded model, which can disagree with the
-    schema the router was mounted for (``taskq ui serve --schema``), and the
-    delegates build Redis keys from this value. The bound is the number of
-    schemas one process serves.
+    ``RateLimitRegistry.peek_all`` / ``reset`` only read ``schema_name`` from
+    *settings* (their backend round trips are bounded by ``admin_acquire_timeout``
+    passed via ``timeout=``). Caching on *schema* avoids per-request settings
+    validation and dotenv cascade disk reads.
     """
-    data = {
-        "TASKQ_SCHEMA_NAME": schema,
-        "TASKQ_TOKEN_BUCKET_LOCK_TIMEOUT_MS": token_bucket_lock_timeout_ms,
-        "TASKQ_SLIDING_WINDOW_LOCK_TIMEOUT_MS": sliding_window_lock_timeout_ms,
-    }
-    return WorkerSettings.load_from_dict({k: v for k, v in data.items() if v})
+    return WorkerSettings.load_from_dict({"TASKQ_SCHEMA_NAME": schema})
 
 
 async def _fetch_redis_rl_state(
@@ -839,7 +796,7 @@ def register(router: APIRouter) -> None:
         live_states: dict[str, object] = {}
         live_peek_error: str | None = None
         try:
-            rl_settings = _rl_settings_for_schema(schema, **_rl_lock_timeout_values())
+            rl_settings = _rl_settings_for_schema(schema)
             clock = SystemClock()
             live_states_raw = await rl_registry.peek_all(
                 redis_client=redis_client,
@@ -967,7 +924,7 @@ def register(router: APIRouter) -> None:
         # driver error swallowed into a trail-less mutation.
         parse_text_filter(bucket_name, "bucket_name")
 
-        rl_settings = _rl_settings_for_schema(schema, **_rl_lock_timeout_values())
+        rl_settings = _rl_settings_for_schema(schema)
 
         # The redis outage family the redis-outage fallback family pins exactly, mirrored
         # here because the reset path has no PG fallback to absorb them

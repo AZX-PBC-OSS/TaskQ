@@ -58,10 +58,24 @@ def test_composition_covers_both_layers_families() -> None:
     assert "Bearer ***" in out  # the bearer mask, its exact spelling
 
 
+_SYNTH_SLACK_REFRESH = "-".join(("xoxr", "1234567890", "abcdef"))
+_SYNTH_STRIPE_RESTRICTED = "_".join(("rk", "live", "1234567890abcdef12345678"))
+_SYNTH_STRIPE_PUBLISHABLE = "_".join(("pk", "test", "1234567890abcdef12345678"))
+
+
 @pytest.mark.parametrize(
     ("text", "forbidden"),
     [
         (_SLACK_SHAPE, ["xoxb-123456789012-abc"]),
+        (f"slack refresh {_SYNTH_SLACK_REFRESH} failed", [_SYNTH_SLACK_REFRESH]),
+        (
+            f"stripe restricted {_SYNTH_STRIPE_RESTRICTED} failed",
+            [_SYNTH_STRIPE_RESTRICTED],
+        ),
+        (
+            f"stripe publishable {_SYNTH_STRIPE_PUBLISHABLE} failed",
+            [_SYNTH_STRIPE_PUBLISHABLE],
+        ),
         (_PEM_SHAPE, ["MIIEvQ"]),
     ],
 )

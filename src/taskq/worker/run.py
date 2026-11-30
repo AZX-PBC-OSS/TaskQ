@@ -300,7 +300,7 @@ async def producer_loop(
     # Same getattr-with-default convention as notify_enabled above: the
     # producer-loop unit tests drive SimpleNamespace stand-ins for
     # WorkerSettings, and the pooled flag defaults to False (direct DSN).
-    pooled = bool(getattr(settings, "pg_is_pooled", False))
+    pooled = role_reaches_pooler(settings, direct_role=True)
     poll_interval = settings.notify_poll_interval if notify_enabled else settings.poll_interval
     rng_source = rng if rng is not None else _PRODUCER_RNG
     # Wakes this producer at the consumers' two slot-release points: a

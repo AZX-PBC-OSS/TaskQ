@@ -106,7 +106,7 @@ is chosen per connection, never per configuration.
   regression under `jit_above_cost` is documented in
   [§4: Database performance knobs](#database-performance-knobs)). Keep the
   `ALTER ROLE taskq SET jit = off` while your floor is 18.6 — on PG 18.6 the default is
-  still `on` and the safeguard is load-bearing there. The repo's Compose file keeps
+  still `on` and the safeguard is essential there. The repo's Compose file keeps
   `-c jit=off` for the same reason.
 - **`max_locks_per_transaction` doubled to 128.** PostgreSQL 19's lock size allocation
   changed, so doubling an explicitly tuned pre-19 value is the rule of thumb for

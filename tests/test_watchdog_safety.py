@@ -1166,7 +1166,9 @@ async def test_leader_dedicated_conn_uses_dispatcher_command_timeout(
         direct_tls: bool = False,
     ) -> object:
         captured["command_timeout"] = command_timeout
-        return object()
+        return SimpleNamespace(
+            get_server_version=lambda: asyncpg.types.ServerVersion(18, 0, 6, "final", 0)
+        )
 
     monkeypatch.setattr(leader_mod, "open_dedicated_conn", _fake_open)
 
@@ -1175,6 +1177,7 @@ async def test_leader_dedicated_conn_uses_dispatcher_command_timeout(
             leader_conn_factory=None,
             settings=SimpleNamespace(
                 pg_dsn_direct="postgresql://x:x@localhost/x",
+                pg_is_pooled=False,
                 pg_direct_tls=False,
                 pg_tcp_keepalive=True,
                 dispatcher_command_timeout=3.25,
@@ -1223,7 +1226,9 @@ async def test_open_leader_conn_dsn_fallback_applies_command_timeout(
         direct_tls: bool = False,
     ) -> object:
         captured["command_timeout"] = command_timeout
-        return object()
+        return SimpleNamespace(
+            get_server_version=lambda: asyncpg.types.ServerVersion(18, 0, 6, "final", 0)
+        )
 
     monkeypatch.setattr(leader_mod, "open_dedicated_conn", _fake_open)
 
@@ -1232,6 +1237,7 @@ async def test_open_leader_conn_dsn_fallback_applies_command_timeout(
             leader_conn_factory=None,
             settings=SimpleNamespace(
                 pg_dsn_direct="postgresql://x:x@localhost/x",
+                pg_is_pooled=False,
                 pg_direct_tls=False,
                 pg_tcp_keepalive=True,
                 dispatcher_command_timeout=3.25,

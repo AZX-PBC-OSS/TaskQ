@@ -134,18 +134,22 @@ async def _recovering_from_stale_copy_schema[T](
         return await run()
     except _StaleCopySchemaError as exc:
         error = exc.error
-        if conn.is_in_transaction() or conn.is_closed():
+        if conn.is_closed():
             raise error from None
         logger.info(
             "enqueue-batch-fast-stale-copy-schema",
             kind="enqueue_batch_fast_stale_copy_schema",
+            in_transaction=conn.is_in_transaction(),
             error=repr(error),
         )
-        # asyncpg's native remedy: drop this physical connection's
-        # statement/type caches so the retry re-prepares the introspection
-        # against the migrated table. Other pool members recover on their own
-        # first stale COPY.
+        # Drop cached statement/type descriptors so the next attempt re-prepares
+        # against the migrated table (on a pooled asyncpg 0.32 proxy this clears
+        # caches pool-wide). Safe to run even when the caller's transaction is
+        # aborted; do not retry inside a caller-owned transaction whose rollback
+        # belongs to the caller.
         await conn.reload_schema_state()
+        if conn.is_in_transaction():
+            raise error from None
         try:
             return await run()
         except _StaleCopySchemaError as retry_exc:

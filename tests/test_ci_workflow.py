@@ -2257,13 +2257,44 @@ def _verify_ci_green_step() -> _YamlMap:
     )
 
 
-def test_the_release_gate_window_outlasts_the_ci_run_it_waits_for() -> None:
+def test_the_release_gate_is_event_driven_with_zero_polling() -> None:
+    """publish.yml triggers via workflow_run on green CI completion and verifies
+    CI in a single shot with no polling loop or multi-hour timeout."""
     publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
-    job = _jobs(publish)["verify-ci-green"]
-    env = cast(_YamlMap, _verify_ci_green_step().get("env") or {})
+    triggers = _on_triggers(publish)
+    workflow_run = cast(_YamlMap, triggers.get("workflow_run") or {})
+    assert workflow_run.get("workflows") == ["CI"], workflow_run
+    assert workflow_run.get("types") == ["completed"], workflow_run
+    assert workflow_run.get("branches") == ["main"], workflow_run
 
-    assert env.get("CI_GREEN_POLL_SECONDS") == "5400"
-    assert job.get("timeout-minutes") == 100
+    jobs = _jobs(publish)
+    verify_job = jobs["verify-ci-green"]
+    assert int(verify_job.get("timeout-minutes") or 0) <= 10, verify_job
+    step = _verify_ci_green_step()
+    env = cast(_YamlMap, step.get("env") or {})
+    script = str(step.get("run", ""))
+    assert "CI_GREEN_POLL_SECONDS" not in env, env
+    assert "sleep " not in script, script
+    assert "while " not in script, script
+
+    resolve_job = jobs["resolve-release"]
+    assert int(resolve_job.get("timeout-minutes") or 0) <= 10, resolve_job
+
+    # Build and container-scan must wait for the cheap verify-ci-green gate.
+    for job_name in ("build", "container-scan"):
+        job_needs = jobs[job_name].get("needs")
+        assert isinstance(job_needs, list) and "verify-ci-green" in map(str, job_needs), (
+            f"{job_name} must wait for verify-ci-green: needs={job_needs!r}"
+        )
+
+    # release-please-action holds write/id-token permissions and must be SHA-pinned.
+    release_please = next(wf for wf in _WORKFLOWS if wf.name == "release-please.yml")
+    rp_step = next(
+        step
+        for step in _steps(_jobs(release_please)["release-please"])
+        if "release-please-action" in str(step.get("uses", ""))
+    )
+    assert re.search(r"@[0-9a-f]{40}$", str(rp_step.get("uses", ""))), rp_step
 
 
 def test_the_release_gate_reads_its_permissions_and_fails_closed_by_construction() -> None:
@@ -2298,9 +2329,7 @@ def test_the_release_gate_reads_its_permissions_and_fails_closed_by_construction
     ("mode", "expected_returncode"),
     [
         pytest.param("green", 0, id="green-run-publishes"),
-        pytest.param("poll-then-green", 0, id="in-progress-run-waits-then-publishes"),
         pytest.param("paged-green", 0, id="older-green-run-survives-pagination"),
-        pytest.param("red-then-poll-green", 0, id="rerun-waits-for-active-evidence"),
         pytest.param(
             "green-then-cancelled",
             0,
@@ -2313,7 +2342,7 @@ def test_the_release_gate_reads_its_permissions_and_fails_closed_by_construction
         pytest.param("build-missing", 1, id="missing-build-job-fails-closed"),
         pytest.param("other-sha-green", 1, id="another-commits-green-run-is-not-evidence"),
         pytest.param("pull-request-green", 1, id="a-pr-merge-check-is-not-the-tagged-tree"),
-        pytest.param("stuck", 1, id="in-progress-run-fails-closed"),
+        pytest.param("in-progress", 1, id="in-progress-run-fails-fast-without-polling"),
         pytest.param("api-error", 1, id="unreadable-api-fails-closed"),
         pytest.param("jobs-api-error", 1, id="unreadable-jobs-api-fails-closed"),
     ],
@@ -2323,12 +2352,10 @@ def test_the_release_gate_only_authorises_a_green_ci_build(
 ) -> None:
     """Run the checked-in shell against a fixed gh double and a real tagged repo.
 
-    Every non-success outcome must stop the release: a failure, a cancellation,
-    a green workflow whose ``build`` job failed, no run at all, a run that never
-    finishes inside the polling window, an unreadable API, and a pull-request
-    run (whose head_sha names the PR head while checkout tests the merge commit).
-    An in-progress push run is the one case that must wait and then pass, which
-    the double models with a call counter.
+    Every non-success outcome fails closed immediately (no polling): a failure,
+    a cancellation, a green workflow whose ``build`` job failed, no run at all,
+    an in-progress run, an unreadable API, and a pull-request run (whose
+    head_sha names the PR head while checkout tests the merge commit).
     """
     step = _verify_ci_green_step()
     repo = tmp_path / "repo"
@@ -2372,7 +2399,6 @@ def test_the_release_gate_only_authorises_a_green_ci_build(
         )
 
     empty = json.dumps({"workflow_runs": []})
-    counter = tmp_path / "poll-count"
     gh = """
 gh() {
   printf '%s\\n' "$*" >> "${GH_CALL_LOG}"
@@ -2387,11 +2413,7 @@ gh() {
         green-then-cancelled) printf '%s' "${GH_GREEN_THEN_CANCELLED_RUNS}" ;;
         build-red|build-missing|jobs-api-error|green) printf '%s' "${GH_GREEN_RUNS}" ;;
         paged-green) printf '%s' "${GH_PAGED_RUNS}" ;;
-        red-then-poll-green)
-          if [ -f "${GH_COUNTER}" ]; then printf '%s' "${GH_RED_THEN_GREEN_RUNS}"; else : > "${GH_COUNTER}"; printf '%s' "${GH_RED_THEN_RUNNING_RUNS}"; fi ;;
-        stuck) printf '%s' "${GH_STUCK_RUNS}" ;;
-        poll-then-green)
-          if [ -f "${GH_COUNTER}" ]; then printf '%s' "${GH_GREEN_RUNS}"; else : > "${GH_COUNTER}"; printf '%s' "${GH_STUCK_RUNS}"; fi ;;
+        in-progress) printf '%s' "${GH_IN_PROGRESS_RUNS}" ;;
         api-error) echo "error connecting to api.github.com" >&2; return 1 ;;
       esac
       return 0 ;;
@@ -2438,54 +2460,10 @@ gh() {
         # A pull_request run's head_sha is the PR head, but this workflow's
         # default actions/checkout tests the ephemeral merge commit instead.
         "GH_PR_GREEN_RUNS": _run("completed", "success", event="pull_request"),
-        "GH_STUCK_RUNS": _run("in_progress", "none"),
+        "GH_IN_PROGRESS_RUNS": _run("in_progress", "none"),
         # gh --paginate emits one JSON document per page. The first page has
         # no evidence for this SHA; the green run is reachable on the next.
         "GH_PAGED_RUNS": empty + "\n" + _run("completed", "success"),
-        "GH_RED_THEN_RUNNING_RUNS": json.dumps(
-            {
-                "workflow_runs": [
-                    {
-                        "id": 77,
-                        "head_sha": sha,
-                        "event": "push",
-                        "status": "completed",
-                        "conclusion": "failure",
-                        "created_at": "2026-01-01T00:00:00Z",
-                    },
-                    {
-                        "id": 78,
-                        "head_sha": sha,
-                        "event": "push",
-                        "status": "in_progress",
-                        "conclusion": "none",
-                        "created_at": "2026-01-02T00:00:00Z",
-                    },
-                ]
-            }
-        ),
-        "GH_RED_THEN_GREEN_RUNS": json.dumps(
-            {
-                "workflow_runs": [
-                    {
-                        "id": 77,
-                        "head_sha": sha,
-                        "event": "push",
-                        "status": "completed",
-                        "conclusion": "failure",
-                        "created_at": "2026-01-01T00:00:00Z",
-                    },
-                    {
-                        "id": 78,
-                        "head_sha": sha,
-                        "event": "push",
-                        "status": "completed",
-                        "conclusion": "success",
-                        "created_at": "2026-01-02T00:00:00Z",
-                    },
-                ]
-            }
-        ),
         "GH_JOBS_JSON": json.dumps(
             {
                 "jobs": []
@@ -2499,7 +2477,6 @@ gh() {
                 ]
             }
         ),
-        "GH_COUNTER": str(counter),
     }
     env = {
         **os.environ,
@@ -2507,12 +2484,6 @@ gh() {
         "GH_MODE": mode,
         "GH_REPO": "owner/repo",
         "TAG_NAME": "v1.2.3",
-        # A two-second window (`date +%s` truncates, so a one-second window can
-        # expire between the first poll and its deadline check) with a short
-        # interval: the poll-then-green case gets several polls, and the
-        # fail-closed cases finish in ~2s.
-        "CI_GREEN_POLL_SECONDS": "2",
-        "CI_GREEN_POLL_INTERVAL_SECONDS": "0.2",
         **facts,
     }
     proc = subprocess.run(  # noqa: S603  # Why: execute the reviewed release shell with a fixed gh double.
@@ -2522,18 +2493,246 @@ gh() {
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=30,
     )
 
     assert proc.returncode == expected_returncode, proc.stdout + proc.stderr
     if expected_returncode == 0:
         assert "refusing to publish" not in proc.stdout
         calls = (tmp_path / "gh-calls.txt").read_text(encoding="utf-8")
-        expected_run_id = 78 if mode == "red-then-poll-green" else 77
-        assert f"actions/runs/{expected_run_id}/jobs?filter=latest&per_page=100" in calls
+        assert "actions/runs/77/jobs?filter=latest&per_page=100" in calls
         assert "api --paginate repos/owner/repo/actions/workflows/ci.yaml/runs" in calls
     else:
         assert "::error::" in proc.stdout, proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("event_name", "wf_event", "wf_conclusion", "tags", "pypi_status", "want_rc", "want_publish"),
+    [
+        pytest.param("push", "", "", ["v1.2.3"], "404", 0, "true", id="direct-tag-push"),
+        pytest.param(
+            "push", "", "", ["v1.2.3"], "200", 0, "false", id="direct-tag-already-on-pypi-skips"
+        ),
+        pytest.param(
+            "workflow_run",
+            "push",
+            "success",
+            ["v1.2.3"],
+            "404",
+            0,
+            "true",
+            id="green-ci-unpublished-tag",
+        ),
+        pytest.param(
+            "workflow_run",
+            "push",
+            "success",
+            [],
+            "404",
+            0,
+            "false",
+            id="green-ci-untagged-commit-skips",
+        ),
+        pytest.param(
+            "workflow_run",
+            "push",
+            "success",
+            ["v1.2.3"],
+            "200",
+            0,
+            "false",
+            id="green-ci-already-on-pypi-skips",
+        ),
+        pytest.param(
+            "workflow_run", "push", "failure", ["v1.2.3"], "404", 0, "false", id="red-ci-skips"
+        ),
+        pytest.param(
+            "workflow_run",
+            "pull_request",
+            "success",
+            ["v1.2.3"],
+            "404",
+            0,
+            "false",
+            id="pr-ci-skips",
+        ),
+        pytest.param(
+            "workflow_run",
+            "push",
+            "success",
+            ["v1.2.3", "v1.2.4"],
+            "404",
+            1,
+            None,
+            id="ambiguous-multi-tag-fails",
+        ),
+        pytest.param(
+            "workflow_run",
+            "push",
+            "success",
+            ["v1.2.3"],
+            "503",
+            1,
+            None,
+            id="pypi-outage-fails-closed",
+        ),
+    ],
+)
+def test_publish_resolve_release_handles_workflow_run_and_direct_events(
+    event_name: str,
+    wf_event: str,
+    wf_conclusion: str,
+    tags: list[str],
+    pypi_status: str,
+    want_rc: int,
+    want_publish: str | None,
+    tmp_path: Path,
+) -> None:
+    """Run resolve-release's checked-in shell against a real git repo and a fixed curl double."""
+    publish = next(wf for wf in _WORKFLOWS if wf.name == "publish.yml")
+    step = next(
+        step for step in _steps(_jobs(publish)["resolve-release"]) if step.get("id") == "resolve"
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (["init", "-q"],):
+        subprocess.run(  # noqa: S603  # Why: fixed argv against throwaway repo created by this test.
+            ["git", "-C", str(repo), *args],  # noqa: S607  # Why: git from PATH, matching workflow checkout.
+            check=True,
+        )
+    (repo / "file.txt").write_text("x", encoding="utf-8")
+    subprocess.run(  # noqa: S603  # Why: fixed argv against throwaway repo created by this test.
+        ["git", "-C", str(repo), "add", "file.txt"],  # noqa: S607  # Why: git from PATH.
+        check=True,
+    )
+    subprocess.run(  # noqa: S603  # Why: fixed argv against throwaway repo created by this test.
+        [  # noqa: S607  # Why: git from PATH.
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "c",
+        ],
+        check=True,
+    )
+    for tag in tags:
+        subprocess.run(  # noqa: S603  # Why: fixed argv against throwaway repo created by this test.
+            ["git", "-C", str(repo), "tag", tag],  # noqa: S607  # Why: git from PATH.
+            check=True,
+        )
+    sha = subprocess.run(  # noqa: S603  # Why: fixed argv against throwaway repo created by this test.
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],  # noqa: S607  # Why: git from PATH.
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    gh_output = tmp_path / "github_output.txt"
+    gh_output.write_text("", encoding="utf-8")
+    curl_stub = f'curl() {{ printf "%s" "{pypi_status}"; }}\n'
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(gh_output),
+        "EVENT_NAME": event_name,
+        "INPUT_TAG_NAME": "",
+        "GITHUB_REF_NAME": tags[0] if tags else "",
+        "WORKFLOW_RUN_EVENT": wf_event,
+        "WORKFLOW_RUN_CONCLUSION": wf_conclusion,
+        "WORKFLOW_RUN_SHA": sha,
+        "DIST_NAME": "taskq-py",
+    }
+    proc = subprocess.run(  # noqa: S603  # Why: execute reviewed workflow shell with a fixed curl double.
+        ["bash", "-c", curl_stub + str(step.get("run", ""))],  # noqa: S607  # Why: bash from PATH.
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == want_rc, proc.stdout + proc.stderr
+    if want_publish is not None:
+        outputs = dict(
+            line.split("=", 1)
+            for line in gh_output.read_text(encoding="utf-8").splitlines()
+            if "=" in line
+        )
+        assert outputs.get("should_publish") == want_publish, outputs
+        if want_publish == "true":
+            assert outputs.get("tag_name") == "v1.2.3", outputs
+
+
+@pytest.mark.parametrize(
+    ("ci_status", "ci_conclusion", "want_already_green"),
+    [
+        pytest.param("in_progress", "none", "false", id="in-progress-defers-to-workflow-run"),
+        pytest.param("completed", "success", "true", id="already-green-hands-off-directly"),
+        pytest.param("completed", "failure", "false", id="red-ci-does-not-hand-off"),
+    ],
+)
+def test_release_please_check_ci_hands_off_only_when_ci_already_green(
+    ci_status: str,
+    ci_conclusion: str,
+    want_already_green: str,
+    tmp_path: Path,
+) -> None:
+    """release-please checks ci.yaml in one shot (zero polling): if CI already
+    finished green it calls publish.yml immediately; otherwise it defers to
+    publish.yml's workflow_run trigger."""
+    release_please = next(wf for wf in _WORKFLOWS if wf.name == "release-please.yml")
+    step = next(
+        step
+        for step in _steps(_jobs(release_please)["release-please"])
+        if step.get("id") == "check-ci"
+    )
+    script = str(step.get("run", ""))
+    assert "sleep " not in script and "while " not in script, script
+
+    sha = "a" * 40
+    runs_json = json.dumps(
+        {
+            "workflow_runs": [
+                {
+                    "id": 91,
+                    "head_sha": sha,
+                    "event": "push",
+                    "status": ci_status,
+                    "conclusion": ci_conclusion,
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            ]
+        }
+    )
+    gh_output = tmp_path / "github_output.txt"
+    gh_output.write_text("", encoding="utf-8")
+    gh_stub = 'gh() { printf "%s" "${GH_RUNS_JSON}"; }\n'
+    proc = subprocess.run(  # noqa: S603  # Why: execute reviewed workflow shell with a fixed gh double.
+        ["bash", "-c", gh_stub + script],  # noqa: S607  # Why: bash from PATH.
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(gh_output),
+            "GH_REPO": "owner/repo",
+            "COMMIT_SHA": sha,
+            "GH_RUNS_JSON": runs_json,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    outputs = dict(
+        line.split("=", 1)
+        for line in gh_output.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert outputs.get("ci_already_green") == want_already_green, outputs
 
 
 # --- one uv across CI and the images ------------------------------------------------------------

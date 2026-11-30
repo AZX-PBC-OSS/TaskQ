@@ -9,7 +9,7 @@ Two pure derivations live here:
   ``wf_edge`` (the compile's own vocabulary; the run's LIVE graph is a
   row fact, not a definition import — the admin never imports the
   workflow's module);
-* :func:`run_revision`-equivalent — the SSE feed's monotonic revision
+* ``_RevisionMemo.revision``-equivalent — the SSE feed's monotonic revision
   (last-change clocks, exact status/derived-state totals, and the edge
   census, read by ``_wf_actions``'s revision statement; the rows are the
   durable ring the replay reads).

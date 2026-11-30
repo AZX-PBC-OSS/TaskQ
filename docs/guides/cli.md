@@ -1313,7 +1313,7 @@ All options fall back to the corresponding `TASKQ_*` environment variable when n
 uv add "taskq-py[fastapi]"
 ```
 
-The server creates a small asyncpg pool (`init_size=1, min_size=0, max_size=4`) and optionally a Redis client. The admin router is mounted at `/admin`. See [admin-ui.md](admin-ui.md) for the full UI reference.
+The server creates a small asyncpg pool (`min_size=1` on static DSNs or `0` on provider-backed pools by default, `max_size=4`) and optionally a Redis client. The admin router is mounted at `/admin`. See [admin-ui.md](admin-ui.md) for the full UI reference.
 
 **Example:**
 

@@ -112,12 +112,15 @@ def _pg_max_wal_size() -> str:
         int(match.group(1)) * {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3}[match.group(2).lower()]
     )
     max_wal_mb = min(512, size_bytes // (8 * 1024**2))
-    if max_wal_mb < 2:
-        msg = f"{TMPFS_SIZE_ENV_VAR}={configured!r} is too small for a shared PostgreSQL container"
+    if max_wal_mb < 32:
+        msg = (
+            f"{TMPFS_SIZE_ENV_VAR}={configured!r} is too small for a shared PostgreSQL container "
+            "(PostgreSQL requires max_wal_size >= 32MB, i.e. tmpfs >= 256m)"
+        )
         raise ValueError(msg)
     daemon_bytes = _docker_daemon_memory_bytes()
     if daemon_bytes is not None:
-        max_wal_mb = max(2, min(max_wal_mb, daemon_bytes // (8 * 1024**2)))
+        max_wal_mb = max(32, min(max_wal_mb, daemon_bytes // (8 * 1024**2)))
     return f"{max_wal_mb}MB"
 
 

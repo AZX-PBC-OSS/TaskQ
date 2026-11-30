@@ -24,7 +24,9 @@ This is a deliberate tradeoff, not a missing feature:
   column that already lost data) is not actually safe to run automatically.
 - Point-in-time recovery / backup restore is the operation you actually want
   for "undo a bad deploy" in a durable job queue, since job state itself
-  needs to roll back together with the schema.
+  needs to roll back together with the schema (note: a schema migrated onto
+  PostgreSQL 18.6+ using `uuidv7()` defaults and PG 18 storage options can
+  only restore into PostgreSQL 18+, never pre-18).
 
 ## Before upgrading TaskQ
 
@@ -87,7 +89,7 @@ On a direct connection the probe reads the startup metadata and costs no
 statement; behind a declared transaction-mode pooler, whose startup packet
 cannot be trusted, it costs one `current_setting('server_version_num')` query.
 
-The patch level, not just the major, is load-bearing. TaskQ's cancel and
+The patch level, not just the major, matters. TaskQ's cancel and
 terminal paths read pre-update values from the row a write actually locked
 (`RETURNING OLD`), and PostgreSQL only reports that version correctly under
 `BEFORE UPDATE` triggers — which `jobs` carries — from **18.6** on. Earlier
@@ -2256,11 +2258,9 @@ message now names only the ref, matching the sanitization contract
   bloating core installs).
 - `starlette` and `prometheus_client` are declared as direct dependencies
   (they were transitive-reliance).
-- Dependency upper bounds are added to `asyncpg`, `redis`, `pydantic`,
-  `fastapi`, `typer`, `dotenvmodel`, `uuid-utils`, `uvicorn`, `structlog`,
-  `opentelemetry-instrumentation`, `prometheus-client`; a deployment
-  pinning a newer version than a bound now fails to resolve instead of
-  silently drifting.
+- Dependency ranges in `pyproject.toml` use lower bounds without speculative
+  upper caps; reproducibility and supply-chain verification are enforced by
+  `uv.lock` + `uv sync --locked` and CI dependency audits.
 - Stale `[web]` extra references in the README and CI were replaced with
   `[fastapi]`; there is no `[web]` extra.
 - Docs corrected: `configuration.md` claimed `TASKQ_ENVIRONMENT` selects

@@ -346,7 +346,7 @@ class PostgresBackend:
         self._wf_emit_capacity_subscribers: set[asyncio.Event] = set()
         self._wf_emit_capacity_lock: asyncio.Lock = asyncio.Lock()
 
-        self._sql_bundles: dict[tuple[str, bool, bool], SqlTemplates] = {}
+        self._sql_bundles: dict[tuple[str, bool], SqlTemplates] = {}
         self._sql_override: SqlTemplates | None = None
         self._schedule_sql = ScheduleSql.build(self._schema_name)
         self._batch_sql: BatchSql = render_batch_sql(self._schema_name)
@@ -396,7 +396,7 @@ class PostgresBackend:
             not self._pool_is_pooled
             and self.pg_capabilities_snapshot().supports_on_conflict_do_select
         )
-        key = (self._schema_name, use_do_select, False)
+        key = (self._schema_name, use_do_select)
         bundle = self._sql_bundles.get(key)
         if bundle is None:
             bundle = replace(

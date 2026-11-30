@@ -271,7 +271,7 @@ async def test_stale_copy_schema_is_not_retried_in_a_caller_owned_transaction() 
 
     assert raised.value is error
     assert calls == 1
-    assert conn.reloaded is False
+    assert conn.reloaded is True
 
 
 async def test_stale_copy_retry_preserves_the_second_protocol_error() -> None:

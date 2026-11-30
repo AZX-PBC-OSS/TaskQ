@@ -296,7 +296,7 @@ four strand shapes — a row owns exactly one, by the statement's precedence:
   `metadata.hold` stamp whose workflow hold is no longer `held`; only the
   leader's hold-stamp reconcile clears it.
 
-`cnt` is the actor's total across the four (they partition it), so a gauge
+`total` is the actor's total across the four (they partition it), so a gauge
 series keyed on `(actor, reason)` sums back to it.
 
 ## Consuming the metrics: the scaling-operator contract

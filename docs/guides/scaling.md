@@ -24,7 +24,7 @@ Every worker process holds up to four pools plus dedicated connections ([ops.md 
 | `leader_conn` | 1 | **direct** | fixed (advisory-lock election, every worker) |
 | leader-only monitor + cron | +2 | **direct** | only on the elected leader |
 
-Two non-worker counts finish the budget: each per-`TaskQ` client (a web/API pod) holds one pool of at most **5** connections, and a workgroup supervisor with child health checks holds `health_workers + 1`. Pools open one warm connection (`init_size=1`, `min_size=0`), so a worker starts with 5 sessions (7 as leader); pool sessions recycle through `TASKQ_POOL_MAX_INACTIVE_LIFETIME` and reopen on demand, while the dedicated connections remain.
+Two non-worker counts finish the budget: each per-`TaskQ` client (a web/API pod) holds one pool of at most **5** connections, and a workgroup supervisor with child health checks holds `health_workers + 1`. Static-DSN pools keep `min_size=1` by default (`TASKQ_POOL_MIN_SIZE=auto` resolves to `1` for static DSNs and `0` for credential-provider-backed pools so idle provider connections can expire); pool sessions recycle through `TASKQ_POOL_MAX_INACTIVE_LIFETIME` and reopen on demand, while the dedicated connections remain.
 
 The only scaling-sensitive term is `max_concurrency`: raising it raises the derived `worker_pool` (`int(max_concurrency × 1.5)`), the conditional slot pool (`max_concurrency + 1`), and - restart-only, see [ops.md §4](ops.md#4-sizing-workers-and-postgres-connections) - nothing else. The 1.5 factor is burst headroom for terminal writes that land just after a job finishes ([Derived Values](configuration.md#derived-values)).
 
