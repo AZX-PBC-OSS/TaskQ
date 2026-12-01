@@ -414,22 +414,21 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "row the conflict target keys (the full ledger arbiter + attempt + "
         "claim epoch) — keyed, one row per claim",
     ),
-    "_LEDGER_CLAIM_TEMPLATE": (
+    "_LEDGER_CLAIM_TAIL": (
         "ON CONFLICT (flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch)",
-        "the claim template both claim arms are built from (the arbiter and "
-        "RETURNING spelled once): the same keyed single row as "
-        "LEDGER_CLAIM_SQL; the added arm only narrows the row source "
-        "(a keyed SELECT of the caller's own live claim)",
+        "the arbiter + RETURNING tail both claim arms are built from: the same "
+        "keyed single row as LEDGER_CLAIM_SQL",
     ),
     "_LIVE_ROW": (
         "WHERE j.id = $3",
         "the attempt-entry row source locks at most ONE job by primary key; "
-        "FOR UPDATE is its claim-vs-terminal arbitration, not a backlog write, "
-        "and the enclosing INSERT still touches only the keyed ledger arbiter row",
+        "the UPDATE's own row lock is its claim-vs-terminal arbitration (not a "
+        "backlog write), and the enclosing INSERT still touches only the keyed "
+        "ledger arbiter row",
     ),
     "LEDGER_CLAIM_IF_LIVE_SQL": (
         "ON CONFLICT (flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch)",
-        "the attempt-entry claim: LEDGER_CLAIM_TEMPLATE with the live-claim "
+        "the attempt-entry claim: the shared claim tail with the live-claim "
         "row source — at most the ONE arbiter row the conflict target keys, "
         "and none at all once the job is no longer the caller's own claim",
     ),

@@ -95,14 +95,14 @@ async def test_the_cancelled_claim_sweep_bounds_its_pool_wait() -> None:
     )
 
 
-async def test_the_cancelled_claim_sweep_forwards_its_bound_to_the_settlement_door(
+async def test_the_cancelled_claim_sweep_forwards_its_settlement_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Bounding only the candidate read would leave each settlement unbounded."""
+    """Each settlement inherits the sweep's checkout bound and SQL topology."""
     from taskq.workflows import _worker_execution as wf_exec
 
     job_id = new_uuid()
-    observed: list[float | None] = []
+    observed: list[tuple[float | None, object]] = []
 
     class _Conn:
         async def fetch(self, *args: object, **kwargs: object) -> list[dict[str, object]]:
@@ -129,13 +129,14 @@ async def test_the_cancelled_claim_sweep_forwards_its_bound_to_the_settlement_do
             return _cm()
 
     async def _fenced(*args: object, **kwargs: object) -> str:
-        observed.append(kwargs["acquire_timeout"])  # type: ignore[arg-type]
+        observed.append((kwargs["acquire_timeout"], kwargs.get("prefer_sql")))  # type: ignore[arg-type]
         return "fenced"
 
     monkeypatch.setattr(wf_exec, "terminalize_operator_cancelled_claim", _fenced)
     pool = _Pool()
     wsql = MagicMock()
     wsql.schema = "taskq_probe"
+    wsql.prefer_sql = True
 
     settled = await reclaim_cancelled_claims(
         pool,  # type: ignore[arg-type]
@@ -147,7 +148,7 @@ async def test_the_cancelled_claim_sweep_forwards_its_bound_to_the_settlement_do
 
     assert settled == 0
     assert pool.acquire_timeouts == [0.375]
-    assert observed == [0.375]
+    assert observed == [(0.375, True)]
 
 
 def _active_job() -> _ActiveJob:

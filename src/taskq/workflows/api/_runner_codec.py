@@ -24,9 +24,25 @@ from taskq.workflows.api._runner_errors import (
     WorkflowResultDetailUnavailableError,
     WorkflowRunError,
 )
-from taskq.workflows.api._sql_runner import PARENT_RESULTS_BY_KEY_SQL_TEMPLATE, render_sql
+from taskq.workflows.api._sql_runner import (
+    INPUT_KEY,
+    PARENT_RESULTS_BY_KEY_SQL_TEMPLATE,
+    render_sql,
+)
 
 __all__ = ["FlowEntryShim", "LoopCarryContractError"]
+
+
+class _FlowInputUnread:
+    """Marks a caller that did not fold the root payload into its claim read.
+
+    ``None`` is a real run input, so it cannot also mean "read it here".
+    """
+
+    __slots__ = ()
+
+
+FLOW_INPUT_UNREAD = _FlowInputUnread()
 
 
 @dataclass(slots=True)
@@ -264,6 +280,18 @@ def decode_result(
             # decode never sees the wrapper.
             return cast(object, decoded["value"])  # pyright: ignore[reportUnknownArgumentType]  # Why: the walk's boundary — the cast is the declared laundering (the envelope's key set is the runner's own).
     return cast(object, decoded)  # pyright: ignore[reportUnknownArgumentType]  # Why: the same boundary.
+
+
+def decode_flow_input(raw: object) -> object:
+    """The run's declared input from the root row's ``payload`` envelope
+    (``None`` when the run was created without one). One seam for both
+    readers: the context read (:meth:`FlowRunner._flow_input`) and the
+    fleet door's folded claim read, so a step sees the identical value
+    whichever round trip supplied it."""
+    decoded = decode_result(raw)
+    if isinstance(decoded, dict) and INPUT_KEY in decoded:  # pyright: ignore[reportUnknownArgumentType]  # Why: the Any-contract walk.
+        return cast(object, decoded[INPUT_KEY])  # pyright: ignore[reportUnknownArgumentType]  # Why: the walk's boundary — the flow input's key is the runner's own.
+    return None
 
 
 #: The durable NODE-KIND stamp the bounded collect's readers need: a

@@ -27,8 +27,11 @@ seam on a live deployment; these pins hold it on every battery run:
 from __future__ import annotations
 
 import asyncio
+import copy
 import enum
 import json
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
@@ -51,7 +54,7 @@ from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.shutdown import ShutdownPhase
-from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, step
+from taskq.workflows import Done, FlowRunner, Promise, Refine, WorkflowApp, build, step
 from taskq.workflows import _worker_execution as seam
 
 if TYPE_CHECKING:
@@ -216,20 +219,16 @@ def test_the_runner_door_hands_each_worker_its_own_runner(wf_pool: asyncpg.Pool)
         seam.reset_app_registry_for_tests()
 
 
-async def test_the_runner_cache_preserves_each_calls_settlement_timeout(
+async def test_the_runner_cache_preserves_each_calls_settlement_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The loop's out-of-band cancel inherits its attempt's checkout bound.
-
-    Two bounds on the same schema/workflow/worker/pool must not share a cached
-    runner: the second attempt's settlement would otherwise use the first
-    attempt's timeout.
-    """
+    """The loop's out-of-band cancel inherits its attempt's checkout bound
+    and pool topology, never another cached runner's options."""
     seam.reset_app_registry_for_tests()
-    observed: list[float | None] = []
+    observed: list[tuple[float | None, object]] = []
 
     async def _terminal(*args: object, **kwargs: object) -> str:
-        observed.append(cast("float | None", kwargs["acquire_timeout"]))
+        observed.append((cast("float | None", kwargs["acquire_timeout"]), kwargs.get("prefer_sql")))
         return "applied"
 
     monkeypatch.setattr(seam, "terminalize_operator_cancelled_claim", _terminal)
@@ -243,13 +242,14 @@ async def test_the_runner_cache_preserves_each_calls_settlement_timeout(
         app.get("seam_runner_timeout_flow")
         pool = cast(Any, object())
         worker_id = JobId(new_uuid())
-        for bound in (0.125, 0.25, None):
+        for bound, pooled in ((0.125, False), (0.25, True), (None, False)):
             runner = seam._runner_for(
                 "seam_runner_timeout_flow",
                 pool,
                 "timeout_probe_schema",
                 worker_id,
                 acquire_timeout=bound,
+                prefer_sql=pooled,
             )
             outcome = await runner._terminalize_cancelled_run(  # pyright: ignore[reportPrivateUsage]  # Why: the loop driver's outbound settlement call is the observable boundary.
                 JobId(new_uuid()),
@@ -260,7 +260,7 @@ async def test_the_runner_cache_preserves_each_calls_settlement_timeout(
             )
             assert outcome == "cancelled"
 
-        assert observed == [0.125, 0.25, 5.0]
+        assert observed == [(0.125, False), (0.25, True), (5.0, False)]
     finally:
         seam.reset_app_registry_for_tests()
 
@@ -1849,4 +1849,773 @@ async def test_an_operator_cancel_before_the_execution_try_still_terminalises(
         if dispatch is not None:
             await asyncio.gather(dispatch, return_exceptions=True)
         await blocked_pool.close()
+        seam.reset_app_registry_for_tests()
+
+
+# ── the per-step hot path: the claim read's folds + the pool hand-off ────
+
+
+class _StatementRecordingPool:
+    """A recording proxy over a REAL pool (count, never answer).
+
+    Every acquire delegates to the real pool and every statement the door's
+    connections run is captured (the real connection runs it); the asserts
+    read the captured statement shapes. The proxy is what a caller hands the
+    execution door as its pool, so the counts are the door's own round
+    trips."""
+
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+        self.statements: list[str] = []
+
+    @asynccontextmanager
+    async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
+        recorder = self
+        async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]  # Why: asyncpg.Pool.acquire's kwargs forwarded verbatim.
+
+            class _RecordingConn:
+                async def fetchrow(self, sql: str, *args: object) -> Any:
+                    recorder.statements.append(sql)
+                    return await conn.fetchrow(sql, *args)
+
+                async def fetch(self, sql: str, *args: object) -> Any:
+                    recorder.statements.append(sql)
+                    return await conn.fetch(sql, *args)
+
+                async def fetchval(self, sql: str, *args: object) -> Any:
+                    recorder.statements.append(sql)
+                    return await conn.fetchval(sql, *args)
+
+                async def execute(self, sql: str, *args: object) -> Any:
+                    recorder.statements.append(sql)
+                    return await conn.execute(sql, *args)
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(conn, name)
+
+            yield _RecordingConn()
+
+    def count(self, predicate: Callable[[str], bool]) -> int:
+        return sum(1 for sql in self.statements if predicate(sql))
+
+
+#: The statement shapes the per-step hot path is counted by.
+def _is_root_payload_read(sql: str) -> bool:
+    return "SELECT payload FROM" in sql
+
+
+def _is_parent_results_read(sql: str) -> bool:
+    return "FROM" in sql and ".wf_edge" in sql and "SELECT p.id" in sql
+
+
+def _is_standalone_stamp(sql: str) -> bool:
+    return sql.lstrip().startswith("UPDATE") and "SET code_version" in sql
+
+
+async def _claimed_flow_node(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    flow_id: JobId,
+    worker_id: UUID,
+) -> tuple[str, JobRow]:
+    """Claim the run's next dispatchable node through the production
+    dispatch statement, answering its step key beside the claimed read
+    model."""
+    dispatched = await dispatch_batch(
+        wf_conn,
+        sql=DISPATCH_STRICT_FIFO_SQL.format(schema=wf_schema),
+        queues=["default"],
+        # One row at a time: the pins drive the claim sequence step by step.
+        limit_n=1,
+        worker_id=worker_id,
+        lock_lease=timedelta(seconds=30),
+    )
+    claimed = [row for row in dispatched if _flow_of(row) == str(flow_id)]
+    assert len(claimed) == 1, f"expected one claimable node, got {dispatched}"
+    return str(claimed[0]["step_key"]), _claimed_row(claimed[0])
+
+
+async def _compile_and_create(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    pool: asyncpg.Pool,
+    name: str,
+    topology: Any,
+    *,
+    input_: object = None,
+) -> tuple[JobId, UUID]:
+    """Compile *name* from *topology*, project the cohorts, create the run,
+    and register the worker the fleet claims it for."""
+    app = WorkflowApp()
+
+    @app.workflow(name)
+    def _flow() -> Promise[object]:
+        return topology()
+
+    await _project_cohorts_into(wf_conn, wf_schema)
+    worker_id = new_uuid()
+    await _capable_worker_row(wf_conn, wf_schema, worker_id)
+    runner = FlowRunner(app.get(name), pool, wf_schema)
+    flow_id = (await runner.create_flow(input=input_)).flow_id
+    return flow_id, worker_id
+
+
+async def _run_claim(
+    *,
+    pool: Any,
+    wf_schema: str,
+    worker_id: UUID,
+    job: JobRow,
+) -> Any:
+    return await seam.execute_flow_job(
+        pool=pool,
+        schema=wf_schema,
+        worker_id=JobId(worker_id),
+        job=job,
+    )
+
+
+# ── the run input rides the claim read ──────────────────────────────────
+
+_INPUT_SEEN: list[object] = []
+
+
+async def _input_reading_body(ctx: Any) -> str:
+    """The body that READS ``ctx.input`` (the value must arrive from the
+    door's own claim read)."""
+    _INPUT_SEEN.append(ctx.input)
+    return "read"
+
+
+async def _input_ignoring_body(ctx: Any) -> str:
+    """The body that never touches ``ctx.input`` (it must cost nothing)."""
+    return "ignored"
+
+
+_LOOP_INPUT_SEEN: list[object] = []
+
+
+async def _loop_input_reading_body(ctx: Any, _carry: object) -> Done[object]:
+    _LOOP_INPUT_SEEN.append(ctx.input)
+    return Done(ctx.input)
+
+
+_LOOP_INPUT_SNAPSHOTS: list[object] = []
+
+
+async def _loop_input_mutating_body(ctx: Any, _carry: object) -> Done[object] | Refine[object]:
+    _LOOP_INPUT_SNAPSHOTS.append(copy.deepcopy(ctx.input))
+    ctx.input["mutations"].append(len(_LOOP_INPUT_SNAPSHOTS) - 1)
+    if len(_LOOP_INPUT_SNAPSHOTS) == 1:
+        return Refine(None)
+    return Done(None)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("body", "reads_input", "input_"),
+    [
+        (_input_reading_body, True, {"doc_id": "folded"}),
+        (_input_reading_body, True, None),
+        (_input_ignoring_body, False, {"doc_id": "folded"}),
+    ],
+    ids=["read-mapping", "read-none", "ignore-mapping"],
+)
+async def test_a_fleet_step_reads_its_run_input_without_a_second_round_trip(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    body: Any,
+    reads_input: bool,
+    input_: object,
+) -> None:
+    """The root payload is folded into the door's claim read: a root step's
+    ``ctx.input`` is the exact declared value, read or ignored, with zero
+    ``FLOW_PAYLOAD`` round trips, zero ``wf_edge`` reads (the compiled node
+    declares no parents) and zero standalone ``code_version`` checkouts (the
+    stamp rides the ledger claim)."""
+    seam.reset_app_registry_for_tests()
+    _INPUT_SEEN.clear()
+    name = f"seam_input_fold_{body.__name__.lstrip('_')}"
+    try:
+        flow_id, worker_id = await _compile_and_create(
+            wf_conn,
+            wf_schema,
+            wf_pool,
+            name,
+            lambda: build(step(body, key="solo")),
+            input_=input_,
+        )
+        step_key, job = await _claimed_flow_node(wf_conn, wf_schema, flow_id, worker_id)
+        recorder = _StatementRecordingPool(wf_pool)
+        execution = await _run_claim(
+            pool=recorder, wf_schema=wf_schema, worker_id=worker_id, job=job
+        )
+        assert execution.outcome == "succeeded", execution
+        assert execution.step_key == step_key == "solo"
+
+        if reads_input:
+            assert [input_] == _INPUT_SEEN, (
+                f"ctx.input did not carry the run's declared input: {_INPUT_SEEN}"
+            )
+        else:
+            assert _INPUT_SEEN == [], "the ignoring body never touched ctx.input"
+        assert recorder.count(_is_root_payload_read) == 0, (
+            "the step re-read the root payload instead of using the claim's fold"
+        )
+        assert recorder.count(_is_parent_results_read) == 0, (
+            "a compiled root node with no parents still asked wf_edge"
+        )
+        assert recorder.count(_is_standalone_stamp) == 0, (
+            "the code_version stamp still pays its own statement/checkout"
+        )
+        folded_claims = [
+            sql
+            for sql in recorder.statements
+            if "INSERT INTO" in sql and ".wf_step_ledger" in sql and "SET code_version" in sql
+        ]
+        assert folded_claims, (
+            "the recording pool captured no claim that writes code_version — "
+            f"the zero-count asserts above would be vacuous: {recorder.statements}"
+        )
+        # …and the stamp did land, in the ledger claim's own statement.
+        stamped = await wf_conn.fetchval(
+            f'SELECT code_version FROM "{wf_schema}".jobs WHERE id = $1', job.id
+        )
+        compiled = cast("CompiledWorkflow", seam.get_compiled_workflow(name))
+        expected = FlowRunner(compiled, wf_pool, wf_schema)._body_code_version(  # pyright: ignore[reportPrivateUsage]  # Why: the stamp's canonical computation — the row's record is compared to the hash the claim writes for the body that ran.
+            "solo", compiled.nodes["solo"], body
+        )
+        assert stamped == expected, (stamped, expected)
+    finally:
+        seam.reset_app_registry_for_tests()
+        _INPUT_SEEN.clear()
+
+
+@pytest.mark.integration
+async def test_a_fleet_loop_uses_the_folded_run_input(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """A loop iteration receives the claim read's exact input without
+    re-reading the root payload on the fleet path."""
+    from taskq.workflows import loop
+
+    seam.reset_app_registry_for_tests()
+    _LOOP_INPUT_SEEN.clear()
+    try:
+        flow_id, worker_id = await _compile_and_create(
+            wf_conn,
+            wf_schema,
+            wf_pool,
+            "seam_loop_input_fold",
+            lambda: build(loop("counter", _loop_input_reading_body, max_iterations=1)),
+            input_={"doc_id": "loop-folded"},
+        )
+        step_key, job = await _claimed_flow_node(wf_conn, wf_schema, flow_id, worker_id)
+        recorder = _StatementRecordingPool(wf_pool)
+
+        execution = await _run_claim(
+            pool=recorder, wf_schema=wf_schema, worker_id=worker_id, job=job
+        )
+
+        assert execution.outcome == "loop", execution
+        assert step_key == "counter"
+        assert _LOOP_INPUT_SEEN == [{"doc_id": "loop-folded"}]
+        assert recorder.count(_is_root_payload_read) == 0, (
+            "the loop iteration re-read the root payload instead of using the claim's fold"
+        )
+    finally:
+        seam.reset_app_registry_for_tests()
+        _LOOP_INPUT_SEEN.clear()
+
+
+@pytest.mark.integration
+async def test_each_fleet_loop_iteration_gets_an_unmutated_run_input(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """Folding must preserve the old read's fresh-value boundary: one
+    iteration's in-place mutation cannot leak into the next iteration."""
+    from taskq.workflows import loop
+
+    seam.reset_app_registry_for_tests()
+    _LOOP_INPUT_SNAPSHOTS.clear()
+    try:
+        flow_id, worker_id = await _compile_and_create(
+            wf_conn,
+            wf_schema,
+            wf_pool,
+            "seam_loop_input_mutation_isolation",
+            lambda: build(loop("counter", _loop_input_mutating_body, max_iterations=2)),
+            input_={"mutations": []},
+        )
+        _step_key, job = await _claimed_flow_node(wf_conn, wf_schema, flow_id, worker_id)
+        recorder = _StatementRecordingPool(wf_pool)
+
+        execution = await _run_claim(
+            pool=recorder, wf_schema=wf_schema, worker_id=worker_id, job=job
+        )
+
+        assert execution.outcome == "loop", execution
+        assert _LOOP_INPUT_SNAPSHOTS == [{"mutations": []}, {"mutations": []}]
+        assert recorder.count(_is_root_payload_read) == 0
+    finally:
+        seam.reset_app_registry_for_tests()
+        _LOOP_INPUT_SNAPSHOTS.clear()
+
+
+# ── parents: child nodes read, zero-parent body nodes skip ──────────────
+
+_CHILD_SEEN: list[object] = []
+
+
+async def _parent_value_body(ctx: Any) -> str:
+    return "parent-value"
+
+
+async def _parent_reading_body(ctx: Any, upstream: str) -> str:
+    """A one-parent body: its argument comes from the ``wf_edge`` read."""
+    _CHILD_SEEN.append(upstream)
+    return f"child:{upstream}"
+
+
+@pytest.mark.integration
+async def test_a_child_fleet_step_still_reads_its_parent_results(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """The zero-parent skip is narrowed to compiled body nodes WITHOUT
+    parents: a child step reads ``wf_edge`` exactly once and receives the
+    parent's exact decoded result (while still paying no root-payload
+    round trip)."""
+    seam.reset_app_registry_for_tests()
+    _CHILD_SEEN.clear()
+    try:
+
+        def _topology() -> Promise[object]:
+            upstream = step(_parent_value_body, key="upstream")
+            return build(step(_parent_reading_body, upstream, key="child"))
+
+        flow_id, worker_id = await _compile_and_create(
+            wf_conn, wf_schema, wf_pool, "seam_parent_read_flow", _topology
+        )
+        _key, root_job = await _claimed_flow_node(wf_conn, wf_schema, flow_id, worker_id)
+        assert (
+            await _run_claim(pool=wf_pool, wf_schema=wf_schema, worker_id=worker_id, job=root_job)
+        ).outcome == "succeeded"
+
+        child_key, child_job = await _claimed_flow_node(wf_conn, wf_schema, flow_id, worker_id)
+        assert child_key == "child"
+        recorder = _StatementRecordingPool(wf_pool)
+        execution = await _run_claim(
+            pool=recorder, wf_schema=wf_schema, worker_id=worker_id, job=child_job
+        )
+        assert execution.outcome == "succeeded", execution
+        assert _CHILD_SEEN == ["parent-value"], (
+            f"the child received the wrong parent result: {_CHILD_SEEN}"
+        )
+        assert recorder.count(_is_parent_results_read) == 1, recorder.statements
+        assert recorder.count(_is_root_payload_read) == 0
+        assert recorder.count(_is_standalone_stamp) == 0
+    finally:
+        seam.reset_app_registry_for_tests()
+        _CHILD_SEEN.clear()
+
+
+_GATHER_SEEN: list[object] = []
+
+
+async def _gather_left_body(ctx: Any) -> str:
+    return "left"
+
+
+async def _gather_right_body(ctx: Any) -> str:
+    return "right"
+
+
+async def _gather_reading_body(ctx: Any, joined: list[str]) -> str:
+    _GATHER_SEEN.append(joined)
+    return "after"
+
+
+@pytest.mark.integration
+async def test_a_gather_still_receives_its_exact_parent_results(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """Bodyless joins keep their ``wf_edge`` read, and the gather's
+    identity packer hands its consumer the exact ordered parent results."""
+    from taskq.workflows import gather
+
+    seam.reset_app_registry_for_tests()
+    _GATHER_SEEN.clear()
+    try:
+
+        def _topology() -> Promise[object]:
+            left = step(_gather_left_body, key="left")
+            right = step(_gather_right_body, key="right")
+            return build(step(_gather_reading_body, gather([left, right]), key="after"))
+
+        flow_id, worker_id = await _compile_and_create(
+            wf_conn, wf_schema, wf_pool, "seam_gather_read_flow", _topology
+        )
+        gather_key: str | None = None
+        for _ in range(4):
+            step_key, job = await _claimed_flow_node(wf_conn, wf_schema, flow_id, worker_id)
+            recorder = _StatementRecordingPool(wf_pool)
+            execution = await _run_claim(
+                pool=recorder, wf_schema=wf_schema, worker_id=worker_id, job=job
+            )
+            assert execution.outcome == "succeeded", (step_key, execution)
+            if step_key.startswith("gather"):
+                gather_key = step_key
+                assert recorder.count(_is_parent_results_read) == 1, (
+                    "the gather stopped reading its parents: " + step_key
+                )
+        assert gather_key is not None, "the gather node never ran"
+        assert _GATHER_SEEN == [["left", "right"]], (
+            f"the gather's consumer received {_GATHER_SEEN}, not the ordered parents"
+        )
+    finally:
+        seam.reset_app_registry_for_tests()
+        _GATHER_SEEN.clear()
+
+
+# ── the per-attempt code-version stamp rides the claim ─────────────────
+
+
+async def _restamp_body_v1(ctx: Any) -> str:
+    """The first deploy's body: it fails, so the ladder re-pends the row and
+    the redeploy can swap the body under the same step key."""
+    raise RuntimeError("the first deploy's body fails")
+
+
+async def _restamp_body_v2(ctx: Any) -> str:
+    return "restamped"
+
+
+def _install_registry_bodies(name: str, bodies: dict[str, Any]) -> None:
+    """The redeploy seam (the versioning pins' own simulation): production
+    installs the new code in a NEW PROCESS whose registry carries it; the
+    test replaces the same map under the same workflow name."""
+    from taskq.workflows.definitions import WorkflowDef, get_registry
+
+    get_registry()._workflows[name] = WorkflowDef(name=name, bodies=bodies)  # pyright: ignore[reportPrivateUsage]  # Why: the redeploy simulation is the registry map's replacement — the new process's registry holds only the new code; the test reproduces exactly that.
+
+
+@pytest.mark.integration
+async def test_a_reclaimed_fleet_attempt_restamps_the_redeployed_bodys_code_version(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """Through the fleet door, attempt 1's claim records the ORIGINAL
+    body's canonical hash; the row is re-pended and the registry carries a
+    NEW body; attempt 2's claim rewrites ``jobs.code_version`` to the new
+    hash — the folded stamp never goes stale across a redeploy."""
+    from taskq.backend._sweeps import sweep_scheduled_to_pending
+
+    seam.reset_app_registry_for_tests()
+    name = "seam_restamp_flow"
+    try:
+        flow_id, worker_id = await _compile_and_create(
+            wf_conn, wf_schema, wf_pool, name, lambda: build(step(_restamp_body_v1, key="solo"))
+        )
+        _key, first_job = await _claimed_flow_node(wf_conn, wf_schema, flow_id, worker_id)
+        first = await _run_claim(
+            pool=wf_pool, wf_schema=wf_schema, worker_id=worker_id, job=first_job
+        )
+        assert first.outcome == "laddered", first
+        compiled = cast("CompiledWorkflow", seam.get_compiled_workflow(name))
+        expected_v1 = FlowRunner(compiled, wf_pool, wf_schema)._body_code_version(  # pyright: ignore[reportPrivateUsage]  # Why: the stamp's canonical computation — the row's record names the body that ran.
+            "solo", compiled.nodes["solo"], _restamp_body_v1
+        )
+        stamped_v1 = await wf_conn.fetchval(
+            f'SELECT code_version FROM "{wf_schema}".jobs WHERE id = $1', first_job.id
+        )
+        assert stamped_v1 == expected_v1, (stamped_v1, expected_v1)
+
+        # the redeploy: the registry now carries the new body for the same
+        # step key, and the retry ladder's row is due.
+        _install_registry_bodies(name, {"solo": _restamp_body_v2})
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET scheduled_at = now() WHERE id = $1', first_job.id
+        )
+        assert await sweep_scheduled_to_pending(wf_conn, schema=wf_schema) == 1
+
+        second_key, second_job = await _claimed_flow_node(wf_conn, wf_schema, flow_id, worker_id)
+        assert second_key == "solo" and second_job.attempt == 2, second_job
+        second = await _run_claim(
+            pool=wf_pool, wf_schema=wf_schema, worker_id=worker_id, job=second_job
+        )
+        assert second.outcome == "succeeded", second
+        expected_v2 = FlowRunner(compiled, wf_pool, wf_schema)._body_code_version(  # pyright: ignore[reportPrivateUsage]  # Why: same canonical computation, the redeployed body.
+            "solo", compiled.nodes["solo"], _restamp_body_v2
+        )
+        stamped_v2 = await wf_conn.fetchval(
+            f'SELECT code_version FROM "{wf_schema}".jobs WHERE id = $1', second_job.id
+        )
+        assert stamped_v2 == expected_v2, (stamped_v2, expected_v2)
+        assert stamped_v2 != stamped_v1, (
+            "the second attempt left the first deploy's hash on the row"
+        )
+    finally:
+        seam.reset_app_registry_for_tests()
+
+
+@pytest.mark.integration
+async def test_a_pooled_fleet_cancellation_uses_the_worker_pool_sql_render(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The execution door's cancelled-claim settlement keeps the worker
+    pool's transaction-pooler SQL render and still lands the real terminal."""
+    from taskq.workflows import engine as workflow_engine
+    from taskq.workflows.api._ctx_cancel import CancelState
+    from taskq.workflows.api._runner_exit import cancel_workflow_run
+
+    seam.reset_app_registry_for_tests()
+    started = asyncio.Event()
+    observed: list[object] = []
+    rendered: list[bool] = []
+    real_terminal = seam.terminalize_operator_cancelled_claim
+    real_render = workflow_engine.render_workflow_sql
+
+    def _render(schema: str, *, prefer_sql: bool = False) -> Any:
+        rendered.append(prefer_sql)
+        return real_render(schema, prefer_sql=prefer_sql)
+
+    async def _terminal(*args: Any, **kwargs: Any) -> Any:
+        observed.append(kwargs.get("prefer_sql"))
+        return await real_terminal(*args, **kwargs)
+
+    async def body(ctx: Any) -> None:
+        started.set()
+        await ctx.wait_cancelled()
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(seam, "terminalize_operator_cancelled_claim", _terminal)
+    execution: asyncio.Task[seam.FlowExecution] | None = None
+    try:
+        flow_id, job, worker_id = await _claim_one_flow_node(
+            wf_conn,
+            wf_schema,
+            wf_pool,
+            "seam_pooled_cancel_render",
+            lambda: build(step(body, key="solo")),
+        )
+        cancel = CancelState()
+        execution = asyncio.create_task(
+            seam.execute_flow_job(
+                pool=wf_pool,
+                schema=wf_schema,
+                worker_id=JobId(worker_id),
+                job=job,
+                cancel_state=cancel,
+                prefer_sql=True,
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=10.0)
+        await cancel_workflow_run(
+            wf_pool, schema=wf_schema, flow_id=flow_id, reason="operator stop", principal="ops"
+        )
+        monkeypatch.setattr(workflow_engine, "render_workflow_sql", _render)
+        cancel.request_cancel(CancelOrigin.OPERATOR, reason="operator stop", principal="ops")
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(execution, timeout=20.0)
+
+        assert observed == [True], (
+            "the worker-pool cancellation did not inherit the execution door's SQL topology"
+        )
+        assert rendered and all(rendered), (
+            f"the cancellation built a direct-pool SQL bundle on a pooled runner: {rendered}"
+        )
+        assert (
+            await wf_conn.fetchval(
+                f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1', job.id
+            )
+            == "cancelled"
+        )
+    finally:
+        if execution is not None and not execution.done():
+            execution.cancel()
+        if execution is not None:
+            await asyncio.gather(execution, return_exceptions=True)
+        seam.reset_app_registry_for_tests()
+
+
+# ── the pool hand-off: the worker pool + its topology's render flag ─────
+
+
+@pytest.mark.parametrize(("pooled", "expected_prefer_sql"), [(True, True), (False, False)])
+async def test_the_flow_door_hands_the_seam_the_worker_pool_and_its_render_flag(
+    pooled: bool,
+    expected_prefer_sql: bool,
+) -> None:
+    """The door's hand-off contract: a claimed workflow step executes on the
+    concurrency-sized ``worker_pool`` (never the 4-connection dispatcher
+    pool), and ``prefer_sql`` follows the WORKER pool's topology, so a
+    pooler-facing worker gets transaction-mode-safe SQL renders."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from taskq.worker import run as worker_run
+    from taskq.worker.cancel import ActiveJobRegistry
+    from taskq.worker.deps import ReloadGate
+
+    worker_pool, dispatcher_pool = object(), object()
+    handed: dict[str, object] = {}
+    flow_id = str(new_uuid())
+
+    async def _door(**kwargs: Any) -> seam.FlowExecution:
+        handed["pool"] = kwargs["pool"]
+        handed["prefer_sql"] = kwargs["prefer_sql"]
+        return seam.FlowExecution(
+            outcome="succeeded", step_key="solo", workflow_name="w", flow_id=flow_id
+        )
+
+    job = JobRow(
+        id=JobId(new_uuid()),
+        actor="wf",
+        queue="default",
+        payload={},
+        payload_schema_ver=1,
+        status="running",
+        priority=0,
+        attempt=1,
+        max_attempts=3,
+        retry_kind="transient",
+        created_at=datetime.now(tz=UTC),
+        scheduled_at=datetime.now(tz=UTC),
+        metadata={"flow_id": flow_id},
+    )
+    deps = SimpleNamespace(
+        active_jobs=ActiveJobRegistry(),
+        worker_pool=worker_pool,
+        dispatcher_pool=dispatcher_pool,
+        reload_gate=ReloadGate(),
+        settings=SimpleNamespace(
+            schema_name="wf_schema",
+            default_start_to_close=None,
+            dispatcher_command_timeout=5.0,
+            pg_is_pooled=pooled,
+        ),
+        producer_stop_event=asyncio.Event(),
+        shutdown_phase=ShutdownPhase.NONE,
+    )
+    outcome = await worker_run._dispatch_flow_job(  # pyright: ignore[reportPrivateUsage]  # Why: the dispatch intercept is the producer under test.
+        deps=deps,  # type: ignore[arg-type]
+        backend=SimpleNamespace(),  # type: ignore[arg-type]  # Why: the success path reaches no release write.
+        job=job,
+        worker_id=new_uuid(),
+        enqueuer=SimpleNamespace(),  # type: ignore[arg-type]
+        flow_seam=SimpleNamespace(execute_flow_job=_door),  # type: ignore[arg-type]
+    )
+
+    assert outcome == "succeeded"
+    assert handed["pool"] is worker_pool, (
+        "the door handed the execution seam a pool other than the worker pool"
+    )
+    assert handed["prefer_sql"] is expected_prefer_sql, handed
+
+
+# ── the starvation face: more concurrent steps than dispatcher connections ──
+
+
+_STARVED_STARTED: list[int] = []
+_STARVED_RELEASE = asyncio.Event()
+
+
+async def _barrier_body(ctx: Any) -> str:
+    """A step that holds one of its pool's connections until SCOPE-many
+    siblings have started: the fleet proves its workflow steps do not
+    serialize on a pool smaller than the slot count."""
+    async with ctx._pool.acquire() as conn:  # pyright: ignore[reportPrivateUsage]  # Why: the step's own pool is exactly the resource the door admits it on.
+        assert await conn.fetchval("SELECT 1") == 1
+        _STARVED_STARTED.append(1)
+        await _STARVED_RELEASE.wait()
+    return "released"
+
+
+@pytest.mark.integration
+async def test_concurrent_fleet_steps_do_not_starve_on_the_dispatcher_pool(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """``max_concurrency`` above the dispatcher pool's size: five concurrent
+    workflow steps on one worker all reach their bodies while their bodies
+    wait for each other. On the 4-connection dispatcher pool the fifth could
+    never start — the door now admits each step on the worker pool."""
+    from taskq.testing.assertions import wait_for_condition
+
+    seam.reset_app_registry_for_tests()
+    _STARVED_STARTED.clear()
+    _STARVED_RELEASE.clear()
+    attempts: list[asyncio.Task[str]] = []
+    starved_dispatcher = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=4)
+    assert starved_dispatcher is not None
+    try:
+        app = WorkflowApp()
+
+        @app.workflow("seam_starved_flow")
+        def _flow() -> Promise[object]:
+            return build(step(_barrier_body, key="solo"))
+
+        await _project_cohorts_into(wf_conn, wf_schema)
+        worker_id = new_uuid()
+        await _capable_worker_row(wf_conn, wf_schema, worker_id)
+        runner = FlowRunner(app.get("seam_starved_flow"), wf_pool, wf_schema)
+        flow_ids = [(await runner.create_flow()).flow_id for _ in range(5)]
+
+        deps = WorkerDeps(
+            settings=_seam_settings(wf_schema),
+            dispatcher_pool=starved_dispatcher,
+            heartbeat_pool=starved_dispatcher,
+            worker_pool=wf_pool,
+            notify_conn=None,
+            leader_conn=None,
+            workflow_execution_capable=True,
+        )
+        backend = _seam_backend(deps)
+        jobs: list[JobRow] = []
+        for flow_id in flow_ids:
+            _key, job = await _claimed_flow_node(wf_conn, wf_schema, flow_id, worker_id)
+            jobs.append(job)
+        attempts = [
+            asyncio.create_task(
+                _run_flow_door(deps=deps, backend=backend, job=job, worker_id=worker_id)
+            )
+            for job in jobs
+        ]
+        try:
+            await wait_for_condition(
+                lambda: len(_STARVED_STARTED) >= len(jobs),
+                description=(
+                    f"{len(jobs)} concurrent workflow steps reached their bodies "
+                    "despite a 4-connection dispatcher pool"
+                ),
+                timeout=10.0,
+            )
+        finally:
+            _STARVED_RELEASE.set()
+        outcomes = await asyncio.wait_for(asyncio.gather(*attempts), timeout=60.0)
+        assert outcomes == ["succeeded"] * len(jobs), outcomes
+    finally:
+        _STARVED_RELEASE.set()
+        for attempt in attempts:
+            if not attempt.done():
+                attempt.cancel()
+        await asyncio.gather(*attempts, return_exceptions=True)
+        _STARVED_STARTED.clear()
+        await starved_dispatcher.close()
         seam.reset_app_registry_for_tests()

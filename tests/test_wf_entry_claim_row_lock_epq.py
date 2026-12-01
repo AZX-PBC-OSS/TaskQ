@@ -26,7 +26,7 @@ async def test_the_entry_claim_yields_nothing_when_the_terminal_holds_the_row_lo
     The terminal writer holds the job-row lock before the entry claim starts.
     The claim therefore has to wait for that lock, then evaluate its liveness
     predicate against the committed terminal row rather than its older snapshot.
-    Removing FOR UPDATE makes this probe fail at the wait-for-lock checkpoint.
+    Removing the claim's jobs-row lock makes this probe fail at the wait checkpoint.
     """
     flow_id = await seed_flow(wf_conn, wf_schema, status="running")
     node_id = await seed_running_claim(wf_conn, wf_schema, flow_id, step_key="peer")
@@ -48,6 +48,8 @@ async def test_the_entry_claim_yields_nothing_when_the_terminal_holds_the_row_lo
                 map_index=None,
                 attempt=attempt,
                 claim_epoch=claim_epoch,
+                # the lock arbitration is this probe's subject, not the stamp.
+                code_version=None,
             )
         )
         try:

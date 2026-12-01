@@ -1423,7 +1423,12 @@ async def _dispatch_flow_job(
     )
 
     async def _run() -> "FlowExecution":
-        async with deps.reload_gate.claim(deps.dispatcher_pool) as claim_pool:
+        # Workflow steps use the concurrency-sized worker pool, never the
+        # 4-connection dispatcher pool. They need no session state, so the
+        # pooled role's topology selects the SQL render. The reload gate holds
+        # the admitted pool until the claim unwinds; like vanilla jobs, steps
+        # do not inherit the dispatcher pool's client-side command timeout.
+        async with deps.reload_gate.claim(deps.worker_pool) as claim_pool:
             return await flow_execute(
                 pool=claim_pool,
                 schema=deps.settings.schema_name,
@@ -1433,7 +1438,7 @@ async def _dispatch_flow_job(
                 cancel_state=ctx,
                 acquire_timeout=deps.settings.dispatcher_command_timeout,
                 on_node_classification=_classify_node,
-                prefer_sql=role_reaches_pooler(deps.settings, direct_role=True),
+                prefer_sql=role_reaches_pooler(deps.settings, direct_role=False),
             )
 
     from taskq.worker.cancel import apply_node_classification

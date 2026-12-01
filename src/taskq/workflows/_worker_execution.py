@@ -77,6 +77,7 @@ from taskq.workflows._worker_deps import (
 from taskq.workflows.api._app import CompiledWorkflow
 from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._deps_factory import DepsResolution
+from taskq.workflows.api._runner_codec import decode_flow_input
 from taskq.workflows.api._runner_errors import WorkflowRootMissingError, WorkflowRunError
 from taskq.workflows.api._sql_runner import render_sql
 from taskq.workflows.definitions import DuplicateWorkflowError
@@ -132,16 +133,21 @@ CancelVerdictResult = Literal["not_workflow", "applied", "fenced"]
 #: fix — ``create_flow(priority=…)`` wrote it; the door's fork builds
 #: resolve it as the precedence law's first level) + the root's own id,
 #: the existence leg the door classifies a missing root row on (a NULL
-#: here is absent durable state, never an unstamped name), one bounded
-#: primary-key round trip per claimed flow row (the same cost class the
-#: leader's fire arm pays for the same stamped name).
+#: here is absent durable state, never an unstamped name) + the root's
+#: payload (the run's ``ctx.input``, folded in so the step's context
+#: costs no second query), one bounded primary-key round trip per
+#: claimed flow row (the same cost class the leader's fire arm pays for
+#: the same stamped name).
 _CLAIMED_NODE_READ_SQL_TEMPLATE = """
 -- Classify BEFORE casting: vanilla metadata.flow_id is free-form text, so a
 -- non-node must be able to reach the step_key refusal without a UUID cast error.
 SELECT j.step_key, j.map_index,
        root.id AS root_id,
        root.metadata->>'workflow' AS workflow,
-       root.metadata->>'wf_priority' AS wf_priority
+       root.metadata->>'wf_priority' AS wf_priority,
+       -- the run's declared input, read HERE so a step's ctx.input costs no
+       -- second round trip (the root row is already joined).
+       root.payload AS flow_payload
 FROM {schema}.jobs j
 LEFT JOIN {schema}.jobs root ON root.id = CASE
                               WHEN j.step_key IS NOT NULL AND j.step_key <> '__flow__'
@@ -1332,6 +1338,7 @@ async def terminalize_operator_cancelled_claim(
     attempt: int | None = None,
     claim_epoch: int | None = None,
     acquire_timeout: float | None = None,
+    prefer_sql: bool = False,
 ) -> CancelVerdictResult:
     """Write the workflow-aware ``cancelled`` terminal for one claimed row.
 
@@ -1367,6 +1374,7 @@ async def terminalize_operator_cancelled_claim(
     would otherwise hang the claim's write for the rest of the process's life,
     which is exactly the budget the orchestrator's own phases are racing.
     ``None`` keeps the unbounded contract for callers with no settings handle.
+    *prefer_sql* declares whether *pool* reaches a transaction-mode pooler.
     """
     with _settlement_stage("read_claim", acquire_timeout):
         async with pool.acquire(timeout=acquire_timeout) as conn:
@@ -1418,7 +1426,7 @@ async def terminalize_operator_cancelled_claim(
             async with pool.acquire(timeout=acquire_timeout) as conn:
                 adopted = await claim_step_ledger(
                     conn,
-                    render_workflow_sql(schema),
+                    render_workflow_sql(schema, prefer_sql=prefer_sql),
                     flow_id=JobId(cast(UUID, rec["flow_id"])),
                     job_id=job_id,
                     step_key=str(rec["step_key"]),
@@ -1439,6 +1447,7 @@ async def terminalize_operator_cancelled_claim(
             claim_epoch=claim_epoch,
             error_class=cancel_class,
             acquire_timeout=acquire_timeout,
+            prefer_sql=prefer_sql,
         )
     applied = await _write_cancelled_terminal(
         pool,
@@ -1455,6 +1464,7 @@ async def terminalize_operator_cancelled_claim(
         ledger_claimed_at=ledger_claimed_at,
         error_class=cancel_class,
         acquire_timeout=acquire_timeout,
+        prefer_sql=prefer_sql,
     )
     return "applied" if applied else "fenced"
 
@@ -1470,6 +1480,7 @@ async def _fence_operator_cancelled_nested_claims(
     claim_epoch: int,
     error_class: str,
     acquire_timeout: float | None = None,
+    prefer_sql: bool = False,
 ) -> None:
     """Fence every live nested claim before the outer terminal.
 
@@ -1482,7 +1493,7 @@ async def _fence_operator_cancelled_nested_claims(
     """
     from taskq.workflows.engine import render_workflow_sql
 
-    wsql = render_workflow_sql(schema)
+    wsql = render_workflow_sql(schema, prefer_sql=prefer_sql)
     async with pool.acquire(timeout=acquire_timeout) as conn:
         claims = await conn.fetch(
             render_sql(_CANCELLED_LIVE_NESTED_CLAIMS_SQL_TEMPLATE, schema),
@@ -1567,6 +1578,7 @@ async def _write_cancelled_terminal(
     ledger_claimed_at: Any,
     error_class: str,
     acquire_timeout: float | None = None,
+    prefer_sql: bool = False,
 ) -> bool:
     """The workflow cooperative-cancel terminal, once for every door that reaches it.
 
@@ -1592,7 +1604,7 @@ async def _write_cancelled_terminal(
     # this is the door's own closed guard, not a reachable path.
     if ledger_id is None:  # pragma: no cover
         return False
-    wsql = render_workflow_sql(schema)
+    wsql = render_workflow_sql(schema, prefer_sql=prefer_sql)
     compiled = None
     if workflow_name is not None:
         try:
@@ -1829,6 +1841,7 @@ async def execute_flow_job(
             attempt=job.attempt,
             claim_epoch=job.claim_epoch,
             run_priority=run_priority,
+            flow_input=decode_flow_input(read["flow_payload"]),
             cancel_state=cancel_state,
         )
     except WorkflowRootMissingError:
@@ -1863,6 +1876,7 @@ async def execute_flow_job(
                         attempt=job.attempt,
                         claim_epoch=job.claim_epoch,
                         acquire_timeout=acquire_timeout,
+                        prefer_sql=prefer_sql,
                     )
                 )
             except Exception as exc:  # Why: the CancelledError below is the real signal and must survive; the terminal's failure is logged with its cause, and the cancel ladder's later workflow-aware write is the retry that owns it.

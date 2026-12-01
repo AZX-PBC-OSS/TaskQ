@@ -835,7 +835,7 @@ The worker opens up to four asyncpg connection pools and two dedicated connectio
 |---|---|---|
 | `dispatcher_pool` | `pg_dsn_direct` | Shares infrastructure with session-mode connections; direct connection avoids transaction-mode complications |
 | `heartbeat_pool` | `pg_dsn_direct` | Same rationale as dispatcher_pool |
-| `worker_pool` | `pg_dsn_pooled` | Terminal writes use short transactions; transaction-mode PgBouncer is safe here |
+| `worker_pool` | `pg_dsn_pooled` | Terminal writes and workflow step execution use short transactions and transaction-scoped advisory locks only (no session state, no LISTEN); transaction-mode PgBouncer is safe here |
 | slot pool (conditional) | `pg_dsn_direct` | Per-slot transaction connections: a transaction-mode pool would break every transaction boundary; opened only when a LOOP-scope `asyncpg.Connection` is registered and `max_concurrency > 1` |
 | `notify_conn` | `pg_dsn_direct` | LISTEN state is session-scoped; a transaction-mode pool would drop the subscription between transactions |
 | `leader_conn` | `pg_dsn_direct` | `pg_try_advisory_lock` produces a session-scoped lock; a transaction-mode pool would release the lock between transactions, allowing another worker to win the lock silently |
