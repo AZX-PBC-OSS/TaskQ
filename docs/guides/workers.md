@@ -33,7 +33,7 @@ In Python, `taskq.constants.wake_channel(schema)` returns the same name.
 
 **Maintenance leader.** One worker per schema wins a Postgres advisory lock (`pg_try_advisory_lock`) and becomes the maintenance leader. The leader runs eleven cooperative sub-loops inside a single `asyncio.TaskGroup`: `_election_loop`, `_watchdog_loop`, `_scheduled_wake_loop`, `_cron_loop`, `_sweep_loop`, `_prune_loop`, `_archive_expiry_loop`, `_queue_depth_loop`, `_backlog_detection_loop`, `_reservation_slots_loop`, and `_stranded_jobs_loop`. Non-leader workers re-attempt election each `heartbeat_interval`. See [maintenance-sweeps.md](maintenance-sweeps.md) for what the sweep loops do and why their database work is bounded.
 
-**Cancel controller.** Runs inside the heartbeat transaction on each tick. Polls `jobs.cancel_phase` for all jobs owned by this worker. Drives three phases: cooperative observation (set `cancel_event`, record timestamp), forced escalation (write `cancel_phase=2` to Postgres, then `task.cancel()`), and abandonment queuing (hand the job ID to `_pending_abandons` for post-transaction cleanup). Phase-3 terminal writes run in `run_post_tx` after the transaction releases its row locks to avoid deadlock.
+**Cancel controller.** Runs inside the heartbeat transaction on each tick that owes job statements. Polls `jobs.cancel_phase` for all jobs owned by this worker. Drives three phases: cooperative observation (set `cancel_event`, record timestamp), forced escalation (write `cancel_phase=2` to Postgres, then `task.cancel()`), and abandonment queuing (hand the job ID to `_pending_abandons` for post-transaction cleanup). Phase-3 terminal writes run in `run_post_tx` after the transaction releases its row locks to avoid deadlock.
 
 **Health server.** An `asyncio`-based Unix-domain-socket HTTP server exposing `/live`, `/ready`, and `/metrics`. Started at worker boot when `health_enabled=True`; stopped gracefully during teardown.
 
@@ -514,8 +514,23 @@ Every `heartbeat_interval` seconds (default `10.0`s, env `TASKQ_HEARTBEAT_INTERV
 
 1. Acquires a connection from `heartbeat_pool` with a `timeout=interval`.
 2. Opens a transaction and executes its writes atomically: updates `workers.last_seen_at` (merging the tick's own metadata, e.g. the loop-stall tally), extends `jobs.lock_expires_at` by `lock_lease` (threshold-gated: only leases at or under the renewal threshold are rewritten, so a healthy beat stops paying a non-hot update per running row per tick), and extends `reservation_slots.lease_expires_at`. If that `workers` update matches zero rows the row was reaped while this process was alive (the staleness sweep crossed its grace, e.g. a stalled tick), and the tick restores it idempotently in the same transaction with the boot registration's own column list and metadata (`INSERT ... ON CONFLICT (id) DO NOTHING`; a concurrent restore by the election loop no-ops) and logs `worker-registration-restored` once the commit confirms. `maintenance_leader` is deliberately not written here: the election loop renews it, fenced on the term it holds, so an unfenced refresh from this loop could keep a lapsed holder's row un-takeable.
-3. Runs the cancel-controller `run_in_tx` inside the same transaction.
+3. On ticks that owe job statements, runs the cancel-controller `run_in_tx` inside the same transaction.
 4. After the transaction commits, publishes the tick's disowns and calls `run_post_tx`.
+
+The `workers` liveness update runs on every beat. The job statements do not:
+a worker holding nothing in memory (no registered job, claim intent, locally
+queued row, or disowned row) and with no claim-side activity outstanding runs
+only step 1's liveness write, skipping the lock/lease renewals, the claim-loss
+reconcile, and the cancel poll. `WorkerDeps.job_dml_window` is what keeps a
+beat full when the in-memory maps cannot say so: the producer holds it open
+while a dispatch is in flight (its claim may commit before the reply) and arms
+it when a round claims (a post-stop claim may never reach the local maps) or
+raises (its claim may have committed with the response lost), the cancel
+controller arms it while it still owns cancellations the
+poll is the only writer for, and the loop arms it on its first beat and after
+a failed one. It closes on the beat that runs the statements a full
+`lock_lease` past the activity, which is the age the claim-loss reconcile's
+`started_at` test needs.
 
 `lock_lease` (default `60.0`s, env `TASKQ_LOCK_LEASE`) is the duration a job's lock remains valid without a heartbeat. The invariant `lock_lease >= max(heartbeat_interval, heartbeat_command_timeout) + (max_heartbeat_failures + 1) * (heartbeat_interval + heartbeat_command_timeout)` is enforced at startup and prevents the recovery sweep from reclaiming locks on a live worker that experienced transient heartbeat delays: the lease must outlive the worst coherent failed-beat cascade to the heartbeat's isolate decision, including the command timeout a contended beat can burn and the last good beat's tail. At the defaults that floor is 58s against the 60s lease.
 

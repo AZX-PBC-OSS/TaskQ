@@ -34,6 +34,7 @@ from taskq.backend._protocol import Backend
 from taskq.testing.otel import counter_data_points
 from taskq.worker import run as run_mod
 from taskq.worker._transient import DEFAULT_MAX_CONSECUTIVE_UNEXPECTED
+from taskq.worker.deps import JobDmlWindow
 from taskq.worker.run import producer_loop
 from tests._ns_patch import module_ns_proxy
 
@@ -75,6 +76,7 @@ def _producer_deps(*, poll_interval: float = 0.05) -> SimpleNamespace:
         liveness=liveness,
         active_jobs=SimpleNamespace(all=list, count=lambda: 0, intent_count=lambda: 0),
         disowned_jobs=set(),
+        job_dml_window=JobDmlWindow(),
         dispatcher_pool=_NoopPool(),
     )
 

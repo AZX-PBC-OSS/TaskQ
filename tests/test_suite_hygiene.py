@@ -3150,6 +3150,16 @@ _TASKQ_PATCH_EXEMPT: dict[str, dict[str, str]] = {
             "histogram's own contract is tests/test_obs.py's"
         ),
         "update_heartbeat_consecutive_failures": "the failure-counter gauge's seam: the counter increments are the unit's subject (fault injection); the gauge's contract is tests/test_obs.py's",
+        "time": (
+            "the JobDmlWindow's AGING CLOCK in taskq.worker.deps: the idle-skip "
+            "arms are decided by how much time has passed since claim-side "
+            "activity, and the unit pins them by aging exactly that clock; the "
+            "window's real-time behavior against a live loop and real rows is "
+            "tests/test_heartbeat_integration.py's "
+            "(test_an_idle_worker_issues_only_the_liveness_statement,"
+            " test_a_lost_dispatch_response_is_reconciled_past_the_lease_horizon,"
+            " test_a_cancel_fenced_row_is_abandoned_after_the_window_closed)"
+        ),
         "_otel_enabled": "the obs seam (no PG)",
     },
     "test_shutdown_orchestrator.py": {

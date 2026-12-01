@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, timedelta
 from typing import Any
 from uuid import UUID
@@ -18,7 +18,7 @@ from hypothesis import strategies as st
 from taskq._ids import new_base62, new_uuid
 from taskq.backend._sql import parse_rowcount
 from taskq.settings import WorkerSettings
-from taskq.testing.assertions import wait_for
+from taskq.testing.assertions import wait_for, wait_for_condition
 from taskq.worker._transient import is_transient_pg_error
 from taskq.worker.cancel import CancelController
 from taskq.worker.deps import WorkerDeps
@@ -2551,6 +2551,598 @@ async def test_heartbeat_tick_reconcile_excludes_held_queued_disowned() -> None:
     assert queued_id not in deps.disowned_jobs
     assert lost_id in deps.disowned_jobs
     _ = deps
+
+
+# ── Idle beats: the job statements are owed, not unconditional ──────────
+
+
+class _DepsClock:
+    """The deps namespace's clock, which only JobDmlWindow reads.
+
+    Freezing it lets a test age the job-statement window by exactly as
+    much as it means to, without aging the heartbeat loop's own (real)
+    clock or waiting out a lease.
+    """
+
+    def __init__(self) -> None:
+        self._now = 0.0
+
+    def monotonic(self) -> float:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += seconds
+
+
+def _freeze_deps_clock(monkeypatch: pytest.MonkeyPatch) -> _DepsClock:
+    """Install a controllable clock in ``taskq.worker.deps``."""
+    import taskq.worker.deps as deps_mod
+
+    clock = _DepsClock()
+    monkeypatch.setattr(deps_mod, "time", clock)
+    return clock
+
+
+class _TickConn(FakeConn):
+    """FakeConn that also records the probes it was asked to fetch.
+
+    ``fail_liveness`` is fault injection (see ``_TickPool``): a beat that
+    skips the job statements cannot otherwise be made to fail.
+    """
+
+    fail_liveness = False
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
+
+    async def execute(self, sql: str, *args: object) -> str:
+        if self.fail_liveness and "workers" in sql and "last_seen_at" in sql:
+            # Recorded before the raise, so the failing beat's own issue is
+            # still legible to the test.
+            self.execute_calls.append((sql, args))
+            raise asyncpg.PostgresConnectionError("connection lost mid-beat")
+        return await super().execute(sql, *args)
+
+    async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+        self.fetch_calls.append((sql, args))
+        return []  # nothing held, nothing lost
+
+
+class _TickPool:
+    """One recording conn per acquired tick, so a test can read what every
+    beat issued (statements and probes alike).
+
+    ``fail_liveness_on`` makes that tick's ``workers`` liveness UPDATE raise
+    a transient connection error, which is this pool's only fault-injection
+    use: a beat that *skips* the job statements has no other statement to
+    fail on.
+    """
+
+    def __init__(self, *, fail_liveness_on: int | None = None) -> None:
+        self.conns: list[_TickConn] = []
+        self._fail_liveness_on = fail_liveness_on
+
+    @asynccontextmanager
+    async def acquire(self, *, timeout: float | None = None) -> AsyncGenerator[_TickConn, None]:  # noqa: ASYNC109 # Why: mirrors asyncpg.Pool.acquire's signature, as FakePool does.
+        conn = _TickConn()
+        conn.fail_liveness = len(self.conns) == self._fail_liveness_on
+        self.conns.append(conn)
+        yield conn
+
+    @property
+    def tick_statements(self) -> list[list[str]]:
+        return [[sql for sql, _args in conn.execute_calls] for conn in self.conns]
+
+    @property
+    def tick_probes(self) -> list[list[str]]:
+        return [[sql for sql, _args in conn.fetch_calls] for conn in self.conns]
+
+
+async def _run_ticks(
+    deps: WorkerDeps,
+    *,
+    ticks: int,
+    cancel_controller: CancelController | None = None,
+    between_ticks: Callable[[int], None] | None = None,
+    worker_id: UUID | None = None,
+) -> None:
+    """Run ``heartbeat_loop`` until ``ticks`` ticks have landed, then stop it.
+
+    The synchronisation is the tick-duration histogram hook, which fires on
+    both the success and the failure arm, so the wait is deterministic
+    however a tick ends. ``between_ticks`` runs after each landed tick
+    except the last, which is where a test ages the clock or changes the
+    hold maps.
+    """
+    import taskq.worker.heartbeat as hb_mod
+
+    shutdown = asyncio.Event()
+    landed = 0
+    enough = asyncio.Event()
+    prev_record = hb_mod._tick_duration.record  # type: ignore[reportPrivateUsage]
+
+    def _record_and_signal(value: float, *args: object, **kwargs: object) -> None:
+        nonlocal landed
+        prev_record(value, *args, **kwargs)
+        landed += 1
+        if landed >= ticks:
+            enough.set()
+        elif between_ticks is not None:
+            between_ticks(landed)
+
+    hb_mod._tick_duration.record = _record_and_signal  # type: ignore[method-assign,reportPrivateUsage]
+    task = asyncio.create_task(
+        heartbeat_loop(
+            deps,
+            worker_id if worker_id is not None else new_uuid(),
+            shutdown,
+            cancel_controller=cancel_controller,
+        )
+    )
+    try:
+        await wait_for(enough, timeout=10.0)
+    finally:
+        shutdown.set()
+        await task
+
+
+async def test_an_idle_worker_stops_issuing_the_job_statements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker holding nothing runs only the ``workers`` liveness update.
+
+    The first beat of a loop always runs the full sequence (a fresh process
+    has no observation yet), and the beat that first sweeps an expired
+    claim-loss window must also run it. Once that sweep has landed, a beat
+    with no holds issues the liveness write alone - no lock renewal, no
+    reservation-lease renewal, no claim-loss probe, no cancel poll.
+    """
+    clock = _freeze_deps_clock(monkeypatch)
+    pool = _TickPool()
+    controller = _RecordingController()
+    deps = _make_deps(heartbeat_pool=pool)  # type: ignore[arg-type]  # Why: duck-typed pool; the loop only acquires from it.
+
+    await _run_ticks(
+        deps,
+        ticks=3,
+        cancel_controller=controller,
+        between_ticks=lambda _n: clock.advance(deps.settings.lock_lease + 1.0),
+    )
+
+    first, settle_beat, idle = pool.tick_statements
+    assert "workers" in first[0] and "last_seen_at" in first[0]
+    assert any("lock_expires_at" in sql for sql in first), "the first beat renews job locks"
+    assert any("reservation_slots" in sql for sql in first), (
+        "the first beat renews reservation leases"
+    )
+    assert pool.tick_probes[0], "the first beat probes for lost claims"
+    assert len(controller.run_in_tx_calls) == 2, (
+        "the first beat and the beat that sweeps the expired window both poll cancels"
+    )
+    assert any("lock_expires_at" in sql for sql in settle_beat)
+
+    assert len(idle) == 1, f"the idle beat issued {idle} - only the liveness write is owed"
+    assert "workers" in idle[0] and "last_seen_at" in idle[0]
+    assert pool.tick_probes[2] == [], "the idle beat must not probe for lost claims"
+    assert len(controller.run_in_tx_calls) == 2, "the idle beat must not poll cancels"
+
+
+@pytest.mark.parametrize(
+    "hold_kind",
+    ["registered", "claim_intent", "queued", "disowned"],
+    ids=["registered", "claim-intent", "queued", "disowned"],
+)
+async def test_each_hold_class_keeps_every_beat_full(
+    monkeypatch: pytest.MonkeyPatch,
+    hold_kind: str,
+) -> None:
+    """Each in-memory ownership class independently prevents an idle skip."""
+    from tests._cancel_ctx import make_ctx
+
+    clock = _freeze_deps_clock(monkeypatch)
+    pool = _TickPool()
+    deps = _make_deps(heartbeat_pool=pool)  # type: ignore[arg-type]  # Why: duck-typed pool; the loop only acquires from it.
+    job_id = new_uuid()
+    registered_task: asyncio.Task[object] | None = None
+    if hold_kind in {"registered", "claim_intent", "queued"}:
+        deps.active_jobs.mark_enqueued(job_id, 1)
+    if hold_kind in {"registered", "claim_intent"}:
+        deps.active_jobs.mark_claimed(job_id, 1)
+    if hold_kind == "registered":
+        registered_task = asyncio.create_task(asyncio.sleep(3600))
+        await deps.active_jobs.register(
+            job_id,
+            registered_task,
+            make_ctx(job_id, new_uuid(), claim_epoch=1),
+        )
+
+    def _between_ticks(landed: int) -> None:
+        clock.advance(deps.settings.lock_lease + 1.0)
+        if hold_kind == "disowned" and landed == 2:
+            # Disown after the opening window's settling beat. Seeding it
+            # earlier would let the fake's empty still-held response prune it.
+            deps.disowned_jobs.add(job_id)
+
+    try:
+        await _run_ticks(
+            deps,
+            ticks=3,
+            between_ticks=_between_ticks,
+        )
+    finally:
+        if registered_task is not None:
+            registered_task.cancel()
+            await asyncio.gather(registered_task, return_exceptions=True)
+
+    last = pool.tick_statements[2]
+    assert any("lock_expires_at" in sql for sql in last)
+    assert any("reservation_slots" in sql for sql in last)
+    assert pool.tick_probes[2], "a held row keeps the claim-loss probe running"
+
+
+async def test_activity_during_an_aging_sweep_keeps_the_next_beat_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older sweep must not settle activity noted while that sweep ran."""
+    clock = _freeze_deps_clock(monkeypatch)
+    pool = _TickPool()
+    deps = _make_deps(heartbeat_pool=pool)  # type: ignore[arg-type]  # Why: duck-typed pool; the loop only acquires from it.
+
+    class _ActivityDuringSecondPoll(_RecordingController):
+        async def run_in_tx(self, conn: object) -> None:
+            await super().run_in_tx(conn)
+            if len(self.run_in_tx_calls) == 2:
+                deps.job_dml_window.note()
+                # Even if the rest of this beat outlasts another whole lease,
+                # its earlier reconcile cannot cover the activity just noted.
+                clock.advance(deps.settings.lock_lease + 1.0)
+
+    controller = _ActivityDuringSecondPoll()
+    await _run_ticks(
+        deps,
+        ticks=4,
+        cancel_controller=controller,
+        between_ticks=lambda _n: clock.advance(deps.settings.lock_lease + 1.0),
+    )
+
+    assert len(controller.run_in_tx_calls) == 3, (
+        "the activity noted by the second beat must force the third beat; "
+        "only the third beat may settle it"
+    )
+    assert any("lock_expires_at" in sql for sql in pool.tick_statements[2])
+    assert len(pool.tick_statements[3]) == 1
+    assert "workers" in pool.tick_statements[3][0]
+
+
+async def test_crossing_the_lease_horizon_after_reconcile_does_not_settle_the_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a reconcile at or past the aging horizon may settle the window."""
+    clock = _freeze_deps_clock(monkeypatch)
+    pool = _TickPool()
+    deps = _make_deps(heartbeat_pool=pool)  # type: ignore[arg-type]  # Why: duck-typed pool; the loop only acquires from it.
+
+    class _SlowSecondPoll(_RecordingController):
+        async def run_in_tx(self, conn: object) -> None:
+            await super().run_in_tx(conn)
+            if len(self.run_in_tx_calls) == 2:
+                # The reconcile has already run just before the horizon. Slow
+                # cancel work moves the post-commit clock across it.
+                clock.advance(2.0)
+
+    controller = _SlowSecondPoll()
+
+    def _between_ticks(landed: int) -> None:
+        if landed == 1:
+            clock.advance(deps.settings.lock_lease - 1.0)
+
+    await _run_ticks(
+        deps,
+        ticks=3,
+        cancel_controller=controller,
+        between_ticks=_between_ticks,
+    )
+
+    assert len(controller.run_in_tx_calls) == 3, (
+        "the second beat reconciled before the lease horizon; its later commit "
+        "must not settle the window and suppress the first eligible sweep"
+    )
+    assert any("lock_expires_at" in sql for sql in pool.tick_statements[2])
+    assert pool.tick_probes[2]
+
+
+async def test_a_hold_that_ended_between_beats_keeps_the_next_beat_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A claim that came and went between two beats still owes a sweep.
+
+    Every in-memory map is empty by the next beat, so only the registry's
+    release count shows the hold existed. That beat is what lets the cancel
+    poll observe a row whose outcome write was fenced (the row stays
+    running, locked here, and unheld) and what reconciles a claim released
+    without a terminal write.
+    """
+    clock = _freeze_deps_clock(monkeypatch)
+    pool = _TickPool()
+    deps = _make_deps(heartbeat_pool=pool)  # type: ignore[arg-type]  # Why: duck-typed pool; the loop only acquires from it.
+    job_id = new_uuid()
+
+    def _between(landed: int) -> None:
+        clock.advance(deps.settings.lock_lease + 1.0)
+        if landed == 2:
+            # A full claim lifecycle inside one beat gap: taken, released,
+            # gone from every map before the next tick looks.
+            deps.active_jobs.mark_enqueued(job_id, 1)
+            token = deps.active_jobs.mark_claimed(job_id, 1)
+            deps.active_jobs.resolve_claim(job_id, token)
+            assert deps.active_jobs.held_ids() == []
+
+    await _run_ticks(deps, ticks=3, between_ticks=_between)
+
+    last = pool.tick_statements[2]
+    assert any("lock_expires_at" in sql for sql in last), (
+        "a hold released between beats left no trace in the maps; the beat "
+        "after it must still run the job statements"
+    )
+    assert pool.tick_probes[2], "the released hold owes the claim-loss probe"
+
+
+async def test_a_failed_tick_keeps_the_next_beat_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tick that rolled back owes its statements to the next beat.
+
+    A cancelling row can be observed (and its abandon queued) by a poll whose
+    tick then fails before the window is settled: the deque survives the
+    rollback, so the next beat must run the poll again whatever the (empty)
+    hold maps say.
+    """
+    clock = _freeze_deps_clock(monkeypatch)
+    # The third tick skips the job statements, so its liveness write is the
+    # one that fails - the shape a beat with nothing else to issue has.
+    pool = _TickPool(fail_liveness_on=2)
+    deps = _make_deps(heartbeat_pool=pool)  # type: ignore[arg-type]  # Why: duck-typed pool; the loop only acquires from it.
+
+    await _run_ticks(
+        deps,
+        ticks=4,
+        between_ticks=lambda _n: clock.advance(deps.settings.lock_lease + 1.0),
+    )
+
+    failed, after = pool.tick_statements[2], pool.tick_statements[3]
+    assert len(failed) == 1 and "last_seen_at" in failed[0], (
+        f"the third beat should have skipped the job statements: {failed}"
+    )
+    assert pool.tick_probes[2] == []
+    assert any("lock_expires_at" in sql for sql in after), (
+        "the beat after a rolled-back tick must run the job statements - the "
+        "sweep it owed never landed"
+    )
+    assert pool.tick_probes[3], "the rollback's make-up beat owes the claim-loss probe"
+
+
+async def test_the_cancel_poll_arms_the_window_while_it_owns_unsettled_cancels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The poll keeps the window armed while it owns work no one else can settle.
+
+    An unheld row walking the ladder and an abandon queued for the
+    post-commit drain are both invisible to every hold map: if the tick
+    skipped the poll they would never be observed again, and the row would
+    be left running until the lease lapse.
+    """
+    from taskq.backend._sql import CANCEL_RECORD_ALIASES
+    from taskq.worker.cancel import make_cancel_controller
+
+    clock = _freeze_deps_clock(monkeypatch)
+    deps = _make_deps()
+    deps.job_dml_window.note()
+    clock.advance(deps.settings.lock_lease + 1.0)
+    deps.job_dml_window.settle(deps.settings.lock_lease, swept_at=clock.monotonic())
+    assert not deps.job_dml_window.armed(), "fixture broken: the window must be closed"
+
+    class _OneUnheldRowConn(_TickConn):
+        """Answers the cancel poll with one row at FORCED, held by nobody."""
+
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            self.fetch_calls.append((sql, args))
+            row: dict[str, object] = {"id": new_uuid(), "cancel_phase": 2}
+            row.update(dict.fromkeys(CANCEL_RECORD_ALIASES))
+            return [row]
+
+    conn = _OneUnheldRowConn()
+    controller = make_cancel_controller(deps, new_uuid(), object())  # type: ignore[arg-type]  # Why: the poll's in-transaction never reaches the backend; only the post-commit drain would.
+    await controller.run_in_tx(conn)  # type: ignore[arg-type]  # Why: the fake conn answers the poll's one read.
+
+    assert deps.job_dml_window.armed(), (
+        "the poll owns a queued abandon, so the next beat must run the poll "
+        "again - otherwise the ladder stalls and the row is left running"
+    )
+
+
+async def test_a_lost_dispatch_response_arms_the_reconcile_window() -> None:
+    """The real producer's failed dispatch round arms the window.
+
+    A round that raised may have committed its claim server-side with the
+    response lost; no in-memory map holds those rows, so only the
+    reconcile can find them - and only if the ticks keep running it."""
+    from taskq.worker.run import producer_loop
+
+    deps = _make_deps()
+    assert not deps.job_dml_window.armed(), "a fresh deps owes no sweep"
+
+    round_failed = asyncio.Event()
+
+    class _LostResponse:
+        """Claims server-side, then loses the response with the connection."""
+
+        async def dispatch_batch(
+            self, *, worker_id: object, queues: object, limit: int, lock_lease: object
+        ) -> list[object]:
+            round_failed.set()
+            raise asyncpg.PostgresConnectionError("connection lost after the claim committed")
+
+    local_queue: asyncio.Queue[object] = asyncio.Queue(maxsize=1)
+    shutdown = asyncio.Event()
+    stop = asyncio.Event()
+    task = asyncio.create_task(
+        producer_loop(
+            deps,
+            local_queue,  # type: ignore[arg-type]  # Why: the producer only puts JobRows it claimed; this backend returns none.
+            shutdown,
+            stop,
+            backend=_LostResponse(),  # type: ignore[arg-type]  # Why: only dispatch_batch is reached on this round.
+            worker_id=new_uuid(),
+        )
+    )
+    try:
+        await asyncio.wait_for(round_failed.wait(), timeout=5.0)
+        await wait_for_condition(
+            lambda: deps.job_dml_window.armed(),
+            description="the lost dispatch response arms the reconcile window",
+        )
+    finally:
+        stop.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    assert deps.job_dml_window.armed(), (
+        "the lost dispatch response must arm the window: the orphaned claim is "
+        "only findable by the reconcile"
+    )
+
+
+async def test_an_in_flight_dispatch_keeps_the_next_beat_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dispatch that may have committed must arm reconciliation before its reply.
+
+    The response can remain stalled after the claim lands server-side. Until
+    the call returns or raises, no registry entry exists and the producer's
+    completion/error arms have not run; the heartbeat must nevertheless keep
+    renewing and reconciling the possible orphan.
+    """
+    from taskq.worker.run import producer_loop
+
+    clock = _freeze_deps_clock(monkeypatch)
+    pool = _TickPool()
+    deps = _make_deps(heartbeat_pool=pool)  # type: ignore[arg-type]  # Why: duck-typed pool; the loop only acquires from it.
+    dispatch_started = asyncio.Event()
+    producer: asyncio.Task[None] | None = None
+    worker_id = new_uuid()
+
+    class _CommittedResponseStalled:
+        async def dispatch_batch(
+            self, *, worker_id: object, queues: object, limit: int, lock_lease: object
+        ) -> list[object]:
+            # The server-side claim has landed; the client reply is still
+            # stalled, so neither the success nor the error arm has run.
+            dispatch_started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    def _start_dispatch_after_settling(landed: int) -> None:
+        nonlocal producer
+        clock.advance(deps.settings.lock_lease + 1.0)
+        if landed == 2:
+            producer = asyncio.create_task(
+                producer_loop(
+                    deps,
+                    asyncio.Queue(maxsize=1),  # type: ignore[arg-type]  # Why: the stalled round returns no rows.
+                    asyncio.Event(),
+                    asyncio.Event(),
+                    backend=_CommittedResponseStalled(),  # type: ignore[arg-type]  # Why: only dispatch_batch is reached.
+                    worker_id=worker_id,
+                )
+            )
+
+    try:
+        await _run_ticks(
+            deps,
+            ticks=3,
+            between_ticks=_start_dispatch_after_settling,
+            worker_id=worker_id,
+        )
+        assert dispatch_started.is_set(), "fixture broken: the dispatch never started"
+        assert any("lock_expires_at" in sql for sql in pool.tick_statements[2]), (
+            "the heartbeat skipped job DML while a dispatch that could already "
+            "have committed still had no local owner or completion signal"
+        )
+    finally:
+        if producer is not None:
+            producer.cancel()
+            with suppress(asyncio.CancelledError):
+                await producer
+
+
+async def test_an_empty_dispatch_round_does_not_arm_the_window() -> None:
+    """An idle producer poll must not defeat the heartbeat's idle settling."""
+    from taskq.worker.run import producer_loop
+
+    deps = _make_deps()
+    stop = asyncio.Event()
+
+    class _EmptyRound:
+        async def dispatch_batch(
+            self, *, worker_id: object, queues: object, limit: int, lock_lease: object
+        ) -> list[object]:
+            stop.set()
+            return []
+
+    await producer_loop(
+        deps,
+        asyncio.Queue(maxsize=1),  # type: ignore[arg-type]  # Why: an empty round never uses the queue's item type.
+        asyncio.Event(),
+        stop,
+        backend=_EmptyRound(),  # type: ignore[arg-type]  # Why: only dispatch_batch is reached on this round.
+        worker_id=new_uuid(),
+    )
+
+    assert not deps.job_dml_window.armed()
+
+
+async def test_a_successful_claim_with_a_failed_exit_handback_arms_the_window() -> None:
+    """A post-stop claim left unregistered still owes reconciliation.
+
+    The producer deliberately does not enqueue a claim that returns after the
+    draining stop. If the exit hand-back cannot write, no registry or disowned
+    entry remains to keep an idle heartbeat's reconcile running.
+    """
+    from taskq.testing.jobs import make_job_row
+    from taskq.worker.run import producer_loop
+
+    deps = _make_deps()
+    deps.dispatcher_pool = FakePool(  # type: ignore[assignment]  # Why: the real hand-back's pool-acquire boundary supplies the failure.
+        fail_acquire_with=asyncpg.PostgresConnectionError(
+            "connection lost during producer exit hand-back"
+        )
+    )
+    stop = asyncio.Event()
+    job = make_job_row(status="pending")
+
+    class _ClaimAfterStop:
+        async def dispatch_batch(
+            self, *, worker_id: object, queues: object, limit: int, lock_lease: object
+        ) -> list[object]:
+            stop.set()
+            return [job]
+
+    await producer_loop(
+        deps,
+        asyncio.Queue(maxsize=1),  # type: ignore[arg-type]  # Why: the post-stop claim is deliberately never queued.
+        asyncio.Event(),
+        stop,
+        backend=_ClaimAfterStop(),  # type: ignore[arg-type]  # Why: only dispatch_batch is reached on this round.
+        worker_id=new_uuid(),
+    )
+
+    assert deps.active_jobs.held_ids() == []
+    assert deps.active_jobs.queued_ids() == []
+    assert deps.disowned_jobs == set()
+    assert deps.job_dml_window.armed(), (
+        "the failed hand-back left a committed claim with no in-memory owner; "
+        "the heartbeat must keep reconciling it past the lease horizon"
+    )
 
 
 # ── The windowed stall tally + idle fraction ride the liveness write ──

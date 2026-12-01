@@ -61,6 +61,7 @@ from taskq.testing.clock import FakeClock
 from taskq.testing.jobs import make_job_row
 from taskq.worker import run as run_mod
 from taskq.worker.cancel import ActiveJobRegistry
+from taskq.worker.deps import JobDmlWindow
 from taskq.worker.dispatch import SlotPoolAcquireError
 from taskq.worker.run import (
     _POLL_JITTER_FRACTION,
@@ -145,6 +146,7 @@ def _producer_deps(
             queued_claims=registry.queued_claims,
         ),
         disowned_jobs=set(),
+        job_dml_window=JobDmlWindow(),
         dispatcher_pool=_NoopPool(),
         redis_client=None,
         progress_buffers={},

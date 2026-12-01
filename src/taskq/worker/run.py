@@ -428,6 +428,11 @@ async def producer_loop(
             if wake_event is not None:
                 wake_event.clear()
             round_started = time.monotonic()
+            # The claim can commit before its response returns. Keep the
+            # heartbeat full for that whole interval, not only from the later
+            # success/error arm, or a stalled reply leaves a possible orphan
+            # with no local owner and no renewal or reconcile.
+            deps.job_dml_window.dispatch_started()
             try:
                 jobs = await backend.dispatch_batch(
                     worker_id=worker_id,
@@ -436,6 +441,14 @@ async def producer_loop(
                     lock_lease=lock_lease_td,
                 )
             except Exception as exc:
+                # A round that raised may still have committed its claim
+                # server-side (the connection dying after COMMIT, before the
+                # rows came back). No map in this process holds those rows,
+                # so only the heartbeat's claim-loss reconcile can find them:
+                # keep its window armed past the lease horizon, or an idle
+                # beat would stop renewing the orphans' leases and the sweep
+                # would reclaim them at the charged attempt.
+                deps.job_dml_window.note()
                 # Transient shapes degrade quietly: log at warning and
                 # retry next tick (the TRANSIENT_PG_ERRORS doctrine; the
                 # pooled extension covers a transaction-mode pooler
@@ -479,11 +492,18 @@ async def producer_loop(
                 if _me is not None and _me.cancelling():
                     _me.uncancel()
                 continue
+            finally:
+                deps.job_dml_window.dispatch_finished()
 
             # The round completed without error: reset the backstop's
             # streak. An empty round counts, a claimed round counts, and
             # neither a transient nor an unexpected failure reaches here.
             guard.ok()
+            if jobs:
+                # A post-stop round is deliberately never registered locally,
+                # and its exit hand-back can fail. Keep reconciliation armed
+                # for every committed claim, not only a lost response.
+                deps.job_dml_window.note()
 
             # DEBUG_ONLY (TASKQ_LOG_EVENTS_LEVEL=debug; see
             # taskq.obs._structlog's classification table): the poll

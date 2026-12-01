@@ -9,6 +9,7 @@ AsyncExitStack pattern.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import ContextVar
@@ -76,6 +77,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "POOL_INFRA_EXCEPTIONS",
+    "JobDmlWindow",
     "LeaderFlag",
     "ReloadGate",
     "WorkerDeps",
@@ -361,6 +363,62 @@ def _track_detached_body(task: asyncio.Task[object]) -> None:
         gate._track(pool, task)
 
 
+class JobDmlWindow:
+    """Whether the heartbeat still owes a tick its job statements.
+
+    A tick's job statements - the lock and reservation-lease renewal, the
+    still-held probe, the claim-loss reconcile, the cancel poll - act only
+    on rows this process claimed, holds, or could have orphaned. What the
+    tick can see in memory is checked per beat; this window covers activity
+    it cannot see at beat time: a dispatch still in flight, a claim that
+    never reached local ownership (a lost response or failed post-stop
+    hand-back), and a cancellation the cancel poll still owns.
+
+    A recorded claim's window does not close on a clock. A lost claim only
+    starts matching ``_RECONCILE_LOST_CLAIMS_SQL_TEMPLATE``'s ``started_at <
+    clock_timestamp() - lock_lease`` age test one lease after it was
+    stamped, so the window closes on the first beat that ran the statements
+    at or after that instant (``settle``): a beat delayed past it still
+    runs the sweep instead of falling through a deadline gap. One object per
+    process, shared by the producer, the cancel controller, and the
+    heartbeat loop. An in-flight round that returns empty carries no such
+    claim and releases its arm as soon as it finishes.
+    """
+
+    def __init__(self) -> None:
+        self._pending_since: float | None = None
+        self._dispatch_rounds_in_flight = 0
+
+    def note(self) -> None:
+        """Record claim-side activity: the reconcile owes it one sweep."""
+        self._pending_since = time.monotonic()
+
+    def dispatch_started(self) -> None:
+        """Keep beats full while a dispatch's claim could commit before its reply."""
+        self._dispatch_rounds_in_flight += 1
+
+    def dispatch_finished(self) -> None:
+        """Release one dispatch round's in-flight arm."""
+        self._dispatch_rounds_in_flight -= 1
+
+    def armed(self) -> bool:
+        """Whether this beat still owes the job statements."""
+        return self._pending_since is not None or self._dispatch_rounds_in_flight > 0
+
+    def sweep_started(self) -> float:
+        """Stamp the reconcile instant that a later commit may settle."""
+        return time.monotonic()
+
+    def settle(self, aging: float, *, swept_at: float) -> None:
+        """Close the window whose reconcile ran at ``swept_at`` past ``aging``.
+
+        Activity noted after that instant belongs to the next sweep, however
+        long this beat's remaining statements or commit take.
+        """
+        if self._pending_since is not None and swept_at - self._pending_since >= aging:
+            self._pending_since = None
+
+
 class LeaderFlag(asyncio.Event):
     """The leadership flag, carrying its own release edge.
 
@@ -498,6 +556,13 @@ class WorkerDeps:
     # shutdown-ordering contract lives in leader.py's doc header.
     shutdown_start_event: asyncio.Event = field(default_factory=asyncio.Event)
     heartbeat_failures: int = 0
+    job_dml_window: JobDmlWindow = field(default_factory=JobDmlWindow)
+    """The window that keeps the heartbeat tick's job statements armed
+    (see :class:`JobDmlWindow`). Held by the producer while a dispatch is
+    in flight and noted when a round claims or raises, by the cancel
+    controller while it still owns unsettled cancels, and by the heartbeat
+    loop on its first beat and after
+    a failed one."""
     disowned_jobs: set[UUID] = field(default_factory=set[UUID])
     """Jobs this worker has finished with but could not record an outcome
     for, every attempt of the terminal write failed with an infra error,

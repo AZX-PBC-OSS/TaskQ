@@ -906,7 +906,8 @@ constraint enforces this).
 ### Three-phase walkthrough
 
 `CancelController.run_in_tx(conn)` runs inside the heartbeat transaction on every
-tick:
+tick that owes job statements. A truly idle tick skips the poll; held work,
+claim-side activity, and unsettled unheld cancellations all keep it armed:
 
 **Phase 1: Cooperative**
 

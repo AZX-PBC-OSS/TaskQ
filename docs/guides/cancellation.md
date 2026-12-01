@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-Cancellation in TaskQ is a request, not an immediate kill. When a caller invokes `JobsClient.cancel()`, the library records the request and, for jobs that are not yet running, immediately moves them to `cancelled`. For a running job, the worker must cooperate: the heartbeat loop polls Postgres on every tick, detects the cancel flag, and signals the actor via `JobContext.cancel_event`. If the actor does not exit within `cancellation_grace_period` seconds, the worker escalates by raising `asyncio.CancelledError` inside the actor task. If the actor still does not exit within the subsequent `cleanup_grace_period`, the job is terminalised: a vanilla job is marked `abandoned`, while a workflow node is settled as `cancelled` through the workflow engine (its terminal owns a step ledger, a reservation and completion wake-ups that `mark_abandoned` would settle around — see [§8](#8-job-statuses-and-cancellation)). This cooperative-then-forced sequence is the three-phase cancellation protocol (`COOPERATIVE` → `FORCED` → `ABANDON_PENDING`).
+Cancellation in TaskQ is a request, not an immediate kill. When a caller invokes `JobsClient.cancel()`, the library records the request and, for jobs that are not yet running, immediately moves them to `cancelled`. For a running job, the worker must cooperate: the heartbeat loop polls Postgres on every tick that owes job statements, detects the cancel flag, and signals the actor via `JobContext.cancel_event`. If the actor does not exit within `cancellation_grace_period` seconds, the worker escalates by raising `asyncio.CancelledError` inside the actor task. If the actor still does not exit within the subsequent `cleanup_grace_period`, the job is terminalised: a vanilla job is marked `abandoned`, while a workflow node is settled as `cancelled` through the workflow engine (its terminal owns a step ledger, a reservation and completion wake-ups that `mark_abandoned` would settle around — see [§8](#8-job-statuses-and-cancellation)). This cooperative-then-forced sequence is the three-phase cancellation protocol (`COOPERATIVE` → `FORCED` → `ABANDON_PENDING`).
 
 ---
 
@@ -85,7 +85,7 @@ the graph) and vanilla jobs whose free-form `metadata` happens to carry a
 
 ## 3. The three-phase cancellation protocol
 
-The protocol runs inside the heartbeat loop, which ticks every `heartbeat_interval` seconds (default: 10 s). On each tick, `CancelController.run_in_tx()` executes inside the open heartbeat transaction and `run_post_tx()` is called after the transaction commits.
+The protocol runs inside the heartbeat loop, which ticks every `heartbeat_interval` seconds (default: 10 s). On each tick that owes job statements, `CancelController.run_in_tx()` executes inside the open heartbeat transaction; a truly idle tick skips the poll. `run_post_tx()` is still called after the transaction on every tick.
 
 ### Phase 0: None (`CancelPhase.NONE`)
 

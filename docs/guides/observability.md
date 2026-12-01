@@ -1025,7 +1025,7 @@ through anyway, and the filters' whole job is to be the cheapest gate.
 |---|---|---|---|---|
 | `state-change` | info | `state_change` | `from_state`, `to_state` | Any job status transition (the event name is hyphenated, the `kind` is the snake_case ledger value) |
 | `cancel_phase_change` | info | `cancel_phase_change` | `from_phase`, `to_phase` | Cancel phase escalation |
-| `heartbeat-tick-success` | debug | n/a | `worker_id`, `tick_duration_ms`, `jobs_extended`, `is_leader` | Each successful heartbeat tick |
+| `heartbeat-tick-success` | debug | n/a | `worker_id`, `tick_duration_ms`, `jobs_extended`, `job_dml_skipped`, `is_leader` | Each successful heartbeat tick. `job_dml_skipped` marks a tick that owed no job statements (no held/queued/disowned row and no claim-side activity outstanding), so it issued the `workers` liveness write alone and `jobs_extended` is 0 |
 | `heartbeat-tick-failure` | warning | n/a | `worker_id`, `consecutive_failures`, `error_class`, `error` | Each failed heartbeat tick |
 | `heartbeat-hook-failure` | warning | `state_change` | `worker_id`, `cause`, `error` | Cancel controller failure inside heartbeat transaction |
 | `heartbeat-tick-unexpected-error` | error | n/a | `worker_id` | Unexpected exception in heartbeat loop |

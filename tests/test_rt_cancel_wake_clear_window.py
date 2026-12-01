@@ -8,10 +8,13 @@ the wait ever observing it - the window is real and the clear cannot be
 made conditional (a wait/clear race has no atomic form around a plain
 ``asyncio.Event``).
 
-The design's answer is that the wake is only a LATENCY optimization:
-every tick's ``cancel_controller.run_in_tx`` re-reads the cancel flags
-from the database, so a swallowed wake costs nothing in correctness,
-only the wait until the next tick, bounded by one heartbeat interval.
+While job DML is owed, the wake is only a LATENCY optimization: each such
+tick's ``cancel_controller.run_in_tx`` re-reads the cancel flags from the
+database, so a swallowed wake costs nothing in correctness, only the wait
+until the next tick, bounded by one heartbeat interval. These pins run in
+the loop's opening reconciliation window. A settled, truly idle tick skips
+the poll. Held rows, released holds, dispatch activity, and controller-owned
+ladders each carry their own re-arming signal.
 
 Pins:
 

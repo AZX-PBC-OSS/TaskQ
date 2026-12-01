@@ -63,7 +63,7 @@ from taskq.worker import run as run_mod
 from taskq.worker._leader_shared import SweepContext
 from taskq.worker._leader_sweeps import _archive_expiry_loop, _prune_loop
 from taskq.worker.cancel import ActiveJobRegistry
-from taskq.worker.deps import WorkerDeps
+from taskq.worker.deps import JobDmlWindow, WorkerDeps
 
 _UNEXPECTED_COUNTER = "taskq.worker.loop_unexpected_errors_total"
 
@@ -463,6 +463,7 @@ def _producer_deps(ticks: _TickRecorder) -> SimpleNamespace:
             mark_enqueued=ActiveJobRegistry().mark_enqueued,
         ),
         disowned_jobs=set(),
+        job_dml_window=JobDmlWindow(),
         dispatcher_pool=SimpleNamespace(),
     )
 

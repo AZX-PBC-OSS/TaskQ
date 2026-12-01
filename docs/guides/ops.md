@@ -382,6 +382,18 @@ renewal point, not the closest approach. Jobs carrying the enqueue-time
 sweep's heartbeat arm reads their `last_heartbeat_at` freshness, not the
 lease.
 
+A worker with no registered job, claim intent, locally queued or disowned
+row, and no dispatch in flight skips the lease renewals and the cancel poll
+entirely once its reconciliation window settles: its beats are the `workers`
+liveness update alone. A
+never-started, cancel-free running row still locked to such a worker is an
+orphan nobody in that process points at, so its lease is meant to lapse: the
+heartbeat's claim-loss reconcile refunds and disowns it once it is a full `lock_lease`
+old, and Sweep 1 reclaims it. If `TaskQRunningLeaseExpired` fires with no
+`terminal-write-failed`/`claim-loss-reconciled` line beside it, the row is
+not an idle worker's orphan - look for a holder that stopped beating
+([runbooks.md](runbooks.md)).
+
 ---
 
 ## 3. Concurrency: process, actor, queue, fleet
