@@ -34,7 +34,8 @@ from taskq.backend._sql_fragments import RECLAIM_CANCEL_LADDER_SQL, WORKFLOW_NOD
 # way — the nested fork's edge is the only thing that releases it).
 REDERIVE_SWEEP_SQL = """\
 WITH locked AS (
-    SELECT c.id, c.step_key, c.metadata->>'flow_id' AS flow_id, c.deps_pending
+    SELECT c.id, c.step_key, c.metadata->>'flow_id' AS flow_id, c.deps_pending,
+           c.metadata->'reserved_parents' AS reserved_parents
     FROM {schema}.jobs c
     WHERE c.status = 'pending'
       AND c.deps_pending > 0
@@ -86,6 +87,32 @@ counts AS (
     LEFT JOIN {schema}.wf_edge e ON e.child_id = l.id
     LEFT JOIN {schema}.jobs p ON p.id = e.parent_id
     GROUP BY l.id, l.flow_id
+),
+-- THE UNWRITTEN RESERVATION: creation counts a fork-spawned join before
+-- its edge exists and records the parent key in ``metadata.reserved_parents``.
+-- Reconciling or firing while a recorded key lacks its edge would dispatch
+-- before that join exists. Absent/non-array records are empty; writing the
+-- edge retires the reservation without another write.
+reservations AS (
+    SELECT l.id AS child_id,
+           EXISTS (
+               SELECT 1
+               FROM jsonb_array_elements_text(
+                        CASE
+                            WHEN jsonb_typeof(l.reserved_parents) = 'array'
+                            THEN l.reserved_parents
+                            ELSE '[]'::jsonb
+                        END
+                    ) AS reserved(step_key)
+               WHERE NOT EXISTS (
+                   SELECT 1
+                   FROM {schema}.wf_edge re
+                   JOIN {schema}.jobs rp ON rp.id = re.parent_id
+                   WHERE re.child_id = l.id
+                     AND rp.step_key = reserved.step_key
+               )
+           ) AS unwritten
+    FROM locked l
 ),
 blocked AS (
     UPDATE {schema}.jobs j
@@ -244,10 +271,15 @@ reconciled AS (
     UPDATE {schema}.jobs j
     SET deps_pending = c.unterminal::smallint
     FROM counts c
+    JOIN reservations r ON r.child_id = c.child_id
     WHERE j.id = c.child_id
       AND c.missing_parents = 0
       AND c.failed_required = 0
       AND c.edge_count > 0
+      -- Never shrink past an unwritten reservation. The edge-count guard
+      -- also protects pre-record rows whose counter still carries that dep.
+      AND NOT r.unwritten
+      AND j.deps_pending <= c.edge_count
       AND NOT EXISTS (SELECT 1 FROM flow_fenced ff WHERE ff.id = j.id)
       AND j.deps_pending <> c.unterminal::smallint
     RETURNING j.id
@@ -256,12 +288,16 @@ firable AS (
     SELECT l.id, l.flow_id, l.step_key
     FROM locked l
     JOIN counts c ON c.child_id = l.id
+    JOIN reservations r ON r.child_id = l.id
     WHERE c.edge_count > 0
       AND c.missing_parents = 0
       AND c.unterminal = 0
       -- A fail_closed join with a failed parent is never firable:
       -- the blocked_required arm owns its resolution.
       AND c.failed_required = 0
+      -- Nor is a row still holding a dep the ledger has not seen.
+      AND NOT r.unwritten
+      AND l.deps_pending <= c.edge_count
       -- Nor is a flow-fenced join (the flow-fenced arm owns its resolution — the
       -- fire's flow-status leg would refuse it every pass forever).
       AND NOT EXISTS (SELECT 1 FROM flow_fenced ff WHERE ff.id = l.id)
@@ -292,7 +328,9 @@ WITH locked AS (
            -- The metadata flow link CAST HERE: the flow-status leg compares
            -- it against jobs.id (uuid) -- an uncast ->>'flow_id' (text)
            -- leaves the comparison unresolvable (uuid = text).
-           (c.metadata->>'flow_id')::uuid AS flow_id
+           (c.metadata->>'flow_id')::uuid AS flow_id,
+           c.deps_pending,
+           c.metadata->'reserved_parents' AS reserved_parents
     FROM {schema}.jobs c
     WHERE c.status = 'pending'
       -- NOT `deps_pending > 0`: the rederive statement (same tx, same
@@ -337,14 +375,42 @@ counts AS (
     LEFT JOIN {schema}.jobs p ON p.id = e.parent_id
     GROUP BY l.id
 ),
+-- THE UNWRITTEN RESERVATION: this statement re-derives the same firable set
+-- from the same ledger, so it carries the rederive's reservation guard --
+-- another join in the batch being firable must not fire a consumer whose
+-- own fork-spawned join edge does not exist yet.
+reservations AS (
+    SELECT l.id AS child_id,
+           EXISTS (
+               SELECT 1
+               FROM jsonb_array_elements_text(
+                        CASE
+                            WHEN jsonb_typeof(l.reserved_parents) = 'array'
+                            THEN l.reserved_parents
+                            ELSE '[]'::jsonb
+                        END
+                    ) AS reserved(step_key)
+               WHERE NOT EXISTS (
+                   SELECT 1
+                   FROM {schema}.wf_edge re
+                   JOIN {schema}.jobs rp ON rp.id = re.parent_id
+                   WHERE re.child_id = l.id
+                     AND rp.step_key = reserved.step_key
+               )
+           ) AS unwritten
+    FROM locked l
+),
 firable AS (
     SELECT l.id, l.flow_id, l.step_key
     FROM locked l
     JOIN counts c ON c.child_id = l.id
+    JOIN reservations r ON r.child_id = l.id
     WHERE c.edge_count > 0
       AND c.missing_parents = 0
       AND c.unterminal = 0
       AND c.failed_required = 0
+      AND NOT r.unwritten
+      AND l.deps_pending <= c.edge_count
 ),
 wins AS (
     INSERT INTO {schema}.wf_join_fire (join_job_id, flow_id, step_key, fired_by)

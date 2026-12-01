@@ -493,6 +493,10 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "WHERE id = $1",
         "keyed single child row (the static create path's dep reservation + the join-wait mark)",
     ),
+    "RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE": (
+        "WHERE id = $1",
+        "keyed single child row (the static create path's dep reservation for a fork-spawned join the fork has not written yet)",
+    ),
     "NODE_CLAIM_SQL_TEMPLATE": (
         "WHERE id = $1",
         "keyed single node row (the in-process claim's CAS)",
