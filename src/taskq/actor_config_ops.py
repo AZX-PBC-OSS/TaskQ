@@ -57,6 +57,7 @@ from typing import TYPE_CHECKING, Final
 from uuid import UUID
 
 from taskq._json import loads
+from taskq.backend._dispatch import invalidate_queue_mode_caches
 from taskq.backend._protocol import (
     ConnLike,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name rule lives with QueueName; a second copy here would drift from the reservation-namespace ban it encodes
@@ -641,6 +642,11 @@ async def move_actor_queue(
         )
         raise
 
+    if queues_row_carried:
+        # The carry commits a queue-mode write outside the queue-ops module;
+        # the cache's generation guard also rejects an older in-flight resolve.
+        invalidate_queue_mode_caches()
+
     return ActorQueueMoveResult(
         actor=actor,
         from_queue=from_queue,
@@ -1030,6 +1036,11 @@ async def deregister_actor(
             queue_name, terminal_count, queue_purged = await _finalize_deregister(
                 conn, actor, purge_queue=purge_queue, schema=schema
             )
+
+    if queue_purged:
+        # Deleting the row restores the queue's default mode; do not serve
+        # the deleted mode from a cache populated before the commit.
+        invalidate_queue_mode_caches()
 
     return DeregisterResult(
         actor=actor,

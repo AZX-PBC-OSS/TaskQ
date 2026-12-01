@@ -2535,9 +2535,16 @@ class Backend(Protocol):
         """Promote ``scheduled`` jobs whose ``scheduled_at`` has passed.
 
         The backend's own clock is the arbiter (PG evaluates
-        ``scheduled_at <= clock_timestamp()`` server-side; InMemory
+        ``scheduled_at <= statement_timestamp()`` server-side; InMemory
         compares against its injected Clock).  Returns the count of
         promoted rows.
+
+        The promotion wakes the wake subscribers serving a promoted
+        row's dispatch-routing queue (plus every unscoped subscriber);
+        both backends filter on the promoted queues identically, so a
+        worker serving an untouched queue is not woken. A re-pended row
+        routes by its actor's current assignment rather than its retained
+        original queue label.
         """
         ...
 
