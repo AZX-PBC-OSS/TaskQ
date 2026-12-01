@@ -58,7 +58,7 @@ Over-acquisition window on rollback failure:
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from time import monotonic
 from typing import TYPE_CHECKING, Final, TypeVar
 
@@ -126,6 +126,8 @@ __all__ = [
 ]
 
 _P = TypeVar("_P")
+_PendingValue = TypeVar("_PendingValue")
+"""Pending value: reservation names store None; rate limits store row stamps."""
 
 _KEYED_IDLE_THRESHOLD = timedelta(hours=1)
 """Idle duration before a keyed entry is eligible for eviction.
@@ -398,10 +400,15 @@ class RateLimitRegistry:
         # rate-limit twin of _pending_reservation_reclaims: same
         # insertion-ordered per-schema sets, same cap-vetoed recording,
         # same drain (which deletes the front slice per schema; a bucket
-        # row has no holder, so nothing survives the DELETE and no
-        # survivor rotation is needed). evict_idle_keyed_rate_limits()
-        # records; drain_pending_reservation_reclaims() deletes.
-        self._pending_rate_limit_reclaims: dict[str, dict[str, None]] = {}
+        # row has no holder, so no survivor rotation is needed even when
+        # the ownership, freshness, or quota proofs keep a row).
+        # evict_idle_keyed_rate_limits() records;
+        # drain_pending_reservation_reclaims() deletes.
+        #
+        # The value is this process's last server-side row stamp, or None if
+        # it never wrote the row. Since peers derive the same concrete name,
+        # the drain deletes state only while that stamp has not advanced.
+        self._pending_rate_limit_reclaims: dict[str, dict[str, datetime | None]] = {}
         # Monotonic time of the last acquire-path heal attempt per keyed
         # reservation name, gates the existence probe in the
         # ReservationUnavailable heal to one attempt per
@@ -2039,7 +2046,11 @@ class RateLimitRegistry:
         def _admit(name: str, prim: ConcurrencyReservation) -> bool:
             nonlocal vetoed
             if self._record_pending_reclaim(
-                self._pending_reservation_reclaims, prim.schema, name, cap=cap
+                self._pending_reservation_reclaims,
+                prim.schema,
+                name,
+                cap=cap,
+                recorded_at=None,
             ):
                 return True
             vetoed += 1
@@ -2079,11 +2090,12 @@ class RateLimitRegistry:
 
     def _record_pending_reclaim(
         self,
-        pending: dict[str, dict[str, None]],
+        pending: dict[str, dict[str, _PendingValue]],
         schema: str,
         name: str,
         *,
         cap: int,
+        recorded_at: _PendingValue,
     ) -> bool:
         """Record one evicted keyed bucket for row reclamation, under the cap.
 
@@ -2097,10 +2109,15 @@ class RateLimitRegistry:
         position (it has not been served a drain pass yet). At the cap,
         returns False: the eviction is vetoed and the entry stays
         registered (see the eviction methods).
+
+        *recorded_at* is the entry's own value: the reservation side
+        records ``None`` (a name is all it needs), the rate-limit side
+        records the freshness stamp the drain's DELETE proves against (see
+        ``_pending_rate_limit_reclaims``).
         """
         if sum(len(names) for names in pending.values()) >= cap:
             return False
-        pending.setdefault(schema, {})[name] = None
+        pending.setdefault(schema, {})[name] = recorded_at
         return True
 
     def evict_idle_keyed_rate_limits(
@@ -2131,7 +2148,9 @@ class RateLimitRegistry:
         the published row on the same sweep cadence, the exact shape of
         the reservation-side reclamation (steady state without it: one
         ``rate_limit_buckets`` row per key ever seen, unbounded in the
-        caller-controlled key space). A key that is acquired again after
+        caller-controlled key space). The entry's last PG row stamp
+        (``TokenBucket.pg_last_write_at``) lets the drain preserve a row a
+        peer worker has since reactivated. A key that is acquired again after
         eviction is re-registered on next use (idempotent, see
         :meth:`_resolve_rate_limit_name`), and the drain drops its name
         from the pending set without deleting anything (a re-activated
@@ -2198,8 +2217,18 @@ class RateLimitRegistry:
                 # own capture for the concrete name and reclaims the row
                 # through its own eviction+drain.
                 return True
+            # The freshness stamp: the row stamp this bucket's last PG write
+            # returned (None when this process never wrote the row, e.g. a
+            # memory/redis-backend keyed bucket, whose published row carries
+            # no state either). The drain deletes a state-carrying row only
+            # while the row's stamp has not moved past this one.
+            stamp = prim.pg_last_write_at if isinstance(prim, TokenBucket) else None
             if self._record_pending_reclaim(
-                self._pending_rate_limit_reclaims, schema, name, cap=cap
+                self._pending_rate_limit_reclaims,
+                schema,
+                name,
+                cap=cap,
+                recorded_at=stamp,
             ):
                 return True
             vetoed += 1
@@ -2253,34 +2282,21 @@ class RateLimitRegistry:
         - A name that re-registered since eviction is dropped from its
           pending set without a statement: a re-activated key owns its
           rows again.
-        - The reservation DELETE removes only free or lease-expired rows
-         , a slot still held by a live lease survives (the
-          over-admission invariant). A HELD slot is therefore the only
-          reason a reservation name stays pending after its slice ran:
-          the existence probe names the buckets whose rows survived the
-          DELETE, and those names rotate to the BACK of the queue, the
-          lease expires, the holder's release or the lock-expiry sweep
-          frees the row, and a later drain (at most one full rotation
-          away) deletes it. A name with no rows left, fully deleted
-          this tick, or never materialized at all, leaves the pending
-          set.
-        - The rate-limit DELETE needs no HOLDER guard and no survivor
-          probe, a bucket row has no holder or lease, so nothing
-          survives the statement on that axis and every sliced name
-          leaves the pending set in one pass, the queue drains FIFO
-          with no survivors to rotate. It DOES carry a guard, and that
-          guard is critical: the consumed-quota veto
-          (``_no_consumed_quota_sql``, the same predicate the fleet
-          sweep applies) refuses to delete a row whose fixed quota is
-          partly spent, so an evicted spent bucket's row survives the
-          drain and a re-materialized key resumes its spent state
-          instead of resetting to full capacity (pinned by
-          tests/test_keyed_fixed_quota_eviction.py). A vetoed name
-          still leaves the pending set, the row stays, and the
-          fleet sweep is the backstop once the quota is no longer
-          consumed. A live bucket never reaches the statement at all:
-          only evicted keyed names are ever recorded, and the
-          re-registered check above drops a re-activated key first.
+        - The reservation DELETE reclaims each bucket WHOLE or not at all:
+          a skipped lock, non-keyed row, or live/NULL-leased hold vetoes the
+          whole set. Production growers upsert and lock every desired row, so
+          concurrent growth either changes the verdict or re-inserts a full
+          bucket after waiting. Only LIVE worker-leased survivors rotate to
+          the back; durable holds, expired leases, static vetoes, and skipped
+          locks defer to the fleet sweep. Empty or fully reclaimed names leave.
+        - Every sliced rate-limit name leaves the pending set; there is no
+          holder-based rotation. Its DELETE requires three proofs: an empty
+          state document or a keyed row whose server-side ``last_used_at``
+          has not advanced past this process's last write, plus the shared
+          no-consumed-quota predicate. This preserves static takeovers, peer
+          reactivations, and partly spent fixed quotas. NULL freshness admits
+          no state-carrying delete. Marked freshness/quota survivors defer to
+          the fleet sweep; unmarked ownership survivors are deliberately kept.
         - A schema key whose pending set empties (every name
           re-registered, or every row reclaimed) is popped after the
           pass, so a later drain with nothing pending acquires no
@@ -2385,9 +2401,16 @@ class RateLimitRegistry:
                             self._pending_rate_limit_reclaims, schema
                         )
                         continue
+                    # Use the oldest server stamp in the slice so no name gets
+                    # a later cutoff. Any missing stamp makes the cutoff NULL,
+                    # fail-closed for every state-carrying row in the slice.
+                    cutoffs = [pending[name] for name in slice_names]
+                    known = [c for c in cutoffs if c is not None]
+                    cutoff: datetime | None = None if len(known) != len(cutoffs) else min(known)
                     deleted_rows = await conn.fetch(
                         _RECLAIM_RATE_LIMIT_SLICE_DELETE_SQL_TEMPLATE.format(schema=schema),
                         slice_names,
+                        cutoff,
                     )
                     total_deleted += len(deleted_rows)
                     for name in slice_names:
@@ -2403,7 +2426,7 @@ class RateLimitRegistry:
         return total_deleted
 
     def _drop_pending_schema_if_empty(
-        self, pending: dict[str, dict[str, None]], schema: str
+        self, pending: dict[str, dict[str, _PendingValue]], schema: str
     ) -> None:
         """Pop a schema key whose pending set is empty.
 
@@ -2456,26 +2479,23 @@ class RateLimitRegistry:
         update_keyed_reclaim_pending(0)
 
 
-# The reclaim drain's rate-limit statement, beside the publish statement
-# whose rows it reclaims (the same locality as the reservation reclaim
-# templates in ratelimit/reservation.py). A rate_limit_buckets row has no
-# holder, so there is no lease guard like the reservation twin's, but
-# idleness is still not evidence the row is safe to delete. For a
-# PG-backed bucket the row is the state, so deleting one that still holds
-# consumed fixed quota lets the next acquire re-preseed at full capacity
-# and re-admit a budget the tenant already spent, the exact damage the
-# memory backend's eviction exemption prevents on the instance side.
-# Idle eviction exists to bound registry growth, not to reset quotas, so
-# it must do neither. The guard is shared with the fleet sweep
-# (_no_consumed_quota_sql) so the two cannot disagree about which rows
-# are safe. A vetoed name still leaves the pending set, every sliced
-# name does, and the fleet sweep is its backstop once the quota is no
-# longer consumed.
+# A pending name is process-local evidence; peers and static owners can reuse
+# the same concrete name. Delete only with all applicable proofs:
+# - OWNERSHIP: an unmarked row must still have the untouched empty document.
+#   State-carrying unmarked rows (static takeover or Redis fallback) are kept.
+#   An unacquired static empty row may be reclaimed; no spent state is lost.
+# - FRESHNESS: a state-carrying keyed row must not have advanced past $2, this
+#   process's own server-side write stamp. Peer writes veto; NULL proves nothing.
+# - QUOTA: the shared fleet predicate preserves partly spent fixed quotas.
+# Marked freshness/quota survivors reach the fleet sweep; unmarked survivors do
+# not and are retained fail-closed. jsonb_build_object() avoids format braces.
 _RECLAIM_RATE_LIMIT_SLICE_DELETE_SQL_TEMPLATE = f"""\
 DELETE FROM "{{schema}}".rate_limit_buckets
 WHERE bucket_name = ANY($1)
+  AND (state = jsonb_build_object()
+       OR (keyed AND last_used_at <= $2::timestamptz))
   AND {_no_consumed_quota_sql()}
-RETURNING bucket_name"""  # noqa: S608  # Why: the only interpolation is this module's own constant predicate; schema is caller-formatted from the _IDENT_RE-validated setting and bucket_name is $1-bound
+RETURNING bucket_name"""  # noqa: S608  # Why: the only interpolation is this module's own constant predicate; schema is caller-formatted from the _IDENT_RE-validated setting and the name slice and cutoff are $1/$2-bound
 
 
 async def _upsert_rate_limit_bucket_row(

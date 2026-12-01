@@ -196,16 +196,7 @@ async def test_sweep_expired_events_renders_the_constant_byte_identically(schema
 
 
 async def test_sweep_idle_keyed_rows_renders_both_arms_byte_identically(schema_name: str) -> None:
-    """The keyed-row sweep executes both table arms, each the module
-    constant, each carrying (horizon, batch_size) in that order.
-
-    Regression caught: an arm added to one table but not the other (the
-    sweep's contract is per-table parity), or a re-ordered bind pair
-    feeding the horizon into the LIMIT and the batch size into the age
-    bound — the latter deletes every keyed row older than ``batch_size
-    microseconds``, the dangerous misreading the boundary validation
-    exists to prevent.
-    """
+    """Both arms execute their module constant with (horizon, batch_size)."""
     conn = _mock_conn(tag="DELETE 1")
 
     count = await _sweeps.sweep_idle_keyed_rows(
@@ -214,7 +205,7 @@ async def test_sweep_idle_keyed_rows_renders_both_arms_byte_identically(schema_n
         horizon=timedelta(days=7),
     )
 
-    assert count == 2  # one row per arm's tag
+    assert count == 2
     executed = [call.args[0] for call in conn.execute.await_args_list]
     assert executed == [
         strip_sql_comments(

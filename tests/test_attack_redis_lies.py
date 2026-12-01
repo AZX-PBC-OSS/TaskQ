@@ -128,8 +128,10 @@ class _FakePgConn:
 
     async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
         if "tokens_after" in sql:
-            # Token-bucket fused acquire's RETURNING row.
-            return {"tokens_after": 4.0, "granted": True}
+            # Token-bucket fused acquire's RETURNING row (last_used_at is the
+            # row stamp the reclaim drain proves freshness against; not
+            # modelled by this double, so None).
+            return {"tokens_after": 4.0, "granted": True, "last_used_at": None}
         if "inserted" in sql:
             # Sliding-window log fused acquire's SELECT row.
             return {

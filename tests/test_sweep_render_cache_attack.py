@@ -384,15 +384,8 @@ def test_call_sites_pass_module_constants_not_composed_templates() -> None:
         and isinstance(node.func, ast.Name)
         and node.func.id == "_render_sweep_sql"
     ]
-    # 10 direct call sites: the collapse of the two single-statement
-    # sweeps into _run_single_statement_sweep folded their two calls
-    # into the helper's one (fed by its ``sql_template`` parameter,
-    # pinned to module constants by the scan below).
-    assert len(calls) == 10, (
-        f"expected the 10 direct call sites (INSERT_EVENTS_DETAIL_BATCH_SQL "
-        f"renders at two sweeps; the two single-statement sweeps render via "
-        f"_run_single_statement_sweep), found {len(calls)}"
-    )
+    # 10 direct call sites, including the shared single-statement helper.
+    assert len(calls) == 10, f"expected 10 direct call sites, found {len(calls)}"
     for call in calls:
         arg = call.args[0]
         if isinstance(arg, ast.Name) and arg.id == "sql_template":

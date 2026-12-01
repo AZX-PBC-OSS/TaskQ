@@ -2398,98 +2398,26 @@ _SWEEP_IDLE_KEYED_BUCKETS_SQL = _SWEEP_IDLE_KEYED_BUCKETS_BODY.replace(
 
 
 _SWEEP_IDLE_KEYED_SLOTS_SQL = """\
--- Bounded batch + MATERIALIZED: same rationale as _SWEEP_1_SQL's
--- comment block. The window CTE's LIMIT $2 caps one call at $2 BUCKETS
--- (each bucket's full slot-row set deletes together, see the reclaimable
--- CTE), so one tick's write set is bounded by the batch x the
--- configured per-bucket slot count, a constant against any dead-worker
--- backlog. ORDER BY min(last_used_at) drains oldest-bucket-first,
--- deterministic (bucket_name tiebreak).
+-- MATERIALIZED pins the bounded oldest-first bucket window before the write.
+-- Pre-LIMIT anti-joins keep fresh, live-held, and mixed-static buckets from
+-- permanently starving orphans; the outer age predicate retains the keyed
+-- last_used_at index scan instead of aggregating the whole table.
 --
--- The freshness veto is an anti-join INSIDE the window, not only a
--- verdict after it, because a bucket configured for more concurrency
--- than it ever uses keeps permanently idle high-index slot rows. Such a
--- bucket sorts to the front on its per-row minimum however live it
--- actually is, consumes one of the LIMIT's slots, and is then correctly
--- spared by the whole-bucket verdict below. With enough of them a
--- genuine dead-worker orphan never enters the window at all and the tick
--- nets zero deletions, tick after tick, their minimum never advances,
--- because the rows supplying it are never touched, so unreclaimed rows
--- accumulate without bound. Excluding a bucket with any fresh row up
--- front makes the window's membership agree with the verdict: a bucket
--- that cannot be reclaimed does not occupy a slot in the batch. The
--- anti-join keeps the outer scan's index range bound intact (the
--- horizon is still a per-row predicate on the keyed partial index), so
--- the probe costs one bucket_name-keyed lookup per candidate rather
--- than a scan of the table.
+-- Lock every candidate row in canonical order with blocking FOR UPDATE, then
+-- reclaim WHOLE only when every latest row is stale, keyed, and free or
+-- explicitly expired. Blocking locks let EPQ re-check concurrent writers;
+-- canonical order avoids 40P01 against acquire/sync writers.
 --
--- Three CTEs, one whole-bucket contract: lock, decide, delete.
--- `stale` names candidate buckets off the keyed partial index (keyed
--- rows past the horizon, with no fresh sibling). `locked` then
--- takes FOR UPDATE over
--- EVERY row of each candidate bucket, a locking read that re-fetches
--- each row at its LATEST committed version under READ COMMITTED
--- isolation, blocking concurrent writers and ensuring the decision sees
--- the post-write state before deleting. `reclaimable` re-verifies the
--- whole-bucket vetoes over `locked`'s output, the latest versions, not
--- the statement snapshot, and the DELETE removes exactly the rows both
--- later CTEs approved, by ctid.
--- A bucket must be reclaimed WHOLE or not at all: a partial delete
--- would silently shrink the bucket's configured capacity, and the
--- acquire-path heal only fires at ZERO rows (a partially-deleted bucket
--- denies with a smaller slot count forever, no code path ever names it
--- again). Three whole-bucket vetoes, all evaluated over the full row
--- set:
---   max(last_used_at) past the horizon, a fresh sibling (a recent
---     acquire or release touched ONE slot row; the bucket is
---     mid-workflow);
---   bool_and(keyed), a keyed=false sibling means a static declaration
---     (or a former keyed life re-ensured by a static bootstrap) owns
---     part of the name's rows; fail safe, never sweep;
---   bool_and(job_id IS NULL OR lease_expires_at < now), a live-held
---     slot vetoes the whole bucket, holder row and free siblings
---     alike, for as long as its lease stands (the lease-heartbeat
---     rule: expiry is the abandonment signal, the protection an
---     old-generation acquire's unstamped row relies on under
---     rolling-deploy skew, where the lease and not the stamp is the
---     only liveness signal).
+-- The explicit non-NULL expiry makes bool_and total: SQL NULL must not let a
+-- durable NULL-leased hold disappear from the aggregate. The DELETE joins on
+-- the primary key, not ctid, so a concurrent release cannot strand moved rows.
 --
--- Why the lock round trip instead of a plain guarded DELETE: EvalPlanQual
--- re-checks a DELETE's per-row guard against only the row it re-locks.
--- A write that lands between the window and the DELETE (an acquire
--- stamping the row it takes, a release stamping the row it frees)
--- refreshes ONE row of the bucket; the per-row guard on that row
--- spares it while its untouched stale free siblings still pass, and the
--- bucket leaves the statement partially deleted, a live bucket
--- permanently running at reduced capacity, since a bucket in continuous
--- use never re-enters eligibility and the heal never fires above zero
--- rows. Deciding over the locked latest versions makes the verdict
--- whole-bucket before any row is removed, and deleting by the locked
--- rows' ctids makes the write set exactly the rows the verdict approved
--- (rows a concurrent writer moved are keyed to the moved-to ctid the
--- statement snapshot cannot see, so they fail the join and stay, their
--- bucket was vetoed anyway, because every writer on these rows either
--- stamps last_used_at fresh or holds a live lease).
+-- Production growers upsert and lock every desired row (sync/ensure_slots),
+-- serialising growth with this statement: grower-first updates the marks and
+-- stamps reclaim reads; reclaim-first makes the grower re-insert the full set.
 WITH stale AS MATERIALIZED (
-    -- The window must admit only buckets that can actually pass the
-    -- whole-bucket verdict below. A per-row minimum alone admits a live
-    -- bucket whose idle high-index slots are old while its working rows
-    -- are fresh; every such bucket is correctly vetoed, but it occupies a
-    -- window slot and its minimum never advances, so the same live
-    -- buckets refill the window tick after tick and a genuine dead-worker
-    -- orphan behind them is never reached, the sweep deletes nothing
-    -- while an orphan older than the horizon exists. The anti-join drops
-    -- those buckets before the LIMIT, so a bounded batch always carries
-    -- real candidates and the liveness vetoes below stay a concurrency
-    -- re-check rather than the primary filter.
-    --
-    -- Why an anti-join and not HAVING max(last_used_at): a HAVING over the
-    -- grouped set has to aggregate EVERY keyed row before it can filter,
-    -- so the window's cost becomes the fleet's whole live key cardinality
-    -- on every tick. The ordered min() scan still seeks
-    -- reservation_slots_keyed_last_used_idx and stops at the age
-    -- boundary, and the NOT EXISTS probe is an index lookup per candidate
-    -- group, bounded by the window, not by the table.
+    -- Keep permanent vetoes out of LIMIT. Anti-joins use PK lookups per
+    -- candidate; HAVING would aggregate every keyed row before filtering.
     SELECT bucket_name
     FROM "{schema}".reservation_slots s
     WHERE keyed
@@ -2500,15 +2428,33 @@ WITH stale AS MATERIALIZED (
         WHERE f.bucket_name = s.bucket_name
           AND f.last_used_at >= statement_timestamp() - $1::interval
       )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM "{schema}".reservation_slots h
+        WHERE h.bucket_name = s.bucket_name
+          AND h.job_id IS NOT NULL
+          AND (h.lease_expires_at IS NULL OR h.lease_expires_at >= statement_timestamp())
+      )
+      -- A static sibling vetoes the bucket below on every evaluation. Keep
+      -- that permanent veto out of the bounded window for the same reason as
+      -- fresh siblings and live holds: otherwise mixed keyed/static names
+      -- can fill every batch while genuinely reclaimable orphans wait.
+      AND NOT EXISTS (
+        SELECT 1
+        FROM "{schema}".reservation_slots st
+        WHERE st.bucket_name = s.bucket_name
+          AND NOT st.keyed
+      )
     GROUP BY bucket_name
     ORDER BY min(last_used_at), bucket_name
     LIMIT $2
 ),
 locked AS MATERIALIZED (
-    SELECT s.ctid, s.bucket_name, s.job_id, s.lease_expires_at, s.keyed, s.last_used_at
+    SELECT s.bucket_name, s.slot_index, s.job_id, s.lease_expires_at, s.keyed, s.last_used_at
     FROM "{schema}".reservation_slots s
     JOIN stale k ON s.bucket_name = k.bucket_name
-    FOR UPDATE
+    ORDER BY s.bucket_name, s.slot_index
+    FOR UPDATE OF s
 ),
 reclaimable AS MATERIALIZED (
     SELECT l.bucket_name
@@ -2516,11 +2462,15 @@ reclaimable AS MATERIALIZED (
     GROUP BY l.bucket_name
     HAVING max(l.last_used_at) < statement_timestamp() - $1::interval
        AND bool_and(l.keyed)
-       AND bool_and(l.job_id IS NULL OR l.lease_expires_at < statement_timestamp())
+       AND bool_and(
+             l.job_id IS NULL
+             OR (l.lease_expires_at IS NOT NULL AND l.lease_expires_at < statement_timestamp())
+           )
 )
 DELETE FROM "{schema}".reservation_slots r
 USING reclaimable c, locked l
-WHERE r.ctid = l.ctid
+WHERE r.bucket_name = l.bucket_name
+  AND r.slot_index = l.slot_index
   AND l.bucket_name = c.bucket_name
 RETURNING r.bucket_name"""
 
@@ -2535,12 +2485,11 @@ async def sweep_idle_keyed_rows(
     """Delete fleet-reclaimable keyed rows unused past *horizon*, one
      bounded, committed batch per table per call.
 
-     Two statements, each its own committed transaction on *conn* (asyncpg
-     auto-commits per statement): the ``rate_limit_buckets`` arm deletes at
-     most *batch_size* keyed rows (one row per bucket), the
-     ``reservation_slots`` arm deletes at most *batch_size* keyed BUCKETS
-     whole (see ``_SWEEP_IDLE_KEYED_SLOTS_SQL``'s whole-bucket contract).
-     Repeated calls drain the eligible backlog a committed batch at a time
+     Two independently committed statements: the ``rate_limit_buckets`` arm
+     removes at most *batch_size* keyed rows, and the ``reservation_slots``
+     arm removes at most *batch_size* keyed BUCKETS whole (see
+     ``_SWEEP_IDLE_KEYED_SLOTS_SQL``). Repeated calls drain the eligible
+     backlog a committed batch at a time
     , the maintenance leader drives one call per tick, the
      slow-and-constant discipline the event-retention block settled (a
      stopped drain is a pause, not a rollback).

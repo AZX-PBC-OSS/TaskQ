@@ -110,11 +110,16 @@ class _SlotTable:
         now: datetime,
         lock_lease: timedelta,
     ) -> int:
+        """Renew the leases of *job_id*'s worker-leased slots.
+
+        Non-worker holds carry no lease. Stamping one would let a durable
+        hold expire into takeover when nobody renews it.
+        """
         with self._lock:
             count = 0
             for bucket in self._buckets.values():
                 for i, slot in bucket.items():
-                    if slot.job_id == job_id:
+                    if slot.job_id == job_id and slot.worker_id is not None:
                         bucket[i] = _SlotState(
                             job_id=slot.job_id,
                             worker_id=slot.worker_id,

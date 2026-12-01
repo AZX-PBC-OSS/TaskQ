@@ -302,8 +302,8 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     ),
     "_RECLAIM_SLICE_DELETE_SQL_TEMPLATE": (
         "bucket_name = ANY($1)",
-        "a bounded slice of evicted keyed buckets' idle rows; count "
-        "bounded by slice size x configured slots",
+        "a bounded slice of evicted keyed buckets, each reclaimed whole or "
+        "not at all; count bounded by slice size x configured slots",
     ),
     "_RECLAIM_RATE_LIMIT_SLICE_DELETE_SQL_TEMPLATE": (
         "bucket_name = ANY($1)",

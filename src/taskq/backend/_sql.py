@@ -483,12 +483,18 @@ FROM due
 WHERE locked_by_worker = $1 AND status = 'running'
   AND NOT (jobs.id = ANY($3::uuid[]))
   AND jobs.id = due.id"""
+# Only worker-leased rows are renewed: a non-worker-leased hold (job_id set,
+# held_by_worker_id and lease_expires_at alike NULL) carries no lease by
+# design, and stamping one onto it would hand expiry - the abandonment signal
+# the acquire path and every sweeper read - a live hold nobody renews again,
+# exposing it to takeover the moment the stamp lapses.
 UPDATE_RESERVATION_LEASES_SQL_TEMPLATE = (
     'UPDATE "{schema}".reservation_slots '
     "SET lease_expires_at = clock_timestamp() + $2 "
     "WHERE job_id IN ("
     "SELECT id FROM \"{schema}\".jobs WHERE locked_by_worker = $1 AND status = 'running'"
     ")"
+    " AND held_by_worker_id IS NOT NULL"
     " AND NOT (job_id = ANY($3::uuid[]))"
 )
 
