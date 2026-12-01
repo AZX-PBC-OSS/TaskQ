@@ -1631,10 +1631,11 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                 time.monotonic() - last_run < period.total_seconds()
                             ):
                                 continue
-                    if not await run_sweep(spec):
+                    if await run_sweep(spec):
+                        if spec.cadence_gated:
+                            cadence_last_run[spec.name] = time.monotonic()
+                    else:
                         iteration_clean = False
-                    if spec.cadence_gated:
-                        cadence_last_run[spec.name] = time.monotonic()
                 # A fully successful work iteration resets the streak; any
                 # tolerated failure leaves it unclean.
                 if iteration_clean:

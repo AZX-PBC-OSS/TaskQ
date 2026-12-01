@@ -924,7 +924,10 @@ def maintenance_health(settings: WorkerSettings) -> MaintenanceHealth:
         # Three whole intervals without a success is a stalled sweep, not a
         # slow one: one missed interval is jitter, two is suspicion, three
         # means no completion has landed for the sweep's own cadence at all.
-        if staleness > 3 * cadences.get(sweep_name, settings.sweep_interval):
+        # Clamp to sweep_interval because the sweep loop wakes at most once
+        # per sweep_interval even when an operator configures a shorter period.
+        interval = max(cadences.get(sweep_name, settings.sweep_interval), settings.sweep_interval)
+        if staleness > 3 * interval:
             degraded = True
             reasons.append(f"sweep={sweep_name} stalled {int(staleness)}s")
 

@@ -124,7 +124,12 @@ _BYSTANDER_FLOW = "assembled_hot_path_bystander_flow"
 _EMIT_FLOW = "assembled_hot_path_emit_flow"
 _STUCK_FLOW = "assembled_hot_path_stuck_flow"
 
-_PAGES: tuple[tuple[int, ...], ...] = ((0, 1, 2), (3, 4, 5))
+# More records than _WORKER_POOL_SIZE so connection reuse across emit
+# preflight sites is guaranteed by pigeonhole rather than timing.
+_PAGES: tuple[tuple[int, ...], ...] = (
+    (0, 1, 2, 3, 4, 5, 6, 7),
+    (8, 9, 10, 11, 12, 13, 14, 15),
+)
 
 
 # ── the apps' bodies (module level: the compile's hint resolution reads
@@ -189,8 +194,8 @@ async def _fan_item(ctx: StepContext, item: FanItem) -> int:
     return item.index
 
 
-async def _cached_lookup(ctx: StepContext) -> str:
-    return "cached-verdict"
+async def _cached_lookup(ctx: StepContext, results: list[int]) -> str:
+    return f"cached-verdict:{len(results)}"
 
 
 async def _stuck_step(ctx: StepContext) -> str:
@@ -274,7 +279,7 @@ def _build_app() -> WorkflowApp:
     def assembled_hot_path_fan_flow() -> Promise[object]:
         source = step(_fan_source, FanParams(count=_FAN_COUNT), key="fan_source")
         items = map_source(source, _fan_item)
-        lookup = step(_cached_lookup, key="lookup", cache=True)
+        lookup = step(_cached_lookup, items, key="lookup", cache=True)
         return build(step(_assemble, lookup, items, key="assemble"))
 
     @app.workflow(_CHILD_FLOW)
@@ -693,7 +698,7 @@ async def test_the_assembled_hot_path_serves_concurrent_cached_childflow_and_emi
     report = AssembledReport.model_validate(await fleet_runner.result(run_one.flow_id))
     assert report.fan == list(range(_FAN_COUNT))
     assert report.child_findings == ["found:assembled"]
-    assert report.lookup == "cached-verdict"
+    assert report.lookup == f"cached-verdict:{_FAN_COUNT}"
     assert sorted(_FAN_RESULTS) == list(range(_FAN_COUNT))
 
     rows = await _flow_rows(pool, schema, run_one.flow_id)

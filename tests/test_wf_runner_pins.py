@@ -64,12 +64,12 @@ async def _echo(value: dict[str, object]) -> dict[str, object]:
 
 
 async def _first_timer_pause(ctx: StepContext) -> str:
-    await ctx.wait_until(0.05)
+    await ctx.wait_until(0.25)
     return "first awake"
 
 
 async def _second_timer_pause(ctx: StepContext, previous: str) -> str:
-    await ctx.wait_until(0.05)
+    await ctx.wait_until(0.25)
     return f"{previous}; second awake"
 
 

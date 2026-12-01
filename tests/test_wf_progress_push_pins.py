@@ -548,11 +548,10 @@ async def test_a_foreign_flows_notify_leaves_the_wait_quiet(
     foreign_flow = await seed_flow(wf_conn, wf_schema)
     listener = ProgressListener(wf_pool, wf_schema, flow_id=own_flow)
     async with listener:
-        await asyncio.sleep(0.3)  # the listener's own connect + backfill settles
         # The backfill's reconcile event knocks the same event (every emit
         # does); consume that knock first, or the assertion below reads the
         # stale flag and proves nothing about the foreign notify.
-        assert await listener.wait(0.6) is True, (
+        assert await listener.wait(5.0) is True, (
             "the backfill's own knock must be pending once the listener has settled"
         )
         await _raw_knock(

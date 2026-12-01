@@ -233,8 +233,10 @@ def _remember_verdict(compiled: CompiledWorkflow, verdict: _ValidatedGraph) -> N
     """Record *verdict* against *compiled*, released with the graph."""
     key = id(compiled)
 
-    def forget(_reference: weakref.ref[CompiledWorkflow]) -> None:
-        _verdicts.pop(key, None)
+    def forget(reference: weakref.ref[CompiledWorkflow]) -> None:
+        current = _verdicts.get(key)
+        if current is not None and current[0] is reference:
+            _verdicts.pop(key, None)
 
     _verdicts[key] = (weakref.ref(compiled, forget), verdict)
 
@@ -273,25 +275,53 @@ def _graph_shape(compiled: CompiledWorkflow) -> tuple[object, ...]:
     return (*workflow_fields, nodes)
 
 
-def _freeze(value: object) -> object:
+class _UncomparableCycle:
+    """Sentinel returned when freezing cyclic plain data so validation always re-runs."""
+
+    def __eq__(self, _other: object) -> bool:
+        return False
+
+    def __hash__(self) -> int:
+        return id(self)
+
+
+_CYCLE_SENTINEL = _UncomparableCycle()
+
+
+def _freeze(value: object, seen: set[int] | None = None) -> object:
     """Flatten the containers and value objects a declaration may carry,
     recursively. Leaves (bodies and scalar data values) compare as they are."""
-    if isinstance(value, dict):
-        mapping = cast("dict[object, object]", value)
-        return tuple((key, _freeze(item)) for key, item in mapping.items())
-    if isinstance(value, (list, tuple)):
-        sequence = cast("list[object] | tuple[object, ...]", value)
-        return tuple(_freeze(item) for item in sequence)
-    if isinstance(value, (set, frozenset)):
-        members = cast("set[object] | frozenset[object]", value)
-        return frozenset(_freeze(item) for item in members)
-    if isinstance(value, BaseModel):
-        return (_IdentityValue(_identity_token(type(value))), _freeze(value.__dict__))
-    if is_dataclass(value) and not isinstance(value, type):
-        return (
-            _IdentityValue(_identity_token(type(value))),
-            tuple(_freeze(getattr(value, field.name)) for field in fields(value)),
-        )
+    obj_id = id(value)
+    if isinstance(value, (dict, list, tuple, set, frozenset, BaseModel)) or (
+        is_dataclass(value) and not isinstance(value, type)
+    ):
+        active: set[int] = set() if seen is None else seen
+        if obj_id in active:
+            return _CYCLE_SENTINEL
+        active.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                mapping = cast("dict[object, object]", value)
+                return tuple(
+                    (_freeze(key, active), _freeze(item, active)) for key, item in mapping.items()
+                )
+            if isinstance(value, (list, tuple)):
+                sequence = cast("list[object] | tuple[object, ...]", value)
+                return tuple(_freeze(item, active) for item in sequence)
+            if isinstance(value, (set, frozenset)):
+                members = cast("set[object] | frozenset[object]", value)
+                return frozenset(_freeze(item, active) for item in members)
+            if isinstance(value, BaseModel):
+                return (
+                    _IdentityValue(_identity_token(type(value))),
+                    _freeze(value.__dict__, active),
+                )
+            return (
+                _IdentityValue(_identity_token(type(value))),
+                tuple(_freeze(getattr(value, field.name), active) for field in fields(value)),
+            )
+        finally:
+            active.discard(obj_id)
     if callable(value):
         return _IdentityValue(_identity_token(value))
     return value
