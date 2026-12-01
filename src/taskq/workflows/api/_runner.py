@@ -48,7 +48,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Self, cast
 
@@ -119,6 +119,7 @@ from taskq.workflows.api._graph import (
     reservation_names,
     route_child_key,
 )
+from taskq.workflows.api._reflect import CallableMemo
 from taskq.workflows.api._runner_chain import ChainOps
 from taskq.workflows.api._runner_codec import (
     WF_NODE_KIND_KEY,
@@ -335,6 +336,50 @@ def _committed_success_label(final: FinalizeResult, *, success_label: str = "suc
     if final.applied and final.outcome == "cancelled":
         return "cancelled"
     return success_label
+
+
+@dataclass(frozen=True, slots=True)
+class _BodyCodeVersion:
+    """One body's code-version answer: the canonical hash, or why the hash
+    could not be read. The reason is kept with the verdict so every claim
+    logs the loss while the reflection behind it runs once per body."""
+
+    version: str | None
+    unstamped: str | None
+
+
+_code_versions: CallableMemo[_BodyCodeVersion] = CallableMemo()
+
+
+def _read_code_version(target: object) -> _BodyCodeVersion:
+    """The hash computation behind ``FlowRunner._body_code_version`` — the
+    body's own verified source (:func:`taskq.workflows.api._hints.own_source`,
+    the unwrap + slice-identity guard the validator shares) through the
+    §22.1 canon. A fence's ``exec``'d body re-slices to prose, so an
+    unreadable source is the skip, never a prose stamp nobody can
+    reproduce."""
+    from taskq.workflows._version import compute_code_version
+    from taskq.workflows.api._hints import own_source
+
+    source = own_source(target)
+    if source is None:
+        return _BodyCodeVersion(
+            version=None,
+            unstamped="the body's own source is not verifiable (unreadable, or not its own slice)",
+        )
+    try:
+        return _BodyCodeVersion(
+            version=compute_code_version(
+                getattr(target, "__module__", "") or "",
+                getattr(target, "__qualname__", getattr(target, "__name__", "")) or "",
+                source,
+            ),
+            unstamped=None,
+        )
+    except (
+        Exception
+    ) as exc:  # Why: the record's asymmetry — a hash loss is logged, never a node failure.
+        return _BodyCodeVersion(version=None, unstamped=str(exc)[:200])
 
 
 class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
@@ -2486,9 +2531,15 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         the body (a builtin, a partial, an unreadable source): the
         record's loss is logged, and an UNADDRESSABLE body caches
         NOTHING (the cache seam decides — a key that cannot be
-        reproduced is the stale-truth hazard itself)."""
-        from taskq.workflows._version import compute_code_version
-        from taskq.workflows.api._hints import inner_fn, own_source
+        reproduced is the stale-truth hazard itself).
+
+        Memoized per FUNCTION OBJECT: a ``cache=True`` step asks for the
+        same hash twice in one claim (the stamp and the address), and
+        every later claim of the body asks again — the source read, the
+        slice guard and the hash are the function's own facts. The loss
+        is still logged per call: the reason rides the memo, the warning
+        rides the claim."""
+        from taskq.workflows.api._hints import inner_fn
 
         target = (
             body
@@ -2498,33 +2549,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         if target is None:
             return None  # the join/gather kinds: the identity packer is the engine's own code
         target = inner_fn(target)
-        # own_source — the unwrap + the slice-identity guard. the fence's
-        # exec'd bodies re-slice to prose — a prose stamp is a hash nobody can
-        # reproduce, the same unreadable-source skip the validator's walk
-        # keeps.
-        source = own_source(target)
-        if source is None:
+        record = _code_versions.get(target, lambda: _read_code_version(target))
+        if record.unstamped is not None:
             logger.warning(
                 "node.code-version-unstamped",
                 node=node_key,
-                error="the body's own source is not verifiable (unreadable, or not its own slice)",
+                error=record.unstamped,
             )
-            return None
-        try:
-            return compute_code_version(
-                getattr(target, "__module__", "") or "",
-                getattr(target, "__qualname__", getattr(target, "__name__", "")) or "",
-                source,
-            )
-        except (
-            Exception
-        ) as exc:  # Why: the record's asymmetry — a hash loss is logged, never a node failure.
-            logger.warning(
-                "node.code-version-unstamped",
-                node=node_key,
-                error=str(exc)[:200],
-            )
-            return None
+        return record.version
 
     def _redact_hook(self) -> Callable[[str], str] | None:
         """The workflow's own redact hook from the REGISTERED DEFINITION

@@ -109,6 +109,25 @@ async def _always_fails(ctx: StepContext, d: Doc) -> Report:
 _FLOW = "step_cache_flow"
 _V2_FLOW = "step_cache_v2_flow"
 _FAIL_FLOW = "step_cache_fail_flow"
+_HASHED_FLOW = "step_cache_hashed_flow"
+
+
+async def _hashed_once(ctx: StepContext, d: Doc) -> Report:
+    # Its own body object (the memo is per identity): the code-version pin
+    # below needs a body no earlier test has hashed.
+    CALLS["hashed_once"] = CALLS.get("hashed_once", 0) + 1
+    return Report(ref=d.doc_id)
+
+
+def _hashed_app() -> tuple[WorkflowApp, Any]:
+    app = WorkflowApp()
+
+    @app.workflow(_HASHED_FLOW)
+    def hashed_flow() -> Promise[object]:
+        o = step(_hashed_once, Doc(doc_id="h1"), key="ocr", cache=True)
+        return build(step(_consume, o, key="consume"))
+
+    return app, app.get(_HASHED_FLOW)
 
 
 def _cache_app() -> tuple[WorkflowApp, Any]:
@@ -215,6 +234,54 @@ async def test_hit_the_body_runs_once_across_runs(
 
     # The consumer ran in both runs (it is uncached) and decoded the hit.
     assert CALLS["consume"] == 2
+
+
+@pytest.mark.integration
+async def test_the_body_is_hashed_once_across_claims_and_runs(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``cache=True`` step reads its body's code version twice in one
+    claim (the per-attempt stamp and the cache address) and again on every
+    later claim — but the canonical hash is the FUNCTION's own fact and
+    runs once. The stamps agree across the two runs, and the second run is
+    the same address (a hit): caching the hash changed no address."""
+    from taskq.workflows import _version
+
+    hashed: dict[str, int] = {}
+    original = _version.compute_code_version
+
+    def counting(
+        module: str, qualname: str, source: str | None = None, *, pinned: str | None = None
+    ) -> str:
+        hashed[qualname] = hashed.get(qualname, 0) + 1
+        return original(module, qualname, source, pinned=pinned)
+
+    monkeypatch.setattr(_version, "compute_code_version", counting)
+
+    _app, compiled = _hashed_app()
+    run_a = await _run_flow(compiled, wf_pool, wf_schema, run_key="hashed:a")
+    run_b = await _run_flow(compiled, wf_pool, wf_schema, run_key="hashed:b")
+
+    assert CALLS["hashed_once"] == 1, "the second run re-executed the cached body"
+    assert hashed.get("_hashed_once") == 1, (
+        f"the body was hashed {hashed.get('_hashed_once')} times across two runs and "
+        "four claim-path reads — the code-version memo is not holding"
+    )
+    stamped = [
+        await wf_conn.fetchval(
+            f'SELECT code_version FROM "{wf_schema}".jobs '
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'ocr'",
+            run_id,
+        )
+        for run_id in (run_a, run_b)
+    ]
+    assert stamped[0] is not None and stamped[0] == stamped[1], (
+        f"the two runs stamped different code versions ({stamped!r}) — the cached "
+        "hash is not deterministic across claims"
+    )
 
 
 # ── the success-only pin ────────────────────────────────────────────────

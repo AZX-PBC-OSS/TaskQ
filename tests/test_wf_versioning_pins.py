@@ -21,6 +21,9 @@ from __future__ import annotations
 from typing import Any
 
 import asyncpg
+import pytest
+import structlog
+import structlog.testing
 from pydantic import BaseModel
 
 from taskq.workflows import (
@@ -199,3 +202,68 @@ async def test_redeploy_mid_wait_the_wake_reenters_the_new_body(
     node = compiled.nodes["solo"]
     expected = runner._body_code_version("solo", node, wait_then_v2)  # pyright: ignore[reportPrivateUsage]  # Why: the stamp's canonical computation — the row's record names the body that ran.
     assert stamp == expected, "the stamp does not record the NEW code on the wake's row"
+
+
+async def test_an_unreadable_body_records_null_and_warns_without_re_reading(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The unreadable-source face: a body whose own source cannot be
+    verified (an ``exec``'d fence) records a NULL ``code_version`` and
+    reports ``node.code-version-unstamped`` on the claim — while the failed
+    source read itself runs ONCE for the body, not once per claim."""
+    from taskq.workflows.api import _hints
+
+    namespace: dict[str, object] = {"StepContext": StepContext, "Doc": Doc}
+    exec(  # noqa: S102  # Why: the exec'd body IS the pin's subject — a body whose source the reader cannot verify.
+        """
+async def ghost_unreadable(ctx: StepContext, params: Doc) -> str:
+    return "ghost:" + params.doc_id
+""",
+        namespace,
+    )
+    ghost = namespace["ghost_unreadable"]
+
+    reads: list[object] = []
+    original_getsource = _hints.inspect.getsource
+
+    def counting_getsource(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(obj, "__name__", "") == "ghost_unreadable":
+            reads.append(obj)
+        return original_getsource(obj, *args, **kwargs)
+
+    monkeypatch.setattr(_hints.inspect, "getsource", counting_getsource)
+
+    app = WorkflowApp()
+
+    @app.workflow("unreadable_stamp_flow")
+    def unreadable_stamp_flow() -> Promise[object]:
+        return build(step(ghost, Doc(doc_id="d1"), key="ghost"))  # type: ignore[arg-type]  # Why: the exec'd body is object-shaped to the checker; the wiring rule reads its annotations at runtime.
+
+    runner = FlowRunner(app.get("unreadable_stamp_flow"), wf_pool, wf_schema)
+    first = (await runner.create_flow(run_key="unstamped:a")).flow_id
+    assert await runner.drive(first) == "terminal"
+
+    second = (await runner.create_flow(run_key="unstamped:b")).flow_id
+    with structlog.testing.capture_logs() as captured:
+        assert await runner.drive(second) == "terminal"
+
+    warnings = [event for event in captured if event["event"] == "node.code-version-unstamped"]
+    assert [event["node"] for event in warnings] == ["ghost"], (
+        "the unreadable body's stamp loss was not reported on the claim"
+    )
+    stamps = [
+        await wf_conn.fetchval(
+            f'SELECT code_version FROM "{wf_schema}".jobs '  # noqa: S608
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'ghost'",
+            flow_id,
+        )
+        for flow_id in (first, second)
+    ]
+    assert stamps == [None, None], f"an unreadable body recorded a code version: {stamps}"
+    assert len(reads) == 1, (
+        f"the failed source read ran {len(reads)} times across two claims — the "
+        "unreadable-source verdict is not memoized"
+    )
