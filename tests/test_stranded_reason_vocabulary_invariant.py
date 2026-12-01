@@ -273,7 +273,7 @@ ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     # anti-rot law: a wording touch re-derives the digest and re-reviews
     # the span; a vanished span is red) ─────────────────────────────────
     (
-        "9e973b0844fcac94f98cf024cde18418cedc2d985a3d129671e817af5d92bba9",
+        "fa3cc631b97aa75f2f8e61877feb3572cef57b792d789edad50f2e287a0e39e8",
         "src/taskq/actor_config_ops.py",
         "actor-deregistration/missing-row prose about its own subject — not the gauge's reason set",
     ),

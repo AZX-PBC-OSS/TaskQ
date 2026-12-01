@@ -329,53 +329,236 @@ async def test_bulk_cancel_terminal_removes_the_reservation_key(
 async def test_batch_abort_terminal_removes_the_reservation_key(
     wf_conn: asyncpg.Connection, wf_schema: str
 ) -> None:
-    """The batch-abort family's terminal removes the key in its own
-    winning statement."""
+    """Batch abort cancels non-workflow members (stripping any emit
+    reservation key) while leaving workflow graph nodes and flow roots
+    untouched for the workflow cancel door."""
     from taskq.backend._batch_sql import abort_batch, render_batch_sql
 
     flow = JobId(new_uuid())
-    job = await _seed_reserved(wf_conn, wf_schema, flow, "source", "pending", width=4)
+    # Interleave protected workflow rows and cancellable rows across UUID order
+    # and drive batch_size=1 so keyset pagination must advance cleanly across
+    # multiple pages past excluded workflow rows.
+    exempt_a = await _seed_reserved(wf_conn, wf_schema, flow, None, "pending", width=4)
+    graph_node = await _seed_reserved(wf_conn, wf_schema, flow, "source", "pending", width=4)
+    exempt_b = await _seed_reserved(wf_conn, wf_schema, flow, None, "scheduled", width=3)
+    flow_root = await _seed_reserved(wf_conn, wf_schema, flow, "__flow__", "pending", width=2)
     batch_id = new_uuid()
     await wf_conn.execute(
         f'INSERT INTO "{wf_schema}".batches (id, queue, status, expected_size) '
-        "VALUES ($1, 'default', 'active', 1)",
+        "VALUES ($1, 'default', 'active', 4)",
         batch_id,
     )
     await wf_conn.execute(
-        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = $1',
-        job,
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = ANY($1::uuid[])',
+        [exempt_a, graph_node, exempt_b, flow_root],
         _json.dumps({"batch_id": str(batch_id)}),
     )
-    cancelled = await abort_batch(wf_conn, render_batch_sql(wf_schema), batch_id)
-    assert cancelled >= 1, cancelled
-    row = await wf_conn.fetchrow(
-        f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1', job
-    )
-    assert row is not None and row["status"] == "cancelled", row
-    assert "wf_emit_reservation" not in _meta(row["metadata"]), row
+    cancelled = await abort_batch(wf_conn, render_batch_sql(wf_schema), batch_id, batch_size=1)
+    assert cancelled == 2, cancelled
+
+    for cancelled_id in (exempt_a, exempt_b):
+        row = await wf_conn.fetchrow(
+            f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1',
+            cancelled_id,
+        )
+        assert row is not None and row["status"] == "cancelled", row
+        assert "wf_emit_reservation" not in _meta(row["metadata"]), row
+
+    for protected_id in (graph_node, flow_root):
+        untouched = await wf_conn.fetchrow(
+            f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1',
+            protected_id,
+        )
+        assert untouched is not None and untouched["status"] == "pending", (
+            f"batch abort terminalised a protected workflow row: {untouched!r}"
+        )
+        assert "wf_emit_reservation" in _meta(untouched["metadata"]), untouched
 
 
 async def test_actor_deregister_force_terminal_removes_the_reservation_key(
     wf_conn: asyncpg.Connection, wf_schema: str
 ) -> None:
-    """The force-deregistration family's terminal removes the key in its
-    own winning statement."""
+    """Force deregistration refuses while active workflow graph nodes (running
+    or pending) or flow roots exist on the actor, and cancels non-workflow or
+    post-terminal-effect rows while stripping any emit reservation key."""
     from taskq.actor_config_ops import deregister_actor
+    from taskq.exceptions import ActorHasActiveJobsError
 
     flow = JobId(new_uuid())
-    job = await _seed_reserved(wf_conn, wf_schema, flow, "source", "pending", width=4)
+    running_node = await _seed_reserved(
+        wf_conn, wf_schema, flow, "running_step", "running", width=2
+    )
+    graph_node = await _seed_reserved(wf_conn, wf_schema, flow, "source", "pending", width=4)
     await wf_conn.execute(
         f'INSERT INTO "{wf_schema}".actor_config (actor, queue) VALUES ($1, $2)',
         "wf-node",
         "wf-node-q",
     )
+
+    # A running workflow node alongside a pending workflow node must report
+    # workflow_jobs=True with the full active workflow status breakdown and
+    # direct the operator to cancel_workflow_run rather than generic cancel.
+    with pytest.raises(ActorHasActiveJobsError) as exc_info:
+        await deregister_actor(wf_conn, "wf-node", force=True, schema=wf_schema)
+    assert exc_info.value.workflow_jobs is True
+    assert exc_info.value.active_count == 2
+    assert exc_info.value.status_counts == {"running": 1, "pending": 1}
+    assert "cancel_workflow_run" in str(exc_info.value)
+
+    for node_id, expected_status in ((running_node, "running"), (graph_node, "pending")):
+        untouched = await wf_conn.fetchrow(
+            f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1',
+            node_id,
+        )
+        assert untouched is not None and untouched["status"] == expected_status, untouched
+        assert "wf_emit_reservation" in _meta(untouched["metadata"]), untouched
+    assert (
+        await wf_conn.fetchval(
+            f'SELECT 1 FROM "{wf_schema}".actor_config WHERE actor = $1', "wf-node"
+        )
+        == 1
+    )
+
+    # Also refuse when a pending __flow__ root references the actor.
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled' WHERE id = ANY($1::uuid[])",
+        [running_node, graph_node],
+    )
+    flow_root = await _seed_reserved(wf_conn, wf_schema, flow, "__flow__", "pending", width=2)
+    with pytest.raises(ActorHasActiveJobsError) as root_exc:
+        await deregister_actor(wf_conn, "wf-node", force=True, schema=wf_schema)
+    assert root_exc.value.workflow_jobs is True
+    assert (
+        await wf_conn.fetchval(
+            f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1', flow_root
+        )
+        == "pending"
+    )
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled' WHERE id = $1", flow_root
+    )
+
+    # Once only vanilla and post-terminal-effect rows remain, force deregister
+    # cancels both and strips their emit reservation keys.
+    exempt = await _seed_reserved(wf_conn, wf_schema, flow, None, "pending", width=4)
+    terminal_effect = await _seed_reserved(
+        wf_conn, wf_schema, flow, "source.__on_exhaustion", "pending", width=2
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET metadata = metadata || '{\"wf_after_terminal_effect\": true}'::jsonb "
+        "WHERE id = $1",
+        terminal_effect,
+    )
+
     result = await deregister_actor(wf_conn, "wf-node", force=True, schema=wf_schema)
     assert result is not None
-    row = await wf_conn.fetchrow(
-        f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1', job
+    assert result.jobs_cancelled == 2
+    for cancelled_id in (exempt, terminal_effect):
+        row = await wf_conn.fetchrow(
+            f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1',
+            cancelled_id,
+        )
+        assert row is not None and row["status"] == "cancelled", row
+        assert "wf_emit_reservation" not in _meta(row["metadata"]), row
+
+
+async def test_actor_deregister_force_refuses_workflow_row_arriving_mid_drain(
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+) -> None:
+    """If a workflow node arrives while force deregistration is draining
+    bounded batches, the drain skips it without stalling and the finalization
+    transaction refuses before disabling schedules or deleting actor_config."""
+    from taskq.actor_config_ops import deregister_actor
+    from taskq.exceptions import ActorHasActiveJobsError
+
+    flow = JobId(new_uuid())
+    vanilla_a = await _seed_reserved(wf_conn, wf_schema, flow, None, "pending", width=2)
+    vanilla_b = await _seed_reserved(wf_conn, wf_schema, flow, None, "pending", width=2)
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".actor_config (actor, queue) VALUES ($1, $2)',
+        "wf-node",
+        "wf-node-q",
     )
-    assert row is not None and row["status"] == "cancelled", row
-    assert "wf_emit_reservation" not in _meta(row["metadata"]), row
+    schedule_id = new_uuid()
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".cron_schedules '
+        "(id, actor, cron_expr, enabled, next_fire_at) "
+        "VALUES ($1, 'wf-node', '* * * * *', true, clock_timestamp())",
+        schedule_id,
+    )
+
+    injected_node: list[JobId] = []
+
+    class _MidDrainInjector:
+        def __init__(self, conn: asyncpg.Connection) -> None:
+            self._conn = conn
+            self._batches = 0
+
+        def transaction(self, **kwargs: Any) -> Any:
+            return self._conn.transaction(**kwargs)
+
+        async def fetchrow(self, sql: str, *args: Any) -> Any:
+            row = await self._conn.fetchrow(sql, *args)
+            if (
+                row is not None
+                and hasattr(row, "get")
+                and row.get("cancelled_directly") is not None
+            ):
+                self._batches += 1
+                if self._batches == 1 and not injected_node:
+                    async with wf_pool.acquire() as writer:
+                        node_id = await _seed_reserved(
+                            writer, wf_schema, flow, "late_step", "pending", width=3
+                        )
+                        injected_node.append(node_id)
+            return row
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._conn, name)
+
+    with pytest.raises(ActorHasActiveJobsError) as exc_info:
+        await deregister_actor(
+            _MidDrainInjector(wf_conn),  # type: ignore[arg-type]
+            "wf-node",
+            force=True,
+            schema=wf_schema,
+            batch_size=1,
+        )
+
+    assert exc_info.value.workflow_jobs is True
+    assert exc_info.value.status_counts == {"pending": 1}
+    assert len(injected_node) == 1
+
+    # Both vanilla rows drained cleanly; the late workflow node stayed pending,
+    # actor_config stayed intact, and the enabled schedule was not disabled.
+    for cancelled_id in (vanilla_a, vanilla_b):
+        assert (
+            await wf_conn.fetchval(
+                f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1', cancelled_id
+            )
+            == "cancelled"
+        )
+    late_row = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1',
+        injected_node[0],
+    )
+    assert late_row is not None and late_row["status"] == "pending", late_row
+    assert "wf_emit_reservation" in _meta(late_row["metadata"]), late_row
+    assert (
+        await wf_conn.fetchval(
+            f'SELECT 1 FROM "{wf_schema}".actor_config WHERE actor = $1', "wf-node"
+        )
+        == 1
+    )
+    assert (
+        await wf_conn.fetchval(
+            f'SELECT enabled FROM "{wf_schema}".cron_schedules WHERE id = $1', schedule_id
+        )
+        is True
+    )
 
 
 async def test_node_retry_rearm_strips_key_and_restores_claimability(

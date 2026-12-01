@@ -889,9 +889,15 @@ class ActorHasActiveJobsError(ActorDeregistrationError):
     Carries the count and per-status breakdown of the blocking jobs so the
     caller can decide whether to cancel them first or use ``force=True``.
 
-    When *force* is ``True``, the message reflects that running jobs
-    cannot be cancelled by ``force=True``, the caller must wait for
-    them to finish or cancel them individually first.
+    When *workflow_jobs* is ``True``, the blocking rows belong to active
+    workflow runs (``__flow__`` roots or graph nodes) which cannot be
+    cancelled by ``force=True`` — the caller must cancel the owning
+    workflow runs via ``cancel_workflow_run`` or ``taskq flows cancel``
+    first.
+
+    When *force* is ``True`` and *workflow_jobs* is ``False``, the message
+    reflects that running jobs cannot be cancelled by ``force=True`` — the
+    caller must wait for them to finish or cancel them individually first.
     """
 
     def __init__(
@@ -901,10 +907,19 @@ class ActorHasActiveJobsError(ActorDeregistrationError):
         status_counts: dict[str, int],
         *,
         force: bool = False,
+        workflow_jobs: bool = False,
     ) -> None:
         self.active_count = active_count
         self.status_counts = status_counts
-        if force:
+        self.workflow_jobs = workflow_jobs
+        if workflow_jobs:
+            detail = (
+                f"{active_count} active workflow job(s) still reference this actor"
+                f" (breakdown: {status_counts}). Workflow runs cannot be"
+                f" cancelled by force=True \u2014 cancel the owning workflow runs"
+                f" via cancel_workflow_run or `taskq flows cancel` first."
+            )
+        elif force:
             detail = (
                 f"{active_count} running job(s) still reference this actor"
                 f" (breakdown: {status_counts}). Running jobs cannot be"
