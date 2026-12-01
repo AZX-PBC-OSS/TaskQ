@@ -61,6 +61,7 @@ from taskq.obs import (
     ConsumedOutcome,
     bind_job_context,
     get_logger,
+    is_debug_events_enabled,
     record_consumed_message,
     record_ratelimit_denial,
 )
@@ -507,17 +508,17 @@ async def producer_loop(
 
             # DEBUG_ONLY (TASKQ_LOG_EVENTS_LEVEL=debug; see
             # taskq.obs._structlog's classification table): the poll
-            # cadence detail, one line per round. stdlib info deliberately
-            # - the events-level filter, not the root logger level, owns
-            # this line's visibility, and it is dropped at
-            # info/warning/off (the default stream stays byte-identical).
-            _producer_log.info(
-                "poll-cadence",
-                kind="debug",
-                worker_id=str(worker_id),
-                claimed=len(jobs),
-                available=available,
-            )
+            # cadence detail, one line per round. Gated on the events level
+            # rather than filtered by the chain: at this frequency the
+            # structlog entry is the cost the knob exists to remove.
+            if is_debug_events_enabled():
+                _producer_log.info(
+                    "poll-cadence",
+                    kind="debug",
+                    worker_id=str(worker_id),
+                    claimed=len(jobs),
+                    available=available,
+                )
 
             if len(jobs) < available:
                 # A short round: the backlog is drained or a peer won it.

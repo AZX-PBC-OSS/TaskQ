@@ -70,7 +70,7 @@ async def test_producer_loop_forgets_liveness_registration_on_exit() -> None:
 
     from taskq._ids import new_uuid
     from taskq.backend._protocol import Backend
-    from taskq.worker.deps import WorkerDeps
+    from taskq.worker.deps import JobDmlWindow, WorkerDeps
     from taskq.worker.run import producer_loop
 
     t, clock = _clock()
@@ -102,6 +102,9 @@ async def test_producer_loop_forgets_liveness_registration_on_exit() -> None:
             liveness=liveness,
             # The producer's availability subtracts active jobs.
             active_jobs=SimpleNamespace(count=lambda: 0, intent_count=lambda: 0),
+            # The dispatch round brackets its claim in the DML window the
+            # heartbeat reconciles against; this stand-in stands alone.
+            job_dml_window=JobDmlWindow(),
         ),
     )
     local_queue: asyncio.Queue[object] = asyncio.Queue(maxsize=4)

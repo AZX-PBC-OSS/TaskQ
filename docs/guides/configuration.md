@@ -446,6 +446,10 @@ Key properties:
 - **The call sites are unconditional.** The knob is applied by a structlog
   processor in the canonical chain (before the serialization cost), not by
   branching at call sites, so a call site cannot drift from the setting.
+  The one exception is the two per-tick internals (`loop-lag`,
+  `poll-cadence`), which ask `is_debug_events_enabled()` — that processor's
+  own DEBUG-ONLY arm — before emitting, so a beat or dispatch round costs no
+  structlog entry at all when the level is not `debug`.
 - **Unclassified events fail open.** A future event not in the classification
   table passes at every level — a new event can never be silently suppressed
   by a stale table.

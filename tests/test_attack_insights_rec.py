@@ -23,9 +23,12 @@ loop or a REAL Postgres, not only on synthetic frame tuples:
 """
 
 import asyncio
+import gc
 import json
+import sys
 import threading
 import time
+import weakref
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -43,6 +46,7 @@ from taskq.worker._watchdog import (
     LoopLagWatchdog,
     LoopLiveness,
     _classify_loop_parked,  # pyright: ignore[reportPrivateUsage]
+    _sample_park_frames,  # pyright: ignore[reportPrivateUsage]
 )
 
 # ── Part 1: the parked classifier's verdicts (real loops) ────────────
@@ -229,6 +233,145 @@ def test_classifier_timeout_local_discriminator_pins() -> None:
     # Any other readable shape is busy regardless of the local.
     other = ((s[1][0], 1, "run_forever", 3), (s[1][0], 2, "run", 4))
     assert _classify_loop_parked(other, run_once_timeout=0) is False
+
+
+class _FakeCode:
+    """The code-object attributes the frame reader reads."""
+
+    def __init__(self, filename: str, name: str) -> None:
+        self.co_filename = filename
+        self.co_name = name
+
+
+class _FakeFrame:
+    """A CPython frame stand-in whose ``f_locals`` reads are counted.
+
+    Frame objects cannot be constructed, and the per-poll read's cost
+    contract - two frames deep, ``f_locals`` only for the matched parked
+    shape - is observable exactly through the attributes the reader
+    touches. The real-loop probes above pin the verdicts themselves.
+    """
+
+    def __init__(
+        self,
+        filename: str,
+        name: str,
+        *,
+        locals_: dict[str, object] | None = None,
+        back: "_FakeFrame | None" = None,
+    ) -> None:
+        self.f_code = _FakeCode(filename, name)
+        self.f_lineno = 1
+        self.f_back = back
+        self.locals_reads = 0
+        self._locals: dict[str, object] = dict(locals_ or {})
+
+    @property
+    def f_locals(self) -> dict[str, object]:
+        self.locals_reads += 1
+        return self._locals
+
+
+def test_park_read_is_two_frames_and_touches_locals_only_when_parked() -> None:
+    """One per-poll read serves the verdict: the innermost frame and its
+    caller, no 64-frame walk, and no ``f_locals`` snapshot unless the pair
+    is the parked shape.
+
+    The busy chain is 64 frames deep with ``_run_once`` at its root: the
+    old read walked all of it and then read ``_run_once``'s locals on a
+    loop that was not parked at all. Only the matched``select`` /
+    ``_run_once`` pair materializes the ``timeout`` local, which the
+    zero-timeout case must still read as busy (the churn window).
+    """
+    import os
+
+    selectors = os.path.join(os.path.dirname(os.__file__), "selectors.py")
+    base_events = os.path.join(os.path.dirname(os.__file__), "asyncio", "base_events.py")
+
+    busy_run_once = _FakeFrame(base_events, "_run_once", locals_={"timeout": 0.5})
+    busy = busy_run_once
+    busy_frames = [busy]
+    for _ in range(62):
+        busy = _FakeFrame("/app/jobs.py", "callback", back=busy)
+        busy_frames.append(busy)
+    # Even a selector-shaped inner frame must not trigger a locals read when
+    # its caller is a job callback rather than asyncio's _run_once.
+    busy = _FakeFrame(selectors, "select", back=busy)
+    busy_frames.append(busy)
+    sample, run_once_timeout = _sample_park_frames(busy)  # pyright: ignore[reportPrivateUsage]
+    assert len(sample) == 2, f"the read must stop at two frames, got {len(sample)}"
+    assert all(frame.locals_reads == 0 for frame in busy_frames), (
+        "a busy loop must cost no f_locals snapshot on any frame"
+    )
+    assert run_once_timeout is _TIMEOUT_UNREAD
+    assert _classify_loop_parked(sample, run_once_timeout=run_once_timeout) is False
+
+    parked_run_once = _FakeFrame(base_events, "_run_once", locals_={"timeout": None})
+    parked = _FakeFrame(selectors, "select", back=parked_run_once)
+    sample, run_once_timeout = _sample_park_frames(parked)  # pyright: ignore[reportPrivateUsage]
+    assert len(sample) == 2
+    assert parked.locals_reads == 0, "the selector frame's locals are irrelevant"
+    assert parked_run_once.locals_reads == 1, "the timeout local is read exactly once"
+    assert _classify_loop_parked(sample, run_once_timeout=run_once_timeout) is True
+
+    churn_run_once = _FakeFrame(base_events, "_run_once", locals_={"timeout": 0})
+    churn = _FakeFrame(selectors, "select", back=churn_run_once)
+    sample, run_once_timeout = _sample_park_frames(churn)  # pyright: ignore[reportPrivateUsage]
+    assert churn.locals_reads == 0
+    assert churn_run_once.locals_reads == 1
+    assert _classify_loop_parked(sample, run_once_timeout=run_once_timeout) is False, (
+        "the zero-timeout churn window must still read busy"
+    )
+
+    # Short chains degrade exactly as before: a caller-only chain is
+    # unreadable (the thread exited, the read raced teardown).
+    sample, run_once_timeout = _sample_park_frames(  # pyright: ignore[reportPrivateUsage]
+        _FakeFrame("/app/jobs.py", "callback")
+    )
+    assert len(sample) == 1
+    assert _classify_loop_parked(sample, run_once_timeout=run_once_timeout) is None
+
+
+def test_park_classification_does_not_retain_live_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The parked read flattens frames before returning to the watchdog.
+
+    Retaining either live frame would also retain its locals and every object
+    they reference for the lifetime of the watchdog.
+    """
+    import os
+
+    selectors = os.path.join(os.path.dirname(os.__file__), "selectors.py")
+    base_events = os.path.join(os.path.dirname(os.__file__), "asyncio", "base_events.py")
+    run_once = _FakeFrame(base_events, "_run_once", locals_={"timeout": None})
+    selector = _FakeFrame(selectors, "select", back=run_once)
+    run_once_ref = weakref.ref(run_once)
+    selector_ref = weakref.ref(selector)
+    ident = threading.main_thread().ident
+    assert ident is not None
+    frames: dict[int, _FakeFrame] = {ident: selector}
+    monkeypatch.setattr(sys, "_current_frames", lambda: frames)
+    loop = asyncio.new_event_loop()
+    watchdog = LoopLagWatchdog(
+        loop,
+        LoopLiveness(),
+        budget=60.0,
+        warn_budget=30.0,
+        startup_grace=0.0,
+        enabled=False,
+    )
+    try:
+        assert watchdog._loop_thread_parked() is True  # pyright: ignore[reportPrivateUsage]
+
+        frames.clear()
+        del selector
+        del run_once
+        gc.collect()
+        assert selector_ref() is None
+        assert run_once_ref() is None
+    finally:
+        loop.close()
 
 
 def _has_uvloop() -> bool:

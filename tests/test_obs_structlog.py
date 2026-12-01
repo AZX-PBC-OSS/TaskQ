@@ -9,9 +9,12 @@ global state between tests, handling the ``cache_logger_on_first_use`` +
 ``capture_logs()`` interaction (research.md G-4).
 """
 
+import asyncio
+import contextlib
 import io
 import json
 import logging
+from typing import cast
 
 import jsonschema
 import pytest
@@ -19,7 +22,7 @@ import structlog
 from opentelemetry.sdk.trace import TracerProvider
 
 import taskq.obs as obs_mod
-from taskq._ids import new_job_id
+from taskq._ids import new_job_id, new_uuid
 
 _LOG_LINE_SCHEMA: dict[str, object] = {
     "type": "object",
@@ -635,3 +638,203 @@ def test_default_chain_drops_below_level_before_processors(
 
     log.warning("kept_by_default_chain")
     assert calls == ["warning"]
+
+
+# ── The DEBUG_ONLY fast path (loop-lag, poll-cadence) ─────────────
+
+
+def _install_chain_entry_spy(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    """Configure the canonical chain with a recording spy at its FIRST
+    position (``filter_by_level``), and return the event dicts that entered
+    it.
+
+    First position on purpose: a gated call site must not enter structlog at
+    all, and an ungated DEBUG_ONLY site is dropped by the events-level
+    filter - a spy further down the chain could not tell the two apart.
+    """
+    seen: list[dict[str, object]] = []
+    real_first_processor = structlog.stdlib.filter_by_level
+
+    def spy(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        seen.append(dict(event_dict))
+        return real_first_processor(logger, method, event_dict)
+
+    monkeypatch.setattr(structlog.stdlib, "filter_by_level", spy)
+    obs_mod.setup_logging(level="INFO")
+    return seen
+
+
+def test_debug_event_gate_is_the_filters_debug_only_arm() -> None:
+    """``is_debug_events_enabled`` must mean exactly "the filter passes a
+    DEBUG_ONLY event". The two per-tick call sites gate on it, so drift in
+    either direction either silences the ``debug`` stream or reopens the
+    per-beat structlog cost the gate exists to remove."""
+    from taskq.obs import _structlog as structlog_mod
+
+    for level in ("info", "warning", "off", "debug"):
+        structlog_mod.set_events_level(level)
+        kept = True
+        try:
+            structlog_mod._events_level_filter(  # pyright: ignore[reportPrivateUsage]  # Why: the pin measures the processor the gate must mirror.
+                None, "info", {"event": "loop-lag"}
+            )
+        except structlog.DropEvent:
+            kept = False
+        assert structlog_mod.is_debug_events_enabled() is kept, (
+            f"at {level!r} is_debug_events_enabled() says "
+            f"{structlog_mod.is_debug_events_enabled()} but the events-level "
+            f"filter {'keeps' if kept else 'drops'} loop-lag"
+        )
+
+
+async def test_loop_lag_emit_enters_structlog_only_at_debug(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The watchdog's per-landed-beat ``loop-lag`` trace costs nothing while
+    the events level is not ``debug``: the real poll path never enters the
+    processor chain. At ``debug`` it emits the same event name, kind,
+    detector, and lag as before, and a runtime level change takes effect on
+    the very next beat."""
+    from taskq.obs import _structlog as structlog_mod
+    from taskq.worker._watchdog import LoopLagWatchdog, LoopLiveness
+
+    seen = _install_chain_entry_spy(monkeypatch)
+    now = [0.0]
+
+    def clock() -> float:
+        return now[0]
+
+    watchdog = LoopLagWatchdog(
+        asyncio.get_running_loop(),
+        LoopLiveness(clock=clock),
+        budget=60.0,
+        warn_budget=30.0,
+        startup_grace=0.0,
+        enabled=False,
+        clock=clock,
+    )
+
+    async def one_beat() -> None:
+        # The real per-poll path: the beat the previous poll queued lands on
+        # the loop, then the next poll samples its latency.
+        now[0] += 0.25
+        await asyncio.sleep(0)
+        watchdog._poll()  # pyright: ignore[reportPrivateUsage]  # Why: _poll is the production per-poll entry the trace rides.
+
+    await one_beat()  # primes the first outstanding beat request
+    assert seen == [], "the priming poll must not have emitted anything"
+    for level in ("info", "warning", "off"):
+        structlog_mod.set_events_level(level)
+        await one_beat()
+        assert seen == [], (
+            f"at events level {level!r} the per-beat loop-lag trace entered "
+            f"structlog: {[entry.get('event') for entry in seen]}"
+        )
+
+    structlog_mod.set_events_level("debug")
+    await one_beat()
+    assert seen == [
+        {
+            "event": "loop-lag",
+            "kind": "debug",
+            "lag_seconds": 0.25,
+            "detector": "event-loop-lag",
+        }
+    ], f"the debug trace must be identical to before, got {seen}"
+
+    # The level is read per beat, not cached at watchdog construction.
+    seen.clear()
+    structlog_mod.set_events_level("warning")
+    await one_beat()
+    assert seen == [], "a runtime drop to warning must stop the trace immediately"
+
+
+async def test_poll_cadence_emit_enters_structlog_only_at_debug(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One running producer follows events-level changes on its next round.
+
+    Non-debug rounds never enter the processor chain. The debug round emits
+    the same event name, kind, worker id, and slot counts as before.
+    """
+    from taskq.backend._protocol import Backend
+    from taskq.obs import _structlog as structlog_mod
+    from taskq.worker.run import producer_loop
+    from tests.test_worker_producer_wake import _producer_deps
+
+    seen = _install_chain_entry_spy(monkeypatch)
+    levels = ("info", "warning", "off", "debug", "warning")
+    round_started = [asyncio.Event() for _ in levels]
+    release_round = [asyncio.Event() for _ in levels]
+    shutdown_event = asyncio.Event()
+    slot_freed_event = asyncio.Event()
+    worker_id = new_uuid()
+
+    class _ControlledRounds:
+        def __init__(self) -> None:
+            self.round = 0
+
+        async def dispatch_batch(
+            self,
+            *,
+            worker_id: object,
+            queues: object,
+            limit: int,
+            lock_lease: object,
+        ) -> list[object]:
+            round_index = self.round
+            self.round += 1
+            round_started[round_index].set()
+            await release_round[round_index].wait()
+            if round_index == len(levels) - 1:
+                shutdown_event.set()
+            else:
+                slot_freed_event.set()
+            return []
+
+    structlog_mod.set_events_level(levels[0])
+    task = asyncio.create_task(
+        producer_loop(
+            _producer_deps(poll_interval=5.0),  # type: ignore[arg-type]  # Why: SimpleNamespace stand-in deps, the established producer-loop unit pattern.
+            asyncio.Queue(maxsize=4),
+            shutdown_event,
+            asyncio.Event(),
+            backend=cast(Backend, _ControlledRounds()),
+            worker_id=worker_id,
+            slot_freed_event=slot_freed_event,
+        )
+    )
+    try:
+        await asyncio.wait_for(round_started[0].wait(), timeout=5.0)
+        expected_trace: list[dict[str, object]] = []
+        for round_index, level in enumerate(levels):
+            # Later rounds are already in dispatch when the level changes: this
+            # proves the running loop reads the new value rather than caching it.
+            structlog_mod.set_events_level(level)
+            release_round[round_index].set()
+            if round_index + 1 < len(levels):
+                await asyncio.wait_for(round_started[round_index + 1].wait(), timeout=5.0)
+            else:
+                await asyncio.wait_for(task, timeout=5.0)
+
+            if level == "debug":
+                expected_trace = [
+                    {
+                        "event": "poll-cadence",
+                        "kind": "debug",
+                        "worker_id": str(worker_id),
+                        "claimed": 0,
+                        "available": 4,
+                    }
+                ]
+            trace = [entry for entry in seen if entry.get("event") == "poll-cadence"]
+            assert trace == expected_trace, (
+                f"at events level {level!r} the running producer's traces were {trace}"
+            )
+    finally:
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
