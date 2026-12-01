@@ -139,7 +139,7 @@ def _pg_command() -> str:
         " -c synchronous_commit=off"
         " -c full_page_writes=off"
         f" -c max_wal_size={_pg_max_wal_size()}"
-        " -c checkpoint_timeout=3600"
+        " -c checkpoint_timeout=300"
     )
 
 

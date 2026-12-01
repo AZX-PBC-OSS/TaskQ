@@ -17,6 +17,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # CI runners have 16 GiB RAM; give shared PostgreSQL tmpfs 4 GiB headroom so
+  # heavy xdist shards do not exhaust the local 2 GiB Docker Desktop default.
+  TASKQ_TEST_TMPFS_SIZE: 4g
+
 # ---------------------------------------------------------------------------
 # uv discipline. Every job in this file obeys three rules, enforced by
 # tests/test_ci_workflow.py so a forgotten flag fails a PR instead of silently
