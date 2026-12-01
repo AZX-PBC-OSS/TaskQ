@@ -2644,6 +2644,7 @@ async def _run_ticks(
     *,
     ticks: int,
     cancel_controller: CancelController | None = None,
+    cancel_wake_event: asyncio.Event | None = None,
     between_ticks: Callable[[int], None] | None = None,
     worker_id: UUID | None = None,
 ) -> None:
@@ -2678,6 +2679,7 @@ async def _run_ticks(
             worker_id if worker_id is not None else new_uuid(),
             shutdown,
             cancel_controller=cancel_controller,
+            cancel_wake_event=cancel_wake_event,
         )
     )
     try:
@@ -2918,6 +2920,45 @@ async def test_a_failed_tick_keeps_the_next_beat_full(monkeypatch: pytest.Monkey
         "sweep it owed never landed"
     )
     assert pool.tick_probes[3], "the rollback's make-up beat owes the claim-loss probe"
+
+
+async def test_a_cancel_wake_on_the_settling_tick_rearms_the_next_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancel wake after the last armed poll must not be cleared into an idle skip.
+
+    The second tick sweeps the opening window closed. Its cancel notification
+    arrives after that tick's poll, so the following tick is the first one that
+    can observe the request; clearing the wake without re-arming would strand an
+    unheld cancelling row outside the ladder.
+    """
+    clock = _freeze_deps_clock(monkeypatch)
+    pool = _TickPool()
+    deps = _make_deps(heartbeat_pool=pool)  # type: ignore[arg-type]  # Why: duck-typed pool; the loop only acquires from it.
+    wake = asyncio.Event()
+
+    class _WakeAfterSettlingPoll(_RecordingController):
+        async def run_in_tx(self, conn: object) -> None:
+            await super().run_in_tx(conn)
+            if len(self.run_in_tx_calls) == 2:
+                # The request commits after this tick's poll has read its rows.
+                wake.set()
+
+    controller = _WakeAfterSettlingPoll()
+    await _run_ticks(
+        deps,
+        ticks=3,
+        cancel_controller=controller,
+        cancel_wake_event=wake,
+        between_ticks=lambda _n: clock.advance(deps.settings.lock_lease + 1.0),
+    )
+
+    assert len(controller.run_in_tx_calls) == 3, (
+        "the cancel wake was cleared after the settling poll without arming "
+        "the next tick, leaving its request unobserved"
+    )
+    assert any("lock_expires_at" in sql for sql in pool.tick_statements[2])
+    assert pool.tick_probes[2], "the woken tick owes the claim-loss probe"
 
 
 async def test_the_cancel_poll_arms_the_window_while_it_owns_unsettled_cancels(

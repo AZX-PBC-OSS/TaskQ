@@ -1307,11 +1307,11 @@ async def test_flush_loop_parks_while_idle_without_ticks_or_pool_checkouts(
     timer_wakes = 0
     real_sleep = asyncio.sleep
 
-    async def _count_coalesce_sleeps(delay: float) -> None:
+    async def _count_coalesce_sleeps(delay: float, result: object = None) -> object:
         nonlocal timer_wakes
         if delay == 0.01:
             timer_wakes += 1
-        await real_sleep(delay)
+        return await real_sleep(delay, result)
 
     monkeypatch.setattr("taskq.progress._flush.asyncio.sleep", _count_coalesce_sleeps)
     pool, conn = _make_pool_with_conn(returning_row={"progress_seq": 1})
@@ -1402,12 +1402,12 @@ async def test_rapid_progress_writes_within_one_window_coalesce_into_one_stateme
     release_coalesce = asyncio.Event()
     real_sleep = asyncio.sleep
 
-    async def _controlled_sleep(delay: float) -> None:
+    async def _controlled_sleep(delay: float, result: object = None) -> object:
         if delay == 60.0:
             coalesce_started.set()
             await release_coalesce.wait()
-            return
-        await real_sleep(delay)
+            return result
+        return await real_sleep(delay, result)
 
     monkeypatch.setattr("taskq.progress._flush.asyncio.sleep", _controlled_sleep)
     pool, conn = _make_pool_with_conn(returning_row={"progress_seq": 5})

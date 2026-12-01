@@ -25,7 +25,6 @@ loop or a REAL Postgres, not only on synthetic frame tuples:
 import asyncio
 import gc
 import json
-import sys
 import threading
 import time
 import weakref
@@ -40,6 +39,7 @@ import pytest
 from taskq._ids import new_uuid
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import JobsApp
+from taskq.worker import _watchdog as watchdog_mod  # pyright: ignore[reportPrivateImportUsage]  # Why: the frame-retention probe patches the module namespace that performs the lookup.
 from taskq.worker._stall_tally import StallAttributionTally
 from taskq.worker._watchdog import (
     _TIMEOUT_UNREAD,  # pyright: ignore[reportPrivateUsage]  # Why: the attack pins the classifier's own degradation sentinel.
@@ -48,6 +48,7 @@ from taskq.worker._watchdog import (
     _classify_loop_parked,  # pyright: ignore[reportPrivateUsage]
     _sample_park_frames,  # pyright: ignore[reportPrivateUsage]
 )
+from tests._ns_patch import patch_ns
 
 # ── Part 1: the parked classifier's verdicts (real loops) ────────────
 
@@ -351,7 +352,7 @@ def test_park_classification_does_not_retain_live_frames(
     ident = threading.main_thread().ident
     assert ident is not None
     frames: dict[int, _FakeFrame] = {ident: selector}
-    monkeypatch.setattr(sys, "_current_frames", lambda: frames)
+    patch_ns(monkeypatch, watchdog_mod, "sys", _current_frames=lambda: frames)
     loop = asyncio.new_event_loop()
     watchdog = LoopLagWatchdog(
         loop,

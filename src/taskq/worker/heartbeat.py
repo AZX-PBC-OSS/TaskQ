@@ -618,11 +618,9 @@ async def heartbeat_loop(
         # ended since the last beat, or an armed activity window. The worker's
         # own liveness write runs either way.
         #
-        # A cancel NOTIFY is not consulted here: the loop clears the wake event
-        # at the end of every iteration and reaches this decision with no await
-        # in between, so it can never be pending except before the first beat -
-        # which the window already covers. The observation a notify would ask
-        # for is armed by the hold maps and the release count instead.
+        # A cancel NOTIFY observed by the inter-tick wait arms the activity
+        # window before the event is cleared, so the next beat polls even when
+        # every hold map is empty. No separate event read is needed here.
         holds_released = deps.active_jobs.holds_released()
         run_job_dml = (
             holds_released != observed_holds_released
@@ -1103,6 +1101,11 @@ async def heartbeat_loop(
             # Wait out the remainder, but wake immediately on a cancel NOTIFY.
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(cancel_wake_event.wait(), timeout=remaining)
+            if cancel_wake_event.is_set():
+                # The request may have committed after this tick's poll. Keep
+                # the next beats full rather than clearing its only observation
+                # into an idle skip with no in-memory holder to re-arm it.
+                deps.job_dml_window.note()
             cancel_wake_event.clear()
         else:
             await asyncio.sleep(remaining)

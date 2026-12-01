@@ -33,6 +33,8 @@ a label).
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from taskq.obs import record_claim_latency
@@ -382,7 +384,7 @@ def test_the_hot_load_scrape_is_clean_for_three_seconds() -> None:
 def test_the_snapshot_sorts_each_queue_window_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sort each queue's window once and rank all percentiles into it."""
     import builtins
-    from collections.abc import Callable, Iterable
+    from collections.abc import Iterable
 
     reset_claim_health_state()
     n = 500
@@ -716,14 +718,19 @@ def test_snapshot_sorts_outside_store_lock(
     sort_started = threading.Event()
     release_sort = threading.Event()
 
-    def gated_sorted(values: list[float]) -> list[float]:
+    def gated_sorted(
+        values: list[float],
+        *,
+        key: Callable[[float], float] | None = None,
+        reverse: bool = False,
+    ) -> list[float]:
         if (
             threading.current_thread().name == "claim-health-snapshot"
             and len(values) == sample_count
         ):
             sort_started.set()
             release_sort.wait(timeout=5)
-        return real_sorted(values)
+        return real_sorted(values, key=key, reverse=reverse)
 
     monkeypatch.setattr(builtins, "sorted", gated_sorted)
     errors: list[BaseException] = []
@@ -825,14 +832,19 @@ def test_late_record_during_bucket_roll_is_not_frozen_out(
     sort_started = threading.Event()
     release_sort = threading.Event()
 
-    def gated_sorted(values: list[float]) -> list[float]:
+    def gated_sorted(
+        values: list[float],
+        *,
+        key: Callable[[float], float] | None = None,
+        reverse: bool = False,
+    ) -> list[float]:
         if (
             threading.current_thread().name == "claim-health-snapshot"
             and len(values) == sample_count
         ):
             sort_started.set()
             release_sort.wait(timeout=5)
-        return real_sorted(values)
+        return real_sorted(values, key=key, reverse=reverse)
 
     monkeypatch.setattr(builtins, "sorted", gated_sorted)
     snapshot_thread = threading.Thread(

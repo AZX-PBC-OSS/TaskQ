@@ -561,8 +561,8 @@ class WorkerDeps:
     (see :class:`JobDmlWindow`). Held by the producer while a dispatch is
     in flight and noted when a round claims or raises, by the cancel
     controller while it still owns unsettled cancels, and by the heartbeat
-    loop on its first beat and after
-    a failed one."""
+    loop on its first beat, after a failed one, and when a cancel wake
+    arrives."""
     disowned_jobs: set[UUID] = field(default_factory=set[UUID])
     """Jobs this worker has finished with but could not record an outcome
     for, every attempt of the terminal write failed with an infra error,

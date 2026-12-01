@@ -87,8 +87,8 @@ class _RecordingCancelController:
 class _ClearWindowWake:
     """A wake event whose first ``wait()`` reproduces the clear window.
 
-    Duck-typed to the loop's complete surface (``wait`` + ``clear``):
-    ``heartbeat_loop`` never touches the event any other way.
+    Duck-typed to the loop's complete surface (``wait`` + ``is_set`` +
+    ``clear``): ``heartbeat_loop`` never touches the event any other way.
 
     The heartbeat's bounded wait ends one of two ways: the event sets
     (wait returns) or the timeout fires (``wait_for`` raises). The
@@ -118,6 +118,9 @@ class _ClearWindowWake:
         await self._gate.wait()
         self._event.set()  # the NOTIFY lands in the wait-to-clear window
         raise TimeoutError()  # the bounded wait's expiry
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
 
     def clear(self) -> None:
         if self._event.is_set():
