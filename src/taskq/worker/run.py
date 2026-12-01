@@ -441,6 +441,11 @@ async def producer_loop(
                     limit=available,
                     lock_lease=lock_lease_td,
                 )
+            except asyncio.CancelledError:
+                # A cancelled dispatch may already have committed its claim
+                # server-side before cancellation interrupted the reply.
+                deps.job_dml_window.note()
+                raise
             except Exception as exc:
                 # A round that raised may still have committed its claim
                 # server-side (the connection dying after COMMIT, before the

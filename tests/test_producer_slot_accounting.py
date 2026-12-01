@@ -36,6 +36,7 @@ from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend, JobRow
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.jobs import make_job_row
+from taskq.worker.deps import JobDmlWindow
 from taskq.worker.run import (
     _CLAIM_COOLDOWN_SECONDS,
     _POLL_JITTER_FRACTION,
@@ -121,6 +122,7 @@ def _deps(active: _Active, *, maxsize: int, poll_interval: float = 5.0) -> Simpl
         active_jobs=active,
         disowned_jobs=set(),
         dispatcher_pool=SimpleNamespace(),
+        job_dml_window=JobDmlWindow(),
     )
 
 

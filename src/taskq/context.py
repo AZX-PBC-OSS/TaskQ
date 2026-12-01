@@ -8,6 +8,7 @@ handed to worker actors. :class:`SubJobEnqueuer` is defined in
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import threading
 from dataclasses import dataclass, field
@@ -528,7 +529,8 @@ class JobContext[P: BaseModel]:
             # waiter's Future on the worker loop non-thread-safely.
             worker_loop = self._progress_event_loop
             if worker_loop is not None and asyncio.get_running_loop() is not worker_loop:
-                worker_loop.call_soon_threadsafe(self._progress_dirty_event.set)
+                with contextlib.suppress(RuntimeError):
+                    worker_loop.call_soon_threadsafe(self._progress_dirty_event.set)
             else:
                 self._progress_dirty_event.set()
 

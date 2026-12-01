@@ -457,10 +457,18 @@ async def test_idle_fleet_keeps_parked_follower_loops_healthy(
         for runtime in fleet.workers:
             runtime.deps.heartbeat_pool = recorders[runtime.label]  # type: ignore[assignment]  # Why: the proxy is a drop-in acquire() surface; the tick uses nothing else on a pool.
 
+        # Wait out each worker's startup reconciliation window (lock_lease)
+        # before sampling the steady-state idle beats.
+        for runtime in fleet.workers:
+            await _await_liveness_only_beats(recorders[runtime.label], 2)
+        settled_beats = {
+            runtime.label: len(recorders[runtime.label].beats) for runtime in fleet.workers
+        }
+
         await _await_idle_beats(fleet, _IDLE_BEATS)
 
         for runtime in fleet.workers:
-            completed_beats = recorders[runtime.label].beats[:-1]
+            completed_beats = recorders[runtime.label].beats[settled_beats[runtime.label] : -1]
             assert len(completed_beats) >= _IDLE_BEATS // 2, (
                 f"{runtime.label} recorded only {len(completed_beats)} completed heartbeat beats "
                 f"across the {_IDLE_BEATS}-beat idle window"

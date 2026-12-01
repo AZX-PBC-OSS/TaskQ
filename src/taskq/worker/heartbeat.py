@@ -563,9 +563,12 @@ async def heartbeat_loop(
 
     # The age a lost claim must reach before the reconcile can see it: the
     # window that keeps the tick's job statements owed closes on the beat
-    # that sweeps past it (see JobDmlWindow).
+    # that sweeps past it (see JobDmlWindow). Add a small clock-skew cushion
+    # over lock_lease so minor drift between Python's monotonic clock and
+    # PostgreSQL's wall clock (clock_timestamp()) cannot settle the window
+    # one beat too early.
     job_dml_window = deps.job_dml_window
-    job_dml_aging = lock_lease.total_seconds()
+    job_dml_aging = lock_lease.total_seconds() + min(interval, 2.0)
     # The first beat of a loop is always a full beat: a fresh (or reloaded)
     # process has no observation yet of which rows it holds.
     job_dml_window.note()

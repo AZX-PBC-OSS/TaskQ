@@ -399,7 +399,8 @@ class JobDmlWindow:
 
     def dispatch_finished(self) -> None:
         """Release one dispatch round's in-flight arm."""
-        self._dispatch_rounds_in_flight -= 1
+        if self._dispatch_rounds_in_flight > 0:
+            self._dispatch_rounds_in_flight -= 1
 
     def armed(self) -> bool:
         """Whether this beat still owes the job statements."""
@@ -556,13 +557,6 @@ class WorkerDeps:
     # shutdown-ordering contract lives in leader.py's doc header.
     shutdown_start_event: asyncio.Event = field(default_factory=asyncio.Event)
     heartbeat_failures: int = 0
-    job_dml_window: JobDmlWindow = field(default_factory=JobDmlWindow)
-    """The window that keeps the heartbeat tick's job statements armed
-    (see :class:`JobDmlWindow`). Held by the producer while a dispatch is
-    in flight and noted when a round claims or raises, by the cancel
-    controller while it still owns unsettled cancels, and by the heartbeat
-    loop on its first beat, after a failed one, and when a cancel wake
-    arrives."""
     disowned_jobs: set[UUID] = field(default_factory=set[UUID])
     """Jobs this worker has finished with but could not record an outcome
     for, every attempt of the terminal write failed with an infra error,
@@ -708,6 +702,13 @@ class WorkerDeps:
     performs no flush wakeups at all. The event is a hint and the buffers
     are the authority: the loop clears it before each deciding scan, never
     after the work (see the loop's park comment)."""
+    job_dml_window: JobDmlWindow = field(default_factory=JobDmlWindow)
+    """The window that keeps the heartbeat tick's job statements armed
+    (see :class:`JobDmlWindow`). Held by the producer while a dispatch is
+    in flight and noted when a round claims, raises, or is cancelled, by the
+    cancel controller while it still owns unsettled cancels, and by the
+    heartbeat loop on its first beat, after a failed one, and when a cancel
+    wake arrives."""
 
     def lead(self, term: LeaderTerm) -> None:
         """Take the leader role for *term*.

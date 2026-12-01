@@ -44,6 +44,7 @@ from taskq.exceptions import ReservationUnavailable
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.worker.cancel import ActiveJobRegistry
+from taskq.worker.deps import JobDmlWindow
 from taskq.worker.run import producer_loop
 from tests._fleet import fleet_actor_config, open_fleet
 from tests.conftest import interpreter_is_traced
@@ -127,6 +128,7 @@ def _producer_deps(poll_interval: float) -> SimpleNamespace:
         ),
         disowned_jobs=set(),
         dispatcher_pool=_NoopPool(),
+        job_dml_window=JobDmlWindow(),
     )
 
 

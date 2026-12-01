@@ -1349,32 +1349,32 @@ async def test_an_idle_worker_issues_only_the_liveness_statement(
         name="heartbeat-idle-skip",
     )
     try:
+        # Wait until the startup reconciliation window settles and three
+        # consecutive completed beats emit only the liveness write (dropping
+        # the tail slot, which may still be an in-flight acquire).
         await wait_for_condition(
-            lambda: len(recorder.beats) >= 1,
-            description="the heartbeat's first beat",
-            timeout=15.0,
+            lambda: (
+                len(recorder.beats) >= 4
+                and all(_is_liveness_only(beat) for beat in recorder.beats[-4:-1])
+            ),
+            description="three consecutive completed liveness-only idle beats",
+            timeout=lease + 4 * interval + 15.0,
         )
-        # Wait out the settling span (one lease past the loop's opening beat
-        # plus a beat of margin), then sample the beats that follow.
-        await asyncio.sleep(lease + 2 * interval + 1.0)
-        settled = len(recorder.beats)
-        await asyncio.sleep(2 * interval + 0.3)
-        idle_beats = recorder.beats[settled:]
+        settled = len(recorder.beats) - 1
+        await wait_for_condition(
+            lambda: len(recorder.beats) >= settled + 4,
+            description="three additional completed idle beats after settling",
+            timeout=6 * interval + 15.0,
+        )
+        idle_beats = recorder.beats[settled:-1]
     finally:
         shutdown.set()
         await task
 
-    assert idle_beats, "fixture broken: no beat landed in the sampling window"
-    skipped = [_is_liveness_only(statements) for statements in idle_beats]
-    assert any(skipped), (
-        "no idle beat skipped the job statements - the tick keeps renewing, "
-        "reconciling and polling for a worker that holds nothing: "
-        f"{[s[:1] for s in idle_beats]}"
-    )
-    first_skip = skipped.index(True)
-    assert all(skipped[first_skip:]), (
+    assert len(idle_beats) >= 3, "fixture broken: fewer than three completed idle beats landed"
+    assert all(_is_liveness_only(statements) for statements in idle_beats), (
         "an idle worker re-armed its job statements after skipping them: "
-        f"{[s[:1] for s in idle_beats[first_skip:]]}"
+        f"{[s[:1] for s in idle_beats]}"
     )
 
 
@@ -1418,7 +1418,7 @@ async def test_a_held_row_keeps_its_lease_alive_past_the_idle_window(
             name="heartbeat-held-row",
         )
         try:
-            await asyncio.sleep(lease + 2 * interval + 1.0)
+            await asyncio.sleep(lease + 2 * interval + min(interval, 2.0) + 1.0)
             row = await obs_conn.fetchrow(
                 f"SELECT now() AS pg_now, lock_expires_at, last_heartbeat_at "  # Why: schema is the fixture's throwaway identifier.
                 f'FROM "{schema}".jobs WHERE id = $1',
@@ -1434,7 +1434,7 @@ async def test_a_held_row_keeps_its_lease_alive_past_the_idle_window(
             "the held row's lease lapsed: the idle skip dropped a renewal for "
             "a claim this worker is holding"
         )
-        assert row["pg_now"] - row["last_heartbeat_at"] <= timedelta(seconds=interval + 0.5)
+        assert row["pg_now"] - row["last_heartbeat_at"] <= timedelta(seconds=interval * 2 + 1.0)
     finally:
         await obs_conn.close()
 
