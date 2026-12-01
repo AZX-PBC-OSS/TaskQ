@@ -63,6 +63,7 @@ from taskq.backend._protocol import (
 )
 from taskq.backend._records import jsonb_param
 from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL
+from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
 from taskq.backend._txn_gucs import bounded_batch_gucs
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import (
@@ -674,6 +675,15 @@ SELECT status, count(*) AS cnt
  GROUP BY status
 """.strip()
 
+_DEREGISTER_CHECK_ACTIVE_WORKFLOW_JOBS_SQL = """
+SELECT status, count(*) AS cnt
+  FROM "{schema}".jobs
+ WHERE actor = $1
+   AND status = ANY($2::"{schema}".job_status[])
+   AND {workflow_excluded}
+ GROUP BY status
+""".strip().replace("{workflow_excluded}", WORKFLOW_CANCEL_EXCLUDED_ROW_SQL)
+
 _DEREGISTER_CHECK_SCHEDULES_SQL = """
 SELECT id::text FROM "{schema}".cron_schedules
  WHERE actor = $1 AND enabled = true
@@ -698,12 +708,14 @@ SELECT id::text FROM "{schema}".cron_schedules
 # well as the affected rows, the drain terminates on the window count, never
 # the affected count, which an epq drop shorts while matching rows remain
 # beyond the window.
-_DEREGISTER_CANCEL_PENDING_SQL = """
+_DEREGISTER_CANCEL_PENDING_SQL = (
+    """
 WITH matching AS MATERIALIZED (
     SELECT id
       FROM "{schema}".jobs
      WHERE actor = $1
        AND status IN ('pending', 'scheduled')
+       AND NOT {workflow_excluded}
      ORDER BY id
      LIMIT $2
 ),
@@ -717,12 +729,12 @@ cancelled AS (
            finished_at = clock_timestamp(),
            error_class = '{actor_deregistered_class}',
            error_message = 'Job cancelled by actor deregistration (force=True)',
-           -- THE TERMINAL REMOVES THE RESERVATION KEY (§2.4): the force
-           -- deregistration's terminal removes any held page-width
-           -- reservation in the same winning statement.
+           -- Remove any held emit-width reservation in the same winning
+           -- terminal write.
            metadata = j.metadata - 'wf_emit_reservation'
      WHERE j.id = ANY ((SELECT ids FROM batch_ids)::uuid[])
        AND j.status IN ('pending', 'scheduled')
+       AND NOT {workflow_excluded}
     -- OLD is the locked row as the UPDATE found it, so prev_status is the
     -- status the deregistration actually replaced. Reading it off the
     -- matching CTE's snapshot would report the status the row carried before
@@ -735,7 +747,10 @@ SELECT
     (SELECT count(*)::int FROM cancelled) AS cancelled_directly,
     (SELECT array_agg(id ORDER BY id) FROM cancelled) AS cancelled_ids,
     (SELECT array_agg(prev_status ORDER BY id) FROM cancelled) AS cancelled_prev_statuses
-""".strip().replace("{actor_deregistered_class}", ERROR_CLASS_ACTOR_DEREGISTERED)
+""".strip()
+    .replace("{actor_deregistered_class}", ERROR_CLASS_ACTOR_DEREGISTERED)
+    .replace("{workflow_excluded}", WORKFLOW_CANCEL_EXCLUDED_ROW_SQL)
+)
 
 # A deregistration disable is operator intent (the CLI/admin action), so the
 # rows carry disabled_by='operator': the ownership marker the worker's startup
@@ -848,12 +863,18 @@ async def deregister_actor(
           actor_config-only guard).
 
     **force=True:**
-      1. Refuse if any running jobs reference the actor, raises
-          :class:`ActorHasActiveJobsError`.
-      2. Cancel pending/scheduled jobs for this actor.
-      3. Disable enabled cron schedules for this actor.
-      4. Delete the ``actor_config`` row.
-      5. Optionally purge the orphaned queue (same guards as above).
+      1. Refuse if any active workflow graph nodes or ``__flow__`` roots
+         reference the actor, raising :class:`ActorHasActiveJobsError`
+         with ``workflow_jobs=True`` (workflow runs must be cancelled via
+         ``cancel_workflow_run`` or ``taskq flows cancel``).
+      2. Refuse if any remaining running jobs reference the actor, raising
+         :class:`ActorHasActiveJobsError`.
+      3. Cancel non-workflow (and post-terminal-effect) pending/scheduled
+         jobs for this actor.
+      4. Re-verify no active workflow jobs arrived mid-drain, then disable
+         enabled cron schedules for this actor.
+      5. Delete the ``actor_config`` row.
+      6. Optionally purge the orphaned queue (same guards as above).
 
     Terminal job history is never deleted or modified. With ``force=False``
     the whole operation runs inside a single ``conn.transaction()`` block;
@@ -958,6 +979,24 @@ async def deregister_actor(
                 conn, actor, purge_queue=purge_queue, schema=schema
             )
     else:
+        # Workflow graph nodes and __flow__ roots belong to cancel_workflow_run
+        # (never generic force-deregistration), so check them BEFORE generic
+        # running jobs: a running workflow node must report workflow_jobs=True
+        # and direct operators to cancel_workflow_run rather than cancel_job.
+        workflow_rows = await conn.fetch(
+            _DEREGISTER_CHECK_ACTIVE_WORKFLOW_JOBS_SQL.format(schema=schema),
+            actor,
+            list(ACTIVE_STATUSES),
+        )
+        if workflow_rows:
+            wf_counts: dict[str, int] = {
+                str(row["status"]): int(row["cnt"]) for row in workflow_rows
+            }
+            wf_active_count = sum(wf_counts.values())
+            raise ActorHasActiveJobsError(
+                actor, wf_active_count, wf_counts, force=True, workflow_jobs=True
+            )
+
         running_rows = await conn.fetch(
             _DEREGISTER_CHECK_ACTIVE_JOBS_SQL.format(schema=schema),
             actor,
@@ -1029,6 +1068,22 @@ async def deregister_actor(
                 break
 
         async with conn.transaction():
+            # Re-verify no workflow graph/root rows arrived mid-drain before
+            # deleting actor_config or disabling schedules.
+            workflow_rows = await conn.fetch(
+                _DEREGISTER_CHECK_ACTIVE_WORKFLOW_JOBS_SQL.format(schema=schema),
+                actor,
+                list(ACTIVE_STATUSES),
+            )
+            if workflow_rows:
+                wf_counts = {str(row["status"]): int(row["cnt"]) for row in workflow_rows}
+                raise ActorHasActiveJobsError(
+                    actor,
+                    sum(wf_counts.values()),
+                    wf_counts,
+                    force=True,
+                    workflow_jobs=True,
+                )
             disable_result = await conn.execute(
                 _DEREGISTER_DISABLE_SCHEDULES_SQL.format(schema=schema),
                 actor,

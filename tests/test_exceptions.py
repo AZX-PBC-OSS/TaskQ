@@ -502,6 +502,7 @@ class TestActorDeregistrationErrors:
         assert err.actor == "my-actor.run-123"
         assert err.active_count == 3
         assert err.status_counts == {"pending": 2, "running": 1}
+        assert err.workflow_jobs is False
         assert "3 non-terminal" in str(err)
         assert "force=True" in str(err)
 
@@ -517,12 +518,34 @@ class TestActorDeregistrationErrors:
         assert err.actor == "my-actor.run-123"
         assert err.active_count == 2
         assert err.status_counts == {"running": 2}
+        assert err.workflow_jobs is False
         msg = str(err)
         assert "2 running job(s)" in msg
         assert "cannot be cancelled by force=True" in msg
         assert "wait for them to finish" in msg
         # Must not contain the force=False remediation advice
         assert "pass" not in msg.lower().split("force=true")[0]
+
+    @pytest.mark.parametrize("force", [True, False])
+    def test_actor_has_active_jobs_error_workflow_jobs_message(self, *, force: bool) -> None:
+        from taskq.exceptions import ActorHasActiveJobsError
+
+        err = ActorHasActiveJobsError(
+            actor="my-actor.run-123",
+            active_count=2,
+            status_counts={"running": 1, "pending": 1},
+            force=force,
+            workflow_jobs=True,
+        )
+        assert err.actor == "my-actor.run-123"
+        assert err.active_count == 2
+        assert err.status_counts == {"running": 1, "pending": 1}
+        assert err.workflow_jobs is True
+        msg = str(err)
+        assert "2 active workflow job(s)" in msg
+        assert "cancel_workflow_run" in msg
+        assert "taskq flows cancel" in msg
+        assert "wait for them to finish" not in msg
 
     def test_actor_has_enabled_schedules_error_carries_ids(self) -> None:
         from taskq.exceptions import ActorHasEnabledSchedulesError
