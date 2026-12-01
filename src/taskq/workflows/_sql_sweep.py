@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from taskq._sql_render import render as shared_render
 from taskq.backend._sql_fragments import RECLAIM_CANCEL_LADDER_SQL, WORKFLOW_NODE_ROW_SQL
+from taskq.workflows._sql_status import released_run_slots_cte
 
 # The sweep's lock-first re-derive — one batched statement. The fanout
 # shape beats the per-join round-trip variant on measure: 14.9 ms @ 200
@@ -725,15 +726,23 @@ WITH orphans AS (
     FROM orphans o
     WHERE f.id = o.id
     RETURNING f.id
-)
--- The caller reads ONE scalar
+),
+-- The run's own seat: a reaped root ends the run, so nothing may keep holding
+-- its run_reservations seats. A nodeless root has no running node by
+-- construction, so the cooperative-cancel barrier is satisfied by the shape.
+__released_run_slots__-- The caller reads ONE scalar
 -- through ``fetchval``: a RETURNING f.id here handed the caller the FIRST
 -- reaped row's UUID, and ``int(uuid)`` converts the 128-bit identity into
 -- a garbage row-count (a hash fragment) straight into
 -- ``taskq.sweep.rows``'s sample. The statement answers count(*) — the
 -- number the metric's name promises.
 SELECT count(*) FROM reaped
-"""
+""".replace(
+    "__released_run_slots__",
+    # Why: the fragment is module-constant text holding only the validated
+    # schema token; every value is $-bound.
+    released_run_slots_cte("SELECT id FROM reaped") + "\n",  # noqa: S608
+)
 
 # The hold-stamp wedge (measured in the soak): a non-terminal node row
 # carrying the held representation's stamp (``metadata.hold`` — the

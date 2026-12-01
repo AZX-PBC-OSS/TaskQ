@@ -1,0 +1,215 @@
+"""The run-reservation lifecycle: acquire a run's seats, release them when the
+run drains, and reclaim the ones a dead run left behind.
+
+Three layers defend one invariant — a live run holds its ``run_reservations``
+buckets and a dead run does not:
+
+1. **Transactional release.** Every door that terminalizes a run's root releases
+   its seats in the same transaction, and :func:`release_run_slots_if_drained` is
+   the eager seat: the node whose terminal leaves no live work behind
+   terminalizes the root (and frees the seat) now, instead of at the next sweep
+   tick. A run that already lost its root to an operator cancel reaches the same
+   seat through the same helper once its last body unwinds.
+2. **Acquire-time dead-root steal.** :func:`acquire_run_reservations` takes a
+   dead run's seat when nothing is free, so a crashed run's orphan cannot deny
+   its bucket until the leader notices.
+3. **The reclaim sweep** (:func:`reclaim_dead_run_slots`), the durable backstop
+   behind both, run by the maintenance leader and by ``FlowRunner.tick()``.
+
+All three read the same victim predicate
+(``_sql_status.run_coupled_dead_hold_predicate``): the owning root is terminal
+or absent, and no reservation-scoped node of that run is still running under a
+live lease. That second leg is the cooperative-cancel barrier — a cancel marks
+running bodies cooperatively and they keep working through their unwind, so
+their run's seat must not reach a second run before they finish.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import asyncpg
+import structlog
+
+from taskq.backend._protocol import ConnLike, JobId
+from taskq.constants import DEFAULT_RESERVATION_BACKOFF
+from taskq.exceptions import ReservationUnavailable
+from taskq.obs import get_logger
+from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.workflows._sql import WorkflowSql
+
+__all__ = [
+    "acquire_run_reservations",
+    "read_run_reservation_backlog",
+    "reclaim_dead_run_slots",
+    "release_run_slots_if_drained",
+]
+
+logger: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+
+async def acquire_run_reservations(
+    pool: asyncpg.Pool,
+    wsql: WorkflowSql,
+    *,
+    flow_id: JobId,
+    buckets: Sequence[ConcurrencyReservation],
+    acquire_timeout: float | None = None,
+) -> None:
+    """Take this run's seats in every bucket, or none of them.
+
+    *buckets* are the reservation instances the shared registry carries for the
+    run's declared buckets (one per concrete bucket name); each supplies the
+    bucket's name, its configured ``slots`` count for the shortfall heal, and
+    the keyed mark its rows were materialised with. The list is walked in bucket
+    name order inside ONE transaction, so a denial in any bucket rolls the whole
+    acquisition back and the run never holds a partial set.
+
+    The run's own ``__flow__`` root row is locked first. That is the canonical
+    lock order's first seat and it is also what makes parallel entry nodes of
+    one run safe: they take the root in turn, so the second sees the first's
+    hold and re-enters it (refreshing staleness only — ``acquired_at`` keeps the
+    instant the run took the seat) instead of consuming a second one.
+
+    A run whose root is not live acquires nothing: its rows are terminalizing,
+    the run owes no exclusion, and the node's own claim fence owns its fate.
+
+    *acquire_timeout* bounds the acquisition's pool checkout: the caller's
+    admission window is a bound the acquire must not outlive. Every statement it
+    issues (including the shortfall heal) runs on that one connection, so a
+    saturated pool can never deadlock against a connection this call holds.
+
+    Raises :class:`ReservationUnavailable` when a bucket denies after its own
+    shortfall heal — the admitting caller owns the backoff it then applies.
+    """
+    ordered = sorted(buckets, key=lambda bucket: bucket.name)
+    if not ordered:
+        return
+    async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
+        root_status = await conn.fetchval(wsql.run_reservation_root_lock, flow_id)
+        if root_status != "running":
+            logger.info(
+                "run-reservation-acquire-skipped",
+                flow_id=str(flow_id),
+                root_status=root_status,
+                buckets=[bucket.name for bucket in ordered],
+            )
+            return
+        for bucket in ordered:
+            if await conn.fetchrow(wsql.run_reservation_acquire_bucket, bucket.name, flow_id):
+                continue
+            # The denial's own verdict: ordinary contention (the bucket is full)
+            # denies as-is; only a bucket holding FEWER rows than its
+            # registration declares is a shortfall, and only a shortfall is
+            # healed. The heal runs on THIS connection, inside this transaction —
+            # a second checkout from the same pool while holding one turns pool
+            # saturation into a self-deadlock.
+            slot_rows = int(await conn.fetchval(wsql.run_reservation_slot_count, bucket.name) or 0)
+            if slot_rows >= bucket.slots:
+                logger.info(
+                    "run-reservation-denied",
+                    flow_id=str(flow_id),
+                    bucket_name=bucket.name,
+                    slot_rows=slot_rows,
+                )
+                raise ReservationUnavailable(bucket.name, DEFAULT_RESERVATION_BACKOFF)
+            await bucket.ensure_slots_on(conn)
+            if await conn.fetchrow(wsql.run_reservation_acquire_bucket, bucket.name, flow_id):
+                continue
+            logger.info(
+                "run-reservation-denied",
+                flow_id=str(flow_id),
+                bucket_name=bucket.name,
+                slot_rows=slot_rows,
+                healed=True,
+            )
+            raise ReservationUnavailable(bucket.name, DEFAULT_RESERVATION_BACKOFF)
+
+
+async def release_run_slots_if_drained(
+    pool: asyncpg.Pool,
+    wsql: WorkflowSql,
+    flow_id: JobId,
+    *,
+    acquire_timeout: float | None = None,
+) -> None:
+    """The eager release seat: free this run's seats once nothing is live.
+
+    One O(1) existence probe short-circuits while any reservation-scoped node of
+    the run can still do work, so a run mid-graph costs one indexed read per node
+    terminal and nothing else. With no live work left:
+
+    * the root is still ``running``: the single-run maintenance door terminalizes
+      it and releases the seats in the same statement;
+    * the root is already terminal (the post-cooperative-cancel drain): the
+      standalone release frees the seats directly.
+
+    A store or transport failure here is reported and swallowed: the run's
+    terminal has already committed, and the reclaim sweep is this layer's
+    durable backstop, so a transient fault must not turn a committed node
+    terminal into a worker-level error. A programming error is NOT swallowed —
+    it would otherwise hide behind a warning forever while the seat leaked.
+    """
+    try:
+        async with pool.acquire(timeout=acquire_timeout) as conn:
+            if await conn.fetchval(wsql.run_reservation_live_work, flow_id):
+                return
+            maintained = await conn.fetchrow(wsql.workflow_root_maintain_one, flow_id)
+            if maintained is not None and int(maintained["roots_updated"] or 0):
+                # The maintenance door released the run's seats with the root's
+                # terminal (same transaction, one round trip).
+                return
+            await conn.execute(wsql.release_dead_run_slots_for_flow, [flow_id])
+    except (
+        asyncpg.PostgresError,
+        asyncpg.InterfaceError,
+        TimeoutError,
+        OSError,
+    ) as exc:  # Why: the terminal that made this run drainable already committed and the reclaim sweep is the durable backstop; only store/transport shapes are tolerated, so a bug in this path still surfaces.
+        logger.warning(
+            "run-reservation-eager-release-failed",
+            flow_id=str(flow_id),
+            error_class=type(exc).__name__,
+            error=str(exc)[:200],
+        )
+
+
+async def reclaim_dead_run_slots(
+    pool: asyncpg.Pool,
+    wsql: WorkflowSql,
+    *,
+    batch_size: int,
+    acquire_timeout: float | None = None,
+) -> int:
+    """One bounded reclaim batch: free the seats of dead runs.
+
+    Each call is one statement with its own committed transaction, so the
+    caller's drain loop bounds the whole tick and a stopped drain is a pause
+    rather than a rollback. The statement's ``LIMIT`` window is MATERIALIZED,
+    which is what makes the bound real (an inlined window could move more rows
+    than the LIMIT admits).
+
+    Returns the seats this batch freed.
+    """
+    async with pool.acquire(timeout=acquire_timeout) as conn:
+        reclaimed = await conn.fetchval(wsql.reclaim_dead_run_slots, batch_size)
+    return int(reclaimed or 0)
+
+
+async def read_run_reservation_backlog(conn: ConnLike, wsql: WorkflowSql) -> tuple[int, int, float]:
+    """The leader's read-only backlog sample: ``(live, reclaimable, oldest_age)``.
+
+    ``live`` counts holds whose run is still alive or still draining;
+    ``reclaimable`` counts the holds the sweep should take; ``oldest_age`` is the
+    age in seconds of the oldest reclaimable hold (``0.0`` when none is due).
+    Together they separate a healthy fleet from one whose reclaim keeps failing —
+    the distinction the per-bucket slots-used count cannot make.
+    """
+    row = await conn.fetchrow(wsql.run_reservation_backlog)
+    if row is None:  # pragma: no cover - an aggregate always returns one row
+        return (0, 0, 0.0)
+    return (
+        int(row["live_holds"] or 0),
+        int(row["reclaimable_holds"] or 0),
+        float(row["oldest_reclaimable_age_seconds"] or 0.0),
+    )

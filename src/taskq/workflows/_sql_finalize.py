@@ -15,7 +15,11 @@ from typing import Final
 
 from taskq.backend._sql_fragments import double_braces, emit_park_predicate
 from taskq.workflows._sql_claim import current_claim_join
-from taskq.workflows._sql_status import CLAIMABLE_MARKERS_SQL, ordinary_member_predicate
+from taskq.workflows._sql_status import (
+    CLAIMABLE_MARKERS_SQL,
+    ordinary_member_predicate,
+    released_run_slots_cte,
+)
 
 #: the collect's ``failures`` jsonb truncates here — over the cap the join row
 #: compacts to the bounded summary (the ``__truncated__`` marker + the ledger
@@ -1281,7 +1285,8 @@ SELECT (SELECT count(*) FROM blocked) AS blocked,
 #: statement deliberately carries NO second lock-acquisition CTE — one
 #: root-lock owner per transaction, never two.
 WF_FLOW_FAILED_GATED_SQL = (
-    """\
+    (
+        """\
 WITH failed AS (
     UPDATE {schema}.jobs f
     SET status = 'failed',
@@ -1310,14 +1315,26 @@ WITH failed AS (
                               AND n.metadata->>'blocking_reason'
                                   IN (__CLAIMABLE_MARKERS__)))))
             AND """
-    + ordinary_member_predicate("n")
-    + """
+        + ordinary_member_predicate("n")
+        + """
       )
     RETURNING f.id
-)
-SELECT (SELECT count(*) FROM failed)::int AS flow_failed
+),
+-- The run's own seat: a gated root failure ends the run right here, so its
+-- run_reservations hold is released in the same transaction (the barrier
+-- withholds the release while a cooperatively marked node still unwinds —
+-- that node's own terminal is then the release's door).
+__released_run_slots__SELECT (SELECT count(*) FROM failed)::int AS flow_failed
 """
-).replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
+    )
+    .replace(
+        "__released_run_slots__",
+        # Why: the fragment is module-constant text holding only the validated
+        # schema token; every value is $-bound.
+        released_run_slots_cte("SELECT id FROM failed") + "\n",
+    )
+    .replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
+)
 
 
 # The absorbed fan-in (the collect / maybe policies): a failed child whose

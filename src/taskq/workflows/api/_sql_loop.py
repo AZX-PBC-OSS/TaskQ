@@ -18,7 +18,11 @@ from taskq._sql_render import render as shared_render
 from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE
 from taskq.workflows._sql_claim import current_claim_join
 from taskq.workflows._sql_finalize import validated_reservation_width
-from taskq.workflows._sql_status import CLAIMABLE_MARKERS_SQL, ordinary_member_predicate
+from taskq.workflows._sql_status import (
+    CLAIMABLE_MARKERS_SQL,
+    ordinary_member_predicate,
+    released_run_slots_cte_for_drained_graph,
+)
 
 __all__ = ["render_loop_sql"]
 
@@ -400,8 +404,12 @@ flow_terminal AS (
       AND f.status NOT IN {terminal}
       AND NOT EXISTS (SELECT 1 FROM settled WHERE cooperative)
     RETURNING f.id
-)
-SELECT (SELECT count(*) FROM loop_row) AS loop_exhausted,
+),
+-- The run's own seat: a root this exhaust terminalized owes no run_reservations
+-- hold, and the release rides this transaction. The gated failure above only
+-- flips the root once no cooperatively marked sibling is still running, so the
+-- cooperative-cancel barrier holds whenever this CTE can match.
+__released_run_slots__SELECT (SELECT count(*) FROM loop_row) AS loop_exhausted,
        (SELECT count(*) FROM flow_terminal) AS flow_terminalized,
        -- The cancellation read: true means this exhaustion wrote nothing and
        -- the caller applies the engine's cancelled terminal instead.
@@ -421,6 +429,12 @@ SELECT (SELECT count(*) FROM loop_row) AS loop_exhausted,
            AS notify_targets
 """.replace("__ordinary_member__", _LOOP_ORDINARY_MEMBER_SQL)
     .replace("__sibling_settle__", _LOOP_SIBLING_SETTLE_SQL)
+    .replace(  # Why: the fragment is module-constant text holding only the validated
+        # schema token; every value is $-bound.
+        "__released_run_slots__",
+        released_run_slots_cte_for_drained_graph("SELECT id FROM flow_terminal")  # noqa: S608
+        + "\n",
+    )
     .replace(
         "__sibling_scan__",
         _sibling_scan_sql(
@@ -564,8 +578,16 @@ flow_terminal AS (
           SELECT 1 FROM settled st
           WHERE st.cooperative AND st.flow_id = f.id
       )
-)
-SELECT id, flow_id,
+    -- The winner's own id, so the run-slot release below can name the runs this
+    -- batch terminalized (a data-modifying CTE exposes nothing without
+    -- RETURNING).
+    RETURNING f.id
+),
+-- The runs' own seats: every root this batch terminalized owes no
+-- run_reservations hold, and the releases ride this transaction. The gated
+-- failure above only flips a root once no cooperatively marked sibling is still
+-- running, so the cooperative-cancel barrier holds whenever this CTE matches.
+__released_run_slots__SELECT id, flow_id,
        -- THE SETTLED SIBLINGS for the caller's in-transaction post-win fence.
        -- Scope each aggregate to THIS winner's flow: the caller concatenates
        -- the winners' sets, so a batch-wide aggregate repeated on every row
@@ -585,6 +607,12 @@ SELECT id, flow_id,
 FROM loop_row
 """.replace("__ordinary_member__", _LOOP_ORDINARY_MEMBER_SQL)
     .replace("__sibling_settle__", _LOOP_SIBLING_SETTLE_SQL)
+    .replace(  # Why: the fragment is module-constant text holding only the validated
+        # schema token; every value is $-bound.
+        "__released_run_slots__",
+        released_run_slots_cte_for_drained_graph("SELECT id FROM flow_terminal")  # noqa: S608
+        + "\n",
+    )
     .replace(
         "__sibling_scan__",
         _sibling_scan_sql(

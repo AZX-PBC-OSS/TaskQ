@@ -655,6 +655,22 @@ async def _stage_grandparent(
     )
     compiled = grandparent_app.get(grandparent_name)
     grandparent_claim = await FlowRunner(compiled, wf_pool, wf_schema).create_flow()
+    # A LIVE grandparent still has work to do: a scheduled follow-up node (not
+    # yet due, so the fleet's dispatch never claims it) keeps the run live after
+    # its spawn node finishes — which is the shape under test, since a guarded
+    # run with no live work is finalized (and its root made terminal) by that
+    # node's own terminal.
+    follow_up = JobId(new_uuid())
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs '  # noqa: S608
+        "(id, actor, queue, payload, status, step_key, metadata, fairness_key, "
+        "scheduled_at, max_attempts, retry_kind) "
+        "VALUES ($1, 'wf', 'default', '{}'::jsonb, 'pending', 'follow_up', "
+        "$2::jsonb, $3, clock_timestamp() + interval '1 hour', 1, 'transient')",
+        follow_up,
+        json.dumps({"flow_id": str(grandparent_claim.flow_id)}),
+        str(grandparent_claim.flow_id),
+    )
     parent_app.get(parent_name)  # the spawn's child must be compiled in this process
     await _seed_actor_config(wf_conn, wf_schema, "wf")
     worker = await _register_capable_worker(wf_pool, wf_schema, dsn)
@@ -670,6 +686,12 @@ async def _stage_grandparent(
     )
     assert parent_root is not None
     if terminal:
+        # The run is over: the grandparent's remaining work closes with the root.
+        await wf_conn.execute(
+            f"UPDATE \"{wf_schema}\".jobs SET status = 'succeeded', "  # noqa: S608
+            "finished_at = clock_timestamp() WHERE id = $1",
+            follow_up,
+        )
         await wf_conn.execute(
             f"UPDATE \"{wf_schema}\".jobs SET status = 'succeeded' WHERE id = $1",  # noqa: S608
             grandparent_claim.flow_id,

@@ -124,6 +124,7 @@ from taskq.constants import (
 from taskq.cron import CronScheduleSpec
 from taskq.obs import (  # pyright: ignore[reportPrivateUsage]  # Why: the sweep-health caches are module-level singletons owned by the obs layer; the demotion path clears them directly (see health.py for the same seam).
     _otel,
+    clear_run_reservations_cache,
     get_logger,
     get_meter,
     record_election_attempt,
@@ -759,6 +760,11 @@ class MaintenanceLeader:
         update_queue_live_workers_cache({})
         update_queue_utilization_cache({})
         update_reservation_slots_cache({})
+        # The run-coupled hold split is the same leader-sample authority, and it
+        # clears to ABSENT rather than zero: a demoted process exporting zeros
+        # would assert that no run holds any seat, under a leader that no longer
+        # samples them.
+        clear_run_reservations_cache()
         update_stranded_jobs_cache({})
         # The cancel-pending gauge is the same leader-sample authority
         # (the queue-depth loop's read): a demoted process that kept its

@@ -66,6 +66,9 @@ from taskq.worker._leader_shared import (  # pyright: ignore[reportPrivateUsage]
     _EXPIRY_CTE_SQL,
     _run_prune_archive_batch,
 )
+from taskq.workflows._sql_run_reservation import (  # pyright: ignore[reportPrivateUsage]  # Why: again — the production statement, not a copy.
+    RECLAIM_DEAD_RUN_SLOTS_SWEEP_SQL,
+)
 
 _WRITE_RE = re.compile(r"\b(UPDATE|DELETE)\b")
 
@@ -385,6 +388,33 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "ONE failed parent's edges (the blocked joins counting it, their "
         "still-non-terminal peer parents, the one flow root) — bounded by "
         "the join's declared fan-in, never the backlog",
+    ),
+    "WORKFLOW_ROOT_MAINTAIN_ONE_SQL": (
+        "WHERE f.id = $1::uuid",
+        "the single-run root-maintenance door: the same derivation as the "
+        "sweep's batch shape, keyed to ONE run root by its own primary key "
+        "($1::uuid) instead of a LIMIT-ed window — the write set is that run's "
+        "root row plus, through the CTE, that run's own run-coupled seats, so "
+        "it cannot grow with any backlog",
+    ),
+    "_ROOT_MAINTAIN_ROOTS_ONE": (
+        "WHERE f.id = $1::uuid",
+        "the single-run door's roots window (a fragment of the statement "
+        "registered above): one root, by primary key, never a scan",
+    ),
+    "RUN_RESERVATION_ROOT_LOCK_SQL": (
+        "WHERE id = $1::uuid",
+        "the run-reservation acquire's root seat: a PRIMARY-KEY read whose "
+        "``FOR UPDATE`` locks exactly the acquiring run's own __flow__ row — "
+        "one row, keyed by the run id, never a backlog scan",
+    ),
+    "RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL": (
+        "WHERE rs.job_id = ANY($1::uuid[])",
+        "the standalone run-slot release: the caller's bound is the array it "
+        "binds (one eager drain, the terminalized roots of a bounded batch, or "
+        "one sweep pass), and each named run holds at most the buckets its own "
+        "declaration named — the row set is bounded by the caller, never by a "
+        "backlog scan",
     ),
     "WF_FLOW_FAILED_GATED_SQL": (
         "WHERE f.id = $1::uuid",
@@ -852,6 +882,7 @@ _WINDOWED_WRITE_STATEMENTS: dict[str, str] = {
     "_SWEEP_IDLE_KEYED_SLOTS_SQL": _SWEEP_IDLE_KEYED_SLOTS_SQL,
     "_PRUNE_OLD_BATCHES_SQL": _PRUNE_OLD_BATCHES_SQL,
     "_ABORT_BATCH_JOBS_SQL": _ABORT_BATCH_JOBS_SQL,
+    "RECLAIM_DEAD_RUN_SLOTS_SWEEP_SQL": RECLAIM_DEAD_RUN_SLOTS_SWEEP_SQL,
 }
 
 

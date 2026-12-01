@@ -48,6 +48,12 @@ _LEADER_ONLY_GAUGES: tuple[tuple[str, str, str], ...] = (
     ("taskq.queue.live_workers", "_queue_live_workers_gauge", "1"),
     ("taskq.queue.utilization", "_queue_utilization_gauge", "1"),
     ("taskq.reservation.slots_used", "_reservation_slots_gauge", "1"),
+    ("taskq.reservation.run_holds", "_run_reservations_gauge", "1"),
+    (
+        "taskq.reservation.oldest_reclaimable_run_hold_seconds",
+        "_run_reservations_oldest_age_gauge",
+        "s",
+    ),
     ("taskq.jobs.stranded", "_stranded_jobs_gauge", "1"),
     (
         "taskq.maintenance_leader.lease_expires_in_seconds",
@@ -61,6 +67,10 @@ _CALLBACKS: dict[str, str] = {
     "taskq.queue.live_workers": "_observe_queue_live_workers",
     "taskq.queue.utilization": "_observe_queue_utilization",
     "taskq.reservation.slots_used": "_observe_reservation_slots",
+    "taskq.reservation.run_holds": "_observe_run_reservations",
+    "taskq.reservation.oldest_reclaimable_run_hold_seconds": (
+        "_observe_oldest_reclaimable_run_hold"
+    ),
     "taskq.jobs.stranded": "_observe_stranded_jobs",
     "taskq.maintenance_leader.lease_expires_in_seconds": "_observe_leader_lease_expires_in_seconds",
 }
@@ -134,6 +144,7 @@ def _reset_leader_caches() -> Iterator[None]:  # pyright: ignore[reportUnusedFun
     obs_mod.update_queue_live_workers_cache({})
     obs_mod.update_queue_utilization_cache({})
     obs_mod.update_reservation_slots_cache({})
+    obs_mod.update_run_reservations_cache(live=0, reclaimable=0, oldest_reclaimable_age_seconds=0.0)
     obs_mod.update_stranded_jobs_cache({})
     otel_mod.clear_leader_lease_expires_in_seconds()
 
@@ -149,6 +160,9 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     obs_mod.update_queue_live_workers_cache({"default": 2})
     obs_mod.update_queue_utilization_cache({"default": 3.5})
     obs_mod.update_reservation_slots_cache({"bucket_a": 3})
+    obs_mod.update_run_reservations_cache(
+        live=2, reclaimable=1, oldest_reclaimable_age_seconds=45.0
+    )
     obs_mod.update_stranded_jobs_cache({("ghost_actor", "no_actor_config"): 2})
     obs_mod.record_leader_lease_expires_in_seconds("w1", 30.0)
 
@@ -157,6 +171,10 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     assert [p.value for p in _points(reader, "taskq.queue.live_workers")] == [2]
     assert [p.value for p in _points(reader, "taskq.queue.utilization")] == [3.5]
     assert [p.value for p in _points(reader, "taskq.reservation.slots_used")] == [3]
+    assert sorted(p.value for p in _points(reader, "taskq.reservation.run_holds")) == [1, 2]
+    assert [
+        p.value for p in _points(reader, "taskq.reservation.oldest_reclaimable_run_hold_seconds")
+    ] == [45.0]
     assert [p.value for p in _points(reader, "taskq.jobs.stranded")] == [2]
     assert [
         p.value for p in _points(reader, "taskq.maintenance_leader.lease_expires_in_seconds")

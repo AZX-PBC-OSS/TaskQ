@@ -725,6 +725,11 @@ _WF_ARMS = (
     "wf_loop_budget",
     "wf_phantom_reap",
     "wf_cancelled_claims",
+    # Run-scoped strict exclusion's third leak-defense layer: a run that died
+    # holding its run_reservations seats is reclaimed from a bounded window,
+    # behind the same cooperative-cancel barrier the release doors obey. Pure
+    # append, same as every arm before it.
+    "wf_run_reservation_reclaim",
     "wf_nodeless_root_reap",
     "wf_progress_ring_prune",
     # the cross-run cache's step-cache expiry arm: pure append, same as every arm before.
@@ -809,6 +814,68 @@ async def test_audit_wf_arms_are_pure_appends_after_the_legacy_block(
     for name in _WF_ARMS:
         assert ("metric_rows", name, 0) in capable_events
         assert ("success", name) in capable_events
+
+
+async def test_run_reservation_reclaim_drains_bounded_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reclaim backlog larger than one window drains within the tick, with
+    each call bounded by the configured batch size and pool-checkout timeout."""
+    import taskq.workflows._run_reservations as run_reservations
+
+    calls: list[tuple[object, object]] = []
+    results = deque([1, 0])
+
+    async def scripted_reclaim(*_args: object, **kwargs: object) -> int:
+        calls.append((kwargs.get("batch_size"), kwargs.get("acquire_timeout")))
+        return results.popleft()
+
+    monkeypatch.setattr(run_reservations, "reclaim_dead_run_slots", scripted_reclaim)
+    capable_backend = ScriptedBackend(_success_scripts())
+    capable_backend.workflow_sweeps_capable = True  # type: ignore[reportAttributeAccessIssue]  # Why: the production gate is a capability-attribute probe.
+    await _run_one_tick(
+        new_sweeps,
+        monkeypatch,
+        backend=capable_backend,
+        conn=_success_conn(),
+        until=lambda _events: len(calls) >= 2,
+        EVENT_WRITER_BATCH_SIZE="3",
+        DISPATCHER_COMMAND_TIMEOUT="2.5",
+    )
+
+    assert calls == [(3, 2.5), (3, 2.5)]
+
+
+async def test_run_reservation_reclaim_timeout_has_no_false_row_sample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reclaim arm's failed batch emits duration and its loop-named timeout,
+    never a zero-row/success sample for a statement that did not commit."""
+    import taskq.workflows._run_reservations as run_reservations
+
+    async def timed_out_reclaim(*_args: object, **_kwargs: object) -> int:
+        raise TimeoutError("reclaim checkout timed out")
+
+    monkeypatch.setattr(run_reservations, "reclaim_dead_run_slots", timed_out_reclaim)
+    capable_backend = ScriptedBackend(_success_scripts())
+    capable_backend.workflow_sweeps_capable = True  # type: ignore[reportAttributeAccessIssue]  # Why: the production gate is a capability-attribute probe.
+    events = await _run_one_tick(
+        new_sweeps,
+        monkeypatch,
+        backend=capable_backend,
+        conn=_success_conn(),
+        until=lambda entries: ("metric_duration", "wf_run_reservation_reclaim") in entries,
+    )
+
+    name = "wf_run_reservation_reclaim"
+    assert ("metric_duration", name) in events
+    assert ("timeout", name) in events
+    assert not [entry for entry in events if entry[0] == "metric_rows" and entry[1] == name]
+    assert ("success", name) not in events
+    assert any(
+        entry[0] == "warn" and entry[1] == "sweep-wf-run-reservation-reclaim-failed"
+        for entry in events
+    )
 
 
 async def test_audit_the_hold_stamp_reconcile_drains_within_its_tick(

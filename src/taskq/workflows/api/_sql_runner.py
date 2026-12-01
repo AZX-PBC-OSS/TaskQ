@@ -519,7 +519,8 @@ WITH flipped AS (
     WHERE {schema}.jobs.id = $1
       AND status NOT IN ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned')
     RETURNING {schema}.jobs.id, status::text AS to_state,
-              OLD.status::text AS from_state
+              OLD.status::text AS from_state,
+              (metadata ? 'run_reservations') AS run_reserved
 ), evt AS (
     -- THE AUDIT LEG (the operator's march's battery finding): the
     -- cancel's flip IS a mutation — the events reader gets the
@@ -531,7 +532,7 @@ WITH flipped AS (
                               'error_class', '{wf_cancelled_class}')
     FROM flipped f
 )
-SELECT id FROM flipped
+SELECT id, run_reserved FROM flipped
 """
 
 

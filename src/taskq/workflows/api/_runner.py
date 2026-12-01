@@ -1210,7 +1210,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # and claims its rows too (the fleet door needs nothing: the
             # child's rows are queue-dispatched like any flow's).
             ran |= await self._drive_descendants(flow_id, execute=execute)
-        from taskq.workflows._sweep import drain_outbox, sweep_join_rederive
+        from taskq.workflows._sweep import DEFAULT_BATCH_SIZE, drain_outbox, sweep_join_rederive
 
         await sweep_join_rederive(self.pool, self.wsql)
         # the child's terminal is the join hold's resolver — the arm runs after
@@ -1235,6 +1235,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         from taskq.workflows._sweep import sweep_hold_stamps
 
         await sweep_hold_stamps(self.pool, self.wsql)
+        # The reclaim arm mirrors the leader's: a run that died holding its
+        # run_reservations seats must not deny its bucket until the fleet's
+        # leader happens to run the same sweep — the in-process driver owns the
+        # same belt. One bounded batch per tick (the dev loop's arms are
+        # per-tick, never backlog-proportional).
+        from taskq.workflows._run_reservations import reclaim_dead_run_slots
+
+        await reclaim_dead_run_slots(
+            self.pool,
+            self.wsql,
+            batch_size=DEFAULT_BATCH_SIZE,
+            acquire_timeout=self._acquire_timeout,
+        )
         await drain_outbox(self.pool, self.wsql)
         from taskq.workflows.api._hitl import sweep_due_timers
 
@@ -1855,8 +1868,28 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # 'crashed' vocabulary.
                 span.set_attribute("taskq.outcome", "crashed")
                 raise
+            finally:
+                # THE EAGER RUN-SLOT RELEASE: a guarded run owes its
+                # run_reservations seats only while its graph is live, so the
+                # node terminal that leaves no live work behind frees them now
+                # rather than at the next sweep tick. Gated on the run's own
+                # compiled declaration, so an ordinary workflow pays no query at
+                # all; the helper's O(1) probe short-circuits every mid-graph
+                # terminal. Runs on the failure path too — the probe decides
+                # from the rows, not from this attempt's outcome.
+                if self._run_reservation_decls:
+                    await self._release_run_slots_if_drained(flow_id)
             finish_step_span(span, outcome)
             return outcome
+
+    async def _release_run_slots_if_drained(self, flow_id: JobId) -> None:
+        """The eager run-slot release for one drained run (the claim tail's
+        seat; see :func:`taskq.workflows._run_reservations.release_run_slots_if_drained`)."""
+        from taskq.workflows._run_reservations import release_run_slots_if_drained
+
+        await release_run_slots_if_drained(
+            self.pool, self.wsql, flow_id, acquire_timeout=self._acquire_timeout
+        )
 
     async def _execute_claimed_tail(
         self,

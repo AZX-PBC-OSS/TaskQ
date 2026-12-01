@@ -227,6 +227,15 @@ _NAME_MAP: list[tuple[str, str, str]] = [
     # test_rt_worker_rule_files builds its allowed set from this map — a
     # rule file may only cite series a real scrape serves).
     ("taskq.wf_progress_nodes_total", "taskq_wf_progress_nodes_total", "gauge"),
+    # The run-coupled reservation hold split and its oldest-due age: the two
+    # series that separate a fleet whose strict-exclusion seats are all
+    # legitimately held from one whose reclaim is not landing.
+    ("taskq.reservation.run_holds", "taskq_reservation_run_holds", "gauge"),
+    (
+        "taskq.reservation.oldest_reclaimable_run_hold_seconds",
+        "taskq_reservation_oldest_reclaimable_run_hold_seconds",
+        "gauge",
+    ),  # ends in the unit word "seconds"
 ]
 
 _RULES_YAML = (
@@ -470,6 +479,16 @@ def _populate_all_instruments(meter: Any) -> None:
         "taskq.wf_progress_nodes_total",
         unit="1",
         callbacks=[lambda _: [Observation(3, {"workflow": "w", "state": "blocked"})]],
+    )
+    meter.create_observable_gauge(
+        "taskq.reservation.run_holds",
+        unit="1",
+        callbacks=[lambda _: [Observation(2, {"state": "live"})]],
+    )
+    meter.create_observable_gauge(
+        "taskq.reservation.oldest_reclaimable_run_hold_seconds",
+        unit="s",
+        callbacks=[lambda _: [Observation(0.0)]],
     )
 
 

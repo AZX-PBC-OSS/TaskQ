@@ -59,16 +59,19 @@ class FakeConn:
         *,
         fetchval_result: object = None,
         fetch_rows: list[dict[str, object]] | None = None,
+        fetchrow_result: Mapping[str, object] | None = None,
         execute_result: str = "DELETE 0",
         fetch_exc: BaseException | None = None,
     ) -> None:
         self._fetchval_result = fetchval_result
         self._fetch_rows = fetch_rows
+        self._fetchrow_result = fetchrow_result
         self._execute_result = execute_result
         self._fetch_exc = fetch_exc
         self.fetchval_calls: list[tuple[str, tuple[object, ...]]] = []
         self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
         self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.fetchrow_calls: list[tuple[str, tuple[object, ...]]] = []
 
     async def fetchval(self, sql: str, *args: object) -> object:
         self.fetchval_calls.append((sql, args))
@@ -85,7 +88,8 @@ class FakeConn:
         return self._fetch_rows if self._fetch_rows is not None else []
 
     async def fetchrow(self, sql: str, *args: object) -> object | None:
-        return None
+        self.fetchrow_calls.append((sql, args))
+        return self._fetchrow_result
 
     async def close(self) -> None:
         pass
@@ -95,6 +99,13 @@ class FakeConn:
 
     def transaction(self) -> _FakeTransaction:
         return _FakeTransaction()
+
+
+class _WorkflowCapableBackend:
+    """The one capability marker the sampler's workflow gate reads (the other
+    leader arms are not exercised by these loop units)."""
+
+    workflow_sweeps_capable = True
 
 
 class FakePool:
@@ -904,6 +915,42 @@ async def test_reservation_slots_loop_success_updates_cache() -> None:
 
     assert conn.fetch_calls, "reservation-slots fetch should run when leader"
     assert "reservation_slots" in conn.fetch_calls[0][0]
+    assert not conn.fetchrow_calls, (
+        "the run-coupled backlog read must stay off a backend without the "
+        "workflow_sweeps_capable marker"
+    )
+
+
+async def test_reservation_slots_loop_publishes_the_run_hold_split() -> None:
+    """On a workflow-capable backend the same leader tick publishes the
+    live-vs-reclaimable run-hold split and the oldest-due age: the series that
+    separate legitimately held seats from a reclaim that is not landing."""
+    import taskq.obs._otel as otel_mod
+
+    rows = [{"bucket_name": "gpu", "count": 2}]
+    backlog = {
+        "live_holds": 3,
+        "reclaimable_holds": 1,
+        "oldest_reclaimable_age_seconds": 42.0,
+    }
+    conn = FakeConn(fetch_rows=rows, fetchrow_result=backlog)
+    pool = FakePool(conn=conn)
+    backend = _WorkflowCapableBackend()
+    leader = _make_leader(backend=backend, deps=_make_deps(dispatcher_pool=pool, is_leader=True))
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader._reservation_slots_loop(shutdown))
+    await wait_for_condition(
+        lambda: bool(conn.fetchrow_calls),
+        description="the run-coupled backlog read must run on a workflow-capable backend",
+    )
+    await _stop_loop(task, shutdown, delay=0.0)
+
+    assert "reservation_slots" in conn.fetchrow_calls[0][0]
+    assert otel_mod._run_reservations_cache == {  # pyright: ignore[reportPrivateUsage]  # Why: the gauge cache is the observable the loop publishes; the callbacks read this exact global.
+        "live": 3.0,
+        "reclaimable": 1.0,
+        "oldest_age": 42.0,
+    }
 
 
 async def test_reservation_slots_loop_sampling_failure_is_warned() -> None:
