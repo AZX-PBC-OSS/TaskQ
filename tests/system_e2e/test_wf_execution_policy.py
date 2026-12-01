@@ -17,7 +17,7 @@ import pytest
 
 from taskq._ids import new_uuid
 from taskq.workflows import FlowRunner
-from tests.system_e2e._harness import WorkerProc, reap
+from tests.system_e2e._harness import WorkerProc, graceful_stop, reap
 from tests.system_e2e._wf_app import (
     MARCH_FLOWS,
     clear_e2e_release_gate,
@@ -94,11 +94,48 @@ async def test_two_process_chain_policy_capacity_and_late_priority(
     assert pool is not None
     conn = await asyncpg.connect(pg_dsn)
     try:
-        fleet = await spawn_wf_fleet(conn, pg_dsn, schema, ["policy-a", "policy-b"])
+        # Use the minimum supported fallback poll (0.5s) so the non-holding peer
+        # actively contends while both processes are live and claims promptly
+        # once the sole holder drains.
+        fleet = await spawn_wf_fleet(
+            conn,
+            pg_dsn,
+            schema,
+            ["policy-a", "policy-b"],
+            extra_env={"TASKQ_NOTIFY_POLL_INTERVAL": "0.5"},
+        )
+        worker_names_by_id: dict[str, str] = {}
+        for name, pod in fleet.items():
+            wid = await conn.fetchval(
+                f'SELECT id::text FROM "{schema}".workers WHERE pid = $1',
+                pod.proc.pid,
+            )
+            assert wid is not None
+            worker_names_by_id[str(wid)] = name
 
         # Eight real chain records share one strict slot across two processes.
+        reserved_started = asyncio.get_running_loop().time()
         reserved_flow = await _run(pool, schema, "policy_reserved_fleet")
-        verdict, measured = await _wait_policy_root(conn, schema, reserved_flow, bound_s=90)
+        # With immediate release-point wakes on workflow completion, the first
+        # holder can re-claim the single slot within a millisecond and drain all
+        # eight records before a peer's fallback poll lands in the gap. Once at
+        # least one attempt has completed under simultaneous two-process
+        # contention, gracefully drain the sole holder (if only one has claimed
+        # so far) so the peer deterministically takes over the released slot.
+        async with asyncio.timeout(45):
+            while True:
+                partial = await _attempt_rows(conn, schema, reserved_flow)
+                if len(partial) >= 1:
+                    seen_workers = {row["worker_id"] for row in partial}
+                    if len(seen_workers) == 1 and len(partial) < 8:
+                        sole_holder = worker_names_by_id[next(iter(seen_workers))]
+                        rc = await asyncio.to_thread(graceful_stop, fleet.pop(sole_holder))
+                        assert rc == 0, f"{sole_holder} exited rc={rc}"
+                    break
+                await asyncio.sleep(0.05)
+
+        verdict, _ = await _wait_policy_root(conn, schema, reserved_flow, bound_s=90)
+        measured = asyncio.get_running_loop().time() - reserved_started
         print(f"[policy-reserved] terminal measured={measured:.3f}s bound=90s")
         assert verdict == "succeeded"
         attempts = await _attempt_rows(conn, schema, reserved_flow)
