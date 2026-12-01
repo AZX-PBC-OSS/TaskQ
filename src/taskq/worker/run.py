@@ -164,11 +164,14 @@ _consumer_log: structlog.stdlib.BoundLogger = get_logger(f"{__name__}.consumer")
 _reg_log: structlog.stdlib.BoundLogger = get_logger(f"{__name__}.registration")
 _startup_log: structlog.stdlib.BoundLogger = get_logger(f"{__name__}.startup")
 
-_SLOT_REFILL_POLL_SECONDS: Final[float] = 0.1
-"""Fallback bound for the producer's slot-refill wait, the value the
-fixed sleep it replaced polled at: a slot-freed event that is never set
-(broken wiring, a consumer-less worker) still leaves the producer
-re-checking on this cadence rather than parked forever."""
+_SLOT_REFILL_POLL_SECONDS: Final[float] = 1.0
+"""Fallback bound for the producer's slot-refill wait: a slot-freed
+event that is never set (broken wiring, a consumer-less worker) still
+leaves the producer re-checking on this cadence rather than parked
+forever. A release never waits the bound out — consumers signal the
+event synchronously — but a saturated worker whose jobs outlast it does
+expire it once a second with nothing to claim: the safety net's own idle
+cost, 1 Hz against the retired poll's 10 Hz."""
 
 _POLL_JITTER_FRACTION: Final[float] = 0.1
 """Multiplicative jitter band for the fallback poll wait and the claim cooldown."""
@@ -283,11 +286,14 @@ async def producer_loop(
     Exits cleanly when either ``shutdown_event`` or ``producer_stop_event``
     is set.
 
-    ``slot_freed_event`` is set by the consumer loops at the two
-    slot-release points, when a ``local_queue.get()`` drains a queue
-    slot, and when a job's ``active_jobs`` registration ends; the
-    bootstrap wires one shared event into this loop and every consumer.
-    ``rng`` supplies the
+    ``slot_freed_event`` is set by the consumer loops on every exit path
+    that releases a slot: a claimed job completing, failing, or being
+    released (each ``resolve_claim``/``deregister`` that lowers
+    ``active_jobs.count() + intent_count()``), so the bootstrap wires one
+    shared event into this loop and every consumer. A queue-to-intent
+    take (``local_queue.get()`` + ``mark_claimed()``) moves a slot
+    between the queue and the intent count and changes net availability
+    by zero, so it signals nothing. ``rng`` supplies the
     fallback-poll jitter (a test seam; production uses the module RNG
     seeded per process). Both default to standalone behaviour: a private
     event nobody sets degrades the slot-refill wait to the fallback
@@ -303,12 +309,13 @@ async def producer_loop(
     pooled = role_reaches_pooler(settings, direct_role=True)
     poll_interval = settings.notify_poll_interval if notify_enabled else settings.poll_interval
     rng_source = rng if rng is not None else _PRODUCER_RNG
-    # Wakes this producer at the consumers' two slot-release points: a
-    # local_queue.get() draining a queue slot, and a job's active_jobs
-    # deregister freeing an active slot (see the saturation branch
-    # below). None keeps the loop standalone: a private event nobody
-    # sets degrades the bounded wait to exactly the fixed-cadence poll
-    # it replaces.
+    # Wakes this producer when a consumer releases a slot: any exit
+    # path that lowers active jobs plus claim intents (a completion's
+    # deregister, an early release's resolve_claim). A queue-to-intent
+    # take changes net availability by zero and signals nothing (see
+    # the saturation branch below). None keeps the loop standalone: a
+    # private event nobody sets degrades the bounded wait to exactly
+    # the fixed-cadence poll it replaces.
     slot_freed = slot_freed_event if slot_freed_event is not None else asyncio.Event()
 
     _producer_log.info(
@@ -387,12 +394,15 @@ async def producer_loop(
                 - deps.active_jobs.intent_count()
             )
             if available <= 0:
-                # All consumer slots busy and the local queue full. A
-                # consumer's get() frees a queue slot and a job's
-                # completion (deregister) frees an active slot, the
-                # consumer loops set slot_freed at exactly those two
-                # points, so the next claim begins the moment either
-                # lands instead of on the next poll tick.
+                # All consumer slots busy and the local queue full. The
+                # only consumer move that lowers active jobs plus claim
+                # intents is a slot release (the resolve_claim/deregister
+                # that ends a claim's occupancy), and the consumer loops
+                # set slot_freed exactly there, so the next claim begins
+                # the moment one lands instead of on the next poll tick.
+                # A take that only moves a slot between queue and intent
+                # (get() + mark_claimed()) stays silent: net availability
+                # is unchanged and a wake would re-park the producer.
                 # Bounded, not bare: an event that is never set (broken
                 # wiring, a consumer-less worker) must still leave this
                 # loop re-checking on the fallback cadence.
@@ -548,16 +558,16 @@ async def producer_loop(
             )
             stop_wait = asyncio.create_task(producer_stop_event.wait())
             shutdown_wait = asyncio.create_task(shutdown_event.wait())
-            # A consumer's slot release (get() or deregister) is itself a
-            # wake: an empty round caused by a closed admission gate (the
-            # queue-cap damper admits nothing while a running cohort holds
-            # the cap) self-corrects the moment that cohort completes, and
-            # the completion's release lands here as this event. Without
-            # it the producer sleeps the full fallback poll (5s shipped)
-            # with pending work, free slots, and an idle DB: the burst
-            # cadence collapses to one cohort per poll. An empty round
-            # on a genuinely drained queue never sees the event set and
-            # still waits out the poll.
+            # A consumer's slot release (the end of a claim's occupancy,
+            # not its take) is itself a wake: an empty round caused by a
+            # closed admission gate (the queue-cap damper admits nothing
+            # while a running cohort holds the cap) self-corrects the
+            # moment that cohort completes, and the completion's release
+            # lands here as this event. Without it the producer sleeps
+            # the full fallback poll (5s shipped) with pending work, free
+            # slots, and an idle DB: the burst cadence collapses to one
+            # cohort per poll. An empty round on a genuinely drained
+            # queue never sees the event set and still waits out the poll.
             slot_wait = asyncio.create_task(slot_freed.wait())
 
             all_waits = [
@@ -1685,13 +1695,11 @@ async def consumer_loop_stub(
         # can re-mark the key before this iteration unwinds.
         _claim = deps.active_jobs.mark_claimed(job.id, job.claim_epoch)
 
-        # Slot-release point #1 of 2: the get() above dropped
-        # qsize by one, so a producer held up on queue capacity can
-        # claim again, wake it now. Point #2 is the deregister at the
-        # end of this iteration (the active-side slot), because the
-        # producer's availability subtracts active jobs too.
-        if slot_freed_event is not None:
-            slot_freed_event.set()
+        # No wake here: this take moves the slot from the queue to the
+        # claim intent (qsize -1, intent_count +1), net availability
+        # unchanged — the producer would wake only to re-park. The slot
+        # is signalled when this iteration releases it, in the finally
+        # below.
 
         current_task = asyncio.current_task()
         if current_task is None:
@@ -1773,11 +1781,10 @@ async def consumer_loop_stub(
             finally:
                 deps.active_jobs.resolve_claim(job.id, _claim)
                 await deps.active_jobs.deregister(job.id, _stub_entry)
-                # Slot-release point #2: the producer's
-                # availability subtracts active jobs, so this slot
-                # frees at the deregister above, not at the get() that
-                # only lent the queue slot, wake the producer the
-                # moment accounting settles.
+                # The slot release: the producer's availability
+                # subtracts active jobs, so the slot frees here, at the
+                # resolve/deregister that end the claim's occupancy —
+                # wake the producer the moment accounting settles.
                 if slot_freed_event is not None:
                     slot_freed_event.set()
 
@@ -1906,17 +1913,13 @@ async def di_consumer_loop(
         # can re-mark the key while this iteration's attempt unwinds.
         _claim = deps.active_jobs.mark_claimed(job.id, job.claim_epoch)
 
-        # Slot-release point #1 of 2: the get() above dropped
-        # qsize by one, so a producer held up on queue capacity can
-        # claim again, wake it now. Point #2 is the finally around
-        # dispatch_one_job below (the active-side slot), because the
-        # producer's availability subtracts active jobs too. Fires on
-        # every iteration, every exit path (success, failure, snooze,
-        # not-found release) passes it.
-        if slot_freed_event is not None:
-            slot_freed_event.set()
+        # No wake here: this take moves the slot from the queue to the
+        # claim intent (qsize -1, intent_count +1), net availability
+        # unchanged — the producer would wake only to re-park. Every
+        # path below that releases the slot (the resolve_claim that
+        # ends the claim's occupancy) sets the event exactly there.
 
-            # a claimed row carrying the flow lineage (metadata.flow_id — the
+        # A claimed row carrying the flow lineage (metadata.flow_id — the
         # engine's stamp on every node row) executes through the workflow
         # machinery, never through the actor registry: the body resolves from
         # the registered definition (D1 — the flow root's stamped workflow
@@ -2057,6 +2060,8 @@ async def di_consumer_loop(
                         )
                     finally:
                         deps.active_jobs.resolve_claim(job.id, _claim)
+                        if slot_freed_event is not None:
+                            slot_freed_event.set()
                     continue
                 except _flow_seam.WorkflowBodyUnresolvableError:
                     # a stamped workflow name no process carries, a
@@ -2083,6 +2088,8 @@ async def di_consumer_loop(
                         )
                     finally:
                         deps.active_jobs.resolve_claim(job.id, _claim)
+                        if slot_freed_event is not None:
+                            slot_freed_event.set()
                     continue
                 except SlotPoolAcquireError:
                     # F2-2, the vanilla leg's own shape, mirrored. the door's
@@ -2097,6 +2104,8 @@ async def di_consumer_loop(
                     # claim intent (the hand-back fences firing forever).
                     _disown_job(deps.disowned_jobs, job)
                     deps.active_jobs.resolve_claim(job.id, _claim)
+                    if slot_freed_event is not None:
+                        slot_freed_event.set()
                     continue
                 except Exception:
                     # The door's other failures (the ledger claim's
@@ -2114,10 +2123,14 @@ async def di_consumer_loop(
                     )
                     deps.drain_failures += 1
                     deps.active_jobs.resolve_claim(job.id, _claim)
+                    if slot_freed_event is not None:
+                        slot_freed_event.set()
                     continue
                 if _flow_outcome == "failed":
                     deps.drain_failures += 1
                 deps.active_jobs.resolve_claim(job.id, _claim)
+                if slot_freed_event is not None:
+                    slot_freed_event.set()
                 continue
 
         if job.actor not in actor_registry:
@@ -2153,8 +2166,12 @@ async def di_consumer_loop(
             finally:
                 # This exit path bypasses the dispatch finally below: drop the
                 # claim intent here, or a stale id would fence a future claim
-                # of the same row out of every hand-back pass.
+                # of the same row out of every hand-back pass. The release
+                # ends the claim's occupancy, so it signals the producer here
+                # too — the path's own slot release.
                 deps.active_jobs.resolve_claim(job.id, _claim)
+                if slot_freed_event is not None:
+                    slot_freed_event.set()
             # The release outcome must be read, not dropped: "scheduled"
             # released the row, "failed" terminalised it on the deadline arm,
             # "cancelled" means the operator's cancel landed on the row and
@@ -2278,16 +2295,13 @@ async def di_consumer_loop(
             # while this iteration's attempt was unwinding, and this
             # resolve must not erase the live claim's intent.
             deps.active_jobs.resolve_claim(job.id, _claim)
-            # Slot-release point #2: the producer's availability
-            # subtracts active jobs, so the slot this job held frees at
-            # the deregister dispatch_one_job's own finally has run by
-            # every path that reaches here, not at the get() that only
-            # lent the queue slot. The wake is what re-arms the producer
-            # the moment accounting settles; without it a finished job's
-            # replacement claim would wait for the fallback poll tick.
-            # (The SlotPoolAcquireError path never registered, so its
-            # wake is redundant with the get()-point one, bounded, and
-            # the price of one unconditional release point.)
+            # The slot release: the producer's availability subtracts
+            # active jobs, so the slot this job held frees at the
+            # deregister dispatch_one_job's own finally has run by every
+            # path that reaches here. The wake is what re-arms the
+            # producer the moment accounting settles; without it a
+            # finished job's replacement claim would wait for the
+            # fallback poll tick.
             if slot_freed_event is not None:
                 slot_freed_event.set()
 
