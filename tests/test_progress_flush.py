@@ -6,7 +6,8 @@ the fencing gate applied per-row over the unnest arrays.
 """
 
 import asyncio
-from collections.abc import AsyncGenerator
+import threading
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import cast
@@ -21,7 +22,7 @@ from hypothesis import settings as hyp_settings
 from hypothesis import strategies as st
 
 from taskq._ids import new_uuid
-from taskq._json import dumps, dumps_jsonb_str, embed_encoded
+from taskq._json import dumps, dumps_jsonb_str, embed_encoded, loads
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.context import JobContext
 from taskq.obs import bind_job_context
@@ -39,9 +40,12 @@ from taskq.progress._flush import (
     progress_flush_loop,
 )
 from taskq.settings import WorkerSettings
+from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend, PassthroughPayload
-from tests._progress_context import make_progress_context
+from taskq.worker._watchdog import LoopLiveness, loop_watchdog_loop
+from taskq.worker.dispatch import _run_sync_actor_tracked  # pyright: ignore[reportPrivateUsage]  # Why: the sync-actor wake pin must cross the production executor boundary, not invent a second thread runner.
+from tests._progress_context import DirtyEventProbe, make_progress_context
 
 _JOB_ID = UUID("aaaaaaaa-bbbb-cccc-dddd-000000000001")
 _JOB_ID_B = UUID("aaaaaaaa-bbbb-cccc-dddd-000000000002")
@@ -57,6 +61,30 @@ def _make_pool_mock(*, returning_row: dict[str, object] | None = None) -> MagicM
     return pool
 
 
+def _make_pool_with_statement(
+    statement: Callable[..., Awaitable[list[dict[str, object]]]],
+) -> tuple[MagicMock, AsyncMock]:
+    """Return (pool, conn) doubles whose batched flush statement runs *statement*.
+
+    ``statement`` receives the real call's bound arguments (sql, job ids,
+    seq deltas, state documents, attempt epochs, worker id) and answers the
+    RETURNING rows, so a pin can suspend inside the statement, record what
+    it carried, or refuse rows exactly as the unnest-columnar UPDATE would.
+    """
+    conn = AsyncMock()
+    conn.fetch.side_effect = statement
+
+    pool = MagicMock()
+    pool.get_size.return_value = _POOL_SIZE
+
+    @asynccontextmanager
+    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+        yield conn
+
+    pool.acquire = _acquire
+    return pool, conn
+
+
 def _make_pool_with_conn(
     *, returning_row: dict[str, object] | None = None
 ) -> tuple[MagicMock, AsyncMock]:
@@ -68,8 +96,6 @@ def _make_pool_with_conn(
     job id found in the call's unnest id array - ``returning_row=None``
     fences every row out (empty RETURNING).
     """
-    conn = AsyncMock()
-    conn.fetchrow.return_value = returning_row
 
     async def _fetch(*args: object) -> list[dict[str, object]]:
         # The tick's batched UPDATE binds (sql, job_ids, deltas, states, attempts, worker).
@@ -80,16 +106,8 @@ def _make_pool_with_conn(
         typed_ids = cast("list[UUID]", job_ids)  # pyright: ignore[reportUnknownVariableType]  # Why: the fake conn's *args are object; the pins only ever bind UUID lists.
         return [{"id": job_id, "progress_seq": returned_seq} for job_id in typed_ids]
 
-    conn.fetch.side_effect = _fetch
-
-    pool = MagicMock()
-    pool.get_size.return_value = _POOL_SIZE
-
-    @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
-        yield conn
-
-    pool.acquire = _acquire
+    pool, conn = _make_pool_with_statement(_fetch)
+    conn.fetchrow.return_value = returning_row
     return pool, conn
 
 
@@ -969,7 +987,10 @@ async def test_flush_failing_batch_leaves_only_its_own_buffers_dirty() -> None:
             assert buf.dirty is False, "the other batches' buffers must have flushed"
 
 
-async def test_flush_loop_failing_statement_leaves_both_buffers_dirty_and_survives() -> None:
+@pytest.mark.parametrize("event_driven", [False, True], ids=["standalone", "event_driven"])
+async def test_flush_loop_failing_statement_leaves_both_buffers_dirty_and_survives(
+    event_driven: bool,
+) -> None:
     """The tick's single batched statement is one failure surface: when it
     fails, both dirty buffers stay dirty with their deltas intact for the
     next tick, and the loop survives to re-issue the batch - which then
@@ -1019,7 +1040,15 @@ async def test_flush_loop_failing_statement_leaves_both_buffers_dirty_and_surviv
 
     shutdown = asyncio.Event()
     task = asyncio.create_task(
-        progress_flush_loop(lambda: pool, "taskq_test", _WORKER_ID, buffers, 0.01, shutdown)
+        progress_flush_loop(
+            lambda: pool,
+            "taskq_test",
+            _WORKER_ID,
+            buffers,
+            0.01,
+            shutdown,
+            dirty_event=asyncio.Event() if event_driven else None,
+        )
     )
     try:
         try:
@@ -1253,3 +1282,480 @@ async def test_immediate_flush_skips_a_tick_flush_in_flight() -> None:
     )
     assert row_seq == 15
     assert terminal_seq == 16
+
+
+# ── Event-driven parking: the writer-side dirty wake signal ────────────
+
+
+async def _wait_until_parked(dirty_event: DirtyEventProbe) -> None:
+    """Wait until the loop has entered its real dirty-event wait, not a sleep guess."""
+    await asyncio.wait_for(dirty_event.wait_started.wait(), timeout=1.0)
+
+
+async def test_flush_loop_parks_while_idle_without_ticks_or_pool_checkouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An idle worker's flush loop does no periodic work at all.
+
+    With the writer-side wake signal wired (``dirty_event``, the field the
+    worker fills from ``WorkerDeps.progress_dirty_event``) and no buffer
+    holding progress, the loop parks before its first tick: no liveness
+    registration for detector 2 to judge, no pool checkout, and no
+    statement for many coalesce windows. A timer-driven loop would have
+    ticked ~15 times across this window.
+    """
+    timer_wakes = 0
+    real_sleep = asyncio.sleep
+
+    async def _count_coalesce_sleeps(delay: float, result: object = None) -> object:
+        nonlocal timer_wakes
+        if delay == 0.01:
+            timer_wakes += 1
+        return await real_sleep(delay, result)
+
+    monkeypatch.setattr("taskq.progress._flush.asyncio.sleep", _count_coalesce_sleeps)
+    pool, conn = _make_pool_with_conn(returning_row={"progress_seq": 1})
+    pool_pickups: list[int] = []
+
+    def _getter() -> MagicMock:
+        pool_pickups.append(1)
+        return pool
+
+    buffers: dict[UUID, _ProgressBuffer] = {}
+    dirty_event = DirtyEventProbe()
+    shutdown = asyncio.Event()
+    liveness = LoopLiveness(grace_factor=1.0, stale_floor=0.05)
+
+    task = asyncio.create_task(
+        progress_flush_loop(
+            _getter,
+            "taskq_test",
+            _WORKER_ID,
+            buffers,
+            0.01,
+            shutdown,
+            liveness=liveness,
+            dirty_event=dirty_event,
+        )
+    )
+    try:
+        await _wait_until_parked(dirty_event)
+        await asyncio.sleep(0.15)  # 15 coalesce windows, past 3 stale budgets
+        assert liveness.ages() == {}, (
+            f"a parked flush loop must hold no detector-2 registration: {liveness.ages()}"
+        )
+        assert liveness.stale() == []
+        assert timer_wakes == 0, "a parked loop must not arm the coalesce timer"
+        assert pool_pickups == [], "a parked loop must not reach for the pool"
+        assert conn.fetch.await_count == 0
+        assert not task.done(), "the loop stays parked, not exited"
+    finally:
+        shutdown.set()
+        await task
+
+
+async def test_progress_write_wakes_the_parked_loop_and_flushes() -> None:
+    """The first ``ctx.progress()`` write wakes a parked loop and is flushed."""
+    pool, conn = _make_pool_with_conn(returning_row={"progress_seq": 1})
+    buffers: dict[UUID, _ProgressBuffer] = {
+        _JOB_ID: _ProgressBuffer(job_id=_JOB_ID, base_seq=0, attempt=1)
+    }
+    dirty_event = DirtyEventProbe()
+    shutdown = asyncio.Event()
+    ctx = make_progress_context(
+        buffers, job_id=_JOB_ID, worker_id=_WORKER_ID, dirty_event=dirty_event
+    )
+
+    task = asyncio.create_task(
+        progress_flush_loop(
+            lambda: pool,
+            "taskq_test",
+            _WORKER_ID,
+            buffers,
+            0.01,
+            shutdown,
+            dirty_event=dirty_event,
+        )
+    )
+    try:
+        await _wait_until_parked(dirty_event)
+        assert conn.fetch.await_count == 0, "nothing is dirty yet"
+
+        await ctx.progress(step=1, percent=50.0)
+
+        await wait_for_condition(
+            lambda: not buffers[_JOB_ID].dirty,
+            description="the parked flush loop never woke for the progress write",
+        )
+        assert conn.fetch.await_count >= 1
+        assert buffers[_JOB_ID].base_seq == 1
+    finally:
+        shutdown.set()
+        await task
+
+
+async def test_rapid_progress_writes_within_one_window_coalesce_into_one_statement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wake waits out its coalesce window and writes within it share one row."""
+    coalesce_started = asyncio.Event()
+    release_coalesce = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def _controlled_sleep(delay: float, result: object = None) -> object:
+        if delay == 60.0:
+            coalesce_started.set()
+            await release_coalesce.wait()
+            return result
+        return await real_sleep(delay, result)
+
+    monkeypatch.setattr("taskq.progress._flush.asyncio.sleep", _controlled_sleep)
+    pool, conn = _make_pool_with_conn(returning_row={"progress_seq": 5})
+    buffers: dict[UUID, _ProgressBuffer] = {
+        _JOB_ID: _ProgressBuffer(job_id=_JOB_ID, base_seq=0, attempt=1)
+    }
+    dirty_event = DirtyEventProbe()
+    shutdown = asyncio.Event()
+    ctx = make_progress_context(
+        buffers, job_id=_JOB_ID, worker_id=_WORKER_ID, dirty_event=dirty_event
+    )
+
+    task = asyncio.create_task(
+        progress_flush_loop(
+            lambda: pool,
+            "taskq_test",
+            _WORKER_ID,
+            buffers,
+            60.0,
+            shutdown,
+            dirty_event=dirty_event,
+        )
+    )
+    try:
+        await _wait_until_parked(dirty_event)
+        await ctx.progress(step=1)
+        await asyncio.wait_for(coalesce_started.wait(), timeout=1.0)
+        for step in range(2, 6):
+            await ctx.progress(step=step)
+        assert conn.fetch.await_count == 0, "the first write bypassed the coalesce window"
+
+        release_coalesce.set()
+        await wait_for_condition(
+            lambda: not buffers[_JOB_ID].dirty,
+            description="the coalesced flush never landed",
+        )
+        assert conn.fetch.await_count == 1, (
+            f"{conn.fetch.await_count} statements for 5 writes inside one window - "
+            "the window must coalesce into one row"
+        )
+        assert buffers[_JOB_ID].base_seq == 5
+        assert buffers[_JOB_ID].pending_state == {}
+    finally:
+        release_coalesce.set()
+        shutdown.set()
+        await task
+
+
+async def test_progress_written_during_an_in_flight_flush_is_not_stranded() -> None:
+    """A write landing mid-statement survives into the next tick, then parks.
+
+    The loop must not re-park on a dirty buffer it has not flushed: the
+    late write's row is the second tick's, and that tick is reached
+    without the writer having to wake the loop again.
+    """
+    statement_started = asyncio.Event()
+    release_statement = asyncio.Event()
+    flushed_states: list[list[object]] = []
+
+    async def _fetch(*args: object) -> list[dict[str, object]]:
+        job_ids = cast("list[UUID]", args[1])  # pyright: ignore[reportUnknownVariableType]  # Why: the fake conn's *args are object; this pin only ever binds UUID lists.
+        state_docs = cast("list[object]", args[3])  # pyright: ignore[reportUnknownVariableType]  # Why: the fake conn's *args are object; this pin only ever binds rendered state documents.
+        flushed_states.append(list(state_docs))
+        statement_started.set()
+        await release_statement.wait()
+        return [{"id": job_id, "progress_seq": 10 + len(flushed_states)} for job_id in job_ids]
+
+    pool, _conn = _make_pool_with_statement(_fetch)
+
+    buffers: dict[UUID, _ProgressBuffer] = {
+        _JOB_ID: _ProgressBuffer(job_id=_JOB_ID, base_seq=0, attempt=1)
+    }
+    dirty_event = DirtyEventProbe()
+    shutdown = asyncio.Event()
+    liveness = LoopLiveness(grace_factor=1.0, stale_floor=0.05)
+    ctx = make_progress_context(
+        buffers, job_id=_JOB_ID, worker_id=_WORKER_ID, dirty_event=dirty_event
+    )
+
+    task = asyncio.create_task(
+        progress_flush_loop(
+            lambda: pool,
+            "taskq_test",
+            _WORKER_ID,
+            buffers,
+            0.01,
+            shutdown,
+            liveness=liveness,
+            dirty_event=dirty_event,
+        )
+    )
+    try:
+        await _wait_until_parked(dirty_event)
+        await ctx.progress(step=1)
+        await asyncio.wait_for(statement_started.wait(), timeout=5.0)
+        assert set(liveness.ages()) == {"progress_flush"}, (
+            "the wake must restore detector-2 coverage before the flush can block"
+        )
+        await ctx.progress(step=2)
+        release_statement.set()
+
+        await wait_for_condition(
+            lambda: not buffers[_JOB_ID].dirty,
+            description="the write that landed mid-flush was stranded dirty",
+        )
+        assert len(flushed_states) == 2, (
+            f"{len(flushed_states)} flush statements for a write that landed mid-flush - "
+            "the late write needs its own tick"
+        )
+        second_state = loads(str(flushed_states[1][0]))
+        assert second_state["step"] == 2, (
+            f"the second statement carried {second_state!r}, not the late write"
+        )
+        await wait_for_condition(
+            lambda: liveness.ages() == {},
+            description="the drained loop never parked again",
+        )
+    finally:
+        shutdown.set()
+        await task
+
+
+async def test_flush_loop_drains_a_backlog_beyond_one_tick_before_parking() -> None:
+    """A dirty set larger than one tick's batch cap keeps the loop ticking."""
+    total = _FLUSH_BATCH_ROWS * _FLUSH_MAX_BATCHES_PER_TICK + 1
+
+    async def _fetch(*args: object) -> list[dict[str, object]]:
+        job_ids = cast("list[UUID]", args[1])  # pyright: ignore[reportUnknownVariableType]  # Why: the fake conn's *args are object; this pin only ever binds UUID lists.
+        return [{"id": job_id, "progress_seq": 1} for job_id in job_ids]
+
+    pool, conn = _make_pool_with_statement(_fetch)
+
+    buffers: dict[UUID, _ProgressBuffer] = {}
+    for index in range(total):
+        buffer = _ProgressBuffer(job_id=UUID(int=index + 1), base_seq=0, attempt=1)
+        buffer.pending_seq_delta = 1
+        buffer.pending_state["step"] = 1
+        buffer.dirty = True
+        buffers[buffer.job_id] = buffer
+
+    dirty_event = asyncio.Event()
+    dirty_event.set()
+    shutdown = asyncio.Event()
+    liveness = LoopLiveness(grace_factor=1.0, stale_floor=0.05)
+
+    task = asyncio.create_task(
+        progress_flush_loop(
+            lambda: pool,
+            "taskq_test",
+            _WORKER_ID,
+            buffers,
+            0.01,
+            shutdown,
+            liveness=liveness,
+            dirty_event=dirty_event,
+        )
+    )
+    try:
+        await wait_for_condition(
+            lambda: not any(buffer.dirty for buffer in buffers.values()),
+            description="the flush loop parked with backlog still dirty",
+            timeout=10.0,
+        )
+        assert conn.fetch.await_count == -(-total // _FLUSH_BATCH_ROWS), (
+            f"{conn.fetch.await_count} statements for {total} dirty buffers - "
+            "every buffer drains in a bounded batch, none is dropped"
+        )
+        await wait_for_condition(
+            lambda: liveness.ages() == {},
+            description="the drained loop never parked again",
+        )
+    finally:
+        shutdown.set()
+        await task
+
+
+async def test_shutdown_while_parked_exits_promptly_without_leaking_waiters() -> None:
+    """Setting shutdown closes a parked loop and leaves no waiter behind."""
+    pool, conn = _make_pool_with_conn(returning_row={"progress_seq": 1})
+    buffers: dict[UUID, _ProgressBuffer] = {}
+    shutdown = asyncio.Event()
+    dirty_event = DirtyEventProbe()
+    before = set(asyncio.all_tasks())
+
+    task = asyncio.create_task(
+        progress_flush_loop(
+            lambda: pool,
+            "taskq_test",
+            _WORKER_ID,
+            buffers,
+            0.01,
+            shutdown,
+            dirty_event=dirty_event,
+        )
+    )
+    await _wait_until_parked(dirty_event)
+    assert not task.done(), "the loop parks while idle"
+
+    shutdown.set()
+    await asyncio.wait_for(task, timeout=1.0)
+
+    leaked = set(asyncio.all_tasks()) - before
+    leaked.discard(asyncio.current_task())
+    assert leaked == set(), f"the parked loop leaked waiter task(s): {leaked}"
+    assert conn.fetch.await_count == 0
+
+
+async def test_drained_then_idle_loop_is_invisible_to_the_stale_loop_watchdog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parking after a flush drops the registration, so detector 2 never trips.
+
+    The stamp a flushed tick leaves behind would read stale a budget later; a
+    parked loop must have forgotten it, or a healthy idle worker is force-exited.
+    """
+    exit_codes: list[int] = []
+
+    class _WatchdogTripError(Exception):
+        pass
+
+    def _fake_exit(code: int) -> None:
+        exit_codes.append(code)
+        raise _WatchdogTripError(f"os._exit({code})")
+
+    monkeypatch.setattr("taskq.worker._watchdog.os._exit", _fake_exit)
+
+    clock = [0.0]
+    liveness = LoopLiveness(grace_factor=1.0, stale_floor=0.05, clock=lambda: clock[0])
+    pool = _make_pool_mock(returning_row={"progress_seq": 1})
+    buffers: dict[UUID, _ProgressBuffer] = {
+        _JOB_ID: _ProgressBuffer(job_id=_JOB_ID, base_seq=0, attempt=1)
+    }
+    dirty_event = DirtyEventProbe()
+    shutdown = asyncio.Event()
+    ctx = make_progress_context(
+        buffers, job_id=_JOB_ID, worker_id=_WORKER_ID, dirty_event=dirty_event
+    )
+
+    flush = asyncio.create_task(
+        progress_flush_loop(
+            lambda: pool,
+            "taskq_test",
+            _WORKER_ID,
+            buffers,
+            0.01,
+            shutdown,
+            liveness=liveness,
+            dirty_event=dirty_event,
+        )
+    )
+    watchdog = asyncio.create_task(loop_watchdog_loop(liveness, shutdown, check_interval=0.01))
+    try:
+        await _wait_until_parked(dirty_event)
+        await ctx.progress(step=1)
+        await wait_for_condition(
+            lambda: not buffers[_JOB_ID].dirty,
+            description="the progress write was never flushed",
+        )
+        # The flushed tick registered a stamp; the park that follows must drop it.
+        await wait_for_condition(
+            lambda: liveness.ages() == {},
+            description="the drained loop never parked and forgot its liveness entry",
+        )
+        clock[0] += 60.0  # far past the budget the last tick's stamp would carry
+        await asyncio.sleep(0.05)  # several watchdog checks at the new clock
+        assert exit_codes == [], (
+            f"detector 2 force-exited an idle worker: os._exit codes {exit_codes}"
+        )
+    finally:
+        shutdown.set()
+        await asyncio.gather(flush, watchdog, return_exceptions=True)
+
+
+async def test_cancelling_a_parked_loop_reaps_its_waiters() -> None:
+    """Cancellation, like shutdown, leaves neither event waiter behind."""
+    pool, _conn = _make_pool_with_conn(returning_row={"progress_seq": 1})
+    buffers: dict[UUID, _ProgressBuffer] = {}
+    shutdown = asyncio.Event()
+    dirty_event = DirtyEventProbe()
+    before = set(asyncio.all_tasks())
+    task = asyncio.create_task(
+        progress_flush_loop(
+            lambda: pool,
+            "taskq_test",
+            _WORKER_ID,
+            buffers,
+            0.01,
+            shutdown,
+            dirty_event=dirty_event,
+        )
+    )
+    await _wait_until_parked(dirty_event)
+    assert not task.done(), "the loop must be parked before cancellation"
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)
+
+    leaked = set(asyncio.all_tasks()) - before
+    leaked.discard(asyncio.current_task())
+    assert leaked == set(), f"cancelling the parked loop leaked waiter task(s): {leaked}"
+
+
+async def test_sync_actor_progress_write_wakes_the_parked_loop() -> None:
+    """A sync actor's executor-thread progress write wakes the worker loop safely."""
+    worker_thread = threading.get_ident()
+
+    class _WorkerThreadEvent(DirtyEventProbe):
+        def set(self) -> None:
+            if threading.get_ident() != worker_thread:
+                raise RuntimeError("progress dirty event set from the executor thread")
+            super().set()
+
+    pool, _conn = _make_pool_with_conn(returning_row={"progress_seq": 1})
+    buffers: dict[UUID, _ProgressBuffer] = {
+        _JOB_ID: _ProgressBuffer(job_id=_JOB_ID, base_seq=0, attempt=1)
+    }
+    dirty_event = _WorkerThreadEvent()
+    shutdown = asyncio.Event()
+    ctx = make_progress_context(
+        buffers, job_id=_JOB_ID, worker_id=_WORKER_ID, dirty_event=dirty_event
+    )
+
+    def _report_progress() -> None:
+        asyncio.run(ctx.progress(step=1))
+
+    task = asyncio.create_task(
+        progress_flush_loop(
+            lambda: pool,
+            "taskq_test",
+            _WORKER_ID,
+            buffers,
+            0.01,
+            shutdown,
+            dirty_event=dirty_event,
+        )
+    )
+    try:
+        await _wait_until_parked(dirty_event)
+        await asyncio.wait_for(
+            _run_sync_actor_tracked(_report_progress, {}, ctx),  # type: ignore[arg-type]  # Why: the production helper's BaseModel context accepts this concrete payload context at runtime; the generic is invariant only to the checker.
+            timeout=1.0,
+        )
+        await wait_for_condition(
+            lambda: not buffers[_JOB_ID].dirty,
+            description="the sync actor's progress write never woke the parked flush loop",
+        )
+        assert buffers[_JOB_ID].base_seq == 1
+    finally:
+        shutdown.set()
+        await task

@@ -9,6 +9,8 @@ CSRF uses the synchronizer-token pattern: GET sets the taskq_csrf_token
 cookie; POST must include it as the csrf_token form field.
 """
 
+from typing import Any
+
 import asyncpg
 import httpx
 import pytest
@@ -16,7 +18,9 @@ import pytest
 pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
 from fastapi import FastAPI
 
+import taskq.web.admin.actors as actors_module
 from taskq.actor_config import ActorConfig
+from taskq.backend._dispatch import QueueModeCache
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
 from taskq.worker.startup import sync_actor_config
@@ -410,19 +414,53 @@ async def test_deregister_route_returns_409_for_enabled_schedules(
     assert count == 1
 
 
-async def test_deregister_route_with_purge_queue_deletes_queue(
+async def test_deregister_route_with_purge_queue_deletes_queue_and_invalidates_mode(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """POST deregister with purge_queue=true deletes the orphaned queue."""
+    """The outer audit transaction cannot leave a stale mode refill behind."""
     schema = module_pg_schema.schema_name
+    queue = "admin-purge-queue"
     await clean_pg_conn.execute(
-        f'INSERT INTO "{schema}".queues (name) VALUES ($1)',
-        "admin-purge-queue",
+        f'INSERT INTO "{schema}".queues (name, mode) VALUES ($1, $2)',
+        queue,
+        "round_robin",
     )
-    await _seed_actor_config(clean_pg_conn, schema, "admin-purge-actor", queue="admin-purge-queue")
+    await _seed_actor_config(clean_pg_conn, schema, "admin-purge-actor", queue=queue)
+    cache = QueueModeCache()
+    cache.store({queue: "round_robin"})
+
+    # The route's outer transaction commits after deregister_actor's inner
+    # one. Refill while recording the audit to model a resolve that landed in
+    # that window; the route's post-commit invalidation must discard it.
+    real_record_admin_action = actors_module.record_admin_action
+
+    async def record_and_refill(
+        conn: asyncpg.Connection,
+        *,
+        schema: str,
+        principal: Any,
+        action: str,
+        target_type: str,
+        target_id: str,
+        reason: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        await real_record_admin_action(
+            conn,
+            schema=schema,
+            principal=principal,
+            action=action,
+            target_type=target_type,
+            target_id=target_id,
+            reason=reason,
+            detail=detail,
+        )
+        cache.store({queue: "round_robin"})
+
+    monkeypatch.setattr(actors_module, "record_admin_action", record_and_refill)
     app = _make_admin_app(module_pg_pool, schema, monkeypatch, admin_actions_enabled=True)
 
     resp = await _get_csrf_then_post(
@@ -435,9 +473,13 @@ async def test_deregister_route_with_purge_queue_deletes_queue(
     assert resp.status_code == 303
     queue_count = await clean_pg_conn.fetchval(
         f'SELECT count(*) FROM "{schema}".queues WHERE name = $1',
-        "admin-purge-queue",
+        queue,
     )
     assert queue_count == 0
+    assert cache.resolved_modes([queue]) is None, (
+        "the outer transaction's commit must invalidate a mode refilled "
+        "after deregister_actor's inner transaction ended"
+    )
 
 
 async def test_deregister_route_returns_403_without_csrf_token(

@@ -16,7 +16,7 @@ import pytest
 import structlog.testing
 
 from taskq._ids import new_job_id, new_uuid
-from taskq.backend._protocol import EnqueueArgs, JobRow
+from taskq.backend._protocol import EnqueueArgs, ErrorInfo, JobRow
 from taskq.backend.clock import Clock
 from taskq.backend.postgres import PostgresBackend
 from taskq.settings import WorkerSettings
@@ -168,6 +168,109 @@ class TestSweepWakesSubscriber:
             count = await backend.scheduled_to_pending()
             assert count == 0
             assert not event.is_set()
+
+    async def test_scheduled_to_pending_wakes_only_promoted_queues(self) -> None:
+        """The twin of PG's queue-scoped promotion notify: a subscriber wakes
+        only when a promoted row serves one of its queues, and the unscoped
+        subscriber wakes on anything."""
+        backend = _make_inmem_backend()
+        clock = backend._clock  # type: ignore[reportPrivateUsage]
+
+        future = _START + timedelta(minutes=5)
+        await backend.enqueue(_enqueue_args(scheduled_at=future, queue="alpha"))
+        clock.advance(timedelta(minutes=10))  # pyright: ignore[reportAttributeAccessIssue] # Why: backend._clock is a FakeClock at runtime; Clock protocol does not expose advance().
+
+        async with (
+            backend.subscribe_wake(queues={"alpha"}) as alpha_wake,
+            backend.subscribe_wake(queues={"beta"}) as beta_wake,
+            backend.subscribe_wake() as unscoped_wake,
+        ):
+            assert await backend.scheduled_to_pending() == 1
+
+            assert alpha_wake.is_set(), "the promoted row is on this worker's queue"
+            assert unscoped_wake.is_set(), "an unscoped subscriber wakes on anything"
+            assert not beta_wake.is_set(), (
+                "a promotion on queue 'alpha' woke a subscriber serving only "
+                "'beta' - PG's queue-scoped notify payload would never reach it"
+            )
+
+    async def test_scheduled_to_pending_wakes_every_promoted_queue(self) -> None:
+        """A batch spanning several queues wakes every served queue, the
+        twin of PG's one-notification-per-distinct-promoted-queue."""
+        backend = _make_inmem_backend()
+        clock = backend._clock  # type: ignore[reportPrivateUsage]
+
+        future = _START + timedelta(minutes=5)
+        for queue in ("alpha", "beta"):
+            await backend.enqueue(_enqueue_args(scheduled_at=future, queue=queue))
+        clock.advance(timedelta(minutes=10))  # pyright: ignore[reportAttributeAccessIssue] # Why: backend._clock is a FakeClock at runtime; Clock protocol does not expose advance().
+
+        async with (
+            backend.subscribe_wake(queues={"alpha"}) as alpha_wake,
+            backend.subscribe_wake(queues={"beta"}) as beta_wake,
+            backend.subscribe_wake(queues={"gamma"}) as gamma_wake,
+        ):
+            assert await backend.scheduled_to_pending() == 2
+
+            assert alpha_wake.is_set()
+            assert beta_wake.is_set()
+            assert not gamma_wake.is_set(), (
+                "no promoted row serves 'gamma' - waking it costs a claim "
+                "round that can never return work"
+            )
+
+    async def test_scheduled_to_pending_wakes_current_assignment_for_repended_rows(
+        self,
+    ) -> None:
+        """A failure-retry tail follows an actor move on both dispatch and wake.
+
+        Re-pend paths retain the original queue as an audit label and set
+        ``assignment_routed``; dispatch uses the actor's current assignment.
+        The promotion must wake that target rather than the retired source.
+        """
+        backend = _make_inmem_backend()
+        backend.register_actor_config(actor="test_actor", queue="alpha")
+        args = _enqueue_args(queue="alpha")
+        await backend.enqueue(args)
+        worker_id = new_uuid()
+        claimed = await backend.dispatch_batch(
+            worker_id=worker_id,
+            queues=["alpha"],
+            limit=1,
+            lock_lease=timedelta(seconds=30),
+        )
+        assert len(claimed) == 1
+
+        # The actor move deliberately leaves the claimed row's label alone;
+        # its failure retry creates the scheduled, assignment-routed tail.
+        backend.register_actor_config(actor="test_actor", queue="beta")
+        retried = await backend.mark_failed_or_retry(
+            args.id,
+            worker_id,
+            ErrorInfo(
+                error_class="TransientError",
+                error_message="retry into the moved assignment",
+                error_traceback=None,
+            ),
+            timedelta(minutes=5),
+            attempt=claimed[0].attempt,
+            claim_epoch=claimed[0].claim_epoch,
+        )
+        assert retried.status == "scheduled"
+        assert retried.queue == "alpha"
+        assert retried.assignment_routed
+        backend._clock.advance(timedelta(minutes=10))  # type: ignore[reportPrivateUsage,reportAttributeAccessIssue]  # Why: this backend's injected clock is the FakeClock controlled by the test.
+
+        async with (
+            backend.subscribe_wake(queues={"alpha"}) as source,
+            backend.subscribe_wake(queues={"beta"}) as target,
+            backend.subscribe_wake() as unscoped,
+        ):
+            assert await backend.scheduled_to_pending() == 1
+
+            assert target.is_set(), "only the actor's current 'beta' assignment can claim the row"
+            assert unscoped.is_set()
+            assert not source.is_set(), "the retained 'alpha' label cannot route this re-pend"
 
     async def test_reclaim_expired_locks_wakes_subscriber(self) -> None:
         """When reclaim_expired_locks reclaims a job to pending, wake is fired."""

@@ -2851,6 +2851,10 @@ async def _main(
                             settings.progress_coalesce_interval,
                             shutdown_event,
                             liveness=deps.liveness,
+                            # The buffer-write wake signal: without it the
+                            # loop would wake on the coalesce timer even
+                            # when no job has progress to flush.
+                            dirty_event=deps.progress_dirty_event,
                         )
                     )
                     # may_return: the notify listener falling back to
@@ -2876,12 +2880,15 @@ async def _main(
                         ).run(shutdown_event)
                     )
                     # One event shared by the producer and every consumer
-                    # loop: each consumer sets it when its
-                    # local_queue.get() drains a slot (the slot-release
-                    # point from the producer's accounting, see
-                    # producer_loop's saturation branch), waking a
-                    # saturated producer to claim immediately instead of
-                    # on the next fallback poll.
+                    # loop: each consumer sets it when it releases a
+                    # slot — any exit path that lowers active jobs plus
+                    # claim intents (a completion's deregister, an early
+                    # release's resolve_claim), see producer_loop's
+                    # saturation branch. A queue-to-intent take signals
+                    # nothing (net availability unchanged), so a
+                    # saturated producer wakes only on a real free slot,
+                    # claiming immediately instead of on the next
+                    # fallback poll.
                     slot_freed_event = asyncio.Event()
                     _spawn(
                         producer_loop(

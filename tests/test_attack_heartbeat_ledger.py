@@ -42,7 +42,7 @@ from taskq.worker._bootstrap import (  # pyright: ignore[reportPrivateUsage]  # 
 )
 from taskq.worker._consumer import consume_one_job
 from taskq.worker.cancel import ActiveJobRegistry
-from taskq.worker.deps import WorkerDeps
+from taskq.worker.deps import JobDmlWindow, WorkerDeps
 from taskq.worker.heartbeat import heartbeat_loop
 from tests.conftest import (  # type: ignore[attr-defined]  # Why: the consumer harness's fakes live in conftest.
     EmptyPayload,
@@ -158,6 +158,7 @@ def _heartbeat_deps(pool: _ScriptedPool, max_heartbeat_failures: int) -> WorkerD
     # outliving a recovery').
     deps.active_jobs = ActiveJobRegistry()
     deps.disowned_jobs = set()
+    deps.job_dml_window = JobDmlWindow()
     deps.heartbeat_failures = 0
     deps.is_leader = asyncio.Event()
     deps.liveness = MagicMock()

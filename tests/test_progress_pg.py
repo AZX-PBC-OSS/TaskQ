@@ -41,6 +41,7 @@ from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.otel import counter_value, setup_meter
 from taskq.worker._consumer import consume_one_job
 from taskq.worker.deps import WorkerDeps, open_worker_deps
+from tests._progress_context import DirtyEventProbe
 
 pytestmark = pytest.mark.integration
 
@@ -273,10 +274,12 @@ async def test_ti4_coalesced_flush_fires_during_actor_sleep(
     """progress_flush_loop writes to PG during the actor's sleep.
 
     The actor calls ctx.progress() then sleeps 0.3 s. The flush loop runs
-    with coalesce_interval=0.1 s in a background task.
+    with coalesce_interval=0.1 s in a background task, parked on the
+    worker's own dirty event (``deps.progress_dirty_event``, the object the
+    consumer hands the job's context), so the actor's write is what wakes it.
 
-    Oracle: querying PG via a separate connection mid-execution shows
-    progress_seq=1 before the job ends.
+    Oracle: querying PG via a separate connection while the body is still
+    running shows progress_seq > 0 before the job ends.
     """
     stack, deps, backend = await _setup_worker(pg_dsn, schema=module_pg_schema.schema_name)
     try:
@@ -324,15 +327,28 @@ async def test_ti4_coalesced_flush_fires_during_actor_sleep(
         )
 
         mid_seq: list[int] = []
+        actor_running = [False]
         shutdown = asyncio.Event()
+        dirty_event = DirtyEventProbe()
+        deps.progress_dirty_event = dirty_event
 
         # Separate connection for mid-execution PG poll
         probe_conn = await asyncpg.connect(str(deps.settings.pg_dsn))
         try:
 
             async def _poll_mid_execution() -> None:
-                """Poll PG until progress_seq > 0 or give up after 2 s."""
-                for _ in range(40):
+                """Poll PG while the actor body is still running.
+
+                Gated on the body being in flight: the pre-terminal flush
+                writes the buffer at completion, so polling past the
+                body's return would pass even if the periodic loop never
+                woke.
+                """
+                for _ in range(100):
+                    if actor_running[0]:
+                        break
+                    await asyncio.sleep(0.01)
+                while actor_running[0]:
                     r = await probe_conn.fetchrow(
                         f'SELECT progress_seq FROM "{schema}".jobs WHERE id = $1',
                         job_id,
@@ -343,7 +359,11 @@ async def test_ti4_coalesced_flush_fires_during_actor_sleep(
                     await asyncio.sleep(0.05)
 
             async def _run_actor(jr: Any, ctx: JobContext[BaseModel]) -> object:
-                return await _progress_sleep_actor.fn(payload=ctx.payload, ctx=ctx)  # pyright: ignore[reportGeneralTypeIssues] # Why: ActorRef.fn is typed Callable[..., object] (sync or async); at runtime this actor is async.
+                actor_running[0] = True
+                try:
+                    return await _progress_sleep_actor.fn(payload=ctx.payload, ctx=ctx)  # pyright: ignore[reportGeneralTypeIssues] # Why: ActorRef.fn is typed Callable[..., object] (sync or async); at runtime this actor is async.
+                finally:
+                    actor_running[0] = False
 
             flush_task = asyncio.create_task(
                 progress_flush_loop(
@@ -353,9 +373,22 @@ async def test_ti4_coalesced_flush_fires_during_actor_sleep(
                     deps.progress_buffers,
                     0.1,  # fast coalesce for test
                     shutdown,
+                    liveness=deps.liveness,
+                    # The worker's own wiring: the consumer hands each job's
+                    # context this event, so the actor's ctx.progress() write
+                    # is what wakes this parked loop (a missing wire leaves it
+                    # parked and progress_seq stays 0).
+                    dirty_event=dirty_event,
                 )
             )
             poll_task = asyncio.create_task(_poll_mid_execution())
+
+            # Wait for the real park before the job reports any progress:
+            # only then does the actor's write have to wake it.
+            await asyncio.wait_for(dirty_event.wait_started.wait(), timeout=1.0)
+            assert deps.liveness.ages() == {}, (
+                "the idle flush loop must be parked before the job reports progress"
+            )
 
             await consume_one_job(
                 backend,
@@ -376,7 +409,8 @@ async def test_ti4_coalesced_flush_fires_during_actor_sleep(
             await probe_conn.close()
 
         assert mid_seq, (
-            "progress_seq was never > 0 during the actor sleep - flush loop did not fire"
+            "the actor's progress write never reached PG while the body was running - "
+            "the parked flush loop was not woken"
         )
         assert mid_seq[0] >= 1
     finally:

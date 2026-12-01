@@ -114,6 +114,7 @@ from taskq.backend._records import compute_duration_ms, jsonb_param, parse_rowco
 from taskq.backend._retention_floor import retention_policy_floor
 from taskq.backend._sql import (
     INSERT_EVENTS_DETAIL_BATCH_SQL,
+    WAKE_NOTIFY_QUEUES_SQL,
     WAKE_NOTIFY_SQL,
     strip_sql_comments,
 )
@@ -924,7 +925,13 @@ WHERE j.id = snap.id
 -- The promoted row's prior status, off the write's own OLD row (see
 -- _SWEEP_1_SQL's RETURNING comment): this statement's WHERE already admits
 -- only 'scheduled', but the log line reports what the locked row carried.
-RETURNING j.id, OLD.status AS prev_status"""
+-- The wake names the queue dispatch will actually route through. Re-pends
+-- retain their original label but follow the actor's current assignment.
+RETURNING j.id, OLD.status AS prev_status,
+       CASE WHEN j.assignment_routed THEN COALESCE(
+           (SELECT ac.queue FROM "{schema}".actor_config ac WHERE ac.actor = j.actor),
+           j.queue
+       ) ELSE j.queue END AS queue"""
 
 #: The shared renderer's marker core, encoded for this module's
 #: `.format(schema=...)` convention (the collapse un-doubles it) — one
@@ -1995,6 +2002,12 @@ async def sweep_scheduled_to_pending(
     which is fixed at transaction start, see the module docstring);
     this function takes no ``now`` argument.
 
+    The wake is queue-scoped: the promoted rows' distinct dispatch-routing
+    queues are the notify payloads, so only workers serving one of them wake
+    (the empty payload would wake the whole fleet for work it cannot claim).
+    A re-pended row follows its actor's current assignment, not its retained
+    original queue label, exactly as the dispatch candidates do.
+
     Returns the count of rows promoted by this call.
     """
     require_schema(schema)
@@ -2004,6 +2017,7 @@ async def sweep_scheduled_to_pending(
     sql = _render_sweep_sql(_SWEEP_3_SQL, schema)
 
     promoted: list[_PromotedRow] = []
+    promoted_queues: set[str] = set()
 
     # The fetch and the wake notify size the batch's cumulative
     # transaction_timeout.
@@ -2015,10 +2029,12 @@ async def sweep_scheduled_to_pending(
         if rows:
             for rec in rows:
                 promoted.append(_PromotedRow(JobId(rec["id"]), rec["prev_status"]))
+                promoted_queues.add(rec["queue"])
 
             await conn.execute(
-                WAKE_NOTIFY_SQL,
+                WAKE_NOTIFY_QUEUES_SQL,
                 wake_channel(schema),
+                sorted(promoted_queues),
             )
 
     for row in promoted:

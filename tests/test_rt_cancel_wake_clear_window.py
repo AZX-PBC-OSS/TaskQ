@@ -8,10 +8,13 @@ the wait ever observing it - the window is real and the clear cannot be
 made conditional (a wait/clear race has no atomic form around a plain
 ``asyncio.Event``).
 
-The design's answer is that the wake is only a LATENCY optimization:
-every tick's ``cancel_controller.run_in_tx`` re-reads the cancel flags
-from the database, so a swallowed wake costs nothing in correctness,
-only the wait until the next tick, bounded by one heartbeat interval.
+While job DML is owed, the wake is only a LATENCY optimization: each such
+tick's ``cancel_controller.run_in_tx`` re-reads the cancel flags from the
+database, so a swallowed wake costs nothing in correctness, only the wait
+until the next tick, bounded by one heartbeat interval. These pins run in
+the loop's opening reconciliation window. A settled, truly idle tick skips
+the poll. Held rows, released holds, dispatch activity, and controller-owned
+ladders each carry their own re-arming signal.
 
 Pins:
 
@@ -84,8 +87,8 @@ class _RecordingCancelController:
 class _ClearWindowWake:
     """A wake event whose first ``wait()`` reproduces the clear window.
 
-    Duck-typed to the loop's complete surface (``wait`` + ``clear``):
-    ``heartbeat_loop`` never touches the event any other way.
+    Duck-typed to the loop's complete surface (``wait`` + ``is_set`` +
+    ``clear``): ``heartbeat_loop`` never touches the event any other way.
 
     The heartbeat's bounded wait ends one of two ways: the event sets
     (wait returns) or the timeout fires (``wait_for`` raises). The
@@ -115,6 +118,9 @@ class _ClearWindowWake:
         await self._gate.wait()
         self._event.set()  # the NOTIFY lands in the wait-to-clear window
         raise TimeoutError()  # the bounded wait's expiry
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
 
     def clear(self) -> None:
         if self._event.is_set():

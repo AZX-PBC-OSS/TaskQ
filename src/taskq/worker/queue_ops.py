@@ -9,9 +9,10 @@ The `queues` table drives two features that are otherwise unreachable:
 * ``max_concurrent`` is the per-queue leased-slot concurrency cap, read
   once at worker startup.
 
-Nothing else in TaskQ writes this table: no migration seeds it and no
-bootstrap step creates rows. Before this module the only documented
-remedy was raw SQL, and the form the docs gave --
+No migration seeds this table and no bootstrap step creates rows; the actor
+queue move separately carries an existing row to its target, and actor
+deregistration can purge an orphaned row. Before this module the only
+documented remedy was raw SQL, and the form the docs gave --
 ``UPDATE "taskq".queues SET mode = 'round_robin' WHERE name = 'x'`` --
 silently affects **zero rows** when the row does not exist, which it
 never does by default. That is why configuring fairness appeared to

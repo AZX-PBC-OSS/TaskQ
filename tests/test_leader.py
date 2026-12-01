@@ -34,7 +34,7 @@ from taskq.testing.in_memory import InMemoryBackend
 from taskq.worker._leader_shared import (
     _DB_NOW_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the fake must answer the exact DB-clock query the prune/expiry code issues; importing it keeps the two from drifting apart.
 )
-from taskq.worker.deps import LeaderTerm, WorkerDeps
+from taskq.worker.deps import LeaderFlag, LeaderTerm, WorkerDeps
 from taskq.worker.leader import (
     LeaderElection,
     MaintenanceLeader,
@@ -4224,7 +4224,7 @@ async def test_watchdog_loop_exits_on_shutdown_while_awaiting_leadership() -> No
     exit - the hang the PG-restart chaos path exposes.
     """
 
-    class _ParkedWitnessEvent(asyncio.Event):
+    class _ParkedWitnessEvent(LeaderFlag):
         """Reports the park: *parked* sets the moment a waiter enters
         ``wait()`` — the watchdog's own ``is_leader.wait()`` task is the
         witness that the loop reached its park, no sleep-and-hope."""
@@ -6068,4 +6068,450 @@ async def test_the_widened_iteration_still_fits_the_staleness_model_at_large_dea
         f"bound ({bound:.2f}s) the settings validator models: the repayment "
         "sleeps max(0.0, 1.0 - overshoot), so it cannot cover a share larger "
         "than the period and the stale-loop detector force-exits the worker"
+    )
+
+
+# ── Capacity-drain leadership gate: followers hold no subscription ──────
+#
+# The capacity channel is one fleet-wide NOTIFY. A pod that subscribes
+# without leading is woken by the leader's every drain and then races it for
+# the same intents, so registry membership IS the leadership gate: the
+# subscription is entered on promotion (with the reconciliation drain) and
+# torn down on demotion, without waiting for a notification or shutdown.
+
+
+def _leader_term() -> LeaderTerm:
+    """A term this test's deps can stand behind: the role, held for a while."""
+    return LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+
+
+def _capacity_subscribers(backend: InMemoryBackend) -> set[asyncio.Event]:
+    """The backend's capacity registry - the set the notify callback walks."""
+    return set(backend._wf_emit_capacity_subscribers)  # type: ignore[reportPrivateUsage]  # Why: the registry is the delivery face itself; its membership is what this contract is about.
+
+
+def _deliver_capacity_notification(backend: InMemoryBackend) -> None:
+    """Deliver one capacity notification exactly as the notify callback does."""
+    for subscriber in _capacity_subscribers(backend):
+        subscriber.set()
+
+
+async def test_capacity_drain_loop_is_silent_on_a_follower(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pod that does not lead never subscribes and never drains, so a
+    capacity notification on the fleet-wide channel cannot wake it into a
+    redundant drain against the leader."""
+    leader, _deps, backend, _conn, _pool, shutdown = await _make_leader(
+        is_leader=False, monkeypatch=monkeypatch
+    )
+    subscriptions: list[str] = []
+    drains: list[str] = []
+    real_subscribe = backend.subscribe_wf_emit_capacity
+
+    def _recording_subscribe() -> Any:
+        subscriptions.append("subscribe")
+        return real_subscribe()
+
+    async def _recording_drain() -> None:
+        drains.append("drain")
+
+    monkeypatch.setattr(backend, "subscribe_wf_emit_capacity", _recording_subscribe)
+    monkeypatch.setattr(leader, "_wf_emit_capacity_drain_once", _recording_drain)
+
+    task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        # One scheduler step takes the loop to its only await (the follower
+        # park), so what follows observes the parked state, not a race.
+        await asyncio.sleep(0)
+        assert subscriptions == [], "a follower must not open the capacity subscription"
+        assert drains == [], "a follower must not run the reconciliation drain"
+        _deliver_capacity_notification(backend)
+        await asyncio.sleep(0)
+        assert drains == [], "a follower must not drain on a capacity notification"
+    finally:
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
+async def test_capacity_drain_loop_subscribes_on_promotion_and_unsubscribes_on_demotion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Promotion subscribes and reconciles; a notification drains again;
+    a notification racing demotion does not drain as a follower; re-election
+    subscribes and reconciles again."""
+    leader, deps, backend, _conn, _pool, shutdown = await _make_leader(
+        is_leader=False, monkeypatch=monkeypatch
+    )
+    drains: list[str] = []
+
+    async def _recording_drain() -> None:
+        drains.append("drain")
+
+    monkeypatch.setattr(leader, "_wf_emit_capacity_drain_once", _recording_drain)
+
+    task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await asyncio.sleep(0)
+        assert _capacity_subscribers(backend) == set()
+
+        deps.lead(_leader_term())
+        await wait_for_condition(
+            lambda: len(drains) == 1 and bool(_capacity_subscribers(backend)),
+            description="promotion must subscribe and run the reconciliation drain",
+        )
+
+        _deliver_capacity_notification(backend)
+        await wait_for_condition(
+            lambda: len(drains) == 2,
+            description="a capacity notification must arm the drain",
+        )
+
+        # Deliver and demote before the loop can run: the notification must
+        # not authorize one last drain under the role that just ended.
+        _deliver_capacity_notification(backend)
+        deps.stop_leading()
+        await wait_for_condition(
+            lambda: not _capacity_subscribers(backend),
+            description=(
+                "demotion must exit the subscription promptly, not on the next "
+                "notification or at shutdown"
+            ),
+        )
+        assert len(drains) == 2, "a notification racing demotion ran a follower drain"
+
+        # Nothing listens on the demoted pod any more: a delivered
+        # notification is a walk of an empty registry. Re-election's
+        # reconciliation is then the only new drain, so a stale subscriber
+        # that had buffered this delivery would show up as a fourth.
+        _deliver_capacity_notification(backend)
+        deps.lead(_leader_term())
+        await wait_for_condition(
+            lambda: len(drains) == 3 and bool(_capacity_subscribers(backend)),
+            description="re-election must re-subscribe and run the reconciliation drain",
+        )
+    finally:
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
+async def test_capacity_drain_loop_skips_reconciliation_when_demotion_races_subscribe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Demotion while the subscription is entering must not permit the
+    initial reconciliation drain, and must still unwind that subscription."""
+    leader, deps, backend, _conn, _pool, shutdown = await _make_leader(
+        is_leader=False, monkeypatch=monkeypatch
+    )
+    drains: list[str] = []
+    subscribe_entering = asyncio.Event()
+    finish_subscribe = asyncio.Event()
+    subscription_exited = asyncio.Event()
+    real_subscribe = backend.subscribe_wf_emit_capacity
+
+    @asynccontextmanager
+    async def _gated_subscribe() -> AsyncGenerator[asyncio.Event, None]:
+        subscribe_entering.set()
+        await finish_subscribe.wait()
+        try:
+            async with real_subscribe() as event:
+                yield event
+        finally:
+            subscription_exited.set()
+
+    async def _recording_drain() -> None:
+        drains.append("drain")
+
+    monkeypatch.setattr(backend, "subscribe_wf_emit_capacity", _gated_subscribe)
+    monkeypatch.setattr(leader, "_wf_emit_capacity_drain_once", _recording_drain)
+    deps.lead(_leader_term())
+
+    task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await asyncio.wait_for(subscribe_entering.wait(), timeout=5.0)
+        deps.stop_leading()
+        finish_subscribe.set()
+        await asyncio.wait_for(subscription_exited.wait(), timeout=5.0)
+        assert drains == [], "demotion during subscription entry ran the reconciliation drain"
+        assert _capacity_subscribers(backend) == set()
+    finally:
+        finish_subscribe.set()
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
+async def test_capacity_drain_loop_skips_reconciliation_when_shutdown_races_subscribe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown while the subscription is entering must not start a fresh
+    reconciliation drain; the entered subscription still unwinds."""
+    leader, deps, backend, _conn, _pool, shutdown = await _make_leader(
+        is_leader=False, monkeypatch=monkeypatch
+    )
+    drains: list[str] = []
+    subscribe_entering = asyncio.Event()
+    finish_subscribe = asyncio.Event()
+    real_subscribe = backend.subscribe_wf_emit_capacity
+
+    @asynccontextmanager
+    async def _gated_subscribe() -> AsyncGenerator[asyncio.Event, None]:
+        subscribe_entering.set()
+        await finish_subscribe.wait()
+        async with real_subscribe() as event:
+            yield event
+
+    async def _recording_drain() -> None:
+        drains.append("drain")
+
+    monkeypatch.setattr(backend, "subscribe_wf_emit_capacity", _gated_subscribe)
+    monkeypatch.setattr(leader, "_wf_emit_capacity_drain_once", _recording_drain)
+    deps.lead(_leader_term())
+
+    task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await asyncio.wait_for(subscribe_entering.wait(), timeout=5.0)
+        shutdown.set()
+    finally:
+        finish_subscribe.set()
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+    assert drains == [], "shutdown during subscription entry started a reconciliation drain"
+    assert _capacity_subscribers(backend) == set()
+
+
+async def test_lapsed_term_trust_parks_the_drain_loop_without_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pod whose election flag is still up but whose term trust has
+    lapsed (the election loop is standing down) runs no leader work and
+    holds no subscription; the next trusted term starts it again."""
+    leader, deps, backend, _conn, _pool, shutdown = await _make_leader(
+        is_leader=False, monkeypatch=monkeypatch
+    )
+    drains: list[str] = []
+
+    async def _recording_drain() -> None:
+        drains.append("drain")
+
+    monkeypatch.setattr(leader, "_wf_emit_capacity_drain_once", _recording_drain)
+    # The lapsed shape: the flag is set, the trust window already spent.
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() - 1.0,
+        )
+    )
+    assert not deps.leading(), "the setup must actually be in the lapsed shape"
+
+    task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await asyncio.sleep(0)
+        assert drains == [], "a lapsed-trust pod must not run leader work"
+        assert _capacity_subscribers(backend) == set()
+
+        deps.lead(_leader_term())
+        await wait_for_condition(
+            lambda: len(drains) == 1 and bool(_capacity_subscribers(backend)),
+            description="a trusted term must start the loop again",
+        )
+    finally:
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
+async def test_capacity_drain_loop_ignores_a_stale_demotion_edge_when_rearmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Re-arming the leadership flag directly must discard the previous
+    role's demotion edge: a stale edge must not wake the loop into repeated
+    drains without a capacity notification."""
+    leader, deps, backend, _conn, _pool, shutdown = await _make_leader(
+        is_leader=False, monkeypatch=monkeypatch
+    )
+    drains: list[str] = []
+    first_drain = asyncio.Event()
+
+    async def _recording_drain() -> None:
+        drains.append("drain")
+        first_drain.set()
+
+    monkeypatch.setattr(leader, "_wf_emit_capacity_drain_once", _recording_drain)
+    # The shape an embedder's direct write leaves behind: the role is dropped
+    # (arming the edge) and re-armed without going through lead().
+    deps.stop_leading()
+    assert deps.leader_demoted_event.is_set(), "setup: demotion must arm the edge"
+    deps.is_leader.set()
+    assert not deps.leader_demoted_event.is_set(), "re-arming must discard the previous role's edge"
+
+    task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await asyncio.wait_for(first_drain.wait(), timeout=5.0)
+        # Settle the loop at its wait: only the reconciliation drain may have
+        # run until a capacity notification arrives.
+        for _ in range(8):
+            await asyncio.sleep(0)
+        assert drains == ["drain"], (
+            "a stale demotion edge kept waking the leader into capacity drains"
+        )
+        _deliver_capacity_notification(backend)
+        await wait_for_condition(
+            lambda: len(drains) == 2,
+            description="a real capacity notification must still drain after re-arming",
+        )
+
+        # The same re-arm can land while a live subscription is waiting: that
+        # waiter may complete and run one transition drain, but the discarded
+        # edge must not keep waking it.
+        deps.stop_leading()
+        deps.is_leader.set()
+        for _ in range(8):
+            await asyncio.sleep(0)
+        assert len(drains) == 3, (
+            "a stale demotion edge on a live subscription caused repeated drains"
+        )
+        _deliver_capacity_notification(backend)
+        await wait_for_condition(
+            lambda: len(drains) >= 4,
+            description="the re-armed subscription must still answer capacity notifications",
+        )
+        for _ in range(8):
+            await asyncio.sleep(0)
+        assert len(drains) == 4, "the stale demotion edge kept producing drains"
+    finally:
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
+async def test_capacity_drain_loop_unsubscribes_when_embedder_clears_leadership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An embedder using the documented direct-flag leadership surface must
+    lose its capacity subscription when it clears that flag."""
+    leader, deps, backend, _conn, _pool, shutdown = await _make_leader(
+        is_leader=False, monkeypatch=monkeypatch
+    )
+
+    async def _noop_drain() -> None:
+        return None
+
+    monkeypatch.setattr(leader, "_wf_emit_capacity_drain_once", _noop_drain)
+    deps.is_leader.set()
+    task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await wait_for_condition(
+            lambda: bool(_capacity_subscribers(backend)),
+            description="directly assigned leadership must open the capacity subscription",
+        )
+        deps.is_leader.clear()
+        await wait_for_condition(
+            lambda: not _capacity_subscribers(backend),
+            description="directly cleared leadership must close the capacity subscription",
+            timeout=0.5,
+        )
+    finally:
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
+async def test_capacity_drain_loop_leaks_neither_subscription_nor_waiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated promotion/demotion cycles and a shutdown taken while
+    leading leave the registry empty and every waiter task the loop created
+    finished - the loop's frames own no subscription or ``Event.wait``
+    beyond their lifetime."""
+    from taskq.worker import leader as leader_mod
+    from tests._ns_patch import patch_ns
+
+    leader, deps, backend, _conn, _pool, shutdown = await _make_leader(
+        is_leader=False, monkeypatch=monkeypatch
+    )
+
+    async def _noop_drain() -> None:
+        return None
+
+    monkeypatch.setattr(leader, "_wf_emit_capacity_drain_once", _noop_drain)
+
+    recordings: list[asyncio.Task[object]] = []
+    real_create_task = asyncio.create_task
+
+    def _recording_create_task(coro: Any, **kwargs: Any) -> asyncio.Task[object]:
+        created = real_create_task(coro, **kwargs)
+        recordings.append(created)
+        return created
+
+    patch_ns(monkeypatch, leader_mod, "asyncio", create_task=_recording_create_task)
+
+    task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    for _ in range(2):
+        deps.lead(_leader_term())
+        await wait_for_condition(
+            lambda: bool(_capacity_subscribers(backend)),
+            description="a promotion must register the capacity subscription",
+        )
+        deps.stop_leading()
+        await wait_for_condition(
+            lambda: not _capacity_subscribers(backend),
+            description="a demotion must discard the capacity subscription",
+        )
+    # The last shutdown lands while this pod is leading and subscribed, so
+    # the teardown path - not just the follower park - is under test.
+    deps.lead(_leader_term())
+    await wait_for_condition(
+        lambda: bool(_capacity_subscribers(backend)),
+        description="the final promotion must register the capacity subscription",
+    )
+    shutdown.set()
+    await asyncio.wait_for(task, timeout=5.0)
+
+    assert _capacity_subscribers(backend) == set(), "a subscription outlived the loop"
+    assert recordings, "the waiter probe recorded nothing; its leak law would be vacuous"
+    residual = [created for created in recordings if not created.done()]
+    assert residual == [], f"waiter tasks outlived their park: {residual}"
+
+
+async def test_capacity_drain_loop_cancellation_reaps_waiters_and_subscription(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TaskGroup-style cancellation while subscribed propagates, removes the
+    subscription, and leaves none of the waiter's child tasks pending."""
+    from taskq.worker import leader as leader_mod
+    from tests._ns_patch import patch_ns
+
+    leader, deps, backend, _conn, _pool, shutdown = await _make_leader(
+        is_leader=False, monkeypatch=monkeypatch
+    )
+
+    async def _noop_drain() -> None:
+        return None
+
+    monkeypatch.setattr(leader, "_wf_emit_capacity_drain_once", _noop_drain)
+    recordings: list[asyncio.Task[object]] = []
+    real_create_task = asyncio.create_task
+
+    def _recording_create_task(coro: Any, **kwargs: Any) -> asyncio.Task[object]:
+        created = real_create_task(coro, **kwargs)
+        recordings.append(created)
+        return created
+
+    patch_ns(monkeypatch, leader_mod, "asyncio", create_task=_recording_create_task)
+    task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    deps.lead(_leader_term())
+    await wait_for_condition(
+        lambda: bool(_capacity_subscribers(backend)) and bool(recordings),
+        description="the capacity loop must be subscribed and waiting before cancellation",
+    )
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert _capacity_subscribers(backend) == set()
+    assert recordings, "the waiter probe recorded nothing; its leak law would be vacuous"
+    assert all(created.done() for created in recordings), (
+        "cancellation left a capacity-loop waiter pending"
     )

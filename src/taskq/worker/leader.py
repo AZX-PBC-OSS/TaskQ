@@ -3,9 +3,10 @@ A single elected leader per cluster runs cooperative loops inside one
 asyncio.TaskGroup: election, watchdog, scheduled-wake (sweep 3), cron,
 sweep (sweeps 1/2/4), prune (sweep 5), archive expiry (sweep 6), stale
 worker cleanup, queue depth, reservation slots, and backlog detection.
-Non-leader pods retry election periodically and skip the gated work ,
-the backlog detector is the deliberate exception (every worker samples;
-see ``_backlog_detection_loop``).
+Non-leader pods retry election periodically and park the scheduled-wake,
+cron, and capacity-drain loops - no timer, no capacity subscription - until
+the role arrives; the backlog detector is the deliberate exception (every
+worker samples; see ``_backlog_detection_loop``).
 Leadership is a row lease in ``maintenance_leader``: the holder writes an
 ``expires_at`` it chose from ``leader_lease`` and renews it every heartbeat
 interval, and any pod may take the row over once that instant has passed.
@@ -166,6 +167,7 @@ from taskq.worker._leader_sweeps import (
     _queue_depth_loop,
     _ratelimit_buckets_loop,
     _reservation_slots_loop,
+    _sleep_interruptible,
     _stranded_jobs_loop,
     _sweep_loop,
 )
@@ -618,6 +620,63 @@ class MaintenanceLeader:
             if own is not None:
                 raise own
         return woken
+
+    async def _wait_for_any(self, *events: asyncio.Event) -> None:
+        """Return once the first of *events* is set, reaping the others.
+
+        Leadership acquisition, the demotion edge, a subscription's own wake
+        and shutdown are distinct wake signals, and a loop that waits on one
+        alone misses the others. Callers re-read their gate after the return
+        - the events are signals, never the decision.
+
+        Every waiter is a task, so every exit path - including the loop's
+        own cancellation by run()'s TaskGroup - must cancel and reap all of
+        them: a leaked ``Event.wait`` outlives its loop and keeps writing
+        state a later generation owns. Cancel them all first, then reap
+        each, never cancel-and-reap one at a time (a reaper's own concurrent
+        cancellation re-raising out of the first reap would orphan the
+        second waiter). Our own cancellation still propagates, after the
+        bounded reap.
+        """
+        waiters = [asyncio.create_task(event.wait()) for event in events]
+        try:
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            pending = [t for t in waiters if not t.done()]
+            for t in pending:
+                t.cancel()
+            own: asyncio.CancelledError | None = None
+            for t in pending:
+                try:
+                    await reap_cancelled_child(t)
+                except asyncio.CancelledError as exc:
+                    own = exc
+            if own is not None:
+                raise own
+
+    async def _park_while_not_leading(
+        self, shutdown: asyncio.Event, *, liveness_name: str | None = None
+    ) -> None:
+        """Park a leader-gated loop until this pod leads again, or shutdown.
+
+        ``liveness_name`` drops that loop's detector-2 registration: a parked
+        loop cannot tick, and a lingering entry would force-exit a healthy
+        follower a grace period after every ordinary leadership change.
+
+        The flag-up/trust-lapsed shape needs its own arm. ``is_leader`` is a
+        level, so a pod whose term trust expired while the election loop is
+        still standing down (one bounded retry or one probe await away) has
+        the flag SET and ``leading()`` false - awaiting that flag returns at
+        once and the loop spins hot, on the very path that must stay idle.
+        That shape waits out one second instead, the cadence the election
+        loop itself uses to reach the stand-down that clears the flag.
+        """
+        if liveness_name is not None:
+            self._deps.liveness.forget(liveness_name)
+        if self._deps.is_leader.is_set():
+            await _sleep_interruptible(shutdown, 1.0)
+            return
+        await self._wait_for_any(self._deps.is_leader, shutdown)
 
     async def _follower_park(self) -> None:
         """Park one election cycle: a heartbeat tick, or a peer's resign wake.
@@ -1888,29 +1947,7 @@ class MaintenanceLeader:
             # sets is_leader again, MaintenanceLeader.run's TaskGroup
             # (and with it the whole worker) would hang on exit after
             # isolate_self. Race the park against shutdown.
-            leader_wait = asyncio.create_task(self._deps.is_leader.wait())
-            shutdown_wait = asyncio.create_task(shutdown.wait())
-            try:
-                await asyncio.wait(
-                    {leader_wait, shutdown_wait}, return_when=asyncio.FIRST_COMPLETED
-                )
-            finally:
-                # cancel all the pending waiters first, then reap each. The
-                # one-per-lap cancel+reap let the reaper's own concurrent
-                # cancellation re-raise out of the first reap and orphan the
-                # second waiter. Our own cancel still propagates: after the
-                # bounded reap completes, never swallowed.
-                pending = [t for t in (leader_wait, shutdown_wait) if not t.done()]
-                for t in pending:
-                    t.cancel()
-                own: asyncio.CancelledError | None = None
-                for t in pending:
-                    try:
-                        await reap_cancelled_child(t)
-                    except asyncio.CancelledError as exc:
-                        own = exc
-                if own is not None:
-                    raise own
+            await self._wait_for_any(self._deps.is_leader, shutdown)
             if shutdown.is_set():
                 return
             while not shutdown.is_set() and self._deps.is_leader.is_set():
@@ -1947,78 +1984,80 @@ class MaintenanceLeader:
         warned = False
         guard = UnexpectedLoopErrorGuard("leader.scheduled_wake")
         while not shutdown.is_set():
+            if not self._deps.leading():
+                await self._park_while_not_leading(shutdown, liveness_name="leader.scheduled_wake")
+                continue
             self._deps.liveness.tick("leader.scheduled_wake", period=1.0)
-            if self._deps.leading():
-                start = time.monotonic()
-                rows: int | None = None
-                try:
-                    # Why one deadline for the whole iteration: a backend
-                    # without the emits-wake declaration can await PG twice
-                    # (scheduled_to_pending, then the fallback acquire +
-                    # pg_notify), and per-statement timeouts alone
-                    # admit a tick gap of k * timeout + 1.0s, over the
-                    # staleness budget for k > 1: a false detector-2 trip of
-                    # a healthy leader. asyncio.timeout raises TimeoutError,
-                    # which the transient-PG branch below already handles.
-                    async with asyncio.timeout(self._deps.settings.dispatcher_command_timeout):
-                        # No `now` argument, the sweep's server-side
-                        # predicate (scheduled_at <= statement_timestamp(),
-                        # the stable bound the partial index serves) is
-                        # the single arbiter.
-                        rows = await self._backend.scheduled_to_pending()
-                        if rows > 0 and not _emits_scheduled_wake(self._backend):
-                            # A backend that promotes rows without emitting the
-                            # wake itself still needs one here; the shipped
-                            # backends do emit it inside the promotion's own
-                            # transaction, and paying a second dispatcher
-                            # checkout to repeat it would wake the fleet twice
-                            # per tick.
-                            channel = wake_channel(self._deps.settings.schema_name)
-                            async with self._deps.dispatcher_pool.acquire(
-                                timeout=self._deps.settings.dispatcher_command_timeout
-                            ) as conn:
-                                await conn.execute(WAKE_NOTIFY_SQL, channel)
-                    guard.ok()
-                except NotImplementedError as exc:
-                    if not warned:
-                        _err("scheduled_wake_backend_unimplemented", _EK1, self._worker_id, exc)
-                        warned = True
-                except TRANSIENT_PG_ERRORS as exc:
-                    # PG loss is transient: the next tick retries, and a
-                    # missed wake NOTIFY is covered by the producer's poll
-                    # interval. Unguarded it escapes into the worker's
-                    # TaskGroup and wedges shutdown (see _leader_sweeps).
-                    # rows is None means the awaited sweep call itself was
-                    # cut short, a sweep-timeouts increment. rows bound
-                    # means the sweep completed and the deadline casualty
-                    # was the wake NOTIFY: a different failure (pool
-                    # exhaustion / notify timeout), already logged below,
-                    # and counting the completed call as aborted would page
-                    # the sweep-timeouts alert for a healthy sweep.
-                    if rows is None and _is_deadline_family(exc):
-                        record_sweep_timeout("scheduled_to_pending")
-                    log.warning(
-                        "scheduled-wake-failed",
-                        kind="scheduled_wake_failed",
-                        worker_id=str(self._worker_id),
-                        error=repr(exc),
-                    )
-                except Exception as exc:
-                    # Backstop for anything outside the transient set (see
-                    # _transient.py): tolerated and logged a few times, then
-                    # deliberately fatal rather than an infinite silent retry.
-                    guard.unexpected(exc)
-                finally:
-                    # rows is bound only by the awaited call above; the
-                    # deadline that aborts it also aborts the binding, so
-                    # the failure path records duration without a row sample
-                    # (a 0-row sample would be indistinguishable from a
-                    # healthy empty sweep).
-                    _metric_duration("scheduled_to_pending", start)
-                    if rows is not None:
-                        _metric_rows("scheduled_to_pending", rows)
-                        record_sweep_success("scheduled_to_pending")
-                        _dbg("scheduled_wake_tick", "scheduled_wake_tick", rows, start)
+            start = time.monotonic()
+            rows: int | None = None
+            try:
+                # Why one deadline for the whole iteration: a backend
+                # without the emits-wake declaration can await PG twice
+                # (scheduled_to_pending, then the fallback acquire +
+                # pg_notify), and per-statement timeouts alone
+                # admit a tick gap of k * timeout + 1.0s, over the
+                # staleness budget for k > 1: a false detector-2 trip of
+                # a healthy leader. asyncio.timeout raises TimeoutError,
+                # which the transient-PG branch below already handles.
+                async with asyncio.timeout(self._deps.settings.dispatcher_command_timeout):
+                    # No `now` argument, the sweep's server-side
+                    # predicate (scheduled_at <= statement_timestamp(),
+                    # the stable bound the partial index serves) is
+                    # the single arbiter.
+                    rows = await self._backend.scheduled_to_pending()
+                    if rows > 0 and not _emits_scheduled_wake(self._backend):
+                        # A backend that promotes rows without emitting the
+                        # wake itself still needs one here; the shipped
+                        # backends do emit it inside the promotion's own
+                        # transaction, and paying a second dispatcher
+                        # checkout to repeat it would wake the fleet twice
+                        # per tick.
+                        channel = wake_channel(self._deps.settings.schema_name)
+                        async with self._deps.dispatcher_pool.acquire(
+                            timeout=self._deps.settings.dispatcher_command_timeout
+                        ) as conn:
+                            await conn.execute(WAKE_NOTIFY_SQL, channel)
+                guard.ok()
+            except NotImplementedError as exc:
+                if not warned:
+                    _err("scheduled_wake_backend_unimplemented", _EK1, self._worker_id, exc)
+                    warned = True
+            except TRANSIENT_PG_ERRORS as exc:
+                # PG loss is transient: the next tick retries, and a
+                # missed wake NOTIFY is covered by the producer's poll
+                # interval. Unguarded it escapes into the worker's
+                # TaskGroup and wedges shutdown (see _leader_sweeps).
+                # rows is None means the awaited sweep call itself was
+                # cut short, a sweep-timeouts increment. rows bound
+                # means the sweep completed and the deadline casualty
+                # was the wake NOTIFY: a different failure (pool
+                # exhaustion / notify timeout), already logged below,
+                # and counting the completed call as aborted would page
+                # the sweep-timeouts alert for a healthy sweep.
+                if rows is None and _is_deadline_family(exc):
+                    record_sweep_timeout("scheduled_to_pending")
+                log.warning(
+                    "scheduled-wake-failed",
+                    kind="scheduled_wake_failed",
+                    worker_id=str(self._worker_id),
+                    error=repr(exc),
+                )
+            except Exception as exc:
+                # Backstop for anything outside the transient set (see
+                # _transient.py): tolerated and logged a few times, then
+                # deliberately fatal rather than an infinite silent retry.
+                guard.unexpected(exc)
+            finally:
+                # rows is bound only by the awaited call above; the
+                # deadline that aborts it also aborts the binding, so
+                # the failure path records duration without a row sample
+                # (a 0-row sample would be indistinguishable from a
+                # healthy empty sweep).
+                _metric_duration("scheduled_to_pending", start)
+                if rows is not None:
+                    _metric_rows("scheduled_to_pending", rows)
+                    record_sweep_success("scheduled_to_pending")
+                    _dbg("scheduled_wake_tick", "scheduled_wake_tick", rows, start)
             await asyncio.sleep(1.0)
 
     def _terminate_unrepairable_cron_conn(
@@ -2093,10 +2132,10 @@ class MaintenanceLeader:
         # the same deadline (see _CRON_REPAIR_GIVE_UP_AFTER).
         failed_repairs = 0
         while not shutdown.is_set():
-            self._deps.liveness.tick("leader.cron", period=1.0)
             if not self._deps.leading():
-                await asyncio.sleep(1)
+                await self._park_while_not_leading(shutdown, liveness_name="leader.cron")
                 continue
+            self._deps.liveness.tick("leader.cron", period=1.0)
             conn = self._cron_conn
             if conn is None:
                 await asyncio.sleep(1)
@@ -2442,8 +2481,8 @@ class MaintenanceLeader:
         await _sweep_loop(self._sweep_ctx, shutdown)
 
     async def _wf_emit_capacity_drain_once(self) -> None:
-        """One global pending-intent drain pass (the §6 selection + the
-        per-flow bounded drains)."""
+        """One global pending-intent drain pass (the pending-intent
+        selection + the per-flow bounded drains)."""
         from taskq.workflows._emit import drain_pending_emit_intents
         from taskq.workflows.engine import render_workflow_sql
 
@@ -2453,6 +2492,23 @@ class MaintenanceLeader:
                 render_workflow_sql(self._sweep_ctx.deps.settings.schema_name),
             )
 
+    async def _wf_emit_capacity_drain_attempt(self) -> None:
+        """Run one drain pass; a failure is logged, never fatal.
+
+        Durable intents own the retry: the sweep table's periodic selection
+        resumes whatever a failed pass left behind, so an error here costs
+        the notification's acceleration, not the work.
+        """
+        try:
+            await self._wf_emit_capacity_drain_once()
+        except Exception as exc:
+            log.warning(
+                "wf-emit-capacity-drain-failed",
+                kind="wf_emit_capacity_drain_failed",
+                error_class=type(exc).__name__,
+                error=str(exc)[:500],
+            )
+
     async def _wf_emit_capacity_drain_loop(self, shutdown: asyncio.Event) -> None:
         """The #718 capacity drain's event arm: a committed capacity
         notification arms the drain immediately; leadership assumption
@@ -2460,48 +2516,35 @@ class MaintenanceLeader:
         notifications, are the authority — between arms this loop owns no
         worker slot, claim, flow set, or per-flow task, and the sweep
         table's pending-intent selection at the maintenance interval bounds
-        notification loss. A drain error is logged with a bounded
-        diagnostic and the loop resumes waiting (the event is level
-        -cleared, so a failing drain cannot spin); the periodic fallback
-        owns the retry."""
-        async with self._backend.subscribe_wf_emit_capacity() as event:
-            # Leadership assumption (the R term's initial reconciliation).
-            try:
-                await self._wf_emit_capacity_drain_once()
-            except Exception as exc:
-                log.warning(
-                    "wf-emit-capacity-drain-failed",
-                    kind="wf_emit_capacity_drain_failed",
-                    error_class=type(exc).__name__,
-                    error=str(exc)[:500],
-                )
-            while not shutdown.is_set():
-                wake_task = asyncio.create_task(event.wait())
-                stop_task = asyncio.create_task(shutdown.wait())
-                try:
-                    done, _pending = await asyncio.wait(
-                        {wake_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                finally:
-                    # The loop's own waiters never outlive this frame: a
-                    # cancellation (the TaskGroup's shutdown) must cancel and
-                    # await both probe tasks — a leaked Event.wait keeps
-                    # writing loop state into later tests.
-                    for task in (wake_task, stop_task):
-                        task.cancel()
-                    await asyncio.gather(wake_task, stop_task, return_exceptions=True)
-                if stop_task in done:
-                    break
-                event.clear()
-                try:
-                    await self._wf_emit_capacity_drain_once()
-                except Exception as exc:
-                    log.warning(
-                        "wf-emit-capacity-drain-failed",
-                        kind="wf_emit_capacity_drain_failed",
-                        error_class=type(exc).__name__,
-                        error=str(exc)[:500],
-                    )
+        notification loss.
+
+        Only the leading pod holds the subscription. The capacity channel is
+        one fleet-wide NOTIFY, so a follower that subscribed would be woken
+        by the leader's every drain and then race it for the same intents -
+        registry membership is the leadership gate. The subscription is
+        entered on promotion and exited on demotion, which the demotion edge
+        wakes rather than the next notification or shutdown.
+        """
+        while not shutdown.is_set():
+            if not self._deps.leading():
+                await self._park_while_not_leading(shutdown)
+                continue
+            async with self._backend.subscribe_wf_emit_capacity() as event:
+                # Leadership assumption's reconciliation backfill; the gate
+                # keeps a demotion or shutdown racing subscription entry from
+                # starting fresh work here.
+                if not shutdown.is_set() and self._deps.leading():
+                    await self._wf_emit_capacity_drain_attempt()
+                while not shutdown.is_set():
+                    await self._wait_for_any(event, self._deps.leader_demoted_event, shutdown)
+                    # Re-check before draining: a notification that raced a
+                    # demotion must not run a follower drain, and a demotion
+                    # that raced the wait must tear the subscription down
+                    # now rather than on the next notification.
+                    if shutdown.is_set() or not self._deps.leading():
+                        break
+                    event.clear()
+                    await self._wf_emit_capacity_drain_attempt()
 
     async def _prune_loop(self, shutdown: asyncio.Event) -> None:
         await _prune_loop(self._sweep_ctx, shutdown)

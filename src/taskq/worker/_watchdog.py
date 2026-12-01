@@ -62,7 +62,7 @@ from opentelemetry.metrics import CallbackOptions, Observation
 
 from taskq._reaper import reap_cancelled_child
 from taskq.constants import WATCHDOG_METRICS_FLUSH_TIMEOUT_SECS
-from taskq.obs import get_logger, get_meter, record_loop_stall_attribution
+from taskq.obs import get_logger, get_meter, is_debug_events_enabled, record_loop_stall_attribution
 from taskq.worker._stall_tally import (
     KIND_BLOCKING_CALL,
     KIND_GIL_HELD,
@@ -206,12 +206,17 @@ def _taskq_dir() -> str:
 _TASKQ_DIR = _taskq_dir()
 
 
+def _frame_record(frame: Any) -> _StackFrame:
+    """One frame's display record; the code-object id is the actor match key."""
+    code = frame.f_code
+    return (code.co_filename, frame.f_lineno, code.co_name, id(code))
+
+
 def _sample_frame_stack(frame: Any) -> _StackSample:
     """Flatten a frame chain innermost first, bounded, keeping code ids."""
     frames: list[_StackFrame] = []
     while frame is not None and len(frames) < _STALL_WALK_LIMIT:
-        code = frame.f_code
-        frames.append((code.co_filename, frame.f_lineno, code.co_name, id(code)))
+        frames.append(_frame_record(frame))
         frame = frame.f_back
     return tuple(frames)
 
@@ -748,45 +753,62 @@ class ShutdownWatchdog:
 _TIMEOUT_UNREAD = object()
 
 
-def _run_once_frame_timeout(frame: Any) -> float | object | None:
+def _run_once_timeout(frame: Any) -> float | object | None:
     """The ``timeout`` argument the sampled ``base_events._run_once`` frame
-    passed to its ``selector.select`` call, ``_TIMEOUT_UNREAD`` when no
-    such frame (or no such local) is in the chain.
+    passed to its ``selector.select`` call, ``_TIMEOUT_UNREAD`` when the
+    local is unreadable or of an unexpected shape.
 
-    Read from the same off-loop frame walk that produced the stack sample:
-    a thread suspended inside the select syscall has its ``_run_once``
-    frame frozen, and ``f_locals`` of a suspended frame is a plain
-    snapshot. When the loop thread resumes mid-read the GIL serialises the
-    local-cell read; the worst case is one poll's staleness, the same
-    sampling noise every verdict here already carries.
+    ``*frame*`` is already known to be the ``_run_once`` frame, so no walk
+    is needed here: a thread suspended inside the select syscall has that
+    frame frozen, and ``f_locals`` of a frozen frame is a plain snapshot.
+    When the loop thread resumes mid-read the GIL serialises the local-cell
+    read; the worst case is one poll's staleness, the same sampling noise
+    every verdict here already carries.
 
     The value is the idle/churn discriminator: ``_run_once`` sets
     ``timeout = 0`` exactly when ready callbacks are queued (the loop is
     mid-dispatch, about to run work - not idle) and a positive or ``None``
     timeout when it is about to wait for timers/IO (the genuine park).
     """
-    walk = frame
-    seen_base = False
-    while walk is not None:
-        filename = walk.f_code.co_filename
-        if filename.endswith("base_events.py"):
-            seen_base = True
-            if walk.f_code.co_name == "_run_once":
-                try:
-                    local = walk.f_locals.get("timeout", _TIMEOUT_UNREAD)
-                except (
-                    Exception
-                ):  # Why: a locals-read racing teardown must degrade, not kill the watchdog thread.
-                    return _TIMEOUT_UNREAD
-                return (
-                    local if isinstance(local, (int, float)) or local is None else _TIMEOUT_UNREAD
-                )
-        elif seen_base:
-            # The base_events run_forever chain ends at the loop's caller:
-            # no _run_once in it, the shape's pair is not this loop's.
-            break
-        walk = walk.f_back
-    return _TIMEOUT_UNREAD
+    try:
+        local = frame.f_locals.get("timeout", _TIMEOUT_UNREAD)
+    except (
+        Exception
+    ):  # Why: a locals-read racing teardown must degrade, not kill the watchdog thread.
+        return _TIMEOUT_UNREAD
+    return local if isinstance(local, (int, float)) or local is None else _TIMEOUT_UNREAD
+
+
+def _is_selector_park_pair(inner: _StackFrame, outer: _StackFrame) -> bool:
+    """The one parked shape: the selector wait directly under ``_run_once``."""
+    return (
+        os.path.basename(inner[0]) == "selectors.py"
+        and inner[2] == "select"
+        and os.path.basename(outer[0]) == "base_events.py"
+        and outer[2] == "_run_once"
+    )
+
+
+def _sample_park_frames(frame: Any) -> tuple[_StackSample, float | object | None]:
+    """The frame sample and ``_run_once`` timeout local the park verdict reads,
+    taken in a single pass over the loop thread's two innermost frames.
+
+    ``*frame*`` is the loop thread's innermost live frame (the caller owns
+    the read and its missing-frame verdict). The parked shape is the
+    innermost selector call directly under ``_run_once``, so nothing deeper
+    can change the verdict: two frames is the whole read (the 64-frame
+    stall walk is not repeated per poll). The ``timeout`` local is
+    materialized only once that shape matched, so a busy loop pays two
+    ``f_code`` reads and no ``f_locals`` snapshot.
+    """
+    inner = _frame_record(frame)
+    outer_frame = frame.f_back
+    if outer_frame is None:
+        return (inner,), _TIMEOUT_UNREAD
+    outer = _frame_record(outer_frame)
+    if not _is_selector_park_pair(inner, outer):
+        return (inner, outer), _TIMEOUT_UNREAD
+    return (inner, outer), _run_once_timeout(outer_frame)
 
 
 def _classify_loop_parked(
@@ -796,16 +818,17 @@ def _classify_loop_parked(
 ) -> bool | None:
     """Is the event-loop thread parked in its idle selector wait?
 
-    Reads one sampled frame chain of the loop thread (the watchdog thread
-    already samples these for stall attribution - this is the same
-    mechanism, applied every poll instead of only during stalls). A
-    CPython asyncio loop with no ready callbacks parks inside its
-    selector: the innermost Python frame is ``selectors.py:select``
-    directly under ``base_events.py:_run_once``. Any other readable shape
-    means the loop thread was executing a callback (busy), and a chain
-    too short to classify (the thread exited, the read raced teardown)
-    returns None - the caller counts that as not parked, the conservative
-    direction: the idle fraction may under-report, never over-report.
+    Reads the frame pair :func:`_sample_park_frames` took from the loop
+    thread (the watchdog thread already samples frame chains for stall
+    attribution - this is the same mechanism, applied every poll instead
+    of only during stalls). A CPython asyncio loop with no ready callbacks
+    parks inside its selector: the innermost Python frame is
+    ``selectors.py:select`` directly under ``base_events.py:_run_once``.
+    Any other readable shape means the loop thread was executing a
+    callback (busy), and a chain too short to classify (the thread exited,
+    the read raced teardown) returns None - the caller counts that as not
+    parked, the conservative direction: the idle fraction may
+    under-report, never over-report.
 
     The selector shape alone cannot distinguish the idle wait from the
     ZERO-TIMEOUT select ``_run_once`` makes when ready callbacks are
@@ -822,12 +845,7 @@ def _classify_loop_parked(
     if len(sample) < 2:
         return None
     inner, outer = sample[0], sample[1]
-    if not (
-        os.path.basename(inner[0]) == "selectors.py"
-        and inner[2] == "select"
-        and os.path.basename(outer[0]) == "base_events.py"
-        and outer[2] == "_run_once"
-    ):
+    if not _is_selector_park_pair(inner, outer):
         return False
     if run_once_timeout is _TIMEOUT_UNREAD:
         return True
@@ -1020,8 +1038,9 @@ class LoopLagWatchdog:
 
         Same thread-safe off-loop frame read the stall sampler uses
         (``sys._current_frames`` needs no cooperation from a blocked
-        loop); an unreadable chain (thread gone, teardown race) degrades
-        to None, which the window counts as not parked.
+        loop), bounded to the two frames the verdict reads; an unreadable
+        chain (thread gone, teardown race) degrades to None, which the
+        window counts as not parked. No frame object outlives the call.
         """
         ident = threading.main_thread().ident
         if ident is None:
@@ -1029,11 +1048,11 @@ class LoopLagWatchdog:
         frame = sys._current_frames().get(ident)
         if frame is None:
             return None
-        # One frame read serves both the shape sample and the timeout
-        # local: two reads could straddle a scheduling boundary and mix
-        # verdicts (the shape of one instant with the timeout of another).
-        sample = _sample_frame_stack(frame)
-        return _classify_loop_parked(sample, run_once_timeout=_run_once_frame_timeout(frame))
+        # One pass serves both the shape sample and the timeout local:
+        # two reads could straddle a scheduling boundary and mix verdicts
+        # (the shape of one instant with the timeout of another).
+        sample, run_once_timeout = _sample_park_frames(frame)
+        return _classify_loop_parked(sample, run_once_timeout=run_once_timeout)
 
     def _unique_job_id(self, actor: str | None) -> str | None:
         """The running job id when exactly one matches the attributed actor.
@@ -1126,18 +1145,19 @@ class LoopLagWatchdog:
         lag = self._last_beat - self._beat_requested_at
         _event_loop_lag.record(lag)
         # DEBUG_ONLY (TASKQ_LOG_EVENTS_LEVEL=debug; see
-        # taskq.obs._structlog's classification table): the loop-lag
-        # trace, one line per landed beat. stdlib info deliberately -
-        # the events-level filter, not the root logger level, owns this
-        # line's visibility; it is dropped at info/warning/off. The
-        # thread runs off-loop: the log call here is the same best-effort
-        # shape the histogram record above already accepts.
-        _log.info(
-            "loop-lag",
-            kind="debug",
-            lag_seconds=round(lag, 4),
-            detector="event-loop-lag",
-        )
+        # taskq.obs._structlog's classification table): the loop-lag trace,
+        # one line per landed beat. Gated on the events level rather than
+        # filtered by the chain: at this frequency the structlog entry is
+        # the cost the knob exists to remove. The thread runs off-loop, so
+        # the emit is the same best-effort shape the histogram record
+        # above accepts.
+        if is_debug_events_enabled():
+            _log.info(
+                "loop-lag",
+                kind="debug",
+                lag_seconds=round(lag, 4),
+                detector="event-loop-lag",
+            )
         self._beat_sampled = True
 
     def _watch(self) -> None:

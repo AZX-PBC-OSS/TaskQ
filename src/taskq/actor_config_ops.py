@@ -641,6 +641,13 @@ async def move_actor_queue(
         )
         raise
 
+    if queues_row_carried:
+        # The carry commits a queue-mode write outside the queue-ops module;
+        # lazy-imported so taskq.testing stays free of transitive asyncpg imports.
+        from taskq.backend._dispatch import invalidate_queue_mode_caches
+
+        invalidate_queue_mode_caches()
+
     return ActorQueueMoveResult(
         actor=actor,
         from_queue=from_queue,
@@ -1030,6 +1037,13 @@ async def deregister_actor(
             queue_name, terminal_count, queue_purged = await _finalize_deregister(
                 conn, actor, purge_queue=purge_queue, schema=schema
             )
+
+    if queue_purged:
+        # Deleting the row restores the queue's default mode; lazy-imported so
+        # taskq.testing stays free of transitive asyncpg imports.
+        from taskq.backend._dispatch import invalidate_queue_mode_caches
+
+        invalidate_queue_mode_caches()
 
     return DeregisterResult(
         actor=actor,

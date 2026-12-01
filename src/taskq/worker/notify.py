@@ -8,7 +8,7 @@ worker.
 
 Three channels are subscribed per worker (names from ``taskq.constants``,
 each carrying the schema's fixed-width tag rather than the schema name):
-  - ``wake_channel(schema)``: enqueue wakeup (payload names the inserted row's queue; empty means wake everything)
+  - ``wake_channel(schema)``: dispatchable-work wakeup (payload names the routing queue; empty means wake everything)
   - ``events_channel(schema)``: fleet-wide worker events with JSON payload
     ``{"type": "<event>", ...}``
   - ``worker_channel(schema, worker_id)``: per-worker targeted events,
@@ -162,11 +162,11 @@ def _make_callback(
     ``backend._wake_subscribers``, and calls ``event.set()`` on each
     subscriber the notification can serve.
 
-    Payload filtering: the insert trigger carries the row's queue as the
-    NOTIFY payload, and each subscriber records the queue set it claims,
-    so a worker wakes only on inserts to queues it would
-    claim (without the filter, a 50-worker fleet answers every insert
-    with a full claim round per worker). An EMPTY payload means "wake everything": it comes from
+    Payload filtering: insert triggers and scheduled promotions carry the
+    row's routing queue as the NOTIFY payload, and each subscriber records
+    the queue set it claims, so a worker wakes only for work it can claim
+    (without the filter, a 50-worker fleet answers every event with a full
+    claim round per worker). An EMPTY payload means "wake everything": it comes from
     an older trigger still live in a rolling deploy, or from the COPY
     fixup's bulk wake, and neither can be filtered safely. A subscriber
     registered with ``queues=None`` (the default) keeps the

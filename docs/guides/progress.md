@@ -50,8 +50,11 @@ server-to-client via:
 3. A `kind="progress"` event is scheduled as a background task to publish to the Redis channel
    `{schema}:progress:{job_id}`. `ctx.progress()` returns as soon as the buffer is updated;
    does not wait for the publish to complete or even start.
-4. A periodic flush loop writes the latest coalesced state to the `jobs.progress_state` JSONB
-   column and `jobs.progress_seq` counter.
+4. A flush loop writes the latest coalesced state to the `jobs.progress_state` JSONB
+   column and `jobs.progress_seq` counter. It parks while no buffer holds unflushed
+   progress and is woken by the first `ctx.progress()` write, so an idle worker neither
+   wakes on a timer nor pays a pool checkout; the coalesce interval still sets the
+   delay before a wake-triggered flush and between ticks while dirty work remains.
 5. At job completion or crash, the buffer is flushed one final time before the terminal status
    is written.
 
@@ -95,7 +98,7 @@ complete out of order relative to other in-flight publishes for the same job, or
 outright (e.g. on a transient Redis error): consumers of the SSE/pub-sub stream already discard
 any event whose `seq` is not strictly greater than the last one they've seen, so an out-of-order
 or missing event never corrupts displayed state. The Postgres-persisted `progress_state` /
-`progress_seq` (flushed on the periodic coalesce interval described above) remains the durable
+`progress_seq` (flushed on the coalesce cadence described above) remains the durable
 source of truth regardless of what happens on the Redis side. Failures publishing to Redis are
 logged and recorded as a metric, never raised to the caller.
 
@@ -376,7 +379,7 @@ between polls.
     `ctx.progress()` never blocks on the network, even under a tight loop calling it many times
     per second. The trade-off is that individual Redis publishes may arrive out of order or be
     dropped. This is safe: SSE/pub-sub consumers discard any event whose `seq` does not exceed
-    the last one seen, and the periodically-flushed Postgres `progress_state`/`progress_seq`
+    the last one seen, and the coalesced Postgres `progress_state`/`progress_seq`
     is always the durable source of truth: a dropped Redis publish never loses progress data,
     it only delays a subscriber's view of it until the next successful publish or the next poll.
 
@@ -404,7 +407,7 @@ between polls.
   end to end.
 - **High-frequency progress in tight loops is fine.** Because the Redis publish never blocks the
   actor and the coalesce buffer collapses intermediate values, calling `ctx.progress()` on every
-  iteration of a hot loop is safe; only the periodic flush interval (`TASKQ_PROGRESS_COALESCE_INTERVAL`)
+  iteration of a hot loop is safe; only the coalesce interval (`TASKQ_PROGRESS_COALESCE_INTERVAL`)
   bounds how much Postgres write traffic this generates, and each superseding call is latched so
   the latest state is what publishes.
 
@@ -416,7 +419,7 @@ between polls.
 |---|---|---|
 | `TASKQ_REDIS_URL` | `None` | Redis connection URL. Required for real-time progress delivery. |
 | `TASKQ_PROGRESS_DATA_MAX_BYTES` | `16384` (16 KiB) | Maximum serialised size of the `data` dict passed to `ctx.progress()`. Range: 1 KiB to 1 MiB. Exceeding this raises `ProgressTooLarge`. Snapshot-style publishers — actors that send the full document as `data` on every tick — must size the cap at or above their payload bound: `data` only grows, so once one snapshot exceeds the cap every later snapshot raises too, and the durable row freezes at the last accepted state until the job reaches a terminal status. |
-| `TASKQ_PROGRESS_COALESCE_INTERVAL` | `0.5` | Seconds between periodic flush ticks that write coalesced state to Postgres. Minimum: 0.1 s. |
+| `TASKQ_PROGRESS_COALESCE_INTERVAL` | `0.5` | Coalesce window waited before a wake-triggered flush and between ticks while dirty buffers remain. Batch caps and transient failures can delay an individual buffer beyond one window. Minimum: 0.1 s. |
 | `TASKQ_PROGRESS_PUBLISH_GLOBAL` | `true` | When `true`, every event is also published to a schema-wide fanout channel in addition to the per-job channel. Disable in high-throughput deployments without a global subscriber. |
 
 Install the `redis` extra to enable real-time delivery:

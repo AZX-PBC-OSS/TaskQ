@@ -33,6 +33,8 @@ a label).
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from taskq.obs import record_claim_latency
@@ -374,3 +376,509 @@ def test_the_hot_load_scrape_is_clean_for_three_seconds() -> None:
         f"only {len(operands_seen)} scrapes in 3 s — the hot loop did not exercise the race"
     )
     reset_claim_health_state()
+
+
+# ── the snapshot's single sort & the gauges' scrape reuse ─────────────
+
+
+def test_the_snapshot_sorts_each_queue_window_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sort each queue's window once and rank all percentiles into it."""
+    import builtins
+    from collections.abc import Iterable
+
+    reset_claim_health_state()
+    n = 500
+    for i in range(n):
+        record_claim_latency("default", 1.0 + i / 1e6, now=_T0)
+    for i in range(n // 2):
+        record_claim_latency("other", 2.0 + i / 1e6, now=_T0)
+
+    real_sorted = builtins.sorted
+    window_sorts: list[int] = []
+
+    def counting_sorted(
+        values: Iterable[float],
+        /,
+        *,
+        key: Callable[[float], float] | None = None,
+        reverse: bool = False,
+    ) -> list[float]:
+        result = real_sorted(values, key=key, reverse=reverse)
+        if len(result) in (n, n // 2):
+            window_sorts.append(len(result))
+        return result
+
+    monkeypatch.setattr(builtins, "sorted", counting_sorted)
+    snapshot = claim_health_snapshot(now=_T0)
+
+    assert window_sorts.count(n) == 1
+    assert window_sorts.count(n // 2) == 1
+    assert len(window_sorts) == 2, (
+        f"one snapshot must sort each queue's window exactly once, saw {window_sorts}"
+    )
+    assert snapshot["default"].p50_seconds > 0, "the percentiles still computed"
+
+
+def test_snapshot_values_match_the_nearest_rank_reference() -> None:
+    """Match exact nearest-rank values across boundary and multi-queue windows."""
+    import math
+
+    def reference_rank(values: list[float], pct: float) -> float:
+        data = sorted(values)
+        idx = max(0, math.ceil(len(data) * pct / 100.0) - 1)
+        return data[min(idx, len(data) - 1)]
+
+    reset_claim_health_state()
+    # N=1: every rank IS the single value.
+    record_claim_latency("solo", 0.250, now=_T0)
+    # N=2: nearest-rank p50 rounds DOWN (ceil(2*0.5)-1 = 0), p95/p99 up.
+    record_claim_latency("pair", 0.100, now=_T0 + 1)
+    record_claim_latency("pair", 0.200, now=_T0 + 2)
+    hundred = [i / 1000.0 for i in range(1, 101)]
+    for i, seconds in enumerate(hundred, start=1):
+        record_claim_latency("hundred", seconds, now=_T0 + i)
+
+    snapshot = claim_health_snapshot(now=_T0 + 200)
+
+    assert snapshot["solo"].p50_seconds == 0.250
+    assert snapshot["solo"].p99_seconds == 0.250
+    assert snapshot["pair"].p50_seconds == 0.100
+    assert snapshot["pair"].p95_seconds == 0.200
+    assert snapshot["pair"].p99_seconds == 0.200
+    assert snapshot["hundred"].p50_seconds == reference_rank(hundred, 50.0)
+    assert snapshot["hundred"].p95_seconds == reference_rank(hundred, 95.0)
+    assert snapshot["hundred"].p99_seconds == reference_rank(hundred, 99.0)
+    # The rate spans oldest→newest observation, exactly as documented.
+    assert snapshot["hundred"].claims_per_second == len(hundred) / 99.0
+    # No queue's window bleeds into another's, and a cold baseline
+    # reports no ratio (empty-not-zero and never a fabricated 1.0).
+    assert snapshot["hundred"].degradation_ratio is None
+
+
+def test_the_five_gauge_callbacks_share_one_snapshot_per_scrape_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All five gauges share one snapshot despite records between callbacks."""
+    import taskq.obs._claim_health as ch  # pyright: ignore[reportPrivateUsage]
+
+    reset_claim_health_state()
+    clock = {"now": _T0 + 50.0}
+    monkeypatch.setattr(ch, "_clock", lambda: clock["now"])
+    for i in range(50):
+        record_claim_latency("default", 0.001, now=_T0 + i)
+
+    computes: list[float | None] = []
+    real_snapshot = ch.claim_health_snapshot
+
+    def counting_snapshot(*, now: float | None = None) -> dict[str, ClaimQueueHealth]:
+        computes.append(now)
+        return real_snapshot(now=now)
+
+    monkeypatch.setattr(ch, "claim_health_snapshot", counting_snapshot)
+
+    callbacks = (
+        ch._observe_p50,  # pyright: ignore[reportPrivateUsage]
+        ch._observe_p95,  # pyright: ignore[reportPrivateUsage]
+        ch._observe_p99,  # pyright: ignore[reportPrivateUsage]
+        ch._observe_rate,  # pyright: ignore[reportPrivateUsage]
+        ch._observe_ratio,  # pyright: ignore[reportPrivateUsage]
+    )
+    first_pass = [list(cb(object())) for cb in callbacks]
+    assert len(computes) == 1, "the five callbacks of one scrape cycle must share one snapshot"
+
+    # Every callback reported the SAME point-in-time window.
+    expected = real_snapshot(now=clock["now"])["default"]
+    assert [cb_pass[0].attributes for cb_pass in first_pass[:4]] == [{"queue": "default"}] * 4
+    assert first_pass[0][0].value == expected.p50_seconds
+    assert first_pass[1][0].value == expected.p95_seconds
+    assert first_pass[2][0].value == expected.p99_seconds
+    assert first_pass[3][0].value == expected.claims_per_second
+    assert first_pass[4] == [], "a cold baseline yields no ratio observation"
+
+    # The event loop keeps claiming mid-scrape: recordings interleave
+    # between the callbacks, and the next full pass stays coherent on
+    # the shared window (bounded staleness up to the TTL is the gauge
+    # contract) instead of being recomputed — or split — per callback.
+    second_pass = []
+    for cb in callbacks:
+        second_pass.append(list(cb(object())))
+        record_claim_latency("default", 9.999, now=clock["now"])
+    assert len(computes) == 1, (
+        "interleaved recordings must not invalidate the shared scrape — "
+        "the whole cycle stays on one cached window"
+    )
+    assert [o[0].value for o in second_pass[:4]] == [o[0].value for o in first_pass[:4]]
+
+
+@pytest.mark.parametrize(
+    ("baseline_p99s", "expected_denominator"),
+    [
+        ((0.001, 0.002, 0.003, 0.004, 0.005, 0.006), 0.0035),
+        ((0.0,) * 6, CLAIM_BASELINE_FLOOR_SECONDS),
+    ],
+    ids=["even-median", "zero-baseline-floor"],
+)
+def test_snapshot_ratio_matches_the_exact_warmed_baseline_reference(
+    baseline_p99s: tuple[float, ...],
+    expected_denominator: float,
+) -> None:
+    """The warmed ratio preserves the exact median and divide-by-zero floor."""
+    reset_claim_health_state()
+    for minute, p99 in enumerate(baseline_p99s):
+        for _ in range(10):
+            record_claim_latency("default", p99, now=_T0 + minute * 60)
+
+    live_now = _T0 + 901
+    for _ in range(100):
+        record_claim_latency("default", 0.050, now=live_now)
+
+    health = claim_health_snapshot(now=live_now)["default"]
+    assert health.p99_seconds == 0.050
+    assert health.degradation_ratio == 0.050 / expected_denominator
+
+
+def test_a_gauge_scrape_after_the_ttl_computes_fresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first callback after TTL expiry reflects new recordings."""
+    import taskq.obs._claim_health as ch  # pyright: ignore[reportPrivateUsage]
+
+    reset_claim_health_state()
+    clock = {"now": _T0 + 50.0}
+    monkeypatch.setattr(ch, "_clock", lambda: clock["now"])
+    for i in range(10):
+        record_claim_latency("default", 0.001, now=_T0 + i)
+    stale = list(ch._observe_p99(object()))
+    assert stale[0].value == 0.001
+
+    for i in range(10):
+        record_claim_latency("default", 0.500, now=_T0 + 30 + i)
+    clock["now"] += ch._GAUGE_SCRAPE_REUSE_SECONDS + 1.0  # pyright: ignore[reportPrivateUsage]
+    fresh = list(ch._observe_p99(object()))
+    assert fresh[0].value == 0.500, (
+        "a scrape past the TTL must reflect the window's new latencies, "
+        "never keep serving the expired snapshot"
+    )
+
+
+def test_a_clock_behind_the_cached_stamp_expires_the_scrape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stamp read against a clock that moved under it must expire.
+
+    ``_clock`` is injectable and ``reset_claim_health_state()`` restores the
+    real monotonic one, so a scrape cache warmed under an injected clock is
+    next read against a smaller stamp — the shape monkeypatch's own teardown
+    leaves behind. Counting that negative age as fresh would pin the cached
+    snapshot for the rest of the process: the five predictor gauges would
+    freeze on one window while the claim path kept recording.
+    """
+    import taskq.obs._claim_health as ch  # pyright: ignore[reportPrivateUsage]
+
+    reset_claim_health_state()
+    monkeypatch.setattr(ch, "_clock", lambda: _T0 + 50.0)
+    for i in range(10):
+        record_claim_latency("default", 0.001, now=_T0 + i)
+    assert next(iter(ch._observe_p99(object()))).value == 0.001  # the cache is warm
+
+    monkeypatch.setattr(ch, "_clock", lambda: _T0 - 500.0)
+    for i in range(10):
+        record_claim_latency("default", 0.500, now=_T0 + 60 + i)
+    observed = next(iter(ch._observe_p99(object()))).value
+    assert observed == 0.500, (
+        "a clock behind the cached stamp must expire the scrape, never freeze it"
+    )
+
+
+def test_reset_claim_health_state_clears_the_gauge_scrape_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reset drops a warm cache even when the next scrape is within its TTL."""
+    import taskq.obs._claim_health as ch  # pyright: ignore[reportPrivateUsage]
+
+    reset_claim_health_state()
+    clock = {"now": _T0 + 50.0}
+    monkeypatch.setattr(ch, "_clock", lambda: clock["now"])
+    for i in range(10):
+        record_claim_latency("default", 0.001, now=_T0 + i)
+    assert next(iter(ch._observe_p99(object()))).value == 0.001  # the cache is now warm
+
+    reset_claim_health_state()
+    # reset_claim_health_state restores the real clock; re-pin the fake
+    # without advancing past the pre-reset scrape's TTL stamp.
+    monkeypatch.setattr(ch, "_clock", lambda: clock["now"])
+    for i in range(10):
+        record_claim_latency("default", 0.500, now=_T0 + 50.2 + i)
+    clock["now"] = _T0 + 50.3
+    observed = next(iter(ch._observe_p99(object()))).value
+    assert observed == 0.500, "the reset must have dropped the cached scrape"
+
+
+def test_direct_snapshots_never_see_the_scrape_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Direct snapshots reflect new recordings despite a warm gauge cache."""
+    import taskq.obs._claim_health as ch  # pyright: ignore[reportPrivateUsage]
+
+    reset_claim_health_state()
+    clock = {"now": _T0 + 10.0}
+    monkeypatch.setattr(ch, "_clock", lambda: clock["now"])
+    for i in range(10):
+        record_claim_latency("default", 0.001, now=_T0 + i)
+    list(ch._observe_p99(object()))  # populates the gauge scrape cache
+    for i in range(10):
+        record_claim_latency("default", 0.500, now=_T0 + 20 + i)
+
+    fresh = claim_health_snapshot(now=_T0 + 30)
+    assert fresh["default"].p99_seconds == 0.500, (
+        "direct callers must never see the gauge scrape cache's staleness"
+    )
+
+
+def test_gauge_scrape_callbacks_stay_clean_under_concurrent_recorders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent recording and cache misses complete without exceptions."""
+    import threading
+
+    import taskq.obs._claim_health as ch  # pyright: ignore[reportPrivateUsage]
+
+    reset_claim_health_state()
+    clock = {"now": _T0}
+    clock_lock = threading.Lock()
+
+    def advancing_clock() -> float:
+        with clock_lock:
+            now = clock["now"]
+            clock["now"] += 0.05
+            return now
+
+    monkeypatch.setattr(ch, "_clock", advancing_clock)
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+    start = threading.Barrier(5)
+    passes: list[int] = []
+
+    def recorder() -> None:
+        # Cross minute buckets to exercise baseline rolls beside the scrape cache.
+        try:
+            start.wait()
+            for i in range(2_000):
+                record_claim_latency("hot-q", 0.001, now=_T0 + i * 0.05)
+        except BaseException as exc:  # Why: the pin rejects any raise on the hot path.
+            with errors_lock:
+                errors.append(exc)
+
+    def scraper() -> None:
+        # The OTel collection thread's shape: full callback passes, back
+        # to back, from several scrapers at once.
+        try:
+            start.wait()
+            for _ in range(200):
+                for cb in (
+                    ch._observe_p50,  # pyright: ignore[reportPrivateUsage]
+                    ch._observe_p99,  # pyright: ignore[reportPrivateUsage]
+                    ch._observe_ratio,  # pyright: ignore[reportPrivateUsage]
+                ):
+                    list(cb(object()))
+                passes.append(1)
+        except BaseException as exc:  # Why: the rejected shape raised under contention.
+            with errors_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=recorder)]
+    threads += [threading.Thread(target=scraper) for _ in range(3)]
+    for t in threads:
+        t.start()
+    start.wait()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert not errors, f"the concurrent scrape raised {len(errors)}x: {errors[:3]}"
+    assert all(not t.is_alive() for t in threads), "a concurrent scrape or recorder stalled"
+    assert len(passes) == 600, "every bounded scrape pass must complete"
+    reset_claim_health_state()
+
+
+@pytest.mark.parametrize(
+    "snapshot_offset",
+    [0.0, 61.0],
+    ids=["window", "baseline-roll"],
+)
+def test_snapshot_sorts_outside_store_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot_offset: float,
+) -> None:
+    """Neither window nor baseline sorting may block a concurrent claim."""
+    import builtins
+    import threading
+
+    reset_claim_health_state()
+    sample_count = 100
+    for i in range(sample_count):
+        record_claim_latency("default", i / 1000.0, now=_T0)
+
+    real_sorted = builtins.sorted
+    sort_started = threading.Event()
+    release_sort = threading.Event()
+
+    def gated_sorted(
+        values: list[float],
+        *,
+        key: Callable[[float], float] | None = None,
+        reverse: bool = False,
+    ) -> list[float]:
+        if (
+            threading.current_thread().name == "claim-health-snapshot"
+            and len(values) == sample_count
+        ):
+            sort_started.set()
+            release_sort.wait(timeout=5)
+        return real_sorted(values, key=key, reverse=reverse)
+
+    monkeypatch.setattr(builtins, "sorted", gated_sorted)
+    errors: list[BaseException] = []
+
+    def take_snapshot() -> None:
+        try:
+            claim_health_snapshot(now=_T0 + snapshot_offset)
+        except BaseException as exc:  # Why: a thread warning must not become a false green.
+            errors.append(exc)
+
+    snapshot_thread = threading.Thread(
+        target=take_snapshot,
+        name="claim-health-snapshot",
+    )
+    snapshot_thread.start()
+    assert sort_started.wait(timeout=1), "the snapshot never reached the expected sort"
+
+    recorded = threading.Event()
+
+    def record_during_sort() -> None:
+        record_claim_latency("default", 0.001, now=_T0 + snapshot_offset)
+        recorded.set()
+
+    recorder_thread = threading.Thread(target=record_during_sort)
+    recorder_thread.start()
+    try:
+        assert recorded.wait(timeout=1), (
+            "the snapshot sort held _store_lock and stalled the claim path"
+        )
+    finally:
+        release_sort.set()
+        snapshot_thread.join(timeout=5)
+        recorder_thread.join(timeout=5)
+
+    assert not snapshot_thread.is_alive(), "the snapshot did not finish"
+    assert not recorder_thread.is_alive(), "the recorder did not finish"
+    assert not errors
+
+
+def test_record_between_roll_and_read_is_caught_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A completed bucket arriving after a roll must join that snapshot's baseline."""
+    import threading
+
+    import taskq.obs._claim_health as ch  # pyright: ignore[reportPrivateUsage]
+
+    reset_claim_health_state()
+    for minute in range(4):
+        for _ in range(10):
+            record_claim_latency("default", 0.001, now=_T0 + minute * 60)
+
+    real_roll = ch._roll_baseline_buckets  # pyright: ignore[reportPrivateUsage]
+    roll_finished = threading.Event()
+    continue_snapshot = threading.Event()
+
+    def gated_roll(up_to_bucket: int) -> None:
+        real_roll(up_to_bucket)
+        if threading.current_thread().name == "claim-health-snapshot":
+            roll_finished.set()
+            continue_snapshot.wait(timeout=5)
+
+    monkeypatch.setattr(ch, "_roll_baseline_buckets", gated_roll)
+    snapshots: list[dict[str, ClaimQueueHealth]] = []
+
+    def take_snapshot() -> None:
+        snapshots.append(claim_health_snapshot(now=_T0 + 240))
+
+    snapshot_thread = threading.Thread(
+        target=take_snapshot,
+        name="claim-health-snapshot",
+    )
+    snapshot_thread.start()
+    assert roll_finished.wait(timeout=1)
+
+    # This record was timestamped before its thread was preempted. It lands
+    # after bucket 3 was frozen, recreating a completed bucket for the read.
+    record_claim_latency("default", 0.050, now=_T0 + 180)
+    continue_snapshot.set()
+    snapshot_thread.join(timeout=5)
+    assert not snapshot_thread.is_alive()
+
+    assert snapshots[0]["default"].degradation_ratio == 50.0
+
+
+def test_late_record_during_bucket_roll_is_not_frozen_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A preempted old-minute recording must join that bucket's frozen p99."""
+    import builtins
+    import threading
+
+    reset_claim_health_state()
+    sample_count = 100
+    for _ in range(sample_count):
+        record_claim_latency("default", 0.001, now=_T0)
+
+    real_sorted = builtins.sorted
+    sort_started = threading.Event()
+    release_sort = threading.Event()
+
+    def gated_sorted(
+        values: list[float],
+        *,
+        key: Callable[[float], float] | None = None,
+        reverse: bool = False,
+    ) -> list[float]:
+        if (
+            threading.current_thread().name == "claim-health-snapshot"
+            and len(values) == sample_count
+        ):
+            sort_started.set()
+            release_sort.wait(timeout=5)
+        return real_sorted(values, key=key, reverse=reverse)
+
+    monkeypatch.setattr(builtins, "sorted", gated_sorted)
+    snapshot_thread = threading.Thread(
+        target=lambda: claim_health_snapshot(now=_T0 + 61),
+        name="claim-health-snapshot",
+    )
+    snapshot_thread.start()
+    assert sort_started.wait(timeout=1)
+
+    late_recorded = threading.Event()
+
+    def record_old_minute() -> None:
+        # Two outliers move nearest-rank p99 for the resulting 102 samples.
+        for _ in range(2):
+            record_claim_latency("default", 0.050, now=_T0)
+        late_recorded.set()
+
+    recorder_thread = threading.Thread(target=record_old_minute)
+    recorder_thread.start()
+    try:
+        assert late_recorded.wait(timeout=1)
+    finally:
+        release_sort.set()
+        snapshot_thread.join(timeout=5)
+        recorder_thread.join(timeout=5)
+
+    # Four more buckets warm the baseline. The correct p99s are
+    # [0.050, 0.100, 0.200, 0.001, 0.002], whose median is 0.050.
+    for minute, p99 in enumerate((0.100, 0.200, 0.001, 0.002), start=1):
+        for _ in range(10):
+            record_claim_latency("default", p99, now=_T0 + minute * 60)
+    live_now = _T0 + 901
+    for _ in range(100):
+        record_claim_latency("default", 0.050, now=live_now)
+
+    health = claim_health_snapshot(now=live_now)["default"]
+    assert health.degradation_ratio == 1.0

@@ -46,7 +46,7 @@ class _RecordingLoopProxy:
 
     Why it exists: ``asyncio.create_task(...)`` and
     ``asyncio.get_running_loop().create_task(...)`` are two spellings of
-    the same waiter-pair creation. A probe that records only one leaves
+    the same waiter-task creation. A probe that records only one leaves
     the residual law vacuously green after a refactor to the other — the
     single-spelling probe's own blind spot, closed here.
     """
@@ -175,7 +175,10 @@ class TestWfEmitCapacitySubscriptionLifecycle:
         resumes waiting). The loop's own waiter tasks never outlive the
         loop: every task created while the loop ran is DONE at the end
         (a leaked ``Event.wait`` would still be pending here)."""
+        from types import SimpleNamespace
+
         from taskq.worker.leader import MaintenanceLeader
+        from tests._leader_stub_deps import stub_deps
 
         backend = clean_jobs_app.backend
         drained: list[str] = []
@@ -183,8 +186,11 @@ class TestWfEmitCapacitySubscriptionLifecycle:
         async def _fake_drain_once() -> None:
             drained.append("once")
 
+        is_leader = asyncio.Event()
+        is_leader.set()  # the reconciliation drain is the ELECTED pod's
         leader = MaintenanceLeader.__new__(MaintenanceLeader)
         leader._backend = backend  # type: ignore[attr-defined]  # Why: the control drives the loop's own subscription face; the leader's real __init__ owns the full deps graph this control does not need.
+        leader._deps = stub_deps(SimpleNamespace(is_leader=is_leader))  # type: ignore[attr-defined]  # Why: same - the loop consults only the leadership surface.
         leader._wf_emit_capacity_drain_once = _fake_drain_once  # type: ignore[method-assign]  # Why: the drain-once seam is the loop's own arm; the control asserts the subscription + event discipline, not the SQL.
         shutdown = asyncio.Event()
 
@@ -194,7 +200,7 @@ class TestWfEmitCapacitySubscriptionLifecycle:
         # ``get_running_loop()`` override whose loop proxy records a
         # loop-spelled ``loop.create_task(...)`` too (two spellings, one
         # recorder); at the end each must be done (the loop's own finally
-        # cancels and awaits its waiter pair). The probe patches the
+        # cancels and awaits its waiter tasks). The probe patches the
         # OWNER's own ``asyncio`` binding (taskq.worker.leader's - the
         # module whose code resolves the name), never the stdlib module
         # object: a process-global create_task patch is visible to every
@@ -259,6 +265,63 @@ class TestWfEmitCapacitySubscriptionLifecycle:
         # Event.wait task would still be pending here.
         residual = [task for task in recorded if not task.done()]
         assert not residual, residual
+
+    async def test_follower_holds_no_capacity_subscriber(
+        self,
+        clean_jobs_app: JobsApp,
+    ) -> None:
+        """The PG backend's registry is the leadership gate: while this pod
+        does not lead the registry stays empty (so the capacity NOTIFY
+        callback's walk reaches nothing), promotion registers exactly one
+        subscriber, and demotion discards it without any notification."""
+        from datetime import UTC, datetime
+        from types import SimpleNamespace
+
+        from taskq.testing.assertions import wait_for_condition
+        from taskq.worker.deps import LeaderTerm
+        from taskq.worker.leader import MaintenanceLeader
+        from tests._leader_stub_deps import stub_deps
+
+        backend = clean_jobs_app.backend
+        registry = backend._wf_emit_capacity_subscribers  # type: ignore[reportPrivateUsage]  # Why: the registry is the delivery face the notify callback walks; its membership is the contract under test.
+        deps = stub_deps(SimpleNamespace(is_leader=asyncio.Event()))
+        leader = MaintenanceLeader.__new__(MaintenanceLeader)
+        leader._backend = backend  # type: ignore[attr-defined]  # Why: the loop's own subscription face is the piece under test; the full deps graph is not needed here.
+        leader._deps = deps  # type: ignore[attr-defined]  # Why: same - the loop consults only the leadership surface.
+
+        async def _noop_drain() -> None:
+            return None
+
+        leader._wf_emit_capacity_drain_once = _noop_drain  # type: ignore[method-assign]  # Why: the drain's SQL is a different contract; this control pins the subscription lifecycle.
+        shutdown = asyncio.Event()
+        task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))
+        try:
+            # One scheduler step takes the loop to its follower park.
+            await asyncio.sleep(0)
+            assert not registry, f"a follower holds capacity subscribers: {registry}"
+
+            deps.lead(
+                LeaderTerm(
+                    elected_at=datetime.now(UTC),
+                    trusted_until=asyncio.get_running_loop().time() + 60.0,
+                )
+            )
+            await wait_for_condition(
+                lambda: len(registry) == 1,
+                description="promotion must register exactly one capacity subscriber",
+            )
+
+            deps.stop_leading()
+            await wait_for_condition(
+                lambda: not registry,
+                description=(
+                    "demotion must discard the capacity subscriber without waiting "
+                    "for a notification or shutdown"
+                ),
+            )
+        finally:
+            shutdown.set()
+            await asyncio.wait_for(task, timeout=10)
 
     async def test_event_drain_and_interval_sweep_share_drain_mutex(
         self,

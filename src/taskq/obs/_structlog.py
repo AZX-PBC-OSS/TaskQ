@@ -16,7 +16,10 @@ duplicated per-job logging at ~23% of the worker's on-CPU time (two
 This module implements the knob that trades that duplicate stream away
 without ever touching the durable ledger: ``job_events`` keeps every event
 at every level, and the call sites stay unconditional — the filter below
-decides, so a call site can never drift from the setting.
+decides, so a call site can never drift from the setting. (The two
+DEBUG_ONLY per-tick sites are the exception: they ask
+:func:`is_debug_events_enabled`, the filter's own DEBUG_ONLY arm, so even
+the structlog entry is spared on the hot path.)
 
 The setting is ``TASKQ_LOG_EVENTS_LEVEL`` (``WorkerSettings.log_events_level``,
 wired through :func:`setup_logging`'s ``events_level`` parameter by the
@@ -198,11 +201,14 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``poll-cadence``                                   trace and the producer's
                                                    poll-cadence detail: new
                                                    per-tick call sites that
-                                                   exist only for ``debug``,
-                                                   emitted at stdlib INFO so
-                                                   this filter (not the root
-                                                   level) owns their
-                                                   visibility. Dropped at
+                                                   exist only for ``debug``.
+                                                   They emit at stdlib INFO
+                                                   behind
+                                                   ``is_debug_events_enabled``
+                                                   so the default stream pays
+                                                   no structlog entry at all;
+                                                   the filter drops them too
+                                                   (defence in depth) at
                                                    ``info``/``warning``/``off``.
 =====================================  ==========  ===========================
 
@@ -248,6 +254,13 @@ whole job is to be the cheapest point before the serialization cost
 per-line cost the audit measured). It is a filter, not per-call-site
 branching: the call sites stay unconditional, the classification table
 decides, and a call site cannot drift from the setting.
+
+The one exception is the two DEBUG_ONLY per-tick sites, which ask
+:func:`is_debug_events_enabled` before emitting: at one line per landed
+beat and per dispatch round, entering structlog only to raise
+``DropEvent`` is the cost the knob exists to avoid. The helper is the
+filter's DEBUG_ONLY arm by construction, so those two sites cannot drift
+either (pinned by tests/test_obs_structlog.py).
 """
 
 import hashlib
@@ -268,6 +281,7 @@ from taskq.obs._redact_exc import (
 __all__ = [
     "bind_job_context",
     "get_logger",
+    "is_debug_events_enabled",
     "log_cancel_phase_change",
     "log_state_change",
     "redact_payload",
@@ -451,7 +465,10 @@ def set_events_level(level: str) -> None:
 
     Valid: ``info`` | ``warning`` | ``off`` | ``debug`` (case-insensitive).
     Raises ``ValueError`` on anything else so a typo cannot silently
-    disable the filter's semantics.
+    disable the filter's semantics. Takes effect immediately: the filter
+    and :func:`is_debug_events_enabled` read the level on every call, so a
+    running worker's watchdog and producer loop follow a runtime change
+    with their next beat/round.
     """
     global _events_level
     normalized = level.lower()
@@ -460,6 +477,20 @@ def set_events_level(level: str) -> None:
             f"log_events_level must be one of {sorted(_VALID_LOG_EVENTS_LEVELS)}, got {level!r}"
         )
     _events_level = normalized
+
+
+def is_debug_events_enabled() -> bool:
+    """Whether the DEBUG_ONLY operational events (``loop-lag``,
+    ``poll-cadence``) currently reach the stream.
+
+    The fast path for those two per-beat/per-round call sites: they emit at
+    stdlib INFO, so ``filter_by_level`` cannot spare them, and an
+    unconditional call pays the bound-logger entry, the event-dict
+    construction and a raised ``structlog.DropEvent`` on every one. The
+    check is exactly the filter's DEBUG_ONLY arm, so a gated call site
+    cannot drift from the setting (pinned in tests/test_obs_structlog.py).
+    """
+    return _events_level == "debug"
 
 
 def _events_level_filter(
@@ -472,8 +503,11 @@ def _events_level_filter(
     deliberately UNWRAPPED by ``_safe_processor_wrapper`` (``DropEvent``
     is a ``BaseException`` the wrapper would let through anyway, and the
     filter's whole job is to be the cheapest gate before the
-    serialization cost). The call sites stay unconditional - this filter
-    decides, so a call site cannot drift from the setting.
+    serialization cost). Every classified call site is unconditional -
+    this filter decides, so a call site cannot drift from the setting;
+    the DEBUG_ONLY per-tick pair additionally checks
+    :func:`is_debug_events_enabled` (the same arm) to skip structlog
+    entirely when the level is not ``debug``.
 
     Level grid (the full table is the module docstring's):
 

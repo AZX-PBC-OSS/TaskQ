@@ -67,6 +67,7 @@ async def _scheduled_to_pending(
     validate_positive("batch_size", batch_size)
     now = self._clock.now()
     count = 0
+    promoted_queues: set[str] = set()
     for job_id, row in list(self._jobs.items()):
         if count >= batch_size:
             break
@@ -84,10 +85,20 @@ async def _scheduled_to_pending(
                 to_state="pending",
                 job_id=str(job_id),
             )
+            wake_queue = row.queue
+            if row.assignment_routed:
+                actor_config = self._actor_configs_meta.get(row.actor)
+                if actor_config is not None:
+                    wake_queue = actor_config.queue
+            promoted_queues.add(wake_queue)
             count += 1
-    if count > 0:
-        for event in self._wake_subscribers:
-            event.set()
+    # Queue-scoped wake, the PG promotion's per-queue pg_notify payloads
+    # mirrored: a subscriber registered with a queue set wakes only when a
+    # promoted row serves one of its queues (None = wake on everything).
+    if promoted_queues:
+        for event, queues in self._wake_queues.items():
+            if queues is None or queues & promoted_queues:
+                event.set()
     return count
 
 

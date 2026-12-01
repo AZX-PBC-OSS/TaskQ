@@ -4,12 +4,16 @@ Two dispatch-loop latencies these pins hold:
 
 * Slot refill under saturation - when every consumer slot is busy and the
   local queue is full, the producer waits on the slot-freed event the
-  consumer loops set at their ``local_queue.get()`` (the point a queue
-  slot actually frees - ``qsize`` drops at get, not at job completion),
-  bounded by the fallback interval so a never-set event cannot park the
-  producer. Waking on a slot-release event is the mechanism to remove
-  latency when slots free: the producer claims the next job the instant
-  a slot releases, not after waiting out a poll interval.
+  consumer loops set on every real slot release: any exit path that
+  lowers active jobs plus claim intents (a completion's deregister, an
+  early release's resolve_claim), bounded by the fallback interval so a
+  never-set event cannot park the producer. A queue-to-intent take
+  (``local_queue.get()`` + ``mark_claimed()``) moves a slot between the
+  two counters and changes net availability by zero, so it signals
+  nothing - a saturated producer woken on a take would only re-park.
+  Waking on a slot-release event is the mechanism to remove latency when
+  slots free: the producer claims the next job the instant a slot
+  releases, not after waiting out a poll interval.
 * Fallback poll jitter - an idle fleet polling the same interval in
   phase re-synchronizes after any transient event into periodic DB load
   spikes; the empty-dispatch wait is jittered ±10% to spread the fleet's
@@ -29,24 +33,36 @@ import asyncio
 import contextlib
 import random
 import time
+import types
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import asyncpg
 import pytest
 import structlog.testing
+from pydantic import BaseModel
 
+from taskq._di import ProviderRegistry
+from taskq._di.scope import Scope
 from taskq._ids import new_uuid
+from taskq.actor import ActorRef
 from taskq.backend._protocol import Backend, JobId, JobRow
-from taskq.backend.clock import Clock
+from taskq.backend.clock import Clock, SystemClock
+from taskq.client._enqueuer import SubJobEnqueuer
+from taskq.ratelimit.registry import RateLimitRegistry
+from taskq.ratelimit.token_bucket import TokenBucket
+from taskq.retry import RetryPolicy
+from taskq.testing.actor import FakeBackend, as_backend
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.testing.jobs import make_job_row
 from taskq.worker import run as run_mod
 from taskq.worker.cancel import ActiveJobRegistry
+from taskq.worker.deps import JobDmlWindow
+from taskq.worker.dispatch import SlotPoolAcquireError
 from taskq.worker.run import (
     _POLL_JITTER_FRACTION,
     _SLOT_REFILL_POLL_SECONDS,
@@ -55,10 +71,20 @@ from taskq.worker.run import (
     di_consumer_loop,
     producer_loop,
 )
+from taskq.workflows._worker_execution import (
+    FlowExecution,
+    WorkflowBodyUnresolvableError,
+    WorkflowRootMissingError,
+)
+from tests._di_scopes import BootstrappedScopes, scope_settings
 from tests._ns_patch import module_ns_proxy
 
 _PROMPT_WAKE_BOUND_S = 1.0
 _EPS = 1e-9
+
+
+class _ProducerWakePayload(BaseModel):
+    value: int = 0
 
 
 class _NoopPool:
@@ -120,6 +146,7 @@ def _producer_deps(
             queued_claims=registry.queued_claims,
         ),
         disowned_jobs=set(),
+        job_dml_window=JobDmlWindow(),
         dispatcher_pool=_NoopPool(),
         redis_client=None,
         progress_buffers={},
@@ -177,7 +204,7 @@ async def test_slot_release_wakes_the_saturated_producer_without_a_poll_sleep(
     next job on the consumer's slot-release event - without any poll
     sleep. The sleep recorder is the gate: an event wake needs no timer,
     while a poll-loop producer must sleep inside the interval to notice
-    the freed slot, which is exactly the up-to-100ms claim latency this
+    the freed slot, which is exactly the fallback-poll claim latency this
     seam removes.
 
     The fallback bound is patched to 3600 s so a producer that missed
@@ -229,8 +256,9 @@ async def test_slot_release_wakes_the_saturated_producer_without_a_poll_sleep(
         await asyncio.sleep(0.05)
         assert backend.dispatch_calls == [], "a saturated producer must not dispatch"
 
-        # The consumer-side release: get() drains the slot, then the
-        # consumer loop sets the event at exactly that point.
+        # The consumer-side release: the event the consumer loop sets
+        # when a claim's occupancy ends. The set itself is the release
+        # signal; the get() that preceded it is not the release point.
         await local_queue.get()
         released_at = time.monotonic()
         slot_freed.set()
@@ -255,7 +283,7 @@ async def test_slot_release_wakes_the_saturated_producer_without_a_poll_sleep(
     finally:
         # The 3600 s bound makes a clean stop-event exit take an hour;
         # cancelling is this test's own cleanup, not production behaviour
-        # (the real bound is 100 ms).
+        # (the real bound is 1 s).
         stop_event.set()
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -292,19 +320,85 @@ async def test_saturated_producer_still_notices_stop_within_the_fallback_bound()
     await asyncio.wait_for(task, timeout=_SLOT_REFILL_POLL_SECONDS * 5)
 
 
+async def test_saturated_producer_refill_fallback_is_one_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A saturated worker's only timer-based refill check uses the 1 s
+    safety cadence, not the retired 100 ms poll. The clock boundary is
+    doubled so three fallback expiries are deterministic and immediate;
+    no wall-clock timing assertion is involved."""
+    backend = _RecordingBackend()
+    deps = _producer_deps(maxsize=1)
+    local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=1)
+    await local_queue.put(make_job_row(status="pending"))
+    shutdown_event = asyncio.Event()
+    stop_event = asyncio.Event()
+    fallback_timeouts: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def _expire_fallback_immediately(
+        awaitable: object,
+        timeout: float,  # noqa: ASYNC109  # Why: this double mirrors asyncio.wait_for's signature and delegates to its real wait/cancel cleanup.
+    ) -> object:
+        fallback_timeouts.append(timeout)
+        if len(fallback_timeouts) == 3:
+            stop_event.set()
+        # A zero timeout drives the real wait/cancel cleanup without
+        # spending the recorded production interval.
+        return await real_wait_for(cast(Any, awaitable), timeout=0)
+
+    monkeypatch.setattr(
+        run_mod,
+        "asyncio",
+        module_ns_proxy(asyncio, wait_for=_expire_fallback_immediately),
+    )
+
+    await producer_loop(
+        deps,  # type: ignore[arg-type]  # Why: the established producer-loop namespace stand-in.
+        local_queue,
+        shutdown_event,
+        stop_event,
+        backend=cast(Backend, backend),
+        worker_id=new_uuid(),
+    )
+
+    assert fallback_timeouts == [1.0, 1.0, 1.0]
+    assert backend.dispatch_calls == [], "a saturated worker must not run a claim round"
+
+
 # ── Slot refill: the consumer loops signal the release point ────────────
 
 
-async def test_di_consumer_loop_signals_slot_release_when_it_takes_a_job() -> None:
-    """The production consumer loop sets the slot-freed event at its
-    get() - driven through the actor-not-found branch, which exercises
-    the loop's full race/get/processing shape with no DI scaffolding:
-    every iteration passes the release point regardless of how the job
-    ends."""
+def _record_wake_accounting(
+    slot_freed: asyncio.Event, active_jobs: ActiveJobRegistry
+) -> list[tuple[int, int]]:
+    """Capture registered/intent occupancy at every release signal."""
+    wake_accounting: list[tuple[int, int]] = []
+    original_set = slot_freed.set
+
+    def _recording_set() -> None:
+        wake_accounting.append((active_jobs.count(), active_jobs.intent_count()))
+        original_set()
+
+    slot_freed.set = _recording_set  # type: ignore[method-assign]  # Why: the test witness observes the real event's transition without replacing its wait/wake behavior.
+    return wake_accounting
+
+
+async def test_di_consumer_loop_signals_slot_release_on_the_release_not_the_take() -> None:
+    """The production consumer loop signals the slot-freed event on the
+    release, not the take: driven through the actor-not-found branch
+    (the loop's full race/get/processing shape with no DI scaffolding),
+    the event is still unset once the take has moved the slot from the
+    queue to the claim intent (get + mark_claimed, net availability
+    unchanged), and set once the release write's resolve_claim ends the
+    claim's occupancy. Signalling at the take would wake a saturated
+    producer only to re-park it.
+    """
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
     process_scope = SimpleNamespace(get=lambda t: clock if t is Clock else None)
     shutdown_event = asyncio.Event()
     snoozed: list[JobId] = []
+    event_at_release_write: list[bool] = []
 
     class _SnoozingBackend:
         async def mark_snoozed(
@@ -319,6 +413,7 @@ async def test_di_consumer_loop_signals_slot_release_when_it_takes_a_job() -> No
             claim_epoch: int | None = None,
         ) -> str:
             snoozed.append(job_id)
+            event_at_release_write.append(slot_freed.is_set())
             shutdown_event.set()  # one job is enough - exit after it
             return "scheduled"
 
@@ -359,17 +454,102 @@ async def test_di_consumer_loop_signals_slot_release_when_it_takes_a_job() -> No
     )
 
     assert snoozed == [job.id], "the loop must have processed the job it took"
+    assert event_at_release_write == [False], (
+        "the take (get + mark_claimed) moved the slot from the queue to "
+        "the claim intent - net availability unchanged, so the event must "
+        "still be unset when the release write runs; signalling at the "
+        "take wakes a saturated producer only to re-park it"
+    )
     assert slot_freed.is_set(), (
-        "the consumer loop did not signal the slot release at its get() - "
-        "a saturated producer polls on the fallback cadence instead of "
-        "claiming the moment this loop freed a slot"
+        "the consumer loop did not signal the slot release at the "
+        "resolve_claim that ended the claim's occupancy - a saturated "
+        "producer polls on the fallback cadence instead of claiming the "
+        "moment this loop freed a slot"
     )
 
 
-async def test_consumer_loop_stub_signals_slot_release_when_it_takes_a_job() -> None:
-    """The stub consumer sets the event at the same release point, so a
-    stub-mode worker's producer wakes too (the bootstrap wires one event
-    into whichever consumer loop it spawns)."""
+async def test_di_consumer_loop_signals_after_vanilla_actor_completion() -> None:
+    """A vanilla actor's successful completion emits exactly one wake,
+    after both its registration and take intent have left the registry.
+    The actor body itself observes no take-side signal."""
+    from taskq.worker.deps import WorkerDeps
+
+    slot_freed = asyncio.Event()
+    event_in_actor: list[bool] = []
+
+    async def _actor(payload: _ProducerWakePayload) -> None:
+        event_in_actor.append(slot_freed.is_set())
+
+    actor_ref = ActorRef(
+        name="test_actor",
+        queue="default",
+        fn=_actor,
+        wants_ctx=False,
+        dependencies={},
+        payload_type=_ProducerWakePayload,
+        result_adapter=None,
+        retry=RetryPolicy(),
+        result_ttl=None,
+        rate_limits=[],
+        reservations=[],
+    )
+    backend = FakeBackend()
+    deps = WorkerDeps(  # type: ignore[arg-type]  # Why: the in-memory backend and scopes need no real pools on this dispatch path.
+        settings=scope_settings(),
+        dispatcher_pool=object(),
+        heartbeat_pool=object(),
+        worker_pool=object(),
+        notify_conn=None,
+        leader_conn=None,
+    )
+    wake_accounting = _record_wake_accounting(slot_freed, deps.active_jobs)
+    job = make_job_row(payload={"value": 1})
+    local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=1)
+    await local_queue.put(job)
+    shutdown_event = asyncio.Event()
+    di_registry = ProviderRegistry()
+    di_registry.register_value(Clock, Scope.PROCESS, SystemClock())
+
+    async with BootstrappedScopes(di_registry) as scopes:
+        loop_task = asyncio.create_task(
+            di_consumer_loop(
+                deps,
+                local_queue,
+                shutdown_event,
+                backend=as_backend(backend),
+                worker_id=new_uuid(),
+                registry=di_registry,
+                process_scope=scopes.process_scope,
+                thread_scope=scopes.thread_scope,
+                loop_scope=scopes.loop_scope,
+                actor_registry={"test_actor": actor_ref},
+                enqueuer=SubJobEnqueuer(
+                    backend=as_backend(backend), loop_scope_resolved=None, worker_pool=None
+                ),
+                slot_freed_event=slot_freed,
+            )
+        )
+        try:
+            await wait_for_condition(
+                lambda: bool(backend.mark_succeeded_calls) and slot_freed.is_set(),
+                description="vanilla actor completed and signalled its release",
+                timeout=2.0,
+            )
+        finally:
+            shutdown_event.set()
+            await asyncio.wait_for(loop_task, timeout=2.0)
+
+    assert len(backend.mark_succeeded_calls) == 1
+    assert event_in_actor == [False]
+    assert wake_accounting == [(0, 0)]
+
+
+async def test_consumer_loop_stub_signals_slot_release_on_the_release_not_the_take() -> None:
+    """The stub consumer signals the event on the release, not the take:
+    unset once the take has moved the slot into the claim intent (net
+    availability unchanged), set once the finally's resolve/deregister
+    end the claim's occupancy (the bootstrap wires one event into
+    whichever consumer loop it spawns)."""
     from taskq.worker.deps import WorkerDeps
 
     deps = WorkerDeps(  # type: ignore[arg-type]  # Why: real ActiveJobRegistry via the default factory; pools and settings are never touched on the stub path.
@@ -381,6 +561,7 @@ async def test_consumer_loop_stub_signals_slot_release_when_it_takes_a_job() -> 
         leader_conn=None,
     )
     shutdown_event = asyncio.Event()
+    event_at_terminal_write: list[bool] = []
 
     class _StubBackend:
         async def mark_succeeded(
@@ -393,6 +574,7 @@ async def test_consumer_loop_stub_signals_slot_release_when_it_takes_a_job() -> 
             attempt: int | None = None,
             claim_epoch: int | None = None,
         ) -> bool:
+            event_at_terminal_write.append(slot_freed.is_set())
             shutdown_event.set()  # exit after one job
             return True
 
@@ -415,10 +597,262 @@ async def test_consumer_loop_stub_signals_slot_release_when_it_takes_a_job() -> 
         timeout=2.0,
     )
 
+    assert event_at_terminal_write == [False], (
+        "the take (get + mark_claimed) moved the slot from the queue to "
+        "the claim intent - net availability unchanged, so the event must "
+        "still be unset when the terminal write runs"
+    )
+    assert slot_freed.is_set(), (
+        "the stub consumer did not signal the slot release at the "
+        "resolve/deregister that ended the claim's occupancy"
+    )
+
+
+# ── Flow-path slot releases: every exit door signals the producer ──────
+
+
+class _FlowReleaseBackend:
+    """The release writes the flow doors make: a snooze that always
+    lands ('scheduled' — no operator cancel is in play, so the fenced
+    cancel fall-through never runs) and the generic cancel writer."""
+
+    def __init__(self, shutdown_event: asyncio.Event) -> None:
+        self.snoozed: list[object] = []
+        self._shutdown_event = shutdown_event
+
+    async def mark_snoozed(
+        self,
+        job_id: object,
+        worker_id: object,
+        delay: object,
+        *,
+        metadata_update: dict[str, object] | None = None,
+        progress_seq: int = 0,
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
+    ) -> str:
+        self.snoozed.append(job_id)
+        self._shutdown_event.set()
+        return "scheduled"
+
+    async def mark_cancelled(self, job_id: object, worker_id: object) -> bool:
+        return True
+
+
+#: A flow door's own arm fingerprint: the door's log events, its release
+#: writes, and whether it disowned the row. No two of the five arms share
+#: one triple, so a door that collapses into a sibling arm (an exception
+#: built with the wrong signature, a seam vocabulary drift) fails loudly
+#: instead of quietly pinning a different release path and leaving the
+#: named one undefended.
+_FlowArm = tuple[tuple[str, ...], int, bool]
+
+
+def _flow_door_events(captured: list[dict[str, Any]]) -> tuple[str, ...]:
+    """The consumer's flow-door log events, in order: each arm's own name."""
+    return tuple(
+        str(entry["event"])
+        for entry in captured
+        if str(entry.get("event", "")).startswith(("dispatch-flow", "dispatch-workflow"))
+    )
+
+
+async def _drive_one_flow_job_through_di_loop(
+    door: Any | None,
+    *,
+    rate_limit_registry: RateLimitRegistry | None = None,
+    job_metadata: dict[str, object] | None = None,
+) -> tuple[asyncio.Event, list[tuple[int, int]], _FlowReleaseBackend, Any]:
+    """Drive one flow row through the real consumer loop. *door* is the
+    patched execution boundary; a denying rate-limit registry can instead
+    stop the row before that boundary. Return the release event, occupancy
+    at each signal, the release-write witness, and the deps the loop ran
+    against (the disown record each arm writes)."""
+    from taskq.worker.deps import WorkerDeps
+
+    slot_freed = asyncio.Event()
+    shutdown_event = asyncio.Event()
+    deps = WorkerDeps(  # type: ignore[arg-type]  # Why: real registry/gate/shutdown defaults via the factories; only the settings fields the flow paths read are supplied, and the pools are never dialed on these paths.
+        settings=SimpleNamespace(
+            schema_name="taskq",
+            default_start_to_close=30.0,
+            dispatcher_command_timeout=5.0,
+            max_concurrency=1,
+        ),
+        dispatcher_pool=object(),
+        heartbeat_pool=object(),
+        worker_pool=object(),
+        notify_conn=None,
+        leader_conn=None,
+    )
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    wake_accounting = _record_wake_accounting(slot_freed, deps.active_jobs)
+
+    seam = types.ModuleType("wf-exec-seam-stub")
+
+    async def _execute(**kwargs: object) -> object:
+        assert door is not None, "a denied row must never reach the execution door"
+        return await door(shutdown_event)
+
+    seam.execute_flow_job = _execute  # type: ignore[attr-defined]  # Why: the module stand-in installs the real seam's own name — the stub's dynamism is the subject, not a type surprise.
+    seam.WorkflowRootMissingError = WorkflowRootMissingError  # type: ignore[attr-defined]  # Why: the stub's exception vocabulary is copied VERBATIM from the real seam (the identity law the loop's except arms read).
+    seam.WorkflowBodyUnresolvableError = WorkflowBodyUnresolvableError  # type: ignore[attr-defined]  # Why: as above.
+
+    job = make_job_row(status="pending")
+    job.metadata["flow_id"] = str(new_uuid())
+    job.metadata.update(job_metadata or {})
+    local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=1)
+    await local_queue.put(job)
+
+    backend = _FlowReleaseBackend(shutdown_event)
+    with patch.object(run_mod, "_workflow_execution_seam", return_value=seam):
+        await asyncio.wait_for(
+            di_consumer_loop(
+                deps,
+                local_queue,
+                shutdown_event,
+                backend=cast(Backend, backend),
+                worker_id=new_uuid(),
+                registry=cast(Any, SimpleNamespace()),
+                process_scope=cast(
+                    Any, SimpleNamespace(get=lambda t: clock if t is Clock else None)
+                ),
+                thread_scope=cast(Any, SimpleNamespace()),
+                loop_scope=cast(
+                    Any,
+                    SimpleNamespace(
+                        resolved_cache=lambda: SimpleNamespace(
+                            get=lambda t: rate_limit_registry if t is RateLimitRegistry else None
+                        )
+                    ),
+                ),
+                actor_registry={},
+                enqueuer=cast(Any, Mock()),
+                slot_freed_event=slot_freed,
+            ),
+            timeout=10.0,
+        )
+    return slot_freed, wake_accounting, backend, deps
+
+
+async def _completing_door(shutdown_event: asyncio.Event) -> object:
+    shutdown_event.set()  # one job is enough - exit after it
+    return FlowExecution(outcome="succeeded", step_key="s", workflow_name="w", flow_id="f")
+
+
+def _failing_door(exc_factory: Any) -> Any:
+    """A door that parks/fails the job: raises *exc_factory()* (the
+    root-missing, body-unresolvable, pool, and generic failure shapes)
+    after marking the iteration done."""
+
+    async def _door(shutdown_event: asyncio.Event) -> object:
+        shutdown_event.set()  # one job is enough - exit after it
+        raise exc_factory()
+
+    return _door
+
+
+@pytest.mark.parametrize(
+    ("door_name", "door", "arm"),
+    [
+        # Normal completion: the door returns the execution tail's record.
+        pytest.param("flow-completion", _completing_door, ((), 0, False), id="flow-completion"),
+        pytest.param(
+            "workflow-root-missing",
+            # The real raise site's own construction: the execution-door
+            # seat's (flow_id, parent_id, seat) signature.
+            _failing_door(
+                lambda: WorkflowRootMissingError("flow-id", "parent-id", seat="execution-door")
+            ),
+            (("dispatch-workflow-root-missing",), 1, False),
+            id="workflow-root-missing",
+        ),
+        pytest.param(
+            "workflow-body-unresolvable",
+            _failing_door(lambda: WorkflowBodyUnresolvableError("the stamped name")),
+            (("dispatch-workflow-body-unresolvable",), 1, False),
+            id="workflow-body-unresolvable",
+        ),
+        pytest.param(
+            "flow-slot-pool-acquire-error",
+            # The real raise site's own construction: acquire_timeout is a
+            # required keyword. Building it bare raises TypeError, which the
+            # generic arm catches - the param would then pin the wrong door.
+            _failing_door(lambda: SlotPoolAcquireError(acquire_timeout=1.0)),
+            ((), 0, True),
+            id="flow-slot-pool-acquire-error",
+        ),
+        pytest.param(
+            "flow-generic-door-failure",
+            _failing_door(lambda: ConnectionError("the door's pool died")),
+            (("dispatch-flow-failed",), 0, False),
+            id="flow-generic-door-failure",
+        ),
+    ],
+)
+async def test_flow_exit_paths_signal_the_slot_release(
+    door_name: str, door: Any, arm: _FlowArm
+) -> None:
+    """Every flow-door exit path that releases a claimed slot — normal
+    completion, the root-missing and body-unresolvable parks, the pool
+    acquire failure, and the generic door failure — signals the
+    slot-freed event, so a saturated producer claims the freed slot
+    immediately instead of waiting out the 1 s fallback poll. Each door
+    is pinned to its OWN arm as well: every arm sets the event, so a door
+    that lands in a sibling's handler would still pass and leave the
+    release path it names with no coverage at all."""
+    with structlog.testing.capture_logs() as captured:
+        slot_freed, wake_accounting, backend, deps = await _drive_one_flow_job_through_di_loop(door)
+    expected_events, expected_snoozes, expected_disown = arm
+    reached = _flow_door_events(captured)
+    assert reached == expected_events, (
+        f"the {door_name} door reached {reached}, not {expected_events} - it is "
+        "exercising a sibling arm, so the release path this param names is "
+        "undefended (deleting that arm's signal would stay green)"
+    )
+    assert len(backend.snoozed) == expected_snoozes, (
+        f"the {door_name} arm wrote {backend.snoozed}, expected {expected_snoozes} release(s)"
+    )
+    assert bool(deps.disowned_jobs) is expected_disown, (
+        f"the {door_name} arm left disowned_jobs={sorted(str(j) for j in deps.disowned_jobs)}"
+    )
+    assert slot_freed.is_set(), (
+        f"the {door_name} exit released the claim but never signalled the "
+        "slot-freed event - a saturated producer would stall for the "
+        "fallback poll interval after this path freed a slot"
+    )
+    assert wake_accounting == [(0, 0)], (
+        f"the {door_name} wake fired before the claim's occupancy settled: "
+        f"{wake_accounting}; a producer can otherwise re-park on the stale "
+        "intent and miss the release until the fallback poll"
+    )
+
+
+async def test_flow_rate_limit_denial_signals_after_the_claim_release() -> None:
+    """A real in-memory bucket is exhausted before the flow row arrives,
+    so its denial takes the pre-execution release arm. That arm must emit
+    one wake only after the denied row's claim intent is gone."""
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    registry = RateLimitRegistry()
+    registry.register(TokenBucket("flow-denial", 1, 0, backend="memory"))
+    holder = await registry.acquire_for_actor(
+        rate_limits=["flow-denial"],
+        reservations=[],
+        job_id=new_uuid(),
+        worker_id=new_uuid(),
+        clock=clock,
+    )
+    assert holder, "the fixture must hold the bucket's only token"
+
+    slot_freed, wake_accounting, backend, _deps = await _drive_one_flow_job_through_di_loop(
+        None,
+        rate_limit_registry=registry,
+        job_metadata={"rate_limits": ["flow-denial"]},
+    )
+
+    assert len(backend.snoozed) == 1, "the denied row must take the release/snooze arm"
     assert slot_freed.is_set()
-
-
-# ── Fallback poll jitter ────────────────────────────────────────────────
+    assert wake_accounting == [(0, 0)]
 
 
 def test_jittered_poll_interval_stays_within_the_jitter_band() -> None:

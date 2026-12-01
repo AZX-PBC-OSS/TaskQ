@@ -1,4 +1,4 @@
-"""Coalesced periodic progress flush to Postgres."""
+"""Coalesced progress flush to Postgres, parked until a buffer goes dirty."""
 
 import asyncio
 from collections.abc import Callable
@@ -9,6 +9,7 @@ import asyncpg
 import structlog
 
 from taskq._json import dumps_jsonb_str, embed_encoded
+from taskq._reaper import reap_cancelled_child
 from taskq._sql_render import render as shared_render
 from taskq.constants import (
     require_schema,
@@ -468,6 +469,40 @@ async def _flush_dirty_set(
                 _snapshot[1].flush_in_flight = False
 
 
+def _any_dirty(progress_buffers: dict[UUID, _ProgressBuffer]) -> bool:
+    """Whether any buffer holds unflushed progress work."""
+    return any(buffer.dirty for buffer in progress_buffers.values())
+
+
+async def _park_until_dirty(dirty_event: asyncio.Event, shutdown: asyncio.Event) -> None:
+    """Block until a buffer goes dirty or shutdown is signalled, reaping both waiters.
+
+    The events are wake signals, never the decision: the caller re-scans
+    the buffers after the return. Every exit path - including this loop's
+    own cancellation by the worker's TaskGroup - cancels and reaps both
+    waiters, because a parked ``Event.wait`` that outlives its loop keeps
+    writing state a later generation owns (see
+    :func:`taskq._reaper.reap_cancelled_child`).
+    """
+    waiters = [asyncio.create_task(dirty_event.wait()), asyncio.create_task(shutdown.wait())]
+    try:
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        pending = [waiter for waiter in waiters if not waiter.done()]
+        for waiter in pending:
+            waiter.cancel()
+        own: asyncio.CancelledError | None = None
+        for waiter in pending:
+            try:
+                await reap_cancelled_child(waiter)
+            except asyncio.CancelledError as exc:
+                # Our own cancellation, noted so the remaining waiter is
+                # still reaped before it propagates.
+                own = exc
+        if own is not None:
+            raise own
+
+
 async def progress_flush_loop(
     pool_getter: Callable[[], asyncpg.Pool],
     schema: str,
@@ -476,8 +511,9 @@ async def progress_flush_loop(
     coalesce_interval: float,
     shutdown: asyncio.Event,
     liveness: LoopLiveness | None = None,
+    dirty_event: asyncio.Event | None = None,
 ) -> None:
-    """Periodic flush loop: runs until shutdown is set, flushing dirty buffers each tick.
+    """Flush loop: drains dirty buffers at the coalesce cadence until shutdown.
 
     ``pool_getter`` is resolved once per tick rather than captured once,
     so a credential hot-reload (SIGHUP) that swaps the worker pool takes
@@ -485,11 +521,26 @@ async def progress_flush_loop(
     captured pool would be drained and closed seconds after the reload,
     breaking every subsequent flush.
 
+    With ``dirty_event`` supplied (the worker's
+    ``WorkerDeps.progress_dirty_event``, set by ``JobContext.progress``),
+    the loop parks while no buffer holds unflushed progress instead of
+    waking on a timer: an idle worker does no flush work at all, and its
+    detector-2 registration is dropped for the duration of the park (a
+    parked loop cannot tick, see
+    :meth:`taskq.worker._watchdog.LoopLiveness.forget`). Once woken it
+    waits one full ``coalesce_interval`` before the flush, so rapid
+    progress calls inside a window still coalesce into one statement.
+    ``dirty_event`` is optional: a standalone caller with no writer-side
+    signal keeps the unconditional periodic tick.
+
     Each tick drains its dirty set in bounded row-batches (see
     :func:`_flush_dirty_set`): :data:`_FLUSH_BATCH_ROWS` rows per
     statement, at most :data:`_FLUSH_MAX_BATCHES_PER_TICK` statements per
     tick, the remainder dirty for the next tick - the tick's database
-    cost is capped regardless of how many jobs are dirty.
+    cost is capped regardless of how many jobs are dirty. A tick that
+    leaves dirty buffers behind (the batch cap, a failed statement, or a
+    write landing mid-flush) is followed by another tick, never by a
+    park: the loop only parks once its scan finds nothing left.
     """
     require_schema(schema)
 
@@ -513,6 +564,18 @@ async def progress_flush_loop(
     guard = UnexpectedLoopErrorGuard("progress_flush")
 
     while not shutdown.is_set():
+        if dirty_event is not None and not _any_dirty(progress_buffers):
+            # Clearing before the deciding scan makes the park lossless:
+            # writers dirty the buffer before signaling, and there is no
+            # await between clear and re-scan. A write in that gap is either
+            # found here or has its thread-safe wake queued for the park.
+            dirty_event.clear()
+            if not _any_dirty(progress_buffers):
+                if liveness is not None:
+                    liveness.forget("progress_flush")
+                await _park_until_dirty(dirty_event, shutdown)
+                continue
+
         await asyncio.sleep(coalesce_interval)
 
         if liveness is not None:

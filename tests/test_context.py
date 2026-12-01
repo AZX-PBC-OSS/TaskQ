@@ -1,6 +1,7 @@
 """Unit tests for production JobContext (no PG required)."""
 
 import asyncio
+import inspect
 from dataclasses import FrozenInstanceError
 from uuid import UUID
 
@@ -76,6 +77,20 @@ def test_construction_populates_all_fields() -> None:
     assert isinstance(ctx.payload, _Payload)
     assert isinstance(ctx.cancel_event, asyncio.Event)
     assert isinstance(ctx.jobs, SubJobEnqueuer)
+
+
+def test_progress_signal_preserves_existing_job_context_positional_order() -> None:
+    """New private wiring cannot shift the public dataclass's existing arguments."""
+    parameters = tuple(inspect.signature(JobContext).parameters)
+    progress_buffers_index = parameters.index("_progress_buffers")
+    pending_publish_index = parameters.index("_pending_publish_tasks")
+    assert parameters[progress_buffers_index : pending_publish_index + 1] == (
+        "_progress_buffers",
+        "_redis_client",
+        "_worker_settings",
+        "_pending_publish_tasks",
+    )
+    assert parameters[-2:] == ("_progress_dirty_event", "_progress_event_loop")
 
 
 # ── jobs field ────────────────────────────────────────────────────────────

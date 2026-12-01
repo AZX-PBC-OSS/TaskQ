@@ -623,7 +623,7 @@ Check dispatch latency via OTel or the `/metrics` endpoint (`taskq health metric
   ```bash
   taskq queues set-mode multi round_robin
   ```
-  Takes effect within the queue-mode cache's 5 s TTL; no worker restart
+  Takes effect within the queue-mode cache's 30 s TTL; no worker restart
   needed (dispatch resolves queue modes through a per-worker TTL cache; the
   process running `set-mode` invalidates its own caches immediately, and
   out-of-process workers pick the flip up on their next cache refill). In

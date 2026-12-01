@@ -953,7 +953,10 @@ The knob suppresses the streaming duplicate only; `job_events` receives every
 event at every level (asserted end-to-end in the system tier), and the call
 sites stay unconditional — a structlog processor in the canonical chain (the
 cheapest point, before the serialization cost) applies the classification, so
-a call site cannot drift from the setting.
+a call site cannot drift from the setting. The two per-tick internals
+(`loop-lag`, `poll-cadence`) check `is_debug_events_enabled()` — that
+processor's own DEBUG-ONLY arm — before emitting, so a beat or dispatch round
+costs no structlog entry when the level is not `debug`.
 
 | Level | `state-change` / `cancel_phase_change` / `dispatch` / lifecycle INFO | Anomaly stream (`job-failed`, `heartbeat-tick-failure`, `isolate-self-*`, reclaims, `worker-watchdog-trip`, backpressure refusals, sweep/cron failures) | `loop-lag` / `poll-cadence` internals |
 |---|---|---|---|
@@ -986,7 +989,7 @@ below) remain the correlation key from a surviving log line back to its span.
 The structlog processor chain applied to every log call (in order):
 
 1. `filter_by_level`: the stdlib-level gate — a call below the configured level costs nothing
-2. `_events_level_filter`: the `TASKQ_LOG_EVENTS_LEVEL` knob — drops the classified happy-path events at `warning`/`off`, the per-tick internals at every level but `debug`, passes everything else (including an unclassified event, which fails open). Placed here deliberately: it is the cheapest point BEFORE the serialization cost, and the call sites stay unconditional
+2. `_events_level_filter`: the `TASKQ_LOG_EVENTS_LEVEL` knob — drops the classified happy-path events at `warning`/`off`, the per-tick internals at every level but `debug`, passes everything else (including an unclassified event, which fails open). Placed here deliberately: it is the cheapest point BEFORE the serialization cost, and the call sites stay unconditional (the two per-tick internals additionally ask `is_debug_events_enabled()` first, so those beats and rounds skip the chain entirely)
 3. `merge_contextvars`: pulls in `worker_id` (and any other context vars bound by the worker)
 4. `add_log_level`
 5. `add_logger_name`
@@ -1025,7 +1028,7 @@ through anyway, and the filters' whole job is to be the cheapest gate.
 |---|---|---|---|---|
 | `state-change` | info | `state_change` | `from_state`, `to_state` | Any job status transition (the event name is hyphenated, the `kind` is the snake_case ledger value) |
 | `cancel_phase_change` | info | `cancel_phase_change` | `from_phase`, `to_phase` | Cancel phase escalation |
-| `heartbeat-tick-success` | debug | n/a | `worker_id`, `tick_duration_ms`, `jobs_extended`, `is_leader` | Each successful heartbeat tick |
+| `heartbeat-tick-success` | debug | n/a | `worker_id`, `tick_duration_ms`, `jobs_extended`, `job_dml_skipped`, `is_leader` | Each successful heartbeat tick. `job_dml_skipped` marks a tick that owed no job statements (no held/queued/disowned row and no claim-side activity outstanding), so it issued the `workers` liveness write alone and `jobs_extended` is 0 |
 | `heartbeat-tick-failure` | warning | n/a | `worker_id`, `consecutive_failures`, `error_class`, `error` | Each failed heartbeat tick |
 | `heartbeat-hook-failure` | warning | `state_change` | `worker_id`, `cause`, `error` | Cancel controller failure inside heartbeat transaction |
 | `heartbeat-tick-unexpected-error` | error | n/a | `worker_id` | Unexpected exception in heartbeat loop |

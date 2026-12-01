@@ -9,6 +9,7 @@ AsyncExitStack pattern.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import ContextVar
@@ -76,6 +77,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "POOL_INFRA_EXCEPTIONS",
+    "JobDmlWindow",
+    "LeaderFlag",
     "ReloadGate",
     "WorkerDeps",
     "_track_detached_body",
@@ -360,6 +363,92 @@ def _track_detached_body(task: asyncio.Task[object]) -> None:
         gate._track(pool, task)
 
 
+class JobDmlWindow:
+    """Whether the heartbeat still owes a tick its job statements.
+
+    A tick's job statements - the lock and reservation-lease renewal, the
+    still-held probe, the claim-loss reconcile, the cancel poll - act only
+    on rows this process claimed, holds, or could have orphaned. What the
+    tick can see in memory is checked per beat; this window covers activity
+    it cannot see at beat time: a dispatch still in flight, a claim that
+    never reached local ownership (a lost response or failed post-stop
+    hand-back), and a cancellation the cancel poll still owns.
+
+    A recorded claim's window does not close on a clock. A lost claim only
+    starts matching ``_RECONCILE_LOST_CLAIMS_SQL_TEMPLATE``'s ``started_at <
+    clock_timestamp() - lock_lease`` age test one lease after it was
+    stamped, so the window closes on the first beat that ran the statements
+    at or after that instant (``settle``): a beat delayed past it still
+    runs the sweep instead of falling through a deadline gap. One object per
+    process, shared by the producer, the cancel controller, and the
+    heartbeat loop. An in-flight round that returns empty carries no such
+    claim and releases its arm as soon as it finishes.
+    """
+
+    def __init__(self) -> None:
+        self._pending_since: float | None = None
+        self._dispatch_rounds_in_flight = 0
+
+    def note(self) -> None:
+        """Record claim-side activity: the reconcile owes it one sweep."""
+        self._pending_since = time.monotonic()
+
+    def dispatch_started(self) -> None:
+        """Keep beats full while a dispatch's claim could commit before its reply."""
+        self._dispatch_rounds_in_flight += 1
+
+    def dispatch_finished(self) -> None:
+        """Release one dispatch round's in-flight arm."""
+        if self._dispatch_rounds_in_flight > 0:
+            self._dispatch_rounds_in_flight -= 1
+
+    def armed(self) -> bool:
+        """Whether this beat still owes the job statements."""
+        return self._pending_since is not None or self._dispatch_rounds_in_flight > 0
+
+    def sweep_started(self) -> float:
+        """Stamp the reconcile instant that a later commit may settle."""
+        return time.monotonic()
+
+    def settle(self, aging: float, *, swept_at: float) -> None:
+        """Close the window whose reconcile ran at ``swept_at`` past ``aging``.
+
+        Activity noted after that instant belongs to the next sweep, however
+        long this beat's remaining statements or commit take.
+        """
+        if self._pending_since is not None and swept_at - self._pending_since >= aging:
+            self._pending_since = None
+
+
+class LeaderFlag(asyncio.Event):
+    """The leadership flag, carrying its own release edge.
+
+    Every write to this flag is a leadership transition, whichever door it
+    comes through: ``stop_leading()``, the election loop's stand-down, and an
+    embedder's direct ``clear()`` all demote. A leader-gated loop already
+    holding work cannot await the flag for its teardown - an
+    ``asyncio.Event`` is awaited until set, never until cleared - so the edge
+    travels with the flag and no door can drop the role without waking the
+    loops it gated. Raising the flag discards a previous role's edge, so a
+    re-armed role never inherits one.
+
+    State and edge move in one synchronous step, so a woken loop always
+    observes the role already moved.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.demoted: asyncio.Event = asyncio.Event()
+
+    def clear(self) -> None:
+        super().clear()
+        self.demoted.set()
+
+    def set(self) -> None:
+        self.demoted.clear()
+        super().set()
+
+
 @dataclass
 class WorkerDeps:
     """Stable named handle for worker pools and connections.
@@ -413,7 +502,7 @@ class WorkerDeps:
     # the slot pool's provider is never closed twice. Empty for a DSN-built
     # worker.
     _credential_providers: tuple[object, ...] = ()
-    is_leader: asyncio.Event = field(default_factory=asyncio.Event)
+    is_leader: LeaderFlag = field(default_factory=LeaderFlag)
     # Set and cleared together with is_leader by the election loop. Kept
     # separate because is_leader is what the watchdog parks on and what the
     # gauge and health report expose, while the term is what leader-gated
@@ -604,6 +693,22 @@ class WorkerDeps:
     incremented unconditionally in all modes, but is only read in
     until-idle mode, in non-idle mode it is never consulted."""
     pg_capabilities: PgCapabilities | None = None
+    progress_dirty_event: asyncio.Event = field(default_factory=asyncio.Event)
+    """The progress flush loop's wake signal.
+
+    ``JobContext.progress`` marks its buffer dirty before signaling it
+    (thread-safely from a sync actor), and ``progress_flush_loop`` parks
+    on it while no buffer holds unflushed progress, so an idle worker
+    performs no flush wakeups at all. The event is a hint and the buffers
+    are the authority: the loop clears it before each deciding scan, never
+    after the work (see the loop's park comment)."""
+    job_dml_window: JobDmlWindow = field(default_factory=JobDmlWindow)
+    """The window that keeps the heartbeat tick's job statements armed
+    (see :class:`JobDmlWindow`). Held by the producer while a dispatch is
+    in flight and noted when a round claims, raises, or is cancelled, by the
+    cancel controller while it still owns unsettled cancels, and by the
+    heartbeat loop on its first beat, after a failed one, and when a cancel
+    wake arrives."""
 
     def lead(self, term: LeaderTerm) -> None:
         """Take the leader role for *term*.
@@ -612,15 +717,38 @@ class WorkerDeps:
         (``stop_leading``) always drops both, no path can leave a half-set
         role behind. A renewal does not move the pair; it replaces the term
         in place (the election loop assigns ``leader_term`` directly), which
-        keeps the flag set while the term's trust window rolls forward.
+        keeps the flag set while the term's trust window rolls forward. The
+        release edge is discarded with the term, so the new role never
+        inherits the previous one's.
         """
         self.leader_term = term
+        self.leader_demoted_event.clear()
         self.is_leader.set()
 
     def stop_leading(self) -> None:
-        """Give up the leader role."""
+        """Give up the leader role.
+
+        The flag, the term, and the release edge move in one synchronous
+        step, so a leader-gated loop never observes the role gone with no
+        wake armed behind it.
+        """
         self.is_leader.clear()
         self.leader_term = None
+        self.leader_demoted_event.set()
+
+    @property
+    def leader_demoted_event(self) -> asyncio.Event:
+        """The role's end as an edge: the flag carries it.
+
+        A leader-gated loop that already holds leader work awaits this to
+        learn its role is gone, because an ``asyncio.Event`` cannot be
+        awaited until it is cleared. :class:`LeaderFlag` owns it, so a direct
+        ``is_leader.clear()`` arms it exactly like :meth:`stop_leading` does;
+        :meth:`lead` discards the previous role's edge so the next role never
+        inherits one. Both doors also write it by name, so a deps-shaped
+        stand-in whose flag is a plain event moves the same transition.
+        """
+        return self.is_leader.demoted
 
     def leading(self) -> bool:
         """Whether leader-gated work may run in THIS iteration.

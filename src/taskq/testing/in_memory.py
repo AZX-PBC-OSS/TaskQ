@@ -1088,10 +1088,10 @@ class InMemoryBackend:
     ) -> AsyncContextManager[asyncio.Event]:
         """Queue-scoped wake subscription, the PG backend's contract mirrored.
 
-        ``queues=None`` wakes on every enqueue; a queue set wakes only when
-        the enqueued row's queue is served by this subscriber. Parity with
-        the PG backend's payload filtering keeps the differential tests
-        honest about the wake contract.
+        ``queues=None`` wakes on every enqueue or scheduled promotion; a
+        queue set wakes only when the row's routing queue is served by this
+        subscriber. Parity with the PG backend's payload filtering keeps the
+        differential tests honest about the wake contract.
         """
         event = asyncio.Event()
         # A bare str satisfies Iterable[str] and would char-split into a

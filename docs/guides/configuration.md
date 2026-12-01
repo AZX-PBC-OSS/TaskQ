@@ -275,11 +275,12 @@ supervisor can become a restart loop. Two rules follow:
   sweep loop tolerates 10 s of silence and a 30 s loop tolerates 150 s.
 
 Only loops with an unconditional periodic iteration are watched
-(heartbeat, progress flush, producer, the leader loops). Loops that
+(heartbeat, producer, the leader loops while leading). Loops that
 legitimately park indefinitely (the NOTIFY listener, job consumers
-waiting on an empty queue, the credential reload coordinator) are
-deliberately excluded, since a staleness budget would fire on an idle
-worker. They are covered by the other three detectors.
+waiting on an empty queue, the credential reload coordinator, and the
+progress flush loop while no job has unflushed progress) drop their
+liveness registration when they park, since a staleness budget would
+fire on an idle worker. They are covered by the other three detectors.
 
 Set `TASKQ_WATCHDOG_ENABLED=false` to disable detection entirely. Prefer
 raising the budgets first: with it off, a wedged worker stays wedged and
@@ -445,6 +446,10 @@ Key properties:
 - **The call sites are unconditional.** The knob is applied by a structlog
   processor in the canonical chain (before the serialization cost), not by
   branching at call sites, so a call site cannot drift from the setting.
+  The one exception is the two per-tick internals (`loop-lag`,
+  `poll-cadence`), which ask `is_debug_events_enabled()` — that processor's
+  own DEBUG-ONLY arm — before emitting, so a beat or dispatch round costs no
+  structlog entry at all when the level is not `debug`.
 - **Unclassified events fail open.** A future event not in the classification
   table passes at every level — a new event can never be silently suppressed
   by a stale table.
@@ -486,7 +491,7 @@ These settings only apply when the worker is started with `--until-idle` (run un
 
 | Env Var | Type | Default | Description | Constraints |
 |---|---|---|---|---|
-| `TASKQ_PROGRESS_COALESCE_INTERVAL` | `float` (seconds) | `0.5` | Seconds between periodic flush ticks that write coalesced progress state to Postgres. Lower values shrink the window a hot loop's intermediate values can vanish in. | Min: 0.1 |
+| `TASKQ_PROGRESS_COALESCE_INTERVAL` | `float` (seconds) | `0.5` | Coalesce window waited before a wake-triggered flush and between ticks while dirty buffers remain. The loop parks with no dirty work; batch caps and transient failures can delay an individual buffer beyond one window. | Min: 0.1 |
 | `TASKQ_PROGRESS_DATA_MAX_BYTES` | `int` | `16384` | Maximum serialised byte length of the `data` dict in a single progress call. Exceeding this raises `ProgressTooLarge`. Snapshot-style publishers (full-document progress snapshots) must size the cap at or above their payload bound: `data` only grows, so once one snapshot exceeds the cap every later snapshot raises too, and the durable row freezes at the last accepted state until the job reaches a terminal status. | Range: 1024-1048576 |
 | `TASKQ_PROGRESS_PUBLISH_GLOBAL` | `bool` | `true` | When `true`, progress updates are published to the global fanout channel (e.g. Redis). When `false`, progress updates are only written to Postgres. | n/a |
 

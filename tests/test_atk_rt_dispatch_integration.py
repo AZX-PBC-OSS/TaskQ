@@ -54,6 +54,7 @@ from taskq.testing.otel import (
 from taskq.worker import _transient as transient_mod
 from taskq.worker import run as run_mod
 from taskq.worker._transient import DEFAULT_MAX_CONSECUTIVE_UNEXPECTED
+from taskq.worker.deps import JobDmlWindow
 from taskq.worker.run import producer_loop
 
 from .test_rt_diff_enqueue_batch_failures import _batch_item, _keyed_batch_item
@@ -230,6 +231,7 @@ def _producer_deps(poll_interval: float = 0.05) -> Any:
         liveness=liveness,
         active_jobs=SimpleNamespace(all=list, count=lambda: 0, intent_count=lambda: 0),
         disowned_jobs=set(),
+        job_dml_window=JobDmlWindow(),
         dispatcher_pool=_NoopPool(),
     )
 

@@ -1352,6 +1352,14 @@ async def consume_one_job(
     _effective_settings = deps.settings if deps is not None else settings
     _effective_redis = deps.redis_client if deps is not None else redis_client
     _progress_buffers = deps.progress_buffers if deps is not None else None
+    # The buffer-write wake signal, supplied by the same deps shell that
+    # supplies the buffers. Read with the same tolerance as the fields
+    # below: the consumer's unit pins drive deps doubles that model only
+    # the fields their seam reads, and a double without the signal simply
+    # leaves its context unable to wake a parked flush loop.
+    _progress_dirty_event = (
+        getattr(deps, "progress_dirty_event", None) if deps is not None else None
+    )
     _pending_publish_tasks = getattr(deps, "pending_publish_tasks", None)
     _disowned_jobs = deps.disowned_jobs if deps is not None else None
 
@@ -1490,6 +1498,10 @@ async def consume_one_job(
             log=job_log,
             span=consumer_span if not isinstance(consumer_span, trace.NonRecordingSpan) else None,
             _progress_buffers=_progress_buffers,
+            _progress_dirty_event=_progress_dirty_event,
+            _progress_event_loop=(
+                asyncio.get_running_loop() if _progress_dirty_event is not None else None
+            ),
             _redis_client=_effective_redis,
             _worker_settings=_effective_settings,
             _pending_publish_tasks=_pending_publish_tasks,

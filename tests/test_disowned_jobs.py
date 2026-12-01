@@ -37,7 +37,7 @@ from taskq.testing.jobs import make_job_row
 from taskq.testing.pg import create_running_job, create_worker
 from taskq.worker._consumer import consume_one_job
 from taskq.worker.cancel import ActiveJobRegistry
-from taskq.worker.deps import WorkerDeps
+from taskq.worker.deps import JobDmlWindow, WorkerDeps
 from taskq.worker.heartbeat import heartbeat_loop
 from taskq.worker.run import producer_loop
 from taskq.worker.shutdown import ShutdownPhase
@@ -634,6 +634,7 @@ async def test_producer_reowns_a_disowned_job_it_claims_again() -> None:
         settings=settings,
         liveness=SimpleNamespace(tick=lambda *a, **k: None, forget=lambda *a, **k: None),
         disowned_jobs=disowned,
+        job_dml_window=JobDmlWindow(),
         # The producer's availability subtracts active jobs; this
         # test's single claimed job is never registered. The enqueue
         # mark lands on a real registry so the producer's fence call
