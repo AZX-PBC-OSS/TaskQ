@@ -242,6 +242,56 @@ class TestSpawnJoinHappyPath:
         assert probe["status"] == "succeeded"
 
 
+class TestSpawnValidationReuse:
+    async def test_repeated_spawns_do_not_revalidate_an_unchanged_child_graph(
+        self,
+        wf_pool: asyncpg.Pool,
+        wf_schema: str,
+        wf_conn: asyncpg.Connection,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Every spawn constructs a ``FlowRunner`` for the child's compiled
+        graph; the graph is already validated, so the rules pass runs once
+        per graph object however many children are spawned. The second run
+        still creates its own child, joins it and terminals with the typed
+        result — the fast path changes no semantics."""
+        from taskq.workflows.api import _validate
+
+        passes: list[Any] = []
+        original = _validate._run_rules
+
+        def counting_rules(compiled: Any) -> list[Any]:
+            passes.append(compiled)
+            return original(compiled)
+
+        monkeypatch.setattr(_validate, "_run_rules", counting_rules)
+
+        _child_app("childflow_child_reuse").get("childflow_child_reuse")
+        parent_app = _parent_app("childflow_child_reuse", name="childflow_parent_reuse")
+        runner = FlowRunner(parent_app.get("childflow_parent_reuse"), wf_pool, wf_schema)
+
+        first = await runner.create_flow()
+        assert await runner.drive(first.flow_id, until="terminal", max_ticks=4000) == "terminal"
+        after_first = list(passes)
+
+        second = await runner.create_flow()
+        assert await runner.drive(second.flow_id, until="terminal", max_ticks=4000) == "terminal"
+        assert passes == after_first, (
+            "the second run re-ran the graph's validation rules — the spawn "
+            f"re-validates an unchanged compile per child ({len(passes)} passes)"
+        )
+
+        for flow_id in (first.flow_id, second.flow_id):
+            result = ParentOut.model_validate(await runner.result(flow_id))
+            assert result.verdict == "ok"
+            child_roots = await wf_conn.fetch(
+                f"SELECT status FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__' "
+                "AND (metadata->>'parent_flow_id')::uuid = $1",
+                flow_id,
+            )
+            assert [row["status"] for row in child_roots] == ["succeeded"]
+
+
 class TestChildFailFace:
     async def test_the_failed_child_arrives_as_the_typed_member(
         self, wf_pool: asyncpg.Pool, wf_schema: str

@@ -290,7 +290,9 @@ async def test_acquire_postgres_works_without_python_clock() -> None:
     the epoch math runs on the server clock folded into the locked read -
     so a missing *clock* argument is not an error (the memory backend is
     the only path that requires one)."""
-    pool = _FakeFullPgPool(fetchrow_result={"tokens_after": 9.0, "granted": True})
+    pool = _FakeFullPgPool(
+        fetchrow_result={"tokens_after": 9.0, "granted": True, "last_used_at": None}
+    )
     tb = _pg_bucket(capacity=10, refill=1, name="pg-no-clock")
 
     r = await tb.acquire(count=1, pg_pool=pool, settings=_FakeSettings())

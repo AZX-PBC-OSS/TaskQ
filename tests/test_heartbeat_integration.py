@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import json
 import time
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -27,16 +28,23 @@ import structlog
 
 from taskq.backend.postgres import _SWEEP_1_SQL
 from taskq.constants import DEFAULT_EVENT_WRITER_BATCH_SIZE, DEFAULT_MAX_RETRY_BACKOFF
-from taskq.testing.assertions import assert_job_status
-from taskq.testing.fixtures import ModulePgSchema
-from taskq.testing.pg import create_running_job, reset_schema, setup_running_job
+from taskq.testing.assertions import assert_job_status, wait_for_condition
+from taskq.testing.fixtures import JobsApp, ModulePgSchema
+from taskq.testing.pg import (
+    create_pending_job,
+    create_running_job,
+    reset_schema,
+    setup_running_job,
+)
 from taskq.testing.settings import make_integration_settings
+from taskq.worker.cancel import make_cancel_controller
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.heartbeat import (
     _ISOLATE_CRASHED_MESSAGE,  # pyright: ignore[reportPrivateUsage]  # Why: the pin asserts the exact crashed-arm message the template renders; importing the constant keeps the assertion from drifting with the wording.
     heartbeat_loop,
     isolate_self,
 )
+from taskq.worker.run import producer_loop, register_worker
 
 pytestmark = pytest.mark.integration
 
@@ -1262,3 +1270,405 @@ async def test_a_reaped_capable_worker_is_restored_with_its_boot_metadata(
                 await task
     finally:
         await stack.aclose()
+
+
+# ── The idle worker: the job statements are owed, not unconditional ────
+
+
+class _PerBeatStatementRecorder:
+    """Heartbeat-pool proxy that records every statement each beat issues.
+
+    It DELEGATES to the real pool, so the statements are executed by PG and
+    the recording observes the real tick rather than modelling it; the slice
+    per acquire is one beat, because the heartbeat takes exactly one
+    connection per tick.
+    """
+
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+        self.beats: list[list[str]] = []
+
+    @contextlib.asynccontextmanager
+    async def acquire(self, **kwargs: object) -> AsyncGenerator[object, None]:
+        async with self._pool.acquire(**kwargs) as conn:
+            statements: list[str] = []
+            self.beats.append(statements)
+
+            class _Conn:
+                async def execute(self, sql: str, *args: object) -> str:
+                    statements.append(sql)
+                    return await conn.execute(sql, *args)
+
+                async def fetch(self, sql: str, *args: object) -> object:
+                    statements.append(sql)
+                    return await conn.fetch(sql, *args)
+
+                async def fetchrow(self, sql: str, *args: object) -> object:
+                    statements.append(sql)
+                    return await conn.fetchrow(sql, *args)
+
+                async def fetchval(self, sql: str, *args: object) -> object:
+                    statements.append(sql)
+                    return await conn.fetchval(sql, *args)
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(conn, name)
+
+            yield _Conn()
+
+
+def _is_liveness_only(statements: list[str]) -> bool:
+    """Whether a beat issued the workers liveness write and nothing else."""
+    return len(statements) == 1 and "last_seen_at" in statements[0] and "workers" in statements[0]
+
+
+async def test_an_idle_worker_issues_only_the_liveness_statement(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A steady-state idle worker's beats are one statement each.
+
+    The loop's first beats run the whole sequence: a fresh process has no
+    observation of which rows it holds, so the claim-loss window is open
+    until a beat has swept past its aging instant. After that, a worker
+    holding nothing issues the ``workers`` liveness write alone - no
+    lock/lease renewal, no still-held probe, no claim-loss reconcile, no
+    cancel poll - and keeps doing so for every beat it stays idle.
+    """
+    deps = clean_jobs_app.deps
+    assert isinstance(deps, WorkerDeps)
+    interval = deps.settings.heartbeat_interval
+    lease = deps.settings.lock_lease
+    worker_id = await register_worker(deps.worker_pool, deps.settings)
+    recorder = _PerBeatStatementRecorder(deps.heartbeat_pool)
+    deps.heartbeat_pool = recorder  # type: ignore[assignment]  # Why: the proxy is a drop-in acquire() surface; nothing else on a pool is used by the tick.
+    controller = make_cancel_controller(deps, worker_id, clean_jobs_app.backend)
+
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(
+        heartbeat_loop(deps, worker_id, shutdown, cancel_controller=controller),
+        name="heartbeat-idle-skip",
+    )
+    try:
+        # Wait until the startup reconciliation window settles and three
+        # consecutive completed beats emit only the liveness write (dropping
+        # the tail slot, which may still be an in-flight acquire).
+        await wait_for_condition(
+            lambda: (
+                len(recorder.beats) >= 4
+                and all(_is_liveness_only(beat) for beat in recorder.beats[-4:-1])
+            ),
+            description="three consecutive completed liveness-only idle beats",
+            timeout=lease + 4 * interval + 15.0,
+        )
+        settled = len(recorder.beats) - 1
+        await wait_for_condition(
+            lambda: len(recorder.beats) >= settled + 4,
+            description="three additional completed idle beats after settling",
+            timeout=6 * interval + 15.0,
+        )
+        idle_beats = recorder.beats[settled:-1]
+    finally:
+        shutdown.set()
+        await task
+
+    assert len(idle_beats) >= 3, "fixture broken: fewer than three completed idle beats landed"
+    assert all(_is_liveness_only(statements) for statements in idle_beats), (
+        "an idle worker re-armed its job statements after skipping them: "
+        f"{[s[:1] for s in idle_beats]}"
+    )
+
+
+async def test_a_held_row_keeps_its_lease_alive_past_the_idle_window(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A row in hand is still renewed after the settling window has closed.
+
+    The row is seeded with a lease well inside the renewal threshold and
+    marked in the local queue - the claim the producer hands to a consumer.
+    A tick that skipped the renewal for it (because the hold maps are the
+    only thing keeping the beat full) would let that lease expire, and the
+    reclaim sweep would hand live work to the fleet.
+    """
+    deps = clean_jobs_app.deps
+    assert isinstance(deps, WorkerDeps)
+    assert deps.settings.pg_dsn_direct is not None
+    schema = deps.settings.schema_name
+    interval = deps.settings.heartbeat_interval
+    lease = deps.settings.lock_lease
+    obs_conn = await asyncpg.connect(str(deps.settings.pg_dsn_direct))
+    try:
+        worker_id = await register_worker(deps.worker_pool, deps.settings)
+        job_id = await create_running_job(
+            obs_conn,
+            schema,
+            worker_id,
+            lock_expires_at=datetime.now(UTC) + timedelta(seconds=interval / 2),
+        )
+        claim_epoch = await obs_conn.fetchval(
+            f'SELECT claim_epoch FROM "{schema}".jobs WHERE id = $1',  # Why: schema is the fixture's throwaway identifier.
+            job_id,
+        )
+        assert claim_epoch is not None
+        # The producer's mark: the claim is parked in this worker's queue.
+        deps.active_jobs.mark_enqueued(job_id, int(claim_epoch))
+
+        shutdown = asyncio.Event()
+        task = asyncio.create_task(
+            heartbeat_loop(deps, worker_id, shutdown),
+            name="heartbeat-held-row",
+        )
+        try:
+            await asyncio.sleep(lease + 2 * interval + min(interval, 2.0) + 1.0)
+            row = await obs_conn.fetchrow(
+                f"SELECT now() AS pg_now, lock_expires_at, last_heartbeat_at "  # Why: schema is the fixture's throwaway identifier.
+                f'FROM "{schema}".jobs WHERE id = $1',
+                job_id,
+            )
+        finally:
+            shutdown.set()
+            await task
+
+        assert row is not None
+        assert row["lock_expires_at"] is not None
+        assert row["lock_expires_at"] > row["pg_now"], (
+            "the held row's lease lapsed: the idle skip dropped a renewal for "
+            "a claim this worker is holding"
+        )
+        assert row["pg_now"] - row["last_heartbeat_at"] <= timedelta(seconds=interval * 2 + 1.0)
+    finally:
+        await obs_conn.close()
+
+
+class _LostDispatchResponse:
+    """Backend proxy: the claim commits, the response dies with the connection.
+
+    This is the one producer-side event that orphans a running row with no
+    in-memory holder, reproduced exactly: the real ``dispatch_batch`` runs
+    (the claim lands in PG) and the caller then sees a transient connection
+    error, as if the reply were lost on the way back.
+    """
+
+    def __init__(self, backend: object) -> None:
+        self._backend = backend
+        self.rounds = 0
+
+    async def dispatch_batch(
+        self, *, worker_id: UUID, queues: object, limit: int, lock_lease: object
+    ) -> list[object]:
+        self.rounds += 1
+        claimed = await self._backend.dispatch_batch(  # type: ignore[attr-defined]  # Why: the proxy's only surface is the real backend's own method.
+            worker_id=worker_id,
+            queues=queues,
+            limit=limit,
+            lock_lease=lock_lease,
+        )
+        assert claimed, "fixture broken: the round claimed nothing to lose"
+        raise asyncpg.PostgresConnectionError("connection lost after the claim committed")
+
+
+async def _job_started_at_is_null(conn: asyncpg.Connection, schema: str, job_id: UUID) -> bool:
+    """Whether the reconcile's refund has un-stamped *job_id*."""
+    started_at = await conn.fetchval(
+        f'SELECT started_at FROM "{schema}".jobs WHERE id = $1',  # Why: schema is the fixture's throwaway identifier.
+        job_id,
+    )
+    return started_at is None
+
+
+async def _claimed_by(conn: asyncpg.Connection, schema: str, job_id: UUID, worker_id: UUID) -> bool:
+    """Whether *job_id* is running under *worker_id*'s lock."""
+    row = await conn.fetchrow(
+        f"SELECT status::text AS status, locked_by_worker "  # Why: schema is the fixture's throwaway identifier.
+        f'FROM "{schema}".jobs WHERE id = $1',
+        job_id,
+    )
+    return row is not None and row["status"] == "running" and row["locked_by_worker"] == worker_id
+
+
+async def _status_is(conn: asyncpg.Connection, schema: str, job_id: UUID, status: str) -> bool:
+    """Whether *job_id* currently carries *status*."""
+    current = await conn.fetchval(
+        f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # Why: schema is the fixture's throwaway identifier.
+        job_id,
+    )
+    return current == status
+
+
+async def test_a_lost_dispatch_response_is_reconciled_past_the_lease_horizon(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A claim whose response was lost is refunded and disowned as before.
+
+    The row is running and locked to this worker with nothing in memory
+    pointing at it - the shape only the claim-loss reconcile can recover. The
+    producer's failed round arms the tick's job statements, so the reconcile
+    keeps running until the row's ``started_at`` is a full lease old and the
+    refund lands; a window that closed early would leave the lease to lapse and
+    the sweep to reclaim the row at its charged attempt (a 'crashed, never ran'
+    record for work that never started).
+    """
+    deps = clean_jobs_app.deps
+    assert isinstance(deps, WorkerDeps)
+    assert deps.settings.pg_dsn_direct is not None
+    schema = deps.settings.schema_name
+    lease = deps.settings.lock_lease
+    obs_conn = await asyncpg.connect(str(deps.settings.pg_dsn_direct))
+    try:
+        worker_id = await register_worker(deps.worker_pool, deps.settings)
+        job_id = await create_pending_job(
+            obs_conn,
+            schema,
+            scheduled_at=datetime.now(UTC) - timedelta(seconds=5),
+        )
+        seeded_attempt = await obs_conn.fetchval(
+            f'SELECT attempt FROM "{schema}".jobs WHERE id = $1',  # Why: schema is the fixture's throwaway identifier.
+            job_id,
+        )
+
+        shutdown = asyncio.Event()
+        lost = _LostDispatchResponse(clean_jobs_app.backend)
+        heartbeat = asyncio.create_task(
+            heartbeat_loop(deps, worker_id, shutdown),
+            name="heartbeat-lost-claim",
+        )
+        producer: asyncio.Task[None] | None = None
+        try:
+            # The claim must be lost AFTER the loop's opening window has
+            # closed, so only the producer's own arming can keep the job
+            # statements running past the claim's aging instant.
+            await wait_for_condition(
+                lambda: not deps.job_dml_window.armed(),
+                description="the loop's opening claim-loss window to close",
+                timeout=lease + 15.0,
+                poll_interval=0.05,
+            )
+            producer = asyncio.create_task(
+                producer_loop(
+                    deps,
+                    asyncio.Queue(maxsize=deps.settings.max_concurrency),
+                    shutdown,
+                    deps.producer_stop_event,
+                    backend=lost,  # type: ignore[arg-type]  # Why: structural backend proxy; only dispatch_batch is reached.
+                    worker_id=worker_id,
+                ),
+                name="producer-lost-claim",
+            )
+            # The claim lands server-side before its response is lost: that
+            # running-and-locked row with nothing in memory pointing at it is
+            # the shape under test.
+            await wait_for_condition(
+                lambda: _claimed_by(obs_conn, schema, job_id, worker_id),
+                description="the lost-response claim to commit",
+                timeout=10.0,
+                poll_interval=0.05,
+            )
+            assert lost.rounds >= 1
+            assert deps.active_jobs.held_ids() == []
+            assert deps.disowned_jobs == set()
+            assert not await _job_started_at_is_null(obs_conn, schema, job_id), (
+                "a fresh claim must not be reconciled: the reconcile's aging "
+                "horizon is a full lease"
+            )
+            await wait_for_condition(
+                lambda: _job_started_at_is_null(obs_conn, schema, job_id),
+                description="the lost claim to be refunded by the reconcile",
+                timeout=lease + 15.0,
+                poll_interval=0.1,
+            )
+        finally:
+            shutdown.set()
+            if producer is not None:
+                producer.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await producer
+            await heartbeat
+
+        row = await obs_conn.fetchrow(
+            f"SELECT status::text AS status, attempt, started_at, locked_by_worker "  # Why: schema is the fixture's throwaway identifier.
+            f'FROM "{schema}".jobs WHERE id = $1',
+            job_id,
+        )
+        assert row is not None
+        assert row["started_at"] is None, "the refund must un-stamp started_at"
+        assert row["attempt"] == seeded_attempt, "the never-started attempt must be refunded"
+        assert row["status"] == "running", (
+            "the reconcile hands the row back by letting its lease lapse, not by terminalising it"
+        )
+        assert row["locked_by_worker"] == worker_id
+        assert job_id in deps.disowned_jobs, (
+            "the reconciled row must be disowned so the renewal stops and the "
+            "sweep owns the reclaim"
+        )
+    finally:
+        await obs_conn.close()
+
+
+async def test_a_cancel_fenced_row_is_abandoned_after_the_window_closed(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """An unheld cancelling row still walks the ladder on a settled worker.
+
+    The shape is a body that ran, whose outcome write a concurrent cancel
+    fenced, whose consumer then deregistered: the row is still running and
+    locked to this worker, carries ``cancel_phase = 2``, and no in-memory map
+    holds it. The consumer's release is the only signal the next beat gets, and
+    from there the poll must keep running (it owns the ladder) until the row is
+    abandoned - a tick that skipped the poll after the release would leave the
+    row running with nothing left to write it.
+
+    The row is seeded and the release is driven only after the loop's opening
+    window has closed, so the startup sweep cannot be what carries the ladder.
+    """
+    deps = clean_jobs_app.deps
+    assert isinstance(deps, WorkerDeps)
+    assert deps.settings.pg_dsn_direct is not None
+    schema = deps.settings.schema_name
+    interval = deps.settings.heartbeat_interval
+    lease = deps.settings.lock_lease
+    obs_conn = await asyncpg.connect(str(deps.settings.pg_dsn_direct))
+    try:
+        worker_id = await register_worker(deps.worker_pool, deps.settings)
+        controller = make_cancel_controller(deps, worker_id, clean_jobs_app.backend)
+        shutdown = asyncio.Event()
+        heartbeat = asyncio.create_task(
+            heartbeat_loop(deps, worker_id, shutdown, cancel_controller=controller),
+            name="heartbeat-cancel-fenced",
+        )
+        try:
+            await wait_for_condition(
+                lambda: deps.job_dml_window.armed() is False,
+                description="the loop's opening claim-loss window to close",
+                timeout=lease + interval + 15.0,
+                poll_interval=0.05,
+            )
+            job_id = await create_running_job(
+                obs_conn,
+                schema,
+                worker_id,
+                lock_expires_at=datetime.now(UTC) + timedelta(seconds=lease),
+                cancel_phase=2,
+                cancel_requested_at=datetime.now(UTC),
+            )
+            claim_epoch = await obs_conn.fetchval(
+                f'SELECT claim_epoch FROM "{schema}".jobs WHERE id = $1',  # Why: schema is the fixture's throwaway identifier.
+                job_id,
+            )
+            assert claim_epoch is not None
+            # The consumer's take and its exit: the hold exists and ends
+            # inside one beat gap, exactly as a fenced terminal write leaves it.
+            deps.active_jobs.mark_enqueued(job_id, int(claim_epoch))
+            token = deps.active_jobs.mark_claimed(job_id, int(claim_epoch))
+            deps.active_jobs.resolve_claim(job_id, token)
+            assert deps.active_jobs.held_ids() == []
+
+            await wait_for_condition(
+                lambda: _status_is(obs_conn, schema, job_id, "abandoned"),
+                description="the unheld ladder to abandon the fenced row",
+                timeout=lease + 15.0,
+                poll_interval=0.1,
+            )
+        finally:
+            shutdown.set()
+            await heartbeat
+    finally:
+        await obs_conn.close()

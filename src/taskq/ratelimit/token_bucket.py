@@ -49,7 +49,7 @@ dispatch logic visible end-to-end without indirection.
 import asyncio
 import math
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, cast
 
 import structlog
@@ -355,6 +355,12 @@ class TokenBucket:
     actively-used bucket). The registry's materialisation arm is the
     single call site that knows both facts and passes the flag
     accordingly; every other constructor call keeps the static default.
+
+    ``pg_last_write_at`` is the server-side ``last_used_at`` returned by the
+    latest fused PG acquire (None before one). Eviction hands it to the drain,
+    which keeps state whose row stamp has since advanced, including peer writes.
+    Capturing RETURNING costs no round trip; a stale/missing stamp only retains
+    a marked row for the fleet sweep. Unmarked fallback rows stay out of it.
     """
 
     __slots__ = (
@@ -370,6 +376,9 @@ class TokenBucket:
         "_refill",
         "_script_lock",
         "_ttl",
+        # Public: read by the registry's eviction when it records a pending
+        # row reclaim (see the class docstring).
+        "pg_last_write_at",
     )
 
     def __init__(
@@ -404,6 +413,10 @@ class TokenBucket:
         self._redis_refund_script: AsyncScript | None = None
         self._redis_refund_script_client: redis_async.Redis | None = None
         self._script_lock: asyncio.Lock = asyncio.Lock()
+        # The row stamp this bucket's last PG write returned; see the class
+        # docstring. None until a write lands (and forever for the memory and
+        # healthy-redis backends, which never write the row).
+        self.pg_last_write_at: datetime | None = None
 
     @property
     def name(self) -> str:
@@ -1259,7 +1272,13 @@ class TokenBucket:
             f"updated_at = clock_timestamp(), last_used_at = clock_timestamp(), "
             f"keyed = EXCLUDED.keyed "
             f"RETURNING (state->>'tokens')::float8 AS tokens_after, "
-            f"({_post_refill('OLD')}) >= $5::float8 AS granted"
+            f"({_post_refill('OLD')}) >= $5::float8 AS granted, "
+            # The row stamp this write produced, in the database's clock:
+            # the reclaim drain's freshness proof for this bucket (see the
+            # class's ``pg_last_write_at``). RETURNING OLD-incompatible
+            # arms are irrelevant here, ``last_used_at`` is the written
+            # row's own value on both the insert and the conflict arm.
+            f"last_used_at"
         )
 
         async def _fused_acquire(
@@ -1341,6 +1360,10 @@ class TokenBucket:
 
         granted = bool(row["granted"])
         tokens_after = float(row["tokens_after"])
+        # The stamp of the row this acquire just wrote: the eviction hands it
+        # to the reclaim drain so the drain can tell this row from a row a
+        # peer worker wrote after the eviction (see ``pg_last_write_at``).
+        self.pg_last_write_at = row["last_used_at"]
         # remaining is the final token count either way: post-spend on
         # allowance, post-refill on denial, exactly the pre-fused
         # arithmetic's two arms. retry_after: the deficit against the

@@ -2820,8 +2820,16 @@ _sweep_success_cache: dict[str, float] = {}
 #: ledger, which cannot step backwards.
 _sweep_success_monotonic_cache: dict[str, float] = {}
 
+#: The cadence-gated sweeps' own repeat interval (seconds, by sweep name):
+#: the arms whose setting names how OFTEN they run rather than a row age.
+#: ``maintenance_health``'s stall bound is three cadences, so an hourly arm
+#: is not reported stalled ninety seconds after its last pass — a permanent
+#: false degradation would hide a real stall. An arm absent here is bound by
+#: the leader's ``sweep_interval``.
+_sweep_cadence_cache: dict[str, float] = {}
 
-def record_sweep_success(sweep_name: str) -> None:
+
+def record_sweep_success(sweep_name: str, *, cadence_s: float | None = None) -> None:
     """Stamp a sweep call's success in both clock domains.
 
     Feeds the staleness gauge below (the wall ledger, an absolute Unix
@@ -2838,16 +2846,22 @@ def record_sweep_success(sweep_name: str) -> None:
     as different populations, which the sweep_timeouts counter
     reconciles.
 
+    *cadence_s* registers the sweep's own repeat interval when its setting
+    names one (a cadence-gated arm); ``None`` leaves the leader's
+    ``sweep_interval`` as the stall bound's cadence.
+
     Rebind, never write in place: the caches are iterated on the OTel
     reader thread while this runs on the event-loop thread (see the
     section comment above).
     """
-    global _sweep_success_cache, _sweep_success_monotonic_cache
+    global _sweep_success_cache, _sweep_success_monotonic_cache, _sweep_cadence_cache
     _sweep_success_cache = {**_sweep_success_cache, sweep_name: time.time()}
     _sweep_success_monotonic_cache = {
         **_sweep_success_monotonic_cache,
         sweep_name: time.monotonic(),
     }
+    if cadence_s is not None:
+        _sweep_cadence_cache = {**_sweep_cadence_cache, sweep_name: cadence_s}
 
 
 def _observe_sweep_success(options: CallbackOptions) -> Iterable[Observation]:
@@ -2953,7 +2967,7 @@ get_meter().create_observable_gauge(
 
 
 def clear_sweep_health_caches() -> None:
-    """Drop this process's sweep-success and batch-size stamps.
+    """Drop this process's sweep-success, cadence, and batch-size stamps.
 
     Called on leadership demotion (the same authority-release point that
     clears the queue-depth sampler caches): the stamps are this process's
@@ -2965,13 +2979,14 @@ def clear_sweep_health_caches() -> None:
     empty informational state ("no sweep has completed yet") rather than
     zeroed: an empty gauge yields no data point, so the series goes stale
     and the new leader's is the one answering. If the election re-wins
-    during the same demotion suspension, the sweep loops repopulate both
+    during the same demotion suspension, the sweep loops repopulate the
     caches on their next tick.
     """
     global _sweep_success_cache, _sweep_batch_size_cache
-    global _sweep_success_monotonic_cache
+    global _sweep_success_monotonic_cache, _sweep_cadence_cache
     _sweep_success_cache = {}
     _sweep_success_monotonic_cache = {}
+    _sweep_cadence_cache = {}
     _sweep_batch_size_cache = {}
 
 

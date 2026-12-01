@@ -2332,10 +2332,14 @@ WITH retried AS (
         -- wf_emit_backpressure: a cancelled or fenced exact park must
         -- restore an ORDINARY live row, or the claim/derived predicates
         -- see a park no promotion owns and the row is permanently
-        -- unclaimable), and any terminal-fence stamp.
+        -- unclaimable), any terminal-fence stamp, and the cooperative
+        -- cancel marks (a peer-cancelled or loop-exhausted workflow row
+        -- would otherwise look cancelled forever: the engine's terminal
+        -- conversion and the cancelled-claim recovery both read them).
         metadata = metadata - 'wf_emit_reservation'
             - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
             - 'wf_not_draining'
+            - 'cancel_phase' - 'peer_cancel'
     WHERE id = $1
       -- An operator re-run is "run this again", so every state a job can
       -- come to rest in is a valid source, including 'succeeded' (the

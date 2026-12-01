@@ -589,6 +589,29 @@ async def test_the_operator_cancel_door_bounds_its_pool_acquire() -> None:
     )
 
 
+async def test_the_operator_cancel_door_passes_the_dispatcher_pools_topology(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shared-DSN pooler needs the pooled SQL render on this door too."""
+    settings = _unit_settings()
+    settings.pg_is_pooled = True
+    deps = _worker_deps(settings, cast(Any, object()))
+    observed: list[object] = []
+
+    async def _applied(*args: object, **kwargs: object) -> str:
+        observed.append(kwargs.get("prefer_sql"))
+        return "applied"
+
+    monkeypatch.setattr(wf_exec, "terminalize_operator_cancelled_claim", _applied)
+
+    verdict = await terminalize_workflow_operator_cancel(
+        deps, new_uuid(), job_id=JobId(new_uuid()), attempt=1, claim_epoch=0
+    )
+
+    assert verdict is WorkflowCancelVerdict.APPLIED
+    assert observed == [True]
+
+
 # ── a set cancel event with no origin refuses loudly ───────────────────────
 
 

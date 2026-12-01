@@ -4,8 +4,7 @@ This module implements ``ActiveJobRegistry``, the loop-scoped in-process map
 of running jobs, the ``_ActiveJob`` dataclass, and the ``CancelController``
 class that drives the five-phase cancel-poll loop.
 
-``CancelController`` exposes two methods that ``heartbeat_loop`` calls on every
-tick:
+``CancelController`` exposes two methods driven by ``heartbeat_loop``:
 
 - ``run_in_tx(conn)``, runs inside the heartbeat transaction.  Phases 1, 2,
   and the phase-3 eligibility check happen here.  Phase-3 jobs are queued into
@@ -129,7 +128,13 @@ class CancelController(Protocol):
     """
 
     async def run_in_tx(self, conn: asyncpg.Connection) -> None:
-        """Execute cancel-poll phases 1-3 inside the heartbeat transaction."""
+        """Execute cancel-poll phases 1-3 inside the heartbeat transaction.
+
+        An implementation that still owns cancellations the poll is the only
+        writer for keeps ``WorkerDeps.job_dml_window`` armed, so a tick whose
+        in-memory holds are all gone still runs the poll (see
+        :class:`JobDmlWindow`).
+        """
         ...
 
     async def run_post_tx(self) -> None:
@@ -153,7 +158,7 @@ class _CancelController:
     instance state rather than closure variables, making them inspectable in
     tests and debuggers.
 
-    Usage by ``heartbeat_loop`` on every tick::
+    Usage by ``heartbeat_loop`` on each tick that owes job statements::
 
         async with conn.transaction():
             await controller.run_in_tx(conn)
@@ -628,6 +633,15 @@ class _CancelController:
                         worker_id=worker_id,
                     )
                     _record_phase_transition(CancelPhase.NONE, CancelPhase.FORCED)
+
+        # While this controller still owns cancellations the poll is the only
+        # writer for - an unheld row walking the ladder, an abandon queued
+        # for the post-commit drain - the heartbeat must keep running the
+        # poll: a tick that skips it would never observe the row again, and
+        # the ladder would stall with the row left running (see
+        # JobDmlWindow).
+        if self._unheld_observed_at or self._pending_abandons:
+            self._deps.job_dml_window.note()
 
     async def _terminal_verdict(
         self,
@@ -1224,6 +1238,9 @@ class ActiveJobRegistry:
       - ``all() -> list[_ActiveJob]`` (sync snapshot copy).
       - ``count() -> int`` (sync): registered entries only.
       - ``intent_count() -> int`` (sync): standing claim intents only.
+      - ``holds_released() -> int`` (sync): monotonic count of registrations
+        and claim intents that have ended, so a beat can see a hold that came
+        and went between two beats.
     """
 
     def __init__(self) -> None:
@@ -1261,6 +1278,7 @@ class ActiveJobRegistry:
         # the intent map carries one: a parked row's claim identity is what
         # the exclusions name.
         self._queued: dict[JobId, int] = {}
+        self._released = 0
 
     def mark_enqueued(self, job_id: JobId, claim_epoch: int) -> None:
         """Record a claim the producer handed to the local queue.
@@ -1321,6 +1339,7 @@ class ActiveJobRegistry:
         """
         if self._claim_intents.get(job_id) is token:
             del self._claim_intents[job_id]
+            self._released += 1
 
     def held_ids(self) -> list[JobId]:
         """Snapshot of every held row's bare id: the projection of ``held_claims()``.
@@ -1428,6 +1447,7 @@ class ActiveJobRegistry:
             if self._by_id.get(job_id) is not entry:
                 return
             del self._by_id[job_id]
+            self._released += 1
 
     def get(self, job_id: JobId) -> _ActiveJob | None:
         """Return the registry entry for ``job_id``, or ``None`` if absent.
@@ -1455,6 +1475,19 @@ class ActiveJobRegistry:
     def count(self) -> int:
         """Return the number of currently registered in-flight jobs."""
         return len(self._by_id)
+
+    def holds_released(self) -> int:
+        """How many registrations and claim intents this registry has ended.
+
+        Monotonic, so a reader that compares its previous value with the
+        current one learns that a hold ended even when it ended and left no
+        trace in ``count()``/``intent_count()``/``queued_ids()``: a job
+        claimed and released entirely between two heartbeat beats is
+        invisible to every map the beat reads, and a terminal write fenced
+        by a concurrent cancel can leave its row running in Postgres for
+        the cancel ladder with nothing in memory pointing at it.
+        """
+        return self._released
 
     def intent_count(self) -> int:
         """Return the number of takes not yet absorbed by a registration.

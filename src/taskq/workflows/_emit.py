@@ -502,8 +502,11 @@ async def ensure_emit_capacity(
     authoritative stored bound. A record that already exists with a
     different bound fails closed — the bound is immutable, so a mismatch is
     corruption, never an update. The §2.1 whole-object-set preflight runs
-    first (cached per schema): a schema lacking any part of the folded
-    ``42_01`` object set refuses before any write."""
+    first (cached per connection scope and schema): a schema lacking any part
+    of the folded ``42_01`` object set refuses before any write. This is the
+    one preflight the park seat's adoption and the marker sweep's repair need,
+    so the emit step that follows them in the same transaction does not repeat
+    it (see :func:`emit_capacity_event`'s ``_preflight_checked``)."""
     if type(bound) is not int or bound < 1:
         raise ValueError(f"the emit bound must be a positive int; got {bound!r}")
     from taskq.workflows._capability import verify_emit_capacity_objects
@@ -537,6 +540,7 @@ async def emit_capacity_event(
     probe: bool,
     missing_ok: bool = False,
     census_family: str = "lane",
+    _preflight_checked: bool = False,
 ) -> bool:
     """The §4.1 terminal event rule, run in the caller's transaction
     under the canonical root -> intent -> winning-nodes order.
@@ -554,10 +558,15 @@ async def emit_capacity_event(
     Returns the one-bit ``intent_created`` result: True only when this event
     crossed the threshold (a waiter newly fits, no intent was pending) and
     created the durable generation bump with its accelerator notification.
-    """
-    from taskq.workflows._capability import verify_emit_capacity_objects
 
-    await verify_emit_capacity_objects(conn, wsql.schema)
+    ``_preflight_checked`` is the caller's assertion that it ran the
+    whole-object-set preflight in THIS transaction (the marker sweep's adoption,
+    immediately before this call), so a repair preflights once instead of twice.
+    """
+    if not _preflight_checked:
+        from taskq.workflows._capability import verify_emit_capacity_objects
+
+        await verify_emit_capacity_objects(conn, wsql.schema)
     if probe:
         if census_family == "maintenance":
             bump_emit_census("maintenance_probes")
@@ -595,15 +604,13 @@ async def adopt_and_lock_emit_intent(
     bound: int,
 ) -> tuple[int, int, int]:
     """The park seat's ADOPT/LOCK phase (A9.2): the §2.1 whole-object-set
-    preflight, the bound record's one-time adoption, then the intent row's
-    own ``FOR UPDATE`` — the park UPDATE's preceding serialization point.
-    Returns the locked row's validated ``(bound, wake, handled)`` facts for
-    the caller's observe/decide phase. One intent authority: the adoption
-    and the lock are this module's existing primitive split across two
-    calls, never a second stamp or a second generation owner."""
-    from taskq.workflows._capability import verify_emit_capacity_objects
-
-    await verify_emit_capacity_objects(conn, wsql.schema)
+    preflight and the bound record's one-time adoption (:func:`ensure_emit_capacity`
+    runs that preflight), then the intent row's own ``FOR UPDATE`` — the park
+    UPDATE's preceding serialization point. Returns the locked row's validated
+    ``(bound, wake, handled)`` facts for the caller's observe/decide phase. One
+    intent authority: the adoption and the lock are this module's existing
+    primitive split across two calls, never a second stamp or a second
+    generation owner."""
     await ensure_emit_capacity(conn, wsql, flow_id=flow_id, bound=bound)
     intent = await conn.fetchrow(wsql.emit_intent_lock, flow_id)
     if intent is None:
@@ -1474,9 +1481,15 @@ async def sweep_emit_markers(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
                 await ensure_emit_capacity(conn, wsql, flow_id=flow, bound=int(raw_bound))
                 # The threshold rule, exactly as the terminal/park events
                 # run it: derive once; a non-fitting waiter never re-arms
-                # the intent the drain handled.
+                # the intent the drain handled. The adoption above already
+                # ran the bounded-emit capability preflight in this transaction.
                 if await emit_capacity_event(
-                    conn, wsql, flow_id=flow, probe=True, census_family="maintenance"
+                    conn,
+                    wsql,
+                    flow_id=flow,
+                    probe=True,
+                    census_family="maintenance",
+                    _preflight_checked=True,
                 ):
                     repaired += 1
         except Exception as exc:

@@ -382,6 +382,18 @@ renewal point, not the closest approach. Jobs carrying the enqueue-time
 sweep's heartbeat arm reads their `last_heartbeat_at` freshness, not the
 lease.
 
+A worker with no registered job, claim intent, locally queued or disowned
+row, and no dispatch in flight skips the lease renewals and the cancel poll
+entirely once its reconciliation window settles: its beats are the `workers`
+liveness update alone. A
+never-started, cancel-free running row still locked to such a worker is an
+orphan nobody in that process points at, so its lease is meant to lapse: the
+heartbeat's claim-loss reconcile refunds and disowns it once it is a full `lock_lease`
+old, and Sweep 1 reclaims it. If `TaskQRunningLeaseExpired` fires with no
+`terminal-write-failed`/`claim-loss-reconciled` line beside it, the row is
+not an idle worker's orphan - look for a holder that stopped beating
+([runbooks.md](runbooks.md)).
+
 ---
 
 ## 3. Concurrency: process, actor, queue, fleet
@@ -541,7 +553,7 @@ A worker holds **up to four pools plus dedicated connections**:
 |---|---|---|---|
 | `dispatcher_pool` | 4 | **direct** | dispatch claims, sweeps, leader loops |
 | `heartbeat_pool` | 4 | **direct** | heartbeat transaction every 10 s |
-| `worker_pool` | `int(max_concurrency * 1.5)` | **pooled** (may traverse PgBouncer) | terminal writes, sub-enqueues, PG-backed rate limits |
+| `worker_pool` | `int(max_concurrency * 1.5)` | **pooled** (may traverse PgBouncer) | terminal writes, sub-enqueues, PG-backed rate limits, workflow step execution |
 | slot pool (conditional) | `max_concurrency + 1` | **direct** | per-slot transaction pool: only when a LOOP-scope `asyncpg.Connection` is registered **and** `max_concurrency > 1`; carries every per-job transaction (the actor's own writes via its injected slot connection, the terminal write, transactional sub-enqueues), one connection per consumer slot + one for the readiness probe, fully warmed at boot |
 | `notify_conn` | 1 | **direct** | LISTEN (session-scoped; cannot pool) |
 | `leader_conn` | 1 | **direct** | advisory-lock election (every worker) |

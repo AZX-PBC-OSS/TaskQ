@@ -27,6 +27,7 @@ from taskq.testing.assertions import wait_for_condition
 from taskq.testing.jobs import make_job_row
 from taskq.worker import run as run_mod
 from taskq.worker.cancel import ActiveJobRegistry
+from taskq.worker.deps import JobDmlWindow
 from taskq.worker.run import (
     _CLAIM_COOLDOWN_SECONDS,
     _POLL_JITTER_FRACTION,
@@ -88,6 +89,7 @@ def _deps(*, maxsize: int, notify_enabled: bool) -> SimpleNamespace:
         settings=settings,
         liveness=SimpleNamespace(tick=lambda *a, **k: None, forget=lambda *a, **k: None),
         disowned_jobs=set(),
+        job_dml_window=JobDmlWindow(),
         # The producer's availability subtracts active jobs; the
         # cooldown tests hold zero active throughout. mark_enqueued/
         # queued_ids: the claim-coverage fence the producer marks at

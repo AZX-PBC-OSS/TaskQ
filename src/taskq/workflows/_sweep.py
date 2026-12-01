@@ -33,7 +33,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 from time import monotonic
-from typing import Final, cast
+from typing import Any, Final, cast
 
 import asyncpg
 import structlog
@@ -147,6 +147,13 @@ class SweepResult:
     #: stamped ``orphan_parent``).
     flow_fenced: int = 0
     fired: tuple[FiredJoin, ...] = ()
+    #: The roots this pass's maintenance leg terminalized. It is returned so the
+    #: leader's drain sees a root-only pass as work: a quiescence burst that
+    #: only needs root terminalization otherwise reports zero rows, and the
+    #: ``drain=True`` arm never runs the next batch — the roots wait for the
+    #: next sweep interval. Defaulted so existing constructions keep their
+    #: meaning.
+    roots_updated: int = 0
 
 
 async def sweep_join_rederive(
@@ -210,6 +217,7 @@ async def sweep_join_rederive(
         assert summary is not None  # the statement always returns its summary row
         flow_fenced = int(summary["flow_fenced"] or 0)
         firable = summary["firable"]
+        roots_updated = 0
         fired: tuple[FiredJoin, ...] = ()
         if firable:
             # The fire statement re-derives the firable set under the row
@@ -315,6 +323,7 @@ async def sweep_join_rederive(
         maintain = await conn.fetchrow(wsql.workflow_root_maintain, batch_size)
         if maintain is not None and "flow_fenced" in maintain:
             flow_fenced += int(maintain["flow_fenced"] or 0)
+            roots_updated = int(maintain["roots_updated"] or 0)
         # THE §5.4 REFUSAL'S LOG FACE (the fence itself rode the maintain
         # statement's own not_draining CTE — same transaction, the proof
         # conditions named there): the operator's alert reads the metric
@@ -344,6 +353,7 @@ async def sweep_join_rederive(
         reconciled=summary["reconciled"],
         firable=firable,
         fired=fired,
+        roots_updated=roots_updated,
     )
 
 
@@ -731,6 +741,7 @@ async def reclaim_cancelled_claims(
                 attempt=claim["attempt"],
                 claim_epoch=claim["claim_epoch"],
                 acquire_timeout=bound,
+                prefer_sql=wsql.prefer_sql,
             )
         except ConcurrentLedgerFenceError:
             # A peer fence landed inside this door's read-to-terminal window:
@@ -1248,10 +1259,15 @@ async def sweep_loop_budget(
 
     Returns the number of loops exhausted."""
     from taskq._ids import new_uuid
+    from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE
     from taskq.workflows.api._loop import (
         ESCALATION_STEP_KEY,
         escalation_bindings,
         registered_loop_policy,
+    )
+    from taskq.workflows.api._runner_exit import (
+        _notify_cancel_targets,  # pyright: ignore[reportPrivateUsage]  # Why: one transport owner and one decoder for every cancel seat — they stay in the module their transport pins cover.
+        _notify_targets_from,  # pyright: ignore[reportPrivateUsage]  # Why: same seat, same owner.
     )
     from taskq.workflows.api._sql_loop import (
         ITERATION_STATE_BUDGET_EXHAUSTED,
@@ -1265,10 +1281,20 @@ async def sweep_loop_budget(
         render_loop_sql,
     )
 
+    notify_targets_by_pair: dict[tuple[object, object], dict[str, Any]] = {}
     async with pool.acquire() as conn, conn.transaction():
         loops = await conn.fetch(render_loop_sql(LOOP_BUDGET_SWEEP_SQL, wsql.schema), batch_size)
         if not loops:
             return 0
+        # THE ROOT-FIRST SNAPSHOT: take each candidate run's root lock in
+        # ascending id order before the exhaust statement, so a child a
+        # concurrent fork committed while this transaction waited is visible to
+        # the statement's own snapshot. The order is the canonical one every
+        # other root-locking transaction uses.
+        await conn.fetch(
+            wsql.emit_root_locks,
+            sorted({loop_row["flow_id"] for loop_row in loops if loop_row["flow_id"] is not None}),
+        )
         # The batch's exhaust rows, in the driving query's order (the
         # DISTINCT ON's ordinal keys the flow's first-writer-wins off
         # this order). which wall (the named state's truth): the
@@ -1330,6 +1356,24 @@ async def sweep_loop_budget(
         )
         won_ids = {row["id"] for row in winners}
         exhausted = len(won_ids)
+        # THE SETTLED SIBLINGS' CLAIMS: the statement fenced the ones its
+        # snapshot could see; this statement covers a claim that committed
+        # while it waited on a sibling's row lock (one fence per snapshot, the
+        # association's own law).
+        cancelled_siblings: set[object] = set()
+        for winner in winners:
+            cancelled_siblings.update(winner["cancelled_sibling_ids"] or ())
+            for target in _notify_targets_from(winner["notify_targets"]):
+                # Several expired loops can belong to one flow. Each winner
+                # reports that flow's settlement set, so deduplicate before
+                # the one fence and one post-commit wake-up per sibling.
+                notify_targets_by_pair[(target["id"], target["locked_by_worker"])] = target
+        if cancelled_siblings:
+            await conn.execute(
+                wsql.fence_cancelled_claims,
+                sorted(cancelled_siblings, key=str),
+                CANCEL_ORIGIN_PEER_FAILURE,
+            )
         outbox_rows: list[tuple[object, ...]] = []
         for loop_row in loops:
             if loop_row["id"] not in won_ids:
@@ -1390,4 +1434,13 @@ async def sweep_loop_budget(
                 await emit_capacity_event(
                     conn, wsql, flow_id=terminal_flow, probe=True, missing_ok=True
                 )
+    if notify_targets_by_pair:
+        # STRICTLY POST-COMMIT: the siblings this exhaustion marked
+        # cooperatively are still running; the knock tells their workers the
+        # mark landed (the heartbeat cancel poll is the durable backstop).
+        await _notify_cancel_targets(
+            schema=wsql.schema,
+            pool=pool,
+            targets=list(notify_targets_by_pair.values()),
+        )
     return exhausted

@@ -22,11 +22,12 @@ no sampler-timeout surface either):
 
 Architecture: the claim path calls :func:`record_claim_latency` (one
 append per claim round, bounded on both axes); the Prometheus/OTel
-observable-gauge callbacks call :func:`claim_health_snapshot` at SCRAPE
-time (a pull, not a sampler loop - always fresh, nothing to go stale,
-nothing to gate on leadership). The cardinality doctrine holds: the
-queue label is the only label, bounded at record time; nothing
-job-shaped reaches a label.
+observable-gauge callbacks scrape at SCRAPE time (a pull, not a sampler
+loop - nothing to gate on leadership). The five gauge callbacks share
+one snapshot per scrape cycle through a short-TTL cache; direct callers
+of :func:`claim_health_snapshot` always compute freshly. The
+cardinality doctrine holds: the queue label is the only label, bounded
+at record time; nothing job-shaped reaches a label.
 
 All windows are bounded and the empty-not-zero discipline holds: a
 worker that has claimed nothing yields no observations, and a
@@ -117,6 +118,9 @@ class ClaimQueueHealth:
 # math runs on the COPY taken under it. Zero is a number, not an error — a
 # raced read never trades a number for a raise.
 _store_lock = threading.Lock()
+# Serialize copy/freeze pairs while sorting outside the store lock. New-bucket
+# recordings try this lock non-blockingly and defer a busy roll to the next read.
+_baseline_roll_lock = threading.Lock()
 
 # (monotonic_ts, queue, seconds), oldest first; trimmed by time and count.
 _window: deque[tuple[float, str, float]] = deque()
@@ -130,13 +134,16 @@ _clock: Callable[[], float] = time.monotonic
 
 
 def reset_claim_health_state() -> None:
-    """Drop every recorded latency (test isolation)."""
-    global _clock
-    with _store_lock:
-        _window.clear()
-        _current_bucket.clear()
-        _baseline.clear()
-    _clock = time.monotonic
+    """Drop every recorded latency (and any cached scrape — test
+    isolation must never leak a prior test's scrape into the next)."""
+    global _clock, _scrape_cache
+    with _scrape_lock:
+        _scrape_cache = None
+        with _baseline_roll_lock, _store_lock:
+            _window.clear()
+            _current_bucket.clear()
+            _baseline.clear()
+        _clock = time.monotonic
 
 
 def record_claim_latency(queue: str, seconds: float, *, now: float | None = None) -> None:
@@ -152,8 +159,7 @@ def record_claim_latency(queue: str, seconds: float, *, now: float | None = None
         return
     ts = now if now is not None else _clock()
     q = bounded_queue_label(queue)
-    # The store lock (the record path's O(1) critical section — the
-    # collection thread's snapshot holds it only for its own copy).
+    # The store lock covers only mutation; bucket sorting never holds it.
     with _store_lock:
         _window.append((ts, q, seconds))
         # The count cap trims oldest-first; the time trim happens at read.
@@ -161,51 +167,81 @@ def record_claim_latency(queue: str, seconds: float, *, now: float | None = None
             _window.popleft()
         # Baseline bucket fill: minute buckets keyed on the recording clock.
         bucket = int(ts // 60.0)
-        lat = _current_bucket.get((bucket, q))
+        key = (bucket, q)
+        lat = _current_bucket.get(key)
+        roll_baseline = lat is None
         if lat is None:
-            _roll_baseline_buckets(bucket)
-            lat = _current_bucket.setdefault((bucket, q), [])
+            lat = _current_bucket.setdefault(key, [])
         lat.append(seconds)
+
+    # Never let a scrape's bucket sort stall a new-bucket recording. A deferred
+    # roll is caught up by the next snapshot before it reads the baseline.
+    if roll_baseline and _baseline_roll_lock.acquire(blocking=False):
+        try:
+            _roll_baseline_buckets(bucket)
+        finally:
+            _baseline_roll_lock.release()
 
 
 def _roll_baseline_buckets(up_to_bucket: int) -> None:
-    """Freeze every completed minute bucket's p99 into the baseline.
+    """Freeze completed buckets; the caller holds ``_baseline_roll_lock``."""
+    while True:
+        with _store_lock:
+            completed = [
+                (bucket, q, list(lat))
+                for (bucket, q), lat in _current_bucket.items()
+                if bucket < up_to_bucket
+            ]
+            if not completed:
+                _prune_baseline(up_to_bucket)
+                return
 
-    Called whenever a record lands in a NEW bucket: every bucket strictly
-    before it is complete. Buckets older than 24h drop (rolling), and a
-    bucket the worker recorded NOTHING in never existed - gaps read as
-    absent, not zero.
-    """
-    for (bucket, _q), lat in list(_current_bucket.items()):
-        if bucket < up_to_bucket:
-            _freeze_bucket(_q, bucket, lat)
-            _current_bucket.pop((bucket, _q), None)
-    # Rolling 24h: drop buckets that fell out of the day.
+        frozen = [(bucket, q, _percentile(lat, 99.0)) for bucket, q, lat in completed]
+        with _store_lock:
+            # A late record to an old bucket invalidates its copied percentile;
+            # retry that copy rather than freezing a partial bucket.
+            if any(len(_current_bucket[(bucket, q)]) != len(lat) for bucket, q, lat in completed):
+                continue
+            for bucket, q, p99 in frozen:
+                _freeze_bucket(q, bucket, p99)
+                _current_bucket.pop((bucket, q))
+            _prune_baseline(up_to_bucket)
+            return
+
+
+def _prune_baseline(up_to_bucket: int) -> None:
+    """Rolling 24h: drop buckets that fell out of the day. A minute the
+    worker recorded NOTHING in never existed - the baseline is sparse, so
+    gaps read as absent, not zero."""
     cutoff = up_to_bucket - CLAIM_BASELINE_MINUTES
     for buckets in _baseline.values():
         while buckets and buckets[0][0] < cutoff:
             buckets.popleft()
 
 
-def _freeze_bucket(q: str, bucket: int, lat: list[float]) -> None:
+def _freeze_bucket(q: str, bucket: int, p99: float) -> None:
     buckets = _baseline.setdefault(q, deque())
-    buckets.append((bucket, _percentile(lat, 99.0)))
+    buckets.append((bucket, p99))
     while len(buckets) > CLAIM_BASELINE_MINUTES:
         buckets.popleft()
 
 
-def _percentile(values: Iterable[float], pct: float) -> float:
-    """Nearest-rank percentile: the value at rank ceil(N * pct/100).
+def _nearest_rank(sorted_values: list[float], pct: float) -> float:
+    """Nearest-rank percentile over an ALREADY-SORTED list: the value at
+    rank ceil(N * pct/100).
 
     (The dispatch benchmark's ``int(N * pct/100)`` truncation answers
     data[idx] one past the rank for these 100-value windows; the
     ceil-minus-one form is the textbook nearest-rank.)
     """
-    data = sorted(values)
-    if not data:
+    if not sorted_values:
         return 0.0
-    idx = max(0, math.ceil(len(data) * pct / 100.0) - 1)
-    return data[min(idx, len(data) - 1)]
+    idx = max(0, math.ceil(len(sorted_values) * pct / 100.0) - 1)
+    return sorted_values[min(idx, len(sorted_values) - 1)]
+
+
+def _percentile(values: Iterable[float], pct: float) -> float:
+    return _nearest_rank(sorted(values), pct)
 
 
 # ── the snapshot ───────────────────────────────────────────────────────
@@ -218,69 +254,104 @@ def claim_health_snapshot(*, now: float | None = None) -> dict[str, ClaimQueueHe
     a queue with no window entries (empty, not zero — a
     scrape of an idle worker produces no data points, never zeros).
 
-    The atomic read: the window walk, the baseline
-    roll, and the baseline read all hold ``_store_lock`` — the OTel
-    collection thread's scrape cannot interleave with the event
-    loop's records inside a deque/dict iteration (the measured
-    287-RuntimeErrors-in-3s race). The math on the copied latencies runs
-    outside the
-    lock.
+    The atomic read: every store touch — the window walk, the baseline
+    roll's copy and its commit, and the baseline read — holds
+    ``_store_lock``, so the OTel collection thread's scrape cannot
+    interleave with the event loop's records inside a deque/dict
+    iteration (the measured 287-RuntimeErrors-in-3s race). The O(N log N)
+    sorting runs OUTSIDE the lock on the copied latencies — a scrape
+    never stalls the record path — and each queue's window is sorted
+    exactly once per snapshot; all three percentiles rank into that one
+    ordering.
     """
     ts = now if now is not None else _clock()
     cutoff = ts - CLAIM_WINDOW_SECONDS
     by_queue: dict[str, list[float]] = {}
     oldest: dict[str, float] = {}
     newest: dict[str, float] = {}
-    with _store_lock:
-        for entry_ts, q, seconds in _window:
-            if entry_ts < cutoff:
-                continue
-            by_queue.setdefault(q, []).append(seconds)
-            if q not in oldest or entry_ts < oldest[q]:
-                oldest[q] = entry_ts
-            if q not in newest or entry_ts > newest[q]:
-                newest[q] = entry_ts
+    # Keep each snapshot's roll and read ordered against other snapshots. The
+    # roll copies under _store_lock but sorts outside it; recording never waits
+    # for this lock, deferring its own roll when a snapshot is busy.
+    with _baseline_roll_lock:
+        while True:
+            up_to_bucket = int(ts // 60.0)
+            _roll_baseline_buckets(up_to_bucket)
+            with _store_lock:
+                # A preempted recording can add an old bucket after the roll.
+                # Retry before reading so its window and baseline stay coherent.
+                if any(bucket < up_to_bucket for bucket, _q in _current_bucket):
+                    continue
+                for entry_ts, q, seconds in _window:
+                    if entry_ts < cutoff:
+                        continue
+                    by_queue.setdefault(q, []).append(seconds)
+                    if q not in oldest or entry_ts < oldest[q]:
+                        oldest[q] = entry_ts
+                    if q not in newest or entry_ts > newest[q]:
+                        newest[q] = entry_ts
 
-        # Freeze any baseline buckets the read's clock has completed (a
-        # quiet worker's last bucket rolls on the read, not the next
-        # write) — the roll mutates the baseline stores, so it holds the
-        # same lock the walkers hold.
-        _roll_baseline_buckets(int(ts // 60.0))
-
-        ratio_inputs: dict[str, float | None] = {}
-        for q, lat in by_queue.items():
-            p99 = _percentile(lat, 99.0)
-            ratio_inputs[q] = _degradation_ratio(q, p99, ts)
+                baseline_p99s: dict[str, list[float]] = {
+                    q: [p for _, p in _baseline[q]] for q in by_queue if q in _baseline
+                }
+                break
 
     out: dict[str, ClaimQueueHealth] = {}
     for q, lat in by_queue.items():
-        p50 = _percentile(lat, 50.0)
-        p95 = _percentile(lat, 95.0)
-        p99 = _percentile(lat, 99.0)
+        ranked = sorted(lat)
+        p99 = _nearest_rank(ranked, 99.0)
         span = max(newest[q] - oldest[q], 1.0)
         out[q] = ClaimQueueHealth(
-            p50_seconds=p50,
-            p95_seconds=p95,
+            p50_seconds=_nearest_rank(ranked, 50.0),
+            p95_seconds=_nearest_rank(ranked, 95.0),
             p99_seconds=p99,
             claims_per_second=len(lat) / span,
-            degradation_ratio=ratio_inputs[q],
+            degradation_ratio=_degradation_ratio(p99, baseline_p99s.get(q, [])),
         )
     return out
 
 
-def _degradation_ratio(q: str, live_p99: float, ts: float) -> float | None:
-    """Live p99 / rolling-24h baseline p99, ``None`` before the baseline
-    has the warm-up floor of buckets."""
-    buckets = _baseline.get(q)
-    if not buckets or len(buckets) < CLAIM_BASELINE_WARMUP_MINUTES:
+def _degradation_ratio(live_p99: float, baseline_p99s: list[float]) -> float | None:
+    """Live p99 / the median of the rolling-24h baseline p99s; ``None``
+    before the baseline has the warm-up floor of buckets."""
+    if len(baseline_p99s) < CLAIM_BASELINE_WARMUP_MINUTES:
         return None
-    baseline_values = sorted(p for _, p in buckets)
-    mid = len(baseline_values) // 2
-    if len(baseline_values) % 2:
-        median = baseline_values[mid]
-    else:
-        median = (baseline_values[mid - 1] + baseline_values[mid]) / 2.0
+    ranked = sorted(baseline_p99s)
+    mid = len(ranked) // 2
+    median = ranked[mid] if len(ranked) % 2 else (ranked[mid - 1] + ranked[mid]) / 2.0
     return live_p99 / max(median, CLAIM_BASELINE_FLOOR_SECONDS)
+
+
+# ── the gauge scrape reuse cache ──────────────────────────────────────
+
+# Five callbacks in one OTel collect() pass share one snapshot behind a
+# short monotonic TTL. Recording deliberately does not invalidate it:
+# records interleave between callbacks and must not split their window.
+# Direct snapshots bypass this one-slot cache; reset clears it.
+_GAUGE_SCRAPE_REUSE_SECONDS: Final[float] = 0.5
+
+# Compute-on-miss is serialized. Lock order is always ``_scrape_lock`` ->
+# ``_baseline_roll_lock`` -> ``_store_lock``, never the reverse.
+_scrape_lock = threading.Lock()
+_scrape_cache: tuple[float, dict[str, ClaimQueueHealth]] | None = None
+
+
+def _gauges_scrape_snapshot() -> dict[str, ClaimQueueHealth]:
+    """The gauge callbacks' snapshot: computed at most once per TTL
+    window and shared across the five callbacks of a scrape cycle."""
+    global _scrape_cache
+    with _scrape_lock:
+        cached = _scrape_cache
+        if cached is not None:
+            age = _clock() - cached[0]
+            # A negative age means the clock moved under the stamp (``_clock``
+            # is injectable and reset restores the real monotonic one). Read as
+            # fresh, it would pin that snapshot for the rest of the process and
+            # the five predictor gauges would stop moving.
+            if 0.0 <= age < _GAUGE_SCRAPE_REUSE_SECONDS:
+                return cached[1]
+        snapshot = claim_health_snapshot()
+        _scrape_cache = (_clock(), snapshot)
+        return snapshot
 
 
 # ── the gauges ─────────────────────────────────────────────────────────
@@ -295,27 +366,27 @@ _GAUGE_NAMES: Final[tuple[str, ...]] = (
 
 
 def _observe_p50(options: object) -> Iterable[Observation]:
-    for q, h in claim_health_snapshot().items():
+    for q, h in _gauges_scrape_snapshot().items():
         yield Observation(h.p50_seconds, {"queue": q})
 
 
 def _observe_p95(options: object) -> Iterable[Observation]:
-    for q, h in claim_health_snapshot().items():
+    for q, h in _gauges_scrape_snapshot().items():
         yield Observation(h.p95_seconds, {"queue": q})
 
 
 def _observe_p99(options: object) -> Iterable[Observation]:
-    for q, h in claim_health_snapshot().items():
+    for q, h in _gauges_scrape_snapshot().items():
         yield Observation(h.p99_seconds, {"queue": q})
 
 
 def _observe_rate(options: object) -> Iterable[Observation]:
-    for q, h in claim_health_snapshot().items():
+    for q, h in _gauges_scrape_snapshot().items():
         yield Observation(h.claims_per_second, {"queue": q})
 
 
 def _observe_ratio(options: object) -> Iterable[Observation]:
-    for q, h in claim_health_snapshot().items():
+    for q, h in _gauges_scrape_snapshot().items():
         # Warm-up guard: None yields no data point, never a fabricated 1.0.
         if h.degradation_ratio is not None:
             yield Observation(h.degradation_ratio, {"queue": q})

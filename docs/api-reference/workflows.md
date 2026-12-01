@@ -420,7 +420,10 @@ the test/demo driver:
   `max_ticks` silently and changes nothing. Resume a crashed run
   through the FLEET door (`execute=False` + a real worker — see the
   rate-limiting guide's doors note and the runbooks' mid-run crash
-  page), not by re-driving in-process.
+  page), not by re-driving in-process. `tick` is the IDLE poll's starting
+  interval: an iteration that runs no node spaces its next poll out (up to
+  a bounded ceiling) so a waiting drive is not a 50 Hz query loop, and running
+  a node returns it to `tick` immediately.
 - `result(flow_id)` — the terminal node's result, DECODED (cuts
   #14/#19: never a raw jsonb string). A FAILED run's read raises the
   typed `WorkflowRunError` carrying the failing node's error class +

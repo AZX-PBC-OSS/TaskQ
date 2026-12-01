@@ -63,7 +63,6 @@ async def listen_with_reconnect(
     inner = pump(
         resolve_pool,
         (channel,),
-        None,
         keepalive=keepalive_interval,
         backoff_initial=backoff_initial,
         backoff_max=backoff_max,

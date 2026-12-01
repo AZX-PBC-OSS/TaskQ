@@ -99,6 +99,14 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "write set is exactly one row by construction (the flow's own id "
         "is the key); it cannot grow with any backlog",
     ),
+    "EMIT_ROOT_LOCKS_SQL": (
+        "WHERE id = ANY($1::uuid[]) AND step_key = '__flow__'",
+        "the same live-root lock over the loop budget sweep's candidate "
+        "batch: its write set is the batch's own root ids (at most the "
+        "sweep's batch_size, handed over as a bound array), taken in "
+        "ascending id order so it cannot invert the canonical root order; "
+        "it cannot grow with any backlog",
+    ),
     # ── Worker-scoped refunds: the predicate names the calling worker ──
     "_RECONCILE_LOST_CLAIMS_SQL_TEMPLATE": (
         "WHERE j.locked_by_worker = $1",
@@ -294,8 +302,8 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     ),
     "_RECLAIM_SLICE_DELETE_SQL_TEMPLATE": (
         "bucket_name = ANY($1)",
-        "a bounded slice of evicted keyed buckets' idle rows; count "
-        "bounded by slice size x configured slots",
+        "a bounded slice of evicted keyed buckets, each reclaimed whole or "
+        "not at all; count bounded by slice size x configured slots",
     ),
     "_RECLAIM_RATE_LIMIT_SLICE_DELETE_SQL_TEMPLATE": (
         "bucket_name = ANY($1)",
@@ -406,22 +414,21 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "row the conflict target keys (the full ledger arbiter + attempt + "
         "claim epoch) — keyed, one row per claim",
     ),
-    "_LEDGER_CLAIM_TEMPLATE": (
+    "_LEDGER_CLAIM_TAIL": (
         "ON CONFLICT (flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch)",
-        "the claim template both claim arms are built from (the arbiter and "
-        "RETURNING spelled once): the same keyed single row as "
-        "LEDGER_CLAIM_SQL; the added arm only narrows the row source "
-        "(a keyed SELECT of the caller's own live claim)",
+        "the arbiter + RETURNING tail both claim arms are built from: the same "
+        "keyed single row as LEDGER_CLAIM_SQL",
     ),
     "_LIVE_ROW": (
         "WHERE j.id = $3",
         "the attempt-entry row source locks at most ONE job by primary key; "
-        "FOR UPDATE is its claim-vs-terminal arbitration, not a backlog write, "
-        "and the enclosing INSERT still touches only the keyed ledger arbiter row",
+        "the UPDATE's own row lock is its claim-vs-terminal arbitration (not a "
+        "backlog write), and the enclosing INSERT still touches only the keyed "
+        "ledger arbiter row",
     ),
     "LEDGER_CLAIM_IF_LIVE_SQL": (
         "ON CONFLICT (flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch)",
-        "the attempt-entry claim: LEDGER_CLAIM_TEMPLATE with the live-claim "
+        "the attempt-entry claim: the shared claim tail with the live-claim "
         "row source — at most the ONE arbiter row the conflict target keys, "
         "and none at all once the job is no longer the caller's own claim",
     ),
@@ -486,6 +493,10 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "WHERE id = $1",
         "keyed single child row (the static create path's dep reservation + the join-wait mark)",
     ),
+    "RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE": (
+        "WHERE id = $1",
+        "keyed single child row (the static create path's dep reservation for a fork-spawned join the fork has not written yet)",
+    ),
     "NODE_CLAIM_SQL_TEMPLATE": (
         "WHERE id = $1",
         "keyed single node row (the in-process claim's CAS)",
@@ -505,7 +516,7 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "keyed single root row (the manual resume's reopen)",
     ),
     "RETRY_NODE_CAS_SQL_TEMPLATE": (
-        "WHERE step_key = $2",
+        "WHERE j.step_key = $2",
         "ONE run's named step's rows (step_key + flow_id bound): a retry "
         "addresses ONE node key — the row count is that key's row count "
         "in one run (1 off-map, the map's items)",
@@ -552,7 +563,11 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     ),
     "LOOP_EXHAUST_SQL": (
         "WHERE id = $1",
-        "keyed single loop-node row + its flow's root row (the CTE pair)",
+        "keyed single loop-node row, its flow's root row, and that ONE "
+        "flow's non-terminal ordinary graph members (the sibling settle, "
+        "read through jobs_wf_flow_nodes_idx): the bound is one run's graph "
+        "- the same per-run bound the fail-closed peer cascade carries - "
+        "never the jobs backlog",
     ),
     "LOOP_EXHAUST_BATCH_SQL": (
         "$1::uuid[]",
@@ -561,9 +576,29 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "parallel arrays, at most batch_size (100) ids handed over from a "
         "LOOP_BUDGET_SWEEP_SQL read that deliberately takes NO row lock "
         "(no FOR UPDATE / SKIP LOCKED: a stale candidate loses the "
-        "batch's root_state root lock and the per-row worker/attempt/"
+        "batch's locked_roots root lock and the per-row worker/attempt/"
         "claim_epoch CAS instead of serializing the sweep), identity-"
-        "fenced per row",
+        "fenced per row, plus those winning runs' non-terminal ordinary "
+        "graph members (at most batch_size runs' live graphs, never a "
+        "global scan)",
+    ),
+    "_LOOP_SIBLING_SCAN_SQL": (
+        "FOR UPDATE",
+        "the loop exhaust's sibling SELECT ... FOR UPDATE (rendered into "
+        "both exhaust statements): it locks exactly the rows "
+        "_LOOP_SIBLING_SETTLE_SQL then writes - the winning runs' "
+        "non-terminal ordinary graph members, read through "
+        "jobs_wf_flow_nodes_idx, so the bound is one run's graph (or at "
+        "most batch_size runs' graphs), never the jobs backlog; it locks "
+        "in ascending id order for the same reason the settle does",
+    ),
+    "_LOOP_SIBLING_SETTLE_SQL": (
+        "WHERE s.id = b.id",
+        "the loop exhaust's sibling settle: its write set is the WINNING "
+        "runs' non-terminal ordinary graph members, keyed through "
+        "loop_row's flow ids and read through jobs_wf_flow_nodes_idx - one "
+        "run's graph per winning loop row (or at most batch_size runs' "
+        "graphs for the batched statement), never the jobs backlog",
     ),
     "_FLUSH_UPDATE_SQL": (
         "FROM unnest($1::uuid[]",

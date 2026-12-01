@@ -470,6 +470,7 @@ class LadderOps(_LadderHost):
         # One full-fenced transaction owns both the row transition and the
         # claim-owned ledger result. A cancelled row is not another failed
         # attempt; a stale row cannot report a retry it did not write.
+        cancel_fenced_class: str | None = None
         if not deterministic:
             async with self.pool.acquire() as conn, conn.transaction():
                 disposition = await repend_attempt(
@@ -497,9 +498,24 @@ class LadderOps(_LadderHost):
                     # rows keep their physical claim ordinal unchanged.
                     chain_source=getattr(node, "kind", None) == "chain_source",
                 )
+                if disposition == "cancel_fenced":
+                    # Capture the committed class BEFORE this transaction
+                    # releases its row: a generic operator retry can legally
+                    # re-arm the cancelled node immediately after commit and
+                    # clear the old episode's class before projection.
+                    cancel_fenced_class = await conn.fetchval(
+                        render_sql(
+                            "SELECT error_class FROM {schema}.jobs WHERE id = $1",
+                            self.schema,
+                        ),
+                        JobId(row["id"]),
+                    )
             if disposition == "repended":
                 return "retried"
             if disposition == "cancel_fenced":
+                # The cancel won the terminal race: project the class captured
+                # in its own transaction, never a fresh episode installed by a
+                # post-commit operator retry.
                 await self._project_auto(
                     flow_id,
                     JobId(row["id"]),
@@ -507,7 +523,7 @@ class LadderOps(_LadderHost):
                     {
                         "outcome": "cancelled",
                         "step_key": row["step_key"],
-                        "error_class": WORKFLOW_CANCELLED_CLASS,
+                        "error_class": cancel_fenced_class or WORKFLOW_CANCELLED_CLASS,
                     },
                 )
                 return "cancelled"
@@ -557,7 +573,9 @@ class LadderOps(_LadderHost):
                     # A cancel winning the terminal race instead supplies its
                     # own class, matching the converted jobs/ledger records.
                     "error_class": (
-                        WORKFLOW_CANCELLED_CLASS if committed_cancel else recorded_class
+                        (final.error_class or WORKFLOW_CANCELLED_CLASS)
+                        if committed_cancel
+                        else recorded_class
                     ),
                 },
             )
@@ -664,39 +682,29 @@ class LadderOps(_LadderHost):
                 verdict = "fenced"
             else:
                 verdict = str(rec["verdict"])
-                if ledger_id is not None:
-                    if verdict == "cancel_fenced":
-                        # the ledger row the cancel's own vocabulary (the
-                        # cancel_fenced face), keyed on the claim's own instant
-                        # (the re-mint guard — a re-minted row is the live
-                        # winner's).
-                        await conn.execute(
-                            self.wsql.ledger_terminal_by_id,
-                            ledger_id,
-                            "cancelled",
-                            None,
-                            WORKFLOW_CANCELLED_CLASS,
-                            "cancelled while past its start_to_close "
-                            "(the operator's cancel outranks the deadline)",
-                            None,
-                            ledger_claimed_at,
-                        )
-                    elif not exhausted:
-                        # A repended attempt needs its failed history now. The
-                        # exhausted terminal instead lets finalize_node write
-                        # the ledger with the jobs row in one transaction; a
-                        # cancel racing that finalize may convert both to
-                        # cancelled, which a premature failed write would block.
-                        await conn.execute(
-                            self.wsql.ledger_terminal_by_id,
-                            ledger_id,
-                            "failed",
-                            None,
-                            DEADLINE_ERROR_CLASS,
-                            DEADLINE_ERROR_MESSAGE,
-                            None,
-                            ledger_claimed_at,
-                        )
+                # The cancel_fenced verdict writes NO ledger terminal here: the
+                # cancel route below takes the node's terminal through the
+                # engine's tx1, which writes the job row AND this claim's ledger
+                # row under one resolved class. A pre-write would pin the
+                # operator's class before the engine could resolve a peer
+                # cause, and would leave a terminal ledger row beside a job the
+                # route then refused to terminalise.
+                if ledger_id is not None and verdict != "cancel_fenced" and not exhausted:
+                    # A repended attempt needs its failed history now. The
+                    # exhausted terminal instead lets finalize_node write
+                    # the ledger with the jobs row in one transaction; a
+                    # cancel racing that finalize may convert both to
+                    # cancelled, which a premature failed write would block.
+                    await conn.execute(
+                        self.wsql.ledger_terminal_by_id,
+                        ledger_id,
+                        "failed",
+                        None,
+                        DEADLINE_ERROR_CLASS,
+                        DEADLINE_ERROR_MESSAGE,
+                        None,
+                        ledger_claimed_at,
+                    )
         if verdict == "fenced":
             logger.info(
                 "node.deadline-fenced",
@@ -718,6 +726,7 @@ class LadderOps(_LadderHost):
                 attempt=attempt,
                 claim_epoch=claim_epoch,
                 ledger_id=ledger_id,
+                ledger_claimed_at=ledger_claimed_at,
                 capture_policy=self.compiled.capture,  # pyright: ignore[reportAttributeAccessIssue]  # Why: the declared capture policy rides the compile (the ladder's own call shape — the host's compiled is Any-typed).
                 project_auto=self._project_auto,
                 outcome="cancelled",
@@ -773,7 +782,9 @@ class LadderOps(_LadderHost):
                         "outcome": final.outcome,
                         "step_key": row["step_key"],
                         "error_class": (
-                            WORKFLOW_CANCELLED_CLASS if committed_cancel else DEADLINE_ERROR_CLASS
+                            (final.error_class or WORKFLOW_CANCELLED_CLASS)
+                            if committed_cancel
+                            else DEADLINE_ERROR_CLASS
                         ),
                     },
                 )

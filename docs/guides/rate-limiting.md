@@ -1119,13 +1119,19 @@ dispatch. Registration is idempotent for identical config, which every acquisiti
     evicted = registry.evict_idle_keyed_reservations(idle_for=timedelta(minutes=15))
     ```
 
-    Eviction only removes the in-memory registry bookkeeping (the registered
+    Eviction removes the in-memory registry bookkeeping (the registered
     `ConcurrencyReservation` object and its last-used timestamp) for keys that have not been
-    acquired within `idle_for`. It does **not** touch the underlying Postgres
-    `reservation_slots` rows for that name; those are reclaimed independently by the existing
-    lock-expiry sweep. A key that is acquired again after eviction is re-registered on
-    next use, so calling `evict_idle_keyed_reservations()` is always safe, including while other
-    keys are mid-acquisition.
+    acquired within `idle_for`, and records the name so the worker's pending-reclaim drain
+    deletes the underlying Postgres `reservation_slots` rows on the next sweep tick (the
+    maintenance leader's fleet sweep is the backstop for rows a dead process leaves behind).
+    A bucket is only ever reclaimed **whole**: the drain and the sweep both refuse a bucket
+    with any live-held row, any row they could not lock, or any row that does not belong to
+    the keyed lifecycle. Slot materialisation upserts and locks every configured row, so a
+    concurrent grower either changes the reclaim decision or waits and restores the full bucket.
+    A key that is acquired again
+    after eviction is re-registered on next use, so calling
+    `evict_idle_keyed_reservations()` is always safe, including while other keys are
+    mid-acquisition.
 
 ---
 

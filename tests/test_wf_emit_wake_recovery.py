@@ -1245,13 +1245,20 @@ async def test_waiter_probe_populated_cap_uses_partial_index(
     # dedicated waiter index dropped, the same probe's plan no longer shows
     # it — this exact pin would red.
     await wf_conn.execute(f'DROP INDEX "{wf_schema}".jobs_wf_emit_park_idx')
-    degraded = _plan_document(
-        await wf_conn.fetchval(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {query}", cap_flow)
-    )
-    degraded_nodes = _plan_nodes(degraded)
-    assert [
-        node for node in degraded_nodes if node.get("Index Name") == "jobs_wf_emit_park_idx"
-    ] == [], degraded_nodes
+    try:
+        degraded = _plan_document(
+            await wf_conn.fetchval(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {query}", cap_flow)
+        )
+        degraded_nodes = _plan_nodes(degraded)
+        assert [
+            node for node in degraded_nodes if node.get("Index Name") == "jobs_wf_emit_park_idx"
+        ] == [], degraded_nodes
+    finally:
+        # This module shares its migrated schema across tests; the negative
+        # control must not leave later bounded-emit operations without it.
+        from taskq.workflows._capability import _PARK_IDX_INDEXDEF  # pyright: ignore[reportPrivateUsage]  # Why: restore the exact definition the production preflight requires after this negative control.
+
+        await wf_conn.execute(_PARK_IDX_INDEXDEF.replace("{schema}", f'"{wf_schema}"'))
     print(
         "EXPLAIN ANALYZE populated waiter WITHOUT the index (the red direction): "
         + json.dumps(degraded, default=str, sort_keys=True)

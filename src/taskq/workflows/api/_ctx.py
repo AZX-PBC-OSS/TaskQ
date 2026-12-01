@@ -454,7 +454,7 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         held — a hot map fan-out's concurrent substeps are bounded by
         the workers, never by the execution pool's conn count (holding
         one connection across *fn* would throttle a 300-child fan-out
-        to the dispatcher pool's 4).
+        to the execution pool's finite size).
 
         The name is ``substep``, not ``step``: the wiring verb
         ``step()`` already owns that name

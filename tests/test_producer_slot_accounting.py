@@ -7,9 +7,10 @@ so it locked up to ``max_concurrency`` ADDITIONAL rows - up to 2x the
 slot count held running at once (double reclaim exposure on a crash,
 pending work locked behind long jobs while peer workers idled, gauges
 overstating occupancy by up to 2x). The claim now subtracts the
-active-jobs count, and the consumers wake the producer at the
-DEREGISTER that actually frees the slot - so a finished job's
-replacement claim does not wait for the fallback poll.
+active-jobs count, and the consumers wake the producer on the one
+slot-release signal - the resolve/deregister that actually frees the
+slot - so a finished job's replacement claim does not wait for the
+fallback poll.
 
 Pins in this file (pure unit, no PG):
 
@@ -18,7 +19,8 @@ Pins in this file (pure unit, no PG):
   only follows a ROUND; a skipped round arms nothing);
 * the claim size tracks the active count exactly;
 * the stub consumer's completion path wakes the producer after the
-  deregister that frees the slot (the second slot-release point);
+  deregister that frees the slot (the one slot-release wake, the take
+  itself signals nothing);
 * a saturated producer drains promptly as slots free one at a time.
 """
 
@@ -34,6 +36,7 @@ from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend, JobRow
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.jobs import make_job_row
+from taskq.worker.deps import JobDmlWindow
 from taskq.worker.run import (
     _CLAIM_COOLDOWN_SECONDS,
     _POLL_JITTER_FRACTION,
@@ -119,6 +122,7 @@ def _deps(active: _Active, *, maxsize: int, poll_interval: float = 5.0) -> Simpl
         active_jobs=active,
         disowned_jobs=set(),
         dispatcher_pool=SimpleNamespace(),
+        job_dml_window=JobDmlWindow(),
     )
 
 
@@ -158,8 +162,8 @@ async def test_a_fully_busy_worker_claims_nothing_and_never_arms_the_cooldown() 
     slot_freed = asyncio.Event()
     task = await _run_producer(_deps(active, maxsize=4), backend, local_queue, slot_freed)
     try:
-        # Long enough for several fallback-poll cycles: a saturated
-        # producer re-checks on the 0.1s cadence and must still claim
+        # Long enough to establish the saturated state: a saturated
+        # producer re-checks on its fallback cadence and must still claim
         # nothing while every slot is busy.
         await asyncio.sleep(0.35)
         assert backend.rounds == [], (
@@ -276,11 +280,14 @@ class _RegistrySpy:
 
 
 async def test_stub_consumer_wakes_the_producer_after_the_deregister() -> None:
-    """The completion-side slot release: the stub consumer sets the
-    shared slot-freed event after its deregister (the point the active
-    count actually drops), so the producer the event wakes reads settled
-    accounting - the claim is not delayed to the fallback poll and not
-    answered with a stale count."""
+    """The one slot-release wake: the stub consumer sets the shared
+    slot-freed event once, after its resolve/deregister (the point the
+    active count actually drops), so the producer the event wakes reads
+    settled accounting - the claim is not delayed to the fallback poll
+    and not answered with a stale count. The take itself signals
+    nothing: it moves the slot from the queue to the claim intent, net
+    availability unchanged, so a wake there would only re-park a
+    saturated producer."""
     job = make_job_row()
     local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=1)
     await local_queue.put(job)
@@ -335,14 +342,15 @@ async def test_stub_consumer_wakes_the_producer_after_the_deregister() -> None:
     )
     try:
         # The stub is a loop: wait for the observable (terminal write +
-        # deregister + both wakes), not for the task to return.
+        # deregister + the single release wake), not for the task to
+        # return.
         await wait_for_condition(
             lambda: (
                 backend.succeeded == [job.id]
                 and registry.deregistered == [job.id]
-                and len(woke_counts) >= 2
+                and len(woke_counts) >= 1
             ),
-            description="stub consumer completed the job and woke twice",
+            description="stub consumer completed the job and woke once",
             timeout=5.0,
         )
     finally:
@@ -353,16 +361,15 @@ async def test_stub_consumer_wakes_the_producer_after_the_deregister() -> None:
             await task
 
     assert backend.succeeded == [job.id]
-    # The wake ORDER is the pin: the get()-point wake fires before the
-    # job registers (the queue slot freed, the active slot not yet
-    # taken - both counts read 0, which is why the order rather than
-    # the count is the assertion), and the completion-side wake fires
-    # after the deregister that frees the active slot - never while the
-    # finished job is still counted.
-    assert events == ["wake", "register", "deregister", "wake"], (
+    # The wake ORDER is the pin: exactly one wake, after the
+    # deregister that frees the active slot - never while the finished
+    # job is still counted, and never at the take (the queue-to-intent
+    # handoff changes net availability by zero).
+    assert events == ["register", "deregister", "wake"], (
         f"consumer event order was {events} (active counts at wakes "
-        f"{woke_counts}) - the completion-side wake must follow the "
-        "deregister, so the producer it wakes reads settled accounting"
+        f"{woke_counts}) - the release wake must follow the deregister "
+        "and be the only one, so the producer it wakes reads settled "
+        "accounting and no take-side wake re-parks it"
     )
     assert registry.deregistered == [job.id]
 

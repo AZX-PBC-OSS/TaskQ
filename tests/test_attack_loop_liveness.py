@@ -60,6 +60,7 @@ from taskq.worker._transient import (
     is_transient_pg_error,
 )
 from taskq.worker.cancel import ActiveJobRegistry
+from taskq.worker.deps import JobDmlWindow
 from taskq.worker.run import producer_loop
 from tests._ns_patch import module_ns_proxy
 
@@ -176,6 +177,7 @@ def _producer_deps(*, poll_interval: float = 0.005, pooled: bool = False) -> Sim
             mark_enqueued=ActiveJobRegistry().mark_enqueued,
         ),
         disowned_jobs=set(),
+        job_dml_window=JobDmlWindow(),
         dispatcher_pool=_NoopPool(),
     )
 

@@ -17,6 +17,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # CI runners have 16 GiB RAM; give shared PostgreSQL tmpfs 4 GiB headroom so
+  # heavy xdist shards do not exhaust the local 2 GiB Docker Desktop default.
+  TASKQ_TEST_TMPFS_SIZE: 4g
+
 # ---------------------------------------------------------------------------
 # uv discipline. Every job in this file obeys three rules, enforced by
 # tests/test_ci_workflow.py so a forgotten flag fails a PR instead of silently
@@ -248,6 +253,10 @@ jobs:
       # load_sensitive they run in the load-sensitive lane below,
       # serially. That tier has its own lane for the same wall-clock
       # reason.
+      - name: Pre-pull TimescaleDB image for hypertable modules
+        if: matrix.scope == 'full'
+        run: docker pull -q timescale/timescaledb:2.32.1-pg18
+
       - name: Run the suite (all extras, minus slow and load-sensitive)
         env:
           # The shared harness already defaults here. Make it explicit for the
@@ -715,6 +724,9 @@ jobs:
       # the same code, not exclusive to it). This job stays the one place
       # the fast+integration suite runs with coverage; the slow tier's
       # lane owns the wall-clock families.
+      - name: Pre-pull TimescaleDB image for hypertable modules
+        run: docker pull -q timescale/timescaledb:2.32.1-pg18
+
       - name: Run tests with coverage gate
         # faulthandler_timeout: same dump-only hang-name as the test
         # matrix's lane (its step comment holds the full rationale; this

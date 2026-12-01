@@ -519,8 +519,13 @@ async def route_defer_terminal(
             {
                 "outcome": final.outcome,
                 "step_key": row["step_key"],
+                # The class the terminal CAS actually committed: a peer-cancelled
+                # row commits ``CancelledByPeerFailure`` and the projection must
+                # say the same thing its job and ledger rows do.
                 "error_class": (
-                    WORKFLOW_CANCELLED_CLASS if final.outcome == "cancelled" else error_class
+                    (final.error_class or WORKFLOW_CANCELLED_CLASS)
+                    if final.outcome == "cancelled"
+                    else error_class
                 ),
             },
         )

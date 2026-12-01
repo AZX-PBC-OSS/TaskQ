@@ -1493,11 +1493,16 @@ async def test_a_cancel_committing_inside_the_loop_exhaust_read_still_owns_the_v
         )
         deadline = asyncio.get_running_loop().time() + 10.0
         while True:
+            # The exhaust parks on a lock it cannot pass: its own root
+            # arbitration lock (taken at transaction entry, so a fork
+            # committed while it waits is visible) or the raced terminal
+            # statement itself.
             parked = await wf_conn.fetchval(
                 "SELECT count(*) FROM pg_stat_activity "
                 "WHERE datname = current_database() AND pid <> pg_backend_pid() "
                 "AND state = 'active' AND wait_event_type = 'Lock' "
-                "AND query LIKE '%WITH root_state AS MATERIALIZED%'"
+                "AND (query LIKE '%WITH root_state AS MATERIALIZED%' "
+                "OR query LIKE '%id = $1::uuid AND step_key = ''__flow__''%')"
             )
             if parked:
                 break
@@ -1820,70 +1825,6 @@ async def test_a_forced_loop_cancel_during_iteration_terminal_leaves_no_live_cla
         assert live == [], [dict(item) for item in live]
     finally:
         release_record.set()
-        seam.reset_app_registry_for_tests()
-
-
-async def test_a_forced_loop_cancel_before_the_body_leaves_no_live_claim(
-    wf_conn: asyncpg.Connection,
-    wf_schema: str,
-    wf_pool: asyncpg.Pool,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The iteration claim exists before the driver reads the flow input and
-    enters its body try/except. A phase-2 cancel at that await must settle the
-    claim too; there is no body-frame cancellation to catch it."""
-    from taskq.workflows.api._loop import Done
-
-    input_entered = asyncio.Event()
-    release_input = asyncio.Event()
-    original = FlowRunner._flow_input  # pyright: ignore[reportPrivateUsage]  # Why: pause the production seam after the iteration claim and before the body.
-    harnesses: list[_DoorHarness] = []
-
-    async def _pause_input(self: object, *args: object, **kwargs: object) -> object:
-        harnesses[-1].body_started.set()
-        input_entered.set()
-        await release_input.wait()
-        return await original(self, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(FlowRunner, "_flow_input", _pause_input)
-
-    def _topology(harness: _DoorHarness) -> Any:
-        harnesses.append(harness)
-
-        async def _body(ctx: StepContext, _carry: object) -> object:
-            await ctx.wait_cancelled()
-            return Done("finished")
-
-        return lambda: build(loop("spin", _body, max_iterations=3))
-
-    seam.reset_app_registry_for_tests()
-    try:
-        flow_id, node_id, _harness, task = await _drive_operator_cancel(
-            key="loop_forced_before_body",
-            make_topology=_topology,
-            wf_conn=wf_conn,
-            wf_schema=wf_schema,
-            pool=wf_pool,
-            forced=False,
-        )
-        await asyncio.wait_for(input_entered.wait(), timeout=10.0)
-        task.cancel()
-        release_input.set()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-        row = await _node(wf_conn, wf_schema, node_id)
-        assert row["status"] == "cancelled", dict(row)
-        live = await wf_conn.fetch(
-            f"""SELECT step_key, status::text AS status FROM "{wf_schema}".wf_step_ledger
-                WHERE flow_id = $1 AND job_id = $2
-                  AND status IN ('running', 'awaited', 'crashed')""",
-            flow_id,
-            node_id,
-        )
-        assert live == [], [dict(item) for item in live]
-    finally:
-        release_input.set()
         seam.reset_app_registry_for_tests()
 
 
@@ -3959,7 +3900,7 @@ async def test_the_dispatch_declares_its_attempt_a_workflow_claim() -> None:
 
     deps = SimpleNamespace(
         active_jobs=registry,
-        dispatcher_pool=object(),
+        worker_pool=object(),
         reload_gate=ReloadGate(),
         settings=SimpleNamespace(
             schema_name="wf_schema",

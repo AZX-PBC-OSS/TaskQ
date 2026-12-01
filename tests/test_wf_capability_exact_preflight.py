@@ -1,4 +1,3 @@
-# Why: every query's schema identifier comes from the fixture-validated schema name and every value is $-bound; only the f-string interpolation of the schema is flagged.
 """The D4 capability-preflight negative controls: the catalog preflight
 compares EXACT definitions (``pg_get_indexdef``, normalized, full
 equality) — never substrings.
@@ -28,25 +27,45 @@ wrong-body constraint is a refusal, never a pass.
 
 Each control: apply the real folded migration to a fresh schema,
 replace one object with a plausible wrong definition, reset the
-capability cache (the per-schema verdict is a process-lifetime fact
-about the catalog's SHAPE — a replaced object must re-verify), and
+capability cache (the connection-scoped verdict is a cached fact about
+the catalog's SHAPE — a replaced object must re-verify), and
 assert the REAL ``verify_emit_capacity_objects`` refuses with the
 typed capability error. The positive arm re-asserts the migrated
 schema's own definitions pass, so the constants cannot drift away from
 PostgreSQL's real ``pg_get_indexdef``/``pg_get_constraintdef`` output
 format without a red.
+
+The cache's own law is pinned here too: a schema verified at the
+irreversible terminal ``bigint`` width serves every later preflight with
+no catalog read at all, a schema still in the transitional pre-POST
+``smallint`` state re-reads the five carriers on EVERY call, a verdict
+belongs to the connection scope that earned it (never to a second pool
+or database that shares the schema name), a closed pool leaves no
+verdict behind, and the park adoption and marker sweep each preflight
+at most once per call.
 """
 
 from __future__ import annotations
 
+import gc
+import weakref
+from typing import Any, ClassVar
+from urllib.parse import urlsplit, urlunsplit
+
 import asyncpg
 import pytest
 
+from taskq._ids import new_base62
+from taskq.constants import SMALLINT_MAX
 from taskq.migrate import apply_pending
 from taskq.workflows._capability import (
     WorkflowWorkerCapabilityError,
     reset_emit_capability_cache,
     verify_emit_capacity_objects,
+)
+from taskq.workflows._types import (  # Why: the shipped five-carrier statement is the filter, so the read count cannot drift from a reworded copy.
+    _MAP_INDEX_SCHEMA_SQL,
+    resolve_map_index_domain,
 )
 from taskq.workflows.engine import render_workflow_sql
 
@@ -214,7 +233,7 @@ async def test_preflight_refuses_both_capacity_checks_recreated_as_check_true(
         # The corruption is real, not hypothetical: the emptied bodies
         # accept exactly the rows the invariants forbid.
         await conn.execute(
-            f'INSERT INTO "{schema}".wf_emit_capacity '  # noqa: S608  # Why: the fixture-validated throwaway schema identifier; every value is a literal probe of the emptied invariants.
+            f'INSERT INTO "{schema}".wf_emit_capacity '  # noqa: S608  # Why: fixed test schema identifier; every remaining value is a fixed literal probe of the emptied invariants.
             "(flow_id, bound, wake_generation, handled_generation) "
             "VALUES (gen_random_uuid(), 0, 0, 1)"
         )
@@ -398,7 +417,7 @@ async def test_preflight_refuses_the_rotation_singleton_check_true(pg_dsn: str) 
         )
         # The corruption is real: a second row fits beside the singleton.
         await conn.execute(
-            f'INSERT INTO "{schema}".wf_emit_intent_rotation (id) VALUES (false)'  # noqa: S608  # Why: the fixture-validated throwaway schema identifier; the value is a literal probe of the emptied singleton invariant.
+            f'INSERT INTO "{schema}".wf_emit_intent_rotation (id) VALUES (false)'  # noqa: S608  # Why: fixed test schema identifier; the remaining value is a fixed literal probe of the emptied singleton invariant.
         )
         reset_emit_capability_cache(schema)
         with pytest.raises(
@@ -552,3 +571,632 @@ async def test_preflight_accepts_a_quoted_schema_and_every_visibility_state(
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.execute(f'DROP SCHEMA IF EXISTS "{shadow}" CASCADE')
         await conn.close()
+
+
+#: Every catalog relation the preflight's object-set checks read.
+_CAPABILITY_CATALOG_READS: tuple[str, ...] = (
+    "information_schema.columns",
+    "pg_attribute",
+    "pg_constraint",
+    "pg_get_indexdef",
+    "pg_proc",
+    "pg_trigger",
+)
+
+
+class _RecordingConnection(asyncpg.Connection):
+    """A real connection that records every statement executed on it.
+
+    The pins below count actual catalog round trips through the shipped call
+    path, so a cache regression reds on server work rather than on an
+    implementation detail.
+    """
+
+    statements: ClassVar[list[str]] = []
+
+    async def execute(self, query: str, *args: Any, **kwargs: Any) -> str:
+        type(self).statements.append(query)
+        return await super().execute(query, *args, **kwargs)
+
+    async def fetch(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        type(self).statements.append(query)
+        return await super().fetch(query, *args, **kwargs)
+
+    async def fetchval(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        type(self).statements.append(query)
+        return await super().fetchval(query, *args, **kwargs)
+
+    async def fetchrow(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        type(self).statements.append(query)
+        return await super().fetchrow(query, *args, **kwargs)
+
+    @classmethod
+    def carrier_reads(cls) -> int:
+        """How many five-carrier ``map_index`` catalog reads ran."""
+        wanted = _MAP_INDEX_SCHEMA_SQL.strip()
+        return sum(1 for statement in cls.statements if statement.strip() == wanted)
+
+    @classmethod
+    def capability_reads(cls) -> int:
+        """How many catalog reads the capability preflight's object-set checks
+        executed (the pool's own connection-reset preamble is not one)."""
+        return sum(
+            1
+            for statement in cls.statements
+            if any(read in statement for read in _CAPABILITY_CATALOG_READS)
+        )
+
+
+async def _fresh_pre_post(conn: asyncpg.Connection, schema: str) -> None:
+    """A throwaway schema carrying the folded object set at the transitional
+    pre-POST (``smallint``) width."""
+    await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    await conn.execute(f'CREATE SCHEMA "{schema}"')
+    await apply_pending(conn, schema=schema, phase="pre")
+
+
+async def _map_index_width(conn: asyncpg.Connection, schema: str) -> str:
+    return str(
+        await conn.fetchval(
+            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+            "WHERE attrelid = ($1 || '.jobs')::regclass AND attname = 'map_index'",
+            f'"{schema}"',
+        )
+    )
+
+
+async def test_a_terminal_bigint_schema_serves_repeated_preflights_without_catalog_reads(
+    pg_dsn: str,
+) -> None:
+    """Once a schema is verified at the irreversible terminal ``bigint`` width,
+    every later preflight on the same connection is served from the cache: the
+    bounded run's step terminals and emit pages pay no catalog read at all.
+
+    The width premise is asserted first: the short-circuit is legal only
+    because no further widening of an all-``bigint`` carrier set exists.
+    """
+    schema = "cap_cache_bigint_" + new_base62(8, precision="random").lower()
+    admin = await asyncpg.connect(pg_dsn)
+    conn: _RecordingConnection | None = None
+    try:
+        await _fresh_migrated(admin, schema)
+        assert await _map_index_width(admin, schema) == "bigint"
+        reset_emit_capability_cache(schema)
+        _RecordingConnection.statements.clear()
+        conn = await asyncpg.connect(pg_dsn, connection_class=_RecordingConnection)
+
+        await verify_emit_capacity_objects(conn, schema)
+        assert _RecordingConnection.carrier_reads() == 1, (
+            "the five map_index carriers were read more than once"
+        )
+        first_call = _RecordingConnection.capability_reads()
+        for _ in range(4):
+            await verify_emit_capacity_objects(conn, schema)
+        assert _RecordingConnection.carrier_reads() == 1, (
+            "the five map_index carriers were read more than once"
+        )
+        assert _RecordingConnection.capability_reads() == first_call, (
+            "a later preflight on a terminal-bigint schema executed catalog work "
+            "instead of being served from the cache"
+        )
+    finally:
+        reset_emit_capability_cache(schema)
+        if conn is not None:
+            await conn.close()
+        await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await admin.close()
+
+
+async def test_a_pre_post_schema_rechecks_the_five_carriers_on_every_preflight(
+    pg_dsn: str,
+) -> None:
+    """A transitional pre-POST (``smallint``) schema keeps its live widening
+    detection: every preflight re-reads the five carriers, so an external
+    widening or a partial widening refuses immediately (the refusal itself is
+    pinned by ``test_wf_identity_717_capability_activation``)."""
+    schema = "cap_cache_smallint_" + new_base62(8, precision="random").lower()
+    admin = await asyncpg.connect(pg_dsn)
+    conn: _RecordingConnection | None = None
+    try:
+        await _fresh_pre_post(admin, schema)
+        assert await _map_index_width(admin, schema) == "smallint"
+        reset_emit_capability_cache(schema)
+        _RecordingConnection.statements.clear()
+        conn = await asyncpg.connect(pg_dsn, connection_class=_RecordingConnection)
+
+        for _ in range(3):
+            await verify_emit_capacity_objects(conn, schema)
+        assert _RecordingConnection.carrier_reads() == 3, (
+            "a pre-POST schema served a preflight without re-reading the five map_index carriers"
+        )
+    finally:
+        reset_emit_capability_cache(schema)
+        if conn is not None:
+            await conn.close()
+        await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await admin.close()
+
+
+async def test_a_verified_scope_never_answers_for_another_database_with_the_same_schema_name(
+    pg_dsn: str,
+) -> None:
+    """A verdict belongs to the connection scope that earned it.
+
+    Two separate databases carry the identical migrated schema under the same
+    name (a plausible test/prod pairing: ``public``). Verifying one — and
+    serving its repeat check from the cache — must not let the other bypass
+    its own check: a dropped emit object there still fails closed with the
+    typed capability refusal before any write.
+    """
+    schema = "cap_scope_probe"
+    suffix = new_base62(10, precision="random").lower()
+    db_a = f"taskq_cap_scope_a_{suffix}"
+    db_b = f"taskq_cap_scope_b_{suffix}"
+    parts = urlsplit(pg_dsn)
+    dsn_a = urlunsplit(parts._replace(path=f"/{db_a}"))
+    dsn_b = urlunsplit(parts._replace(path=f"/{db_b}"))
+    admin = await asyncpg.connect(pg_dsn)
+    pool_a: asyncpg.Pool | None = None
+    conn_b: _RecordingConnection | None = None
+    setup: asyncpg.Connection | None = None
+    try:
+        await admin.execute(f'CREATE DATABASE "{db_a}" TEMPLATE template0')
+        setup = await asyncpg.connect(dsn_a)
+        await setup.execute(f'CREATE SCHEMA "{schema}"')
+        await apply_pending(setup, schema=schema)
+        await setup.close()
+        setup = None
+        # Cloning guarantees both databases carry the byte-identical schema.
+        await admin.execute(f'CREATE DATABASE "{db_b}" TEMPLATE "{db_a}"')
+        reset_emit_capability_cache(schema)
+
+        pool_a = await asyncpg.create_pool(
+            dsn_a, min_size=1, max_size=1, connection_class=_RecordingConnection
+        )
+        _RecordingConnection.statements.clear()
+        async with pool_a.acquire() as conn_a:
+            await verify_emit_capacity_objects(conn_a, schema)
+            first_call = _RecordingConnection.capability_reads()
+            # Premise: the repeat check is served from THIS pool's scope.
+            await verify_emit_capacity_objects(conn_a, schema)
+        assert _RecordingConnection.carrier_reads() == 1, (
+            "the five map_index carriers were read more than once"
+        )
+        assert _RecordingConnection.capability_reads() == first_call
+
+        conn_b = await asyncpg.connect(dsn_b, connection_class=_RecordingConnection)
+        await conn_b.execute(f'DROP INDEX "{schema}".jobs_wf_emit_park_idx')
+        _RecordingConnection.statements.clear()
+        with pytest.raises(WorkflowWorkerCapabilityError, match="jobs_wf_emit_park_idx"):
+            await verify_emit_capacity_objects(conn_b, schema)
+        assert _RecordingConnection.carrier_reads() == 1, (
+            "the five map_index carriers were read more than once"
+        )
+    finally:
+        reset_emit_capability_cache(schema)
+        if setup is not None:
+            await setup.close()
+        if conn_b is not None:
+            await conn_b.close()
+        if pool_a is not None:
+            await pool_a.close()
+        await admin.execute(f'DROP DATABASE IF EXISTS "{db_b}" WITH (FORCE)')
+        await admin.execute(f'DROP DATABASE IF EXISTS "{db_a}" WITH (FORCE)')
+        await admin.close()
+
+
+async def test_a_closed_pool_leaves_no_cached_verdict_behind(pg_dsn: str) -> None:
+    """The cache is not a leak: a verdict is keyed on the physical connection
+    behind a pool checkout, and closing the pool releases the entry instead of
+    retaining a dead scope across credential reloads."""
+    from taskq.workflows import _capability
+
+    schema = "cap_cache_release_" + new_base62(8, precision="random").lower()
+    admin = await asyncpg.connect(pg_dsn)
+    pool: asyncpg.Pool | None = None
+    try:
+        await _fresh_migrated(admin, schema)
+        reset_emit_capability_cache(schema)
+        pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=1)
+        async with pool.acquire() as conn:
+            await verify_emit_capacity_objects(conn, schema)
+            # The scope the entry is keyed on: the pool's physical connection.
+            scope = conn._con  # pyright: ignore[reportPrivateUsage]  # Why: asyncpg exposes no public handle on the connection a pool proxy wraps.
+        assert scope in _capability._EMIT_OBJECTS_OK, (  # pyright: ignore[reportPrivateUsage]
+            "the verified pool cached no verdict for its connection scope"
+        )
+        released = weakref.ref(scope)
+        del conn, scope
+        await pool.close()
+        pool = None
+        gc.collect()
+        assert released() is None, (
+            "the closed pool's physical connection is still referenced, so its "
+            "cached capability verdict can never be released"
+        )
+        assert not any(
+            schema in verdicts
+            for verdicts in _capability._EMIT_OBJECTS_OK.values()  # pyright: ignore[reportPrivateUsage]
+        ), "a closed pool's cached capability verdict outlived its scope"
+    finally:
+        reset_emit_capability_cache(schema)
+        if pool is not None:
+            await pool.close()
+        await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await admin.close()
+
+
+async def test_the_park_adoption_preflights_once_per_call(pg_dsn: str) -> None:
+    """The park seat's ADOPT/LOCK phase preflights at most once per call.
+
+    On a pre-POST schema every preflight really is a five-carrier catalog read,
+    so a duplicated back-to-back check is visible instead of hiding behind the
+    cache: the call performs exactly one.
+    """
+    from taskq.workflows._emit import adopt_and_lock_emit_intent
+    from tests._wf_fixtures import seed_flow
+
+    schema = "cap_park_once_" + new_base62(8, precision="random").lower()
+    admin = await asyncpg.connect(pg_dsn)
+    conn: _RecordingConnection | None = None
+    try:
+        await _fresh_pre_post(admin, schema)
+        reset_emit_capability_cache(schema)
+        flow = await seed_flow(admin, schema)
+        _RecordingConnection.statements.clear()
+        conn = await asyncpg.connect(pg_dsn, connection_class=_RecordingConnection)
+
+        facts = await adopt_and_lock_emit_intent(
+            conn, render_workflow_sql(schema), flow_id=flow, bound=4
+        )
+        assert facts == (4, 0, 0), facts
+        assert (
+            await admin.fetchval(
+                f'SELECT bound FROM "{schema}".wf_emit_capacity WHERE bound = 4'  # noqa: S608  # Why: test-generated schema identifier; the bound is a fixed literal.
+            )
+            == 4
+        )
+        assert _RecordingConnection.carrier_reads() == 1, (
+            "the park adoption ran the capability preflight more than once"
+        )
+    finally:
+        reset_emit_capability_cache(schema)
+        if conn is not None:
+            await conn.close()
+        await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await admin.close()
+
+
+async def test_the_marker_sweep_preflights_once_per_repaired_flow(pg_dsn: str) -> None:
+    """A marker repair preflights once: the bound adoption's check is the one
+    the threshold event that follows in the same transaction reuses.
+
+    On a pre-POST schema both verifications would each cost a five-carrier
+    catalog read, so the duplicate is observable rather than masked by the
+    cache.
+    """
+    from taskq.workflows._emit import _SWEEP_CURSORS, sweep_emit_markers
+    from tests.test_wf_capacity_retention_and_reads import (  # pyright: ignore[reportPrivateUsage]  # Why: one marker seeder for the sweep's own selection shape; a second copy would drift from the sweep's fixtures.
+        _seed_marked_flow,
+    )
+
+    schema = "cap_sweep_once_" + new_base62(8, precision="random").lower()
+    admin = await asyncpg.connect(pg_dsn)
+    pool: asyncpg.Pool | None = None
+    try:
+        await _fresh_pre_post(admin, schema)
+        reset_emit_capability_cache(schema)
+        await _seed_marked_flow(admin, schema)
+        _SWEEP_CURSORS.pop(schema, None)
+        _RecordingConnection.statements.clear()
+        pool = await asyncpg.create_pool(
+            pg_dsn, min_size=1, max_size=1, connection_class=_RecordingConnection
+        )
+
+        repaired = await sweep_emit_markers(pool, render_workflow_sql(schema))
+        assert repaired == 1, repaired
+        assert _RecordingConnection.carrier_reads() == 1, (
+            "the marker sweep ran the capability preflight more than once for one repaired flow"
+        )
+    finally:
+        reset_emit_capability_cache(schema)
+        _SWEEP_CURSORS.pop(schema, None)
+        if pool is not None:
+            await pool.close()
+        await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await admin.close()
+
+
+@pytest.mark.parametrize("reset_mode", ["schema", "all"])
+async def test_resetting_a_cached_terminal_verdict_forces_a_catalog_reread(
+    pg_dsn: str, reset_mode: str
+) -> None:
+    """The reset hook keeps its meaning now that a terminal-``bigint`` schema
+    is served from the cache: after a cached verdict and an object replaced
+    underneath it, the next preflight must re-read the catalogs and refuse.
+
+    Without the reset the stale OK stands (the cache is a fact about the
+    catalog's SHAPE, invalidated by this hook); with it — the maintenance and
+    migration paths' own re-check — the dropped object is found.
+    """
+    schema = "cap_reset_" + new_base62(8, precision="random").lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        await verify_emit_capacity_objects(conn, schema)
+        await conn.execute(f'DROP INDEX "{schema}".jobs_wf_emit_park_idx')
+        if reset_mode == "all":
+            reset_emit_capability_cache(None)
+        else:
+            reset_emit_capability_cache(schema)
+        with pytest.raises(WorkflowWorkerCapabilityError, match="jobs_wf_emit_park_idx"):
+            await verify_emit_capacity_objects(conn, schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_repeated_bounded_emit_pages_read_the_catalog_once_per_connection_scope(
+    pg_dsn: str,
+) -> None:
+    """The headline cost the cache removes: a bounded source's pages each run
+    the bounded-emit capability preflight, and on a migrated (``bigint``) schema
+    only the first page of a connection scope touches the catalogs.
+
+    The pages are real ``emit_batch`` calls against real PostgreSQL; three
+    pages commit six children through one pooled connection.
+    """
+    from taskq.workflows._emit import emit_batch
+    from taskq.workflows._types import EmitChild
+    from tests._wf_fixtures import claim_view, seed_flow, seed_running_node
+
+    schema = "cap_cache_pages_" + new_base62(8, precision="random").lower()
+    admin = await asyncpg.connect(pg_dsn)
+    pool: asyncpg.Pool | None = None
+    try:
+        await _fresh_migrated(admin, schema)
+        assert await _map_index_width(admin, schema) == "bigint"
+        reset_emit_capability_cache(schema)
+        wsql = render_workflow_sql(schema)
+        flow = await seed_flow(admin, schema)
+        source = await seed_running_node(admin, schema, flow, step_key="source")
+        worker, attempt, epoch = await claim_view(admin, schema, source)
+        pool = await asyncpg.create_pool(
+            pg_dsn, min_size=1, max_size=1, connection_class=_RecordingConnection
+        )
+        _RecordingConnection.statements.clear()
+
+        for page in range(3):
+            children = [
+                EmitChild(
+                    step_key="record",
+                    actor="wf",
+                    queue="default",
+                    payload={"record": page * 2 + index},
+                    trace_id=f"page{page}-record{index}",
+                    map_index=page * 2 + index,
+                )
+                for index in range(2)
+            ]
+            await emit_batch(
+                pool,
+                wsql,
+                flow_id=flow,
+                source_id=source,
+                worker_id=worker,
+                attempt=attempt,
+                claim_epoch=epoch,
+                children=children,
+                cursor={"page": page},
+                max_in_flight=8,
+            )
+            assert _RecordingConnection.carrier_reads() == 1, (
+                f"page {page} re-read the five map_index carriers"
+            )
+        assert (
+            await admin.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs WHERE parent_id = $1',  # noqa: S608  # Why: test-generated schema identifier; the parent id is $1-bound.
+                source,
+            )
+            == 6
+        )
+    finally:
+        reset_emit_capability_cache(schema)
+        if pool is not None:
+            await pool.close()
+        await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await admin.close()
+
+
+async def test_repeated_bounded_terminal_events_read_the_catalog_once_per_connection_scope(
+    pg_dsn: str,
+) -> None:
+    """The terminal path, not just a direct preflight call, reuses the verdict.
+
+    Two real bounded terminal transactions share one pooled physical
+    connection. The first terminal pays the five-carrier read; the second must
+    not pay it again, while both terminal writes still commit.
+    """
+    from taskq.workflows._emit import ensure_emit_capacity
+    from taskq.workflows.engine import finalize_node
+    from tests._wf_fixtures import (
+        claim_view,
+        seed_flow,
+        seed_ledger_claim,
+        seed_running_node,
+    )
+
+    schema = "cap_cache_terminals_" + new_base62(8, precision="random").lower()
+    admin = await asyncpg.connect(pg_dsn)
+    pool: asyncpg.Pool | None = None
+    try:
+        await _fresh_migrated(admin, schema)
+        reset_emit_capability_cache(schema)
+        wsql = render_workflow_sql(schema)
+        flow = await seed_flow(admin, schema)
+        await ensure_emit_capacity(admin, wsql, flow_id=flow, bound=8)
+        nodes = [
+            await seed_running_node(admin, schema, flow, step_key=step_key)
+            for step_key in ("first", "second")
+        ]
+        claims = [await claim_view(admin, schema, node) for node in nodes]
+        ledger = [
+            await seed_ledger_claim(
+                admin,
+                schema,
+                flow_id=flow,
+                job_id=node,
+                step_key=step_key,
+                attempt=claim[1],
+                epoch=claim[2],
+            )
+            for node, step_key, claim in zip(nodes, ("first", "second"), claims, strict=True)
+        ]
+        pool = await asyncpg.create_pool(
+            pg_dsn, min_size=1, max_size=1, connection_class=_RecordingConnection
+        )
+        _RecordingConnection.statements.clear()
+
+        for node, step_key, claim, claim_ledger in zip(
+            nodes, ("first", "second"), claims, ledger, strict=True
+        ):
+            worker, attempt, epoch = claim
+            ledger_id, claimed_at = claim_ledger
+            result = await finalize_node(
+                pool,
+                wsql,
+                flow_id=flow,
+                job_id=node,
+                step_key=step_key,
+                worker_id=worker,
+                attempt=attempt,
+                claim_epoch=epoch,
+                outcome="succeeded",
+                result={"step": step_key},
+                ledger_id=ledger_id,
+                ledger_claimed_at=claimed_at,
+                emit_capacity=True,
+            )
+            assert result.applied is True
+            assert _RecordingConnection.carrier_reads() == 1, (
+                f"terminal {step_key} re-read the five map_index carriers"
+            )
+        assert (
+            await admin.fetchval(
+                f"SELECT count(*) FROM \"{schema}\".jobs WHERE id = ANY($1) AND status = 'succeeded'",  # noqa: S608  # Why: test-generated schema identifier; node ids are $1-bound and status is a fixed literal.
+                nodes,
+            )
+            == 2
+        )
+    finally:
+        reset_emit_capability_cache(schema)
+        if pool is not None:
+            await pool.close()
+        await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await admin.close()
+
+
+async def test_carrier_width_note_invalidates_a_verdict_on_another_database(
+    pg_dsn: str,
+) -> None:
+    """A live width note invalidates matching verdicts on every scope.
+
+    The two databases legitimately have different carrier widths. The live
+    smallint read on the second database must invalidate the first database's
+    cached bigint verdict; otherwise dropping an object on the first database
+    would be hidden by its terminal fast path.
+    """
+    schema = "cap_note_scope"
+    suffix = new_base62(10, precision="random").lower()
+    db_a = f"taskq_cap_note_a_{suffix}"
+    db_b = f"taskq_cap_note_b_{suffix}"
+    parts = urlsplit(pg_dsn)
+    dsn_a = urlunsplit(parts._replace(path=f"/{db_a}"))
+    dsn_b = urlunsplit(parts._replace(path=f"/{db_b}"))
+    admin = await asyncpg.connect(pg_dsn)
+    first: _RecordingConnection | None = None
+    second: asyncpg.Connection | None = None
+    setup: asyncpg.Connection | None = None
+    try:
+        await admin.execute(f'CREATE DATABASE "{db_a}" TEMPLATE template0')
+        setup = await asyncpg.connect(dsn_a)
+        await setup.execute(f'CREATE SCHEMA "{schema}"')
+        await apply_pending(setup, schema=schema)
+        await setup.close()
+        setup = None
+        await admin.execute(f'CREATE DATABASE "{db_b}" TEMPLATE template0')
+        setup = await asyncpg.connect(dsn_b)
+        await setup.execute(f'CREATE SCHEMA "{schema}"')
+        await apply_pending(setup, schema=schema, phase="pre")
+        await setup.close()
+        setup = None
+
+        reset_emit_capability_cache(schema)
+        first = await asyncpg.connect(dsn_a, connection_class=_RecordingConnection)
+        await verify_emit_capacity_objects(first, schema)
+        second = await asyncpg.connect(dsn_b)
+        assert await resolve_map_index_domain(second, schema) == SMALLINT_MAX
+
+        await first.execute(f'DROP INDEX "{schema}".jobs_wf_emit_park_idx')
+        _RecordingConnection.statements.clear()
+        with pytest.raises(WorkflowWorkerCapabilityError, match="jobs_wf_emit_park_idx"):
+            await verify_emit_capacity_objects(first, schema)
+        assert _RecordingConnection.carrier_reads() == 1, (
+            "the cross-scope width note left the terminal verdict cached"
+        )
+    finally:
+        reset_emit_capability_cache(schema)
+        if setup is not None:
+            await setup.close()
+        if second is not None:
+            await second.close()
+        if first is not None:
+            await first.close()
+        await admin.execute(f'DROP DATABASE IF EXISTS "{db_b}" WITH (FORCE)')
+        await admin.execute(f'DROP DATABASE IF EXISTS "{db_a}" WITH (FORCE)')
+        await admin.close()
+
+
+async def test_schema_reset_invalidates_every_connection_scope(pg_dsn: str) -> None:
+    """A schema reset reaches every physical connection that cached it.
+
+    Both connections first prove that their terminal verdicts are cached. After
+    an object is dropped, one schema-scoped reset must make both connections
+    re-read and refuse; clearing only the most recently used scope would leave
+    the other one fail-open.
+    """
+    schema = "cap_reset_scopes_" + new_base62(8, precision="random").lower()
+    admin = await asyncpg.connect(pg_dsn)
+    first: _RecordingConnection | None = None
+    second: _RecordingConnection | None = None
+    try:
+        await _fresh_migrated(admin, schema)
+        reset_emit_capability_cache(schema)
+        first = await asyncpg.connect(pg_dsn, connection_class=_RecordingConnection)
+        second = await asyncpg.connect(pg_dsn, connection_class=_RecordingConnection)
+        await verify_emit_capacity_objects(first, schema)
+        await verify_emit_capacity_objects(second, schema)
+        _RecordingConnection.statements.clear()
+        await verify_emit_capacity_objects(first, schema)
+        await verify_emit_capacity_objects(second, schema)
+        assert _RecordingConnection.carrier_reads() == 0, (
+            "the two connection scopes did not both retain their terminal verdict"
+        )
+
+        await admin.execute(f'DROP INDEX "{schema}".jobs_wf_emit_park_idx')
+        reset_emit_capability_cache(schema)
+        for conn in (first, second):
+            with pytest.raises(WorkflowWorkerCapabilityError, match="jobs_wf_emit_park_idx"):
+                await verify_emit_capacity_objects(conn, schema)
+        assert _RecordingConnection.carrier_reads() == 2, (
+            "schema reset did not force both connection scopes to re-read the carriers"
+        )
+    finally:
+        reset_emit_capability_cache(schema)
+        if first is not None:
+            await first.close()
+        if second is not None:
+            await second.close()
+        await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await admin.close()

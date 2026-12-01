@@ -19,7 +19,15 @@ import typing
 from collections.abc import Callable
 from typing import cast, overload
 
+from taskq.workflows.api._reflect import CallableMemo
+
 __all__ = ["body_hints", "ctx_input_reads", "inner_fn", "own_source"]
+
+#: The two reflection reads the claim path repeats per step: the body's own
+#: source and its resolved hints, computed once per function object (the
+#: bindings are weak — a body defined per test is collected with its graph).
+_source_memo: CallableMemo[str | None] = CallableMemo()
+_hints_memo: CallableMemo[dict[str, object]] = CallableMemo()
 
 
 @overload
@@ -65,6 +73,11 @@ def own_source(body: object) -> str | None:
     returns ``None`` (the unreadable source — the caller SKIPS: a guess
     is never rejected, a prose stamp is never written)."""
     fn = inner_fn(body)
+    return _source_memo.get(fn, lambda: _read_own_source(fn))
+
+
+def _read_own_source(fn: object) -> str | None:
+    """The verification behind :func:`own_source` (memoized per body)."""
     try:
         # The callable-shaped cast is the seam's boundary: the source
         # reader refuses every non-sourceable shape (builtin, partial,
@@ -141,7 +154,15 @@ def ctx_input_reads(body: object) -> bool | None:
 
 
 def body_hints(body: Callable[..., object]) -> dict[str, object]:
-    """The body's resolved annotation hints (see the module docstring)."""
+    """The body's resolved annotation hints (see the module docstring).
+
+    Memoized per body; the returned dict is the CALLER's copy, so mutating
+    it cannot corrupt the resolution every later rule and codec reads."""
+    return dict(_hints_memo.get(body, lambda: _read_body_hints(body)))
+
+
+def _read_body_hints(body: Callable[..., object]) -> dict[str, object]:
+    """The resolution behind :func:`body_hints` (memoized per body)."""
     try:
         return dict(typing.get_type_hints(body))
     except NameError:

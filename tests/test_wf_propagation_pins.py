@@ -6,11 +6,14 @@ observed and recorded).
 * **fail_closed (the default)** — a parent's TERMINAL failure (the ladder
   exhausted or a non-retryable class) fails the join CLOSED by a
   flow-scoped transition set: the joined node blocks with
-  ``blocking_reason='failed_parent'`` naming the failed parent, the
-  workflow fails (§17.2's cascade — the flow root's flip), and the running
-  peers are PEER-CANCELLED with the record
+  ``blocking_reason='failed_parent'`` naming the failed parent, and the
+  run's other graph members are PEER-CANCELLED with the record
   ``by='peer_failure', cascade_from=<node>`` (the cancel-origin marker +
-  ``metadata.peer_cancel``). The record never shows a hanging join.
+  ``metadata.peer_cancel``). A RESTING peer is cancelled outright; a RUNNING
+  peer takes only its own cooperative phase-1 mark, so the root's failure is
+  withheld until that body unwinds and is then committed by the maintenance
+  leg — never a failed root over an executing peer. The record never shows a
+  hanging join.
 * **collect** — child failures do not cascade: at exhaustion the failure
   fans in as the typed ``FailureInfo`` item (the estate's ``ErrorInfo``
   envelope embedded — never re-spelled) and the join FIRES with the typed
@@ -172,7 +175,16 @@ async def test_pin1_fail_closed_join_resolves_never_hangs(
     assert state["metadata"].get("failed_step") == "c0"
     assert state["status"] == "pending", "blocked is a pending-row representation"
 
-    # §17.2's cascade. the root's flip is the linearization point.
+    # The fail-closed cascade's root verdict. The running peer is left running
+    # under the cooperative phase-1 mark (its body is still executing), so the
+    # root's failure is withheld until it unwinds; the run then terminalizes
+    # through the maintenance leg — never a failed root under an executing peer.
+    flow_state = await node_state(wf_conn, wf_schema, flow_id)
+    assert flow_state["status"] == "running", (
+        f"the root failed while a cooperatively marked peer was still running: {flow_state}"
+    )
+    await _terminalize(wf_conn, wf_schema, children[1], outcome="cancelled")
+    await sweep_join_rederive(module_pg_pool, wf_sql)
     flow_state = await node_state(wf_conn, wf_schema, flow_id)
     assert flow_state["status"] == "failed", "the workflow fails closed"
 
@@ -303,11 +315,10 @@ async def test_pin2_peer_cancel_record(
             "metadata": peer["metadata"],
         },
     )
-    assert peer["status"] == "cancelled", "the running peer is peer-cancelled"
-    assert peer["error_class"] == "CancelledByPeerFailure", (
-        "the `by` leg: the same outcome reads the same way whichever path "
-        "produced it (the cancel-origin doctrine)"
-    )
+    # The running peer takes the cooperative phase-1 mark: it keeps its row
+    # and its claim (its body is still executing) and carries the same
+    # `by` leg as every other peer-cancel representation.
+    assert peer["status"] == "running", "the running peer is cooperatively marked"
     meta = (
         peer["metadata"]
         if isinstance(peer["metadata"], dict)
@@ -318,13 +329,25 @@ async def test_pin2_peer_cancel_record(
     assert record.get("cascade_from") == str(children[0]), (
         f"the record must name the failed node: {record}"
     )
+    assert meta.get("cancel_phase") == "cooperative", meta
 
-    # The third child (pending, never claimed) is also peer-cancelled —
-    # the cascade is set-based over every still-non-terminal peer.
-    peer2 = await wf_conn.fetchval(
-        f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', children[2]
+    # The third child is a running peer too (this map seeds every child as a
+    # running claim), so it takes the same cooperative phase-1 mark: the
+    # winner set is the join's other parents, and a running peer keeps its row
+    # for its own terminal writer.
+    peer2 = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_class, metadata FROM "{wf_schema}".jobs WHERE id = $1',
+        children[2],
     )
-    assert peer2 == "cancelled"
+    assert peer2 is not None
+    assert peer2["status"] == "running"
+    assert peer2["error_class"] is None, dict(peer2)
+    meta2 = (
+        peer2["metadata"]
+        if isinstance(peer2["metadata"], dict)
+        else json.loads(peer2["metadata"] or "{}")
+    )
+    assert (meta2.get("peer_cancel") or {}).get("cascade_from") == str(children[0]), meta2
 
     # The join itself never fired.
     assert await fire_count(wf_conn, wf_schema, join_id) == 0

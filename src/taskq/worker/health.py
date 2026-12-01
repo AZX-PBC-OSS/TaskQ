@@ -912,13 +912,22 @@ def maintenance_health(settings: WorkerSettings) -> MaintenanceHealth:
     # at the same call site, taskq.obs._otel.record_sweep_success)
     # cannot step backwards, so the three-interval bound holds across
     # any wall-clock event.
+    #
+    # The interval is the ARM's own cadence when its setting names one
+    # (a cadence-gated arm, e.g. the hourly step-cache prune) and the
+    # leader's sweep_interval otherwise, so a slow-by-design arm is not
+    # reported stalled between its ordinary passes.
+    cadences: dict[str, float] = _otel._sweep_cadence_cache  # pyright: ignore[reportPrivateUsage]  # Why: same singleton-cache rationale as above.
     now = time.monotonic()
     for sweep_name, stamp in success_stamps.items():
         staleness = now - stamp
         # Three whole intervals without a success is a stalled sweep, not a
         # slow one: one missed interval is jitter, two is suspicion, three
         # means no completion has landed for the sweep's own cadence at all.
-        if staleness > 3 * settings.sweep_interval:
+        # Clamp to sweep_interval because the sweep loop wakes at most once
+        # per sweep_interval even when an operator configures a shorter period.
+        interval = max(cadences.get(sweep_name, settings.sweep_interval), settings.sweep_interval)
+        if staleness > 3 * interval:
             degraded = True
             reasons.append(f"sweep={sweep_name} stalled {int(staleness)}s")
 

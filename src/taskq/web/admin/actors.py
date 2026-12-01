@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
 from taskq.actor_config_ops import deregister_actor, list_actor_summaries
+from taskq.backend._dispatch import invalidate_queue_mode_caches
 from taskq.exceptions import ActorDeregistrationError, ActorNotFoundError
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
@@ -207,6 +208,11 @@ def register(router: APIRouter) -> None:
                     "terminal_jobs_remaining": result.terminal_jobs_remaining,
                 },
             )
+
+        if result.queue_purged:
+            # The audit's outer transaction outlives deregister_actor's inner
+            # one; clear again after commit to catch any refill in that window.
+            invalidate_queue_mode_caches()
 
         return RedirectResponse(
             url=f"{base_path}/actors?notice=deregistered",

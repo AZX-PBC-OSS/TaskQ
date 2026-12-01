@@ -217,7 +217,12 @@ async def _run_escalate_exhaust_estate(
     ``assert_seat_pairing`` asserts the exhaust seat's own
     ``EmitWakeResult`` against the intermediate intent row."""
     suffix = new_uuid().hex[:12]
-    bound = 2
+    # THE DECLARED BOUND IS ONE PAGE. The exhaust settles the run's unparked
+    # resting members (the emitted child is cancelled with the root), so at
+    # the seat's drain instant the parked source alone fits the bound; the
+    # escalation consumer row - the one live non-root row left - is what
+    # fills it, and that single unit is enough to make the source unfittable.
+    bound = 1
     # late-bound once create_flow has produced the identities the loop body
     # polls for (the estate construction order, not a product fact).
     target: list[tuple[JobId, JobId]] = []
@@ -497,9 +502,10 @@ async def _run_escalate_exhaust_estate(
         #      terminal root refuses the CAS and the intent stays PENDING
         #      (wake=1, handled=0); if the escalation consumer row was
         #      materialized first, the full charge (the derived observation
-        #      counts every live non-root row: the gated child + the
-        #      escalation job) leaves no fitting candidate and the drain
-        #      itself COMPLETES the intent (handled=1). The pairing between
+        #      counts every live non-root row, and the exhaust left exactly
+        #      one: the escalation job, which alone fills the one-page
+        #      bound) leaves no fitting candidate and the drain itself
+        #      COMPLETES the intent (handled=1). The pairing between
         #      the seat's own EmitWakeResult and the intermediate intent
         #      row is the law under test — each control pins it exactly
         #      (the deterministic controls pin one arm alone). The
@@ -563,7 +569,7 @@ async def test_escalate_policy_exhaust_with_a_live_parked_waiter_enqueues_exactl
     leaves the intent pending, the completion-law arm (the escalation row
     materialized first, no fitting candidate) completes it — and the
     waiter stays unpromoted."""
-    bound = 2
+    bound = 1
 
     def assert_seat_pairing(seat_result: EmitWakeResult, intent: dict[str, int]) -> None:
         shape = ((seat_result.promoted, seat_result.intent_completed, seat_result.missed), intent)
@@ -593,7 +599,7 @@ async def test_escalate_exhaust_drain_sees_a_fitting_candidate_and_the_terminal_
     the terminal root refuses the CAS — the seat misses without marking
     handled, the intent stays pending, and the waiter is unpromoted; the
     explicit post-tick drain then completes the intent."""
-    bound = 2
+    bound = 1
 
     async def on_drain_entry(jobs: list[asyncpg.Record], intent: dict[str, int]) -> None:
         assert len(jobs) == 0, jobs
@@ -625,7 +631,7 @@ async def test_escalate_exhaust_drain_sees_a_full_charge_and_completes_the_inten
     drain's fresh observation, the full charge leaves no fitting
     candidate, and the drain itself completes the intent (handled=1) with
     the waiter still unpromoted."""
-    bound = 2
+    bound = 1
 
     async def on_drain_entry(jobs: list[asyncpg.Record], intent: dict[str, int]) -> None:
         assert len(jobs) == 1, jobs

@@ -214,11 +214,14 @@ class SignalChannel:
         return declared
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class CompiledWorkflow:
     """The compile's product: the spelled graph, lowered-ready — the same
     module compiles to the same graph, byte-stable (the Mermaid golden's
-    law). Validation and Mermaid are PURE functions of this object."""
+    law). Validation and Mermaid are PURE functions of this object.
+
+    ``weakref_slot``: the validation verdict memo keys on the graph's
+    identity, so a per-request compile leaves no verdict behind."""
 
     name: str
     nodes: dict[str, NodeDecl]

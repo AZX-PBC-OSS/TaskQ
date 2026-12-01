@@ -20,7 +20,7 @@ from taskq.context import JobContext
 from taskq.settings import WorkerSettings
 from taskq.testing.actor import EmptyPayload
 from taskq.testing.jobs import make_job_row
-from taskq.worker.deps import WorkerDeps
+from taskq.worker.deps import JobDmlWindow, WorkerDeps
 from taskq.worker.run import producer_loop
 from taskq.worker.shutdown import ShutdownPhase, drain_local_queue_to_pending
 
@@ -652,6 +652,7 @@ def _producer_deps(pool: object) -> SimpleNamespace:
         ),
         disowned_jobs=set(),
         dispatcher_pool=pool,
+        job_dml_window=JobDmlWindow(),
     )
 
 

@@ -770,15 +770,12 @@ running_identities AS (
 -- IS known: the post-claim acquire_for_actor, the admission authority,
 -- resolves the concrete name from the payload and denies (snooze) when
 -- that key's bucket is full: the gate below is a damper, never the
--- enforcement. "Live" mirrors the acquire statement's acquirability
--- predicate exactly (taskq.ratelimit.reservation): a held row whose
--- lease has not yet expired, with the deliberate clock swap to
--- statement_timestamp() (STABLE), the same two-clock doctrine the
--- candidates laterals keep, so the liveness bound can ride
--- reservation_slots_lease_expires_idx as an Index Cond and the whole
--- statement keeps one snapshot. A lease that expires mid-statement
--- reads as held, a conservative under-admission for one round,
--- self-correcting on the next.
+-- enforcement. Only LIVE, WORKER-LEASED holders enter this fold: durable
+-- non-worker holds take no consumer slot and must not starve an actor.
+-- Lease liveness uses statement_timestamp() for one snapshot and the lease
+-- index. The free-slot laterals still mirror acquire exactly, so a
+-- NULL-leased sibling consumes capacity once a worker lease brings its
+-- static bucket into the fold.
 --
 -- Best-effort under concurrent dispatchers, on the same doctrine as
 -- the cap-gated running count in per_actor_capacity above: this
@@ -801,6 +798,7 @@ reservation_holdings AS (
     SELECT rs.bucket_name, rs.job_id
     FROM "{schema}".reservation_slots rs
     WHERE rs.job_id IS NOT NULL
+      AND rs.held_by_worker_id IS NOT NULL
       AND NOT rs.keyed
       AND (rs.lease_expires_at IS NULL OR rs.lease_expires_at >= statement_timestamp())
   ) lh

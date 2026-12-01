@@ -326,10 +326,11 @@ async def test_attack_two_cascades_overlapping_peer_sets(
     wf_schema: str,
     wf_sql: WorkflowSql,
 ) -> None:
-    """Two failing children sharing a peer (child P is the peer of both
-    failing nodes' joins... here: two joins, each fail_closed, one node
-    common). Both cascades run concurrently: both joins named, the common
-    peer cancelled exactly once, the flow failed."""
+    """Two failing children sharing a running peer (two fail_closed joins with
+    one common peer). Both cascades run concurrently: both joins are marked
+    failed_parent, the shared running peer receives the cooperative cancel mark
+    while holding the flow root open, and once the peer unwinds the maintenance
+    sweep fails the flow."""
     flow_id = await seed_flow(wf_conn, wf_schema)
     join_a = await seed_join(wf_conn, wf_schema, flow_id, step_key="ja", deps=2)
     join_b = await seed_join(wf_conn, wf_schema, flow_id, step_key="jb", deps=2)
@@ -346,6 +347,9 @@ async def test_attack_two_cascades_overlapping_peer_sets(
     )
     f1_ledger, f1_claimed_at = await seed_ledger_claim(
         wf_conn, wf_schema, flow_id=flow_id, job_id=f1, step_key="f1", attempt=1, epoch=0
+    )
+    common_ledger, common_claimed_at = await seed_ledger_claim(
+        wf_conn, wf_schema, flow_id=flow_id, job_id=common, step_key="common", attempt=1, epoch=0
     )
     await asyncio.gather(
         finalize_node(
@@ -379,12 +383,22 @@ async def test_attack_two_cascades_overlapping_peer_sets(
     )
 
     common_row = await wf_conn.fetchrow(
-        f'SELECT status, error_class, metadata FROM "{wf_schema}".jobs WHERE id = $1', common
+        f'SELECT status, cancel_phase, error_class, metadata FROM "{wf_schema}".jobs WHERE id = $1',
+        common,
     )
     assert common_row is not None
-    assert common_row["status"] == "cancelled", (
-        f"the shared peer escaped both cascades: {common_row['status']}"
+    common_meta = (
+        json.loads(common_row["metadata"])
+        if isinstance(common_row["metadata"], str)
+        else common_row["metadata"]
     )
+    assert common_row["status"] == "running", (
+        f"the shared running peer must unwind cooperatively: {common_row['status']}"
+    )
+    assert common_row["cancel_phase"] == 1
+    assert common_meta.get("cancel_phase") == "cooperative"
+    assert common_meta.get("peer_cancel", {}).get("by") == "peer_failure"
+    assert common_meta.get("peer_cancel", {}).get("cascade_from") in {str(f0), str(f1)}
     for j in (join_a, join_b):
         state = await node_state(wf_conn, wf_schema, j)
         assert state["metadata"].get("blocking_reason") == "failed_parent", (
@@ -392,7 +406,31 @@ async def test_attack_two_cascades_overlapping_peer_sets(
         )
         assert await fire_count(wf_conn, wf_schema, j) == 0
     root = await node_state(wf_conn, wf_schema, flow_id)
-    assert root["status"] == "failed"
+    assert root["status"] == "running"
+
+    await finalize_node(
+        module_pg_pool,
+        wf_sql,
+        flow_id=flow_id,
+        job_id=common,
+        step_key="common",
+        worker_id=(await claim_view(wf_conn, wf_schema, common))[0],
+        attempt=1,
+        claim_epoch=0,
+        outcome="succeeded",
+        result={"ok": True},
+        ledger_id=common_ledger,
+        ledger_claimed_at=common_claimed_at,
+    )
+    common_after = await wf_conn.fetchrow(
+        f'SELECT status, error_class FROM "{wf_schema}".jobs WHERE id = $1', common
+    )
+    assert common_after is not None
+    assert common_after["status"] == "cancelled"
+    assert common_after["error_class"] == "CancelledByPeerFailure"
+    await sweep_join_rederive(module_pg_pool, wf_sql)
+    root_after = await node_state(wf_conn, wf_schema, flow_id)
+    assert root_after["status"] == "failed"
 
 
 # ── Probe 6: the mixed-policy node (fail_closed + collect consumers) ────

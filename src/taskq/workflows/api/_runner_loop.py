@@ -13,6 +13,7 @@ driver here.
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
@@ -24,7 +25,7 @@ import structlog
 from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str
 from taskq.backend._protocol import JobId
-from taskq.constants import ERROR_CLASS_MAX_ATTEMPTS_EXCEEDED
+from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE, ERROR_CLASS_MAX_ATTEMPTS_EXCEEDED
 from taskq.context import CancelOrigin
 from taskq.exceptions import RetryAfter, Snooze
 from taskq.obs import get_logger
@@ -35,7 +36,7 @@ from taskq.workflows.api._attempt import AttemptClaim, repend_attempt
 from taskq.workflows.api._ctx import build_step_context
 from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
-from taskq.workflows.api._runner_codec import encode_result, jsonable
+from taskq.workflows.api._runner_codec import FLOW_INPUT_UNREAD, encode_result, jsonable
 from taskq.workflows.api._runner_errors import EmitOutsideChainSourceError, WorkflowRunError
 from taskq.workflows.api._runner_ladder import (
     deterministic_failure_leaf,
@@ -323,6 +324,7 @@ class LoopOps(_LoopHost):
         *,
         claim_epoch: int,
         ledger_claimed_at: Any = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
         # Required (no default): the driver's success finalizes fork the
         # loop-sourced map's children and join, and those rows resolve the
         # run's per-call override — an omission here re-opens the dropped-
@@ -383,15 +385,16 @@ class LoopOps(_LoopHost):
                 emitter,
                 claim_epoch=claim_epoch,
                 ledger_claimed_at=ledger_claimed_at,
+                flow_input=flow_input,
                 run_priority=run_priority,
                 cancel_state=cancel_state,
             )
         except asyncio.CancelledError as cancelled:
             # The local body/terminal arms fence the claim they hold. This
             # operator recovery covers the other real cancellation points
-            # after an iteration INSERT: the flow-input read before the body,
-            # and the post-commit claim return whose LedgerClaim never reached
-            # a local variable. It is scoped to THIS physical attempt + epoch.
+            # after an iteration INSERT: an unfolded flow-input read before
+            # the body, and the post-commit claim return whose LedgerClaim
+            # never reached a local variable. It is scoped to THIS attempt + epoch.
             # A shutdown cancel does not sweep here: its deferred/awaited
             # iteration is resumable state, not an operator-terminal phantom.
             if cancel_state is not None and cancel_state.cancel_origin is CancelOrigin.OPERATOR:
@@ -428,6 +431,7 @@ class LoopOps(_LoopHost):
         *,
         claim_epoch: int,
         ledger_claimed_at: Any = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
         run_priority: int | None,
         cancel_state: CancelCarrier | None,
     ) -> LoopEchoOutcome | None:
@@ -632,7 +636,13 @@ class LoopOps(_LoopHost):
                     attempt=attempt,
                     pool=self.pool,
                     wsql=self.wsql,
-                    input=await self._flow_input(flow_id),
+                    input=(
+                        await self._flow_input(flow_id)
+                        if flow_input is FLOW_INPUT_UNREAD
+                        # The old per-iteration read decoded a fresh value; do
+                        # not let one body mutate the folded value's successors.
+                        else copy.deepcopy(flow_input)
+                    ),
                     is_loop=True,
                     ledger_id=ledger_id,
                     workflow_name=self.compiled.name,
@@ -1116,6 +1126,10 @@ class LoopOps(_LoopHost):
             ESCALATION_STEP_KEY,
             escalation_bindings,
         )
+        from taskq.workflows.api._runner_exit import (
+            _notify_cancel_targets,  # pyright: ignore[reportPrivateUsage]  # Why: one transport owner and one decoder for every cancel seat — they stay in the module their transport pins cover.
+            _notify_targets_from,  # pyright: ignore[reportPrivateUsage]  # Why: same seat, same owner.
+        )
         from taskq.workflows.api._sql_loop import (
             ITERATION_STATE_CAP_EXHAUSTED,
             LOOP_ERROR_BODY,
@@ -1144,6 +1158,13 @@ class LoopOps(_LoopHost):
             if loop_spec is not None:
                 policy = loop_spec.on_exhausted
         async with self.pool.acquire() as conn, conn.transaction():
+            # THE ROOT-FIRST SNAPSHOT: take the run root's arbitration lock
+            # before the exhaust statement, so any child a concurrent fork
+            # committed while this transaction waited is visible to the
+            # statement's own snapshot (and the ordering stays root -> node,
+            # the order every other seat uses).
+            await conn.fetchval(self.wsql.emit_root_lock, flow_id)
+            notify_targets: list[dict[str, Any]] = []
             result = await conn.fetchrow(
                 render_loop_sql(LOOP_EXHAUST_SQL, self.schema),
                 row["id"],
@@ -1175,6 +1196,17 @@ class LoopOps(_LoopHost):
             else:
                 cancelled_run = False
                 intent_created = False
+                # The settled siblings' claims: the statement fenced the ones
+                # its snapshot could see, this pass covers a claim that
+                # committed while it waited on a sibling's row lock.
+                cancelled_siblings = list(result["cancelled_sibling_ids"] or ())
+                if cancelled_siblings:
+                    await conn.execute(
+                        self.wsql.fence_cancelled_claims,
+                        cancelled_siblings,
+                        CANCEL_ORIGIN_PEER_FAILURE,
+                    )
+                notify_targets = _notify_targets_from(result["notify_targets"])
                 if self._emit_capacity:
                     from taskq.workflows._emit import emit_capacity_event
 
@@ -1223,6 +1255,11 @@ class LoopOps(_LoopHost):
         # above returns without draining: another writer won the exhaust CAS
         # and its own route owns that crossing's single post-COMMIT pass.
         await self._drain_created_intent(flow_id, intent_created)
+        if not cancelled_run and notify_targets:
+            # STRICTLY POST-COMMIT: the siblings this exhaustion marked
+            # cooperatively are still running; the knock tells their workers the
+            # mark landed (the heartbeat cancel poll is the durable backstop).
+            await _notify_cancel_targets(schema=self.schema, pool=self.pool, targets=notify_targets)
         if cancelled_run:
             # The cancelled run's terminal, through the engine's own door: the
             # step ledger, the attempt record, the state_change event, the
@@ -1266,6 +1303,7 @@ class LoopOps(_LoopHost):
             attempt=attempt,
             claim_epoch=claim_epoch,
             acquire_timeout=self._acquire_timeout,
+            prefer_sql=self.wsql.prefer_sql,
         )
         logger.info(
             "loop.cancelled-terminal",

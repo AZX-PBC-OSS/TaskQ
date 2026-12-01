@@ -79,11 +79,15 @@ async def _dispatch_batch(
     # the NULL headroom), so capacity can always be taken and a
     # saturated actor drains the moment a slot frees.
     #
-    # Two scoping rules mirror the PG gate's:
+    # Three scoping rules mirror the PG gate's:
     #   * keyed buckets are excluded from the holder derivation: their
     #     concrete names are payload-derived per job, so claim time
     #     cannot know which pending row needs them; their caps stay
     #     enforced in the consumer's post-claim acquire (the authority).
+    #   * non-worker-leased holds (worker_id None) are excluded from the
+    #     holder derivation too: only a worker lease is what a claim
+    #     competes for, so folding a durable hold in would clamp the
+    #     actor's admission to a bucket it may never lease in.
     #   * queue-cap buckets (taskq:global:queue:{queue}) fold per
     #     (actor, queue), not per actor: a queue cap binds per queue,
     #     so queue X's saturation must not zero the actor's claims on
@@ -118,6 +122,10 @@ async def _dispatch_batch(
                 # derivation (PG: reservation_holdings' not rs.keyed);
                 # free-slot counting above still covers the whole bucket.
                 if slot.keyed:
+                    continue
+                # Durable non-worker holds take no consumer slot and stay
+                # out of the fold (PG: held_by_worker_id IS NOT NULL).
+                if slot.worker_id is None:
                     continue
                 # The PG join keys on jobs.id = reservation_slots.job_id;
                 # the store is keyed by JobId (a UUID NewType), the slot
@@ -235,10 +243,10 @@ async def _dispatch_batch(
             # live-held static bucket with fewer acquirable slots than the
             # residual clamps admission to the acquirable count, zero
             # when full, so a saturated actor's rows are not claimed
-            # into consumer slots that can only deny them. Keyed buckets
-            # never reach this map (excluded upstream, mirroring PG's
-            # reservation_holdings), and queue-cap buckets fold per queue
-            # below: the two scoping rules.
+            # into consumer slots that can only deny them. Keyed and
+            # non-worker-leased rows never reach this map (excluded
+            # upstream, mirroring PG's reservation_holdings), and
+            # queue-cap buckets fold per queue below: the scoping rules.
             _headroom = reservation_headroom.get(_actor)
             if _headroom is not None and _headroom < _residual:
                 _residual = _headroom

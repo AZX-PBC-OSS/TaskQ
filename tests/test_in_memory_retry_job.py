@@ -223,6 +223,33 @@ class TestInMemoryRetryJob:
             "tests/test_rt_diff_terminal.py)."
         )
 
+    async def test_retry_strips_the_previous_episodes_workflow_markers(self) -> None:
+        """The in-memory twin applies the same seven-key episode strip as PG,
+        while preserving unrelated caller metadata."""
+        backend = _make_backend()
+        job_id = await _enqueue_job(backend)
+        row = backend._jobs[job_id]
+        backend._jobs[job_id] = replace(
+            row,
+            status="cancelled",
+            metadata={
+                "wf_emit_reservation": {"version": 1, "width": 2},
+                "blocking_reason": "backpressure",
+                "wf_deferral": {"attempt": 1},
+                "wf_emit_backpressure": {"page_width": 2},
+                "wf_not_draining": {"reason": "terminal_root"},
+                "cancel_phase": "cooperative",
+                "peer_cancel": {"by": "peer_failure"},
+                "keep": "caller-owned",
+            },
+        )
+
+        assert await backend.retry_job(job_id) is True
+
+        row = await backend.get(job_id)
+        assert row is not None
+        assert row.metadata == {"keep": "caller-owned"}
+
     async def test_retry_clears_result_fields(self) -> None:
         """retry_job clears result, result_size_bytes, and result_expires_at."""
         backend = _make_backend()

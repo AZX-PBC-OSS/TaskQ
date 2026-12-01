@@ -7,7 +7,7 @@ following the :mod:`taskq.testing._runner` pattern.
 
 from dataclasses import replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Final, Literal
 from uuid import UUID
 
 import structlog
@@ -751,6 +751,21 @@ async def _mark_abandoned(
     return True
 
 
+#: The metadata keys a manual re-arm strips (the PG ``retry_job`` statement's
+#: subtraction, mirrored so the two backends hand back the same row shape).
+_RETRY_JOB_EPISODE_METADATA_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "wf_emit_reservation",
+        "blocking_reason",
+        "wf_deferral",
+        "wf_emit_backpressure",
+        "wf_not_draining",
+        "cancel_phase",
+        "peer_cancel",
+    }
+)
+
+
 async def _retry_job(self: "InMemoryBackend", job_id: JobId) -> bool:
     row = self._jobs.get(job_id)
     # An operator re-run is "run this again", so every state a job can
@@ -816,6 +831,17 @@ async def _retry_job(self: "InMemoryBackend", job_id: JobId) -> bool:
         result=None,
         result_size_bytes=None,
         result_expires_at=None,
+        # THE MANUAL RE-ARM'S DEFENSIVE STRIP, the twin of the PG statement's
+        # metadata subtraction: a re-armed row carries no old episode's keys
+        # into its new one (the reservation, the park marker family, the
+        # terminal-fence stamp, and the cooperative cancel marks — a
+        # peer-cancelled or loop-exhausted row would otherwise look cancelled
+        # forever on both backends).
+        metadata={
+            key: value
+            for key, value in row.metadata.items()
+            if key not in _RETRY_JOB_EPISODE_METADATA_KEYS
+        },
     )
     # Batch-status reconciliation, the twin of the PG statement's
     # reopened CTE (_sql_templates.py retry_job): a re-pended member

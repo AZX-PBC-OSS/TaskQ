@@ -5,10 +5,10 @@ functions.  :class:`~taskq.backend.postgres.PostgresBackend` methods
 are thin wrappers that delegate.
 
 The worker-side :class:`QueueModeCache` also lives here: the resolver it
-caches is defined one screen above it, and the queue-ops seam
-(:mod:`taskq.worker.queue_ops`) reaches it through
-:func:`invalidate_queue_mode_caches` rather than holding a backend
-reference, worker → backend is the correct layer direction.
+caches is defined one screen above it, and the queue-writing operator
+seams reach it through :func:`invalidate_queue_mode_caches` rather than
+holding a backend reference, worker → backend is the correct layer
+direction.
 """
 
 import asyncio
@@ -63,7 +63,7 @@ __all__ = [
 ]
 
 
-QUEUE_MODE_CACHE_TTL_SECONDS: Final[float] = 5.0
+QUEUE_MODE_CACHE_TTL_SECONDS: Final[float] = 30.0
 """How long a worker-side queue-mode resolution stays fresh.
 
 Bounds the trade the cache makes: a mode flip (strict_fifo ↔ round_robin)
@@ -75,9 +75,12 @@ bounded fairness degradation, never a correctness one: the strict-FIFO
 variant is the round-robin CTE with no-op fairness ranks, so a batch
 dispatched under a stale strict mode still admits and orders by
 priority/scheduled_at, only cohort interleaving waits out the TTL.
-5 s matches the notify fallback poll cadence (notify_poll_interval), the
-system's existing bound for how stale a worker's view of the database
-may be before it re-reads on its own.
+Deliberately several times the notify fallback poll cadence
+(notify_poll_interval, 5 s at the default): a TTL equal to that cadence
+expires on the same jittered boundary the idle poll arrives on, so about
+half of a fleet's idle polls missed the cache and re-ran the ``queues``
+read. 30 s keeps the resolve off the idle poll path entirely while a
+mode flip still lands inside one dispatch round of the next refill.
 """
 
 _live_queue_mode_caches: "weakref.WeakSet[QueueModeCache]" = weakref.WeakSet()
@@ -114,10 +117,9 @@ class QueueModeCache:
 
     Concurrency: the dispatch loop is single-per-worker, and no method
     here awaits, every mutation is one event-loop step, so entries are
-    never observed torn and no lock is needed. A backend shared by
-    concurrent dispatch callers on one loop can only race two misses
-    into duplicate resolves; both stores write the same freshly read
-    data, so last-write-wins is benign.
+    never observed torn and no lock is needed. Concurrent callers can
+    race two misses into duplicate resolves; invalidation generations
+    keep an older resolve from repopulating a cleared cache.
 
     Negative caching: a queue with no ``queues`` row is cached as
     ``strict_fifo`` (the resolver's fallback) with the same TTL, an
@@ -137,6 +139,7 @@ class QueueModeCache:
         self._ttl_seconds = ttl_seconds
         self._clock = clock
         self._entries: dict[str, tuple[str, float]] = {}
+        self._generation = 0
         _live_queue_mode_caches.add(self)
 
     def resolved_modes(self, queues: list[str]) -> set[str] | None:
@@ -159,28 +162,43 @@ class QueueModeCache:
             modes.add(entry[0])
         return modes
 
-    def store(self, modes_by_queue: dict[str, str]) -> None:
+    @property
+    def generation(self) -> int:
+        """The invalidation generation a resolve must still match to store."""
+        return self._generation
+
+    def store(
+        self,
+        modes_by_queue: dict[str, str],
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
         """Record freshly resolved per-queue modes, stamped now.
 
         Merges rather than replaces: a backend dispatching different
         queue lists keeps each list's entries without the others wiping
-        them.
+        them. A resolve that crossed invalidation is discarded instead of
+        refilling the cleared cache with the older database snapshot.
         """
+        if expected_generation is not None and expected_generation != self._generation:
+            return
         now = self._clock()
         for queue, mode in modes_by_queue.items():
             self._entries[queue] = (mode, now)
 
     def clear(self) -> None:
-        """Drop every entry so the next dispatch re-resolves."""
+        """Drop every entry and invalidate any resolve already in flight."""
+        self._generation += 1
         self._entries.clear()
 
 
 def invalidate_queue_mode_caches() -> int:
     """Clear every live queue-mode cache in this process.
 
-    Called wherever this process writes the ``queues`` table (the
-    queue-ops seam): the process that changed a mode must not keep
-    serving it stale for a TTL. Returns the number of caches cleared ,
+    Called wherever this process writes the ``queues`` table (queue ops,
+    actor-queue moves, and actor deregistration's queue purge): the
+    process that changed a mode must not keep serving it stale for a TTL.
+    Returns the number of caches cleared,
     zero in a CLI-only process with no live backends, which is the
     common case (operators usually run queue ops out of process).
     """
@@ -301,6 +319,9 @@ async def _dispatch_batch(
                 queue_mode_cache.resolved_modes(queues) if queue_mode_cache is not None else None
             )
             if queue_modes is None:
+                resolve_generation = (
+                    queue_mode_cache.generation if queue_mode_cache is not None else None
+                )
                 # Mode resolution runs before the dispatch CTE is issued, so
                 # a failure here never reaches the dispatch helper's own
                 # telemetry. Recording the round here keeps the whole
@@ -315,7 +336,10 @@ async def _dispatch_batch(
                     record_dispatch_failure(queue_attr)
                     raise
                 if queue_mode_cache is not None:
-                    queue_mode_cache.store(modes_by_queue)
+                    queue_mode_cache.store(
+                        modes_by_queue,
+                        expected_generation=resolve_generation,
+                    )
                 # An empty queue list resolves to the strict variant (the
                 # resolver's own empty-list contract); every non-empty
                 # list yields at least one entry.

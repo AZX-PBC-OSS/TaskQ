@@ -10,6 +10,10 @@ back from the captured run (BUILD-PROTOCOL §2/§3).
 
 from __future__ import annotations
 
+import gc
+import typing
+import weakref
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -22,6 +26,7 @@ from taskq.workflows import (
     WorkflowBuildError,
     build,
     gather,
+    loop,
     sink,
     step,
 )
@@ -478,3 +483,411 @@ def test_differing_redefinition_refused() -> None:
     with pytest.raises(DuplicateWorkflowError):
         get_registry().register(WorkflowDef(name="shadow", bodies={"produce": _annotated_body}))
     _ = (Promise, step, gather, build, sink, WorkflowBuildError)
+
+
+# ── the claim path's reflection memos + the verdict memo ────────────────
+
+
+def _counting_reads(kind: str, original: Any, reads: dict[str, int]) -> Any:
+    """A delegating spy over one stdlib reflection read, counting only the
+    reads of the test's own body — unrelated machinery keeps its normal
+    behaviour."""
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        if args and getattr(args[0], "__name__", "") == "repeated_body":
+            reads[kind] = reads.get(kind, 0) + 1
+        return original(*args, **kwargs)
+
+    return spy
+
+
+def test_the_reflection_reads_run_once_per_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The claim path's reflection is a fact about the FUNCTION, read
+    once: the source inspection, the type-hint resolution and the
+    signature inspection each execute ONCE for a repeatedly-consulted
+    body, and every repeat answers byte-identically."""
+    from taskq.workflows.api import _deps, _hints
+    from taskq.workflows.api._deps import deps_param_declared
+    from taskq.workflows.api._hints import body_hints, own_source
+
+    async def repeated_body(ctx: StepContext, params: Ingest) -> Report:
+        return Report(ref=params.doc_id)
+
+    reads: dict[str, int] = {}
+    monkeypatch.setattr(
+        _hints.inspect, "getsource", _counting_reads("source", _hints.inspect.getsource, reads)
+    )
+    monkeypatch.setattr(
+        typing, "get_type_hints", _counting_reads("hints", typing.get_type_hints, reads)
+    )
+    monkeypatch.setattr(
+        _deps.inspect, "signature", _counting_reads("signature", _deps.inspect.signature, reads)
+    )
+
+    sources = {own_source(repeated_body) for _ in range(5)}
+    hints = [body_hints(repeated_body) for _ in range(5)]
+    verdicts = {deps_param_declared(repeated_body, 0) for _ in range(5)}
+    assert deps_param_declared(repeated_body, 1) is False
+
+    assert reads == {"source": 1, "hints": 1, "signature": 1}, (
+        f"the reflection ran per call instead of per body: {reads}"
+    )
+    assert len(sources) == 1 and None not in sources
+    assert all(resolved == hints[0] for resolved in hints)
+    assert verdicts == {True}
+
+
+def test_body_hints_hands_each_caller_its_own_copy() -> None:
+    """A caller mutating the returned hints cannot corrupt the cached
+    resolution every later rule and codec reads."""
+    from taskq.workflows.api._hints import body_hints
+
+    first = body_hints(_annotated_body)
+    first.clear()
+    first["return"] = "corrupted"
+    again = body_hints(_annotated_body)
+    assert again["return"] is Report
+    assert list(again) == ["ctx", "params", "return"]
+
+
+def test_the_reflection_memos_release_a_dynamic_body() -> None:
+    """A dynamically defined body (the test-local shape) is collected once
+    nothing references it: the memos hold their keys weakly, so a body
+    minted per test cannot accumulate memory in a long-lived worker."""
+    from taskq.workflows.api._deps import deps_param_declared
+    from taskq.workflows.api._hints import body_hints, own_source
+    from taskq.workflows.api._runner import FlowRunner
+
+    def mint() -> weakref.ref[object]:
+        async def dynamic_body(ctx: StepContext, params: Ingest) -> Report:
+            return Report(ref=params.doc_id)
+
+        own_source(dynamic_body)
+        body_hints(dynamic_body)
+        deps_param_declared(dynamic_body, 0)
+        runner = object.__new__(FlowRunner)  # the pure hash read needs no runner resources
+        assert runner._body_code_version("dynamic", None, dynamic_body) is not None  # pyright: ignore[reportPrivateUsage]  # Why: the code-version memo is the fourth cache whose key lifetime this pin owns.
+        return weakref.ref(dynamic_body)
+
+    reference = mint()
+    gc.collect()
+    assert reference() is None, "the reflection memo pinned a body nothing else references"
+
+
+def test_the_hints_memo_releases_a_dynamic_class_body_cycle() -> None:
+    """A resolved hint may own its body through the defining class. The
+    cache must not turn that collectable class/body cycle into a root."""
+    from taskq.workflows.api._hints import body_hints
+
+    def mint() -> weakref.ref[object]:
+        class DynamicReport(BaseModel):
+            ref: str
+
+            @staticmethod
+            async def body(ctx: StepContext, params: Ingest) -> DynamicReport:
+                return DynamicReport(ref=params.doc_id)
+
+        body = DynamicReport.body
+        body.__annotations__["return"] = DynamicReport
+        assert body_hints(body)["return"] is DynamicReport
+        return weakref.ref(body)
+
+    reference = mint()
+    gc.collect()
+    assert reference() is None, "the hints memo's value rooted its weakly held body"
+
+
+def test_function_owned_memos_do_not_cross_a_wraps_boundary() -> None:
+    """``wraps`` copies a function's dictionary. A wrapper's subsequent
+    annotation edit must not inherit the wrapped function's cached hints."""
+    from functools import wraps
+
+    from taskq.workflows.api._hints import body_hints
+
+    async def wrapped_body(ctx: StepContext, params: Ingest) -> Report:
+        return Report(ref=params.doc_id)
+
+    assert body_hints(wrapped_body)["return"] is Report
+
+    @wraps(wrapped_body)
+    async def wrapper_body(ctx: StepContext, params: Ingest) -> Report:
+        return await wrapped_body(ctx, params)
+
+    wrapper_body.__annotations__["return"] = Unrelated
+    assert body_hints(wrapper_body)["return"] is Unrelated
+    assert body_hints(wrapped_body)["return"] is Report
+
+
+def test_equal_callable_objects_keep_distinct_signature_verdicts() -> None:
+    """Callable identity, not author-defined value equality, keys the
+    signature verdict: two distinct callable objects may compare equal
+    while declaring different dependency-injection shapes."""
+    from taskq.workflows.api._deps import deps_param_declared
+
+    class EqualCallable:
+        def __hash__(self) -> int:
+            return 1
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, EqualCallable)
+
+    class WithoutDeps(EqualCallable):
+        async def __call__(self, ctx: StepContext, params: Ingest) -> Report:
+            return Report(ref=params.doc_id)
+
+    class WithDeps(EqualCallable):
+        async def __call__(self, ctx: StepContext, params: Ingest, deps: object) -> Report:
+            return Report(ref=params.doc_id)
+
+    without_deps = WithoutDeps()
+    with_deps = WithDeps()
+    assert without_deps == with_deps  # the hostile equality relation is real
+    assert deps_param_declared(without_deps, 0) is True
+    assert deps_param_declared(with_deps, 0) is False
+
+
+def test_an_equal_callable_replacement_changes_the_graph_shape() -> None:
+    """A node body replaced after a clean verdict is a new validation
+    input even when its author-defined equality matches the old body."""
+    from taskq.workflows.api._validate import validate_compiled
+
+    class EqualCallable:
+        def __hash__(self) -> int:
+            return 1
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, EqualCallable)
+
+    class WithoutDeps(EqualCallable):
+        __annotations__ = {"ctx": StepContext, "params": Ingest, "return": Report}
+
+        async def __call__(self, ctx: StepContext, params: Ingest) -> Report:
+            return Report(ref=params.doc_id)
+
+    class WithDeps(EqualCallable):
+        __annotations__ = {
+            "ctx": StepContext,
+            "params": Ingest,
+            "deps": Report,
+            "return": Report,
+        }
+
+        async def __call__(self, ctx: StepContext, params: Ingest, deps: Report) -> Report:
+            return Report(ref=params.doc_id)
+
+    app = WorkflowApp()
+
+    @app.workflow("equal_callable_replacement")
+    def equal_callable_replacement() -> Promise[object]:
+        return build(step(WithoutDeps(), Ingest(doc_id="d1"), key="produce"))
+
+    compiled = app._compile("equal_callable_replacement")  # pyright: ignore[reportPrivateUsage]  # Why: compile without registration so the test controls the first clean verdict.
+    validate_compiled(compiled)
+    compiled.nodes["produce"].body = WithDeps()
+
+    with pytest.raises(WorkflowValidationError, match="E12-deps-contract"):
+        validate_compiled(compiled)
+
+
+def test_a_callable_without_weakref_support_is_read_without_crashing() -> None:
+    """A callable the runtime cannot weak-reference (a slotted object) is
+    still answered: the memo declines to hold it, computing each read
+    instead of raising or growing without bound."""
+    from taskq.workflows.api._deps import deps_param_declared
+    from taskq.workflows.api._hints import body_hints, own_source
+
+    class SlottedBody:
+        __slots__ = ()
+
+        async def __call__(self, ctx: StepContext, params: Ingest) -> Report:
+            return Report(ref=params.doc_id)
+
+    body = SlottedBody()
+    assert own_source(body) is None
+    assert body_hints(body) == {}
+    assert deps_param_declared(body, 0) is True
+
+
+def test_an_unchanged_graph_reuses_its_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validation is re-PROVED once per unchanged graph: a repeated
+    ``validate_compiled`` reads the recorded verdict back instead of
+    walking every rule (the cost a spawn, a drive or a runner
+    construction would otherwise pay per call)."""
+    from taskq.workflows.api import _validate
+
+    passes: list[object] = []
+    original = _validate._run_rules  # pyright: ignore[reportPrivateUsage]  # Why: the rules pass is the work the memo elides — the only observable that can count it.
+
+    def counting_rules(compiled: CompiledWorkflow) -> list[Any]:
+        passes.append(compiled)
+        return original(compiled)
+
+    monkeypatch.setattr(_validate, "_run_rules", counting_rules)
+
+    _app, name = _clean_app()
+    compiled = _app._compile(name)  # pyright: ignore[reportPrivateUsage]  # Why: the probe seam — compile without the door's validate, so the pin owns the count.
+    _validate.validate_compiled(compiled)
+    _validate.validate_compiled(compiled)
+    _validate.validate_compiled(compiled)
+    assert [c for c in passes if c is compiled] == [compiled], (
+        "an unchanged graph re-ran the rules pass on a repeated validation"
+    )
+
+
+@pytest.mark.parametrize("carry_kind", ["mapping", "model"], ids=["mapping", "model"])
+def test_a_nested_loop_carry_edit_after_a_clean_verdict_is_revalidated(
+    carry_kind: str,
+) -> None:
+    """The loop declaration is nested inside its node: an in-place edit
+    to its carry tree must not hide behind the node's clean verdict.
+    A subsequently introduced Promise is E11's unencodable carry."""
+    from taskq.workflows.api._validate import validate_compiled
+
+    class Carry(BaseModel):
+        handle: object = None
+
+    captured: list[Promise[object]] = []
+    initial: dict[str, object] | Carry = {} if carry_kind == "mapping" else Carry()
+
+    async def loop_body(ctx: StepContext, carry: object) -> dict[str, object]:
+        return {"carry": carry}
+
+    app = WorkflowApp()
+
+    @app.workflow("nested_loop_carry_mutation")
+    def nested_loop_carry_mutation() -> Promise[object]:
+        produced = step(_annotated_body, Ingest(doc_id="d1"), key="produce")
+        captured.append(produced)
+        sink(produced)
+        return build(loop("iterate", loop_body, initial=initial, max_iterations=1))
+
+    compiled = app._compile("nested_loop_carry_mutation")  # pyright: ignore[reportPrivateUsage]  # Why: compile without registration so the test controls the first clean verdict.
+    validate_compiled(compiled)
+    if isinstance(initial, dict):
+        initial["handle"] = captured[0]
+    else:
+        initial.handle = captured[0]
+
+    with pytest.raises(WorkflowValidationError, match="E11-loop-promise-carry"):
+        validate_compiled(compiled)
+
+
+def test_the_validation_verdict_releases_its_compiled_graph() -> None:
+    """A per-request compile is not pinned by its remembered verdict."""
+    from taskq.workflows.api._validate import validate_compiled
+
+    app, name = _clean_app()
+    compiled = app._compile(name)  # pyright: ignore[reportPrivateUsage]  # Why: an unregistered graph has no registry owner, leaving the memo as the only possible retainer.
+    validate_compiled(compiled)
+    reference = weakref.ref(compiled)
+    del compiled
+
+    gc.collect()
+    assert reference() is None, "the validation verdict pinned a graph nothing else references"
+
+
+def test_the_validation_verdict_releases_a_graph_body_reference_cycle() -> None:
+    """A closure-generated body may reference its own graph. The memo
+    must not turn that collectable cycle into a process-lifetime root."""
+    from taskq.workflows.api._validate import validate_compiled
+
+    def mint() -> weakref.ref[object]:
+        graph_references: list[CompiledWorkflow] = []
+
+        async def body(ctx: StepContext, params: Ingest) -> Report:
+            return Report(ref=params.doc_id if graph_references else "missing")
+
+        app = WorkflowApp()
+
+        @app.workflow("graph_body_cycle")
+        def graph_body_cycle() -> Promise[object]:
+            return build(step(body, Ingest(doc_id="d1"), key="produce"))
+
+        compiled = app._compile("graph_body_cycle")  # pyright: ignore[reportPrivateUsage]  # Why: an unregistered graph leaves the memo as the only possible external root.
+        graph_references.append(compiled)
+        validate_compiled(compiled)
+        return weakref.ref(compiled)
+
+    reference = mint()
+    gc.collect()
+    assert reference() is None, "the verdict's callable snapshot rooted the graph/body cycle"
+
+
+def test_the_validation_verdict_releases_a_graph_dependency_reference_cycle() -> None:
+    """A bound dependency may refer back to its graph without the verdict
+    turning that collectable cycle into a process-lifetime root."""
+    from taskq.workflows.api._validate import validate_compiled
+
+    @dataclass
+    class Dependency:
+        graph: CompiledWorkflow | None = None
+
+    def mint() -> weakref.ref[object]:
+        dependency = Dependency()
+        app = WorkflowApp(deps=dependency)
+
+        @app.workflow("graph_dependency_cycle")
+        def graph_dependency_cycle() -> Promise[object]:
+            return build(step(_annotated_body, Ingest(doc_id="d1"), key="produce"))
+
+        compiled = app._compile("graph_dependency_cycle")  # pyright: ignore[reportPrivateUsage]  # Why: an unregistered graph leaves the memo as the only possible external root.
+        dependency.graph = compiled
+        validate_compiled(compiled)
+        return weakref.ref(compiled)
+
+    reference = mint()
+    gc.collect()
+    assert reference() is None, "the verdict's dependency snapshot rooted the graph cycle"
+
+
+def test_the_validation_verdict_releases_a_factory_reference_cycle() -> None:
+    """A lazy dependency factory may close over its dynamically built graph.
+
+    The validation snapshot must record the declaration's identity and product
+    type without retaining the factory's closure through the cached verdict.
+    """
+    from taskq.workflows.api._validate import validate_compiled
+
+    def mint() -> weakref.ref[object]:
+        graph_references: list[CompiledWorkflow] = []
+
+        def dependency_factory() -> Report:
+            return Report(ref="present" if graph_references else "missing")
+
+        app = WorkflowApp(deps_factory=dependency_factory)
+
+        @app.workflow("graph_factory_cycle")
+        def graph_factory_cycle() -> Promise[object]:
+            return build(step(_annotated_body, Ingest(doc_id="d1"), key="produce"))
+
+        compiled = app._compile("graph_factory_cycle")  # pyright: ignore[reportPrivateUsage]  # Why: an unregistered graph leaves the memo as the only possible external root.
+        graph_references.append(compiled)
+        validate_compiled(compiled)
+        return weakref.ref(compiled)
+
+    reference = mint()
+    gc.collect()
+    assert reference() is None, "the verdict's factory snapshot rooted the graph cycle"
+
+
+def test_a_graph_mutated_after_its_verdict_is_revalidated_and_refused() -> None:
+    """The compile is only SHALLOWLY frozen: a post-validation mutation to
+    the node mapping or a declaration still re-validates and is refused.
+    The clean verdict earned earlier vouches for nothing else."""
+    from taskq.workflows.api._validate import validate_compiled
+
+    app, name = _clean_app()
+    compiled = app.get(name)  # the door validated + remembered the clean verdict
+    validate_compiled(compiled)  # the verdict is read back here
+
+    # a parent edge added after the verdict: the cycle is still refused.
+    compiled.nodes["produce"].parents = (*compiled.nodes["produce"].parents, "consume")
+    with pytest.raises(WorkflowValidationError, match="E1-acyclicity"):
+        validate_compiled(compiled)
+
+    # a declaration removed from the compiled mapping: re-walked, refused.
+    other_app, other_name = _clean_app()
+    other = other_app.get(other_name)
+    other.nodes.pop("consume")
+    with pytest.raises(WorkflowValidationError, match="E2-produced-never-consumed"):
+        validate_compiled(other)

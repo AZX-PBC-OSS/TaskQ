@@ -70,7 +70,7 @@ async def test_producer_loop_forgets_liveness_registration_on_exit() -> None:
 
     from taskq._ids import new_uuid
     from taskq.backend._protocol import Backend
-    from taskq.worker.deps import WorkerDeps
+    from taskq.worker.deps import JobDmlWindow, WorkerDeps
     from taskq.worker.run import producer_loop
 
     t, clock = _clock()
@@ -102,6 +102,9 @@ async def test_producer_loop_forgets_liveness_registration_on_exit() -> None:
             liveness=liveness,
             # The producer's availability subtracts active jobs.
             active_jobs=SimpleNamespace(count=lambda: 0, intent_count=lambda: 0),
+            # The dispatch round brackets its claim in the DML window the
+            # heartbeat reconciles against; this stand-in stands alone.
+            job_dml_window=JobDmlWindow(),
         ),
     )
     local_queue: asyncio.Queue[object] = asyncio.Queue(maxsize=4)
@@ -1034,16 +1037,60 @@ async def test_shutdown_watchdog_logs_once_when_countdown_starts() -> None:
 
 
 #
-# These loops tick before the is_leader check, so they keep ticking even
-# when demoted. This is correct - they don't need forget() on demotion
-# because they never stop ticking (unlike leader.watchdog, which forgets
-# on demotion because it parks until re-election).
+# Follower parking: no 1 Hz timer, no work, no liveness registration.
+#
+# While this worker does not lead, ``_cron_loop`` and ``_scheduled_wake_loop``
+# park on ``is_leader`` (raced with shutdown) instead of spinning their 1 Hz
+# timer, and they drop their ``LoopLiveness`` registration while parked: a
+# parked loop cannot tick, so a lingering entry would trip detector 2 a grace
+# period after every ordinary leadership change.
+
+#: Longer than the loops' 1 Hz timer, so a follower still running the timer
+#: would have produced work inside this window.
+_FOLLOWER_OBSERVATION_SECS = 1.2
+
+#: The loops tick at 1.0 s; with grace 3.0 and the 1.0 s floor the staleness
+#: budget is max(period * grace, floor) = 3.0 s, which leaves room for a
+#: loaded scheduler between a healthy leader's ticks.
+_LEADER_LOOP_STALE_BUDGET_SECS = 3.0
+
+#: Slack past the budget for the detector's own check cadence to fire.
+_LEADER_LOOP_BUDGET_MARGIN_SECS = 0.3
 
 
-async def test_demoted_leader_loops_still_tick_liveness() -> None:
-    """A demoted (non-leader) worker's cron and scheduled_wake loops must
-    keep registering liveness ticks - and must not touch the backend -
-    so detector 2 never false-trips on an ordinary leadership change."""
+class _CronTickConnStub:
+    """Just enough connection for a cron tick whose work is stubbed out."""
+
+    def transaction(self) -> Any:
+        class _Transaction:
+            async def __aenter__(self) -> None:
+                return None
+
+            async def __aexit__(self, *args: object) -> bool:
+                return False
+
+        return _Transaction()
+
+    def is_closed(self) -> bool:
+        return False
+
+    async def close(self) -> None:
+        pass
+
+    async def reset(self) -> None:
+        pass
+
+    def terminate(self) -> None:
+        pass
+
+
+def _follower_loop_rig(
+    *,
+    liveness: LoopLiveness,
+) -> tuple[Any, WorkerDeps, list[str], list[str]]:
+    """A leader whose cron and scheduled-wake loops record every unit of
+    work they run, so a parked follower and a ticking leader are told
+    apart by observable behaviour rather than by registration internals."""
     from types import SimpleNamespace
     from typing import cast
 
@@ -1052,46 +1099,142 @@ async def test_demoted_leader_loops_still_tick_liveness() -> None:
     from taskq.backend.clock import SystemClock
     from taskq.worker.leader import MaintenanceLeader
 
-    liveness = LoopLiveness()
+    wake_calls: list[str] = []
+    cron_calls: list[str] = []
 
-    class _Backend:
+    class _CountingBackend:
         async def scheduled_to_pending(self) -> int:
-            raise AssertionError("demoted leader must not run scheduled_to_pending")
+            wake_calls.append("sweep")
+            return 0
 
     deps = stub_deps(
         SimpleNamespace(
             liveness=liveness,
-            is_leader=asyncio.Event(),  # never set: this worker is not the leader
-            settings=SimpleNamespace(schema_name="taskq"),
+            is_leader=asyncio.Event(),
+            settings=SimpleNamespace(
+                schema_name="taskq",
+                dispatcher_command_timeout=2.5,
+                cron_tick_limit=10,
+            ),
             dispatcher_pool=None,
         ),
     )
     leader = MaintenanceLeader(
-        deps,
-        new_uuid(),
-        cast(Backend, _Backend()),
-        clock=SystemClock(),
+        deps, new_uuid(), cast(Backend, _CountingBackend()), clock=SystemClock()
     )
+    leader._cron_conn = _CronTickConnStub()  # type: ignore[assignment]  # Why: the cron conn is the loop's own dedicated-connection seam; the stub answers the transaction face the loop opens.
+    return leader, deps, wake_calls, cron_calls
 
+
+async def test_parked_follower_leader_loops_run_no_work_and_hold_no_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A follower's cron and scheduled-wake loops run neither unit of work
+    for longer than their 1 Hz cadence, and hold no ``LoopLiveness``
+    entry while parked: the registration goes with the work, so detector 2
+    has nothing to age."""
+    from taskq.worker import leader as leader_mod
+
+    liveness = LoopLiveness(grace_factor=3.0, stale_floor=1.0)
+    leader, _deps, wake_calls, cron_calls = _follower_loop_rig(liveness=liveness)
+
+    async def _tick(*args: object, **kwargs: object) -> int:
+        cron_calls.append("tick")
+        return 0
+
+    monkeypatch.setattr(leader_mod, "tick_cron", _tick)
     shutdown = asyncio.Event()
-    cron_task = asyncio.create_task(leader._cron_loop(shutdown))
-    wake_task = asyncio.create_task(leader._scheduled_wake_loop(shutdown))
+    tasks = (
+        asyncio.create_task(leader._cron_loop(shutdown)),  # pyright: ignore[reportPrivateUsage]
+        asyncio.create_task(leader._scheduled_wake_loop(shutdown)),  # pyright: ignore[reportPrivateUsage]
+    )
     try:
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            ages = liveness.ages()
-            if "leader.cron" in ages and "leader.scheduled_wake" in ages:
-                break
-            await asyncio.sleep(0.01)
-        ages = liveness.ages()
-        assert "leader.cron" in ages, f"demoted cron loop must keep ticking: {ages}"
-        assert "leader.scheduled_wake" in ages, (
-            f"demoted scheduled_wake loop must keep ticking: {ages}"
+        # The observation window is the assertion for an absence: longer
+        # than the timer a follower used to spin, so a regression to the
+        # 1 Hz poll shows up as work here instead of silence.
+        await asyncio.sleep(_FOLLOWER_OBSERVATION_SECS)
+        assert cron_calls == [], "a follower must not tick cron"
+        assert wake_calls == [], "a follower must not run scheduled_to_pending"
+        assert liveness.ages() == {}, (
+            f"a parked loop must hold no liveness registration: {liveness.ages()}"
         )
     finally:
         shutdown.set()
-        for task in (cron_task, wake_task):
+        for task in tasks:
             await asyncio.wait_for(task, timeout=5.0)
+
+
+async def test_parked_follower_loops_never_trip_the_stale_detector(
+    monkeypatch: pytest.MonkeyPatch,
+    exit_codes: list[int],
+) -> None:
+    """Across follower -> leader -> follower, neither loop trips detector 2:
+    while parked they are unregistered, and while leading their 1 Hz
+    cadence stays inside the staleness budget. Re-parking on demotion must
+    forget the entry, or the parked loop ages out and force-exits a
+    healthy non-leader worker."""
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.worker import _watchdog as mod
+    from taskq.worker import leader as leader_mod
+    from taskq.worker.deps import LeaderTerm
+
+    liveness = LoopLiveness(
+        grace_factor=_LEADER_LOOP_STALE_BUDGET_SECS, stale_floor=1.0
+    )  # budget 3.0s
+    leader, deps, wake_calls, cron_calls = _follower_loop_rig(liveness=liveness)
+
+    async def _tick(*args: object, **kwargs: object) -> int:
+        cron_calls.append("tick")
+        return 0
+
+    monkeypatch.setattr(leader_mod, "tick_cron", _tick)
+    shutdown = asyncio.Event()
+    tasks = (
+        asyncio.create_task(leader._cron_loop(shutdown)),  # pyright: ignore[reportPrivateUsage]
+        asyncio.create_task(leader._scheduled_wake_loop(shutdown)),  # pyright: ignore[reportPrivateUsage]
+        asyncio.create_task(mod.loop_watchdog_loop(liveness, shutdown, check_interval=0.02)),
+    )
+    try:
+        # A window longer than the loops' old 1 Hz timer, spent parked: no
+        # registration exists to age, and no timer runs the work.
+        await asyncio.sleep(_FOLLOWER_OBSERVATION_SECS)
+        assert liveness.ages() == {}, f"a parked follower registered loops: {liveness.ages()}"
+        assert exit_codes == [], f"a parked follower tripped detector 2: {exit_codes}"
+
+        deps.lead(
+            LeaderTerm(
+                elected_at=datetime.now(UTC),
+                trusted_until=asyncio.get_running_loop().time() + 60.0,
+            )
+        )
+        await wait_for_condition(
+            lambda: bool(wake_calls) and bool(cron_calls),
+            description="both loops must begin their cadence on promotion",
+        )
+        await wait_for_condition(
+            lambda: {"leader.cron", "leader.scheduled_wake"} <= set(liveness.ages()),
+            description="an elected leader's loops must be registered again",
+        )
+
+        deps.stop_leading()
+        await wait_for_condition(
+            lambda: liveness.ages() == {},
+            description="a demoted loop must drop its liveness registration",
+        )
+        work_at_demotion = (len(wake_calls), len(cron_calls))
+        # Past a full staleness budget from the demotion: a registration
+        # that lingered instead of being forgotten would have gone stale
+        # and force-exited the worker by now.
+        await asyncio.sleep(_LEADER_LOOP_STALE_BUDGET_SECS + _LEADER_LOOP_BUDGET_MARGIN_SECS)
+        assert exit_codes == [], f"re-parking on demotion tripped detector 2: {exit_codes}"
+        assert (len(wake_calls), len(cron_calls)) == work_at_demotion, (
+            f"the loops kept working after demotion: {wake_calls} / {cron_calls}"
+        )
+    finally:
+        shutdown.set()
+        for task in tasks:
+            with contextlib.suppress(_ExitSentinelError):
+                await asyncio.wait_for(task, timeout=5.0)
 
 
 # ── Loop DB awaits must be bounded (detector 2 false-trip guard) ─────────

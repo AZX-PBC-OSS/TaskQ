@@ -35,6 +35,7 @@ import pytest
 from pydantic import BaseModel
 from typer.testing import CliRunner
 
+from taskq._ids import new_base62
 from taskq.actor import ActorRef, actor
 from taskq.backend._pg_capabilities import probe_pg_capabilities
 from taskq.cli import app
@@ -1219,7 +1220,10 @@ async def test_the_live_snapshot_reads_honestly_for_a_restricted_role(
     """
     schema = module_pg_schema.schema_name
     admin = await asyncpg.connect(pg_dsn)
-    role = f"doctor_ro_{schema}"[:60]
+    # PostgreSQL roles are cluster-global while module_pg_schema.schema_name is
+    # fixed across per-module databases; randomize the role name so concurrent
+    # xdist workers never collide on DROP ROLE.
+    role = f"doctor_ro_{new_base62(8).lower()}"
     pinner: asyncpg.Connection | None = None
     try:
         if with_pinned_session:
@@ -1280,7 +1284,7 @@ async def test_the_whole_report_renders_under_a_restricted_role(
     instead, and the horizon line states which reading it is in."""
     schema = module_pg_schema.schema_name
     admin = await asyncpg.connect(pg_dsn)
-    role = f"doctor_report_ro_{schema}"[:60]
+    role = f"doctor_report_ro_{new_base62(8).lower()}"
     try:
         await admin.execute(f'DROP ROLE IF EXISTS "{role}"')
         await admin.execute(f"CREATE ROLE \"{role}\" LOGIN PASSWORD 'doctor'")

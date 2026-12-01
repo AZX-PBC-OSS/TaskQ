@@ -123,7 +123,10 @@ from __future__ import annotations
 
 import ast
 import inspect
+import weakref
 from collections.abc import Callable
+from dataclasses import dataclass, fields, is_dataclass
+from itertools import count
 from typing import TYPE_CHECKING, Any, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel
@@ -135,10 +138,12 @@ from taskq.workflows.api._graph import (
     route_child_key,
 )
 from taskq.workflows.api._hints import body_hints, ctx_input_reads, inner_fn, own_source
+from taskq.workflows.api._reflect import CallableMemo
 from taskq.workflows.definitions import MAX_FAN_IN_PER_JOIN
 
 if TYPE_CHECKING:
     from taskq.workflows.api._app import CompiledWorkflow
+    from taskq.workflows.api._deps_factory import DepsFactory
 
 __all__ = ["WorkflowValidationError", "validate_compiled"]
 
@@ -159,13 +164,178 @@ class WorkflowValidationError(Exception):
 def validate_compiled(compiled: CompiledWorkflow) -> tuple[WorkflowValidationError, ...]:
     """Run every rule, return the diagnostics (the one-pass report). The
     ERRORs also raise — a graph with an error must not run; the tuple is
-    what the API's report format spells (rule → severity → message)."""
+    what the API's report format spells (rule → severity → message).
+
+    Memoized on the compiled graph's IDENTITY plus its current shape:
+    validation is a pure function of the compile (the seed wrote the shape),
+    so re-proving an unchanged graph — on every ``FlowRunner`` construction,
+    every child-flow spawn — reads the verdict back instead of walking every
+    rule. The compile is only SHALLOWLY frozen (``nodes`` and every
+    ``NodeDecl`` stay mutable), so the verdict is reused only while the shape
+    still compares equal: a post-validation mutation re-validates, and is
+    refused exactly as it was before."""
+    shape = _graph_shape(compiled)
+    verdict = _remembered_verdict(compiled)
+    if verdict is not None and _shape_unchanged(verdict.shape, shape):
+        return verdict.diagnostics
     diagnostics = _run_rules(compiled)
     errors = [d for d in diagnostics if d.severity == "error"]
     if errors:
         report = "; ".join(f"{d.rule}: {d.message}" for d in errors)
         raise WorkflowValidationError("validate", "error", f"{len(errors)} error(s) — {report}")
-    return tuple(diagnostics)
+    resolved = tuple(diagnostics)
+    _remember_verdict(compiled, _ValidatedGraph(shape=shape, diagnostics=resolved))
+    return resolved
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidatedGraph:
+    """A compile's frozen shape and the verdict that shape earned."""
+
+    shape: tuple[object, ...]
+    diagnostics: tuple[WorkflowValidationError, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _IdentityValue:
+    """An object's stable identity token, never a strong object reference."""
+
+    token: int
+
+
+_identity_tokens: CallableMemo[int] = CallableMemo()
+_identity_token_counter = count()
+
+
+def _identity_token(value: object) -> int:
+    """One token per object identity; non-weakrefable values revalidate."""
+    return _identity_tokens.get(value, lambda: next(_identity_token_counter))
+
+
+#: The verdict memo, keyed by the compile's IDENTITY (a ``CompiledWorkflow``
+#: carries unhashable declarations, so no weak KEY map will take it). The id
+#: is unique while the graph lives, and the weak reference proves it still
+#: names the same object — a collected graph's id can be reused. The
+#: finalizer drops the entry with its graph, so a per-request compile leaves
+#: no verdict behind.
+_verdicts: dict[int, tuple[weakref.ref[CompiledWorkflow], _ValidatedGraph]] = {}
+
+
+def _remembered_verdict(compiled: CompiledWorkflow) -> _ValidatedGraph | None:
+    """The verdict recorded for this exact graph object, if any."""
+    entry = _verdicts.get(id(compiled))
+    if entry is None or entry[0]() is not compiled:
+        return None
+    return entry[1]
+
+
+def _remember_verdict(compiled: CompiledWorkflow, verdict: _ValidatedGraph) -> None:
+    """Record *verdict* against *compiled*, released with the graph."""
+    key = id(compiled)
+
+    def forget(reference: weakref.ref[CompiledWorkflow]) -> None:
+        current = _verdicts.get(key)
+        if current is not None and current[0] is reference:
+            _verdicts.pop(key, None)
+
+    _verdicts[key] = (weakref.ref(compiled, forget), verdict)
+
+
+def _graph_shape(compiled: CompiledWorkflow) -> tuple[object, ...]:
+    """The facts validation reads, frozen into comparable values: every
+    workflow field and every node declaration field, with the containers a
+    declaration holds flattened so an in-place edit changes the shape as
+    surely as a field reassignment does."""
+    nodes = tuple(
+        (key, tuple(_freeze(getattr(node, field.name)) for field in fields(node)))
+        for key, node in compiled.nodes.items()
+    )
+    workflow_fields: list[object] = []
+    for field in fields(compiled):
+        if field.name == "nodes":
+            continue
+        value: object = getattr(compiled, field.name)
+        if field.name == "deps" and value is not None:
+            # Validation checks the bound dependency's type, not its value.
+            # Retaining or walking it can root/recurse through a graph cycle.
+            dependency_type: type[object] = type(value)
+            value = _IdentityValue(_identity_token(dependency_type))
+        elif field.name == "deps_factory" and value is not None:
+            # E12 reads only the factory's product type. Identity tokens keep
+            # the declaration and that type from rooting their closures/graphs.
+            factory = cast("DepsFactory", value)
+            product_type = factory.product_type
+            value = (
+                _IdentityValue(_identity_token(factory)),
+                None if product_type is None else _IdentityValue(_identity_token(product_type)),
+            )
+        else:
+            value = _freeze(value)
+        workflow_fields.append(value)
+    return (*workflow_fields, nodes)
+
+
+class _UncomparableCycle:
+    """Sentinel returned when freezing cyclic plain data so validation always re-runs."""
+
+    def __eq__(self, _other: object) -> bool:
+        return False
+
+    def __hash__(self) -> int:
+        return id(self)
+
+
+_CYCLE_SENTINEL = _UncomparableCycle()
+
+
+def _freeze(value: object, seen: set[int] | None = None) -> object:
+    """Flatten the containers and value objects a declaration may carry,
+    recursively. Leaves (bodies and scalar data values) compare as they are."""
+    obj_id = id(value)
+    if isinstance(value, (dict, list, tuple, set, frozenset, BaseModel)) or (
+        is_dataclass(value) and not isinstance(value, type)
+    ):
+        active: set[int] = set() if seen is None else seen
+        if obj_id in active:
+            return _CYCLE_SENTINEL
+        active.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                mapping = cast("dict[object, object]", value)
+                return tuple(
+                    (_freeze(key, active), _freeze(item, active)) for key, item in mapping.items()
+                )
+            if isinstance(value, (list, tuple)):
+                sequence = cast("list[object] | tuple[object, ...]", value)
+                return tuple(_freeze(item, active) for item in sequence)
+            if isinstance(value, (set, frozenset)):
+                members = cast("set[object] | frozenset[object]", value)
+                return frozenset(_freeze(item, active) for item in members)
+            if isinstance(value, BaseModel):
+                return (
+                    _IdentityValue(_identity_token(type(value))),
+                    _freeze(value.__dict__, active),
+                )
+            return (
+                _IdentityValue(_identity_token(type(value))),
+                tuple(_freeze(getattr(value, field.name), active) for field in fields(value)),
+            )
+        finally:
+            active.discard(obj_id)
+    if callable(value):
+        return _IdentityValue(_identity_token(value))
+    return value
+
+
+def _shape_unchanged(validated: tuple[object, ...], current: tuple[object, ...]) -> bool:
+    """Whether the graph still matches the shape the verdict was earned on.
+    A value whose own comparison cannot answer (it raises, or returns a
+    non-bool) means UNKNOWN, and unknown re-validates rather than trusting
+    a stale verdict."""
+    try:
+        return validated == current
+    except Exception:  # Why: a wired author value whose __eq__ raises or returns a non-bool leaves the comparison unanswerable.
+        return False
 
 
 def _run_rules(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:

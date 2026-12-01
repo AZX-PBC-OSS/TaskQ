@@ -382,3 +382,33 @@ async def test_packaged_run_door_rides_the_compiled_binding(
     assert result.outcome == "terminal"
     assert result.result == {"ref": "d1:packaged"}
     assert [deps] == SEEN
+
+
+async def test_a_runner_override_is_validated_against_its_own_binding(
+    wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The compile's clean verdict vouches only for the binding it was
+    earned on: static, factory and already-owned resolution overrides whose
+    product the bodies' declarations do not satisfy are still refused (E12)
+    at the runner's own door."""
+    app = WorkflowApp(deps=EnrichDeps(marker="app"))
+
+    @app.workflow("deps_runner_override_flow")
+    def deps_runner_override_flow() -> Promise[Report]:
+        a = step(_deps_body, Ingest(doc_id="d1"), key="a")
+        return build(a)
+
+    def mismatched_factory() -> OtherDeps:
+        return OtherDeps()
+
+    compiled = app.get("deps_runner_override_flow")  # validated against the app's binding
+    with pytest.raises(WorkflowValidationError, match="E12-deps-contract"):
+        FlowRunner(compiled, wf_pool, wf_schema, deps=OtherDeps())
+    with pytest.raises(WorkflowValidationError, match="E12-deps-contract"):
+        FlowRunner(compiled, wf_pool, wf_schema, deps_factory=mismatched_factory)
+
+    from taskq.workflows.api._deps_factory import DepsFactory, DepsResolver
+
+    resolution = DepsResolver(DepsFactory(mismatched_factory))
+    with pytest.raises(WorkflowValidationError, match="E12-deps-contract"):
+        FlowRunner(compiled, wf_pool, wf_schema, deps_resolution=resolution)

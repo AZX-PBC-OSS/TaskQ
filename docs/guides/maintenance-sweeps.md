@@ -31,7 +31,7 @@ see [runbooks.md](runbooks.md). For the raw knob rows,
 |---|---|---|---|
 | 1: `reclaim_expired_locks` | Reclaims `running` jobs whose `lock_expires_at` passed: retryable ones → `pending`, rescheduled through the job's own retry policy (the base/cap/backoff-kind/jitter columns stamped at enqueue, capped by `max_retry_backoff`), the rest → `crashed` (or `cancelled` if a cancel was in flight). Writes one `job_attempts` and one `job_events` row per job, and records `taskq.jobs.reclaimed{actor, disposition}` (`repended` / `crashed` / `cancelled`, `unknown` for a status no branch writes) per batch, the per-actor crash split beside the sweep-name total `taskq.maintenance_leader.sweep_rows` carries. | leader sweep loop, every `TASKQ_SWEEP_INTERVAL` (default 30 s) | up to 2 × `event_writer_batch_size` rows per call - each arm (lease, heartbeat) LIMITs at batch_size; up to `TASKQ_SWEEP_DRAIN_BATCHES` batches per tick |
 | 2: `sweep_deadline_exceeded` | Fails overdue `schedule_to_close` jobs with `error_class='DeadlineExceeded'`. Writes one `job_attempts` and one `job_events` row per job. | leader sweep loop, every `sweep_interval` | same |
-| 3: `scheduled_to_pending` | Promotes due `scheduled` jobs to `pending` and fires a wake NOTIFY. Writes no `job_events` rows: promotion is scheduler bookkeeping, and a row per promotion would grow without bound under a sustained admission-denial loop (claim + promote are the cycle's two acts). | scheduled-wake loop, every **1 second** | **one batch per tick**: a larger backlog drains across ticks |
+| 3: `scheduled_to_pending` | Promotes due `scheduled` jobs to `pending` and fires one wake NOTIFY per distinct promoted queue (one statement, so workers on other queues are not woken). Writes no `job_events` rows: promotion is scheduler bookkeeping, and a row per promotion would grow without bound under a sustained admission-denial loop (claim + promote are the cycle's two acts). | scheduled-wake loop, every **1 second** | **one batch per tick**: a larger backlog drains across ticks |
 | 4: `sweep_leaked_reservation_slots` | Clears reservation slots whose lease expired. Writes no `job_events` rows. | leader sweep loop, every `sweep_interval` | `event_writer_batch_size` rows per call (single statement, no event writes), drained like sweeps 1-2 |
 | Result TTL: `sweep_expired_results` | Nulls expired stored results. Writes no `job_events` rows. | leader sweep loop, every `sweep_interval` | `event_writer_batch_size` per batch, drained |
 | `cleanup_stale_workers` | Deletes workers whose heartbeat went stale; the `ON DELETE SET NULL` fan-out into `job_attempts` is what the batch bound caps. | leader sweep loop, every `sweep_interval` | `event_writer_batch_size` per batch, drained |
@@ -308,8 +308,11 @@ budget.
   staleness; a value that never moves while the process runs is a stalled
   sweep.
 - The `/ready` body carries a `maintenance` object: `degraded: true` with
-  reasons when any sweep's last success is more than three `sweep_interval`s
-  old, or when any sweep is on the reduced tier. It is deliberately **not** a
+  reasons when any sweep's last success is more than three of its own
+  intervals old, or when any sweep is on the reduced tier. The interval is
+  `sweep_interval` except for the arms whose setting names their cadence (the
+  step-cache prune runs on `workflow_step_cache_sweep_period`, one hour
+  by default), which are judged by that period. It is deliberately **not** a
   503: the probe verdict stays driven by liveness/readiness; degraded means
   "up, but sweeps are unhealthy", an operator signal in the body.
 

@@ -30,6 +30,7 @@ test's own domain, and a FakeClock's monotonic advances it without
 sleeping.
 """
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -38,12 +39,14 @@ import asyncpg
 import pytest
 
 from taskq._ids import new_base62, new_uuid
+from taskq.actor_config_ops import deregister_actor, move_actor_queue
 from taskq.backend._dispatch import (
     QUEUE_MODE_CACHE_TTL_SECONDS,
     QueueModeCache,
     _dispatch_batch,
 )
 from taskq.backend._sql_templates import render
+from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.queue_ops import set_queue_mode
@@ -67,8 +70,14 @@ class _RecordingDispatchPool:
     never match) and the dispatch-CTE fetches (the claim, whose rendered
     body names the mode variant)."""
 
-    def __init__(self, pool: asyncpg.Pool) -> None:
+    def __init__(
+        self,
+        pool: asyncpg.Pool,
+        *,
+        resolve_pause: tuple[asyncio.Event, asyncio.Event] | None = None,
+    ) -> None:
         self._pool = pool
+        self._resolve_pause = resolve_pause
         self.resolve_fetches = 0
         self.dispatch_fetches = 0
         self.dispatch_sqls: list[str] = []
@@ -88,7 +97,12 @@ class _RecordingDispatchPool:
                     elif "WITH RECURSIVE params AS (" in sql:
                         outer.dispatch_fetches += 1
                         outer.dispatch_sqls.append(sql)
-                    return await conn.fetch(sql, *args)
+                    rows = await conn.fetch(sql, *args)
+                    if outer._resolve_pause is not None and ".queues WHERE" in sql:
+                        resolve_read, resume_resolve = outer._resolve_pause
+                        resolve_read.set()
+                        await resume_resolve.wait()
+                    return rows
 
                 def __getattr__(self, name: str) -> object:
                     return getattr(conn, name)
@@ -189,6 +203,44 @@ async def test_mode_change_is_picked_up_within_the_ttl(
     )
 
 
+async def test_idle_poll_cadence_rounds_reuse_one_resolve(
+    module_pg_pool: asyncpg.Pool, module_pg_schema: ModulePgSchema
+) -> None:
+    """An idle worker's dispatch rounds arrive on the notify fallback poll
+    cadence; those rounds must reuse the cached mode, not re-resolve.
+
+    The TTL is measured against the real ``notify_poll_interval`` default,
+    so a TTL a poll cadence can catch up with (the miss this pins away)
+    fails here.
+    """
+    assert QUEUE_MODE_CACHE_TTL_SECONDS == 30.0, (
+        "the queue-mode cache contract is explicitly 30 seconds; a shorter "
+        "TTL can accidentally survive the five-round cadence probe"
+    )
+    schema = module_pg_schema.schema_name
+    await _seed_queue(module_pg_pool, schema, "qm_idle_polls")
+    poll_interval = timedelta(
+        seconds=WorkerSettings.load_from_dict(
+            {"pg_dsn": module_pg_schema.pg_dsn, "schema_name": schema}
+        ).notify_poll_interval
+    )
+    clock = _fake_clock()
+    pool = _RecordingDispatchPool(module_pg_pool)
+    cache = QueueModeCache(clock=clock.monotonic)
+
+    for _ in range(5):
+        clock.advance(poll_interval)
+        await _dispatch(pool, cache, queues=["qm_idle_polls"], schema=schema)
+
+    assert pool.resolve_fetches == 1, (
+        f"5 idle poll rounds ({5 * poll_interval}) inside the queue-mode TTL "
+        f"paid {pool.resolve_fetches} queue-mode resolves - a TTL on the poll "
+        "cadence expires on the same jittered boundary the poll arrives on, "
+        "so idle polls miss the cache and re-read the queues table"
+    )
+    assert pool.dispatch_fetches == 5, "every round must still dispatch"
+
+
 # ── Explicit invalidation at the queue-ops seam ─────────────────────────
 
 
@@ -221,6 +273,136 @@ async def test_mode_change_is_picked_up_immediately_after_queue_ops_invalidation
         "propagation delay"
     )
     assert pool.dispatch_sqls[-1] == tmpl.dispatch_round_robin
+
+
+async def test_invalidation_during_resolve_does_not_restore_a_stale_mode(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A resolve that read before invalidation must not refill afterwards.
+
+    The operator write and the worker's dispatch are concurrent in a process
+    hosting both. The in-flight round may finish with the mode it already
+    read, but the next round must resolve the newly committed mode rather
+    than hitting the stale entry that the older resolve completed with.
+    """
+    schema = module_pg_schema.schema_name
+    queue = "qm_concurrent_invalidation"
+    await _seed_queue(module_pg_pool, schema, queue, mode="strict_fifo")
+    resolve_read = asyncio.Event()
+    resume_resolve = asyncio.Event()
+    pool = _RecordingDispatchPool(
+        module_pg_pool,
+        resolve_pause=(resolve_read, resume_resolve),
+    )
+    cache = QueueModeCache(clock=_fake_clock().monotonic)
+    tmpl = render(schema)
+
+    in_flight = asyncio.create_task(_dispatch(pool, cache, queues=[queue], schema=schema))
+    try:
+        async with asyncio.timeout(5):
+            await resolve_read.wait()
+        async with module_pg_pool.acquire() as ops_conn:
+            await set_queue_mode(ops_conn, queue, "round_robin", schema=schema)
+    finally:
+        resume_resolve.set()
+        await in_flight
+    assert pool.dispatch_sqls[-1] == tmpl.dispatch_strict_fifo, (
+        "the in-flight round uses the mode its already-completed read returned"
+    )
+
+    await _dispatch(pool, cache, queues=[queue], schema=schema)
+    assert pool.resolve_fetches == 2, (
+        "the resolve that read before invalidation must not repopulate the "
+        "cleared cache with its older result"
+    )
+    assert pool.dispatch_sqls[-1] == tmpl.dispatch_round_robin
+
+
+async def test_actor_queue_move_invalidates_a_carried_queue_mode(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """Moving an actor can create the target's queue row with a new mode.
+
+    The target may already be negatively cached as strict FIFO. Carrying a
+    round-robin source row is a queue-mode mutation, so the next dispatch
+    must re-resolve rather than serving the stale fallback for the full TTL.
+    """
+    schema = module_pg_schema.schema_name
+    await _seed_queue(module_pg_pool, schema, "qm_move_source", mode="round_robin")
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) '  # noqa: S608  # Why: schema is the validated test-fixture identifier.
+        "VALUES ('qm_move_actor', 'qm_move_source')",
+    )
+    pool = _RecordingDispatchPool(module_pg_pool)
+    cache = QueueModeCache(clock=_fake_clock().monotonic)
+    tmpl = render(schema)
+
+    # The absent target negatively caches the strict-FIFO fallback.
+    await _dispatch(pool, cache, queues=["qm_move_target"], schema=schema)
+    assert pool.dispatch_sqls[-1] == tmpl.dispatch_strict_fifo
+
+    moved = await move_actor_queue(
+        clean_pg_conn,
+        "qm_move_actor",
+        "qm_move_target",
+        schema=schema,
+    )
+    assert moved.queues_row_carried, "the move must create the target with the source's mode"
+
+    await _dispatch(pool, cache, queues=["qm_move_target"], schema=schema)
+    assert pool.resolve_fetches == 2, "the queue-mode write must invalidate the cached fallback"
+    assert pool.dispatch_sqls[-1] == tmpl.dispatch_round_robin, (
+        "the carried round-robin mode must govern the very next dispatch, not "
+        "wait out the TTL on the target's stale negative entry"
+    )
+
+
+async def test_actor_deregistration_invalidates_a_purged_queue_mode(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """Purging an orphaned queue row restores the strict-FIFO fallback.
+
+    A worker may have cached the row's round-robin mode. The deletion is a
+    queue-mode mutation just like an upsert or a move's row carry, so the
+    very next dispatch must re-resolve rather than retaining the deleted
+    mode for the full TTL.
+    """
+    schema = module_pg_schema.schema_name
+    queue = "qm_deregister_purge"
+    actor = "qm_deregister_actor"
+    await _seed_queue(module_pg_pool, schema, queue, mode="round_robin")
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) '  # noqa: S608  # Why: schema is the validated test-fixture identifier.
+        "VALUES ($1, $2)",
+        actor,
+        queue,
+    )
+    pool = _RecordingDispatchPool(module_pg_pool)
+    cache = QueueModeCache(clock=_fake_clock().monotonic)
+    tmpl = render(schema)
+
+    await _dispatch(pool, cache, queues=[queue], schema=schema)
+    assert pool.dispatch_sqls[-1] == tmpl.dispatch_round_robin
+
+    result = await deregister_actor(
+        clean_pg_conn,
+        actor,
+        purge_queue=True,
+        schema=schema,
+    )
+    assert result.queue_purged, "the deregistration must delete the orphaned queue row"
+
+    await _dispatch(pool, cache, queues=[queue], schema=schema)
+    assert pool.resolve_fetches == 2, "the queue-row deletion must invalidate the cached mode"
+    assert pool.dispatch_sqls[-1] == tmpl.dispatch_strict_fifo, (
+        "once the queue row is gone, the next dispatch must use the same "
+        "strict-FIFO fallback as any other unconfigured queue"
+    )
 
 
 # ── The miss path and the fallback ─────────────────────────────────────
@@ -281,8 +463,6 @@ async def test_backend_instances_cache_independently(
     pool_b = _RecordingDispatchPool(module_pg_pool)
 
     def _settings_for(s: ModulePgSchema) -> object:
-        from taskq.settings import WorkerSettings
-
         return WorkerSettings.load_from_dict(
             {"pg_dsn": s.pg_dsn, "schema_name": s.schema_name},
         )

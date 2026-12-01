@@ -16,6 +16,50 @@ parameter binding (the JSONB-landmine rule, _sql.py's docstring).
 
 from __future__ import annotations
 
+from typing import Final
+
+from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
+
+
+# ── the ordinary workflow graph member ───────────────────
+# A run's graph is its ordinary node rows. Two families share the run's
+# ``metadata.flow_id`` link and a non-null ``step_key``, yet are NOT members
+# of that graph: a post-terminal obligation leaf (``wf_after_terminal_effect``
+# — the durable effect a terminal failure owes, dispatched after the run
+# finishes) and the loop escalation row (``loop.escalation``, owned by the
+# workflow but enqueued only after a loop's named exhaustion). Both may be
+# live or failed while the ordinary graph is complete, so every read that
+# derives a run-level verdict (root maintenance, gated root failure, failure
+# attribution, status reconstruction, the rollup and progress rollups, the
+# CLI's run list, the loop-exhaustion sibling scan) must exclude them with
+# THIS predicate — one spelling, so the surfaces cannot drift about what
+# belongs to a run. The ``metadata ? 'flow_id' AND step_key <> '__flow__'``
+# legs stay at each site: they are what lets the planner prove
+# ``jobs_wf_flow_nodes_idx`` serves the read.
+def ordinary_member_predicate(alias: str) -> str:
+    return (
+        f"NOT ({alias}.metadata ? 'wf_after_terminal_effect')"
+        f" AND {alias}.step_key <> '{WF_LOOP_ESCALATION_STEP_KEY}'"
+    )
+
+
+#: The ``metadata.blocking_reason`` markers that are NOT a resolution once the
+#: row's join counter is zero: a fired join keeps its retained ``join`` marker
+#: while its body executes, and a fired join whose reducer body resolved
+#: nowhere keeps the ``body_unavailable`` loudness stamp. Both rows are
+#: CLAIMABLE work, so every read that has to tell a resolved representation
+#: from live work reads this one set: the state projection below, the run-level
+#: liveness predicates (root maintenance and the gated root failure), the loop
+#: exhaust's sibling scan, and the derivation's own ``is_blocked_row``.
+#: A new non-blocking marker joins here, never as a fifth hand-written tuple.
+CLAIMABLE_MARKERS_AT_ZERO_DEPS: Final[tuple[str, ...]] = ("join", "body_unavailable")
+
+#: The same set as a SQL list literal (``'join', 'body_unavailable'``).
+CLAIMABLE_MARKERS_SQL: Final[str] = ", ".join(
+    f"'{marker}'" for marker in CLAIMABLE_MARKERS_AT_ZERO_DEPS
+)
+
+
 # ── the absorption record (the flow-fenced join fix) ──────
 # One predicate, and every rendering site applies its own status gate:
 # ``absorbed_exists`` is the POLICY-vs-FENCE probe and is status-blind on
@@ -113,14 +157,19 @@ def absorbed_projection(node_alias: str, *, absorbed: str | None = None) -> str:
 # uuid-cast expression, the workflow-rows-only partial) serves this read
 # at the fleet shape: without them the read was a Seq Scan of the whole
 # jobs table per status read.
-WORKFLOW_ROLLUP_SQL = """\
-SELECT status, count(*) AS count
-FROM {schema}.jobs
-WHERE (metadata->>'flow_id')::uuid = $1::uuid
-  AND metadata ? 'flow_id'
-  AND step_key <> '__flow__'
-GROUP BY status
+WORKFLOW_ROLLUP_SQL = (
+    """\
+SELECT j.status, count(*) AS count
+FROM {schema}.jobs j
+WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
+  AND j.metadata ? 'flow_id'
+  AND j.step_key <> '__flow__'
+  AND """
+    + ordinary_member_predicate("j")
+    + """
+GROUP BY j.status
 """
+)
 
 
 # The per-node variant (the admin page's read, bounded by the run's own
@@ -193,6 +242,9 @@ FROM {schema}.jobs j
 WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
   AND j.metadata ? 'flow_id'
   AND j.step_key <> '__flow__'
+  AND """
+    + ordinary_member_predicate("j")
+    + """
 ORDER BY j.id
 """
 )
@@ -260,6 +312,9 @@ WITH nodes AS MATERIALIZED (
     FROM "{schema}".jobs n
     WHERE n.metadata ? 'flow_id'
       AND n.step_key IS NOT NULL AND n.step_key <> '__flow__'
+      AND """
+    + ordinary_member_predicate("n")
+    + """
 ),
 roots AS MATERIALIZED (
     SELECT r.id, r.metadata->>'workflow' AS workflow
@@ -314,7 +369,7 @@ SELECT COALESCE(rt.workflow, '_other_') AS workflow,
                    n.deps_pending > 0
                    OR n.held
                    OR (n.blocking_reason IS NOT NULL
-                       AND n.blocking_reason NOT IN ('join', 'body_unavailable'))
+                       AND n.blocking_reason NOT IN (__CLAIMABLE_MARKERS__))
                ) THEN 'blocked'
            WHEN n.status IN ('pending', 'scheduled') THEN 'pending'
            ELSE n.status::text
@@ -325,7 +380,7 @@ JOIN roots rt ON rt.id = n.flow_id
 LEFT JOIN absorbed a ON a.id = n.id
 GROUP BY 1, 2
 """
-)
+).replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
 
 
 # The per-map done/total (the counter's complement — "417/1000 · 3
@@ -451,8 +506,11 @@ per_flow AS (
            -- THE FAILED ARM'S LIVENESS (derived against the state machine's
            -- totality table): live UNRESOLVED work holds
            -- a failing run — a RUNNING row (the reclaim arms' ONLY
-           -- input) and a pending/scheduled row that is NOT a
-           -- resolved-blocked stamp. THE TERMINAL-CRASH CLASS IS GONE
+           -- input) and a pending/scheduled row that is claimable or
+           -- unresolved. A genuine blocked representation is resolved; the
+           -- retained ``join`` / ``body_unavailable`` markers at deps=0 are
+           -- not blocks (the fired join is still claimable), so they hold
+           -- the root too. THE TERMINAL-CRASH CLASS IS GONE
            -- FROM THIS PREDICATE: crashed/abandoned have ZERO outbound
            -- transitions (statemachine.VALID_TRANSITIONS), no sweep arm
            -- ever reclaims them (the reclaim's input is 'running' — its
@@ -465,13 +523,16 @@ per_flow AS (
            -- streaming batch's FIRST chain failure must not finalize the
            -- root while the other chains are pending — the dispatch
            -- fence (workflow children of a terminal flow are
-           -- unclaimable) would strand them forever. THE EXCLUSION IS
-           -- LOAD-BEARING: a blocked-with-reason row (the wedge's
-           -- stamped join) is RESOLVED — it must not hold the run, or
-           -- the original wedge returns.
+           -- unclaimable) would strand them forever. Excluding genuinely blocked
+           -- rows is required: a resolved failed-parent join is
+           -- terminalizable by nothing and must not hold the run, or the
+           -- original wedge returns.
            bool_or(n.status = 'running'
                    OR (n.status IN ('pending', 'scheduled')
-                       AND NOT (n.metadata ? 'blocking_reason')))
+                       AND (NOT (n.metadata ? 'blocking_reason')
+                            OR (n.deps_pending = 0
+                                AND n.metadata->>'blocking_reason'
+                                    IN (__CLAIMABLE_MARKERS__)))))
                AS has_unresolved,
            bool_or(n.status = 'cancelled') AS has_cancelled,
            -- EVERY non-terminal row is a live run: pending rows (join-wait,
@@ -489,6 +550,9 @@ per_flow AS (
       ON (n.metadata->>'flow_id')::uuid = r.id
      AND n.metadata ? 'flow_id'
      AND n.step_key <> '__flow__'
+     AND """
+    + ordinary_member_predicate("n")
+    + """
     GROUP BY r.id
 ),
 maintained AS (
@@ -615,4 +679,4 @@ SELECT (SELECT count(*)::int FROM maintained) AS roots_updated,
        COALESCE((SELECT sum(fenced)::int FROM not_draining), 0) AS not_draining_fenced,
        (SELECT count(*)::int FROM fenced_waiters) AS flow_fenced
 """
-)
+).replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)

@@ -180,6 +180,7 @@ from taskq.obs._redact_exc import (
 from taskq.obs._structlog import (
     bind_job_context,
     get_logger,
+    is_debug_events_enabled,
     log_cancel_phase_change,
     log_state_change,
     redact_payload,
@@ -214,6 +215,7 @@ __all__ = [
     "get_meter",
     "get_tracer",
     "invoke_error_reporter",
+    "is_debug_events_enabled",
     "log_cancel_phase_change",
     "log_state_change",
     "otel_enabled",

@@ -426,7 +426,9 @@ async def test_bounded_token_bucket_acquire_is_four_round_trips() -> None:
     from taskq.ratelimit.token_bucket import TokenBucket
 
     tb = TokenBucket(name="rt_tb", capacity=5, refill_per_second=1.0, backend="postgres")
-    conn = _RecordingConn({"tokens_after": [_Record({"tokens_after": 4.0, "granted": True})]})
+    conn = _RecordingConn(
+        {"tokens_after": [_Record({"tokens_after": 4.0, "granted": True, "last_used_at": None})]}
+    )
     decision = await tb._acquire_pg(  # pyright: ignore[reportPrivateUsage]  # Why: the acquire is the unit under test; the public surface wraps it in Redis-fallback machinery a fake pool cannot satisfy.
         1.0,
         _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
@@ -449,7 +451,9 @@ async def test_indefinite_token_bucket_acquire_is_one_statement() -> None:
     from taskq.ratelimit.token_bucket import TokenBucket
 
     tb = TokenBucket(name="rt_tb2", capacity=5, refill_per_second=1.0, backend="postgres")
-    conn = _RecordingConn({"tokens_after": [_Record({"tokens_after": 4.0, "granted": True})]})
+    conn = _RecordingConn(
+        {"tokens_after": [_Record({"tokens_after": 4.0, "granted": True, "last_used_at": None})]}
+    )
     decision = await tb._acquire_pg(  # pyright: ignore[reportPrivateUsage]  # Why: as above.
         1.0,
         _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.

@@ -719,7 +719,7 @@ two dispatch SQL variants selected per-queue at dispatch time:
 
 Each queue has a `mode` column in the `queues` table: `strict_fifo` (default) or
 `round_robin`. The dispatch batch method selects the SQL variant via
-`_resolve_queue_modes()`, served from a per-worker TTL cache (5 s): a cache hit
+`_resolve_queue_modes()`, served from a per-worker TTL cache (30 s): a cache hit
 adds no query to the round, the miss path runs the one indexed
 `queues` read and refills the cache, and `taskq queues set-mode` invalidates the
 caches of the process it runs in, so a mode flip reaches every worker within
@@ -906,7 +906,8 @@ constraint enforces this).
 ### Three-phase walkthrough
 
 `CancelController.run_in_tx(conn)` runs inside the heartbeat transaction on every
-tick:
+tick that owes job statements. A truly idle tick skips the poll; held work,
+claim-side activity, and unsettled unheld cancellations all keep it armed:
 
 **Phase 1: Cooperative**
 
@@ -1100,6 +1101,16 @@ lock: a peer must never be able to elect while this process still reads
 `leading()` as true. The two are exposed separately because `is_leader` is
 what the watchdog parks on and what the gauge and health report publish, while
 the term is what narrows how long that role is trusted between renewals.
+Clearing also sets `leader_demoted_event`, which carries the role's END as an
+edge: a loop already holding leader work - the capacity-drain subscription -
+has no flag it can await for its teardown (an `asyncio.Event` is awaited
+until set, never until cleared), and waiting for the next notification or for
+shutdown instead would keep a demoted pod in the fleet's wake-up path. The
+edge lives on the flag itself (`LeaderFlag`), so an embedder's direct
+`is_leader.clear()` demotes exactly like `stop_leading()` does, and raising
+the flag discards a previous role's edge. The capacity-drain, scheduled-wake,
+and cron loops park on `is_leader` whenever they hold no role, so a follower
+runs neither those timers nor that subscription.
 
 The schema-qualified advisory lock (`taskq:maintenance_leader:<schema>`, built
 by `taskq.constants.schema_lock_name`) is still taken after winning. It keeps a
@@ -1245,7 +1256,7 @@ Three Postgres LISTEN channels are subscribed per worker:
 
 | Channel | Format | Payload |
 |---|---|---|
-| `taskq_wake_{tag}` | `wake_channel(schema)` | Empty (payload ignored; notification alone triggers dispatch) |
+| `taskq_wake_{tag}` | `wake_channel(schema)` | The changed row's dispatch-routing queue (empty = wake every subscriber; see below) |
 | `taskq_events_{tag}` | `events_channel(schema)` | JSON: `{"type": "cancel", "worker_id": "...", "job_id": "..."}` |
 | `taskq_worker_{tag}_{worker_id}` | `worker_channel(schema, worker_id)` | Same JSON format; no worker_id filtering needed |
 
@@ -1294,7 +1305,12 @@ An empty payload wakes every subscriber unfiltered: it comes from the COPY fixup
 batch spanning queues cannot name one queue) or from an older trigger still live in a rolling
 deploy. The non-empty payload is the row's queue. Paths that
 re-pend a row by UPDATE (admin retry, the reclaim sweeps) issue their own
-`pg_notify`, since the trigger fires on INSERT only.
+`pg_notify`, since the trigger fires on INSERT only. The scheduled promotion
+sweep names the promoted rows' distinct dispatch-routing queues the same way —
+one `pg_notify` statement per call, one notification per distinct queue — so a
+worker serving an untouched queue is not woken by a promotion on another. A
+re-pended row's wake follows its actor's current assignment, just as dispatch
+does, rather than its retained original queue label.
 
 ### Consumer path
 

@@ -248,8 +248,9 @@ async def resolve_map_index_domain(conn: ConnLike, schema: str) -> int:
     pre-POST OK once it re-reads the carriers. The high-identity authoring
     doors call this resolver directly, and the bounded-emit preflight
     (:func:`taskq.workflows._capability.verify_emit_capacity_objects`) calls it
-    at entry on every call, so a low-only worker that never authors a high
-    identity still re-reads the five carriers before serving its cache.
+    at entry on every schema that is not yet verified at the terminal ``bigint``
+    width, so a low-only worker that never authors a high identity still
+    re-reads the five carriers before serving its cache.
     """
     from taskq.workflows._capability import note_emit_carrier_width
 
@@ -704,6 +705,13 @@ class FinalizeResult:
     #: requested outcome won. Appended after the established positional fields
     #: so existing construction keeps its meaning.
     outcome: Literal["succeeded", "failed", "cancelled", "crashed", "abandoned"] | None = None
+    #: The error class the terminal CAS actually committed — the authoritative
+    #: value for every caller's projection. A cancelled-run conversion replaces
+    #: the body's class (a peer-cancelled node records
+    #: ``CancelledByPeerFailure``, an operator-cancelled one
+    #: ``WorkflowCancelled``), so a caller that echoes its own requested class
+    #: would publish a story the durable row does not carry.
+    error_class: str | None = None
 
 
 # ── The wire-shape helpers (one home; engine, fork and sweep import) ────

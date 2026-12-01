@@ -101,11 +101,20 @@ SELECT e.job_id,
        $3, e.detail
 FROM unnest($1::uuid[], $2::jsonb[]) WITH ORDINALITY AS e(job_id, detail, ord)"""
 
-# The one wake statement: $1 is the channel (taskq.constants.wake_channel),
-# the payload is empty by contract (listeners never parse it). Rendered
-# templates expose it as SqlTemplates.wake_notify; the sweeps and the
-# leader, which carry no rendered templates, execute it directly.
+# The broadcast wake statement: $1 is the channel (taskq.constants.wake_channel)
+# and the empty payload is the listener's "wake every subscriber" signal (see
+# worker/notify.py). Paths that can name the queues they changed use
+# WAKE_NOTIFY_QUEUES_SQL instead. Rendered templates expose it as
+# SqlTemplates.wake_notify; the reclaim sweep and the leader, which carry no
+# rendered templates, execute it directly.
 WAKE_NOTIFY_SQL = "SELECT pg_notify($1, '')"
+
+# The queue-scoped wake statement: $1 is the channel, $2 the distinct queues
+# whose rows the caller changed — one notification per queue, the same payload
+# contract the jobs insert trigger emits, so only workers serving one of those
+# queues wake. One statement for any number of queues: a per-queue loop would
+# multiply the round trips inside the caller's bounded transaction.
+WAKE_NOTIFY_QUEUES_SQL = "SELECT pg_notify($1, q) FROM unnest($2::text[]) AS q"
 
 #: The operator cancel RECORD's fields, ``(sql_alias, metadata_key)`` per
 #: column, shared by the two statements that read it (the worker's poll and
@@ -483,12 +492,18 @@ FROM due
 WHERE locked_by_worker = $1 AND status = 'running'
   AND NOT (jobs.id = ANY($3::uuid[]))
   AND jobs.id = due.id"""
+# Only worker-leased rows are renewed: a non-worker-leased hold (job_id set,
+# held_by_worker_id and lease_expires_at alike NULL) carries no lease by
+# design, and stamping one onto it would hand expiry - the abandonment signal
+# the acquire path and every sweeper read - a live hold nobody renews again,
+# exposing it to takeover the moment the stamp lapses.
 UPDATE_RESERVATION_LEASES_SQL_TEMPLATE = (
     'UPDATE "{schema}".reservation_slots '
     "SET lease_expires_at = clock_timestamp() + $2 "
     "WHERE job_id IN ("
     "SELECT id FROM \"{schema}\".jobs WHERE locked_by_worker = $1 AND status = 'running'"
     ")"
+    " AND held_by_worker_id IS NOT NULL"
     " AND NOT (job_id = ANY($3::uuid[]))"
 )
 

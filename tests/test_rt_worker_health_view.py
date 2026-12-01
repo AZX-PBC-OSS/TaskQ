@@ -198,6 +198,7 @@ async def test_demotion_clears_sweep_health_stamps() -> None:
     # health view are two readers of the same authority).
     _otel._sweep_success_cache["scheduled_to_pending"] = time.time() - 9999.0  # pyright: ignore[reportPrivateUsage]  # Why: populating the process singleton the demotion path must clear; restored in the finally below.
     _otel._sweep_success_monotonic_cache["scheduled_to_pending"] = time.monotonic() - 9999.0  # pyright: ignore[reportPrivateUsage]  # Why: the monotonic ledger maintenance_health reads must clear with it.
+    _otel._sweep_cadence_cache["scheduled_to_pending"] = 3600.0  # pyright: ignore[reportPrivateUsage]  # Why: the cadence ledger is leader-owned state too.
     _otel._sweep_batch_size_cache["scheduled_to_pending"] = 25  # pyright: ignore[reportPrivateUsage]  # Why: see above.
     update_queue_depth_cache({"default": 3})
     try:
@@ -230,10 +231,12 @@ async def test_demotion_clears_sweep_health_stamps() -> None:
             "a demoted process keeps frozen monotonic sweep-success stamps - "
             "the ledger maintenance_health's stalled view reads"
         )
+        assert _otel._sweep_cadence_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: a stale cadence would bend the next term's stall bound.
         assert _otel._sweep_batch_size_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: see above.
     finally:
         _otel._sweep_success_cache.clear()  # pyright: ignore[reportPrivateUsage]  # Why: restoring the process singleton this test populated.
         _otel._sweep_success_monotonic_cache.clear()  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+        _otel._sweep_cadence_cache.clear()  # pyright: ignore[reportPrivateUsage]  # Why: see above.
         _otel._sweep_batch_size_cache.clear()  # pyright: ignore[reportPrivateUsage]  # Why: see above.
         update_queue_depth_cache({})
 

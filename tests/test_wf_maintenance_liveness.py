@@ -15,14 +15,17 @@ application must not kill the other 199.
 CONTRACT (one leg, no column, no index, no migration): the failed arm
 gates on live UNRESOLVED work —
 
-    bool_or(status IN ('running','crashed','abandoned')
+    bool_or(status = 'running'
             or (status IN ('pending','scheduled')
-                and not (metadata ? 'blocking_reason')))
+                and (not (metadata ? 'blocking_reason')
+                     or (deps_pending = 0 and blocking_reason
+                         in ('join', 'body_unavailable')))))
 
-The blocked-stamp exclusion is exactly what keeps the phase-2 the wedge
-fixed: a resolved-blocked join row (``blocking_reason`` stamped) is
-RESOLVED — it must not hold the run; a pending CHAIN row (no stamp) is
-UNRESOLVED work — it must.
+The genuine-block exclusion is exactly what keeps the phase-2 wedge fixed:
+a resolved-blocked join row is RESOLVED — it must not hold the run; a
+pending CHAIN row (no stamp) is UNRESOLVED work — it must. A fired join's
+retained ``join`` marker and a ``body_unavailable`` record at deps=0 are
+claimable work rather than blocked representations, so they also hold it.
 
 The rejected shape: the 149-siblings pin ran RED against the shipped leg (the root
 flipped ``failed`` with 149 live siblings — the stranding reproduced);

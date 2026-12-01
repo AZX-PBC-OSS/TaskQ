@@ -3,7 +3,10 @@
 Each tick acquires one connection from heartbeat_pool, opens a single
 transaction, and atomically extends workers.last_seen_at, jobs lock /
 heartbeat columns, and reservation_slots leases for jobs locked by this
-worker, except the jobs the worker has disowned (``WorkerDeps.disowned_jobs``:
+worker (worker-leased rows only: a non-worker-leased hold carries no lease
+to renew, and stamping one onto it would hand the abandonment signal a hold
+nobody renews again), except the jobs the worker has disowned
+(``WorkerDeps.disowned_jobs``:
 finished with, outcome unrecordable), whose leases must lapse so the
 reclaim sweep can hand them back. The tick's whole command sequence runs
 under one command-timeout budget (see the tick block and
@@ -18,6 +21,12 @@ renew on every beat. After max_heartbeat_failures consecutive failed
 ticks, transient connection failures and unexpected errors alike, with
 the count reset only by a fully successful tick, isolate_self
 proactively transitions running jobs and signals shutdown.
+
+The job statements are owed, not unconditional: a tick whose worker holds
+nothing in memory and has no claim-side activity outstanding (see
+:class:`taskq.worker.deps.JobDmlWindow`) runs only the ``workers``
+liveness update, because nothing it could renew, reconcile, or poll is
+out there under this worker's lock.
 """
 
 import asyncio
@@ -496,6 +505,10 @@ async def _failed_tick_ledger(
     Returns True when the threshold tripped and isolate_self ran; the
     caller exits the loop.
     """
+    # A tick that did not commit still owes its job statements: the reconcile
+    # and the cancel poll it was running did not land, so the next beat must
+    # run them whatever the in-memory hold maps say (see JobDmlWindow).
+    deps.job_dml_window.note()
     record_heartbeat_miss(str(worker_id))
     early_warn_threshold = deps.settings.max_heartbeat_failures // 2
     if early_warn_threshold > 0 and deps.heartbeat_failures == early_warn_threshold:
@@ -548,6 +561,22 @@ async def heartbeat_loop(
     select_still_held_sql = _SELECT_STILL_HELD_SQL_TEMPLATE.format(schema=schema)
     refund_lost_claims_sql = _RECONCILE_LOST_CLAIMS_SQL_TEMPLATE.format(schema=schema)
 
+    # The age a lost claim must reach before the reconcile can see it: the
+    # window that keeps the tick's job statements owed closes on the beat
+    # that sweeps past it (see JobDmlWindow). Add a small clock-skew cushion
+    # over lock_lease so minor drift between Python's monotonic clock and
+    # PostgreSQL's wall clock (clock_timestamp()) cannot settle the window
+    # one beat too early.
+    job_dml_window = deps.job_dml_window
+    job_dml_aging = lock_lease.total_seconds() + min(interval, 2.0)
+    # The first beat of a loop is always a full beat: a fresh (or reloaded)
+    # process has no observation yet of which rows it holds.
+    job_dml_window.note()
+    # The registry's release count as of the last beat. A hold that ended
+    # between two beats has left every map by the time the next tick reads
+    # them, and only the count shows it happened.
+    observed_holds_released: int = deps.active_jobs.holds_released()
+
     # Monotonic stamp of the last jobs-lock renewal that landed: the
     # reference the next tick measures its remaining lease against. None
     # until the first renewal, there is nothing to measure before it.
@@ -584,6 +613,27 @@ async def heartbeat_loop(
         # durability that did not happen.
         restored_registration = False
         tick_start = time.monotonic()
+        # Whether this tick owes the job statements (lock and reservation-lease
+        # renewal, the still-held probe, the claim-loss reconcile, the cancel
+        # poll). Skipping them is only safe when this process provably holds
+        # no row and no claim-side activity could have orphaned one: any
+        # in-memory hold (registered, intent, queued, disowned), a hold that
+        # ended since the last beat, or an armed activity window. The worker's
+        # own liveness write runs either way.
+        #
+        # A cancel NOTIFY observed by the inter-tick wait arms the activity
+        # window before the event is cleared, so the next beat polls even when
+        # every hold map is empty. No separate event read is needed here.
+        holds_released = deps.active_jobs.holds_released()
+        run_job_dml = (
+            holds_released != observed_holds_released
+            or deps.active_jobs.count() > 0
+            or deps.active_jobs.intent_count() > 0
+            or bool(deps.active_jobs.queued_ids())
+            or bool(deps.disowned_jobs)
+            or job_dml_window.armed()
+        )
+        observed_holds_released = holds_released
         try:
             _tick_raised = False
             # The tick's single command budget: None
@@ -690,82 +740,92 @@ async def heartbeat_loop(
                                 )
                                 restored_registration = True
                             renewal_at = time.monotonic()
-                            # The gated renewal: binds the threshold as
-                            # $4. Rows with a per-job heartbeat_timeout, rows
-                            # with no lease stamp, and rows at/under the
-                            # threshold renew; fresh leases are left alone so a
-                            # healthy beat stops paying a non-hot update per
-                            # running row per tick. parse_rowcount on the tag
-                            # now counts rows renewed this tick, not rows held.
-                            jobs_tag = await conn.execute(
-                                update_jobs_lock_sql,
-                                worker_id,
-                                lock_lease,
-                                disowned,
-                                renewal_threshold,
-                            )
-                            await conn.execute(
-                                update_reservation_leases_sql,
-                                worker_id,
-                                lock_lease,
-                                disowned,
-                            )
-                            if disowned:
-                                held_rows = await conn.fetch(
-                                    select_still_held_sql, disowned, worker_id
+                            # The two statement results the post-commit block
+                            # reads, empty when this tick skipped the job DML.
+                            jobs_tag: str | None = None
+                            lost_rows: list[asyncpg.Record] = []
+                            job_dml_swept_at: float | None = None
+                            if run_job_dml:
+                                # The gated renewal: binds the threshold as
+                                # $4. Rows with a per-job heartbeat_timeout, rows
+                                # with no lease stamp, and rows at/under the
+                                # threshold renew; fresh leases are left alone so a
+                                # healthy beat stops paying a non-hot update per
+                                # running row per tick. parse_rowcount on the tag
+                                # now counts rows renewed this tick, not rows held.
+                                jobs_tag = await conn.execute(
+                                    update_jobs_lock_sql,
+                                    worker_id,
+                                    lock_lease,
+                                    disowned,
+                                    renewal_threshold,
                                 )
-                                still_held = {row["id"] for row in held_rows}
-                                deps.disowned_jobs.difference_update(set(disowned) - still_held)
-                            # The claim-loss reconcile: running rows locked
-                            # here that nothing holds. The exclusion binds
-                            # the three maps in one array - registered +
-                            # intents (held_ids), queued (parked in the
-                            # local queue), and this tick's disowned
-                            # snapshot - and the lease-length grace on
-                            # started_at spares every in-flight handoff
-                            # (see the template's comment). Found ids are
-                            # refunded (the claim-time increment of a
-                            # never-started execution goes back) and
-                            # disowned: this tick's renewal has already
-                            # run, the next tick stops renewing them, and
-                            # Sweep 1 owns the reclaim from there.
-                            lost_excluded = sorted(
-                                {
-                                    *deps.active_jobs.held_ids(),
-                                    *deps.active_jobs.queued_ids(),
-                                    *disowned,
-                                }
-                            )
-                            lost_rows = await conn.fetch(
-                                refund_lost_claims_sql, worker_id, lost_excluded, lock_lease
-                            )
-                            if lost_rows:
-                                lost_ids: list[UUID] = [row["id"] for row in lost_rows]
-                                logger.warning(
-                                    "claim-loss-reconciled",
-                                    kind="claim_loss_reconciled",
-                                    worker_id=str(worker_id),
-                                    job_ids=[str(j) for j in lost_ids],
+                                await conn.execute(
+                                    update_reservation_leases_sql,
+                                    worker_id,
+                                    lock_lease,
+                                    disowned,
                                 )
-                            if cancel_controller is not None:
-                                try:
-                                    await cancel_controller.run_in_tx(conn)  # type: ignore[arg-type]  # Why: asyncpg PoolConnectionProxy is a Connection subclass at runtime; pyright types don't reflect this delegation.
-                                except Exception as hook_exc:
-                                    _in_tx_failed = True
-                                    deps.heartbeat_failures += 1
-                                    update_heartbeat_consecutive_failures(
-                                        str(worker_id), deps.heartbeat_failures
+                                if disowned:
+                                    held_rows = await conn.fetch(
+                                        select_still_held_sql, disowned, worker_id
                                     )
+                                    still_held = {row["id"] for row in held_rows}
+                                    deps.disowned_jobs.difference_update(set(disowned) - still_held)
+                                # The claim-loss reconcile: running rows locked
+                                # here that nothing holds. The exclusion binds
+                                # the three maps in one array - registered +
+                                # intents (held_ids), queued (parked in the
+                                # local queue), and this tick's disowned
+                                # snapshot - and the lease-length grace on
+                                # started_at spares every in-flight handoff
+                                # (see the template's comment). Found ids are
+                                # refunded (the claim-time increment of a
+                                # never-started execution goes back) and
+                                # disowned: this tick's renewal has already
+                                # run, the next tick stops renewing them, and
+                                # Sweep 1 owns the reclaim from there.
+                                lost_excluded = sorted(
+                                    {
+                                        *deps.active_jobs.held_ids(),
+                                        *deps.active_jobs.queued_ids(),
+                                        *disowned,
+                                    }
+                                )
+                                # Settling uses the reconcile's instant, not the
+                                # later commit: only this sweep's eligible rows
+                                # are covered, and fresh activity stays armed.
+                                job_dml_swept_at = job_dml_window.sweep_started()
+                                lost_rows = await conn.fetch(
+                                    refund_lost_claims_sql, worker_id, lost_excluded, lock_lease
+                                )
+                                if lost_rows:
+                                    lost_ids: list[UUID] = [row["id"] for row in lost_rows]
                                     logger.warning(
-                                        "heartbeat-hook-failure",
-                                        kind="state_change",
-                                        cause="heartbeat_hook_failure",
+                                        "claim-loss-reconciled",
+                                        kind="claim_loss_reconciled",
                                         worker_id=str(worker_id),
-                                        error=repr(hook_exc),
+                                        job_ids=[str(j) for j in lost_ids],
                                     )
-                                    raise OSError(
-                                        f"cancel_controller.run_in_tx failed: {hook_exc!r}"
-                                    ) from hook_exc
+                                if cancel_controller is not None:
+                                    try:
+                                        await cancel_controller.run_in_tx(conn)  # type: ignore[arg-type]  # Why: asyncpg PoolConnectionProxy is a Connection subclass at runtime; pyright types don't reflect this delegation.
+                                    except Exception as hook_exc:
+                                        _in_tx_failed = True
+                                        deps.heartbeat_failures += 1
+                                        update_heartbeat_consecutive_failures(
+                                            str(worker_id), deps.heartbeat_failures
+                                        )
+                                        logger.warning(
+                                            "heartbeat-hook-failure",
+                                            kind="state_change",
+                                            cause="heartbeat_hook_failure",
+                                            worker_id=str(worker_id),
+                                            error=repr(hook_exc),
+                                        )
+                                        raise OSError(
+                                            f"cancel_controller.run_in_tx failed: {hook_exc!r}"
+                                        ) from hook_exc
                             # The commit rides the same budget: a commit
                             # that would push the sequence past the
                             # command-timeout is cut, the tick fails
@@ -797,6 +857,10 @@ async def heartbeat_loop(
                             # the next tick re-reconciles it.
                             if lost_rows:
                                 deps.disowned_jobs.update(lost_ids)  # pyright: ignore[reportPossiblyUnboundVariable]  # Why: lost_ids is bound exactly when lost_rows is truthy - the same guard guards both; the pair is not reassigned between.
+                            # Post-commit, like the disown: this beat's sweep
+                            # covered every row the window at its start owed.
+                            if job_dml_swept_at is not None:
+                                job_dml_window.settle(job_dml_aging, swept_at=job_dml_swept_at)
                             if restored_registration:
                                 # Post-commit: the durability boundary the
                                 # disown already uses. The warning names the
@@ -961,7 +1025,8 @@ async def heartbeat_loop(
                 "heartbeat-tick-success",
                 worker_id=str(worker_id),
                 tick_duration_ms=int(tick_duration_s * 1000),
-                jobs_extended=parse_rowcount(jobs_tag),
+                jobs_extended=parse_rowcount(jobs_tag) if jobs_tag is not None else 0,
+                job_dml_skipped=not run_job_dml,
                 is_leader=deps.is_leader.is_set(),
             )
         except TRANSIENT_PG_ERRORS as e:
@@ -1039,6 +1104,11 @@ async def heartbeat_loop(
             # Wait out the remainder, but wake immediately on a cancel NOTIFY.
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(cancel_wake_event.wait(), timeout=remaining)
+            if cancel_wake_event.is_set():
+                # The request may have committed after this tick's poll. Keep
+                # the next beats full rather than clearing its only observation
+                # into an idle skip with no in-memory holder to re-arm it.
+                deps.job_dml_window.note()
             cancel_wake_event.clear()
         else:
             await asyncio.sleep(remaining)

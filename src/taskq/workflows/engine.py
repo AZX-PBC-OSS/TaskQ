@@ -270,6 +270,11 @@ class _Tx1Outcome:
     #: The verdict tx1 actually committed after any cancelled-run conversion.
     #: Tx2 and the caller must inherit this, never the body's requested outcome.
     outcome: Literal["succeeded", "failed", "cancelled", "crashed", "abandoned"] | None = None
+    #: The error class tx1 actually committed — authoritative for every caller's
+    #: projection, because the cancelled-run conversion may have replaced the
+    #: body's class (a peer-cancelled node records ``CancelledByPeerFailure``,
+    #: never the operator's ``WorkflowCancelled``).
+    error_class: str | None = None
     intent_created: bool = False
 
 
@@ -369,27 +374,41 @@ async def _run_tx1(
         # Cancel takes the canonical root lock before its node cascade. Taking
         # the same root lock here arbitrates its commit against every fork and
         # terminal-effect decision without holding the lock across body code.
-        # The child's durable-effect stamp rides as a scalar subquery in the
-        # SAME round trip: it is a different row (the node, `job_id`) from the
-        # locked root (`flow_id`), and folding it onto the root read would
-        # answer about the wrong row — while a second SELECT would pay a
-        # second round trip on every terminal write. FOR UPDATE stays on the
-        # root only.
+        # FOR UPDATE stays on the root only. The node's own facts need a
+        # statement AFTER that lock is granted: scalar subqueries in this
+        # locking SELECT keep the statement's pre-wait snapshot, so a peer
+        # cascade committing while tx1 waits would otherwise be invisible and
+        # the late body outcome would win over the already-committed cancel.
         root = await conn.fetchrow(
-            f"SELECT status, run_epoch, metadata->>'workflow' AS workflow_name, "
-            f"(SELECT j.metadata ? 'wf_after_terminal_effect' "
-            f"FROM {wsql.schema}.jobs j WHERE j.id = $2) AS durable_effect "
+            f"SELECT status, run_epoch, metadata->>'workflow' AS workflow_name "
             f"FROM {wsql.schema}.jobs WHERE id = $1 FOR UPDATE",
             flow_id,
-            job_id,
+        )
+        node = (
+            await conn.fetchrow(
+                f"SELECT (metadata ? 'wf_after_terminal_effect') AS durable_effect, "
+                f"(cancel_phase <> 0 OR metadata ? 'cancel_phase') AS cancel_requested, "
+                f"(metadata ? 'peer_cancel') AS peer_cancelled "
+                f"FROM {wsql.schema}.jobs WHERE id = $1",
+                job_id,
+            )
+            if root is not None
+            else None
         )
         orig_outcome = outcome
-        durable_effect = root["durable_effect"] if root is not None else None
+        durable_effect = node["durable_effect"] if node is not None else None
+        peer_cancelled = bool(node["peer_cancelled"]) if node is not None else False
+        # THE CANCELLED VERDICT, from either carrier: the run's own cancel flip
+        # (an operator cancel) or the NODE's cooperative mark (a fail-closed
+        # peer cascade or a loop exhaustion that left this row running so its
+        # own writer could record the terminal). Both mean the body's outcome
+        # is not this run's story.
+        cancelled_node = bool(node["cancel_requested"]) if node is not None else False
         if (
             root is not None
-            and root["status"] == "cancelled"
             and outcome in ("failed", "succeeded")
             and durable_effect is not True
+            and (root["status"] == "cancelled" or cancelled_node)
         ):
             # Cancel before the winning terminal CAS owns the verdict: the
             # body's outcome cannot become a second causal story beside the
@@ -402,18 +421,40 @@ async def _run_tx1(
             # `wf_after_terminal_effect` row stays exempt — its committed
             # intent is a durable obligation the cancel must not revoke.
             outcome = "cancelled"
-            error_class = "WorkflowCancelled"
-            error_message = (
-                "workflow run was cancelled before terminal exhaustion"
-                if orig_outcome == "failed"
-                else "workflow run was cancelled before the node's result committed"
-            )
+            if root["status"] == "cancelled":
+                error_class = "WorkflowCancelled"
+                error_message = (
+                    "workflow run was cancelled before terminal exhaustion"
+                    if orig_outcome == "failed"
+                    else "workflow run was cancelled before the node's result committed"
+                )
+            else:
+                # The node was cooperatively cancelled by a peer's failure (or
+                # a loop's exhaustion) while the root still runs: the durable
+                # cause is the peer, not an operator.
+                error_class = CANCEL_ORIGIN_PEER_FAILURE if peer_cancelled else "WorkflowCancelled"
+                error_message = (
+                    "the node was cancelled by a peer's failure before its result committed"
+                    if peer_cancelled
+                    else "the node was cancelled cooperatively before its result committed"
+                )
             error_traceback = None
             capture = None
             result = None
             # The result was never the run's to publish, so nothing downstream
             # is forked on the strength of it.
             fork = None
+        elif outcome == "cancelled" and root is not None:
+            # Re-arbitrate an already-cancelled request under the root lock too.
+            # The unwind door selects its provisional class before it reaches
+            # this transaction; an operator cancel can commit in that window.
+            # The root's committed verdict therefore outranks that earlier read.
+            if root["status"] == "cancelled":
+                error_class = "WorkflowCancelled"
+            elif peer_cancelled:
+                # A peer-cancelled row on a still-running root records the peer
+                # cause, so the jobs row, ledger row and every projection agree.
+                error_class = CANCEL_ORIGIN_PEER_FAILURE
         rec = await conn.fetchrow(
             wsql.terminal_mark,
             job_id,
@@ -540,7 +581,12 @@ async def _run_tx1(
             from taskq.workflows._emit import emit_capacity_event
 
             intent_created = await emit_capacity_event(conn, wsql, flow_id=flow_id, probe=True)
-        return _Tx1Outcome(applied=True, outcome=outcome, intent_created=intent_created)
+        return _Tx1Outcome(
+            applied=True,
+            outcome=outcome,
+            error_class=error_class,
+            intent_created=intent_created,
+        )
 
 
 async def _fire_and_deliver(
@@ -629,6 +675,8 @@ async def _run_tx2(
     error_class: str | None = None,
     error_message: str | None = None,
     error_traceback: str | None = None,
+    notify_targets: list[dict[str, Any]] | None = None,
+    skip_fan_in: bool = False,
 ) -> tuple[tuple[DecrementHit, ...], tuple[FiredJoin, ...]]:
     """tx2 in one transaction: the guarded decrement (the edge ledger, the
     flow-status leg, ``deps_pending > 0``); rows hitting 0 → the guarded
@@ -644,18 +692,24 @@ async def _run_tx2(
     * ``failed`` — the edges' DECLARED POLICY splits the resolution:
       - fail_closed edges → the cascade (one statement: the joined node
         blocks with ``blocking_reason='failed_parent'`` naming this
-        parent, the still-non-terminal peers are peer-cancelled with the
-        ``by='peer_failure', cascade_from=<node>`` record, the flow root
-        fails) — the join's side is resolved without a decrement (it must
+        parent, the still-resting peers are peer-cancelled with the
+        ``by='peer_failure', cascade_from=<node>`` record, a running peer is
+        cooperatively marked, and the flow root fails once no runnable peer
+        remains) — the join's side is resolved without a decrement (it must
         never become firable over a failed parent);
       - collect edges → the failure fans in (the typed FailureInfo item
         appended to the join row's ``failures``) + the decrement — the
         join fires when the last child terminalizes, strictly after every
         ladder attempt.
+    * ``cancelled`` — the child resolves NOTHING: a cancelled node must not
+      decrement its joins, because a cooperative cancel lands while the run's
+      root is still 'running' and the decrement would fire a downstream join
+      over a node whose work never happened. (An operator cancel's run is
+      already terminal, so its decrement was always a no-op.)
     """
     async with conn.transaction():
         if outcome == "failed":
-            await _resolve_failed_parent(
+            targets = await _resolve_failed_parent(
                 conn,
                 wsql,
                 flow_id=flow_id,
@@ -666,8 +720,25 @@ async def _run_tx2(
                 error_message=error_message,
                 error_traceback=error_traceback,
             )
+            if notify_targets is not None:
+                notify_targets.extend(targets)
             dec_rows = await conn.fetch(wsql.decrement_absorbed, parent_id, flow_id)
+        elif outcome == "cancelled":
+            dec_rows = []
         else:
+            if skip_fan_in:
+                assert step_key is not None  # finalize_node's skip route always names its node
+                # The skip's fan-in belongs to the COMMITTED outcome. Doing it
+                # before tx1 would publish a Skipped item even when a
+                # cooperative cancel converted that success to cancelled.
+                await fan_in_skip(
+                    conn,
+                    wsql,
+                    flow_id=flow_id,
+                    parent_id=parent_id,
+                    step_key=step_key,
+                    map_index=map_index,
+                )
             dec_rows = await conn.fetch(wsql.decrement, parent_id, flow_id)
         hits = tuple(DecrementHit(JobId(r["id"]), r["deps_pending"]) for r in dec_rows)
 
@@ -700,7 +771,7 @@ async def _resolve_failed_parent(
     error_class: str | None,
     error_message: str | None,
     error_traceback: str | None,
-) -> None:
+) -> list[dict[str, Any]]:
     """The failed-parent resolution — both arms, one tx, set-based:
 
     * the fail_closed cascade (the flow-scoped transition set; the
@@ -712,6 +783,11 @@ async def _resolve_failed_parent(
     cascade's tx (the ledger is truth); the item embeds the estate's
     ErrorInfo envelope (the engine constructs it through the typed door —
     the bound constants apply here too, never re-spelled SQL-side).
+
+    Returns the post-commit cancel-notification targets: the workers holding
+    a peer this cascade cooperatively marked (its row stays `running`, so its
+    own writer records the terminal — the wake-up only saves it a poll
+    interval, and the heartbeat cancel poll is the durable backstop).
     """
     # THE CANONICAL ROOT-FIRST ORDER (R2/A9.2): the exact flow root row is
     # this transaction's FIRST row lock — before the cascade's blocked
@@ -760,6 +836,13 @@ async def _resolve_failed_parent(
                 cancelled_ids,
                 CANCEL_ORIGIN_PEER_FAILURE,
             )
+    notify_targets: list[dict[str, Any]] = []
+    if cascade_row is not None:
+        from taskq.workflows.api._runner_exit import (
+            _notify_targets_from,  # pyright: ignore[reportPrivateUsage]  # Why: one decoder for the shared cancel-notify transport, beside the transport helper it feeds.
+        )
+
+        notify_targets = _notify_targets_from(cascade_row.get("notify_targets"))
     # THE UNRESOLVED-LIVE GATE (N1 — the maintenance seat's own law, applied
     # at the cascade seat too): `flow_failed` inside the statement fails the
     # root ONLY when NO unresolved live node remains (a promoted pending
@@ -854,6 +937,7 @@ async def _resolve_failed_parent(
             _jsonb(item.to_json()),
             FANIN_FAILURES_BYTE_CAP,
         )
+    return notify_targets
 
 
 async def fan_in_skip(
@@ -934,6 +1018,7 @@ async def finalize_node(
     emit_capacity: bool = False,
     terminal_effect: TerminalEffect | None = None,
     terminal_reason: TerminalEffectReason = "retry_exhausted",
+    skip_fan_in: bool = False,
 ) -> FinalizeResult:
     """Finalize one workflow node: tx1 then (rowcount-gated) tx2.
 
@@ -1035,10 +1120,15 @@ async def finalize_node(
         return FinalizeResult(applied=False, attempt=None)
     committed_outcome = tx1.outcome
     assert committed_outcome is not None  # every applied tx1 returns its committed verdict
+    notify_targets: list[dict[str, Any]] = []
 
     async def _tx2() -> tuple[tuple[DecrementHit, ...], tuple[FiredJoin, ...]]:
+        # The attempt's own notify list: a `_deadlock_retry` attempt that rolls
+        # back must discard what its rolled-back cascade reported, so the list
+        # is copied into the post-commit holder only on a clean return.
+        attempt_targets: list[dict[str, Any]] = []
         async with pool.acquire() as conn:
-            return await _run_tx2(
+            result = await _run_tx2(
                 conn,
                 wsql,
                 flow_id=flow_id,
@@ -1050,13 +1140,29 @@ async def finalize_node(
                 error_class=error_class,
                 error_message=error_message,
                 error_traceback=error_traceback,
+                notify_targets=attempt_targets,
+                skip_fan_in=skip_fan_in,
             )
+        notify_targets[:] = attempt_targets
+        return result
 
     hits, fired = await _deadlock_retry(_tx2)
+    if notify_targets:
+        # STRICTLY POST-COMMIT: the peers the cascade marked cooperatively are
+        # still running, and this is the wake-up that tells their workers the
+        # mark landed. Best-effort by design (the heartbeat cancel poll is the
+        # durable backstop), and the lazy import keeps the module graph acyclic
+        # (`api/_runner_exit.py` imports this module at module scope).
+        from taskq.workflows.api._runner_exit import (
+            _notify_cancel_targets,  # pyright: ignore[reportPrivateUsage]  # Why: one transport owner for every cancel seat — the helper stays in the module whose transport pins cover it.
+        )
+
+        await _notify_cancel_targets(schema=wsql.schema, pool=pool, targets=notify_targets)
     return FinalizeResult(
         applied=True,
         attempt=attempt,
         outcome=committed_outcome,
+        error_class=tx1.error_class,
         decremented=hits,
         fired=fired,
         intent_created=tx1.intent_created,

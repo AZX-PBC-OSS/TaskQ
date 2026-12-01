@@ -2,9 +2,9 @@
 
 Several loop tests build a ``SimpleNamespace`` listing exactly the deps
 attributes the loop under test reads, deliberately avoiding a full
-``WorkerDeps``. Leadership is two coupled fields plus the predicate every
-leader-gated loop consults per iteration, so a stub that lists only the
-event answers a question the loops no longer ask.
+``WorkerDeps``. Leadership couples the flag, its term, and its demotion edge
+to the predicate every leader-gated loop consults per iteration, so a stub
+that lists only the event answers a question the loops no longer ask.
 
 Binding the production predicate here rather than restating it keeps the
 stubs from drifting into their own definition of what leading means.
@@ -49,4 +49,10 @@ def stub_deps(stub: SimpleNamespace, *, term: LeaderTerm | None = None) -> Worke
         # before its first attempt.
         if not hasattr(stub, "shutdown_start_event"):
             stub.shutdown_start_event = asyncio.Event()
+        # The demotion edge is part of the role's move, not a separate
+        # concern: ``stop_leading``/``lead`` write it together with the
+        # flag, so a stub that carries the flag must carry the edge the
+        # same methods set or they raise on every demotion.
+        if not hasattr(stub, "leader_demoted_event"):
+            stub.leader_demoted_event = asyncio.Event()
     return cast(WorkerDeps, stub)

@@ -48,7 +48,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Self, cast
 
@@ -119,11 +119,13 @@ from taskq.workflows.api._graph import (
     reservation_names,
     route_child_key,
 )
+from taskq.workflows.api._reflect import CallableMemo
 from taskq.workflows.api._runner_chain import ChainOps
 from taskq.workflows.api._runner_codec import (
+    FLOW_INPUT_UNREAD,
     WF_NODE_KIND_KEY,
     FlowEntryShim,
-    decode_result,
+    decode_flow_input,
     decode_result_with_detail,
     encode_data_arg,
     encode_result,
@@ -163,6 +165,7 @@ from taskq.workflows.api._sql_runner import (
     NODE_BY_STEP_KEY_SQL_TEMPLATE,
     NODE_CLAIM_SQL_TEMPLATE,
     PARENT_RESULTS_BY_KEY_SQL_TEMPLATE,
+    RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE,
     ROOT_PRIORITY_STAMP_SQL_TEMPLATE,
     ROOT_START_SQL_TEMPLATE,
     SKIPPED_RESULT,
@@ -176,7 +179,7 @@ from taskq.workflows.chain import (
     _EngineRouterNotTotal,  # pyright: ignore[reportPrivateUsage]  # Why: the engine's own route refusal subclass is the class its own finalize boundaries must catch; the underscore keeps it out of the caller-catchable surface.
 )
 from taskq.workflows.definitions import FanInBoundExceededError, validate_fork
-from taskq.workflows.engine import fan_in_skip, finalize_node
+from taskq.workflows.engine import finalize_node
 from taskq.workflows.ledger import (
     LedgerClaim,
     RunClaim,
@@ -205,6 +208,12 @@ class _UnsetPriority:
 
 
 _UNSET_PRIORITY = _UnsetPriority()
+
+
+#: The idle poll's ceiling: a drive whose iterations move no work spaces them
+#: from ``tick`` out to this bound, so a waiting flow asks Postgres a few times
+#: a second instead of ``tick``'s 50. Running a node resets the wait to ``tick``.
+_IDLE_POLL_CEILING_S = 0.25
 
 
 def _bounded_collect(values: list[object]) -> dict[str, object]:
@@ -335,6 +344,49 @@ def _committed_success_label(final: FinalizeResult, *, success_label: str = "suc
     if final.applied and final.outcome == "cancelled":
         return "cancelled"
     return success_label
+
+
+@dataclass(frozen=True, slots=True)
+class _BodyCodeVersion:
+    """One body's code-version answer: the canonical hash, or why the hash
+    could not be read. The reason is kept with the verdict so every claim
+    logs the loss while the reflection behind it runs once per body."""
+
+    version: str | None
+    unstamped: str | None
+
+
+_code_versions: CallableMemo[_BodyCodeVersion] = CallableMemo()
+
+
+def _read_code_version(target: object) -> _BodyCodeVersion:
+    """The hash computation behind ``FlowRunner._body_code_version`` — the
+    body's own verified source (:func:`taskq.workflows.api._hints.own_source`,
+    the unwrap + slice-identity guard the validator shares) through the
+    canonical code-version hash. An ``exec``'d body re-slices to prose, so an
+    unreadable source is skipped rather than stamped with unreproducible text."""
+    from taskq.workflows._version import compute_code_version
+    from taskq.workflows.api._hints import own_source
+
+    source = own_source(target)
+    if source is None:
+        return _BodyCodeVersion(
+            version=None,
+            unstamped="the body's own source is not verifiable (unreadable, or not its own slice)",
+        )
+    try:
+        return _BodyCodeVersion(
+            version=compute_code_version(
+                getattr(target, "__module__", "") or "",
+                getattr(target, "__qualname__", getattr(target, "__name__", "")) or "",
+                source,
+            ),
+            unstamped=None,
+        )
+    except (
+        Exception
+    ) as exc:  # Why: the record's asymmetry — a hash loss is logged, never a node failure.
+        return _BodyCodeVersion(version=None, unstamped=str(exc)[:200])
 
 
 class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
@@ -912,7 +964,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             node = self.compiled.nodes[key]
             if node.is_fork_spawned_join:
                 continue
-            for parent_key in node.parents:
+            for parent_key in dict.fromkeys(node.parents):
                 parent_node = self.compiled.nodes.get(parent_key)
                 parent_row = await conn.fetchval(
                     render_sql(NODE_BY_STEP_KEY_SQL_TEMPLATE, self.schema), parent_key, flow_id
@@ -929,9 +981,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         # the consumer can never dispatch before the join's
                         # terminal (the consumption defect's dispatch- ordering
                         # half — the arg resolution must never run before the
-                        # edge's terminal has a result).
+                        # edge's terminal has a result). The reservation is
+                        # RECORDED by parent key, not just counted: the sweep
+                        # re-derives the counter from the edge ledger, and the
+                        # unwritten edge is invisible there.
                         await conn.execute(
-                            render_sql(INCREMENT_DEPS_SQL_TEMPLATE, self.schema), child_row
+                            render_sql(RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE, self.schema),
+                            child_row,
+                            parent_key,
                         )
                     continue  # the map join's edge — the fork writes it
                 await conn.execute(render_sql(INCREMENT_DEPS_SQL_TEMPLATE, self.schema), child_row)
@@ -987,6 +1044,22 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         tick — a crashed predecessor's committed but undrained intent is
         observed from real rows, never from elapsed time.
 
+        The poll interval is adaptive: an iteration that ran a node costs no
+        wait at all and resets the next wait to ``tick``; each consecutive
+        idle iteration doubles the wait up to ``max(tick,
+        _IDLE_POLL_CEILING_S)``. That spacing IS the maintenance sweeps'
+        cadence — they ride :meth:`tick`, one pass per iteration — so an idle
+        waiting flow pays a handful of round trips a second instead of 50 Hz,
+        while running a node returns it to ``tick`` immediately. The sweeps are
+        estate-wide, so their row counts do not testify about THIS flow (a
+        busy sibling would pin every waiter at ``tick``); work a sweep creates
+        for this run is claimed on the next pass, one ceiling later at worst.
+        A zero ``tick`` is the caller's explicit no-wait and stays a hot loop.
+        ``max_ticks`` counts ITERATIONS, so an idle drive's give-up arrives
+        later in wall clock than the old fixed poll's (≈0.25 s per idle pass
+        instead of ≈0.02 s): a run that holds must be driven ``until="held"``,
+        never a bare terminal drive past it.
+
         The driven run's OWN priority stamp is resolved here, ONCE (one
         bounded primary-key read), and threaded to every node this drive
         executes (:meth:`_run_node` → the fork legs). The row is the law:
@@ -1020,6 +1093,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     conn, self.wsql, flow_id=flow_id, bound=int(self.compiled.max_in_flight)
                 )
             await wake_emit_backpressure(self.pool, self.wsql, flow_id=flow_id)
+        idle_wait = tick
+        idle_ceiling = max(tick, _IDLE_POLL_CEILING_S)
         for _ in range(max_ticks):
             if await self._flow_status(flow_id) in ("succeeded", "failed", "cancelled"):
                 return "terminal"
@@ -1028,8 +1103,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ran = await self.tick(
                 flow_id, execute=execute, _capability_checked=True, run_priority=run_priority
             )
-            if not ran:
-                await asyncio.sleep(tick)
+            if ran:
+                idle_wait = tick
+                continue
+            await asyncio.sleep(idle_wait)
+            idle_wait = min(idle_wait * 2, idle_ceiling)
         return "max_ticks"
 
     async def tick(
@@ -1247,7 +1325,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # zero). The ENTRY claim is gated on the row still being ours
                 # (`claim_step_ledger_if_live`): a terminal transition that
                 # landed between the CAS and this claim wins, and the attempt
-                # records nothing — the step is not run at all.
+                # records nothing — the step is not run at all. The attempt's
+                # code-version record rides the same statement.
                 entry_claim = await claim_step_ledger_if_live(
                     conn,
                     self.wsql,
@@ -1257,6 +1336,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     map_index=row["map_index"],
                     attempt=int(claimed_row["attempt"]),
                     claim_epoch=int(claimed_row["claim_epoch"]),
+                    code_version=self._body_code_version(row["step_key"], node, body),
                 )
                 if entry_claim is not None:
                     ledger_id = entry_claim.ledger_id
@@ -1332,6 +1412,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     map_index=row["map_index"],
                     attempt=int(claimed_row["attempt"]),
                     claim_epoch=int(claimed_row["claim_epoch"]),
+                    # the body resolved nowhere, so there is no hash to record;
+                    # the claim statement keeps the row's existing stamp.
+                    code_version=None,
                 )
                 if entry_claim is not None:
                     ledger_id = entry_claim.ledger_id
@@ -1511,6 +1594,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         attempt: int,
         claim_epoch: int,
         run_priority: int | None = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None,
     ) -> str:
         """the WORKER-HOSTED EXECUTION DOOR (the execution verdict's gap-1
@@ -1537,6 +1621,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         workflow-name stamp rides): the fork builds this door performs
         resolve it as the law's first level. ``None`` = no override (the
         declarations — or the column default — speak).
+
+        ``flow_input`` is the run's declared input, likewise resolved by
+        the CALLER from that same bounded read (the root row's payload) so
+        the step's ``ctx.input`` costs no second round trip. The default
+        :data:`FLOW_INPUT_UNREAD` says this caller did not read it (the
+        in-process driver, a direct caller): the context then reads the
+        root row itself.
 
         ``cancel_state`` is the attempt's LIVE cancel carrier — the
         dispatch's own ``JobContext``, registered in ``deps.active_jobs``
@@ -1575,6 +1666,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 map_index=row["map_index"],
                 attempt=attempt,
                 claim_epoch=claim_epoch,
+                code_version=self._body_code_version(node_key, node, body),
             )
         if claim is None:
             # THE ENTRY REFUSAL: the dispatch grant is not permission to run.
@@ -1600,6 +1692,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             claim_epoch=claim_epoch,
             run_priority=run_priority,
             ledger_claimed_at=claim.claimed_at,
+            flow_input=flow_input,
             cancel_state=cancel_state,
         )
 
@@ -1615,6 +1708,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         claim_epoch: int,
         run_priority: int | None = None,
         ledger_claimed_at: Any = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None,
     ) -> str:
         """The shared execution tail, from the ledger claim to the
@@ -1641,6 +1735,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ``drive``/``tick``, the fleet door in ``execute_flow_job`` — so a
         runner's sibling run can never supply it. ``None`` = no override
         stamped (the declarations — or the column default — speak).
+
+        ``flow_input`` is the run's declared input when the caller's claim
+        read folded it in (:data:`FLOW_INPUT_UNREAD` = this caller did not,
+        so the context reads the root row itself).
 
         the STEP SPAN (the wf's face of the vanilla obs law — the
         contract lives in ``workflows/_obs.py``): THIS call is one
@@ -1685,6 +1783,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         claim_epoch=claim_epoch,
                         run_priority=run_priority,
                         ledger_claimed_at=ledger_claimed_at,
+                        flow_input=flow_input,
                         cancel_state=cancel_state,
                     )
             except Exception:
@@ -1708,6 +1807,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         claim_epoch: int,
         run_priority: int | None = None,
         ledger_claimed_at: Any = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None,
     ) -> str:
         """The claim tail's body — :meth:`_execute_claimed` wraps THIS
@@ -1718,13 +1818,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # marker live in the worker's own modules — ``import taskq`` never
         # imports them through the authoring surface).
         from taskq.worker._handlers import _StartToCloseExceededError
-
-        # the record is "written at claim by the workflow claim path" — every
-        # claim's execution stamps the row's ``code_version`` with the body's
-        # canonical content hash, so a re-claimed node's second attempt
-        # rewrites the record (the record rides both claims). A record, never a
-        # gate: a hash failure is a logged loss, never a node failure.
-        await self._stamp_code_version(JobId(row["id"]), row["step_key"], node, body)
 
         # the claim seam's additive write, class='auto', the one stream.
         # Best-effort: a lost projection is a logged freshness loss, never a
@@ -1822,6 +1915,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     emitter,
                     claim_epoch=claim_epoch,
                     ledger_claimed_at=ledger_claimed_at,
+                    flow_input=flow_input,
                     # the run's per-call override rides into the driver — the
                     # loop's success finalize forks the map's children, and
                     # they resolve the run's stamped override like every
@@ -1862,6 +1956,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # the actual claim's physical attempt stays private to fencing.
             logical_attempt = resolve_source_logical_attempt(row["metadata"], attempt)
         try:
+            step_input = (
+                await self._flow_input(flow_id) if flow_input is FLOW_INPUT_UNREAD else flow_input
+            )
             ctx = build_step_context(
                 flow_id=flow_id,
                 job_id=JobId(row["id"]),
@@ -1870,7 +1967,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 physical_attempt=attempt,
                 pool=self.pool,
                 wsql=self.wsql,
-                input=await self._flow_input(flow_id),
+                input=step_input,
                 map_index=row["map_index"],
                 ledger_id=ledger_id,
                 worker_id=self._worker_id,
@@ -1891,8 +1988,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 cancel_state=cancel_state,
             )
         except asyncio.CancelledError:
-            # The flow-input read is the one await between the emitter's
-            # arming and the body boundary: a cancellation delivered here must
+            # The unfolded path's flow-input read is an await between the
+            # emitter's arming and the body boundary: cancellation here must
             # not leave the cadence task alive to write this attempt's progress
             # after its claim is released.
             await emitter.aclose()
@@ -1943,19 +2040,18 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             payload = _json_loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
             assert isinstance(payload, dict)  # the Any-contract walk (the seed wrote the shape)
             payload_doc: dict[str, object] = payload  # pyright: ignore[reportUnknownVariableType]  # Why: the Any-contract walk's boundary — the seed wrote the shape; the assert is the runtime check.
-            # Payload-carried nodes (map/route/emit/chain children carrying
-            # ``wf_item``, terminal effects, and outbox consumers carrying
-            # ``wf_args``) take their arguments directly from ``payload_doc``
-            # and never consult parent results. Skipping ``_parent_results``
-            # avoids a wasted per-item DB read and prevents a streaming emit
-            # child from tripping ``result_expired`` on its still-running or
-            # parked ``chain_source`` parent whose ``result`` is SQL NULL.
-            payload_only = body is not None and (
+            # Payload-carried and compiled zero-parent body nodes need no
+            # wf_edge read. Bodyless joins and dynamic nodes still read it:
+            # their durable parents can differ from the static declaration.
+            # Streaming emit children also avoid their running chain_source's
+            # NULL result.
+            skips_parent_read = body is not None and (
                 ITEM_KEY in payload_doc
                 or row["step_key"] in self._terminal_effects
                 or (node is None and bool(payload_doc.get(WF_ARGS_KEY)))
+                or (node is not None and not node.parents)
             )
-            if payload_only:
+            if skips_parent_read:
                 parents_ordered: list[tuple[str, object]] = []
                 parents_by_key: dict[str, object] = {}
             else:
@@ -2451,12 +2547,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 )
             raise
 
-    async def _stamp_code_version(self, job_id: JobId, node_key: str, node: Any, body: Any) -> None:
-        """The per-attempt ``code_version`` record's write (§22.1):
-        the claim's own stamp — the body's canonical content hash onto
-        the row. Best-effort (a record, never a gate): a body the hash
-        cannot read (a builtin, a partial) records as NULL, the loss
-        logged; the row's claim never fails on its own audit.
+    def _body_code_version(self, node_key: str, node: Any, body: Any) -> str | None:
+        """The body's canonical hash — the pure computation the
+        per-attempt RECORD (the entry claim's own jobs write) and the
+        cross-run cache's ADDRESS both consume; ``None`` when the hash
+        cannot read the body (a builtin, a partial, an unreadable
+        source): the record's loss is logged, and an UNADDRESSABLE body
+        caches NOTHING (the cache seam decides — a key that cannot be
+        reproduced is the stale-truth hazard itself).
 
         The wrapper's unwrap: the
         ``@app.actor`` canonical path wires the ``WorkflowActor`` HANDLE
@@ -2466,29 +2564,15 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         deploy-drift record dead where the docs teach the path). The
         stamp reads the INNER function through
         :func:`taskq.workflows.api._hints.inner_fn` — the one-unwrap
-        seam the validator's own walk shares."""
-        version = self._body_code_version(node_key, node, body)
-        if version is None:
-            return
-        async with self.pool.acquire() as conn:
-            # S608: the schema identifier is the settings boundary the
-            # runner validated at build; the values are $-bound.
-            await conn.execute(
-                f'UPDATE "{self.schema}".jobs SET code_version = $2 WHERE id = $1',  # noqa: S608
-                job_id,
-                version,
-            )
+        seam the validator's own walk shares.
 
-    def _body_code_version(self, node_key: str, node: Any, body: Any) -> str | None:
-        """The body's canonical hash — the pure computation the
-        per-attempt RECORD's write (above) and the cross-run cache's
-        ADDRESS both consume; ``None`` when the hash cannot read
-        the body (a builtin, a partial, an unreadable source): the
-        record's loss is logged, and an UNADDRESSABLE body caches
-        NOTHING (the cache seam decides — a key that cannot be
-        reproduced is the stale-truth hazard itself)."""
-        from taskq.workflows._version import compute_code_version
-        from taskq.workflows.api._hints import inner_fn, own_source
+        Memoized per FUNCTION OBJECT: a ``cache=True`` step asks for the
+        same hash twice in one claim (the record and the address), and
+        every later claim of the body asks again — the source read, the
+        slice guard and the hash are the function's own facts. The loss
+        is still logged per call: the reason rides the memo, the warning
+        rides the claim."""
+        from taskq.workflows.api._hints import inner_fn
 
         target = (
             body
@@ -2498,33 +2582,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         if target is None:
             return None  # the join/gather kinds: the identity packer is the engine's own code
         target = inner_fn(target)
-        # own_source — the unwrap + the slice-identity guard. the fence's
-        # exec'd bodies re-slice to prose — a prose stamp is a hash nobody can
-        # reproduce, the same unreadable-source skip the validator's walk
-        # keeps.
-        source = own_source(target)
-        if source is None:
+        record = _code_versions.get(target, lambda: _read_code_version(target))
+        if record.unstamped is not None:
             logger.warning(
                 "node.code-version-unstamped",
                 node=node_key,
-                error="the body's own source is not verifiable (unreadable, or not its own slice)",
+                error=record.unstamped,
             )
-            return None
-        try:
-            return compute_code_version(
-                getattr(target, "__module__", "") or "",
-                getattr(target, "__qualname__", getattr(target, "__name__", "")) or "",
-                source,
-            )
-        except (
-            Exception
-        ) as exc:  # Why: the record's asymmetry — a hash loss is logged, never a node failure.
-            logger.warning(
-                "node.code-version-unstamped",
-                node=node_key,
-                error=str(exc)[:200],
-            )
-            return None
+        return record.version
 
     def _redact_hook(self) -> Callable[[str], str] | None:
         """The workflow's own redact hook from the REGISTERED DEFINITION
@@ -2891,7 +2956,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 flow_id,
                 JobId(row["id"]),
                 KIND_NODE_TERMINAL,
-                {"outcome": final.outcome, "step_key": row["step_key"]},
+                {
+                    "outcome": final.outcome,
+                    "step_key": row["step_key"],
+                    "error_class": final.error_class,
+                },
             )
         return final
 
@@ -3505,15 +3574,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         read model carries no ``attempt`` key at all (the claim's CAS returned
         it), and the dev door's row is the pre-claim read — so a re-derivation
         was both a ``KeyError`` on one door and an off-by-one on the other."""
-        async with self.pool.acquire() as conn:
-            await fan_in_skip(
-                conn,
-                self.wsql,
-                flow_id=flow_id,
-                parent_id=JobId(row["id"]),
-                step_key=row["step_key"],
-                map_index=row["map_index"],
-            )
         skipped_final = await finalize_node(
             self.pool,
             self.wsql,
@@ -3529,6 +3589,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
             emit_capacity=self._emit_capacity,
+            skip_fan_in=True,
         )
         await self._drain_created_intent(flow_id, skipped_final.intent_created)
         if skipped_final.applied:
@@ -3538,6 +3599,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             }
             if skipped_final.outcome == "succeeded":
                 payload["skipped"] = True
+            else:
+                payload["error_class"] = skipped_final.error_class
             await self._project_auto(
                 flow_id,
                 JobId(row["id"]),
@@ -3674,10 +3737,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
     async def _flow_input(self, flow_id: JobId) -> object:
         async with self.pool.acquire() as conn:
             raw = await conn.fetchval(render_sql(FLOW_PAYLOAD_SQL_TEMPLATE, self.schema), flow_id)
-        decoded = decode_result(raw)
-        if isinstance(decoded, dict) and INPUT_KEY in decoded:
-            return cast(object, decoded[INPUT_KEY])  # pyright: ignore[reportUnknownArgumentType]  # Why: the Any-contract walk's boundary — the flow input's key is the runner's own.
-        return None
+        return decode_flow_input(raw)
 
     async def _flow_state(self, flow_id: JobId) -> dict[str, object]:
         """The dispatch-time predicate's view: the input + the

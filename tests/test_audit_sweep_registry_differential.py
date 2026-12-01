@@ -17,11 +17,17 @@ Each scenario runs one tick of each under identical instrumentation
 the two event streams are EQUAL. A tolerance the old block had that the
 spec dropped, a reordered sweep, a moved metric, or a changed drain
 discipline shows up as a stream diff here, red.
+
+The same loop harness carries the gates that are not differentials: the
+elapsed-time cadence of the arms whose ``period_setting`` names how OFTEN they
+run rather than a row-age window (the step-cache prune), and the row-age arms'
+untouched per-tick cadence beside it.
 """
 
 import asyncio
 import contextlib
 import importlib.util
+import time
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -39,7 +45,7 @@ from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.worker import _leader_sweeps as new_sweeps
 from taskq.worker._leader_shared import SweepContext
-from taskq.worker.deps import WorkerDeps
+from taskq.worker.deps import LeaderTerm, WorkerDeps
 
 pytestmark = pytest.mark.asyncio
 
@@ -350,24 +356,27 @@ def _all_success_calls() -> int:
     return 2 * len(DRAINED_BACKEND) + 2 + 4
 
 
-async def _run_one_tick(
+def _start_sweep_loop(
     mod: Any,
     monkeypatch: pytest.MonkeyPatch,
     *,
     backend: Any,
     conn: ScriptConn,
-    until: Callable[[list[Any]], bool],
     sweep_interval: str = "5.0",
+    events: list[Any] | None = None,
     **period_overrides: str,
-) -> list[Any]:
-    """Run one tick (at least) of *mod*'s ``_sweep_loop`` and return the
-    event stream observed so far.
+) -> tuple[list[Any], asyncio.Event, asyncio.Task[None]]:
+    """Start one ``_sweep_loop`` under the shared instrumentation.
 
     Both implementations are instrumented identically (module-global
     rebinding: the sweep code resolves these names in its own module
-    namespace at call time), so the returned streams are comparable.
+    namespace at call time), so the observed streams are comparable. The
+    caller stops the loop with :func:`_stop_sweep_loop`; the returned event
+    stream stays readable afterwards (call events, ``record_sweep_*``,
+    metrics, and every log line). A caller-supplied *events* list lets a
+    stub read the stream while the loop runs.
     """
-    events: list[Any] = []
+    events = [] if events is None else events
 
     def sink(entry: Any) -> None:
         events.append(entry)
@@ -377,7 +386,7 @@ async def _run_one_tick(
         backend.stream = events
     conn.stream = events
 
-    monkeypatch.setattr(mod, "record_sweep_success", lambda n: sink(("success", n)))
+    monkeypatch.setattr(mod, "record_sweep_success", lambda n, **_: sink(("success", n)))
     monkeypatch.setattr(mod, "record_sweep_timeout", lambda n: sink(("timeout", n)))
     monkeypatch.setattr(mod, "_metric_duration", lambda n, s: sink(("metric_duration", n)))
     monkeypatch.setattr(mod, "_metric_rows", lambda n, c: sink(("metric_rows", n, c)))
@@ -395,6 +404,38 @@ async def _run_one_tick(
     )
     shutdown = asyncio.Event()
     task = asyncio.create_task(mod._sweep_loop(ctx, shutdown))
+    return events, shutdown, task
+
+
+async def _stop_sweep_loop(shutdown: asyncio.Event, task: asyncio.Task[None]) -> None:
+    """The shutdown cut both helpers share: the loop's own flag, then its
+    cancellation (absorbed — the loop's cancellation IS the stop)."""
+    shutdown.set()
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def _run_one_tick(
+    mod: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    backend: Any,
+    conn: ScriptConn,
+    until: Callable[[list[Any]], bool],
+    sweep_interval: str = "5.0",
+    **period_overrides: str,
+) -> list[Any]:
+    """Run one tick (at least) of *mod*'s ``_sweep_loop`` and return the
+    event stream observed so far."""
+    events, shutdown, task = _start_sweep_loop(
+        mod,
+        monkeypatch,
+        backend=backend,
+        conn=conn,
+        sweep_interval=sweep_interval,
+        **period_overrides,
+    )
     try:
         await wait_for_condition(
             lambda: until(events),
@@ -404,10 +445,7 @@ async def _run_one_tick(
         # before the shutdown cut, identically for both implementations.
         await asyncio.sleep(0.05)
     finally:
-        shutdown.set()
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        await _stop_sweep_loop(shutdown, task)
     return events
 
 
@@ -818,3 +856,286 @@ async def test_audit_the_hold_stamp_reconcile_drains_within_its_tick(
         "event_writer_batch_size (100): an arm whose only repair path this is "
         "must run the knob production runs, not the function's own default"
     )
+
+
+# ── The cadence gate: a period that names HOW OFTEN, not a row age ────────
+
+
+def _wf_passes(events: list[Any]) -> int:
+    """Leader passes observed in the stream. The ring-prune arm runs on every
+    tick and its zero-batch script never engages a drain, so its duration
+    sample is exactly one per pass — the pass marker the cadence pins count."""
+    return sum(1 for e in events if e == ("metric_duration", "wf_progress_ring_prune"))
+
+
+async def test_step_cache_retention_honors_its_sweep_period_as_a_cadence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``workflow_step_cache_sweep_period`` is documented as how often the
+    prune RUNS, but the loop read it only as a zero-means-off sentinel: the
+    arm ran on every ``sweep_interval`` tick (30 s at the defaults) instead
+    of hourly. The elapsed-time gate runs it on the first eligible tick, then
+    skips until the period has passed — and a row-age retention window
+    (``workflow_edge_retention_period``) is still read as a window, so its
+    arm keeps its per-tick cadence instead of being throttled to the window's
+    length (an hourly prune once a day)."""
+    import taskq.workflows._sweep as wf_sweep
+
+    events: list[Any] = []
+    step_cache_runs: list[float] = []
+    passes_at_run: list[int] = []
+    edge_runs: list[float] = []
+
+    async def _step_cache(*_args: object, **_kwargs: object) -> int:
+        step_cache_runs.append(time.monotonic())
+        passes_at_run.append(_wf_passes(events))
+        return 0
+
+    async def _edge(*_args: object, **_kwargs: object) -> int:
+        edge_runs.append(time.monotonic())
+        return 0
+
+    monkeypatch.setattr(wf_sweep, "prune_expired_step_cache", _step_cache)
+    monkeypatch.setattr(wf_sweep, "prune_wf_edge", _edge)
+    monkeypatch.setattr(wf_sweep, "prune_wf_edge_rootless", _edge)
+    capable_backend = ScriptedBackend(_success_scripts())
+    capable_backend.workflow_sweeps_capable = True  # type: ignore[reportAttributeAccessIssue]  # Why: the capability probe is a plain hasattr — the double declares the marker the real backend's class carries.
+    events, shutdown, task = _start_sweep_loop(
+        new_sweeps,
+        monkeypatch,
+        backend=capable_backend,
+        conn=_success_conn(),
+        sweep_interval="0.02",
+        events=events,
+        WORKFLOW_STEP_CACHE_SWEEP_PERIOD="1.0",
+        WORKFLOW_EDGE_RETENTION_PERIOD="3600",
+    )
+    try:
+        await wait_for_condition(
+            lambda: bool(step_cache_runs),
+            description="the step-cache arm's first run (the first eligible pass)",
+        )
+        await wait_for_condition(
+            lambda: _wf_passes(events) >= 6,
+            description="six leader passes",
+        )
+        assert passes_at_run[0] == 1, (
+            f"the arm first ran on pass {passes_at_run[0]} — a fresh leader owes its "
+            "first eligible pass, never a period of waiting on a predecessor's clock"
+        )
+        assert len(step_cache_runs) == 1, (
+            f"the arm ran {len(step_cache_runs)} times inside its "
+            "workflow_step_cache_sweep_period — it is riding the sweep_interval "
+            "tick, not the period"
+        )
+        assert len(edge_runs) >= 5, (
+            f"the flow-history retention arm ran {len(edge_runs)} times across six "
+            "passes — a row-age window was misread as an execution cadence"
+        )
+        await wait_for_condition(
+            lambda: len(step_cache_runs) >= 2,
+            description="the arm's second run once its period has passed",
+            timeout=10.0,
+        )
+        assert step_cache_runs[1] - step_cache_runs[0] >= 1.0, (
+            f"the arm's second run came {step_cache_runs[1] - step_cache_runs[0]:.2f}s "
+            "after the first — the period is a cadence, not a per-tick pass"
+        )
+    finally:
+        await _stop_sweep_loop(shutdown, task)
+
+
+async def test_step_cache_retention_stays_off_at_a_zero_period(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``timedelta(0)`` disables the arm outright: four leader passes run
+    whose cadence gate admits nothing, and the prune is never called (the
+    deletion-sweep family's zero-means-off sentinel)."""
+    import taskq.workflows._sweep as wf_sweep
+
+    step_cache_runs: list[int] = []
+
+    async def _step_cache(*_args: object, **_kwargs: object) -> int:
+        step_cache_runs.append(1)
+        return 0
+
+    monkeypatch.setattr(wf_sweep, "prune_expired_step_cache", _step_cache)
+    capable_backend = ScriptedBackend(_success_scripts())
+    capable_backend.workflow_sweeps_capable = True  # type: ignore[reportAttributeAccessIssue]  # Why: the capability probe is a plain hasattr — the double declares the marker the real backend's class carries.
+    events, shutdown, task = _start_sweep_loop(
+        new_sweeps,
+        monkeypatch,
+        backend=capable_backend,
+        conn=_success_conn(),
+        sweep_interval="0.02",
+        WORKFLOW_STEP_CACHE_SWEEP_PERIOD="0",
+    )
+    try:
+        await wait_for_condition(
+            lambda: _wf_passes(events) >= 4,
+            description="four leader passes with the arm disabled",
+        )
+        assert step_cache_runs == [], (
+            "the arm ran with workflow_step_cache_sweep_period = 0 — the "
+            "zero-means-off sentinel is broken"
+        )
+    finally:
+        await _stop_sweep_loop(shutdown, task)
+
+
+async def test_step_cache_retention_runs_on_the_first_tick_of_a_regained_leadership_term(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A demote/re-elect cycle starts a fresh cadence term in the SAME loop task.
+
+    The first leadership term runs once and then honors its long period. After
+    an observed non-leader pass, the next leader pass owes the prune again rather
+    than inheriting the predecessor term's monotonic stamp.
+    """
+    import taskq.workflows._sweep as wf_sweep
+
+    leadership = [True]
+    leading_reads: list[bool] = []
+    step_cache_runs: list[int] = []
+    outer_sleeps: list[float] = []
+
+    def _leading(_deps: WorkerDeps) -> bool:
+        leading_reads.append(leadership[0])
+        return leadership[0]
+
+    async def _step_cache(*_args: object, **_kwargs: object) -> int:
+        step_cache_runs.append(1)
+        return 0
+
+    real_sleep_interruptible = new_sweeps._sleep_interruptible  # pyright: ignore[reportPrivateUsage]  # Why: the loop's one sleep per outer pass is the clock boundary that distinguishes it from drain-internal leading() reads.
+
+    async def _record_outer_sleep(shutdown: asyncio.Event, interval: float) -> None:
+        outer_sleeps.append(interval)
+        await real_sleep_interruptible(shutdown, interval)
+
+    monkeypatch.setattr(WorkerDeps, "leading", _leading)
+    monkeypatch.setattr(new_sweeps, "_sleep_interruptible", _record_outer_sleep)
+    monkeypatch.setattr(wf_sweep, "prune_expired_step_cache", _step_cache)
+    capable_backend = ScriptedBackend(_success_scripts())
+    capable_backend.workflow_sweeps_capable = True  # type: ignore[reportAttributeAccessIssue]  # Why: the capability probe is a plain hasattr — the double declares the marker the real backend's class carries.
+    events, shutdown, task = _start_sweep_loop(
+        new_sweeps,
+        monkeypatch,
+        backend=capable_backend,
+        conn=_success_conn(),
+        sweep_interval="0.02",
+        WORKFLOW_STEP_CACHE_SWEEP_PERIOD="3600",
+    )
+    try:
+        await wait_for_condition(
+            lambda: bool(step_cache_runs) and _wf_passes(events) >= 3,
+            description="the first term's run and two gated leader passes",
+        )
+        passes_before_demotion = _wf_passes(events)
+        sleeps_before_demotion = len(outer_sleeps)
+        leadership[0] = False
+        await wait_for_condition(
+            lambda: len(outer_sleeps) >= sleeps_before_demotion + 2 and not leading_reads[-1],
+            description="the sweep loop's completed non-leader outer pass",
+        )
+        assert len(step_cache_runs) == 1, "a non-leader pass ran the leader-gated prune"
+        leadership[0] = True
+        await wait_for_condition(
+            lambda: _wf_passes(events) >= passes_before_demotion + 2,
+            description="two leader passes after re-election",
+        )
+        assert len(step_cache_runs) == 2, (
+            "the regained leader inherited the prior term's cadence stamp and skipped "
+            "the first eligible pass of its new leadership term"
+        )
+    finally:
+        await _stop_sweep_loop(shutdown, task)
+
+
+async def test_step_cache_retention_detects_a_new_term_without_an_observed_follower_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A demote/re-elect between leader reads still starts a fresh cadence term.
+
+    The loop can be asleep or inside another arm while the election machinery
+    drops and regains leadership. No follower pass is observable in that
+    interleaving; the election timestamp, which renewals preserve, distinguishes
+    the new term without re-arming the prune on every renewal.
+    """
+    import taskq.workflows._sweep as wf_sweep
+
+    step_cache_runs: list[int] = []
+    deps_seen: list[WorkerDeps] = []
+    leading_verdicts: list[bool] = []
+    initial_term = LeaderTerm(
+        elected_at=datetime(2025, 1, 1, tzinfo=UTC),
+        trusted_until=float("inf"),
+    )
+    real_leading = WorkerDeps.leading
+
+    def _leading(deps: WorkerDeps) -> bool:
+        if not deps_seen:
+            deps.lead(initial_term)
+            deps_seen.append(deps)
+        verdict = real_leading(deps)
+        leading_verdicts.append(verdict)
+        return verdict
+
+    async def _step_cache(*_args: object, **_kwargs: object) -> int:
+        step_cache_runs.append(1)
+        return 0
+
+    monkeypatch.setattr(WorkerDeps, "leading", _leading)
+    monkeypatch.setattr(wf_sweep, "prune_expired_step_cache", _step_cache)
+    capable_backend = ScriptedBackend(_success_scripts())
+    capable_backend.workflow_sweeps_capable = True  # type: ignore[reportAttributeAccessIssue]  # Why: the capability probe is a plain hasattr — the double declares the marker the real backend's class carries.
+    events, shutdown, task = _start_sweep_loop(
+        new_sweeps,
+        monkeypatch,
+        backend=capable_backend,
+        conn=_success_conn(),
+        sweep_interval="0.02",
+        WORKFLOW_STEP_CACHE_SWEEP_PERIOD="3600",
+    )
+    try:
+        await wait_for_condition(
+            lambda: bool(step_cache_runs) and _wf_passes(events) >= 3,
+            description="the initial term's run and two gated leader passes",
+        )
+        # A renewal replaces the term object but preserves its election fence;
+        # it must not be mistaken for a fresh leadership term.
+        deps_seen[0].lead(
+            LeaderTerm(
+                elected_at=initial_term.elected_at,
+                trusted_until=float("inf"),
+            )
+        )
+        passes_before_reelection = _wf_passes(events)
+        await wait_for_condition(
+            lambda: _wf_passes(events) >= passes_before_reelection + 2,
+            description="two leader passes after a renewal",
+        )
+        assert len(step_cache_runs) == 1, "a lease renewal re-armed the hourly prune"
+        passes_before_reelection = _wf_passes(events)
+
+        # No await between the transitions: the sweep loop cannot observe a
+        # follower pass, exactly the election-between-reads boundary.
+        deps_seen[0].stop_leading()
+        deps_seen[0].lead(
+            LeaderTerm(
+                elected_at=datetime(2025, 1, 1, 0, 0, 1, tzinfo=UTC),
+                trusted_until=float("inf"),
+            )
+        )
+
+        await wait_for_condition(
+            lambda: _wf_passes(events) >= passes_before_reelection + 2,
+            description="two leader passes in the regained term",
+        )
+        assert all(leading_verdicts), "the probe accidentally observed a follower pass"
+        assert len(step_cache_runs) == 2, (
+            "the new leadership term inherited the old term's cadence stamp because "
+            "no follower pass happened to be observed"
+        )
+    finally:
+        await _stop_sweep_loop(shutdown, task)

@@ -2791,9 +2791,10 @@ class WorkerSettings(TaskQSettings):
     progress_coalesce_interval: float = Field(
         default=0.5,
         ge=0.1,
-        description="TASKQ_PROGRESS_COALESCE_INTERVAL (seconds). How long the "
-        "periodic flush loop waits between writing coalesced progress state "
-        "to Postgres. Redis publishes are not throttled by this setting - "
+        description="TASKQ_PROGRESS_COALESCE_INTERVAL (seconds). The coalesce "
+        "window before a wake-triggered flush and between ticks while dirty "
+        "progress remains; the loop parks while no buffer is dirty. Redis "
+        "publishes are not throttled by this setting - "
         "each ctx.progress() call publishes immediately (fire-and-forget). "
         "Lower values increase PG write frequency; minimum 0.1 s.",
         validator=_finite_float,

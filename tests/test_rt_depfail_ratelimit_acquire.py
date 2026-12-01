@@ -127,8 +127,9 @@ class _FakePgConn:
         self.fetched.append(sql)
         # The fused acquire's RETURNING row: the final token count
         # and the decision bit. 5.0 capacity, 1.0 spent -> 4.0 remaining,
-        # granted.
-        return {"tokens_after": 4.0, "granted": True}
+        # granted. ``last_used_at`` is the row stamp the reclaim drain proves
+        # freshness against; not modelled by this double.
+        return {"tokens_after": 4.0, "granted": True, "last_used_at": None}
 
     def transaction(self) -> "_FakeTx":
         return _FakeTx()

@@ -321,8 +321,8 @@ class PostgresBackend:
         self._wake_subscribers: set[asyncio.Event] = set()
         # Queue-scoped wake filtering: each subscriber records the queue set
         # it claims (None = wake on everything), and the notify callback
-        # skips wakes for queues the subscriber would never claim. The
-        # trigger carries the inserted row's queue as its payload.
+        # skips wakes for queues the subscriber would never claim. Insert
+        # triggers and scheduled promotions carry the routing queue.
         self._wake_queues: dict[asyncio.Event, frozenset[str] | None] = {}
         self._wake_lock: asyncio.Lock = asyncio.Lock()
 
@@ -366,8 +366,8 @@ class PostgresBackend:
         self._sweep_sizers: dict[str, SweepBatchSizer] = {}
 
         # Worker-side queue-mode cache, owned by this backend instance:
-        # the worker's single dispatch loop hits it every round, the
-        # queue-ops seam clears it (see QueueModeCache's docstring for
+        # the worker's single dispatch loop hits it every round, and the
+        # operator queue-writing seams clear it (see QueueModeCache's docstring for
         # the per-instance and concurrency contract). The TTL clock is
         # the backend's own clock, so tests drive expiry through
         # FakeClock exactly like every other clocked seam.
@@ -1415,11 +1415,11 @@ class PostgresBackend:
     def subscribe_wake(
         self, queues: Iterable[str] | None = None
     ) -> AsyncContextManager[asyncio.Event]:
-        """Subscribe to insert wakes, optionally scoped to the caller's queues.
+        """Subscribe to dispatchable-work wakes, optionally scoped by queue.
 
-        ``queues=None`` (or an empty set) wakes on every insert, the
-        historical contract. A queue set wakes only when the inserted
-        row's queue (the NOTIFY payload from the trigger) is served by
+        ``queues=None`` (or an empty set) wakes on every notification, the
+        historical contract. A queue set wakes when the payload's routing
+        queue (from an insert trigger or scheduled promotion) is served by
         this subscriber, or when the payload is empty (an older trigger
         still in a rolling deploy, or the COPY fixup's bulk wake).
         """
