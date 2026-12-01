@@ -76,6 +76,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "POOL_INFRA_EXCEPTIONS",
+    "LeaderFlag",
     "ReloadGate",
     "WorkerDeps",
     "_track_detached_body",
@@ -360,6 +361,35 @@ def _track_detached_body(task: asyncio.Task[object]) -> None:
         gate._track(pool, task)
 
 
+class LeaderFlag(asyncio.Event):
+    """The leadership flag, carrying its own release edge.
+
+    Every write to this flag is a leadership transition, whichever door it
+    comes through: ``stop_leading()``, the election loop's stand-down, and an
+    embedder's direct ``clear()`` all demote. A leader-gated loop already
+    holding work cannot await the flag for its teardown - an
+    ``asyncio.Event`` is awaited until set, never until cleared - so the edge
+    travels with the flag and no door can drop the role without waking the
+    loops it gated. Raising the flag discards a previous role's edge, so a
+    re-armed role never inherits one.
+
+    State and edge move in one synchronous step, so a woken loop always
+    observes the role already moved.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.demoted: asyncio.Event = asyncio.Event()
+
+    def clear(self) -> None:
+        super().clear()
+        self.demoted.set()
+
+    def set(self) -> None:
+        self.demoted.clear()
+        super().set()
+
+
 @dataclass
 class WorkerDeps:
     """Stable named handle for worker pools and connections.
@@ -413,7 +443,7 @@ class WorkerDeps:
     # the slot pool's provider is never closed twice. Empty for a DSN-built
     # worker.
     _credential_providers: tuple[object, ...] = ()
-    is_leader: asyncio.Event = field(default_factory=asyncio.Event)
+    is_leader: LeaderFlag = field(default_factory=LeaderFlag)
     # Set and cleared together with is_leader by the election loop. Kept
     # separate because is_leader is what the watchdog parks on and what the
     # gauge and health report expose, while the term is what leader-gated
@@ -612,15 +642,38 @@ class WorkerDeps:
         (``stop_leading``) always drops both, no path can leave a half-set
         role behind. A renewal does not move the pair; it replaces the term
         in place (the election loop assigns ``leader_term`` directly), which
-        keeps the flag set while the term's trust window rolls forward.
+        keeps the flag set while the term's trust window rolls forward. The
+        release edge is discarded with the term, so the new role never
+        inherits the previous one's.
         """
         self.leader_term = term
+        self.leader_demoted_event.clear()
         self.is_leader.set()
 
     def stop_leading(self) -> None:
-        """Give up the leader role."""
+        """Give up the leader role.
+
+        The flag, the term, and the release edge move in one synchronous
+        step, so a leader-gated loop never observes the role gone with no
+        wake armed behind it.
+        """
         self.is_leader.clear()
         self.leader_term = None
+        self.leader_demoted_event.set()
+
+    @property
+    def leader_demoted_event(self) -> asyncio.Event:
+        """The role's end as an edge: the flag carries it.
+
+        A leader-gated loop that already holds leader work awaits this to
+        learn its role is gone, because an ``asyncio.Event`` cannot be
+        awaited until it is cleared. :class:`LeaderFlag` owns it, so a direct
+        ``is_leader.clear()`` arms it exactly like :meth:`stop_leading` does;
+        :meth:`lead` discards the previous role's edge so the next role never
+        inherits one. Both doors also write it by name, so a deps-shaped
+        stand-in whose flag is a plain event moves the same transition.
+        """
+        return self.is_leader.demoted
 
     def leading(self) -> bool:
         """Whether leader-gated work may run in THIS iteration.

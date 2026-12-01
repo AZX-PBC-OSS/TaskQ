@@ -1100,6 +1100,16 @@ lock: a peer must never be able to elect while this process still reads
 `leading()` as true. The two are exposed separately because `is_leader` is
 what the watchdog parks on and what the gauge and health report publish, while
 the term is what narrows how long that role is trusted between renewals.
+Clearing also sets `leader_demoted_event`, which carries the role's END as an
+edge: a loop already holding leader work - the capacity-drain subscription -
+has no flag it can await for its teardown (an `asyncio.Event` is awaited
+until set, never until cleared), and waiting for the next notification or for
+shutdown instead would keep a demoted pod in the fleet's wake-up path. The
+edge lives on the flag itself (`LeaderFlag`), so an embedder's direct
+`is_leader.clear()` demotes exactly like `stop_leading()` does, and raising
+the flag discards a previous role's edge. The capacity-drain, scheduled-wake,
+and cron loops park on `is_leader` whenever they hold no role, so a follower
+runs neither those timers nor that subscription.
 
 The schema-qualified advisory lock (`taskq:maintenance_leader:<schema>`, built
 by `taskq.constants.schema_lock_name`) is still taken after winning. It keeps a

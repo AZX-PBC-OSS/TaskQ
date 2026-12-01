@@ -39,6 +39,7 @@ from taskq.backend._protocol import Backend
 from taskq.backend.clock import SystemClock
 from taskq.testing.otel import collect_metrics
 from taskq.worker._watchdog import LoopLiveness
+from taskq.worker.deps import LeaderFlag
 from taskq.worker.leader import MaintenanceLeader
 from tests._leader_stub_deps import stub_deps
 
@@ -111,22 +112,7 @@ class _DeadConn:
         return None
 
 
-class _ObservableLeaderFlag(asyncio.Event):
-    """``is_leader`` that also signals the instant leadership is dropped.
-
-    Lets the test await the real demotion transition instead of polling.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.demoted: asyncio.Event = asyncio.Event()
-
-    def clear(self) -> None:
-        super().clear()
-        self.demoted.set()
-
-
-def _leader(is_leader: asyncio.Event) -> MaintenanceLeader:
+def _leader(is_leader: LeaderFlag) -> MaintenanceLeader:
     deps = stub_deps(
         SimpleNamespace(
             liveness=LoopLiveness(),
@@ -176,7 +162,7 @@ async def test_leader_only_gauges_are_absent_after_demotion(
         p.value for p in _points(reader, "taskq.maintenance_leader.lease_expires_in_seconds")
     ] == [30.0]
 
-    is_leader = _ObservableLeaderFlag()
+    is_leader = LeaderFlag()
     is_leader.set()
     leader = _leader(is_leader)
     leader._leader_monitor_conn = cast("object", _DeadConn())  # type: ignore[assignment]  # Why: test double for the leader-monitor conn; only fetchval/is_closed/close are exercised.
