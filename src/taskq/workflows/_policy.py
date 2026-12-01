@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from types import MappingProxyType
-from typing import Final, Literal, cast
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
@@ -29,10 +29,14 @@ from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.retry import RetryClassifierHook, RetryOverride, RetryPolicy
 from taskq.workflows._types import FiniteRetryKind, StoredFiniteRetryKind, duration_seconds
 
+if TYPE_CHECKING:
+    from taskq.workflows.api._app import CompiledWorkflow
+
 __all__ = [
     "CLEAR_POLICY",
     "ExecutionPolicy",
     "ExhaustionEvent",
+    "ReservationDeclarationSite",
     "ResolvedExecutionPolicy",
     "RetryDeferralBudgetExceeded",
     "RetrySpec",
@@ -42,7 +46,10 @@ __all__ = [
     "WorkflowRetryOverride",
     "canonical_retry_kind",
     "declared_retry_kind",
+    "iter_reservation_declaration_sites",
+    "resolve_reservation_names",
     "resolve_source_execution_policy",
+    "validate_reservation_declarations",
     "validate_retry_after_delay",
 ]
 
@@ -609,6 +616,124 @@ def row_retry_curve(policy: RetryPolicy | None) -> tuple[float, float, str, floa
     )
 
 
+def resolve_reservation_names(
+    declarations: Sequence[PolicyReservation],
+    payload_values: Sequence[object] = (),
+    *,
+    what: str = "reservations",
+) -> tuple[str, ...]:
+    """The concrete reservation bucket names ONE declaration list acquires for
+    ONE payload set: every static name, every keyed ref resolved from the
+    payloads, and every finite cohort entry restricted to its own declared keys.
+
+    This is the resolution law the create-time stamp, the chain start and the
+    spawn-time ancestor check all read, so a bucket a row acquires and a bucket
+    the deadlock check compares are never two spellings of one declaration.
+    """
+    from taskq.workflows.api._graph import keyed_reservation_names, reservation_names
+
+    declared = tuple(declarations)
+    names = list(reservation_names(declared, what=what))
+    names.extend(keyed_reservation_names(declared, payload_values, what=what))
+    for declaration in declared:
+        if not isinstance(declaration, FiniteReservationCohort):
+            continue
+        for name in keyed_reservation_names((declaration.ref,), payload_values, what=what):
+            if not declaration.contains_name(name):
+                raise WorkflowPolicyError(
+                    f"resolved reservation {name!r} is outside the finite cohort "
+                    f"{declaration.ref.base_name!r}; refusing to mint an arbitrary "
+                    "per-record slot declaration"
+                )
+            names.append(name)
+    return tuple(names)
+
+
+def validate_reservation_declarations(
+    declarations: Sequence[PolicyReservation] | None, *, what: str
+) -> tuple[PolicyReservation, ...]:
+    """The DECLARATION-SITE door for a reservation list: normalize the
+    sequence and refuse any entry that is not one of the four accepted
+    declarations. Without this door a stray value is silently dropped from every
+    acquisition set that reads the list — a cap the author believes in and the
+    engine never takes."""
+    normalized = ExecutionPolicy(reservations=declarations).reservations
+    if normalized in (_UNSET, None, CLEAR_POLICY):
+        return ()
+    declared = cast("tuple[PolicyReservation, ...]", normalized)
+    for entry in declared:
+        if not isinstance(
+            entry, (str, ConcurrencyReservation, KeyedReservationRef, FiniteReservationCohort)
+        ):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker; a stray entry would otherwise be dropped from every acquisition set that reads the list.
+            raise WorkflowPolicyError(
+                f"{what} entries must be a bucket name, a ConcurrencyReservation, a "
+                f"KeyedReservationRef or a FiniteReservationCohort; got "
+                f"{type(entry).__name__}"
+            )
+    return declared
+
+
+@dataclass(frozen=True, slots=True)
+class ReservationDeclarationSite:
+    """One place a compiled workflow declares strict reservations.
+
+    ``label`` names the declaring site for diagnostics. ``declared_args`` is the
+    step's own declared data arguments — the values ``create_flow`` resolves this
+    site's keyed and finite declarations against; ``None`` for sites it does not
+    create (chain steps, whose payload is the record, and terminal effects,
+    whose payload is the exhaustion event). ``input_scoped`` marks the sites the
+    run's own input also rides (a parentless node).
+    """
+
+    label: str
+    declarations: tuple[PolicyReservation, ...]
+    declared_args: tuple[object, ...] | None = None
+    input_scoped: bool = False
+
+
+def iter_reservation_declaration_sites(
+    compiled: CompiledWorkflow,
+) -> Iterator[ReservationDeclarationSite]:
+    """Every reservation declaration ONE compiled workflow carries, labelled by
+    the site that declares it: nodes, route arms, chain steps and terminal
+    effects. The boot collect, the compile-time overlap rule and the spawn-time
+    ancestor check read this one walk, so a site that acquires a bucket is never
+    invisible to a check that exists to protect it."""
+    from taskq.workflows._effects import collect_terminal_effects
+
+    for key, node in compiled.nodes.items():
+        yield ReservationDeclarationSite(
+            label=f"node {key!r}",
+            declarations=cast("tuple[PolicyReservation, ...]", tuple(node.reservations)),
+            declared_args=tuple(value for kind, value in node.args if kind == "d"),
+            input_scoped=not node.parents,
+        )
+        for tag, arm in (node.map_arms or {}).items():
+            yield ReservationDeclarationSite(
+                label=f"route arm {tag!r} of node {key!r}",
+                declarations=cast("tuple[PolicyReservation, ...]", tuple(arm.reservations or ())),
+            )
+    for chain in compiled.chains:
+        for step_key in chain.steps:
+            yield ReservationDeclarationSite(
+                label=f"chain {chain.name!r} step {step_key!r}",
+                declarations=chain.resolved_policy(step_key, resolve_names=False).reservation_decls,
+            )
+    for registered in collect_terminal_effects(compiled).values():
+        actor = registered.effect.policy.actor
+        queue = registered.effect.policy.queue
+        assert isinstance(actor, str) and isinstance(queue, str)
+        yield ReservationDeclarationSite(
+            label=f"terminal effect of node {registered.source_key!r}",
+            declarations=resolve_execution_policy(
+                step_policy=registered.effect.policy,
+                compatibility_actor=actor,
+                compatibility_queue=queue,
+                resolve_names=False,
+            ).reservation_decls,
+        )
+
+
 def resolve_execution_policy(
     *,
     step_policy: ExecutionPolicy | None,
@@ -624,7 +749,6 @@ def resolve_execution_policy(
     """Resolve target > handle > chain default, then compatibility defaults."""
     from taskq.workflows.api._graph import (
         keyed_rate_limit_names,
-        keyed_reservation_names,
         rate_limit_names,
         reservation_names,
     )
@@ -640,24 +764,10 @@ def resolve_execution_policy(
     rates = rate_limit_names(rate_decl_tuple) + (
         keyed_rate_limit_names(rate_decl_tuple, payload_values) if resolve_names else ()
     )
-    finite_names: list[str] = []
-    if resolve_names:
-        for declaration in reservation_decl_tuple:
-            if not isinstance(declaration, FiniteReservationCohort):
-                continue
-            selected = keyed_reservation_names((declaration.ref,), payload_values)
-            for name in selected:
-                if not declaration.contains_name(name):
-                    raise WorkflowPolicyError(
-                        f"resolved reservation {name!r} is outside the finite cohort "
-                        f"{declaration.ref.base_name!r}; refusing to mint an arbitrary "
-                        "per-record slot declaration"
-                    )
-                finite_names.append(name)
     reservations = (
-        reservation_names(reservation_decl_tuple)
-        + (keyed_reservation_names(reservation_decl_tuple, payload_values) if resolve_names else ())
-        + tuple(finite_names)
+        resolve_reservation_names(reservation_decl_tuple, payload_values)
+        if resolve_names
+        else reservation_names(reservation_decl_tuple)
     )
     priority = _chosen(layers, "priority", None)
     if run_priority is not None:

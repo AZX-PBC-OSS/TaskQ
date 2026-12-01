@@ -50,7 +50,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import asyncpg
 import structlog
@@ -68,6 +68,7 @@ from taskq.obs import get_logger, safe_start_span
 from taskq.retry import RetryPolicy
 from taskq.workflows._cache import CachedStep
 from taskq.workflows._capability import (
+    WORKFLOW_EXECUTION_SCHEMA,
     direct_capability_refusal,
     postgres_capability_error,
     validate_required_worker_schema,
@@ -83,7 +84,12 @@ from taskq.workflows._obs import (
     step_span_attributes,
     step_span_name,
 )
-from taskq.workflows._policy import RetrySpec, declared_retry_kind, row_retry_curve
+from taskq.workflows._policy import (
+    RetrySpec,
+    declared_retry_kind,
+    resolve_reservation_names,
+    row_retry_curve,
+)
 from taskq.workflows._progress import (
     KIND_NODE_STARTED,
     KIND_NODE_TERMINAL,
@@ -114,7 +120,6 @@ from taskq.workflows.api._deps_factory import DepsResolution, DepsRotation, Gene
 from taskq.workflows.api._graph import (
     Exit,
     keyed_rate_limit_names,
-    keyed_reservation_names,
     rate_limit_names,
     reservation_names,
     route_child_key,
@@ -189,6 +194,9 @@ from taskq.workflows.ledger import (
 )
 
 __all__ = ["FlowRunner", "StepContext", "VanishedNodeError", "WorkflowRunError"]
+
+if TYPE_CHECKING:
+    from taskq.workflows._policy import PolicyReservation
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
@@ -481,6 +489,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         self._terminal_effects: dict[str, RegisteredTerminalEffect] = collect_terminal_effects(
             compiled
         )
+        #: The workflow's declared run-scoped strict reservations. Resolved once
+        #: per create against the run's input and stamped on the root, so every
+        #: later reader (the fleet admission gate, the release seats) reads one
+        #: canonical list rather than re-deriving it from the compile.
+        self._run_reservation_decls: tuple[PolicyReservation, ...] = cast(
+            "tuple[PolicyReservation, ...]",
+            tuple(getattr(compiled, "run_reservations", ()) or ()),
+        )
         self.pool = pool
         # Whether this runner's pool reaches a transaction-mode pooler (the
         # deployment's declaration - ``TASKQ_PG_IS_POOLED`` - in the capability
@@ -634,7 +650,12 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
          (domain-checked, and the leg every post-create reader resolves).
          A caller-written stamp would skip the domain check and split the
          run into two cohorts — the create-time rows at one level, every
-         later-materialized row at another, differently per door.
+         later-materialized row at another, differently per door. The key
+         ``"run_reservations"`` is refused the same way: it is the run's
+         durable strict-reservation stamp, resolved here from the
+         workflow's own ``run_reservations=`` declaration against the run's
+         input, canonicalized (sorted, deduplicated), and never copied from
+         a caller.
 
          the PER-CALL PRIORITY OVERRIDE (the priority surface — the
          run's ordering law): *priority* is the run's explicit override —
@@ -667,6 +688,32 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 "a workflow declaring terminal effects requires worker schema >= 2; "
                 "apply the run-epoch/effect PRE migrations and use capable fleet workers"
             )
+        # The run's own strict-reservation buckets, resolved ONCE here from the
+        # run's input (the same law the static rows' node reservations resolve
+        # through) and stamped canonically on the root. ``run_reservations``
+        # rides the declaration, never the caller's metadata: the stamp is the
+        # contract every later admission and release reader resolves.
+        run_reservation_names: tuple[str, ...] = ()
+        if self._run_reservation_decls:
+            run_reservation_names = tuple(
+                sorted(
+                    dict.fromkeys(
+                        resolve_reservation_names(
+                            self._run_reservation_decls,
+                            (input,),
+                            what=f"workflow {self.compiled.name!r}'s run_reservations",
+                        )
+                    )
+                )
+            )
+            # A pre-schema-3 worker ignores the run's exclusion entirely and
+            # silently breaks it during a rolling deploy, so the run's own rows
+            # (and every descendant, through the spawn fence) require schema 3.
+            _required_worker_schema = (
+                WORKFLOW_EXECUTION_SCHEMA
+                if _required_worker_schema is None
+                else max(_required_worker_schema, WORKFLOW_EXECUTION_SCHEMA)
+            )
         if _required_worker_schema is not None:
             # Private producer door used only by workflows._capability; this
             # second validation deliberately rejects post-construction mutation.
@@ -693,6 +740,22 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 "(the fleet door, the adopt door, the outbox drain) resolves the "
                 "caller's value"
             )
+        if root_metadata_extra is not None and "run_reservations" in root_metadata_extra:
+            raise ValueError(
+                "create_flow: root_metadata_extra must not carry 'run_reservations' — "
+                "the key is the run's durable strict-reservation stamp, resolved "
+                "from the workflow's own run_reservations= declaration against the "
+                "run's input. A caller-written list would name buckets the run never "
+                "declared (skipping the compile-time overlap refusal) and split the "
+                "run into two cohorts: this create's rows against whatever every "
+                "post-create reader resolves. Declare run_reservations= on the "
+                "workflow instead"
+            )
+        if run_reservation_names:
+            root_metadata_extra = {
+                **(root_metadata_extra or {}),
+                "run_reservations": list(run_reservation_names),
+            }
         if priority is not None:
             root_metadata_extra = {**(root_metadata_extra or {}), "wf_priority": priority}
         try:
@@ -900,10 +963,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ) + keyed_rate_limit_names(
                 node.rate_limits, key_payloads, what=f"step {key!r}'s rate_limits"
             )
-            static_res = reservation_names(
-                tuple(node.reservations), what=f"step {key!r}'s reservations"
-            ) + keyed_reservation_names(
-                tuple(node.reservations), key_payloads, what=f"step {key!r}'s reservations"
+            static_res = resolve_reservation_names(
+                tuple(node.reservations),
+                key_payloads,
+                what=f"step {key!r}'s reservations",
             )
             row_meta: dict[str, object] = _row_metadata(
                 flow_id,

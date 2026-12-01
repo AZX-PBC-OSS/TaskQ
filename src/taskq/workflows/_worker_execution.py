@@ -66,7 +66,7 @@ from taskq.obs import get_logger
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.reservation import ConcurrencyReservation
-from taskq.workflows._policy import FiniteReservationCohort
+from taskq.workflows._policy import FiniteReservationCohort, iter_reservation_declaration_sites
 from taskq.workflows._sql_claim import current_claim_join
 from taskq.workflows._worker_deps import (
     prepare_worker_deps,
@@ -426,17 +426,19 @@ def record_compiled(name: str, compiled: object) -> None:
 
     Idempotent by the compile's own law: same module → same graph, and a
     differing body map is refused by the D1 registry's register(). That
-    equality check cannot see a graph's terminal wiring (a ``WorkflowDef``
-    has no terminal), so the ONE variant it cannot refuse is guarded HERE:
-    a same-name re-record over an IDENTICAL body map whose terminal wiring
-    differs. Two apps declaring one name over equal bodies but different
-    terminals must fail closed, never silently flip the graph the
-    deterministic spawn verdict reads ("one name, one graph; a second
+    equality check cannot see terminal wiring or run reservations (a
+    ``WorkflowDef`` has neither), so those variants are guarded HERE: a
+    same-name re-record over an IDENTICAL body map whose terminal wiring or
+    run reservations differ must fail closed, never silently flip the graph
+    the deterministic spawn verdict reads ("one name, one graph; a second
     registration is a coding error, never a shadow").
 
-    A re-record whose body map differs is the registry's own case: a real
-    redeploy is a new process with no prior entry, and a same-process
-    graph swap (the versioning pins' seam) is not a shadow of one graph.
+    The same guard covers the run-reservation declaration: equal bodies and
+    terminal wiring must not let a second app silently change the buckets a
+    spawn target resolves. A re-record whose body map differs is the registry's
+    own case: a real redeploy is a new process with no prior entry, and a
+    same-process graph swap (the versioning pins' seam) is not a shadow of one
+    graph.
 
     Raises :class:`DuplicateWorkflowError` — the projection's boot loop
     records a skipped projection for it rather than crashing, the
@@ -444,14 +446,21 @@ def record_compiled(name: str, compiled: object) -> None:
     existing = _compiled.get(name)
     if existing is not None and existing is not compiled:
         existing_bodies = _compiled_body_map(existing)
+        terminal_changed = getattr(existing, "terminal", None) != getattr(
+            compiled, "terminal", None
+        )
+        run_reservations_changed = getattr(existing, "run_reservations", ()) != getattr(
+            compiled, "run_reservations", ()
+        )
         if (
             existing_bodies is not None
             and existing_bodies == _compiled_body_map(compiled)
-            and getattr(existing, "terminal", None) != getattr(compiled, "terminal", None)
+            and (terminal_changed or run_reservations_changed)
         ):
+            changed = "terminal wiring" if terminal_changed else "run_reservations"
             raise DuplicateWorkflowError(
-                f"workflow {name!r} is already compiled with a different terminal "
-                "wiring over the same body map in this process; one name, one graph "
+                f"workflow {name!r} is already compiled with different {changed} "
+                "over the same body map in this process; one name, one graph "
                 "— a second registration is a coding error, never a shadow"
             )
     _compiled[name] = compiled
@@ -1035,7 +1044,10 @@ def collect_workflow_reservations(
     each node decl's ``ConcurrencyReservation`` INSTANCE is gathered —
     the ``@app.actor(reservations=[...])`` handle's terms flowing through
     the wiring into the decls, the step's own ``reservations=``
-    beside it, the route arms' own declarations too — and every plain
+    beside it, the route arms' own declarations too, the workflow's
+    run-level ``run_reservations=`` among them (one walk —
+    :func:`taskq.workflows._policy.iter_reservation_declaration_sites` — so
+    no acquiring site is invisible here) — and every plain
     ``str`` name is GATHERED BESIDE THEM (the rate-limits collect's
     own second slot): the bootstrap warns when no registry entry backs
     the name (probably a typo, may be registered by a vanilla actor —
@@ -1142,33 +1154,10 @@ def collect_workflow_reservations(
                 ),
             )
             continue
-        for node in compiled.nodes.values():
-            for entry in node.reservations:
-                _take(entry)
-            if node.map_arms is not None:
-                for arm in node.map_arms.values():
-                    # the arm's reservations collect beside the nodes'.
-                    for entry in getattr(arm, "reservations", ()) or ():
-                        _take(entry)
-        for chain in compiled.chains:
-            for step_key in chain.steps:
-                target = chain.resolved_policy(step_key, resolve_names=False)
-                for entry in target.reservation_decls:
-                    _take(entry)
-        from taskq.workflows._effects import collect_terminal_effects
-        from taskq.workflows._policy import resolve_execution_policy
-
-        for registered in collect_terminal_effects(compiled).values():
-            actor = registered.effect.policy.actor
-            queue = registered.effect.policy.queue
-            assert isinstance(actor, str) and isinstance(queue, str)
-            effect_target = resolve_execution_policy(
-                step_policy=registered.effect.policy,
-                compatibility_actor=actor,
-                compatibility_queue=queue,
-                resolve_names=False,
-            )
-            for entry in effect_target.reservation_decls:
+        for entry in compiled.run_reservations:
+            _take(entry)
+        for site in iter_reservation_declaration_sites(compiled):
+            for entry in site.declarations:
                 _take(entry)
     return [by_name[res_name] for res_name in sorted(by_name)], sorted(set(unknown))
 

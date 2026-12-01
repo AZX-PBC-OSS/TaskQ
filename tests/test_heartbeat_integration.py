@@ -45,6 +45,7 @@ from taskq.worker.heartbeat import (
     isolate_self,
 )
 from taskq.worker.run import producer_loop, register_worker
+from taskq.workflows._capability import WORKER_BOOT_WORKFLOW_SCHEMA
 
 pytestmark = pytest.mark.integration
 
@@ -1215,7 +1216,7 @@ async def test_a_reaped_capable_worker_is_restored_with_its_boot_metadata(
             "notify_enabled": True,
             "max_concurrency": 4,
             "workflow_execution": True,
-            "workflow_execution_schema": 2,
+            "workflow_execution_schema": WORKER_BOOT_WORKFLOW_SCHEMA,
         }
         async with obs_conn.transaction():
             await obs_conn.execute(
@@ -1257,7 +1258,7 @@ async def test_a_reaped_capable_worker_is_restored_with_its_boot_metadata(
             assert metadata["workflow_execution"] is True, (
                 f"the restored row downgraded the workflow capability: {metadata}"
             )
-            assert metadata["workflow_execution_schema"] == 2
+            assert metadata["workflow_execution_schema"] == WORKER_BOOT_WORKFLOW_SCHEMA
             # Capacity and notify are settings-derived (the registration
             # keys win over anything the reap deleted): the restored row
             # matches what boot registration would have stamped.

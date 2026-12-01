@@ -51,6 +51,9 @@ from taskq.workflows.api._graph import (
 from taskq.workflows.definitions import DuplicateWorkflowError
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from taskq.workflows._policy import PolicyReservation
     from taskq.workflows.api._deps_factory import DepsFactory
     from taskq.workflows.api._validate import WorkflowValidationError
     from taskq.workflows.chain import Chain
@@ -270,6 +273,14 @@ class CompiledWorkflow:
     #: ``deps`` or nothing at all). Kept after every existing field so the
     #: public dataclass's positional constructor remains compatible.
     deps_factory: DepsFactory | None = None
+    #: The workflow's RUN-SCOPED strict reservations: buckets every run of this
+    #: workflow holds for its whole lifetime, declared once instead of on each
+    #: claimed node. Validation refuses any overlap with the reservations the
+    #: graph's own nodes, arms, chains and effects acquire (the run would wait
+    #: on a bucket it holds itself); ``create_flow`` resolves the concrete names
+    #: once from the run's input and stamps them on the root. Empty = no
+    #: run-scoped exclusion declared (the ordinary workflow).
+    run_reservations: tuple[PolicyReservation, ...] = ()
 
     def node_keys(self) -> list[str]:
         """The compiled node keys (the wiring's census)."""
@@ -572,6 +583,7 @@ class WorkflowApp:
         capture: Literal["none", "errors-only", "all"] | None = None,
         redact: Callable[[dict[str, object]], dict[str, object]] | None = None,
         max_in_flight: int | None = EMIT_MAX_IN_FLIGHT_DEFAULT,
+        run_reservations: Sequence[PolicyReservation] | None = None,
     ) -> Callable[[Callable[[], Promise[R]]], Callable[[], Promise[R]]]:
         """``@app.workflow(name, actor=…, queue=…, capture=…, redact=…,
         max_in_flight=…)`` — the per-workflow declaration (the
@@ -619,6 +631,17 @@ class WorkflowApp:
         (``EMIT_MAX_IN_FLIGHT_DEFAULT``); ``None`` is the EXPLICIT
         unbounded (the author takes the dragon).
 
+        ``run_reservations=`` declares the run's OWN strict-reservation buckets —
+        exclusion scoped to the whole run instead of to one claimed node. A
+        bucket name, a ``ConcurrencyReservation``, a ``KeyedReservationRef``
+        (resolved from the run's input) or a ``FiniteReservationCohort``. The
+        run holds each resolved bucket for as long as it lives, so validation
+        refuses any declaration whose bucket overlaps one the graph's own nodes,
+        route arms, chain steps or terminal effects acquire — that run would
+        wait on a bucket it holds itself. A workflow declaring them requires
+        worker execution schema 3, so a pre-upgrade worker cannot silently
+        ignore the run's exclusion during a rolling deploy.
+
         The signal channel is not a declaration param: a ``channel=``
         declaration would be accepted and silently
         DROPPED — a declaration that does nothing is a lie wearing the
@@ -657,6 +680,11 @@ class WorkflowApp:
             raise ValueError(
                 f"capture_policy={resolved_capture!r} is not one of 'none'/'errors-only'/'all'"
             )
+        from taskq.workflows._policy import validate_reservation_declarations
+
+        declared_run_reservations = validate_reservation_declarations(
+            run_reservations, what=f"the workflow {name!r}'s run_reservations"
+        )
 
         def decorate(build_fn: Callable[[], Promise[R]]) -> Callable[[], Promise[R]]:
             self._workflows[name] = build_fn
@@ -666,6 +694,7 @@ class WorkflowApp:
             build_fn.__wf_max_in_flight__ = max_in_flight  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
             build_fn.__wf_actor__ = actor  # type: ignore[attr-defined]
             build_fn.__wf_queue__ = queue  # type: ignore[attr-defined]
+            build_fn.__wf_run_reservations__ = declared_run_reservations  # type: ignore[attr-defined]  # Why: the declaration rides the build fn as data, like every other policy face — the compile reads it.
             return build_fn
 
         return decorate
@@ -766,6 +795,7 @@ class WorkflowApp:
             # non-adopter.
             def_actor=graph.declared_actor or "workflow",
             def_queue=graph.declared_queue or "default",
+            run_reservations=getattr(build_fn, "__wf_run_reservations__", ()),
         )
 
     def _known_queues(self) -> frozenset[str]:

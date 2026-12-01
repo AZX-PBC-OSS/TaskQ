@@ -13,6 +13,7 @@ __all__ = [
     "DuplicateSubstepError",
     "EmitOutsideChainSourceError",
     "RootMissingSeat",
+    "RunReservationAncestorConflictError",
     "SkippedFanOutSourceError",
     "VanishedNodeError",
     "WorkflowResultDetailUnavailableError",
@@ -54,6 +55,41 @@ class WorkflowRunError(RuntimeError):
     default) on every raise that is not the replay face."""
 
     claim_verdict: str | None = None
+
+
+class RunReservationAncestorConflictError(WorkflowRunError):
+    """``ctx.spawn_flow`` would self-deadlock the child against a LIVE
+    ancestor's run-scoped strict reservation.
+
+    The ancestor holds its run-level reservation buckets for as long as it
+    lives, and it cannot terminate while it waits for the child to join — so a
+    child that can acquire one of those same buckets waits forever. Refused
+    deterministically BEFORE the child root is inserted, walking the spawn
+    call's ancestor chain and comparing every bucket the child can acquire from
+    spawn-time information (its own run-level reservations, every static
+    reservation its nodes, arms, chains and effects declare, and the keyed and
+    finite buckets its create-time rows resolve from the spawn input).
+    DETERMINISTIC BY CONSTRUCTION (registered in
+    :func:`_deterministic_classes`): re-running cannot give the child a
+    disjoint bucket on the same ancestor chain, so the retry ladder never burns
+    its budget. The remedy: give the child a disjoint bucket, or spawn it
+    outside the guarded run."""
+
+    def __init__(self, *, flow_id: object, child_workflow: str, buckets: tuple[str, ...]) -> None:
+        self.flow_id = flow_id
+        self.child_workflow = child_workflow
+        self.buckets = buckets
+        held = ", ".join(repr(bucket) for bucket in buckets)
+        super().__init__(
+            f"ctx.spawn_flow({child_workflow!r}) from flow {flow_id} would "
+            f"self-deadlock: a live ancestor holds the run-scoped reservation "
+            f"bucket(s) {held} and this child can acquire the same bucket(s). The "
+            "ancestor holds them until it terminalises, and it cannot terminalise "
+            "while it waits for this child's join — no retry, sweep or operator "
+            "action can break a structural self-deadlock, so the spawn refuses "
+            "before any child row exists. Give the child a disjoint reservation "
+            "bucket, or spawn it outside the guarded run."
+        )
 
 
 class WorkflowRunCancelledError(WorkflowRunError):
