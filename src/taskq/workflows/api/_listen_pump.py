@@ -71,7 +71,6 @@ def make_notify_callback(
     overflow_event: str = "listen-queue-overflow-drop-oldest",
     log: structlog.stdlib.BoundLogger = logger,
     carry_channel: bool = False,
-    on_payload: Callable[[str, str], None] | None = None,
 ) -> Callable[[_Conn, int, str, str], None]:
     """The session callback's shared body (sync, loop-thread): skip the
     empty payloads, drop-oldest on overflow — a slow/disconnected SSE
@@ -81,18 +80,13 @@ def make_notify_callback(
     ones is the right tradeoff — the overflow logged ONCE per callback,
     then enqueue. *carry_channel* enqueues the ``(channel, payload)``
     pair (the listeners' decoders key on the channel); the bare payload
-    otherwise (the admin feed's). *on_payload* runs per non-empty
-    payload before the enqueue as ``on_payload(channel, payload)`` — a
-    knock owed at the raw notify fires here even when the decode later
-    drops the payload."""
+    otherwise (the admin feed's)."""
     dropped_logged = False
 
     def _on_notify(c: _Conn, pid: int, ch: str, payload: str) -> None:
         nonlocal dropped_logged
         if not payload:
             return
-        if on_payload is not None:
-            on_payload(ch, payload)
         if q.full():
             with suppress(asyncio.QueueEmpty):
                 q.get_nowait()
@@ -157,7 +151,6 @@ async def release_listen_connection(
 async def pump(
     resolve_pool: Callable[[], asyncpg.Pool],
     channels: Sequence[str],
-    on_payload: Callable[[str, str], None] | None = None,
     *,
     on_connect: Callable[[_Conn], Awaitable[None]] | None = None,
     keepalive: float = 30.0,
@@ -202,10 +195,6 @@ async def pump(
     SHIELDED form — in the generator's ``finally``, so every exit
     (consumer close, cancellation mid-flight, a failed feed) releases the
     dedicated connection.
-
-    *on_payload* is called per non-empty notify BEFORE the enqueue (the
-    progress listener's knock fires here — a knock is owed even when the
-    decode then drops the payload as another run's).
     """
     backoff = backoff_initial
     while closing is None or not closing():
@@ -218,7 +207,6 @@ async def pump(
             overflow_event=overflow_event,
             log=overflow_log,
             carry_channel=True,
-            on_payload=on_payload,
         )
         try:
             pool = resolve_pool()
@@ -390,7 +378,10 @@ class _BroadcastListener[EventT]:
 
     def _note_activity(self) -> None:
         """The per-event hook (the progress listener's knock): called on
-        every non-empty raw notify and on every emit."""
+        every event this listener EMITS — the backfill's reconcile
+        included — and never on a raw notify whose decode dropped it
+        (another run's, another schema's), whose replay read it would owe
+        nothing for."""
         return None
 
     def _queue_maxsize(self) -> int:
@@ -474,7 +465,6 @@ class _BroadcastListener[EventT]:
             async for item in pump(
                 lambda: self._pool,
                 self._channels(),
-                lambda channel, payload: self._note_activity(),
                 on_connect=self._backfill,
                 keepalive=self._keepalive,
                 backoff_initial=self._backoff_initial,

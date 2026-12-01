@@ -445,8 +445,16 @@ class _SweepSpec:
     #: maintenance sweeps, so an in-memory backend skips them).
     gated_on: tuple[str, ...] = ()
     #: The settings attribute whose ``timedelta(0)`` disable sentinel
-    #: turns the sweep off for the deployment.
+    #: turns the sweep off for the deployment. For the retention arms it
+    #: is the row-age window; for a ``cadence_gated`` arm it is how often
+    #: the sweep runs (see that field).
     period_setting: str | None = None
+    #: ``period_setting`` names how OFTEN the sweep runs rather than a
+    #: row-age window: the arm runs on the first eligible tick, then at
+    #: most once per period. Only the arms whose setting is documented as
+    #: a cadence set this — a retention window throttles its arm to the
+    #: window, i.e. an hourly prune once a day.
+    cadence_gated: bool = False
     #: Extra exception types the tolerance set covers (pre-migration
     #: columns/tables riding a rolling deploy as a per-tick warn).
     extra_except: tuple[type[BaseException], ...] = ()
@@ -489,6 +497,11 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     the awaited call returned, so a timed-out call cannot masquerade as
     an empty sweep).
 
+    An arm whose ``cadence_gated`` spec setting names how OFTEN it runs
+    (rather than a row-age window) is gated by elapsed monotonic time: it
+    runs on the first eligible tick, then skips until its period has
+    elapsed; ``timedelta(0)`` still disables it outright.
+
     Unexpected (non-transient) errors are backstopped by
     :class:`UnexpectedLoopErrorGuard` exactly like the election, watchdog,
     cron, and scheduled-wake loops: tolerated and logged loudly for a few
@@ -504,6 +517,15 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     # warn-once error (not a silent gate), so a backend that implements
     # neither logs it exactly once per process instead of every tick.
     unimplemented_warned: set[str] = set()
+    # The cadence-gated arms' last-run monotonic stamps (see
+    # ``_SweepSpec.cadence_gated``): empty at loop start, so every arm's
+    # first eligible tick runs — the leader that just took over owes the
+    # pass, never an hour of waiting on a predecessor's clock.
+    cadence_last_run: dict[str, float] = {}
+    # The election timestamp identifies the leadership term and stays fixed
+    # across renewals. Tracking it also catches a demote/re-elect that happens
+    # entirely between two reads of leading(), where no follower pass appears.
+    cadence_leader_elected_at: datetime | None = None
     # Loop-invariant sweep-1 arguments; hoisted so the drain closure below
     # binds outer names, not per-iteration locals.
     cancellation_grace = timedelta(seconds=ctx.deps.settings.cancellation_grace_period)
@@ -1381,13 +1403,16 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             # body re-runs and the store's CAS re-fills), this arm
             # deletes the dead weight. not a drain (the retention
             # family's one-batch-per-pass discipline). The period gate
-            # is the zero-means-off sentinel.
+            # is the zero-means-off sentinel, and the setting is this arm's
+            # CADENCE (how often the prune runs), not a row-age window — the
+            # runner's elapsed-time gate honors it (`cadence_gated`).
             name="wf_step_cache_retention",
             call=wf_step_cache_retention_call,
             warn_event="sweep-wf-step-cache-retention-failed",
             warn_kind="sweep_wf_step_cache_retention_failed",
             gated_on=("workflow_sweeps_capable",),
             period_setting="workflow_step_cache_sweep_period",
+            cadence_gated=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             dbg_tick=_dbg_tick("wf_step_cache_retention_tick"),
         ),
@@ -1488,6 +1513,14 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         """
         clean = True
         start = time.monotonic()
+        # The arm's own repeat interval when its setting names a cadence (see
+        # ``_SweepSpec.cadence_gated``): the health view's stall bound follows
+        # it, so an hourly arm is not reported stalled between ordinary passes.
+        cadence_s = (
+            getattr(ctx.deps.settings, spec.period_setting).total_seconds()
+            if spec.cadence_gated and spec.period_setting is not None
+            else None
+        )
         # Bound only by the awaited call; the deadline that aborts it also
         # aborts the binding, so the failure path records duration without
         # a row sample (a 0-row sample would be indistinguishable from a
@@ -1547,7 +1580,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             _metric_duration(spec.name, start)
             if rows is not None:
                 _metric_rows(spec.name, rows)
-                record_sweep_success(spec.name)
+                record_sweep_success(spec.name, cadence_s=cadence_s)
                 if spec.dbg_tick is not None:
                     spec.dbg_tick(rows, start)
         if (
@@ -1569,6 +1602,11 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     while not shutdown.is_set():
         ctx.deps.liveness.tick("leader.sweep", period=ctx.deps.settings.sweep_interval)
         if ctx.deps.leading():
+            term = ctx.deps.leader_term
+            elected_at = term.elected_at if term is not None else None
+            if elected_at != cadence_leader_elected_at:
+                cadence_last_run.clear()
+            cadence_leader_elected_at = elected_at
             iteration_clean = True
             try:
                 for spec in specs:
@@ -1580,12 +1618,23 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         continue
                     # The period gates: the settings-level disable sentinel
                     # timedelta(0) disables the sweep, and a disabled sweep
-                    # acquires no connection and logs nothing.
-                    if spec.period_setting is not None and getattr(
-                        ctx.deps.settings, spec.period_setting
-                    ) <= timedelta(0):
-                        continue
-                    if not await run_sweep(spec):
+                    # acquires no connection and logs nothing. A
+                    # cadence-gated arm additionally skips until its period
+                    # has elapsed since the previous run.
+                    if spec.period_setting is not None:
+                        period = getattr(ctx.deps.settings, spec.period_setting)
+                        if period <= timedelta(0):
+                            continue
+                        if spec.cadence_gated:
+                            last_run = cadence_last_run.get(spec.name)
+                            if last_run is not None and (
+                                time.monotonic() - last_run < period.total_seconds()
+                            ):
+                                continue
+                    if await run_sweep(spec):
+                        if spec.cadence_gated:
+                            cadence_last_run[spec.name] = time.monotonic()
+                    else:
                         iteration_clean = False
                 # A fully successful work iteration resets the streak; any
                 # tolerated failure leaves it unclean.
@@ -1598,6 +1647,11 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 # MaintenanceLeader.run's TaskGroup and tears down the whole
                 # worker on the first hit.
                 guard.unexpected(exc)
+        else:
+            # The loop task survives demotion; a later election is a fresh
+            # leadership term and owes the cadence-gated arm's first pass.
+            cadence_last_run.clear()
+            cadence_leader_elected_at = None
         # Keyed-primitive eviction is process-local bookkeeping, not
         # leader-gated: every worker sweeps its own registry each tick (a
         # non-leader's registry would otherwise receive no periodic

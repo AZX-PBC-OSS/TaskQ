@@ -49,7 +49,15 @@ import inspect
 from collections.abc import Callable
 from typing import Any
 
+from taskq.workflows.api._reflect import CallableMemo
+
 __all__ = ["deps_param_declared", "deps_satisfied", "deps_type_satisfied"]
+
+#: The runtime signature read the claim path repeats per step, memoized per
+#: body. The wired count changes only the arithmetic, never the signature.
+#: ``None`` is an uninspectable body; otherwise the pair is positional count
+#: and whether ``*args`` absorbs the injection.
+_signature_memo: CallableMemo[tuple[int, bool] | None] = CallableMemo()
 
 
 def deps_param_declared(body: Callable[..., object], wired_count: int) -> bool:
@@ -57,21 +65,34 @@ def deps_param_declared(body: Callable[..., object], wired_count: int) -> bool:
     positional parameter beyond ``ctx`` + the *wired_count* wired
     sources, and no ``*args`` absorption (a variadic body swallows the
     injection silently — never opted in). Un-inspectable bodies (builtins
-    and partials raise) declare NOTHING — the injection stays off."""
+    and partials raise) declare NOTHING — the injection stays off.
+
+    The signature shape is memoized per body: the claim path asks this
+    question on every step claim, and the signature is a fact about the
+    function object."""
+    shape = _signature_memo.get(body, lambda: _signature_shape(body))
+    if shape is None:
+        return False
+    positional, absorbs_varargs = shape
+    return not absorbs_varargs and positional == wired_count + 2  # ctx + sources + deps
+
+
+def _signature_shape(body: Callable[..., object]) -> tuple[int, bool] | None:
+    """The positional count and variadic absorption behind the deps verdict."""
     try:
         sig = inspect.signature(body)
     except (TypeError, ValueError):
-        return False
+        return None
     positional = 0
     for parameter in sig.parameters.values():
         if parameter.kind is inspect.Parameter.VAR_POSITIONAL:
-            return False
+            return (0, True)
         if parameter.kind in (
             inspect.Parameter.POSITIONAL_ONLY,
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
         ):
             positional += 1
-    return positional == wired_count + 2  # ctx + the wired sources + deps
+    return (positional, False)
 
 
 def deps_type_satisfied(produced: object, declared: object) -> bool | None:

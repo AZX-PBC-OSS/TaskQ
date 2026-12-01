@@ -2179,7 +2179,7 @@ async def test_a_claim_admitted_during_rotation_keeps_its_pool_until_it_finishes
     worker: asyncio.Task[int] | None = None
     old_pool_closed = asyncio.Event()
     old_dispatcher_closed = asyncio.Event()
-    dispatcher_wait_started = asyncio.Event()
+    worker_wait_started = asyncio.Event()
     boot_worker_pool: asyncpg.Pool | None = None
     boot_dispatcher_pool: asyncpg.Pool | None = None
     real_reload = worker_deps_mod.reload_credentials
@@ -2204,8 +2204,8 @@ async def test_a_claim_admitted_during_rotation_keeps_its_pool_until_it_finishes
     async def _wait_and_signal(
         gate: worker_deps_mod.ReloadGate, pool: object, *, drain_timeout: float
     ) -> bool:
-        if pool is boot_dispatcher_pool:
-            dispatcher_wait_started.set()
+        if pool is boot_worker_pool:
+            worker_wait_started.set()
         return await real_await_quiet(gate, pool, drain_timeout=drain_timeout)
 
     monkeypatch.setattr(worker_deps_mod, "close_pool_bounded", _close_and_signal)  # pyright: ignore[reportPrivateImportUsage]
@@ -2243,19 +2243,23 @@ async def test_a_claim_admitted_during_rotation_keeps_its_pool_until_it_finishes
             await _create_run(pool, schema, compiled)
 
             # The second claim starts while generation 0 is still draining. At
-            # this point it necessarily holds generation 1 and the OLD pool.
+            # this point it necessarily holds generation 1 and the OLD worker
+            # pool (the pool the workflow door is handed).
             await asyncio.wait_for(new_started.wait(), timeout=60.0)
             assert captured[0].worker_pool is boot_worker_pool
             release_old.set()
-            await asyncio.wait_for(old_pool_closed.wait(), timeout=30.0)
-            await asyncio.wait_for(dispatcher_wait_started.wait(), timeout=30.0)
-            assert not old_dispatcher_closed.is_set()
-            assert boot_dispatcher_pool is not None
-            assert not boot_dispatcher_pool.is_closing(), (
-                "the old dispatcher closed while its post-rotation claim was still live"
+            # The idle old dispatcher pool has no holders left: the live claim
+            # is admitted on the worker pool, so the dispatcher's close is not
+            # held up by it.
+            await asyncio.wait_for(old_dispatcher_closed.wait(), timeout=30.0)
+            await asyncio.wait_for(worker_wait_started.wait(), timeout=30.0)
+            assert not old_pool_closed.is_set()
+            assert boot_worker_pool is not None
+            assert not boot_worker_pool.is_closing(), (
+                "the old worker pool closed while its post-rotation claim was still live"
             )
             release_new.set()
-            await asyncio.wait_for(old_dispatcher_closed.wait(), timeout=30.0)
+            await asyncio.wait_for(old_pool_closed.wait(), timeout=30.0)
             await wait_for_condition(
                 lambda: captured[0].active_jobs.count() == 0,
                 description="both overlapping claims unwound",
@@ -2308,7 +2312,7 @@ async def test_the_reload_pool_gate_covers_a_detached_deadline_unwind(
             unwinding.set()
             await finish_unwind.wait()
             try:
-                async with ctx._pool.acquire() as conn:  # pyright: ignore[reportPrivateUsage]  # Why: the old dispatcher pool is the resource whose lifetime this integration pin proves.
+                async with ctx._pool.acquire() as conn:  # pyright: ignore[reportPrivateUsage]  # Why: the old worker pool — the one the workflow door hands the step — is the resource whose lifetime this integration pin proves.
                     assert await conn.fetchval("SELECT 1") == 1
             except Exception as exc:
                 body_errors.append(exc)
@@ -2396,20 +2400,21 @@ async def test_the_reload_pool_gate_covers_a_detached_deadline_unwind(
         _GENERATION[0] = 1
         captured[0].request_reload()
 
-        # The unheld worker pool closing proves the reload reached its close
-        # phase. The dispatcher must remain open for the detached body.
-        await asyncio.wait_for(old_worker_closed.wait(), timeout=30.0)
-        assert not old_dispatcher_closed.is_set()
-        assert boot_dispatcher_pool is not None
-        assert not boot_dispatcher_pool.is_closing(), (
-            "the old dispatcher closed while the detached body's finally still used it"
+        # The unheld dispatcher pool closing proves the reload reached its close
+        # phase. The worker pool — the pool this step's context holds — must
+        # remain open for the detached body.
+        await asyncio.wait_for(old_dispatcher_closed.wait(), timeout=30.0)
+        assert not old_worker_closed.is_set()
+        assert boot_worker_pool is not None
+        assert not boot_worker_pool.is_closing(), (
+            "the old worker pool closed while the detached body's finally still used it"
         )
 
         finish_unwind.set()
         await asyncio.wait_for(body_done.wait(), timeout=30.0)
         await asyncio.gather(*body_tasks, return_exceptions=True)
         assert body_errors == [], [f"{type(exc).__name__}: {exc}" for exc in body_errors]
-        await asyncio.wait_for(old_dispatcher_closed.wait(), timeout=30.0)
+        await asyncio.wait_for(old_worker_closed.wait(), timeout=30.0)
     finally:
         finish_unwind.set()
         if body_tasks:

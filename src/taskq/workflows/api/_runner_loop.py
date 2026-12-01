@@ -13,6 +13,7 @@ driver here.
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
@@ -35,7 +36,7 @@ from taskq.workflows.api._attempt import AttemptClaim, repend_attempt
 from taskq.workflows.api._ctx import build_step_context
 from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
-from taskq.workflows.api._runner_codec import encode_result, jsonable
+from taskq.workflows.api._runner_codec import FLOW_INPUT_UNREAD, encode_result, jsonable
 from taskq.workflows.api._runner_errors import EmitOutsideChainSourceError, WorkflowRunError
 from taskq.workflows.api._runner_ladder import (
     deterministic_failure_leaf,
@@ -323,6 +324,7 @@ class LoopOps(_LoopHost):
         *,
         claim_epoch: int,
         ledger_claimed_at: Any = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
         # Required (no default): the driver's success finalizes fork the
         # loop-sourced map's children and join, and those rows resolve the
         # run's per-call override — an omission here re-opens the dropped-
@@ -383,15 +385,16 @@ class LoopOps(_LoopHost):
                 emitter,
                 claim_epoch=claim_epoch,
                 ledger_claimed_at=ledger_claimed_at,
+                flow_input=flow_input,
                 run_priority=run_priority,
                 cancel_state=cancel_state,
             )
         except asyncio.CancelledError as cancelled:
             # The local body/terminal arms fence the claim they hold. This
             # operator recovery covers the other real cancellation points
-            # after an iteration INSERT: the flow-input read before the body,
-            # and the post-commit claim return whose LedgerClaim never reached
-            # a local variable. It is scoped to THIS physical attempt + epoch.
+            # after an iteration INSERT: an unfolded flow-input read before
+            # the body, and the post-commit claim return whose LedgerClaim
+            # never reached a local variable. It is scoped to THIS attempt + epoch.
             # A shutdown cancel does not sweep here: its deferred/awaited
             # iteration is resumable state, not an operator-terminal phantom.
             if cancel_state is not None and cancel_state.cancel_origin is CancelOrigin.OPERATOR:
@@ -428,6 +431,7 @@ class LoopOps(_LoopHost):
         *,
         claim_epoch: int,
         ledger_claimed_at: Any = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
         run_priority: int | None,
         cancel_state: CancelCarrier | None,
     ) -> LoopEchoOutcome | None:
@@ -632,7 +636,13 @@ class LoopOps(_LoopHost):
                     attempt=attempt,
                     pool=self.pool,
                     wsql=self.wsql,
-                    input=await self._flow_input(flow_id),
+                    input=(
+                        await self._flow_input(flow_id)
+                        if flow_input is FLOW_INPUT_UNREAD
+                        # The old per-iteration read decoded a fresh value; do
+                        # not let one body mutate the folded value's successors.
+                        else copy.deepcopy(flow_input)
+                    ),
                     is_loop=True,
                     ledger_id=ledger_id,
                     workflow_name=self.compiled.name,
@@ -1293,6 +1303,7 @@ class LoopOps(_LoopHost):
             attempt=attempt,
             claim_epoch=claim_epoch,
             acquire_timeout=self._acquire_timeout,
+            prefer_sql=self.wsql.prefer_sql,
         )
         logger.info(
             "loop.cancelled-terminal",

@@ -741,6 +741,7 @@ async def reclaim_cancelled_claims(
                 attempt=claim["attempt"],
                 claim_epoch=claim["claim_epoch"],
                 acquire_timeout=bound,
+                prefer_sql=wsql.prefer_sql,
             )
         except ConcurrentLedgerFenceError:
             # A peer fence landed inside this door's read-to-terminal window:

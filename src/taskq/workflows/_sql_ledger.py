@@ -45,10 +45,19 @@ from __future__ import annotations
 # (cancel, cascade, lease lapse). Recording a fresh ``running`` claim after
 # that point would put a live ledger row — and the body's external effects —
 # beside an already-terminal job, which no later fence can retract.
-_LEDGER_CLAIM_TEMPLATE = """\
+#
+# The live claim's jobs write carries the attempt's code-version stamp, and
+# its row lock arbitrates admission against terminal writers: after a terminal
+# commit, the re-checked status/attempt/epoch predicate matches nothing. The
+# lock lasts only for this autocommit statement, and jobs → ledger preserves
+# the runtime's canonical queue → child lock order.
+_LEDGER_CLAIM_HEAD = """\
 INSERT INTO {schema}.wf_step_ledger
     (id, flow_id, job_id, step_key, map_index, attempt, claim_epoch, status)
-{row_source}
+"""
+
+_LEDGER_CLAIM_TAIL = """\
+
 ON CONFLICT (flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch) DO UPDATE
     SET updated_at = clock_timestamp()
 RETURNING id, flow_id, job_id, step_key, map_index, attempt, status,
@@ -58,38 +67,35 @@ RETURNING id, flow_id, job_id, step_key, map_index, attempt, status,
 _VALUES_ROW = """\
 VALUES ($1, $2, $3, $4, $5::bigint, $6, $7, 'running')"""
 
+#: One statement stamps the body's ``code_version`` and claims the ledger row;
+#: NULL keeps an existing stamp when the body's source is unreadable. Keep the
+#: statement head short: capped pg_stat_activity text must still identify the
+#: ledger waiter.
 _LIVE_ROW = """\
--- THE ATTEMPT-ENTRY GUARD: the caller's own claim, read in the SAME
--- statement that records it (never check-then-insert). ``$3`` is the job,
--- ``$6``/``$7`` the attempt and claim epoch the caller was granted; a job
--- that has left ``running`` — or that a peer re-claimed (a new attempt or
--- epoch) — yields no row, so no claim is recorded and the caller executes
--- nothing.
---
--- THE ROW LOCK IS THE ADMISSION ORDER. A bare read can take its snapshot
--- before a terminal commit and then insert afterwards while the statement is
--- still in flight, admitting a body after the terminal verdict. FOR UPDATE
--- arbitrates the two writers: when the terminal
--- wins, the locked read re-checks status/attempt/epoch against the row version
--- it waited for and yields nothing; when the entry claim wins, the attempt is
--- admitted before the terminal and its post-win fence owns the record. The
--- lock lasts only for this autocommit statement, never across body code, and
--- jobs → ledger is the runtime's canonical queue → child lock order.
+WITH claimed AS (
+    UPDATE {schema}.jobs AS j
+    SET code_version = COALESCE($8::text, j.code_version)
+    WHERE j.id = $3
+      AND j.status = 'running'
+      AND j.attempt = $6::smallint
+      AND j.claim_epoch = $7::bigint
+    RETURNING j.id
+)
+"""
+
+#: The claimed-row source the entry claim inserts from (``$8`` — the stamp —
+#: already rode the CTE's row write).
+_LIVE_SELECT = """\
 SELECT $1, $2, $3, $4, $5::bigint, $6::smallint, $7::bigint, 'running'
-FROM {schema}.jobs AS j
-WHERE j.id = $3
-  AND j.status = 'running'
-  AND j.attempt = $6::smallint
-  AND j.claim_epoch = $7::bigint
-FOR UPDATE OF j"""
+FROM claimed"""
 
-LEDGER_CLAIM_SQL = _LEDGER_CLAIM_TEMPLATE.replace("{row_source}", _VALUES_ROW)
+LEDGER_CLAIM_SQL = _LEDGER_CLAIM_HEAD + _VALUES_ROW + _LEDGER_CLAIM_TAIL
 
-#: The ATTEMPT-ENTRY claim: :data:`LEDGER_CLAIM_SQL` whose insert is gated on
-#: the job still being the caller's live claim (see ``_LIVE_ROW``). Returns no
-#: row when the caller's claim is gone — the caller's refusal contract is to
-#: execute nothing (the row's owner already owns the disposition).
-LEDGER_CLAIM_IF_LIVE_SQL = _LEDGER_CLAIM_TEMPLATE.replace("{row_source}", _LIVE_ROW)
+#: The ATTEMPT-ENTRY claim: the claim gated on the job still being the caller's
+#: live claim (see ``_LIVE_ROW``). Returns no row when the caller's claim is
+#: gone — the caller's refusal contract is to execute nothing (the row's owner
+#: already owns the disposition).
+LEDGER_CLAIM_IF_LIVE_SQL = _LIVE_ROW + _LEDGER_CLAIM_HEAD + _LIVE_SELECT + _LEDGER_CLAIM_TAIL
 
 
 # The ``ctx.substep`` claim: LEDGER_CLAIM_SQL's substep-scoped

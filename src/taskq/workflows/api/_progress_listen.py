@@ -39,7 +39,10 @@ one per browser tab beyond that.
 The channel is global; the schema rides the payload (P8): the listener
 filters by the payload's ``schema`` field — the isolation between the
 estate's schemas IS this filter. and the run filter is the listener's
-own scope: a knock whose ``flow_id`` is another run's is dropped here.
+own scope: a knock whose ``flow_id`` is another run's is dropped here,
+BEFORE any wake — a foreign run's (or schema's) progress never sets the
+replay's knock, so a listener observes only its own run's writes plus its
+own connect/reconnect backfill.
 """
 
 from __future__ import annotations
@@ -187,10 +190,12 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
         return _QUEUE_MAXSIZE
 
     def _note_activity(self) -> None:
-        # set on every event — the generator's wait returns, the replay read is
-        # owed. Fires at the raw notify (a knock is owed even when the decode
-        # drops another run's payload) and on every emit (the backfill's
-        # emissions included).
+        # set on every event this listener emits — the generator's wait returns,
+        # the replay read is owed. The backfill's reconcile event is the connect
+        # and reconnect wake (a zero-row backfill still emits it, so a listener
+        # that missed everything while down still replays); a notify the decode
+        # dropped (another run's, another schema's) emits no event and owes no
+        # replay, so it never knocks.
         self._knock.set()
 
     # ── the surfaces ─────────────────────────────────────────────────

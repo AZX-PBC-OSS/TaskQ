@@ -453,6 +453,9 @@ async def test_the_entry_claim_records_nothing_once_the_job_leaves_running(
         map_index=None,
         attempt=attempt,
         claim_epoch=claim_epoch,
+        # this pin reads the claim's liveness verdict; the stamp is the
+        # other arm's subject (tests/test_wf_versioning_pins.py).
+        code_version=None,
     )
     assert live is not None and live.status == "running", live
 
@@ -468,6 +471,7 @@ async def test_the_entry_claim_records_nothing_once_the_job_leaves_running(
         map_index=None,
         attempt=attempt + 1,
         claim_epoch=claim_epoch + 1,
+        code_version=None,
     )
     assert refused is None, (
         "the entry claim recorded a running row for a job that is no longer "

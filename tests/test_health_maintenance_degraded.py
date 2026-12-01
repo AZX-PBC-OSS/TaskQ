@@ -187,3 +187,50 @@ def test_degraded_maintenance_does_not_flip_ready(
 
     assert body["ready"] is True
     assert body["maintenance"]["degraded"] is True
+
+
+# ── (e) a cadence-gated arm's own interval is the stall bound ──────────
+
+
+def test_a_cadence_gated_sweep_is_not_stalled_between_its_own_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stall bound follows the ARM's cadence when its setting names one.
+
+    ``workflow_step_cache_sweep_period`` is an execution cadence (one hour by
+    default), so the fleet's step-cache prune records that cadence with its
+    success stamp. Judged by the leader's 10 s ``sweep_interval`` it would be
+    "stalled" between every ordinary pass — a permanently degraded readiness
+    body that hides a real stall. A sweep with no cadence registered keeps the
+    ``sweep_interval`` bound."""
+    settings = _settings()
+    ten_minutes_ago = time.monotonic() - 600.0
+    monkeypatch.setattr(_otel, "_sweep_cadence_cache", {"wf_step_cache_retention": 3600.0})
+    _patch_caches(monkeypatch, success={"wf_step_cache_retention": ten_minutes_ago}, batch={})
+
+    view = maintenance_health(settings)
+
+    assert view["degraded"] is False, (
+        f"an hourly arm stamped ten minutes ago read as stalled: {view['reasons']!r}"
+    )
+    # The same age with no cadence registered is still the leader's interval.
+    monkeypatch.setattr(_otel, "_sweep_cadence_cache", {})
+    _patch_caches(monkeypatch, success={"scheduled_to_pending": ten_minutes_ago}, batch={})
+
+    assert maintenance_health(settings)["degraded"] is True
+
+
+def test_a_success_stamp_registers_the_cadence_it_was_recorded_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stamp and its cadence are one call: a cadence-gated arm's record
+    lands both ledgers, so the health view can never read the stamp while
+    missing the interval it repeats at."""
+    monkeypatch.setattr(_otel, "_sweep_success_cache", {})
+    monkeypatch.setattr(_otel, "_sweep_success_monotonic_cache", {})
+    monkeypatch.setattr(_otel, "_sweep_cadence_cache", {})
+
+    _otel.record_sweep_success("wf_step_cache_retention", cadence_s=3600.0)
+    _otel.record_sweep_success("expired_locks")
+
+    assert _otel._sweep_cadence_cache == {"wf_step_cache_retention": 3600.0}  # pyright: ignore[reportPrivateUsage]  # Why: the ledger under test is the module singleton; it is the health view's own read.

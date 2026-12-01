@@ -263,6 +263,29 @@ def test_ctx_input_cache_refused_by_validate_e18() -> None:
         validate_compiled(compiled)
 
 
+def test_an_in_place_arm_edit_after_a_clean_verdict_is_revalidated() -> None:
+    """E15's re-proof reads the arms MAPPING: an arm removed IN PLACE (no
+    field reassignment, same dict object) after a clean verdict still
+    re-validates and is refused — the verdict is only good for the shape it
+    was earned on, and the compiled graph is public mutable data."""
+    from taskq.workflows.api._validate import validate_compiled
+
+    app = WorkflowApp()
+
+    @app.workflow("e15_inplace_flow")
+    def e15_inplace_flow() -> Promise[object]:
+        src = step(media_source, key="source")
+        routed = route(src, {ImageItem: process_image, AudioItem: process_audio})
+        return build(routed)
+
+    compiled = app.get("e15_inplace_flow")  # the door validated: a clean verdict is remembered
+    arms = compiled.nodes["source"].map_arms
+    assert arms is not None
+    del arms[next(iter(arms))]  # the arm is gone; the member now routes NOTHING
+    with pytest.raises(WorkflowValidationError, match="E15-route-totality"):
+        validate_compiled(compiled)
+
+
 @pytest.mark.integration
 async def test_the_wired_param_version_caches_per_value(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool

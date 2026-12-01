@@ -541,7 +541,7 @@ A worker holds **up to four pools plus dedicated connections**:
 |---|---|---|---|
 | `dispatcher_pool` | 4 | **direct** | dispatch claims, sweeps, leader loops |
 | `heartbeat_pool` | 4 | **direct** | heartbeat transaction every 10 s |
-| `worker_pool` | `int(max_concurrency * 1.5)` | **pooled** (may traverse PgBouncer) | terminal writes, sub-enqueues, PG-backed rate limits |
+| `worker_pool` | `int(max_concurrency * 1.5)` | **pooled** (may traverse PgBouncer) | terminal writes, sub-enqueues, PG-backed rate limits, workflow step execution |
 | slot pool (conditional) | `max_concurrency + 1` | **direct** | per-slot transaction pool: only when a LOOP-scope `asyncpg.Connection` is registered **and** `max_concurrency > 1`; carries every per-job transaction (the actor's own writes via its injected slot connection, the terminal write, transactional sub-enqueues), one connection per consumer slot + one for the readiness probe, fully warmed at boot |
 | `notify_conn` | 1 | **direct** | LISTEN (session-scoped; cannot pool) |
 | `leader_conn` | 1 | **direct** | advisory-lock election (every worker) |

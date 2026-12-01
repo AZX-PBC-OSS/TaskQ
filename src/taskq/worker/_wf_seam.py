@@ -32,6 +32,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING
 
 from taskq.backend._protocol import JobId
+from taskq.connections import role_reaches_pooler
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -128,6 +129,7 @@ async def terminalize_workflow_operator_cancel(
         attempt=attempt,
         claim_epoch=claim_epoch,
         acquire_timeout=deps.settings.dispatcher_command_timeout,
+        prefer_sql=role_reaches_pooler(deps.settings, direct_role=True),
     )
     # The workflow module's answer is a closed three-value vocabulary; an
     # unknown value is a contract break, not a default to guess at.

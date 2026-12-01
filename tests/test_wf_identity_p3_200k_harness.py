@@ -44,6 +44,7 @@ from taskq.workflows import _emit as emit_module
 from taskq.workflows import _worker_execution as wf_worker_execution
 from taskq.workflows import definitions as wf_definitions
 from taskq.workflows.api._ctx_cancel import CancelCarrier
+from taskq.workflows.api._runner import FLOW_INPUT_UNREAD
 from taskq.workflows.api._sql_runner import ITEM_KEY
 from tests._fleet import Pod
 from tests._ns_patch import patch_ns
@@ -520,6 +521,7 @@ async def test_inner_timeout_cancels_and_awaits_all_step_tasks_before_teardown(
         attempt: int,
         claim_epoch: int,
         run_priority: int | None = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None = None,
     ) -> Any:
         nonlocal record_calls, real_record_calls
@@ -531,6 +533,7 @@ async def test_inner_timeout_cancels_and_awaits_all_step_tasks_before_teardown(
                 attempt=attempt,
                 claim_epoch=claim_epoch,
                 run_priority=run_priority,
+                flow_input=flow_input,
                 cancel_state=cancel_state,
             )
         record_calls += 1
@@ -742,6 +745,7 @@ async def test_claimed_step_failure_cancels_and_awaits_sibling_tasks(
         attempt: int,
         claim_epoch: int,
         run_priority: int | None = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None = None,
     ) -> Any:
         nonlocal record_calls
@@ -753,6 +757,7 @@ async def test_claimed_step_failure_cancels_and_awaits_sibling_tasks(
                 attempt=attempt,
                 claim_epoch=claim_epoch,
                 run_priority=run_priority,
+                flow_input=flow_input,
                 cancel_state=cancel_state,
             )
         record_calls += 1
@@ -834,6 +839,7 @@ async def test_both_pods_share_every_claimed_page(
         attempt: int,
         claim_epoch: int,
         run_priority: int | None = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None = None,
     ) -> Any:
         nonlocal record_steps_entered
@@ -851,6 +857,7 @@ async def test_both_pods_share_every_claimed_page(
             attempt=attempt,
             claim_epoch=claim_epoch,
             run_priority=run_priority,
+            flow_input=flow_input,
             cancel_state=cancel_state,
         )
 

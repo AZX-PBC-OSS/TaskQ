@@ -252,6 +252,11 @@ async def _claim_ledger_row(
     return claim
 
 
+#: The reiteration claim renders no stamp (its attempt's entry claim already
+#: recorded ``code_version``), so the extra bind is absent — not NULL.
+_NO_CODE_VERSION_STAMP: Final = object()
+
+
 async def _maybe_claim_ledger_row(
     conn: ConnLike,
     sql: str,
@@ -262,21 +267,19 @@ async def _maybe_claim_ledger_row(
     map_index: int | None,
     attempt: int,
     claim_epoch: int,
+    code_version: object = _NO_CODE_VERSION_STAMP,
 ) -> LedgerClaim | None:
     """The claim's round trip, tolerating NO ROW: a live-gated claim inserts
     nothing once the job is no longer the caller's own claim, which is a
-    verdict ("the right to run is gone"), not a missing write."""
+    verdict ("the right to run is gone"), not a missing write.
+
+    *code_version* binds only on the live-gated render, where the attempt's
+    code-version stamp rides the claim statement's own jobs write."""
     row_id = new_uuid()
-    rec = await conn.fetchrow(
-        sql,
-        row_id,
-        flow_id,
-        job_id,
-        step_key,
-        map_index,
-        attempt,
-        claim_epoch,
-    )
+    params: list[object] = [row_id, flow_id, job_id, step_key, map_index, attempt, claim_epoch]
+    if code_version is not _NO_CODE_VERSION_STAMP:
+        params.append(code_version)
+    rec = await conn.fetchrow(sql, *params)
     if rec is None:
         return None
     return LedgerClaim(
@@ -349,12 +352,18 @@ async def claim_step_ledger_if_live(
     map_index: int | None,
     attempt: int,
     claim_epoch: int,
+    code_version: str | None,
 ) -> LedgerClaim | None:
     """The ATTEMPT-ENTRY claim: :func:`claim_step_ledger` gated on the job
     still being the caller's own live claim (same row, ``running``, this
     attempt, this ``claim_epoch``) — the guard rides the INSERT's own row
     source, so the liveness verdict and the recorded claim are ONE statement
     (a separate pre-read would race the terminal write it exists to notice).
+    The attempt's ``code_version`` record (the executing body's
+    canonical hash) rides the same statement's jobs write: every attempt
+    rewrites it, so a redeploy that changes the body on a re-claim still lands
+    the new hash, and ``None`` (an unreadable body) keeps the row's existing
+    stamp rather than erasing the record.
 
     ``None`` is the refusal: the caller no longer holds the right to run this
     step — the row left ``running`` (cancel, fail-closed cascade, lease lapse)
@@ -378,6 +387,7 @@ async def claim_step_ledger_if_live(
         map_index=map_index,
         attempt=attempt,
         claim_epoch=claim_epoch,
+        code_version=code_version,
     )
 
 

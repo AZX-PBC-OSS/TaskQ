@@ -228,7 +228,7 @@ def reset_otel_gauge_caches() -> None:
     slots, keyed-reclaim pending, sweep success/batch-size stamps, the
     leader lease TTL, jobs-by-status, actor backlog and oldest-pending
     age, oldest-due age, scheduled count, running-lease-expired count,
-    heartbeat consecutive failures, disabled schedules, the slot-pool
+    sweep cadence, heartbeat consecutive failures, disabled schedules, the slot-pool
     occupancy source, the cancel-pending count and the wf-progress
     per-(workflow, state) counts) plus the two label-admission sets and
     the cron failure-level ledger, emitter-side process globals the
@@ -250,6 +250,7 @@ def reset_otel_gauge_caches() -> None:
     otel_mod._keyed_reclaim_pending = 0  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._sweep_success_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._sweep_success_monotonic_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: the monotonic twin ledger maintenance_health reads; cleared with the wall one so no stamp leaks between tests.
+    otel_mod._sweep_cadence_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: the per-arm cadence ledger maintenance_health reads; a leak would bend a later test's stall bound.
     otel_mod._sweep_batch_size_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._sweep_batch_size_configured_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._leader_lease_expires_in_seconds_cache = None  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
