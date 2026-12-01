@@ -165,6 +165,7 @@ from taskq.workflows.api._sql_runner import (
     NODE_BY_STEP_KEY_SQL_TEMPLATE,
     NODE_CLAIM_SQL_TEMPLATE,
     PARENT_RESULTS_BY_KEY_SQL_TEMPLATE,
+    RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE,
     ROOT_PRIORITY_STAMP_SQL_TEMPLATE,
     ROOT_START_SQL_TEMPLATE,
     SKIPPED_RESULT,
@@ -963,7 +964,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             node = self.compiled.nodes[key]
             if node.is_fork_spawned_join:
                 continue
-            for parent_key in node.parents:
+            for parent_key in dict.fromkeys(node.parents):
                 parent_node = self.compiled.nodes.get(parent_key)
                 parent_row = await conn.fetchval(
                     render_sql(NODE_BY_STEP_KEY_SQL_TEMPLATE, self.schema), parent_key, flow_id
@@ -980,9 +981,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         # the consumer can never dispatch before the join's
                         # terminal (the consumption defect's dispatch- ordering
                         # half — the arg resolution must never run before the
-                        # edge's terminal has a result).
+                        # edge's terminal has a result). The reservation is
+                        # RECORDED by parent key, not just counted: the sweep
+                        # re-derives the counter from the edge ledger, and the
+                        # unwritten edge is invisible there.
                         await conn.execute(
-                            render_sql(INCREMENT_DEPS_SQL_TEMPLATE, self.schema), child_row
+                            render_sql(RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE, self.schema),
+                            child_row,
+                            parent_key,
                         )
                     continue  # the map join's edge — the fork writes it
                 await conn.execute(render_sql(INCREMENT_DEPS_SQL_TEMPLATE, self.schema), child_row)

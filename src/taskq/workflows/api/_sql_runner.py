@@ -352,6 +352,34 @@ SET deps_pending = deps_pending + 1,
 WHERE id = $1
 """
 
+# The static consumer's fork-join reservation: the counter carries the dep the
+# fork will write (the edge row does not exist yet), and ``reserved_parents``
+# records WHICH parent the reservation belongs to. The sweep re-derives the
+# counter from the edge ledger, so without that record it cannot tell a
+# reserved dep from a drifted counter and fires the consumer before the fork.
+RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE = """
+UPDATE {schema}.jobs
+SET deps_pending = deps_pending + 1,
+    metadata = jsonb_set(
+        metadata || '{"blocking_reason": "join"}'::jsonb,
+        '{reserved_parents}',
+        CASE
+            WHEN jsonb_typeof(metadata->'reserved_parents') = 'array'
+            THEN metadata->'reserved_parents'
+            ELSE '[]'::jsonb
+        END || to_jsonb($2::text),
+        true
+    )
+WHERE id = $1
+  AND NOT (
+      CASE
+          WHEN jsonb_typeof(metadata->'reserved_parents') = 'array'
+          THEN metadata->'reserved_parents'
+          ELSE '[]'::jsonb
+      END @> jsonb_build_array($2::text)
+  )
+"""
+
 CLAIMABLE_NODES_SQL_TEMPLATE = _render_fence_tokens(
     """
 SELECT id, step_key, map_index, attempt, trace_id, payload, start_to_close, metadata,
