@@ -93,6 +93,7 @@ from pydantic import BaseModel, ValidationError
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import ConnLike, JobId
+from taskq.workflows._sql_status import ordinary_member_predicate
 from taskq.workflows.api._ctx_wait import (
     Expired,
     HoldMintFencedError,
@@ -1021,14 +1022,20 @@ FROM {schema}.jobs WHERE step_key = $1
   AND (metadata->>'flow_id')::uuid = $2
 """
 
-_CHILD_FAILURE_READ_SQL = """
-SELECT error_class, error_message FROM {schema}.jobs
-WHERE (metadata->>'flow_id')::uuid = $1
-  AND status = 'failed'
-  AND step_key <> '__flow__'
-ORDER BY finished_at DESC NULLS LAST
+_CHILD_FAILURE_READ_SQL = (
+    """
+SELECT j.error_class, j.error_message FROM {schema}.jobs j
+WHERE (j.metadata->>'flow_id')::uuid = $1
+  AND j.metadata ? 'flow_id'
+  AND j.status = 'failed'
+  AND j.step_key <> '__flow__'
+  AND """
+    + ordinary_member_predicate("j")
+    + """
+ORDER BY j.finished_at DESC NULLS LAST
 LIMIT 1
 """
+)
 
 #: The cancel cascade's collection (the receipts over the flow's rows —
 #: the reverse-edge walk's extension reads the parent's own receipt, the

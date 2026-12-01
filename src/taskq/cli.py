@@ -4527,11 +4527,16 @@ async def _flows_list(settings: TaskQSettings, limit: int) -> None:
         derive_flow_status,
         format_flow_list,
     )
-    from taskq.workflows._sql_status import absorbed_projection
+    from taskq.workflows._sql_status import absorbed_projection, ordinary_member_predicate
 
     # The projection's EXISTS carries the schema token; render it once here
     # (the surrounding statement's other braces are f-string fields).
     absorbed_sql = absorbed_projection("n").format(schema=settings.schema_name)
+    # The run's ORDINARY graph members only: a post-terminal obligation leaf
+    # (a terminal effect, a loop escalation) belongs to the run's aftermath, and
+    # letting it into the list derived its status over rows the run's own
+    # members never produced.
+    ordinary_sql = ordinary_member_predicate("n")
 
     conn = await _connect_pg(settings, _dsn_of(settings))
     try:
@@ -4556,6 +4561,7 @@ async def _flows_list(settings: TaskQSettings, limit: int) -> None:
               ON (n.metadata->>'flow_id')::uuid = r.id
              AND n.metadata ? 'flow_id'
              AND n.step_key <> '{FLOW_ROOT_STEP_KEY}'
+             AND {ordinary_sql}
             LEFT JOIN "{settings.schema_name}".wf_signals s
               ON s.workflow_id = r.id AND s.status = 'held' AND s.node_key = n.step_key
             ORDER BY r.created_at DESC, r.id, n.id

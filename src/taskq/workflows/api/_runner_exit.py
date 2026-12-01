@@ -14,10 +14,12 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol
+from uuid import UUID
 
 import asyncpg
 import structlog
 
+from taskq._json import loads as _json_loads
 from taskq.backend._cancel_notify import (
     CANCEL_NOTIFY_TRANSPORT_TIMEOUT_S,
     NOTIFY_STATEMENT,
@@ -281,7 +283,9 @@ async def _cancel_one_run(
     # POST-COMMIT, strictly: the knock only ever names a committed request,
     # and a transport failure or timeout degrades to the warning below —
     # the cancel call itself already succeeded.
-    await _notify_cancel_targets(schema=schema, pool=pool, targets=notify_targets)
+    await _notify_cancel_targets(
+        schema=schema, pool=pool, targets=_notify_targets_from(notify_targets)
+    )
     return int(held) + 1
 
 
@@ -319,6 +323,24 @@ async def _notify_cancel_targets(
             target_count=len(targets),
             exc_info=True,
         )
+
+
+def _notify_targets_from(raw: Any) -> list[dict[str, Any]]:
+    """Decode a statement's ``jsonb_agg`` of ``{id, locked_by_worker}`` into
+    the target rows :func:`_notify_cancel_targets` consumes — the shape a
+    sibling/peer settle returns for the workers it left running under a
+    cooperative cancel. Empty for a null or absent aggregate."""
+    decoded = _json_loads(raw) if isinstance(raw, str) else raw
+    if not decoded:
+        return []
+    return [
+        {
+            "id": UUID(str(target["id"])),
+            "locked_by_worker": UUID(str(target["locked_by_worker"])),
+        }
+        for target in decoded
+        if target.get("locked_by_worker") is not None
+    ]
 
 
 async def cancel_cascade(
@@ -455,20 +477,36 @@ async def retry_workflow_node(
         rows = await conn.fetch(render_sql(RETRY_NODE_CAS_SQL_TEMPLATE, schema), flow_id, node_key)
         if not rows:
             return 0
-        descendants = await conn.fetch(render_sql(_DESCENDANTS_SQL, schema), flow_id, [node_key])
-        keys = [r["step_key"] for r in descendants]
-        if keys:
-            await conn.execute(render_sql(RETRY_REOPEN_CLOSURE_SQL_TEMPLATE, schema), flow_id, keys)
-        # the run's exit-skipped rows (the typed early-exit's downstream mark —
-        # the engine's own SKIPPED_RESULT contract, ``{"skipped": true}``
-        # containment) return to pending with the envelope cleared — the
-        # resumed run re-runs the cut-short work (a skip is not an attempt; the
-        # envelope must never outlive the resume it would lie about). Same
-        # transaction as the grant: the run cannot re-open without its skipped
-        # branches re-arming.
-        skip_rows = await conn.fetch(render_sql(RETRY_SKIP_REARM_SQL_TEMPLATE, schema), flow_id)
-        skips_rearmed = len(skip_rows)
-        await conn.execute(render_sql(RETRY_FLOW_REOPEN_SQL_TEMPLATE, schema), flow_id)
+        # THE ORDINARY-MEMBER GATE: re-opening the run's closure, re-arming its
+        # exit-skipped branches and reopening the terminal root are the
+        # ORDINARY graph's resume. A post-terminal obligation leaf (a durable
+        # terminal effect, a loop escalation) belongs to a run that has
+        # already finished: re-arming it must not flip the root back to
+        # 'running', clear its finished stamp, bump its run_epoch or re-run the
+        # branches an exit skipped — it is that leaf's own work. The statement
+        # reports the verdict per re-armed row.
+        ordinary_rearmed = any(bool(row["is_ordinary"]) for row in rows)
+        if ordinary_rearmed:
+            descendants = await conn.fetch(
+                render_sql(_DESCENDANTS_SQL, schema), flow_id, [node_key]
+            )
+            keys = [r["step_key"] for r in descendants]
+            if keys:
+                await conn.execute(
+                    render_sql(RETRY_REOPEN_CLOSURE_SQL_TEMPLATE, schema), flow_id, keys
+                )
+            # the run's exit-skipped rows (the typed early-exit's downstream mark —
+            # the engine's own SKIPPED_RESULT contract, ``{"skipped": true}``
+            # containment) return to pending with the envelope cleared — the
+            # resumed run re-runs the cut-short work (a skip is not an attempt; the
+            # envelope must never outlive the resume it would lie about). Same
+            # transaction as the grant: the run cannot re-open without its skipped
+            # branches re-arming.
+            skip_rows = await conn.fetch(render_sql(RETRY_SKIP_REARM_SQL_TEMPLATE, schema), flow_id)
+            skips_rearmed = len(skip_rows)
+            await conn.execute(render_sql(RETRY_FLOW_REOPEN_SQL_TEMPLATE, schema), flow_id)
+        else:
+            skips_rearmed = 0
         # the audit row (the caller owns the tx — the same-tx guarantee);
         # the rows count rides the detail (the map-key retry's census).
         await record_admin_action(

@@ -22,7 +22,7 @@ from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
 from taskq.workflows._sql_claim import current_claim_join, fence_current_claim_sql
 from taskq.workflows._sql_finalize import validated_reservation_width
-from taskq.workflows._sql_status import absorbed_exists
+from taskq.workflows._sql_status import absorbed_exists, ordinary_member_predicate
 from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
 
 __all__ = ["cancel_run_nodes", "wf_conn_fetchval"]
@@ -664,6 +664,9 @@ SELECT j.step_key, j.error_class, j.error_message FROM {schema}.jobs j
 WHERE (j.metadata->>'flow_id')::uuid = $1
   AND j.status = 'failed'
   AND j.step_key <> '__flow__'
+  AND """
+    + ordinary_member_predicate("j")
+    + """
   AND NOT """
     + absorbed_exists("j")
     + """
@@ -698,30 +701,46 @@ WHERE (metadata->>'flow_id')::uuid = $1
 #: seat: the admin route, the CLI's ``flows retry``, and the compiled face all
 #: ride this statement, and the root key's re-run is the run-rerun's own
 #: concern (a fresh run, or the run-rerun's census — never the per-node CAS).
-RETRY_NODE_CAS_SQL_TEMPLATE = """
-UPDATE {schema}.jobs
+RETRY_NODE_CAS_SQL_TEMPLATE = (
+    """
+UPDATE {schema}.jobs j
 SET status = 'pending',
     error_class = NULL,
     error_message = NULL,
     scheduled_at = now(),
     locked_by_worker = NULL,
     lock_expires_at = NULL,
+    -- THE RE-ARM STARTS A FRESH EPISODE: the cooperative-cancel marks and the
+    -- peer-failure cause belong to the episode that ended; carrying them into
+    -- the re-armed attempt would make the row look cancelled forever
+    -- (``_run_tx1`` converts the new attempt's outcome, and the cancelled-claim
+    -- recovery adopts it).
+    cancel_phase = 0,
+    cancel_requested_at = NULL,
     -- THE MANUAL RE-ARM'S DEFENSIVE STRIP (§2.4, N4): a manually
     -- re-armed terminal row carries no old episode's keys into its new
     -- one — the reservation key (a future promotion re-grants it; a
     -- stale key would charge the derived capacity and force the
     -- re-armed row's own honest next page through the deterministic
-    -- grant-violation route), the park marker family, and any
-    -- terminal-fence stamp.
+    -- grant-violation route), the park marker family, the
+    -- cooperative-cancel stamp, and any terminal-fence stamp.
     metadata = metadata - 'wf_emit_reservation'
         - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
         - 'wf_not_draining'
-WHERE step_key = $2
-  AND (metadata->>'flow_id')::uuid = $1
-  AND status = 'failed'
-  AND step_key <> '__flow__'
-RETURNING id
+        - 'cancel_phase' - 'peer_cancel'
+WHERE j.step_key = $2
+  AND (j.metadata->>'flow_id')::uuid = $1
+  AND j.status = 'failed'
+  AND j.step_key <> '__flow__'
+-- THE ORDINARY-MEMBER VERDICT rides the re-armed rows: reopening the run's
+-- closure, its exit-skipped branches and its root is the ORDINARY graph's
+-- resume. A post-terminal obligation leaf (a terminal effect, a loop
+-- escalation) is re-armed alone — its own work, not the run's.
+RETURNING j.id, ("""
+    + ordinary_member_predicate("j")
+    + """) AS is_ordinary
 """
+)
 
 #: the cascade's blocked rows return to join-wait — the sweep's re-derive
 #: re-derives them from the edge ledger (a stamp is the cache, never the
@@ -765,11 +784,17 @@ SET status = 'pending',
     scheduled_at = now(),
     locked_by_worker = NULL,
     lock_expires_at = NULL,
+    -- THE RE-ARM STARTS A FRESH EPISODE (the same reset the node-retry CAS
+    -- applies): no cooperative-cancel mark or peer-failure cause survives
+    -- into the re-armed attempt.
+    cancel_phase = 0,
+    cancel_requested_at = NULL,
     -- THE MANUAL RE-ARM'S DEFENSIVE STRIP (§2.4, N4): the same keys the
     -- node-retry re-arm strips — a re-armed row is an ordinary live row.
     metadata = metadata - 'wf_emit_reservation'
         - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
         - 'wf_not_draining'
+        - 'cancel_phase' - 'peer_cancel'
 WHERE (metadata->>'flow_id')::uuid = $1
   AND status = 'succeeded'
   AND result @> '{"skipped": true}'::jsonb

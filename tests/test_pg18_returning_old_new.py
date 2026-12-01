@@ -1229,17 +1229,25 @@ async def test_cancel_fences_a_claim_whose_ledger_commits_after_its_snapshot(
     )
 
 
-async def test_fail_closed_cascade_fences_the_post_epq_peer_claim(
+@pytest.mark.parametrize("peer_after", ["running", "scheduled"])
+async def test_fail_closed_cascade_settles_the_post_epq_peer_claim(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,
+    peer_after: str,
 ) -> None:
-    """The peer cancel's ledger fence lands on the claim the peer row carries
-    when the write locks it, not on the snapshot's older epoch.
+    """The peer cancel decides on the row version the write locks, not on the
+    snapshot's older epoch.
 
-    The peer is claimed (epoch 2, running), then an independent heartbeat
-    renewal holds its row while the worker's ledger claim commits and the
-    cascade waits. The cascade must report the ``running`` it replaced and
-    fence the epoch-2 claim, leaving epoch 1's history alone.
+    The peer's claim moves to epoch 2 while an independent heartbeat renewal
+    holds its row, so the cascade waits; the worker's epoch-2 ledger claim
+    commits, then the cascade proceeds. Two directions ride the same estate:
+
+    * ``running`` — the peer became a running body while the cascade waited.
+      It takes the cooperative phase-1 mark only: the row keeps ``running``
+      and its epoch-2 claim, and no terminal event is written (its own writer
+      records that).
+    * ``scheduled`` — the peer stayed resting. It is cancelled outright and
+      the fence lands on the EPOCH-2 claim, leaving epoch 1's history alone.
     """
     from taskq.workflows.engine import _resolve_failed_parent, render_workflow_sql
 
@@ -1310,15 +1318,24 @@ async def test_fail_closed_cascade_fences_the_post_epq_peer_claim(
     peer_writer = await asyncpg.connect(module_pg_schema.pg_dsn)
     deferrer = await asyncpg.connect(module_pg_schema.pg_dsn)
     ledger_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
-    cascade_task: asyncio.Task[None] | None = None
+    cascade_task: asyncio.Task[list[dict[str, Any]]] | None = None
     try:
         peer_tx = peer_writer.transaction()
         await peer_tx.start()
-        await peer_writer.execute(
-            f'UPDATE "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-validated identifier; every value is $-bound.
-            "SET status = 'running', attempt = 2, claim_epoch = 2 WHERE id = $1",
-            peer,
-        )
+        if peer_after == "running":
+            await peer_writer.execute(
+                f'UPDATE "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-validated identifier; every value is $-bound.
+                "SET status = 'running', attempt = 2, claim_epoch = 2 WHERE id = $1",
+                peer,
+            )
+        else:
+            # The resting direction: the claim generation moves, the row stays
+            # scheduled (a parked peer claimed at its awaited row).
+            await peer_writer.execute(
+                f'UPDATE "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-validated identifier; every value is $-bound.
+                "SET attempt = 2, claim_epoch = 2 WHERE id = $1",
+                peer,
+            )
         peer_xid = await _xid_text(peer_writer)
 
         # Queue an independent heartbeat renewal before the cascade. Once
@@ -1367,18 +1384,29 @@ async def test_fail_closed_cascade_fences_the_post_epq_peer_claim(
 
         await peer_tx.commit()
         await asyncio.wait_for(deferral_update, timeout=30)
-        from taskq.workflows.ledger import claim_step_ledger
+        if peer_after == "running":
+            from taskq.workflows.ledger import claim_step_ledger
 
-        await claim_step_ledger(
-            ledger_conn,
-            wsql,
-            flow_id=JobId(flow_id),
-            job_id=JobId(peer),
-            step_key="peer",
-            map_index=None,
-            attempt=2,
-            claim_epoch=2,
-        )
+            await claim_step_ledger(
+                ledger_conn,
+                wsql,
+                flow_id=JobId(flow_id),
+                job_id=JobId(peer),
+                step_key="peer",
+                map_index=None,
+                attempt=2,
+                claim_epoch=2,
+            )
+        else:
+            # A resting peer's claim is the awaited row the park/defer wrote.
+            await ledger_conn.execute(
+                f'INSERT INTO "{schema}".wf_step_ledger '  # noqa: S608  # Why: schema is a fixture-validated identifier; every value is $-bound.
+                "(id, flow_id, job_id, step_key, attempt, claim_epoch, status) "
+                "VALUES ($1, $2, $3, 'peer', 2, 2, 'awaited')",
+                new_uuid(),
+                flow_id,
+                peer,
+            )
         await deferral_tx.commit()
     finally:
         await peer_writer.close()
@@ -1389,25 +1417,54 @@ async def test_fail_closed_cascade_fences_the_post_epq_peer_claim(
     await asyncio.wait_for(cascade_task, timeout=30)
     await cascade_conn.close()
 
-    detail = await clean_pg_conn.fetchval(
-        f'SELECT detail FROM "{schema}".job_events '  # noqa: S608  # Why: schema is a fixture-validated identifier.
-        "WHERE job_id = $1 AND kind = 'state_change'",
+    peer_row = await clean_pg_conn.fetchrow(
+        f'SELECT status::text AS status, cancel_phase, metadata FROM "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-validated identifier.
+        "WHERE id = $1",
         peer,
     )
-    assert detail is not None, "the peer cancel must record its state_change event"
-    captured = parse_detail(detail)
-    assert captured["from_state"] == "running", captured
-    assert captured["to_state"] == "cancelled", captured
+    assert peer_row is not None
     ledger = _ledger_status(
         await clean_pg_conn.fetch(
             f'SELECT claim_epoch, status FROM "{schema}".wf_step_ledger WHERE job_id = $1',  # noqa: S608  # Why: schema is a fixture-validated identifier.
             peer,
         )
     )
-    assert ledger == {1: "running", 2: "fenced"}, (
-        f"the cascade fenced {ledger!r} - the claim that committed while it waited "
-        "is a NEW epoch, and the old epoch's history is not the current claim"
-    )
+    if peer_after == "running":
+        assert peer_row["status"] == "running", dict(peer_row)
+        assert int(peer_row["cancel_phase"]) == 1, dict(peer_row)
+        peer_meta = (
+            _json.loads(peer_row["metadata"])
+            if isinstance(peer_row["metadata"], str)
+            else dict(peer_row["metadata"])
+        )
+        record = peer_meta.get("peer_cancel") or {}
+        assert record.get("by") == "peer_failure", peer_meta
+        assert record.get("cascade_from") == str(failed_parent), peer_meta
+        events = await clean_pg_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".job_events '  # noqa: S608  # Why: schema is a fixture-validated identifier.
+            "WHERE job_id = $1 AND kind = 'state_change'",
+            peer,
+        )
+        assert int(events) == 0, "a cooperatively marked running peer writes no terminal event"
+        assert ledger == {1: "running", 2: "running"}, (
+            f"the running peer kept {ledger!r}: the claim that committed while the "
+            "cascade waited is its own, and the cascade never fences it"
+        )
+    else:
+        assert peer_row["status"] == "cancelled", dict(peer_row)
+        detail = await clean_pg_conn.fetchval(
+            f'SELECT detail FROM "{schema}".job_events '  # noqa: S608  # Why: schema is a fixture-validated identifier.
+            "WHERE job_id = $1 AND kind = 'state_change'",
+            peer,
+        )
+        assert detail is not None, "the peer cancel must record its state_change event"
+        captured = parse_detail(detail)
+        assert captured["from_state"] == "scheduled", captured
+        assert captured["to_state"] == "cancelled", captured
+        assert ledger == {1: "running", 2: "fenced"}, (
+            f"the cascade fenced {ledger!r} - the claim that committed while it waited "
+            "is a NEW epoch, and the old epoch's history is not the current claim"
+        )
 
 
 async def test_mark_retry_after_consume_records_the_post_epq_due_time(

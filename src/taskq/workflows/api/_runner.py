@@ -176,7 +176,7 @@ from taskq.workflows.chain import (
     _EngineRouterNotTotal,  # pyright: ignore[reportPrivateUsage]  # Why: the engine's own route refusal subclass is the class its own finalize boundaries must catch; the underscore keeps it out of the caller-catchable surface.
 )
 from taskq.workflows.definitions import FanInBoundExceededError, validate_fork
-from taskq.workflows.engine import fan_in_skip, finalize_node
+from taskq.workflows.engine import finalize_node
 from taskq.workflows.ledger import (
     LedgerClaim,
     RunClaim,
@@ -2891,7 +2891,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 flow_id,
                 JobId(row["id"]),
                 KIND_NODE_TERMINAL,
-                {"outcome": final.outcome, "step_key": row["step_key"]},
+                {
+                    "outcome": final.outcome,
+                    "step_key": row["step_key"],
+                    "error_class": final.error_class,
+                },
             )
         return final
 
@@ -3505,15 +3509,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         read model carries no ``attempt`` key at all (the claim's CAS returned
         it), and the dev door's row is the pre-claim read — so a re-derivation
         was both a ``KeyError`` on one door and an off-by-one on the other."""
-        async with self.pool.acquire() as conn:
-            await fan_in_skip(
-                conn,
-                self.wsql,
-                flow_id=flow_id,
-                parent_id=JobId(row["id"]),
-                step_key=row["step_key"],
-                map_index=row["map_index"],
-            )
         skipped_final = await finalize_node(
             self.pool,
             self.wsql,
@@ -3529,6 +3524,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
             emit_capacity=self._emit_capacity,
+            skip_fan_in=True,
         )
         await self._drain_created_intent(flow_id, skipped_final.intent_created)
         if skipped_final.applied:
@@ -3538,6 +3534,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             }
             if skipped_final.outcome == "succeeded":
                 payload["skipped"] = True
+            else:
+                payload["error_class"] = skipped_final.error_class
             await self._project_auto(
                 flow_id,
                 JobId(row["id"]),

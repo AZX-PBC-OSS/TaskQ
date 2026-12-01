@@ -24,7 +24,7 @@ import structlog
 from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str
 from taskq.backend._protocol import JobId
-from taskq.constants import ERROR_CLASS_MAX_ATTEMPTS_EXCEEDED
+from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE, ERROR_CLASS_MAX_ATTEMPTS_EXCEEDED
 from taskq.context import CancelOrigin
 from taskq.exceptions import RetryAfter, Snooze
 from taskq.obs import get_logger
@@ -1116,6 +1116,10 @@ class LoopOps(_LoopHost):
             ESCALATION_STEP_KEY,
             escalation_bindings,
         )
+        from taskq.workflows.api._runner_exit import (
+            _notify_cancel_targets,  # pyright: ignore[reportPrivateUsage]  # Why: one transport owner and one decoder for every cancel seat — they stay in the module their transport pins cover.
+            _notify_targets_from,  # pyright: ignore[reportPrivateUsage]  # Why: same seat, same owner.
+        )
         from taskq.workflows.api._sql_loop import (
             ITERATION_STATE_CAP_EXHAUSTED,
             LOOP_ERROR_BODY,
@@ -1144,6 +1148,13 @@ class LoopOps(_LoopHost):
             if loop_spec is not None:
                 policy = loop_spec.on_exhausted
         async with self.pool.acquire() as conn, conn.transaction():
+            # THE ROOT-FIRST SNAPSHOT: take the run root's arbitration lock
+            # before the exhaust statement, so any child a concurrent fork
+            # committed while this transaction waited is visible to the
+            # statement's own snapshot (and the ordering stays root -> node,
+            # the order every other seat uses).
+            await conn.fetchval(self.wsql.emit_root_lock, flow_id)
+            notify_targets: list[dict[str, Any]] = []
             result = await conn.fetchrow(
                 render_loop_sql(LOOP_EXHAUST_SQL, self.schema),
                 row["id"],
@@ -1175,6 +1186,17 @@ class LoopOps(_LoopHost):
             else:
                 cancelled_run = False
                 intent_created = False
+                # The settled siblings' claims: the statement fenced the ones
+                # its snapshot could see, this pass covers a claim that
+                # committed while it waited on a sibling's row lock.
+                cancelled_siblings = list(result["cancelled_sibling_ids"] or ())
+                if cancelled_siblings:
+                    await conn.execute(
+                        self.wsql.fence_cancelled_claims,
+                        cancelled_siblings,
+                        CANCEL_ORIGIN_PEER_FAILURE,
+                    )
+                notify_targets = _notify_targets_from(result["notify_targets"])
                 if self._emit_capacity:
                     from taskq.workflows._emit import emit_capacity_event
 
@@ -1223,6 +1245,11 @@ class LoopOps(_LoopHost):
         # above returns without draining: another writer won the exhaust CAS
         # and its own route owns that crossing's single post-COMMIT pass.
         await self._drain_created_intent(flow_id, intent_created)
+        if not cancelled_run and notify_targets:
+            # STRICTLY POST-COMMIT: the siblings this exhaustion marked
+            # cooperatively are still running; the knock tells their workers the
+            # mark landed (the heartbeat cancel poll is the durable backstop).
+            await _notify_cancel_targets(schema=self.schema, pool=self.pool, targets=notify_targets)
         if cancelled_run:
             # The cancelled run's terminal, through the engine's own door: the
             # step ledger, the attempt record, the state_change event, the

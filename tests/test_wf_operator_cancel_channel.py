@@ -1493,11 +1493,16 @@ async def test_a_cancel_committing_inside_the_loop_exhaust_read_still_owns_the_v
         )
         deadline = asyncio.get_running_loop().time() + 10.0
         while True:
+            # The exhaust parks on a lock it cannot pass: its own root
+            # arbitration lock (taken at transaction entry, so a fork
+            # committed while it waits is visible) or the raced terminal
+            # statement itself.
             parked = await wf_conn.fetchval(
                 "SELECT count(*) FROM pg_stat_activity "
                 "WHERE datname = current_database() AND pid <> pg_backend_pid() "
                 "AND state = 'active' AND wait_event_type = 'Lock' "
-                "AND query LIKE '%WITH root_state AS MATERIALIZED%'"
+                "AND (query LIKE '%WITH root_state AS MATERIALIZED%' "
+                "OR query LIKE '%id = $1::uuid AND step_key = ''__flow__''%')"
             )
             if parked:
                 break

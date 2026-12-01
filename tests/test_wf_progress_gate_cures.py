@@ -32,6 +32,7 @@ The contracts, each pinned per class:
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from typing import Any
 
 import asyncpg
@@ -40,6 +41,11 @@ from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
+from taskq.backend.clock import SystemClock
+from taskq.backend.postgres import PostgresBackend
+from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE
+from taskq.settings import WorkerSettings
+from taskq.worker.deps import WorkerDeps
 from taskq.workflows import FlowRunner, Promise, StepContext, WorkflowApp, build, step
 from taskq.workflows._progress import (
     PROGRESS_RING_BOUND,
@@ -49,7 +55,7 @@ from taskq.workflows._progress import (
 )
 from taskq.workflows._types import EmitChild
 from taskq.workflows.api._attempt import AttemptClaim
-from tests._wf_fixtures import RedLog, seed_flow
+from tests._wf_fixtures import RedLog, seed_flow, seed_join
 
 pytestmark = pytest.mark.integration
 
@@ -480,20 +486,33 @@ async def test_routing_transient_body_failure_still_ladders(
     assert failed_rows == 1, "the attempt's own ledger row is the only failure record"
 
 
+@pytest.mark.parametrize("peer_cancelled", [False, True], ids=["operator", "peer_failure"])
 async def test_cancel_fenced_ladder_projects_the_committed_terminal(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: Any,
     wf_sql: Any,
+    peer_cancelled: bool,
 ) -> None:
-    """The ordinary cancel face publishes the same best-effort projection."""
+    """The ladder's cancel-fenced arm projects the class its terminal
+    actually committed for both operator and peer-failure cancellation."""
     from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
 
     flow_id = await seed_flow(wf_conn, wf_schema)
     runner, row, claim = await _routed_node(wf_conn, wf_schema, wf_pool, wf_sql, flow_id)
+    cancel_metadata = (
+        {
+            "cancel_phase": "cooperative",
+            "peer_cancel": {"by": "peer_failure", "cascade_from": str(new_uuid())},
+        }
+        if peer_cancelled
+        else {}
+    )
     changed = await wf_conn.execute(
-        f'UPDATE "{wf_schema}".jobs SET cancel_phase = 1 WHERE id = $1',
+        f'UPDATE "{wf_schema}".jobs '
+        "SET cancel_phase = 1, metadata = metadata || $2::jsonb WHERE id = $1",
         claim.job_id,
+        json.dumps(cancel_metadata),
     )
     assert changed == "UPDATE 1"
     await runner._ladder_or_fail(
@@ -507,10 +526,11 @@ async def test_cancel_fenced_ladder_projects_the_committed_terminal(
         ledger_claimed_at=claim.ledger_claimed_at,
     )  # pyright: ignore[reportPrivateUsage]
 
+    expected_class = CANCEL_ORIGIN_PEER_FAILURE if peer_cancelled else WORKFLOW_CANCELLED_CLASS
     status, error_class, _attempt, failed_rows = await _terminal_shape(
         wf_conn, wf_schema, flow_id, row["step_key"]
     )
-    assert (status, error_class, failed_rows) == ("cancelled", WORKFLOW_CANCELLED_CLASS, 0)
+    assert (status, error_class, failed_rows) == ("cancelled", expected_class, 0)
     projected = await wf_conn.fetchrow(
         f'SELECT payload FROM "{wf_schema}".wf_node_stream '
         "WHERE node_id = $1 AND kind = 'wf.node.terminal'",
@@ -521,7 +541,194 @@ async def test_cancel_fenced_ladder_projects_the_committed_terminal(
     payload = json.loads(payload) if isinstance(payload, str) else payload
     assert payload["outcome"] == "cancelled"
     assert payload["step_key"] == claim.step_key
-    assert payload["error_class"] == WORKFLOW_CANCELLED_CLASS
+    assert payload["error_class"] == expected_class
+
+
+async def test_cancel_fenced_ladder_captures_class_before_an_operator_retry(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: Any,
+    wf_sql: Any,
+    module_pg_schema: Any,
+    module_pg_pool: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cancel-fenced projection must capture its class in the terminal
+    transaction. A generic operator retry may legally re-arm the cancelled row
+    before projection; a post-commit re-read would then observe the fresh
+    episode's NULL class and publish the wrong origin.
+    """
+    import taskq.workflows.api._runner_ladder as ladder_mod
+
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    runner, row, claim = await _routed_node(wf_conn, wf_schema, wf_pool, wf_sql, flow_id)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET cancel_phase = 1, metadata = metadata || $2::jsonb WHERE id = $1",
+        claim.job_id,
+        json.dumps(
+            {
+                "cancel_phase": "cooperative",
+                "peer_cancel": {"by": "peer_failure", "cascade_from": str(new_uuid())},
+            }
+        ),
+    )
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": module_pg_schema.pg_dsn,
+            "TASKQ_SCHEMA_NAME": wf_schema,
+        },
+        validate=False,
+    )
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=module_pg_pool,
+        heartbeat_pool=module_pg_pool,
+        worker_pool=module_pg_pool,
+        notify_conn=None,
+        leader_conn=None,
+    )
+    backend = PostgresBackend(
+        deps=deps,  # type: ignore[arg-type]  # Why: WorkerDeps is the BackendDeps the runtime uses.
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(seconds=30),
+        cleanup_grace_period=timedelta(seconds=30),
+    )
+    retried = False
+
+    async def retry_once() -> None:
+        nonlocal retried
+        if not retried:
+            retried = True
+            assert await backend.retry_job(claim.job_id) is True
+
+    # Both implementations experience the same legal retry before projection:
+    # the old post-commit read is the first seam; the fixed captured-class path
+    # reaches the projection seam instead.
+    real_read = ladder_mod.wf_conn_fetchval
+
+    async def retry_then_read(*args: Any, **kwargs: Any) -> Any:
+        if "SELECT error_class FROM" in str(args[2]):
+            await retry_once()
+        return await real_read(*args, **kwargs)
+
+    real_project = runner._project_auto  # pyright: ignore[reportPrivateUsage]  # Why: the race is placed immediately before the observable projection.
+
+    async def retry_then_project(*args: Any, **kwargs: Any) -> Any:
+        await retry_once()
+        return await real_project(*args, **kwargs)
+
+    monkeypatch.setattr(ladder_mod, "wf_conn_fetchval", retry_then_read)
+    monkeypatch.setattr(runner, "_project_auto", retry_then_project)
+    outcome = await runner._ladder_or_fail(
+        flow_id,
+        row,
+        claim.attempt,
+        _FakeNode(),
+        RuntimeError("body failed after the peer cancel landed"),
+        claim_epoch=claim.claim_epoch,
+        ledger_id=claim.ledger_id,
+        ledger_claimed_at=claim.ledger_claimed_at,
+    )  # pyright: ignore[reportPrivateUsage]
+
+    assert outcome == "cancelled"
+    assert retried, "the proving interleaving never ran the operator retry"
+    projected = await wf_conn.fetchval(
+        f'SELECT payload FROM "{wf_schema}".wf_node_stream '
+        "WHERE node_id = $1 AND kind = 'wf.node.terminal'",
+        claim.job_id,
+    )
+    assert projected is not None
+    payload = json.loads(projected) if isinstance(projected, str) else projected
+    assert payload["outcome"] == "cancelled"
+    assert payload["error_class"] == CANCEL_ORIGIN_PEER_FAILURE
+
+
+@pytest.mark.parametrize("success_route", ["result", "skip"], ids=["result", "skip"])
+async def test_peer_cancelled_success_routes_project_the_committed_origin(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: Any,
+    wf_sql: Any,
+    success_route: str,
+) -> None:
+    """A peer-cancelled body that returns success (or a skip) commits a
+    cancelled terminal; every success-door projection carries the same peer
+    origin as the job and ledger instead of dropping the class."""
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    runner, row, claim = await _routed_node(wf_conn, wf_schema, wf_pool, wf_sql, flow_id)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET cancel_phase = 1, metadata = metadata || $2::jsonb WHERE id = $1",
+        claim.job_id,
+        json.dumps(
+            {
+                "cancel_phase": "cooperative",
+                "peer_cancel": {"by": "peer_failure", "cascade_from": str(new_uuid())},
+            }
+        ),
+    )
+
+    collect_join = None
+    if success_route == "skip":
+        collect_join = await seed_join(wf_conn, wf_schema, flow_id, step_key="collect", deps=1)
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".wf_edge '
+            "(child_id, parent_id, flow_id, failure_policy) "
+            "VALUES ($1, $2, $3, 'collect')",
+            collect_join,
+            claim.job_id,
+            flow_id,
+        )
+
+    if success_route == "result":
+        final = await runner._finalize_success(  # pyright: ignore[reportPrivateUsage]  # Why: the ordinary body's success projection is the boundary under test.
+            flow_id,
+            row,
+            claim.attempt,
+            None,
+            {"late": True},
+            run_priority=None,
+            claim_epoch=claim.claim_epoch,
+            ledger_id=claim.ledger_id,
+            ledger_claimed_at=claim.ledger_claimed_at,
+        )
+    else:
+        final = await runner._finalize_skipped(  # pyright: ignore[reportPrivateUsage]  # Why: the early-exit skip's converted terminal projection is the boundary under test.
+            flow_id,
+            row,
+            None,
+            attempt=claim.attempt,
+            claim_epoch=claim.claim_epoch,
+            ledger_id=claim.ledger_id,
+            ledger_claimed_at=claim.ledger_claimed_at,
+        )
+
+    assert final.applied is True and final.outcome == "cancelled"
+    _status, error_class, _attempt, _failed_rows = await _terminal_shape(
+        wf_conn, wf_schema, flow_id, row["step_key"]
+    )
+    assert error_class == CANCEL_ORIGIN_PEER_FAILURE
+    projected = await wf_conn.fetchrow(
+        f'SELECT payload FROM "{wf_schema}".wf_node_stream '
+        "WHERE node_id = $1 AND kind = 'wf.node.terminal'",
+        claim.job_id,
+    )
+    assert projected is not None
+    payload = projected["payload"]
+    payload = json.loads(payload) if isinstance(payload, str) else payload
+    assert payload["outcome"] == "cancelled"
+    assert payload["error_class"] == CANCEL_ORIGIN_PEER_FAILURE
+    if collect_join is not None:
+        join_metadata = await wf_conn.fetchval(
+            f'SELECT metadata FROM "{wf_schema}".jobs WHERE id = $1', collect_join
+        )
+        join_metadata = (
+            json.loads(join_metadata) if isinstance(join_metadata, str) else join_metadata
+        )
+        assert not join_metadata.get("failures"), (
+            "a cancelled skip published a Skipped fan-in item before its outcome was arbitrated"
+        )
 
 
 # ── the typed deaths: the poison record kills itself, never its mates ───

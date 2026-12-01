@@ -15,6 +15,7 @@ from typing import Final
 
 from taskq.backend._sql_fragments import double_braces, emit_park_predicate
 from taskq.workflows._sql_claim import current_claim_join
+from taskq.workflows._sql_status import CLAIMABLE_MARKERS_SQL, ordinary_member_predicate
 
 #: the collect's ``failures`` jsonb truncates here — over the cap the join row
 #: compacts to the bounded summary (the ``__truncated__`` marker + the ledger
@@ -771,6 +772,18 @@ WHERE id = $1::uuid AND step_key = '__flow__'
 FOR UPDATE
 """
 
+#: The multi-root form of the same arbitration lock (the loop budget sweep's
+#: entry lock): one statement takes every candidate run's root in ascending id
+#: order — the canonical order every other root-locking transaction uses — so
+#: a batch of candidates can neither invert the lock order nor pay one round
+#: trip per row inside its transaction.
+EMIT_ROOT_LOCKS_SQL = """\
+SELECT id FROM {schema}.jobs
+WHERE id = ANY($1::uuid[]) AND step_key = '__flow__'
+ORDER BY id
+FOR UPDATE
+"""
+
 # A dedicated ordinary-capacity park, intentionally separate from
 # NODE_DEFER_SQL's delay/GREATEST/snooze/provider-retry machinery. The job and
 # current ledger update commit or roll back together. The caller validates the
@@ -978,29 +991,28 @@ SELECT id, status FROM {schema}.jobs WHERE id = $1
 #     rederive arm locks blocking_reason='join' rows only, so a stamped
 #     row is never re-reconciled, never fired — it rests visible-blocked,
 #     never a hanging join);
-#   * the running peers (the blocked joins' other parents, still
-#     non-terminal, not join-wait themselves — a nested join's own counter
-#     is its ledger's truth and resolves through the sweep's recount once
-#     its parents terminal) are peer-cancelled with the record:
-#     error_class = the cancel-origin marker (the `by` leg, the same
-#     outcome reads the same way whichever path produced it) + the
-#     structured record in metadata.peer_cancel
-#     ({by: 'peer_failure', cascade_from: <the failed node>});
-#   * THE COMPLETE PEER TERMINAL TRANSITION (R4/A9.4): one root-ordered
-#     atomic transition per actual peer winner — the job terminal, the
-#     reservation removal, the winner's EXACT current-claim ledger fence
-#     (the ONE shared association core, status domain running/awaited/
-#     crashed, then the captured ledger id + pre-update instant), and
-#     exactly one ordinary job_events state_change with the winner's
-#     captured pre-update from_state, the peer-failure cause, and the
-#     additive non-narrowing claim_attempt / released-width details. The
-#     later worker finalization is never needed to complete this
-#     audit/fence; a never-claimed pending peer still terminalises,
-#     removes its reservation, and writes its event (the winner set owns
-#     the event cardinality, never the ledger match); no ledger row is
-#     fabricated; stale/already-terminal non-winners, older epochs,
-#     sibling ctx.substep rows, map siblings, and terminal history are
-#     untouched.
+#   * the peers (the blocked joins' other parents, still non-terminal,
+#     not join-wait themselves — a nested join's own counter is its
+#     ledger's truth and resolves through the sweep's recount once its
+#     parents terminal) carry the structured metadata.peer_cancel record
+#     ({by: 'peer_failure', cascade_from: <the failed node>}). Resting
+#     peers terminalize here with the cancel-origin error class; running
+#     peers keep their status, claim, and reservation under cooperative
+#     phase 1, and their own terminal writer records that class on unwind;
+#   * THE COMPLETE RESTING-PEER TERMINAL TRANSITION: one
+#     root-ordered atomic transition per resting peer winner — the job
+#     terminal, the reservation removal, the winner's EXACT current-claim
+#     ledger fence (the ONE shared association core, status domain
+#     running/awaited/crashed, then the captured ledger id + pre-update
+#     instant), and exactly one ordinary job_events state_change with the
+#     winner's captured pre-update from_state, the peer-failure cause, and
+#     the additive non-narrowing claim_attempt / released-width details. A
+#     never-claimed pending peer still terminalises, removes its
+#     reservation, and writes its event (the winner set owns the event
+#     cardinality, never the ledger match); no ledger row is fabricated;
+#     stale/already-terminal non-winners, older epochs, sibling ctx.substep
+#     rows, map siblings, and terminal history are untouched. Running peers
+#     are deliberately outside this terminal/event/fence set.
 #   * the workflow → failed: the SEPARATE gated statement
 #     (`WF_FLOW_FAILED_GATED_SQL`, N1's fresh-snapshot gate) — this
 #     statement's blocked stamp and peer cancellation are NOT conditional
@@ -1033,6 +1045,21 @@ blocked AS (
     RETURNING j.id
 ),
 peer_targets AS (
+    -- THE TWO-BRANCH PEER TRANSITION (the same law the operator cancel's
+    -- templates obey): a RESTING peer (pending/scheduled) is cancelled
+    -- outright — nothing is executing it, so the terminal is the complete
+    -- transition (reservation released, current claim fenced below, one
+    -- truthful event). A RUNNING peer still has a worker coroutine
+    -- executing its body: flipping it to 'cancelled' here would fence the
+    -- claim and fail the root under a body that is still doing work, so
+    -- this statement only takes phase 1 (the cooperative mark) on it —
+    -- status and claim untouched, `cancel_phase` raised, the request
+    -- stamped, and the `peer_cancel` cause merged — and the peer's own
+    -- terminal writer records the running-to-terminal event once the body
+    -- unwinds. The `locked_by_worker` of a marked running peer is returned
+    -- as the post-commit wake-up target (the heartbeat cancel poll is the
+    -- durable backstop).
+    --
     -- THE PRE-UPDATE CAPTURE (the same law the cancel templates obey): the
     -- UPDATE's own row lock is the race control, and its RETURNING reads the
     -- version that lock handed it — OLD for the winner's actual pre-update
@@ -1044,14 +1071,34 @@ peer_targets AS (
     -- join-wait themselves. A `FOR UPDATE` pre-read would pay a second lock
     -- acquisition and a second round of EPQ for the same rows.
     UPDATE {schema}.jobs p
-    SET status = 'cancelled',
-        finished_at = clock_timestamp(),
-        error_class = $3::text,
-        -- THE TERMINAL REMOVES THE RESERVATION KEY (§2.4): the peer
-        -- cancel's terminal removes any held page-width reservation in
-        -- the same winning statement (the cancel-origin marker still
-        -- rides the same metadata write).
-        metadata = (p.metadata - 'wf_emit_reservation') || $4::jsonb
+    SET status = CASE WHEN p.status = 'running' THEN p.status ELSE 'cancelled' END,
+        finished_at = CASE
+            WHEN p.status = 'running' THEN p.finished_at
+            ELSE clock_timestamp()
+        END,
+        error_class = CASE
+            WHEN p.status = 'running' THEN p.error_class
+            ELSE $3::text
+        END,
+        cancel_phase = CASE
+            WHEN p.status = 'running' THEN GREATEST(p.cancel_phase, 1)
+            ELSE p.cancel_phase
+        END,
+        cancel_requested_at = CASE
+            WHEN p.status = 'running'
+                THEN COALESCE(p.cancel_requested_at, clock_timestamp())
+            ELSE p.cancel_requested_at
+        END,
+        -- THE TERMINAL REMOVES THE RESERVATION KEY: a resting
+        -- peer's cancel removes any held page-width reservation in the
+        -- same winning statement (the cancel-origin marker still rides
+        -- the same metadata write). A running peer keeps its reservation
+        -- — its own terminal write owns that release.
+        metadata = CASE
+            WHEN p.status = 'running'
+                THEN p.metadata || '{{"cancel_phase": "cooperative"}}'::jsonb || $4::jsonb
+            ELSE (p.metadata - 'wf_emit_reservation') || $4::jsonb
+        END
     WHERE p.id <> $1::uuid
       AND p.status IN ('pending', 'scheduled', 'running')
       AND NOT (p.deps_pending > 0
@@ -1063,6 +1110,8 @@ peer_targets AS (
             AND sib.child_id IN (SELECT child_id FROM edges)
       )
     RETURNING p.id, OLD.status::text AS from_state,
+              (p.status = 'running') AS cooperative,
+              p.locked_by_worker,
               -- THE CLAIM IDENTITY comes from the row version this write
               -- actually locked (post-EPQ), never from a re-read of the
               -- statement's snapshot: a claim that commits while this
@@ -1076,6 +1125,11 @@ peer_targets AS (
               -- here.
               p.claim_epoch, p.step_key, p.map_index,
               {wf_emit_validated_reservation_width} AS released_emit_reservation_width
+),
+resting_peers AS MATERIALIZED (
+    -- The winners whose transition is complete here: the fence, the event
+    -- and the capacity arithmetic belong to THESE rows only.
+    SELECT * FROM peer_targets WHERE NOT cooperative
 ),
 current_claim AS (
     -- THE ONE SHARED ASSOCIATION CORE (`_sql_claim.current_claim_join`):
@@ -1095,7 +1149,7 @@ current_claim AS (
     -- is a NON-NARROWING recorded fact.
     SELECT f.id AS job_id, l.id AS ledger_id, l.updated_at AS claimed_at,
            l.attempt AS claim_attempt
-    FROM peer_targets AS f
+    FROM resting_peers AS f
     JOIN {schema}.wf_step_ledger AS l
       ON {current_claim_join}
 ),
@@ -1131,16 +1185,26 @@ fenced_ledger AS (
                'claim_attempt', c.claim_attempt,
                'released_emit_reservation_width', f.released_emit_reservation_width
            ))
-    FROM peer_targets AS f
+    FROM resting_peers AS f
     LEFT JOIN current_claim AS c ON c.job_id = f.id
 )
 SELECT (SELECT count(*) FROM blocked) AS blocked,
-       (SELECT count(*) FROM peer_targets) AS peers_cancelled,
+       (SELECT count(*) FROM resting_peers) AS peers_cancelled,
+       (SELECT count(*) FROM peer_targets WHERE cooperative) AS peers_cooperating,
        -- THE WON PEER IDS for the post-win fence (`fence_current_claim_sql`,
        -- the engine's next statement): every peer this statement actually
        -- terminalised, so the fence keys on exactly these rows.
-       (SELECT coalesce(array_agg(f.id), '{}'::uuid[]) FROM peer_targets AS f)
-           AS cancelled_ids
+       (SELECT coalesce(array_agg(f.id), '{}'::uuid[]) FROM resting_peers AS f)
+           AS cancelled_ids,
+       -- THE POST-COMMIT WAKE-UP TARGETS: the workers holding a running peer
+       -- this statement cooperatively marked. The caller NOTIFYs them after
+       -- its own commit (the heartbeat cancel poll is the durable backstop),
+       -- so the body observes the mark without waiting for the next poll.
+       (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                   'id', f.id, 'locked_by_worker', f.locked_by_worker)), '[]'::jsonb)
+        FROM peer_targets AS f
+        WHERE f.cooperative AND f.locked_by_worker IS NOT NULL)
+           AS notify_targets
 """.replace(
     "{current_claim_join}", current_claim_join("f", "l", ("running", "awaited", "crashed"))
 ).replace("{wf_emit_validated_reservation_width}", validated_reservation_width("OLD"))
@@ -1157,7 +1221,8 @@ SELECT (SELECT count(*) FROM blocked) AS blocked,
 #: the cascade; the maintenance seat's roots scan holds it per row): this
 #: statement deliberately carries NO second lock-acquisition CTE — one
 #: root-lock owner per transaction, never two.
-WF_FLOW_FAILED_GATED_SQL = """\
+WF_FLOW_FAILED_GATED_SQL = (
+    """\
 WITH failed AS (
     UPDATE {schema}.jobs f
     SET status = 'failed',
@@ -1171,13 +1236,29 @@ WITH failed AS (
             AND n.metadata ? 'flow_id'
             AND n.step_key <> '__flow__'
             AND n.id <> f.id
-            AND n.status IN ('pending', 'scheduled', 'running')
-            AND NOT (n.metadata ? 'blocking_reason')
+            -- THE MAINTENANCE SEAT'S OWN LIVENESS PREDICATE: a RUNNING
+            -- ordinary graph member is unresolved live work regardless of
+            -- any ``metadata.blocking_reason`` it still carries (a fired
+            -- join row keeps ``blocking_reason='join'`` while its body
+            -- executes). A pending/scheduled row is resolved only by a
+            -- genuine blocked representation: a fired join's retained
+            -- ``join`` marker and a ``body_unavailable`` loudness record at
+            -- ``deps_pending = 0`` are still claimable work, not resolutions.
+            AND (n.status = 'running'
+                 OR (n.status IN ('pending', 'scheduled')
+                     AND (NOT (n.metadata ? 'blocking_reason')
+                          OR (n.deps_pending = 0
+                              AND n.metadata->>'blocking_reason'
+                                  IN (__CLAIMABLE_MARKERS__)))))
+            AND """
+    + ordinary_member_predicate("n")
+    + """
       )
     RETURNING f.id
 )
 SELECT (SELECT count(*) FROM failed)::int AS flow_failed
 """
+).replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
 
 
 # The absorbed fan-in (the collect / maybe policies): a failed child whose

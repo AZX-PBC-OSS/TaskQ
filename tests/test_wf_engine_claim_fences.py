@@ -94,6 +94,52 @@ async def _stale_fleet_peer_body(ctx: StepContext) -> str:
     return "done"
 
 
+async def _mark_peer_cancelled(
+    conn: asyncpg.Connection, wsql: WorkflowSql, flow_id: JobId, peer: JobId
+) -> None:
+    """The peer's cancelled terminal, through the engine's own tx1 write.
+
+    The fail-closed cascade leaves a RUNNING peer under the cooperative
+    phase-1 mark (its body is still executing), so the terminal is the peer's
+    own writer's to record. These pins need that terminal to exist: it is what
+    makes a stale dispatch grant stale.
+    """
+    from taskq.workflows.engine import _run_tx1
+
+    row = await conn.fetchrow(
+        f'SELECT locked_by_worker, attempt, claim_epoch FROM "{wsql.schema}".jobs WHERE id = $1',
+        peer,
+    )
+    assert row is not None and row["locked_by_worker"] is not None
+    await _run_tx1(
+        conn,
+        wsql,
+        flow_id=flow_id,
+        job_id=peer,
+        worker_id=JobId(row["locked_by_worker"]),
+        attempt=int(row["attempt"]),
+        claim_epoch=int(row["claim_epoch"]),
+        outcome="cancelled",
+        result=None,
+        error_class="CancelledByPeerFailure",
+        error_message="the peer cancelled cooperatively and unwound",
+        error_traceback=None,
+        fork=None,
+        capture=None,
+        step_key="peer",
+        ledger_id=None,
+    )
+
+
+async def _terminalize_cancelled_peer(
+    pool: asyncpg.Pool, wsql: WorkflowSql, flow_id: JobId, peer: JobId
+) -> None:
+    """Commit the peer's cancelled terminal (its own writer's committed write,
+    on its own connection)."""
+    async with pool.acquire() as conn, conn.transaction():
+        await _mark_peer_cancelled(conn, wsql, flow_id, peer)
+
+
 # ── the in-process post-terminal execution hole ────────────────────
 
 
@@ -201,6 +247,10 @@ async def test_a_stale_fleet_claim_cannot_execute_after_its_peer_was_cancelled(
             error_message="boom",
             error_traceback=None,
         )
+    # The cooperative mark is not a terminal: the peer's own writer records it
+    # (a worker that observed the mark and unwound). Drive that write, so the
+    # door under test faces a terminal row beside a stale dispatch grant.
+    await _terminalize_cancelled_peer(wf_pool, runner.wsql, flow_id, peer)
     assert (
         await wf_conn.fetchval(f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1', peer)
         == "cancelled"
@@ -302,6 +352,10 @@ async def test_a_terminal_commit_during_the_entry_claim_cannot_admit_the_body(
                 error_message="boom",
                 error_traceback=None,
             )
+            # The peer's own terminal, in the SAME uncommitted transaction: it
+            # commits while the fleet's entry statement is in flight, which is
+            # the race this pin opens.
+            await _mark_peer_cancelled(cascade, runner.wsql, flow_id, peer)
             fleet = asyncio.create_task(
                 runner.run_fleet_claimed_step(
                     flow_id,
@@ -511,6 +565,10 @@ async def test_a_terminal_cascade_between_the_dev_cas_and_its_entry_claim_never_
                 error_message="boom",
                 error_traceback=None,
             )
+            # The door's CAS made the peer running; the peer's own terminal (the
+            # worker that observed the cooperative mark and unwound) lands in
+            # this same committed transaction, before the entry claim runs.
+            await _mark_peer_cancelled(casc_conn, wsql, flow_id, peer)
         return await real_claim(conn, wsql, **kwargs)
 
     monkeypatch.setattr(ledger_mod, "claim_step_ledger_if_live", _cascade_then_claim)
