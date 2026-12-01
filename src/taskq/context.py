@@ -123,6 +123,8 @@ class JobContext[P: BaseModel]:
     _actor_body_finished_at: float | None = None
     _actor_body_outcome: tuple[object, BaseException | None] | None = None
     _tx_rollback_collision_window: bool = False
+    _progress_dirty_event: asyncio.Event | None = None
+    _progress_event_loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def cancellation_requested(self) -> bool:
@@ -347,8 +349,8 @@ class JobContext[P: BaseModel]:
         ``data`` payload exceeds ``WorkerSettings.progress_data_max_bytes``.
 
         All arguments are optional and merged last-writer-wins into the
-        accumulated ``pending_state``. Intermediate calls between periodic
-        flush ticks are coalesced: only the latest value for each field
+        accumulated ``pending_state``. Intermediate calls between flush
+        ticks are coalesced: only the latest value for each field
         reaches Postgres. ``seq`` is strictly monotone across calls.
 
         ``data`` must have ``str`` dict keys (nested too): the size check
@@ -520,6 +522,15 @@ class JobContext[P: BaseModel]:
                 _EncodedProgressData(source=data, json=data_json) if data_json is not None else None
             )
         buffer.dirty = True
+        if self._progress_dirty_event is not None:
+            # Sync actors run this coroutine on a temporary loop in their
+            # executor thread; setting the event there would schedule its
+            # waiter's Future on the worker loop non-thread-safely.
+            worker_loop = self._progress_event_loop
+            if worker_loop is not None and asyncio.get_running_loop() is not worker_loop:
+                worker_loop.call_soon_threadsafe(self._progress_dirty_event.set)
+            else:
+                self._progress_dirty_event.set()
 
         seq = buffer.base_seq + buffer.pending_seq_delta
 

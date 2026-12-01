@@ -1902,9 +1902,7 @@ async def test_cancel_clean_buffer_consumes_one_past_base_seq() -> None:
 
 
 async def test_deps_parameter_enables_buffer_registration() -> None:
-    """Regression for findings-4 Critical: when deps is passed,
-    progress_buffers flows through and buffer registration occurs,
-    ctx.progress() is not a no-op, and pre-terminal flush fires."""
+    """Deps wire the progress buffer and its wake signal onto the worker loop."""
     from collections.abc import AsyncGenerator
     from contextlib import asynccontextmanager
     from unittest.mock import AsyncMock, MagicMock
@@ -1936,12 +1934,15 @@ async def test_deps_parameter_enables_buffer_registration() -> None:
     deps.settings = settings
     deps.redis_client = None
     deps.disowned_jobs = set()
+    dirty_event = asyncio.Event()
+    deps.progress_dirty_event = dirty_event
 
     progress_called = False
 
     async def actor(_job: object, ctx: JobContext[BaseModel]) -> dict[str, object]:
         nonlocal progress_called
         assert isinstance(ctx, JobContext)
+        assert ctx._progress_event_loop is asyncio.get_running_loop()  # pyright: ignore[reportPrivateUsage]  # Why: this wiring pin proves a sync actor can signal the worker's loop rather than its temporary executor loop.
         await ctx.progress(step=1)
         progress_called = True
         return {"ok": True}
@@ -1958,6 +1959,7 @@ async def test_deps_parameter_enables_buffer_registration() -> None:
     )
     assert result == "succeeded"
     assert progress_called
+    assert dirty_event.is_set()
 
 
 # ── Regression: _consume_autonomous respects explicit params over deps ────

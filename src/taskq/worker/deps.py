@@ -634,6 +634,15 @@ class WorkerDeps:
     incremented unconditionally in all modes, but is only read in
     until-idle mode, in non-idle mode it is never consulted."""
     pg_capabilities: PgCapabilities | None = None
+    progress_dirty_event: asyncio.Event = field(default_factory=asyncio.Event)
+    """The progress flush loop's wake signal.
+
+    ``JobContext.progress`` marks its buffer dirty before signaling it
+    (thread-safely from a sync actor), and ``progress_flush_loop`` parks
+    on it while no buffer holds unflushed progress, so an idle worker
+    performs no flush wakeups at all. The event is a hint and the buffers
+    are the authority: the loop clears it before each deciding scan, never
+    after the work (see the loop's park comment)."""
 
     def lead(self, term: LeaderTerm) -> None:
         """Take the leader role for *term*.

@@ -2851,6 +2851,10 @@ async def _main(
                             settings.progress_coalesce_interval,
                             shutdown_event,
                             liveness=deps.liveness,
+                            # The buffer-write wake signal: without it the
+                            # loop would wake on the coalesce timer even
+                            # when no job has progress to flush.
+                            dirty_event=deps.progress_dirty_event,
                         )
                     )
                     # may_return: the notify listener falling back to

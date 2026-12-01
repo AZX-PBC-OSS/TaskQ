@@ -12,6 +12,7 @@ Test seam - _local_queue_seed injects jobs into consumer stubs.
 
 import asyncio
 import contextlib
+import inspect
 import json
 import signal
 from collections.abc import Callable, Generator
@@ -315,6 +316,36 @@ async def test_wiring_shape_siblings_called_once(settings: WorkerSettings) -> No
     assert h.leader_count == 1
     assert h.producer_count == 1
     assert h.consumer_count == settings.max_concurrency
+
+
+def test_progress_signal_preserves_existing_worker_deps_positional_order() -> None:
+    """The new defaulted field cannot shift existing public constructor arguments."""
+    parameters = tuple(inspect.signature(WorkerDeps).parameters)
+    progress_buffers_index = parameters.index("progress_buffers")
+    pending_publish_index = parameters.index("pending_publish_tasks")
+    assert parameters[progress_buffers_index : pending_publish_index + 1] == (
+        "progress_buffers",
+        "redis_client",
+        "pending_publish_tasks",
+    )
+
+
+async def test_progress_flush_receives_the_worker_dirty_signal(settings: WorkerSettings) -> None:
+    """Bootstrap connects the same deps event that consumer contexts signal."""
+    captured_events: list[object] = []
+
+    with _use_test_harness(settings) as h:
+
+        async def _capture_flush(*args: object, **kwargs: object) -> None:
+            captured_events.append(kwargs.get("dirty_event"))
+            if h.shutdown_event is not None:
+                await h.shutdown_event.wait()
+
+        with patch("taskq.worker._bootstrap.progress_flush_loop", side_effect=_capture_flush):
+            assert await _main(settings) == 0
+
+        assert h.deps is not None
+        assert captured_events == [h.deps.progress_dirty_event]
 
 
 async def test_maintenance_leader_unconditionally_started_regardless_of_settings() -> None:

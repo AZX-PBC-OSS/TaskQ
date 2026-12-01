@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import structlog
@@ -25,7 +25,19 @@ from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend, PassthroughPayload
 
-__all__ = ["make_progress_context"]
+__all__ = ["DirtyEventProbe", "make_progress_context"]
+
+
+class DirtyEventProbe(asyncio.Event):
+    """Dirty signal that tells a test when the flush loop actually waits on it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.wait_started = asyncio.Event()
+
+    async def wait(self) -> Literal[True]:
+        self.wait_started.set()
+        return await super().wait()
 
 
 def make_progress_context(
@@ -41,6 +53,7 @@ def make_progress_context(
     settings: WorkerSettings | None = None,
     redis_client: Any = None,
     pending_publish_tasks: set[asyncio.Task[None]] | None = None,
+    dirty_event: asyncio.Event | None = None,
 ) -> JobContext[PassthroughPayload]:
     """A ``JobContext`` whose progress calls land in *buffers*.
 
@@ -48,7 +61,9 @@ def make_progress_context(
     fresh in-memory backend unless one is given). With no *settings* the
     context enforces no data-size cap and publishes nothing - pass
     settings (and a *redis_client*) to exercise publishing; ``None``
-    *buffers* is a context with no progress wiring at all.
+    *buffers* is a context with no progress wiring at all. *dirty_event*
+    is the flush loop's wake signal, the field the worker's consumer
+    fills from ``WorkerDeps.progress_dirty_event``.
     """
     if job_id is None:
         job_id = new_job_id()
@@ -76,6 +91,8 @@ def make_progress_context(
             trace_id="",
         ),
         _progress_buffers=buffers,
+        _progress_dirty_event=dirty_event,
+        _progress_event_loop=asyncio.get_running_loop() if dirty_event is not None else None,
         _redis_client=redis_client,
         _worker_settings=settings,
         _pending_publish_tasks=pending_publish_tasks,

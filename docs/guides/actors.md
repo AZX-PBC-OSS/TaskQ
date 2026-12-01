@@ -1019,7 +1019,7 @@ result_handle = await client.get(job_id, result_adapter=process_item.result_adap
 ## Progress reporting
 
 Actors can emit structured progress updates that are buffered in memory, published to Redis in real
-time, and periodically flushed to Postgres. Callers can subscribe to these events via
+time, and flushed to Postgres on coalesced ticks. Callers can subscribe to these events via
 `JobHandle.progress_stream()` or the HTTP SSE endpoint; see [Progress & Streaming](progress.md).
 
 ### `ctx.progress()`
@@ -1046,7 +1046,7 @@ unchanged.
 | `detail` | `str \| None` | Human-readable status message. |
 | `data` | `dict[str, object] \| None` | Arbitrary structured data. Must serialise to JSON with string dict keys (a non-`str` key raises `TypeError`). |
 
-**Coalescing.** Multiple `ctx.progress()` calls between periodic flush ticks are coalesced:
+**Coalescing.** Multiple `ctx.progress()` calls between flush ticks are coalesced:
 only the latest value for each field is written to Postgres. Redis publishes are coalesced: at
 most one publish per job is in flight at a time and the final publish always lands, so SSE
 consumers see the latest state, not literally every call.
