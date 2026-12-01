@@ -362,9 +362,8 @@ def _read_code_version(target: object) -> _BodyCodeVersion:
     """The hash computation behind ``FlowRunner._body_code_version`` — the
     body's own verified source (:func:`taskq.workflows.api._hints.own_source`,
     the unwrap + slice-identity guard the validator shares) through the
-    §22.1 canon. A fence's ``exec``'d body re-slices to prose, so an
-    unreadable source is the skip, never a prose stamp nobody can
-    reproduce."""
+    canonical code-version hash. An ``exec``'d body re-slices to prose, so an
+    unreadable source is skipped rather than stamped with unreproducible text."""
     from taskq.workflows._version import compute_code_version
     from taskq.workflows.api._hints import own_source
 

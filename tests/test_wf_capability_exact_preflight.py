@@ -941,8 +941,8 @@ async def test_repeated_bounded_emit_pages_read_the_catalog_once_per_connection_
     pg_dsn: str,
 ) -> None:
     """The headline cost the cache removes: a bounded source's pages each run
-    the §2.1 preflight, and on a migrated (``bigint``) schema only the first
-    page of a connection scope touches the catalogs.
+    the bounded-emit capability preflight, and on a migrated (``bigint``) schema
+    only the first page of a connection scope touches the catalogs.
 
     The pages are real ``emit_batch`` calls against real PostgreSQL; three
     pages commit six children through one pooled connection.

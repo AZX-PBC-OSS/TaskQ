@@ -162,7 +162,7 @@ _TERMINAL_CARRIER_WIDTH: Final[str] = "bigint"
 #: fresh proxy per acquire, two pools or databases may share one schema name,
 #: and an entry must die with its pool. Weak keys give all three. A bounded
 #: run's feature use refuses before any body, child, cursor, or park write when
-#: ANY part of the object set is missing (the §2.1 whole-object-set test — never
+#: ANY part of the object set is missing (whole-object-set verification — never
 #: a single-key or to_regclass-only check).
 _EMIT_OBJECTS_OK: Final[weakref.WeakKeyDictionary[object, dict[str, str]]] = (
     weakref.WeakKeyDictionary()
@@ -186,11 +186,11 @@ def _scope_verdicts(conn: object) -> dict[str, str] | None:
 
 
 def reset_emit_capability_cache(schema: str | None = None) -> None:
-    """Invalidate the capability verdict across every connection scope (D4's
-    negative controls' own seam, and the maintenance/migration paths' honest
-    re-check): the cached OK is a fact about the catalog's SHAPE, and a schema
-    whose objects were replaced after the first check must be re-verified
-    rather than served the stale OK. ``None`` clears every schema."""
+    """Invalidate the capability verdict across every connection scope (used by
+    capability negative tests and maintenance/migration re-checks): the cached OK
+    is a fact about the catalog's shape, and a schema whose objects were replaced
+    after the first check must be re-verified rather than served the stale OK.
+    ``None`` clears every schema."""
     if schema is None:
         _EMIT_OBJECTS_OK.clear()
         return

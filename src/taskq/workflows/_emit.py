@@ -559,9 +559,9 @@ async def emit_capacity_event(
     crossed the threshold (a waiter newly fits, no intent was pending) and
     created the durable generation bump with its accelerator notification.
 
-    ``_preflight_checked`` is the caller's assertion that it ran the §2.1
-    preflight in THIS transaction (the marker sweep's adoption, immediately
-    before this call), so a repair preflights once instead of twice.
+    ``_preflight_checked`` is the caller's assertion that it ran the
+    whole-object-set preflight in THIS transaction (the marker sweep's adoption,
+    immediately before this call), so a repair preflights once instead of twice.
     """
     if not _preflight_checked:
         from taskq.workflows._capability import verify_emit_capacity_objects
@@ -1482,7 +1482,7 @@ async def sweep_emit_markers(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
                 # The threshold rule, exactly as the terminal/park events
                 # run it: derive once; a non-fitting waiter never re-arms
                 # the intent the drain handled. The adoption above already
-                # ran the §2.1 preflight in this transaction.
+                # ran the bounded-emit capability preflight in this transaction.
                 if await emit_capacity_event(
                     conn,
                     wsql,

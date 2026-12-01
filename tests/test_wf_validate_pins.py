@@ -840,6 +840,36 @@ def test_the_validation_verdict_releases_a_graph_dependency_reference_cycle() ->
     assert reference() is None, "the verdict's dependency snapshot rooted the graph cycle"
 
 
+def test_the_validation_verdict_releases_a_factory_reference_cycle() -> None:
+    """A lazy dependency factory may close over its dynamically built graph.
+
+    The validation snapshot must record the declaration's identity and product
+    type without retaining the factory's closure through the cached verdict.
+    """
+    from taskq.workflows.api._validate import validate_compiled
+
+    def mint() -> weakref.ref[object]:
+        graph_references: list[CompiledWorkflow] = []
+
+        def dependency_factory() -> Report:
+            return Report(ref="present" if graph_references else "missing")
+
+        app = WorkflowApp(deps_factory=dependency_factory)
+
+        @app.workflow("graph_factory_cycle")
+        def graph_factory_cycle() -> Promise[object]:
+            return build(step(_annotated_body, Ingest(doc_id="d1"), key="produce"))
+
+        compiled = app._compile("graph_factory_cycle")  # pyright: ignore[reportPrivateUsage]  # Why: an unregistered graph leaves the memo as the only possible external root.
+        graph_references.append(compiled)
+        validate_compiled(compiled)
+        return weakref.ref(compiled)
+
+    reference = mint()
+    gc.collect()
+    assert reference() is None, "the verdict's factory snapshot rooted the graph cycle"
+
+
 def test_a_graph_mutated_after_its_verdict_is_revalidated_and_refused() -> None:
     """The compile is only SHALLOWLY frozen: a post-validation mutation to
     the node mapping or a declaration still re-validates and is refused.

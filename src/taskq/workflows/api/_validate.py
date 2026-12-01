@@ -143,6 +143,7 @@ from taskq.workflows.definitions import MAX_FAN_IN_PER_JOIN
 
 if TYPE_CHECKING:
     from taskq.workflows.api._app import CompiledWorkflow
+    from taskq.workflows.api._deps_factory import DepsFactory
 
 __all__ = ["WorkflowValidationError", "validate_compiled"]
 
@@ -257,6 +258,15 @@ def _graph_shape(compiled: CompiledWorkflow) -> tuple[object, ...]:
             # Retaining or walking it can root/recurse through a graph cycle.
             dependency_type: type[object] = type(value)
             value = _IdentityValue(_identity_token(dependency_type))
+        elif field.name == "deps_factory" and value is not None:
+            # E12 reads only the factory's product type. Identity tokens keep
+            # the declaration and that type from rooting their closures/graphs.
+            factory = cast("DepsFactory", value)
+            product_type = factory.product_type
+            value = (
+                _IdentityValue(_identity_token(factory)),
+                None if product_type is None else _IdentityValue(_identity_token(product_type)),
+            )
         else:
             value = _freeze(value)
         workflow_fields.append(value)
