@@ -72,6 +72,7 @@ def test_gauge_caches_are_at_construction_state_for_each_reader() -> None:
     assert otel_mod._keyed_reclaim_pending == 0  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._sweep_success_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._sweep_success_monotonic_cache == {}  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._sweep_cadence_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._sweep_batch_size_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._sweep_batch_size_configured_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._leader_lease_expires_in_seconds_cache is None  # pyright: ignore[reportPrivateUsage]
@@ -105,7 +106,7 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     obs_mod.update_stranded_jobs_cache({("orphan_actor", "no_actor_config"): 3})
     obs_mod.update_reservation_slots_cache({"bucket_a": 2})
     obs_mod.update_keyed_reclaim_pending(7)
-    obs_mod.record_sweep_success("expired_locks")
+    obs_mod.record_sweep_success("wf_step_cache_retention", cadence_s=3600.0)
     obs_mod.record_sweep_batch_size("prune", 250)
     obs_mod.record_sweep_batch_size_configured("prune", 1000)
     obs_mod.record_leader_lease_expires_in_seconds("w1", 30.0)
@@ -138,6 +139,7 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     assert otel_mod._keyed_reclaim_pending == 0  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._sweep_success_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._sweep_success_monotonic_cache == {}  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._sweep_cadence_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._sweep_batch_size_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._sweep_batch_size_configured_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._leader_lease_expires_in_seconds_cache is None  # pyright: ignore[reportPrivateUsage]

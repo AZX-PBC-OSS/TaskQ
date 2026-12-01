@@ -17,11 +17,20 @@ column) live here:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import time
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from typing import Any, cast
+
 import asyncpg
 import pytest
 from pydantic import BaseModel
 
 from taskq.backend._protocol import JobId
+from taskq.testing.assertions import wait_for_condition
 from taskq.workflows import (
     FlowRunner,
     Promise,
@@ -52,6 +61,16 @@ class Item(BaseModel):
 
 async def _echo(value: dict[str, object]) -> dict[str, object]:
     return value
+
+
+async def _first_timer_pause(ctx: StepContext) -> str:
+    await ctx.wait_until(0.05)
+    return "first awake"
+
+
+async def _second_timer_pause(ctx: StepContext, previous: str) -> str:
+    await ctx.wait_until(0.05)
+    return f"{previous}; second awake"
 
 
 async def _prepare(ctx: StepContext, params: Ingest) -> Report:
@@ -400,6 +419,178 @@ async def test_mermaid_golden_byte_stable(
     # The golden is recorded (the corpus is append-only).
     MEASUREMENTS.mkdir(exist_ok=True)
     (MEASUREMENTS / "t09-mermaid-golden.mmd").write_text(golden)
+
+
+#: The idle drive's own read, one per pass (``FlowRunner._flow_status``).
+def _is_flow_status_read(sql: str) -> bool:
+    return "SELECT status FROM" in sql and ".jobs" in sql
+
+
+class _FlowStatusReadCounter:
+    """A pass-through proxy over the REAL pool that counts the runner's flow
+    status reads. One read per ``drive`` pass, so the count is the poll rate
+    the backoff pins measure; every other statement and every connection
+    attribute rides through untouched (the connections are the real pool's)."""
+
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+        self.status_reads = 0
+
+    @asynccontextmanager
+    async def acquire(
+        self,
+        **kwargs: object,  # Why: asyncpg.Pool.acquire's kwargs forwarded verbatim.
+    ) -> AsyncGenerator[Any]:
+        outer = self
+        async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]  # Why: the pool's own kwargs.
+
+            class _CountingConn:
+                async def fetchval(self, sql: str, *args: object) -> object:
+                    if _is_flow_status_read(sql):
+                        outer.status_reads += 1
+                    return await conn.fetchval(sql, *args)
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(conn, name)
+
+            yield _CountingConn()
+
+
+async def test_an_idle_drive_backs_off_instead_of_polling_at_fifty_hertz(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """An idle ``drive(execute=False)`` — the fleet waiter's shape — must not
+    re-read the run and re-run all six maintenance sweeps every ``tick``.
+
+    Every pass costs one status read plus the sweeps, so the PASS rate is the
+    idle query rate. Measured over a window after the ramp: under 10% of the
+    passes a fixed ``tick`` poll would issue (the pre-fix shape) — the >90%
+    idle-query cut the ticket claims."""
+    app = WorkflowApp()
+
+    @app.workflow("idle_poll_flow")
+    def idle_poll_flow() -> Promise[object]:
+        return build(step(_echo, {"value": 1}, key="only"))
+
+    compiled = app.get("idle_poll_flow")
+    flow_id = (await FlowRunner(compiled, wf_pool, wf_schema).create_flow()).flow_id
+    tick = 0.02
+    counting = _FlowStatusReadCounter(wf_pool)
+    runner = FlowRunner(compiled, cast("asyncpg.Pool", counting), wf_schema)
+    drive = asyncio.create_task(runner.drive(flow_id, execute=False, tick=tick, max_ticks=100_000))
+    try:
+        # The ramp: the first idle passes space out until the ceiling holds.
+        await wait_for_condition(
+            lambda: counting.status_reads >= 6,
+            description="the idle drive's first six passes",
+            timeout=10.0,
+        )
+        # The window is wall clock — that IS the poll rate's denominator;
+        # nothing inside it is waited for.
+        window = 2.0
+        before = counting.status_reads
+        await asyncio.sleep(window)
+        passes = counting.status_reads - before
+        fixed_poll_passes = window / tick
+        assert passes <= 0.1 * fixed_poll_passes, (
+            f"{passes} idle passes in {window:.0f}s — a fixed {tick}s tick issues "
+            f"{fixed_poll_passes:.0f} (one status read and six sweeps each), so the "
+            "idle poll is not backing off (>90% fewer required)"
+        )
+    finally:
+        drive.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await drive
+
+
+async def test_an_idle_drive_still_sees_a_finishing_run_promptly(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The backoff buys query savings, never a stalled completion: a waiter
+    that has been idle long enough to be at its ceiling still observes the
+    run's terminal within one ceiling of the work finishing."""
+    app = WorkflowApp()
+
+    @app.workflow("idle_wait_flow")
+    def idle_wait_flow() -> Promise[object]:
+        return build(step(_echo, {"value": 1}, key="only"))
+
+    compiled = app.get("idle_wait_flow")
+    fleet = FlowRunner(compiled, wf_pool, wf_schema)
+    flow_id = (await fleet.create_flow()).flow_id
+    counting = _FlowStatusReadCounter(wf_pool)
+    waiter = FlowRunner(compiled, cast("asyncpg.Pool", counting), wf_schema)
+    drive = asyncio.create_task(waiter.drive(flow_id, execute=False, tick=0.02, max_ticks=100_000))
+    try:
+        await wait_for_condition(
+            lambda: counting.status_reads >= 6,
+            description="the idle waiter's first six passes (the backoff ramp)",
+            timeout=10.0,
+        )
+        # The fleet executes the run while the waiter idles at its ceiling.
+        await fleet.drive(flow_id)
+        finished = time.monotonic()
+        assert await asyncio.wait_for(drive, timeout=5.0) == "terminal"
+        latency = time.monotonic() - finished
+        assert latency < 1.0, (
+            f"the idle waiter took {latency:.2f}s to observe the finished run — the "
+            "backoff must not delay completion detection beyond one ceiling"
+        )
+    finally:
+        if not drive.done():
+            drive.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await drive
+
+
+async def test_progress_resets_the_idle_backoff_to_tick(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A node completing after an idle wait resets the NEXT idle wait to tick.
+
+    Two real timer-backed steps force an idle pass before each completion. The
+    sleep boundary records the requested intervals: the second hold's ramp must
+    restart at tick, not continue the first hold's ramp.
+    """
+    import taskq.workflows.api._runner as runner_module
+
+    app = WorkflowApp()
+
+    @app.workflow("idle_backoff_reset_flow")
+    def idle_backoff_reset_flow() -> Promise[object]:
+        first = step(_first_timer_pause, key="first")
+        return build(step(_second_timer_pause, first, key="second"))
+
+    tick = 0.02
+    sleeps: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def _record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        await real_sleep(delay)
+
+    monkeypatch.setattr(
+        runner_module,
+        "asyncio",
+        SimpleNamespace(CancelledError=asyncio.CancelledError, sleep=_record_sleep),
+    )
+    runner = FlowRunner(app.get("idle_backoff_reset_flow"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+
+    assert await runner.drive(flow_id, tick=tick, max_ticks=30) == "terminal"
+    assert await runner.result(flow_id) == "first awake; second awake"
+    assert len(sleeps) >= 3 and any(delay > tick for delay in sleeps[:-1]), (
+        f"the timer holds produced no backoff ramp to reset: {sleeps}"
+    )
+    ramp_starts = [index for index, delay in enumerate(sleeps) if delay == tick]
+    assert len(ramp_starts) >= 2, f"no post-progress ramp restarted at tick: {sleeps}"
+    second_start = ramp_starts[1]
+    assert sleeps[second_start : second_start + 2] == [tick, tick * 2], (
+        f"the post-progress idle waits were {sleeps}; the second hold inherited "
+        "the first hold's backoff instead of restarting at tick"
+    )
 
 
 async def test_drive_until_held_bound(

@@ -209,6 +209,12 @@ class _UnsetPriority:
 _UNSET_PRIORITY = _UnsetPriority()
 
 
+#: The idle poll's ceiling: a drive whose iterations move no work spaces them
+#: from ``tick`` out to this bound, so a waiting flow asks Postgres a few times
+#: a second instead of ``tick``'s 50. Running a node resets the wait to ``tick``.
+_IDLE_POLL_CEILING_S = 0.25
+
+
 def _bounded_collect(values: list[object]) -> dict[str, object]:
     """the COLLECTED RESULT'S CAP (the F4 fix — one mechanism with the
     failures'-collect's own discipline, ``_sql_finalize.py``'s
@@ -1033,6 +1039,22 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         tick — a crashed predecessor's committed but undrained intent is
         observed from real rows, never from elapsed time.
 
+        The poll interval is adaptive: an iteration that ran a node costs no
+        wait at all and resets the next wait to ``tick``; each consecutive
+        idle iteration doubles the wait up to ``max(tick,
+        _IDLE_POLL_CEILING_S)``. That spacing IS the maintenance sweeps'
+        cadence — they ride :meth:`tick`, one pass per iteration — so an idle
+        waiting flow pays a handful of round trips a second instead of 50 Hz,
+        while running a node returns it to ``tick`` immediately. The sweeps are
+        estate-wide, so their row counts do not testify about THIS flow (a
+        busy sibling would pin every waiter at ``tick``); work a sweep creates
+        for this run is claimed on the next pass, one ceiling later at worst.
+        A zero ``tick`` is the caller's explicit no-wait and stays a hot loop.
+        ``max_ticks`` counts ITERATIONS, so an idle drive's give-up arrives
+        later in wall clock than the old fixed poll's (≈0.25 s per idle pass
+        instead of ≈0.02 s): a run that holds must be driven ``until="held"``,
+        never a bare terminal drive past it.
+
         The driven run's OWN priority stamp is resolved here, ONCE (one
         bounded primary-key read), and threaded to every node this drive
         executes (:meth:`_run_node` → the fork legs). The row is the law:
@@ -1066,6 +1088,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     conn, self.wsql, flow_id=flow_id, bound=int(self.compiled.max_in_flight)
                 )
             await wake_emit_backpressure(self.pool, self.wsql, flow_id=flow_id)
+        idle_wait = tick
+        idle_ceiling = max(tick, _IDLE_POLL_CEILING_S)
         for _ in range(max_ticks):
             if await self._flow_status(flow_id) in ("succeeded", "failed", "cancelled"):
                 return "terminal"
@@ -1074,8 +1098,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ran = await self.tick(
                 flow_id, execute=execute, _capability_checked=True, run_priority=run_priority
             )
-            if not ran:
-                await asyncio.sleep(tick)
+            if ran:
+                idle_wait = tick
+                continue
+            await asyncio.sleep(idle_wait)
+            idle_wait = min(idle_wait * 2, idle_ceiling)
         return "max_ticks"
 
     async def tick(

@@ -308,8 +308,11 @@ budget.
   staleness; a value that never moves while the process runs is a stalled
   sweep.
 - The `/ready` body carries a `maintenance` object: `degraded: true` with
-  reasons when any sweep's last success is more than three `sweep_interval`s
-  old, or when any sweep is on the reduced tier. It is deliberately **not** a
+  reasons when any sweep's last success is more than three of its own
+  intervals old, or when any sweep is on the reduced tier. The interval is
+  `sweep_interval` except for the arms whose setting names their cadence (the
+  step-cache prune runs on `workflow_step_cache_sweep_period`, one hour
+  by default), which are judged by that period. It is deliberately **not** a
   503: the probe verdict stays driven by liveness/readiness; degraded means
   "up, but sweeps are unhealthy", an operator signal in the body.
 

@@ -525,16 +525,22 @@ async def test_the_poll_belt_still_carries_the_frames(
             await listener.stop()
 
 
-async def test_a_foreign_flows_notify_knocks_the_wait(
+async def test_a_foreign_flows_notify_leaves_the_wait_quiet(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
     module_pg_schema: Any,
 ) -> None:
-    """The knock fires at the RAW notify: a notify the listener's decoder
-    drops (another flow's payload on the global channel) still wakes
-    ``wait()`` — the stream takes its replay read immediately instead of
-    sleeping the poll. The row is the truth; the knock is the freshness."""
+    """The wake is FILTERED by ``(schema, flow_id)``: the channel is global,
+    so a busy estate's other runs knock it constantly — a listener woken by a
+    foreign run's payload replays its own state for nothing (the cross-flow
+    wake storm). Only this run's payloads (and this listener's own
+    connect/reconnect backfill) set the knock, and the knock is what the SSE
+    face's ``wait()`` turns into a replay read.
+
+    Each negative assertion waits past the notification's delivery opportunity;
+    the final own-flow notification proves that the same listener still wakes
+    for its own run."""
     from taskq.workflows.api._progress_listen import ProgressListener
     from tests._wf_fixtures import seed_flow
 
@@ -543,10 +549,9 @@ async def test_a_foreign_flows_notify_knocks_the_wait(
     listener = ProgressListener(wf_pool, wf_schema, flow_id=own_flow)
     async with listener:
         await asyncio.sleep(0.3)  # the listener's own connect + backfill settles
-        # The backfill's own emissions knock the same event (every emit
-        # sets it); consume that knock first, or the assertion below
-        # reads the stale flag and proves nothing about the foreign
-        # notify.
+        # The backfill's reconcile event knocks the same event (every emit
+        # does); consume that knock first, or the assertion below reads the
+        # stale flag and proves nothing about the foreign notify.
         assert await listener.wait(0.6) is True, (
             "the backfill's own knock must be pending once the listener has settled"
         )
@@ -554,8 +559,52 @@ async def test_a_foreign_flows_notify_knocks_the_wait(
             module_pg_schema.pg_dsn,
             _stale_knock_payload(wf_schema, foreign_flow, new_job_id(), 99),
         )
-        woken = await listener.wait(0.6)
-        assert woken is True, (
-            "a foreign flow's notify must knock the wait (the knock is owed "
-            "at the raw notify, before the decode drops the payload)"
+        assert await listener.wait(0.6) is False, (
+            "a foreign flow's notify knocked the wait — the listener replays its "
+            "own state for another run's payload (the cross-flow wake storm)"
+        )
+        # The channels are per-DATABASE, the schema rides the payload: another
+        # schema's estate is filtered by the same decode and knocks nothing.
+        await _raw_knock(
+            module_pg_schema.pg_dsn,
+            _stale_knock_payload("another_estate", own_flow, new_job_id(), 99),
+        )
+        assert await listener.wait(0.6) is False, (
+            "another schema's notify knocked the wait — the payload's schema filter "
+            "is the isolation between the estate's schemas"
+        )
+        # ... while this run's own notify still wakes it, immediately.
+        await _raw_knock(
+            module_pg_schema.pg_dsn,
+            _stale_knock_payload(wf_schema, own_flow, new_job_id(), 100),
+        )
+        assert await listener.wait(5.0) is True, (
+            "this run's own notify must knock the wait (the push primary)"
+        )
+
+
+async def test_a_reconnect_backfill_knocks_even_with_no_progress_rows(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """Every (re)connect owes a replay: the backfill re-reads the run's state,
+    and its reconcile event is the wake — including when the backfill announces
+    ZERO progress rows (a listener whose run never emitted still owes the
+    snapshot read, and a reconnect must not go silent behind the poll belt).
+
+    The filter that drops foreign payloads must not swallow this: the knock
+    rides the emit, never the notify."""
+    from taskq.workflows.api._progress_listen import ProgressListener
+    from tests._wf_fixtures import seed_flow
+
+    flow_id = await seed_flow(wf_conn, wf_schema)  # no progress emissions: the backfill is empty
+    listener = ProgressListener(wf_pool, wf_schema, flow_id=flow_id)
+    async with listener:
+        assert await listener.wait(5.0) is True, "the initial connect's backfill did not knock"
+        # A fresh dedicated connection + backfill over the same zero-row state
+        # exercises the pump's on-connect hook again.
+        await listener.stop()
+        await listener.start()
+        assert await listener.wait(5.0) is True, (
+            "the reconnect's zero-row backfill did not knock — the wait falls back "
+            "to the poll belt with the run's state re-read owed"
         )

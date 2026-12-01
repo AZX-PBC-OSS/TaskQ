@@ -578,7 +578,10 @@ async def test_the_retention_arm_is_registered_with_the_disable_sentinel(
     """The retention arm's WIRING: the leader's sweep table carries it
     (an arm nothing calls is a silent fix), and ``timedelta(0)`` is the
     disable sentinel (the deletion-sweep family's zero-means-off); the
-    DEFAULT keeps the arm alive."""
+    DEFAULT keeps the arm alive. The setting is the arm's CADENCE, and the
+    loop-level contract (first eligible tick runs, then at most once per
+    period, never at zero) is pinned behaviourally in
+    ``tests/test_audit_sweep_registry_differential.py``."""
     from taskq.settings import WorkerSettings
 
     settings = WorkerSettings.load_from_dict(

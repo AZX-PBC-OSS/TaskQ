@@ -662,8 +662,10 @@ The `/ready` response body includes:
 ```
 
 `maintenance` is this process's view of its own sweep health: `degraded: true`
-when any sweep's last success is more than three `sweep_interval`s old or any
-sweep is running at the reduced batch tier (the batch-size breaker latched).
+when any sweep's last success is more than three of its own intervals old
+(`sweep_interval`, or the arm's own period when its setting names a cadence —
+the step-cache prune runs hourly by default), or any sweep is running at the
+reduced batch tier (the batch-size breaker latched).
 It is deliberately **not** part of the 200/503 verdict: degraded means "up,
 but sweeps are unhealthy", an operator signal in the body, not a probe
 failure. `"no sweep has completed yet"` is the informational reason a process
