@@ -450,9 +450,25 @@ async def test_idle_fleet_keeps_parked_follower_loops_healthy(
         leader = fleet.leader()
         follower = fleet.follower()
 
+        recorders = {
+            runtime.label: _PerBeatStatementRecorder(runtime.deps.heartbeat_pool)
+            for runtime in fleet.workers
+        }
+        for runtime in fleet.workers:
+            runtime.deps.heartbeat_pool = recorders[runtime.label]  # type: ignore[assignment]  # Why: the proxy is a drop-in acquire() surface; the tick uses nothing else on a pool.
+
         await _await_idle_beats(fleet, _IDLE_BEATS)
 
         for runtime in fleet.workers:
+            completed_beats = recorders[runtime.label].beats[:-1]
+            assert len(completed_beats) >= _IDLE_BEATS // 2, (
+                f"{runtime.label} recorded only {len(completed_beats)} completed heartbeat beats "
+                f"across the {_IDLE_BEATS}-beat idle window"
+            )
+            assert all(_is_liveness_only(beat) for beat in completed_beats), (
+                f"{runtime.label} ran non-liveness job DML on an idle heartbeat beat: "
+                f"{[b for b in completed_beats if not _is_liveness_only(b)]}"
+            )
             assert runtime.deps.heartbeat_failures == 0, (
                 f"{runtime.label} recorded failed heartbeat beats while idle"
             )
