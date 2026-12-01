@@ -1500,6 +1500,7 @@ def test_with_ephemeral_data_mounts_a_sized_tmpfs_over_every_declared_path(
     a tmpfs mount. Unbounded or disk-backed data directories are the leak this
     closes."""
     _fake_docker(monkeypatch, {"postgres:18-alpine": {"/var/lib/postgresql": {}}})
+    monkeypatch.delenv(sc.TMPFS_SIZE_ENV_VAR, raising=False)
     container = _FakeContainer("postgres:18-alpine")
 
     assert sc.with_ephemeral_data(container) is container

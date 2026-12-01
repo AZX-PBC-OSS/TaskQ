@@ -1208,15 +1208,17 @@ async def test_ti11_due_by_server_clock_fires_under_python_clock_skew(
         worker_id,
     ):
         server_now = await _server_now(deps.dispatcher_pool)
+        # Pick a day of the month ~2 weeks away (1..28) so the chained next
+        # fire never collides with server_now even at 00:00-00:30 UTC on the
+        # 1st of a month.
+        target_day = ((server_now.day + 13) % 28) + 1
         async with deps.dispatcher_pool.acquire() as conn:
             await _insert_actor_config(conn, schema, "due_actor")
             await _insert_schedule(
                 conn,
                 schema,
                 "due_actor",
-                # Monthly, first midnight UTC: one missed slot, and a
-                # chained next fire weeks away from any boundary.
-                cron_expr="0 0 1 * *",
+                cron_expr=f"0 0 {target_day} * *",
                 next_fire_at=server_now - timedelta(minutes=30),
             )
 
