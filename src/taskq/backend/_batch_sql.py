@@ -44,6 +44,7 @@ from taskq.backend._protocol import (
     JobRow,
 )
 from taskq.backend._records import _batch_row_from_record
+from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
 from taskq.backend._sql_templates import SqlTemplates
 from taskq.backend._txn_gucs import bounded_batch_gucs
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
@@ -204,6 +205,7 @@ WITH matching AS MATERIALIZED (
     FROM "{schema}".jobs
     WHERE metadata @> $1::jsonb
       AND status IN ('pending', 'scheduled')
+      AND NOT {workflow_excluded}
       AND id > $2::uuid
     ORDER BY id
     LIMIT $3
@@ -226,12 +228,12 @@ aborted AS (
         error_message = 'Batch aborted due to consecutive failures',
         cancel_requested_at = clock_timestamp(),
         cancel_phase = 2,
-        -- THE TERMINAL REMOVES THE RESERVATION KEY (§2.4): the batch
-        -- abort's terminal removes any held page-width reservation in
-        -- the same winning statement.
+        -- Remove any held emit-width reservation in the same winning
+        -- terminal write.
         metadata = metadata - 'wf_emit_reservation'
     WHERE j.id = ANY ((SELECT ids FROM batch_ids)::uuid[])
       AND j.status IN ('pending', 'scheduled')
+      AND NOT {workflow_excluded}
     RETURNING j.id
 )
 SELECT
@@ -239,7 +241,7 @@ SELECT
     (SELECT last_id FROM batch_ids) AS last_id,
     (SELECT count(*)::int FROM aborted) AS aborted_count""".replace(
     "{batch_aborted_class}", ERROR_CLASS_BATCH_ABORTED
-)
+).replace("{workflow_excluded}", WORKFLOW_CANCEL_EXCLUDED_ROW_SQL)
 
 _ABORT_BATCH_ROW_SQL = """\
 UPDATE "{schema}".batches
