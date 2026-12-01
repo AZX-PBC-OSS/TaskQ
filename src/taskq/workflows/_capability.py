@@ -8,6 +8,7 @@ override.
 
 from __future__ import annotations
 
+import weakref
 from typing import TYPE_CHECKING, Final
 
 import asyncpg
@@ -143,42 +144,72 @@ async def create_guarded_flow(
     )
 
 
-#: The post-fold `01.00.42_01` object set's cached per-schema verdict: maps a
-#: schema to the ``map_index`` width the verdict was verified against
-#: (``"smallint"`` or ``"bigint"``). Steps 2-8 are cached per schema+width; the
-#: entry of :func:`verify_emit_capacity_objects` revalidates the five-carrier
-#: width with one catalog read per call, so a low-only bounded worker cannot
-#: keep serving a stale pre-POST verdict past a widening or partial widening.
-#: A bounded run's feature use refuses before any body, child, cursor, or park
-#: write when ANY part of the object set is missing (the §2.1 whole-object -set
-#: test — never a single-key or to_regclass-only check).
-_EMIT_OBJECTS_OK: Final[dict[str, str]] = {}
+#: The irreversible terminal ``map_index`` width: once the five carriers are
+#: all ``bigint``, no further widening exists, so the verified object-set
+#: verdict may be served without re-reading them.
+_TERMINAL_CARRIER_WIDTH: Final[str] = "bigint"
+
+#: The post-fold `01.00.42_01` object set's cached verdict, keyed by connection
+#: scope then schema: the ``map_index`` width the verdict was verified against
+#: (``"smallint"`` or ``"bigint"``). Steps 2-8 are cached; the entry of
+#: :func:`verify_emit_capacity_objects` still revalidates the five-carrier width
+#: with one catalog read on a schema in the transitional pre-POST ``smallint``
+#: state, so a low-only bounded worker cannot keep serving a stale pre-POST
+#: verdict past a widening or partial widening. Only the irreversible terminal
+#: ``bigint`` width short-circuits before that read.
+#:
+#: The scope is the physical connection behind a pool checkout: asyncpg mints a
+#: fresh proxy per acquire, two pools or databases may share one schema name,
+#: and an entry must die with its pool. Weak keys give all three. A bounded
+#: run's feature use refuses before any body, child, cursor, or park write when
+#: ANY part of the object set is missing (the §2.1 whole-object-set test — never
+#: a single-key or to_regclass-only check).
+_EMIT_OBJECTS_OK: Final[weakref.WeakKeyDictionary[object, dict[str, str]]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _scope_verdicts(conn: object) -> dict[str, str] | None:
+    """The verdict table for *conn*'s connection scope, or ``None`` when that
+    scope cannot be weak-referenced (a bare pool, say) and so is never cached.
+
+    ``asyncpg`` exposes no public handle on the connection a pool proxy wraps,
+    and the proxy itself is minted per checkout and not weak-referenceable. If
+    a future version stops exposing that connection, the proxy is simply not
+    cached: every call re-verifies, which is slower and never wrong.
+    """
+    scope = getattr(conn, "_con", None) or conn
+    try:
+        return _EMIT_OBJECTS_OK.setdefault(scope, {})
+    except TypeError:  # a non-weak-referenceable scope is recomputed, never stored
+        return None
 
 
 def reset_emit_capability_cache(schema: str | None = None) -> None:
-    """Invalidate the per-schema capability verdict (D4's negative
-    controls' own seam, and the maintenance/migration paths' honest
-    re-check): the cached OK is a process-lifetime fact about the
-    catalog's SHAPE, and a schema whose objects were replaced after the
-    first check must be re-verified rather than served the stale OK.
-    ``None`` clears every schema."""
+    """Invalidate the capability verdict across every connection scope (D4's
+    negative controls' own seam, and the maintenance/migration paths' honest
+    re-check): the cached OK is a fact about the catalog's SHAPE, and a schema
+    whose objects were replaced after the first check must be re-verified
+    rather than served the stale OK. ``None`` clears every schema."""
     if schema is None:
         _EMIT_OBJECTS_OK.clear()
-    else:
-        _EMIT_OBJECTS_OK.pop(schema, None)
+        return
+    for verdicts in _EMIT_OBJECTS_OK.values():
+        verdicts.pop(schema, None)
 
 
 def note_emit_carrier_width(schema: str, width: str) -> None:
-    """Drop a cached preflight verdict that was verified at another width.
+    """Drop every cached preflight verdict that was verified at another width.
 
     A live five-carrier read is the authority on the schema's current
     ``map_index`` domain. A worker that verified the pre-POST (``smallint``)
     object set must re-verify once the POST widening lands, or it would serve
     the stale OK and bypass the recreated-arbiter check (the botched-widening
     ``42P10`` state)."""
-    cached = _EMIT_OBJECTS_OK.get(schema)
-    if cached is not None and cached != width:
-        _EMIT_OBJECTS_OK.pop(schema, None)
+    for verdicts in _EMIT_OBJECTS_OK.values():
+        cached = verdicts.get(schema)
+        if cached is not None and cached != width:
+            verdicts.pop(schema, None)
 
 
 #: Every ``pg_get_indexdef`` / ``pg_get_constraintdef`` constant below is
@@ -357,8 +388,7 @@ def _expected_park_indexdef(schema: str, *, status_type_visible: bool) -> str:
 
 async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
     """The §2.1 whole-object-set catalog preflight (fail-closed; the object-set
-    checks are cached per schema and width, the width itself is re-read on
-    every call).
+    checks are cached per connection scope and schema).
 
     New bounded-emit code refuses before a body, child, cursor, or park
     write when the schema lacks ANY part of the post-fold ``01.00.42_01``
@@ -368,12 +398,17 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
     ``to_regclass`` presence of one object is insufficient. Ordinary
     unbounded behavior never runs this and pays nothing.
 
-    Every call revalidates the five-carrier ``map_index`` width with one
-    catalog read before consulting the cached verdict, and the object-set
-    checks themselves are cached per schema and width. A low-only bounded
-    worker never resolves a high identity, so this entry revalidation is the
-    only live width read that can drop its stale pre-POST OK after a widening
-    or a partial widening."""
+    A schema already verified at the irreversible terminal ``bigint`` width
+    is served straight from the cache, so per-step terminals and per-page
+    emits pay no catalog read. A schema still in the transitional pre-POST
+    ``smallint`` state revalidates the five-carrier width with one catalog
+    read per call before its cached verdict is consulted: that read is the
+    only live width check that can drop a low-only bounded worker's stale
+    pre-POST OK after a widening or a partial widening."""
+    verdicts = _scope_verdicts(conn)
+    if verdicts is not None and verdicts.get(schema) == _TERMINAL_CARRIER_WIDTH:
+        return
+
     from taskq.workflows._types import MapIndexSchemaError, resolve_map_index_domain
 
     try:
@@ -383,13 +418,13 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
         # same capability refusal as a missing object: never let the resolver's
         # raw schema error escape the bounded-emit door, and never keep a
         # stale verdict the mixed schema has invalidated.
-        _EMIT_OBJECTS_OK.pop(schema, None)
+        reset_emit_capability_cache(schema)
         raise WorkflowWorkerCapabilityError(
             f"{exc}. No body, child, cursor, or park write was made.",
             required_worker_schema=None,
         ) from exc
     width = "smallint" if domain == SMALLINT_MAX else "bigint"
-    if _EMIT_OBJECTS_OK.get(schema) == width:
+    if verdicts is not None and verdicts.get(schema) == width:
         return
 
     def _fail(detail: str, *, remedy: str | None = None) -> WorkflowWorkerCapabilityError:
@@ -579,4 +614,5 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
     ):
         raise _fail("jobs_wf_emit_park_idx is not the exact-park partial index definition")
 
-    _EMIT_OBJECTS_OK[schema] = width
+    if verdicts is not None:
+        verdicts[schema] = width
