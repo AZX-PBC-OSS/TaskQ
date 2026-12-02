@@ -252,23 +252,78 @@ FROM upd
 )
 
 
+# Guard the final 1 -> 0 transition against double-decrement races between
+# a parent's tx1 commit and its tx2 decrement (for example when
+# REDERIVE_SWEEP_SQL reconciles deps_pending from the edge ledger in that
+# window). When deps_pending > 1 the decrement remains O(1) with no edge
+# scan; only the final 1 -> 0 transition verifies that no parent edge is
+# missing, still non-terminal, or failed on a fail_closed edge, and that
+# no recorded fork-join reservation is still unwritten.
+_DECREMENT_ZERO_GUARD_SQL = """\
+  AND (
+      j.deps_pending > 1
+      OR (
+          NOT EXISTS (
+              SELECT 1
+              FROM {schema}.wf_edge e2
+              LEFT JOIN {schema}.jobs p2 ON p2.id = e2.parent_id
+              WHERE e2.child_id = j.id
+                AND e2.parent_id <> $1
+                AND (
+                    p2.id IS NULL
+                    OR p2.status NOT IN {terminal}
+                    -- A cancelled sibling resolves nothing (engine._run_tx2's
+                    -- cancelled arm skips the decrement), so it must never
+                    -- count toward the final 1 -> 0 transition.
+                    OR p2.status = 'cancelled'
+                    -- Failure terminals ('failed', 'crashed', 'abandoned')
+                    -- are absorbed only on collect/maybe edges; fail_closed
+                    -- (or any non-absorbing policy) must never fire over them.
+                    OR (
+                        p2.status <> 'succeeded'
+                        AND e2.failure_policy NOT IN ('collect', 'maybe')
+                    )
+                )
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements_text(
+                  CASE
+                      WHEN jsonb_typeof(j.metadata->'reserved_parents') = 'array'
+                      THEN j.metadata->'reserved_parents'
+                      ELSE '[]'::jsonb
+                  END
+              ) AS reserved(step_key)
+              WHERE NOT EXISTS (
+                  SELECT 1
+                  FROM {schema}.wf_edge re
+                  JOIN {schema}.jobs rp ON rp.id = re.parent_id
+                  WHERE re.child_id = j.id
+                    AND rp.step_key = reserved.step_key
+              )
+          )
+      )
+  )"""
+
 # tx2's guarded decrement: one atomic statement, the decrement owned
-# exclusively by this statement (the eighth rule: derived values are written
-# only by the statement that derives them). Guards, each load-bearing (the
-# pytest-gremlins mutation surface):
+# exclusively by this statement (derived values are written only by the
+# statement that derives them). Guards:
 #   * `j.deps_pending > 0` — the rowcount gate; flipping to `>= 0` produces
 #     the deps = -1 fingerprint (the join strands).
-#   * the flow-status EXISTS leg — the fire guard's leg (P3 rule 4); the
-#     dispatch fence + the finalize fence + this leg — any two are
-#     insufficient.
+#   * the flow-status EXISTS leg — the fire guard's leg; the dispatch fence,
+#     finalize fence, and this leg together prevent post-cancel fires.
 #   * the edge join — the edge ledger is the only decrement authority
 #     (counter-as-cache / ledger-as-truth).
+#   * `_DECREMENT_ZERO_GUARD_SQL` — prevents a concurrent rederive sweep from
+#     causing tx2 to drop deps_pending to 0 while another parent or reserved
+#     fork-join edge is still unresolved.
 #
 # A promoted nested map's reduce node finalizes through this same statement:
 # its edges point at the grandparent's join, so the grandparent's join
 # decrements in this same transaction — nested maps, hence a depth-N DAG,
 # stay expressible.
-DECREMENT_SQL = """\
+DECREMENT_SQL = (
+    """\
 WITH flow_alive AS (
     SELECT 1 AS ok
     FROM {schema}.jobs f
@@ -283,8 +338,12 @@ WHERE e.parent_id = $1
   AND j.deps_pending > 0
   AND j.status = 'pending'
   AND EXISTS (SELECT 1 FROM flow_alive)
+"""
+    + _DECREMENT_ZERO_GUARD_SQL
+    + """
 RETURNING j.id, j.deps_pending
 """
+)
 
 
 # The guarded fire: exactly-once via UNIQUE(join_job_id); premature fires
@@ -1372,7 +1431,8 @@ RETURNING j.id
 # the join row's terminal-block stamp — never the edge's declaration —
 # so the derivation can say 'failed' for the failed-closed run (the
 # envelope never lies).
-DECREMENT_ABSORBED_SQL = """\
+DECREMENT_ABSORBED_SQL = (
+    """\
 WITH flow_alive AS (
     SELECT 1 AS ok
     FROM {schema}.jobs f
@@ -1388,8 +1448,12 @@ WHERE e.parent_id = $1
   AND j.deps_pending > 0
   AND j.status = 'pending'
   AND EXISTS (SELECT 1 FROM flow_alive)
+"""
+    + _DECREMENT_ZERO_GUARD_SQL
+    + """
 RETURNING j.id, j.deps_pending
 """
+)
 
 
 # ── the deferral disposition's statement (the wf face of the vanilla
