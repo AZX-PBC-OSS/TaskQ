@@ -352,12 +352,17 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         as ``emit_batch(conn=...)``'s is — the same refusals, the same
         :class:`EmitTransactionError` — because a wrong-database read would
         answer ``{}`` ("no page committed") and re-emit page one."""
-        from taskq.workflows._emit import EMIT_CURSOR_KEY, verify_caller_transaction
+        from taskq.workflows._emit import (
+            EMIT_CURSOR_KEY,
+            caller_conn_guard,
+            verify_caller_transaction,
+        )
 
         statement = render_sql(SOURCE_CURSOR_SQL_TEMPLATE, self._wsql.schema)
         if conn is not None:
-            await verify_caller_transaction(conn, self._pool)
-            raw = await conn.fetchval(statement, self.job_id, EMIT_CURSOR_KEY)
+            async with caller_conn_guard(conn):
+                await verify_caller_transaction(conn, self._pool)
+                raw = await conn.fetchval(statement, self.job_id, EMIT_CURSOR_KEY)
         else:
             async with self._pool.acquire() as pooled:
                 raw = await pooled.fetchval(statement, self.job_id, EMIT_CURSOR_KEY)

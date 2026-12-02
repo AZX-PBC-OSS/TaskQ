@@ -127,6 +127,9 @@ class _RecordingPool:
             return None
 
         async def fetchrow(self, query: str, *args: object) -> dict[str, object]:
+            assert "progress_seq" in query, (
+                f"_Acquired models the progress-sequence write only; got {query[:120]!r}"
+            )
             self._pool.statements.append(query)
             return {"progress_seq": 1}
 

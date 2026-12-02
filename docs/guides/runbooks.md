@@ -612,6 +612,17 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
   ```
 
 - The admin `/jobs` page shows the per-row lease facts and holding worker. Its display-only `expired` badge is the immediate `lock_expires_at`/`cancel_phase` check, not the gauge's grace-ladder predicate, so a cancelling row inside the ladder can carry the badge without being a zombie.
+- **A long-running caller-owned emit is a benign cause that reads exactly like this.** `ctx.emit_batch(conn=...)` writes its page inside the caller's own transaction, and that row write is a lock held until the caller commits — so the worker's heartbeat cannot renew the source row and its lease freezes at the emit instant. The reclaim sweep does not treat that as abandonment: it grants the row one ordinary lease (`taskq_jobs_caller_page_deferrals_total` rises for the actor) and leaves it to the holder's next renewal. A caller that keeps working past the lease therefore shows up here until it commits or rolls back. Confirm the shape before hunting a zombie:
+
+  ```sql
+  SELECT pid, state, xact_start, now() - xact_start AS xact_age,
+         left(query, 120) AS query
+  FROM pg_stat_activity
+  WHERE xact_start IS NOT NULL AND now() - xact_start > interval '60 seconds'
+  ORDER BY xact_start;
+  ```
+
+  A matching long-lived idle-in-transaction backend on the caller's connection, together with `taskq_jobs_caller_page_deferrals_total` moving and `heartbeat-lease-renewal-skipped` lines naming the skipped count, is that cause. The remedy is on the caller: keep a `conn=` transaction short (one page per commit is the documented shape).
 
 - If the stuck rows are workflow nodes with a cancel in flight, the workflow
   engine's own failures are named: `workflow-cancel-terminal-failed` (the
@@ -642,6 +653,34 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
 2. If the reclaim sweep is stalled or timing out: follow [TaskQPromotionStalled](#taskqpromotionstalled) and [TaskQSweepTimeouts](#taskqsweeptimeouts); fix the sweep/database; the zombies are a symptom.
 3. If the sweep is healthy and the count still regrows: jobs are repeatedly outliving their lease: the lease (`lock_lease`-shaped settings) is shorter than the actor's real run time and heartbeats are not renewing fast enough. Check `TaskQLockExpiringSoon` (it reads the measured lease left at each renewal: `lock_lease` minus the gap since the previous one, so firing means renewals are landing late, from a slow heartbeat pool, failed ticks or a blocked event loop; `taskq_worker_event_loop_lag_seconds` and `taskq_heartbeat_misses_total` say which) and widen the lease/heartbeat budget for those actors; do not restart workers to "clear" the gauge: the same jobs will zombie again.
 4. Confirm recovery: `taskq_jobs_running_lease_expired` returns to 0 and stays there across several sweep intervals.
+
+---
+
+## TaskQLeaseRenewalSkipsAtRisk
+
+**What fired.** `rate(taskq_heartbeat_lease_renewal_skipped_total{at_risk="true"}[5m]) > 0` for 15 minutes: heartbeat beats are stepping over due job locks whose remaining lease will lapse before the next beat can renew them. The renewal is one lock-first statement whose losers are `SKIP LOCKED`, so a row another transaction holds is simply not renewed by this beat — and it may be far below the renewal threshold, which is why this series exists beside `TaskQLockExpiringSoon` (that histogram is a beat-cadence measure and cannot see a row the beat never touched).
+
+**What it usually is.** A caller-owned emit transaction: `ctx.emit_batch(conn=...)` writes its page inside the caller's own transaction, and that row write is a lock held until the caller commits. The heartbeat cannot renew the source row, its lease freezes at the emit instant, and the reclaim sweep grants it one lease instead of reclaiming it (`taskq_jobs_caller_page_deferrals_total` rises for the actor, and the `recovery_reclaim_deferred` line names the count). That is the protocol working — the series is a warning precisely so an operator sees it *before* [TaskQRunningLeaseExpired](#taskqrunningleaseexpired) pages five minutes after a real expiry.
+
+**How to confirm.**
+
+- Metrics: `taskq_heartbeat_lease_renewal_skipped_total{at_risk="true"}` beside `taskq_jobs_caller_page_deferrals_total`. Deferrals moving with the skips is the caller-owned-transaction shape; skips with **no** deferrals are ordinary row contention (another beat, a terminal write) and usually clear on their own.
+- Structured log: the `heartbeat-lease-renewal-skipped` line names the skipped count and the at-risk share for the beat.
+- SQL: the transactions holding the rows (a long-lived `idle in transaction` backend on the caller's connection is the signature):
+
+  ```sql
+  SELECT pid, state, xact_start, now() - xact_start AS xact_age,
+         left(query, 120) AS query
+  FROM pg_stat_activity
+  WHERE xact_start IS NOT NULL AND now() - xact_start > interval '60 seconds'
+  ORDER BY xact_start;
+  ```
+
+**How to remediate.**
+
+1. If the holders are caller-owned emit transactions: shorten them. The documented shape is one page per commit (`async with conn.transaction(): ... emit_batch(..., conn=conn)`); a body that keeps application work in the same transaction as many pages holds the row — and the run's admission lock — for the whole span.
+2. If no caller transaction is visible, treat it as ordinary lock contention: check for a stalled heartbeat pool or a blocked event loop (`taskq_worker_event_loop_lag_seconds`, `taskq_heartbeat_misses_total`) before widening any interval.
+3. Confirm recovery: the at-risk rate returns to 0 and `taskq_jobs_caller_page_deferrals_total` stops climbing.
 
 ---
 

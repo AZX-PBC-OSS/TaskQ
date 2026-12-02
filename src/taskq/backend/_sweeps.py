@@ -145,6 +145,7 @@ from taskq.constants import (
 from taskq.obs import (
     get_logger,
     log_state_change,
+    record_caller_page_deferrals,
     record_deadline_exceeded_swept,
     record_reclaimed_jobs,
     record_sweep_unexpected_error,
@@ -727,12 +728,14 @@ snap AS MATERIALIZED (
 -- that never renews sees it reclaimed when the granted lease lapses, one
 -- lease later than before. Bounded: one grant per committed caller page,
 -- and its candidate set is the arms' own index-driven snap -- never a scan
--- over the mark. A marked row that is ALSO cancel-flagged keeps its cancel
--- columns untouched here (this grant writes only the lease and the mark), so
--- the cancel arms own it as soon as the granted lease lapses. The CTE is
--- deliberately unreferenced: a data-modifying CTE still runs exactly once,
--- and the release below sees the mark (a statement cannot read its own
--- write), so no row can be both granted and released.
+-- over the mark. Both reclaim arms exclude every workflow node that
+-- carries the cancel carrier, so a cancel-flagged workflow row is never a
+-- grant candidate here; the workflow estate's cancelled-claim sweep owns it.
+-- The grant's own rows are returned (id + actor) so the caller can count and
+-- log the deferral after the transaction: a grant writes no attempt and no
+-- event, so without this the deferral is invisible except as a lease that
+-- moved. The reclaim UPDATE below wraps in ``reclaimed`` and the two row sets
+-- are UNIONed at the tail, each arm tagged by which one produced it.
 held_page AS MATERIALIZED (
     UPDATE "{schema}".jobs AS j
     SET last_heartbeat_at = clock_timestamp(),
@@ -741,7 +744,9 @@ held_page AS MATERIALIZED (
     FROM snap
     WHERE j.id = snap.id
       AND {caller_emit_hold}
-)
+    RETURNING j.id, j.actor
+),
+reclaimed AS (
 UPDATE "{schema}".jobs j
 SET status = CASE
         -- Operator intent outranks retry budget. The cancel arm is
@@ -871,7 +876,15 @@ RETURNING j.id, j.status, j.attempt, j.started_at, j.actor,
           -- row on purpose: no SET arm of this statement touches them, so the
           -- two versions are the same value and an OLD read would only spell
           -- the same thing twice.
-          snap.reason AS reclaim_reason, clock_timestamp() AS now_ts"""
+          snap.reason AS reclaim_reason, clock_timestamp() AS now_ts
+)
+-- The deferral rows ride the same result set (nine columns, matching
+-- ``reclaimed``'s RETURNING): a grant never writes a status, so
+-- ``status IS NULL`` is the arm tag the reader partitions on.
+SELECT * FROM reclaimed
+UNION ALL
+SELECT id, NULL, NULL, NULL, actor, NULL, NULL, NULL, NULL
+FROM held_page"""
 
 #: The sweep with its shared fragments bound, still carrying ``{schema}``
 #: for the caller. The fragments are substituted by name rather than
@@ -1801,7 +1814,16 @@ async def sweep_expired_locks(
             claim_lease.total_seconds(),
         )
 
-        if rows:
+        # Partition BEFORE the write block: a deferral grant writes no attempt
+        # and no event, and the wake notify belongs to a real reclaim. Both
+        # sets come back in one statement (the single-round-trip contract),
+        # tagged by the status column a grant never touches.
+        reclaimed_rows = [row for row in rows if row["status"] is not None]
+        deferred_counts: Counter[str] = Counter(
+            str(row["actor"]) for row in rows if row["status"] is None
+        )
+
+        if reclaimed_rows:
             job_ids: list[JobId] = []
             attempts: list[int] = []
             started_ats: list[datetime | None] = []
@@ -1813,7 +1835,7 @@ async def sweep_expired_locks(
             # read from the reclaim UPDATE's OLD row (see _SWEEP_1_SQL).
             due_ats: list[datetime | None] = []
 
-            for rec in rows:
+            for rec in reclaimed_rows:
                 job_id: JobId = JobId(rec["id"])
                 new_status: str = rec["status"]
                 attempt: int = rec["attempt"]
@@ -1907,8 +1929,22 @@ async def sweep_expired_locks(
             count=len(reclaimed),
             schema=schema,
         )
+    # The deferral is its own signal: the row was NOT reclaimed, it was handed
+    # one lease because a caller-owned transaction still holds it. Counting it
+    # beside the reclaims (or not at all) hid a fleet slowly accumulating pages
+    # it cannot renew. It also writes no wake notify: nothing became
+    # dispatchable.
+    for actor_name, deferred in deferred_counts.items():
+        record_caller_page_deferrals(actor=actor_name, count=deferred)
+    if deferred_counts:
+        logger.info(
+            "recovery_reclaim_deferred",
+            kind="recovery_reclaim_deferred",
+            count=sum(deferred_counts.values()),
+            schema=schema,
+        )
 
-    return len(rows)
+    return len(reclaimed)
 
 
 async def sweep_deadline_exceeded(

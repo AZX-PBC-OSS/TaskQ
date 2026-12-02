@@ -114,10 +114,10 @@ _EXPECTED_TRIGGER_WHEN = "WHEN (OLD.status = 'scheduled' AND NEW.status = 'pendi
 #: renderer.
 _EXPECTED_COMPLETE_J_CALLER_SAFE = (
     "j.status OPERATOR(pg_catalog.=) 'scheduled' "
-    'AND j.metadata OPERATOR(pg_catalog.@>) \'{"blocking_reason":"backpressure"}\'::jsonb '
+    'AND j.metadata OPERATOR(pg_catalog.@>) \'{"blocking_reason":"backpressure"}\'::pg_catalog.jsonb '
     "AND j.metadata OPERATOR(pg_catalog.@>) "
-    '\'{"wf_deferral":{"signal":"EmitBackpressure","consume_budget":false,"attempt":0}}\'::jsonb '
-    'AND j.metadata OPERATOR(pg_catalog.@>) \'{"wf_emit_backpressure":{"version":1}}\'::jsonb '
+    '\'{"wf_deferral":{"signal":"EmitBackpressure","consume_budget":false,"attempt":0}}\'::pg_catalog.jsonb '
+    'AND j.metadata OPERATOR(pg_catalog.@>) \'{"wf_emit_backpressure":{"version":1}}\'::pg_catalog.jsonb '
     "AND j.step_key IS NOT NULL "
     "AND j.step_key OPERATOR(pg_catalog.<>) '__flow__' "
     "AND j.metadata OPERATOR(pg_catalog.?) 'flow_id'"
@@ -127,13 +127,14 @@ _EXPECTED_COMPLETE_J_CALLER_SAFE = (
 #: tokens the leaf uses: replacing every qualified operator reference with
 #: its bare spelling MUST reproduce the shared renderer's output exactly
 #: (the structural one-design binding; a leg drift in either spelling
-#: reds). The map is complete because the leaf's operator vocabulary is
-#: exactly these four tokens.
+#: reds). The map is complete because the leaf's vocabulary is exactly
+#: these four operators plus the one literal's ``jsonb`` cast target.
 _CALLER_SAFE_OPERATOR_INVERSE = (
     (" OPERATOR(pg_catalog.=) ", " = "),
     (" OPERATOR(pg_catalog.@>) ", " @> "),
     (" OPERATOR(pg_catalog.<>) ", " <> "),
     (" OPERATOR(pg_catalog.?) ", " ? "),
+    ("::pg_catalog.jsonb", "::jsonb"),
 )
 
 #: Every operator token the caller-run admission statements must NOT

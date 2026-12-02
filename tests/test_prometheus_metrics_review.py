@@ -638,6 +638,7 @@ _ALERT_RESULT: dict[str, tuple[dict[str, str], float]] = {
     "TaskQFailedJobRateHigh": ({}, 0.5),
     "TaskQRetryRateHigh": ({}, 1.0),
     "TaskQAbandonedJobs": ({"actor": "probe_uncancellable_actor"}, 0.0167),
+    "TaskQLeaseRenewalSkipsAtRisk": ({"at_risk": "true"}, 0.0167),
     "TaskQLockExpiringSoon": ({}, 0.0),
     "TaskQLeaderSplitBrainOrNoLeader": ({}, 2.0),
     "TaskQDispatchLatencyHigh": ({"queue": "probe_queue"}, 0.095),
@@ -853,6 +854,20 @@ def _build_promtool_cases(live: Exposition) -> list[dict[str, Any]]:
                 ("taskq_jobs_abandoned_total", {"actor": "probe_uncancellable_actor"}, "0+1x30"),
             ],
             "8m",
+        )
+    )
+
+    cases.append(
+        _firing_case(
+            "TaskQLeaseRenewalSkipsAtRisk",
+            [
+                (
+                    "taskq_heartbeat_lease_renewal_skipped_total",
+                    {"at_risk": "true"},
+                    "0+1x60",
+                ),
+            ],
+            "22m",
         )
     )
 
@@ -1466,7 +1481,7 @@ def test_harness_series_are_bound_to_the_served_exposition(
     catch-up window swallows the probes' staged backlog, and the
     wf-progress gauge whose observable emission is the maintenance
     leader's admin-surface sample, never a worker scrape) - and the case
-    counts must be the honest 25 firing + 12 healthy guards covering
+    counts must be the honest 26 firing + 12 healthy guards covering
     every shipped rule (the consolidation's 25-rule estate: the
     claim-latency degradation and the workflow blocked-stuck both
     landed)."""
@@ -1474,8 +1489,8 @@ def test_harness_series_are_bound_to_the_served_exposition(
     cases = _build_promtool_cases(live)
     firing = [c for c in cases if c["alert_rule_test"][0]["exp_alerts"]]
     guards = [c for c in cases if not c["alert_rule_test"][0]["exp_alerts"]]
-    assert (len(firing), len(guards)) == (25, 12), (
-        f"the harness must stay 25 firing + 12 guards, got {len(firing)} + {len(guards)}"
+    assert (len(firing), len(guards)) == (26, 12), (
+        f"the harness must stay 26 firing + 12 guards, got {len(firing)} + {len(guards)}"
     )
     for case in cases:
         for input_entry in case["input_series"]:

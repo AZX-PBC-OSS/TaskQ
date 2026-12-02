@@ -139,6 +139,13 @@ async def run(
     ``None`` (default) keeps the PG 18 floor render safe behind a pooler;
     pass ``prefer_sql=False`` on a known direct PG 19 pool to use
     ``ON CONFLICT DO SELECT``. See :class:`taskq.workflows._sql.WorkflowSql`.
+
+    This door builds no claim lease, so it is a dev/in-process driver: a body
+    that emits with ``conn=`` (``ctx.emit_batch(conn=...)``) is refused here,
+    because the caller-owned cursor checkpoint re-stamps that lease. A
+    ``ctx.cursor(conn=...)`` read writes nothing and remains available. Run an
+    emitting workflow under a fleet worker, or drive it with an explicit
+    ``FlowRunner(..., lock_lease=...)``.
     """
     from taskq.constants import check_priority_domain
 

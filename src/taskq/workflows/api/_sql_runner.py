@@ -20,7 +20,6 @@ from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
 from taskq.workflows._sql_barrier import WF_BARRIER_SOURCE_KEY, WF_BARRIER_STEPS_KEY
 from taskq.workflows._sql_claim import current_claim_join, fence_current_claim_sql
-from taskq.workflows._sql_finalize import EXIT_SKIP_SQL_TEMPLATE as EXIT_SKIP_SQL_TEMPLATE
 from taskq.workflows._sql_finalize import validated_reservation_width
 from taskq.workflows._sql_status import absorbed_exists, ordinary_member_predicate
 from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
@@ -806,17 +805,12 @@ WHERE (j.metadata->>'flow_id')::uuid = $1
 #: 162k materialized, and only the inlined cost grows with the chain's depth.
 #:
 #: EVERY ``jobs`` reference here carries a ``step_key IS NOT NULL`` leg beside
-#: its ``metadata ? 'flow_id'`` leg — the house rule ``_sql_status`` states for
-#: ``ordinary_member_predicate`` (there spelled ``step_key <> '__flow__'``; both
-#: make the partial predicate provable): the legs stay at each site because they
-#: are what lets the planner prove ``jobs_wf_flow_nodes_idx`` serves the read. A reference that states only the ``flow_id`` legs is not provable
-#: against that index's predicate, and the planner's only remaining path is a
-#: sequential scan of the whole ``jobs`` table — re-paid at every recursion
-#: level, so one operator retry of one run costs the estate's row count times
-#: the chain's depth, inside the transaction holding the root's ``FOR UPDATE``.
-#: The legs are index provability, never a narrower relation: an edge's child
-#: and a barrier row are both node rows, so ``step_key`` is non-null on every
-#: row these arms can return.
+#: its ``metadata ? 'flow_id'`` leg (the house rule ``_sql_status`` states for
+#: ``ordinary_member_predicate``): without both the planner cannot prove
+#: ``jobs_wf_flow_nodes_idx`` and falls back to a sequential scan of the whole
+#: table, re-paid at every recursion level. The legs are index provability,
+#: never a narrower relation — an edge's child and a barrier row are both node
+#: rows, so ``step_key`` is non-null on every row these arms return.
 RETRY_DESCENDANTS_SQL = (
     """
 WITH RECURSIVE links(parent_key, child_key) AS MATERIALIZED (
@@ -831,7 +825,7 @@ WITH RECURSIVE links(parent_key, child_key) AS MATERIALIZED (
       AND c.metadata ? 'flow_id'
       AND c.step_key IS NOT NULL
     UNION ALL
-    SELECT b.metadata->>'"""
+    SELECT b.metadata->>'"""  # noqa: S608  # Why: the schema identifier is validated at render and every value is $N-bound; the barrier-aware predicate is composed from the barrier module's own fixed metadata-key constants.
     + WF_BARRIER_SOURCE_KEY
     + """', b.step_key
     FROM {schema}.jobs b
@@ -900,7 +894,8 @@ WHERE id = $1
 #: key) matched and had its result deleted — the display's false-skip lie, and
 #: a foreign writer's data destroyed. Containment matches the true envelope
 #: only: a false/"no" envelope survives untouched.
-RETRY_SKIP_REARM_SQL_TEMPLATE = """
+RETRY_SKIP_REARM_SQL_TEMPLATE = (
+    """
 UPDATE {schema}.jobs
 SET status = 'pending',
     result = NULL,
@@ -913,13 +908,23 @@ SET status = 'pending',
     -- into the re-armed attempt.
     cancel_phase = 0,
     cancel_requested_at = NULL,
-    -- Manual re-arm defensive strip: clear the same stale episode keys as
-    -- RETRY_NODE_CAS_SQL_TEMPLATE so the re-armed row is an ordinary live row.
-    metadata = metadata - 'wf_emit_reservation'
+    -- Clear stale episode keys; re-derive blocking_reason below when
+    -- deps_pending > 0 so an exit-skipped barrier preserves its wait marker.
+    metadata = (
+        metadata - 'wf_emit_reservation'
         - 'wf_caller_emit_hold'
         - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
         - 'wf_not_draining'
         - 'cancel_phase' - 'peer_cancel'
+    ) || CASE
+            WHEN deps_pending > 0 THEN jsonb_build_object(
+                'blocking_reason',
+                CASE WHEN metadata ? '"""
+    + WF_BARRIER_SOURCE_KEY
+    + """' THEN 'chain_barrier' ELSE 'join' END
+            )
+            ELSE '{}'::jsonb
+        END
 WHERE (metadata->>'flow_id')::uuid = $1
   -- Index provability, never a narrower write set (RETRY_DESCENDANTS_SQL's note).
   AND metadata ? 'flow_id'
@@ -928,6 +933,7 @@ WHERE (metadata->>'flow_id')::uuid = $1
   AND step_key <> '__flow__'
 RETURNING id
 """
+)
 
 
 async def wf_conn_fetchval(pool: asyncpg.Pool, schema: str, query: str, *args: object) -> Any:

@@ -590,13 +590,15 @@ def test_the_barrier_migration_is_index_only_and_declares_its_probes() -> None:
 
     assert migration.key == "01.00.45_01:pre"
     assert migration.use_transaction is True
-    assert len(bodies) == 3, bodies
+    assert len(bodies) == 4, bodies
     assert all(body.upper().lstrip().startswith("CREATE INDEX") for body in bodies), bodies
     assert all("ALTER TABLE" not in body.upper() for body in bodies), bodies
 
     assert "jobs_wf_chain_barrier_idx" in rendered
     assert "jobs_wf_chain_barrier_walk_idx" in rendered
     assert "jobs_wf_active_step_idx" in rendered
+    assert "jobs_wf_static_step_idx" in rendered
+    assert "map_index IS NULL" in rendered
     assert "deps_pending > 0" in rendered
     assert 'metadata @> \'{"blocking_reason": "chain_barrier"}\'::jsonb' in rendered
     assert "status IN ('pending', 'scheduled', 'running')" in rendered
@@ -627,6 +629,7 @@ async def test_the_barrier_indexes_apply_on_top_of_the_previous_train(pg_dsn: st
                     "jobs_wf_chain_barrier_idx",
                     "jobs_wf_chain_barrier_walk_idx",
                     "jobs_wf_active_step_idx",
+                    "jobs_wf_static_step_idx",
                 ],
             )
         }
@@ -634,11 +637,13 @@ async def test_the_barrier_indexes_apply_on_top_of_the_previous_train(pg_dsn: st
             "jobs_wf_chain_barrier_idx",
             "jobs_wf_chain_barrier_walk_idx",
             "jobs_wf_active_step_idx",
+            "jobs_wf_static_step_idx",
         }
         assert "deps_pending > 0" in definitions["jobs_wf_chain_barrier_idx"]
         assert "chain_barrier" in definitions["jobs_wf_chain_barrier_idx"]
         assert "deps_pending > 0" in definitions["jobs_wf_chain_barrier_walk_idx"]
         assert "step_key" in definitions["jobs_wf_active_step_idx"]
+        assert "map_index IS NULL" in definitions["jobs_wf_static_step_idx"]
         assert await migrate_mod.list_invalid_indexes(conn, schema) == []
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

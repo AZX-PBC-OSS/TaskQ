@@ -176,6 +176,9 @@ class _CountingConn:
         self.jobs_fetch_sqls: list[str] = []
 
     async def fetchrow(self, sql: str, *args: object) -> Any:
+        assert "run_reservations" in sql, (
+            f"_CountingConn models the flows-status node read only; got {sql[:120]!r}"
+        )
         return {
             "status": "running",
             "actor": "wf-scenario",

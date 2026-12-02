@@ -131,7 +131,7 @@ jobs:
 
   type-probes:
     # The negative type-probe corpus: the workflows API's wrong-shape
-    # calls MUST red on BOTH pinned checkers (pyright 1.1.414 + ty 0.0.85
+    # calls MUST red on BOTH pinned checkers (pyright 1.1.414 + ty 0.0.112
     # — the `typeprobe` group, pinned exactly; the exclude-newer
     # quarantine is waived for ty because the pin IS the review). The
     # corpus is checked under tests/typeprobe's own pyrightconfig.json —

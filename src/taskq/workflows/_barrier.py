@@ -34,6 +34,7 @@ from taskq._json import loads as _json_loads
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql import WAKE_NOTIFY_QUEUES_SQL
 from taskq.constants import wake_channel
+from taskq.obs import get_logger, record_chain_barrier_settled
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.api._ctx import StepContext
 from taskq.workflows.api._runner_errors import ChainBarrierConservationError
@@ -42,11 +43,14 @@ from taskq.workflows.chain import ChainBarrierSummary
 __all__ = [
     "BarrierSettle",
     "chain_barrier_body",
+    "record_chain_barrier_settlements",
     "release_ready_chain_barriers",
     "settle_chain_barriers",
     "stamp_failed_chain_barrier",
     "sweep_chain_barriers",
 ]
+
+logger = get_logger(__name__)
 
 #: The batch bound the healer's candidate window takes when the caller names
 #: none (the sweep threads its own ``DEFAULT_BATCH_SIZE``; this default keeps
@@ -57,14 +61,30 @@ _DEFAULT_SWEEP_BATCH: int = 200
 @dataclass(frozen=True, slots=True)
 class BarrierSettle:
     """One settle statement's report: the barriers it released and the ones it
-    fenced, both counted from the statement's own RETURNING sets."""
+    fenced, both counted from the statement's own RETURNING sets.
+
+    The two fence classes are kept apart because they mean different things to
+    an operator: ``failed_parent`` is a chain that failed (the barrier's own
+    record names the row), ``flow_dead`` is a run that terminalized with its
+    barrier still armed. :attr:`fenced` stays the sum for callers that only
+    want the count.
+    """
 
     released: int
-    fenced: int
+    fenced_failed_parent: int
+    fenced_flow_dead: int
+
+    @property
+    def fenced(self) -> int:
+        return self.fenced_failed_parent + self.fenced_flow_dead
 
 
 async def settle_chain_barriers(
-    conn: ConnLike, wsql: WorkflowSql, barrier_ids: Sequence[JobId]
+    conn: ConnLike,
+    wsql: WorkflowSql,
+    barrier_ids: Sequence[JobId],
+    *,
+    seat: str,
 ) -> BarrierSettle:
     """Settle *barrier_ids* in the caller's transaction: release the ones whose
     chain has completely and cleanly drained, fence the ones whose chain failed
@@ -74,16 +94,44 @@ async def settle_chain_barriers(
     for its stripped marker and zeroed counter, so no insert trigger fires and
     the claim round needs the wake-up to see it. ``pg_notify`` rides the same
     transaction: nothing is delivered before the release commits.
+
+    *seat* names which caller settled (``reactive`` inside a finalize's tx2,
+    ``healer`` in the sweep arm) and rides the settlement counter and the log
+    event, so an operator can tell a healthy reactive release from the healer
+    catching a crash window.
     """
     if not barrier_ids:
-        return BarrierSettle(released=0, fenced=0)
+        return BarrierSettle(released=0, fenced_failed_parent=0, fenced_flow_dead=0)
     row = await conn.fetchrow(wsql.chain_barrier_settle, list(barrier_ids))
     assert row is not None  # the statement always returns its summary row
-    released = int(row["released"])
+    settled = BarrierSettle(
+        released=int(row["released"]),
+        fenced_failed_parent=int(row["fenced_failed_parent"]),
+        fenced_flow_dead=int(row["fenced_flow_dead"]),
+    )
     queues = [str(queue) for queue in row["released_queues"] or ()]
     if queues:
         await conn.execute(WAKE_NOTIFY_QUEUES_SQL, wake_channel(wsql.schema), queues)
-    return BarrierSettle(released=released, fenced=int(row["fenced"]))
+    record_chain_barrier_settlements(settled, seat=seat)
+    return settled
+
+
+def record_chain_barrier_settlements(settled: BarrierSettle, *, seat: str) -> None:
+    """Count (and log) one settle's outcomes, apart by class and seat."""
+    for outcome, count in (
+        ("released", settled.released),
+        ("failed_parent", settled.fenced_failed_parent),
+        ("flow_dead", settled.fenced_flow_dead),
+    ):
+        if not count:
+            continue
+        record_chain_barrier_settled(count, outcome=outcome, seat=seat)
+        logger.info(
+            "wf.chain_barrier_settled",
+            outcome=outcome,
+            seat=seat,
+            count=count,
+        )
 
 
 async def release_ready_chain_barriers(
@@ -93,7 +141,9 @@ async def release_ready_chain_barriers(
     finished emitting. While the source is still streaming the probe matches
     nothing and this returns without touching the barrier row."""
     rows = await conn.fetch(wsql.chain_barrier_release_probe, flow_id)
-    return await settle_chain_barriers(conn, wsql, [JobId(row["id"]) for row in rows])
+    return await settle_chain_barriers(
+        conn, wsql, [JobId(row["id"]) for row in rows], seat="reactive"
+    )
 
 
 async def stamp_failed_chain_barrier(
@@ -106,8 +156,18 @@ async def stamp_failed_chain_barrier(
 ) -> None:
     """Fence the armed barriers that drain the failed row — a fail-closed run
     must never reach downstream work, and the record must say which row broke
-    the chain."""
-    await conn.execute(wsql.chain_barrier_failed_stamp, flow_id, step_key, failed_node_id)
+    the chain.
+
+    Reads the statement's own RETURNING: a fence that stamped nothing is the
+    common case (this run has no armed barrier draining *step_key*) and must
+    not be counted as one.
+    """
+    rows = await conn.fetch(wsql.chain_barrier_failed_stamp, flow_id, step_key, failed_node_id)
+    if rows:
+        record_chain_barrier_settlements(
+            BarrierSettle(released=0, fenced_failed_parent=len(rows), fenced_flow_dead=0),
+            seat="reactive",
+        )
 
 
 async def sweep_chain_barriers(
@@ -117,31 +177,22 @@ async def sweep_chain_barriers(
     ``SKIP LOCKED`` so the pass never waits on a finalizer already settling a
     row.
 
-    The batch is a walk, not a repeated window: it seeks strictly past the
-    cursor it persisted last pass (``wf_rootless_sweep_state``'s
-    ``wf_chain_barrier`` arm, advanced in this same transaction) and rewinds
-    when it finds nothing above it. So each pass examines at most *batch_size*
-    armed rows, and every armed barrier is reached within
-    ``ceil(armed / batch_size)`` passes — a crash window behind a front of
-    long-lived chains is healed without either a starving window or an
-    unbounded read. A walk that came back empty found the end of the armed
-    range and rewound itself, so it is walked once more in the same pass: the
-    cycle never spends a pass doing nothing, and a single healer pass still
-    heals a crash window behind an exhausted cursor. An estate with no armed
-    barrier walks an empty partial index once and stops. A barrier whose chain
-    is still draining is left armed for the reactive seat, which is the common
-    path.
+    The batch is a CYCLE, not a repeated window: the walk captures the newest
+    armed barrier as a ceiling, seeks strictly past the persisted lower bound
+    up to it, and advances the lower bound by one batch per pass — so each pass
+    examines at most *batch_size* armed rows while a front of long-lived
+    barriers is visited once. When a pass visits the ceiling (or finds nothing
+    left below it) the cycle closes and the next pass starts again from the
+    front, so every still-armed barrier is revisited within
+    ``ceil(armed at cycle start / batch_size)`` passes however fast new runs
+    arrive — a crash window behind a steady arrival stream is healed instead of
+    being pushed forward forever. A barrier whose chain is still draining is
+    left armed for the reactive seat, which is the common path.
     """
     row = await conn.fetchrow(wsql.chain_barrier_sweep_candidates, batch_size)
     assert row is not None  # the statement always returns its one summary row
     ids = [JobId(value) for value in row["ids"] or ()]
-    if not ids and row["resumed"]:
-        # The walk found nothing above a non-empty cursor and rewound itself;
-        # the next walk starts from the beginning of the armed range.
-        row = await conn.fetchrow(wsql.chain_barrier_sweep_candidates, batch_size)
-        assert row is not None
-        ids = [JobId(value) for value in row["ids"] or ()]
-    return await settle_chain_barriers(conn, wsql, ids)
+    return await settle_chain_barriers(conn, wsql, ids, seat="healer")
 
 
 _barrier_bodies: weakref.WeakValueDictionary[

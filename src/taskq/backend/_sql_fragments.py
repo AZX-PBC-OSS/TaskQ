@@ -299,9 +299,9 @@ def _render_park_legs(alias: str, first: int) -> str:
 #: binding to :func:`emit_park_predicate`).
 _PARK_LEGS_CALLER_SAFE: Final[tuple[str, ...]] = (
     "{q}status OPERATOR(pg_catalog.=) 'scheduled'",
-    '{q}metadata OPERATOR(pg_catalog.@>) \'{"blocking_reason":"backpressure"}\'::jsonb',
-    '{q}metadata OPERATOR(pg_catalog.@>) \'{"wf_deferral":{"signal":"EmitBackpressure","consume_budget":false,"attempt":0}}\'::jsonb',
-    '{q}metadata OPERATOR(pg_catalog.@>) \'{"wf_emit_backpressure":{"version":1}}\'::jsonb',
+    '{q}metadata OPERATOR(pg_catalog.@>) \'{"blocking_reason":"backpressure"}\'::pg_catalog.jsonb',
+    '{q}metadata OPERATOR(pg_catalog.@>) \'{"wf_deferral":{"signal":"EmitBackpressure","consume_budget":false,"attempt":0}}\'::pg_catalog.jsonb',
+    '{q}metadata OPERATOR(pg_catalog.@>) \'{"wf_emit_backpressure":{"version":1}}\'::pg_catalog.jsonb',
     "{q}step_key IS NOT NULL",
     "{q}step_key OPERATOR(pg_catalog.<>) '__flow__'",
     "{q}metadata OPERATOR(pg_catalog.?) 'flow_id'",

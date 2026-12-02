@@ -95,6 +95,9 @@ class _StubRedis:
 
 class _StubConn:
     async def fetchrow(self, query: str, *args: object) -> dict[str, Any]:
+        assert "progress_seq" in query, (
+            f"_StubConn models the job-progress read only; got {query[:120]!r}"
+        )
         return {"status": "running", "progress_seq": 5, "progress_state": {"step": 5}}
 
 

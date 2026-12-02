@@ -176,6 +176,9 @@ class _FakeConn:
         return self._records
 
     async def fetchrow(self, sql: str, *args: object) -> dict[str, object] | None:
+        assert "status = 'failed'" in sql, (
+            f"_FakeConn models the fail-write statement only; got {sql[:120]!r}"
+        )
         self.fail_writes.append((sql, args))
         return {"id": 1, "attempt": 1}
 

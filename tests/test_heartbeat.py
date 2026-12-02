@@ -2362,6 +2362,9 @@ class _SlowConn(FakeConn):
         self._fail_on = fail_on
 
     async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+        assert "lock_expires_at = clock_timestamp() + $2" in sql, (
+            f"_SlowConn models the lock-renewal statement only; got {sql[:120]!r}"
+        )
         self.statement_calls.append((sql, args))
         self.fetchrow_calls.append((sql, args))
         if self._fail_on is not None and len(self.statement_calls) == self._fail_on:

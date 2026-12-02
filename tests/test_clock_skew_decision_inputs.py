@@ -211,13 +211,17 @@ async def test_renewal_gate_judged_in_the_lease_domain_under_python_clock_skew(
     # threshold). No Python timestamp crosses this boundary - the pin
     # fails if one ever does (see the mutation note in the module
     # docstring).
-    await clean_pg_conn.execute(
+    renewed = await clean_pg_conn.fetchrow(
         jobs_lock_sql,
         worker_id,
         _LEASE,
         [],
         _THRESHOLD,
     )
+    # The statement's own report of the gate's verdict — the same row the
+    # heartbeat's renewal path reads.
+    assert renewed is not None
+    assert int(renewed["renewed_count"]) == (1 if server_renews else 0), dict(renewed)
 
     pg_now_after, lease_after = await _read_lease_with_clock(clean_pg_conn, schema, job_id)
 

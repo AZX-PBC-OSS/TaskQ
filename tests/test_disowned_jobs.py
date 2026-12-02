@@ -306,6 +306,9 @@ class _RecordingConn:
         return "UPDATE 1"
 
     async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+        assert "lock_expires_at = clock_timestamp() + $2" in sql, (
+            f"_RecordingConn models the lock-renewal statement only; got {sql[:120]!r}"
+        )
         self.fetchrow_calls.append((sql, args))
         return {"renewed_count": 1, "skipped_count": 0, "skipped_min_remaining_s": None}
 

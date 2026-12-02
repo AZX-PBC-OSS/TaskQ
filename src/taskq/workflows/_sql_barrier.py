@@ -2,43 +2,26 @@
 healer, its fail-closed fence, and the conservation summary it reports.
 
 A barrier is born armed — pending, ``deps_pending = 1``,
-``blocking_reason = 'chain_barrier'`` — with no ``wf_edge`` from its source
-(the wait is a RESERVED dependency, not a join). It resolves by exactly one of
-three write paths, all of which run under the barrier row's own lock and never
-take the run root's:
+``blocking_reason = 'chain_barrier'`` — with no ``wf_edge`` from its source (the
+wait is a RESERVED dependency, not a join). It resolves by exactly one of three
+write paths, all under the barrier row's own lock and never the run root's:
+RELEASE (the chain drained cleanly — counter zeroed, marker stripped, one
+``wf_join_fire`` row whose UNIQUE makes the fire exactly-once, queue notified);
+FAIL-CLOSED (the source or a chain step failed — stamped ``failed_parent``
+naming the row); DEAD FLOW (the root terminalized with the barrier still armed —
+stamped ``flow_dead``, because a dead run would otherwise report a live wait
+forever).
 
-* RELEASE — the source succeeded, no chain step row for the run is live, no
-  chain step failed, and the run root is still running: the reserved counter
-  drops to zero, the marker is stripped, one ``wf_join_fire`` row records the
-  fire, and the queue is notified so a claim round picks the now-ordinary row
-  up. The UNIQUE on ``wf_join_fire(join_job_id)`` is what makes the release
-  exactly-once however many finalizes race the last chain leaves;
-* FAIL-CLOSED — the source or any chain step reached a failed terminal: the
-  barrier is stamped ``blocking_reason = 'failed_parent'`` naming the failed
-  row, so the record says why the run never reached downstream work;
-* DEAD FLOW — the run root terminalized while the barrier was still armed
-  (the releasing transaction died, or a cancellation raced it): the barrier is
-  stamped ``flow_dead``. A terminal run's rows are unclaimable, so leaving the
-  barrier armed would report a live wait on a dead run forever.
+Access paths: ``jobs_wf_chain_barrier_idx`` (flow uuid, id, partial to the armed
+shape) serves the reactive probe; ``jobs_wf_chain_barrier_walk_idx`` (id, same
+partial shape) serves the healer's bounded cycle; ``jobs_wf_active_step_idx``
+serves the drain tail's backward seek so the newest rows are reached first;
+``jobs_wf_static_step_idx`` serves the chain source and cursor lookups.
 
-``jobs_wf_chain_barrier_idx`` (flow uuid, id, partial to the armed shape)
-serves the reactive probe; the crash healer's walk — the only estate-wide scan
-of the armed population — rides ``jobs_wf_chain_barrier_walk_idx`` (id, the
-same partial shape) and advances the persisted cursor
-``wf_rootless_sweep_state``'s ``wf_chain_barrier`` arm past every row it
-visited, so one pass examines at most its batch while a front of long-lived
-barriers drains over passes instead of starving the crash window behind it.
-The drain tail's "is any chain step still live?" probe rides
-``jobs_wf_active_step_idx``
-with a BACKWARD ``ORDER BY id DESC LIMIT 1`` per step key, so the newest rows —
-the ones a still-draining chain writes — are reached first and a completed
-step key's dead entries are the only ones walked.
-
-The metadata keys ``wf_barrier_source`` / ``wf_barrier_steps`` are the row's
-own record of what it drains. They are written at create and read by the settle
-and healer (a process that never compiled the graph), so release does not depend
-on the finalizer's process. The summary body separately carries the same chain
-declaration in its compiled closure.
+The metadata keys ``wf_barrier_source`` / ``wf_barrier_steps`` are the row's own
+record of what it drains, written at create and read by the settle and healer (a
+process that never compiled the graph), so release does not depend on the
+finalizer's process.
 """
 
 from __future__ import annotations
@@ -141,7 +124,7 @@ def _step_keys_of(barrier: str) -> str:
     chain's non-empty step-key array; the compiled summary body does not read
     this persisted record."""
     return (
-        "ARRAY(\n"
+        "ARRAY(\n"  # noqa: S608  # Why: the schema token is validated at WorkflowSql construction and every value is $N-bound; the only interpolation is this module's fixed metadata-key vocabulary.
         "               SELECT steps.step_key\n"
         "               FROM jsonb_array_elements_text(\n"
         "                        CASE\n"
@@ -173,24 +156,34 @@ def _probe_joins(flow: str, source_key: str, step_keys: str) -> str:
     returned rows while the whole armed front was still probed every pass.
     """
     return (
-        "-- The run root: live exactly while it is 'running'. A PK probe per\n"
+        "-- The run root: live exactly while it is 'running'. A PK probe per\n"  # noqa: S608  # Why: same composition from module constants; every value is $N-bound.
         "-- barrier; the root's row lock is never taken here (a barrier's own\n"
         "-- resolution must never queue behind the run's canonical root\n"
         "-- order).\n"
         "LEFT JOIN {schema}.jobs root ON root.id = " + flow + "\n"
-        "-- The source row: its terminal verdict is the streaming gate.\n"
+        "-- The source row: its terminal verdict is the streaming gate. A\n"
+        "-- ``chain_source`` is a STATIC graph node, so ``map_index IS NULL`` is\n"
+        "-- what proves ``jobs_wf_static_step_idx`` — the partial index that\n"
+        "-- answers this backward seek from the run's own step key instead of\n"
+        "-- walking ``jobs_pkey`` past every newer estate row.\n"
         "LEFT JOIN LATERAL (\n"
         "    SELECT s.status\n"
         "    FROM {schema}.jobs s\n"
         "    WHERE (s.metadata->>'flow_id')::uuid = " + flow + "\n"
         "      AND s.metadata ? 'flow_id'\n"
         "      AND s.step_key IS NOT NULL\n"
+        "      AND s.map_index IS NULL\n"
         "      AND s.step_key = " + source_key + "\n"
         "    ORDER BY s.id DESC\n"
         "    LIMIT 1\n"
         ") src ON true\n"
         "-- The first failed row of this chain: the source itself or any\n"
-        "-- emitted chain step.\n"
+        "-- emitted chain step. Take FOR SHARE on that terminal row until the\n"
+        "-- fence commits: a manual retry's UPDATE takes FOR NO KEY UPDATE and\n"
+        "-- serializes with FOR SHARE (so the retry either wins first and EPQ\n"
+        "-- re-proves the row is no longer failed, or reopens the fence next),\n"
+        "-- while concurrent healer and reactive settles stay compatible on\n"
+        "-- FOR SHARE instead of deadlocking across (barrier, failed row).\n"
         "LEFT JOIN LATERAL (\n"
         "    SELECT f.id AS failed_id, f.step_key AS failed_step\n"
         "    FROM {schema}.jobs f\n"
@@ -201,6 +194,7 @@ def _probe_joins(flow: str, source_key: str, step_keys: str) -> str:
         "      AND (f.step_key = " + source_key + " OR f.step_key = ANY(" + step_keys + "))\n"
         "    ORDER BY f.id\n"
         "    LIMIT 1\n"
+        "    FOR SHARE\n"
         ") failed ON true\n"
         "-- The drain tail: is any row of any chain step key still live? One\n"
         "-- backward seek per step key on jobs_wf_active_step_idx — the newest\n"
@@ -241,6 +235,7 @@ JOIN {schema}.jobs src
   ON (src.metadata->>'flow_id')::uuid = $1::uuid
  AND src.metadata ? 'flow_id'
  AND src.step_key IS NOT NULL
+ AND src.map_index IS NULL
  AND src.step_key = j.metadata->>'"""
     + WF_BARRIER_SOURCE_KEY
     + """'
@@ -255,42 +250,52 @@ WHERE """
 )
 
 
-#: The crash healer's walk: the estate's armed barriers, oldest first, one
-#: bounded batch, ``SKIP LOCKED`` so the pass never waits on a finalizer
-#: already settling a row. ``$1`` is the batch bound.
+#: The crash healer's walk: one bounded batch of the estate's armed barriers,
+#: ``SKIP LOCKED`` so the pass never waits on a finalizer already settling a
+#: row. ``$1`` is the batch bound.
 #:
-#: FAIR PROGRESS, BOUNDED WORK. An id-ordered window over the armed population
-#: is bounded only if the walk MOVES: a front of long-lived barriers (chains
-#: held on a signal or a timer) would be re-read on every pass and a crash
-#: window behind them would never be reached. Filtering the front out is not
-#: the cure — recognising a decidable barrier asks three other tables, so the
-#: LIMIT would bound the returned rows while the front was still probed in
-#: full, every pass, for as long as the front lives. The estate's own cure for
-#: exactly this walk is the persisted cursor (``wf_rootless_sweep_state``,
-#: migration 01.00.36_01): the walk seeks strictly PAST the last VISITED row,
-#: so a front is visited once and the next pass starts behind it — a crash
-#: window is reached within ``ceil(armed / $_1)`` passes — while ``LIMIT``
-#: bounds what one pass examines. The advance rides this arm's own transaction
-#: (the sweep's single transaction commits the walk and its settles together),
-#: so the cursor can never claim a row whose settle rolled back, and the walk
-#: rewinds to the sentinel when it finds nothing above the cursor — a barrier
-#: that turns decidable after the walk passed is re-examined on the next cycle.
+#: The walk runs in CEILING-BOUNDED CYCLES persisted in this arm's own
+#: ``wf_rootless_sweep_state`` row (``cursor_a`` = last visited, ``cursor_b`` =
+#: the cycle's snapshot ceiling). Advancing ``cursor_a`` keeps a long-lived
+#: front from being re-read every pass; closing the cycle once the ceiling is
+#: reached is the liveliness guarantee — every still-armed barrier is revisited
+#: within ``ceil(armed at cycle start / $1)`` passes however fast new runs
+#: arrive, so a crash window behind a steady arrival stream is healed instead
+#: of being pushed forward forever. Both the walk and its settles ride the
+#: sweep's single transaction, so the cursor can never claim a rolled-back row.
 CHAIN_BARRIER_SWEEP_CANDIDATES_SQL = (
     """\
 WITH cur AS (
-    -- The walk's persisted cursor. FOR UPDATE serializes a concurrent pass of
-    -- the same arm (the loser reads the winner's advanced cursor); a missing
+    -- The walk's persisted cycle. FOR UPDATE serializes a concurrent pass of
+    -- the same arm (the loser reads the winner's advanced bounds); a missing
     -- row (fresh schema, truncated estate) is the sentinel = from the start,
-    -- and the advance below seeds it.
-    SELECT s.cursor_a AS cursor_a
+    -- and the upsert below seeds it.
+    SELECT s.cursor_a AS cursor_a, s.cursor_b AS cursor_b
     FROM {schema}.wf_rootless_sweep_state s
     WHERE s.arm = 'wf_chain_barrier'
     FOR UPDATE
 ),
+ceiling AS (
+    -- The cycle's snapshot bound: the high-water mark the open cycle already
+    -- captured, or — on the pass that opens a cycle — the newest armed
+    -- barrier, one backward seek on the id-ordered partial index. Arrivals
+    -- above it belong to the NEXT cycle, which is what keeps this walk bounded
+    -- no matter how fast runs are created.
+    SELECT COALESCE(
+        (SELECT cursor_b FROM cur)::uuid,
+        (SELECT c.id FROM {schema}.jobs c
+         WHERE """  # noqa: S608  # Why: the schema token is validated at WorkflowSql construction and the composed text is this module's own fixed armed-shape vocabulary; every value is $N-bound.
+    + _armed("c")
+    + """
+         ORDER BY c.id DESC
+         LIMIT 1)
+    )::uuid AS id
+),
 visited AS (
     -- The bounded walk: the LIMIT bounds the SCAN (at most $1 armed rows
-    -- examined per pass), and the seek past the cursor rides the id-ordered
-    -- partial index — no sort, no filtered backlog.
+    -- examined per pass), and both bounds ride the id-ordered partial index —
+    -- no sort, no filtered backlog. An absent ceiling ('0000…') visits
+    -- nothing, which closes the cycle below.
     SELECT j.id
     FROM {schema}.jobs j
     WHERE """
@@ -298,6 +303,9 @@ visited AS (
     + """
       AND j.id > COALESCE(
           (SELECT cursor_a FROM cur), '00000000-0000-0000-0000-000000000000'
+      )::uuid
+      AND j.id <= COALESCE(
+          (SELECT id FROM ceiling), '00000000-0000-0000-0000-000000000000'
       )::uuid
     ORDER BY j.id
     LIMIT $1
@@ -313,32 +321,33 @@ last_visit AS (
     LIMIT 1
 ),
 advanced AS (
-    INSERT INTO {schema}.wf_rootless_sweep_state (arm, cursor_a, updated_at)
+    -- The cycle's next bounds: advance mid-cycle, or close (both NULL) once
+    -- the ceiling has been visited or nothing below it is left armed.
+    SELECT CASE
+               WHEN NOT EXISTS (SELECT 1 FROM visited) THEN NULL
+               WHEN (SELECT id FROM last_visit) >= (SELECT id FROM ceiling) THEN NULL
+               ELSE (SELECT id::text FROM last_visit)
+           END AS cursor_a,
+           CASE
+               WHEN NOT EXISTS (SELECT 1 FROM visited) THEN NULL
+               WHEN (SELECT id FROM last_visit) >= (SELECT id FROM ceiling) THEN NULL
+               ELSE (SELECT id::text FROM ceiling)
+           END AS cursor_b
+),
+saved AS (
+    INSERT INTO {schema}.wf_rootless_sweep_state (arm, cursor_a, cursor_b, updated_at)
     SELECT 'wf_chain_barrier',
-           (SELECT id::text FROM last_visit),
+           (SELECT cursor_a FROM advanced),
+           (SELECT cursor_b FROM advanced),
            statement_timestamp()
-    WHERE EXISTS (SELECT 1 FROM visited)
     ON CONFLICT (arm) DO UPDATE
         SET cursor_a = EXCLUDED.cursor_a,
+            cursor_b = EXCLUDED.cursor_b,
             updated_at = EXCLUDED.updated_at
-),
-rewound AS (
-    -- The wraparound: nothing above the cursor — the walk re-seeks from the
-    -- start next pass (one empty pass per full cycle, the batch still bounding
-    -- every pass).
-    UPDATE {schema}.wf_rootless_sweep_state s
-    SET cursor_a = NULL, updated_at = statement_timestamp()
-    WHERE s.arm = 'wf_chain_barrier'
-      AND (SELECT cursor_a FROM cur) IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM visited)
-    RETURNING s.arm
+    RETURNING 1
 )
 SELECT (SELECT COALESCE(array_agg(v.id ORDER BY v.id), '{}'::uuid[]) FROM visited v)
-           AS ids,
-       -- The cursor this pass STARTED from: an empty walk that resumed means it
-       -- just rewound itself, so the caller can walk again from the beginning
-       -- in the same pass.
-       (SELECT cursor_a IS NOT NULL FROM cur) AS resumed
+           AS ids
 """
 )
 
@@ -361,7 +370,7 @@ CHAIN_BARRIER_SETTLE_SQL = (
     """\
 WITH armed AS (
     SELECT j.id, j.step_key, j.queue,
-           """
+           """  # noqa: S608
     + _flow_of("j")
     + """ AS flow_id,
            """
@@ -432,14 +441,24 @@ fenced AS (
     + _TERMINAL_SQL
     + """
       )
-      AND j.status = 'pending'
-      AND j.deps_pending > 0
-    RETURNING j.id
+      -- EPQ must re-prove the ARMED marker after a row-lock wait, just as
+      -- ``released`` does: a committed fence keeps status='pending' and
+      -- deps_pending > 0, so without this guard a waiting settle overwrites it
+      -- and double-counts the settlement counter.
+      AND """
+    + _armed("j")
+    + """
+    -- The REASON rides the RETURNING so the two fence classes are counted
+    -- apart: a chain that failed and a run that died are different operator
+    -- stories, and folding them into one integer hid both.
+    RETURNING CASE WHEN f.failed_id IS NOT NULL THEN 'failed_parent' ELSE 'flow_dead' END AS reason
 )
 SELECT (SELECT count(*)::int FROM released) AS released,
        (SELECT COALESCE(array_agg(DISTINCT r.queue), '{}'::text[]) FROM released r)
            AS released_queues,
-       (SELECT count(*)::int FROM fenced) AS fenced
+       (SELECT count(*)::int FROM fenced WHERE reason = 'failed_parent')
+           AS fenced_failed_parent,
+       (SELECT count(*)::int FROM fenced WHERE reason = 'flow_dead') AS fenced_flow_dead
 """
 )
 
@@ -491,7 +510,7 @@ CHAIN_BARRIER_SUMMARY_SQL = (
     """\
 WITH records AS (
     SELECT j.map_index,
-           bool_or(j.status IN """
+           bool_or(j.status IN """  # noqa: S608  # Why: same composition; every value is $N-bound.
     + _LIVE_STATUSES_SQL
     + """) AS any_live,
            bool_or(j.status IN """
@@ -530,6 +549,7 @@ SELECT (SELECT emitted_records FROM emitted) AS emitted_records,
         WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
           AND j.metadata ? 'flow_id'
           AND j.step_key IS NOT NULL
+          AND j.map_index IS NULL
           AND j.step_key = $2::text
         ORDER BY j.id DESC
         LIMIT 1) AS cursor

@@ -84,8 +84,10 @@ from tests.test_wf_emit_tx_pins import claim_source, make_source, page_children
 
 pytestmark = pytest.mark.integration
 
-#: The claim lease the seeds write and the emits re-stamp.
-_LEASE = timedelta(seconds=60)
+#: The claim lease the seeds write and the emits re-stamp. Deliberately
+#: non-default (``DEFAULT_CLAIM_LEASE`` is 60s), so a re-stamp that silently
+#: fell back to the default fails the observed-lease bound below.
+_LEASE = timedelta(seconds=90)
 
 
 # ── observation helpers ─────────────────────────────────────────────────
@@ -612,7 +614,7 @@ async def test_a_manual_node_retry_leaves_the_hold_mark_in_the_old_episode(
     wf_schema: str,
     wf_sql: Any,
 ) -> None:
-    """§2.4's re-arm strip spends the caller hold too.
+    """The re-arm strip spends the caller hold too.
 
     The mark's two spenders are the holder's next renewal and the reclaim's
     one-lease grant, so a source that emitted its last caller-owned page and
@@ -1676,6 +1678,98 @@ async def test_reserved_and_unreserved_caller_transactions_do_not_deadlock(
 
     assert await _children(wf_conn, wf_schema, source_id) == 6
     assert await _cursor(wf_conn, wf_schema, source_id) == {"page": 2}
+
+
+async def test_two_caller_pages_cannot_spend_one_reservation(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: Any,
+) -> None:
+    """A page-width reservation is consumed once, under the admission lock.
+
+    Both callers read the same reservation before either writes, then queue on
+    the flow's admission lock. Once the first page converts it, the second must
+    re-read its grant and pass ordinary capacity admission rather than
+    committing a second full-width page from the stale reservation.
+    """
+    from taskq.testing.assertions import wait_for_condition
+
+    flow_id, source_id, worker, attempt, epoch = await _claimed_source(
+        wf_conn, wf_schema, wf_sql, reservation_width=1
+    )
+
+    async with wf_pool.acquire() as blocker:
+        await blocker.execute(
+            "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtext($1::pg_catalog.text))",
+            str(flow_id),
+        )
+        advisory_key = await blocker.fetchrow(
+            "SELECT classid, objid FROM pg_locks "
+            "WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted"
+        )
+        assert advisory_key is not None
+
+        async def emit_one(page: int) -> object:
+            async with wf_pool.acquire() as caller, caller.transaction():
+                return await emit_batch(
+                    wf_pool,
+                    wf_sql,
+                    flow_id=flow_id,
+                    source_id=source_id,
+                    worker_id=worker,
+                    attempt=attempt,
+                    claim_epoch=epoch,
+                    children=_page([page], flow_id),
+                    cursor={"page": page},
+                    max_in_flight=1,
+                    conn=caller,
+                    claim_lease=_LEASE,
+                )
+
+        tasks = [asyncio.create_task(emit_one(page)) for page in (0, 1)]
+        try:
+            try:
+
+                async def both_are_waiting() -> bool:
+                    return (
+                        int(
+                            await wf_conn.fetchval(
+                                "SELECT count(*) FROM pg_locks "
+                                "WHERE locktype = 'advisory' AND NOT granted "
+                                "AND classid = $1 AND objid = $2",
+                                advisory_key["classid"],
+                                advisory_key["objid"],
+                            )
+                        )
+                        == 2
+                    )
+
+                await wait_for_condition(
+                    both_are_waiting,
+                    description="both reserved callers waiting after reading the same grant",
+                    timeout=20.0,
+                )
+            finally:
+                await blocker.execute(
+                    "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtext($1::pg_catalog.text))",
+                    str(flow_id),
+                )
+            outcomes = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 30.0)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    committed = [outcome for outcome in outcomes if not isinstance(outcome, BaseException)]
+    refused = [outcome for outcome in outcomes if isinstance(outcome, EmitBackpressure)]
+    assert (len(committed), len(refused)) == (1, 1), (
+        "both callers spent the same one-row reservation instead of the second "
+        f"re-reading it under the admission lock: {outcomes!r}; "
+        f"children={await _children(wf_conn, wf_schema, source_id)}"
+    )
+    assert await _children(wf_conn, wf_schema, source_id) == 1
 
 
 # ── 6. misuse is refused before any lock or write ───────────────────────

@@ -2728,7 +2728,8 @@ async def import_pages(ctx: StepContext) -> None:
     async with app_pool.acquire() as conn:
         async with conn.transaction():
             seen = await ctx.cursor(conn=conn)  # the COMMITTED checkpoint
-        start = int(seen.get("page", -1)) + 1
+        raw_page = seen.get("page", -1)
+        start = raw_page + 1 if isinstance(raw_page, int) and not isinstance(raw_page, bool) else 0
         for page in range(start, len(pages)):
             async with conn.transaction():  # one commit per page
                 await stage_application_rows(conn, pages[page])
@@ -2751,16 +2752,38 @@ importer's own `asyncpg` connection/pool).
 **The preflight is one round trip and every mismatch is a refusal.** Before
 any lock or write, the emit reads on `conn` — `pg_catalog`-qualified, so a
 caller-controlled `search_path` cannot spoof it — the transaction's isolation
-level, its read-only flag, `current_database()`, plus the connection's own
-closed/in-transaction state. Anything but a live, open, `READ COMMITTED`,
-read-write transaction on the pool's OWN database raises
-`EmitTransactionError` (a `WorkflowRunError` subclass; deterministic — never
-retried, never parked). `ctx.cursor(conn=…)` runs the same preflight: a
-wrong-database read would answer `{}` ("no page committed") and re-emit page
-one.
+level, its read-only flag, `current_database()`, the transaction's start
+stamp and `(pg_control_system()).system_identifier`, plus the connection's
+own closed/in-transaction state. Anything but an asyncpg-owned, live, open,
+`READ COMMITTED`, read-write transaction on the pool's OWN database and its
+OWN PostgreSQL cluster raises `EmitTransactionError` (a `WorkflowRunError`
+subclass; deterministic — never retried, never parked). A matching database
+NAME is not proof — the cluster identity comes from the control file, so a
+restored or duplicated estate cannot pass itself off as the pool's. Three
+environments are refused rather than trusted: a raw-SQL `BEGIN` (asyncpg did
+not open that transaction, so the page's savepoint cannot exist), a pool
+built with a custom connector (its dial target cannot be proven), and a
+server that restricts `pg_control_system` for the calling role.
+`ctx.cursor(conn=…)` runs the same preflight: a wrong-database read would
+answer `{}` ("no page committed") and re-emit page one.
 
 What the join gives you, and what stays yours:
 
+- **One unit of work per connection, owned by the context that opened it.**
+  asyncpg keeps ONE top-level transaction per connection, so a second
+  `async with conn.transaction()` entered while another unit's is open is
+  silently a `SAVEPOINT` of it — that unit's "commit" is a `RELEASE
+  SAVEPOINT`, and the other unit's `ROLLBACK` discards its rows without an
+  error. TaskQ records who opens each top-level transaction (it observes
+  asyncpg's transaction start, so the opener is known even before your first
+  TaskQ call) and refuses with `EmitTransactionError` when the emitting task
+  is not part of that unit: a sibling task created before the transaction
+  opened, a second task using an already-consumed transaction, or another
+  in-flight `conn=` call on the same connection. A task you spawn *inside*
+  the transaction (open the transaction, then hand the connection to a worker
+  task) is part of the unit and is admitted — but exactly one task may emit
+  through a given caller transaction, so pages that must run in parallel need
+  one connection each.
 - **A savepoint, not your transaction.** Each `conn=` page runs inside
   `async with conn.transaction()` (a `SAVEPOINT` in your open transaction), so
   catching `EmitFencedError`, `PageDivergedError` or `MapIndexExhaustedError`
@@ -2776,7 +2799,12 @@ What the join gives you, and what stays yours:
 - **The flow's admission lock comes first.** A `conn=` page takes the flow's
   advisory transaction lock before touching the source row — on both the
   reserved-replay and unreserved-admission paths — so multi-page caller
-  transactions cannot invert the lock order.
+  transactions cannot invert the lock order. It takes it only once the page
+  is known to fit, so a page refused by the capacity bound or by its
+  reservation never touches it; once taken, the lock is transaction-scoped
+  and stays held until YOUR commit or rollback (including when a concurrent
+  emitter wins the locked recheck), so every other emitter of the run waits
+  for your whole transaction.
 - **Your pool cannot corrupt the page with a `jsonb` codec.** JSONB
   parameters are bound text-first (`::text::jsonb`, `::text[]::jsonb[]`), and
   the advisory helpers are `pg_catalog.`-qualified.
@@ -2796,6 +2824,16 @@ The consequence to design for: the transaction is YOURS, so keep it short. The
 worker heartbeat renews other jobs with `SKIP LOCKED`, so holding the source
 row cannot stall renewal for the pod — but the source's own lease cannot be
 renewed while you hold its row, and only your committed page re-stamps it.
+The run's admission lock is held for the same span, so a long caller
+transaction also delays every other emitter and the promotion drain for that
+run — and a row held past `lock_lease` makes `TaskQRunningLeaseExpired`
+page, as documented in `runbooks.md`.
+
+**This is a fleet-only surface.** The caller-owned page re-stamps the claim
+lease, so it needs a real lease: `workflows.run()` builds none, and a body
+that emits with `conn=` under it is refused with `EmitTransactionError`.
+Run such a workflow under a fleet worker, or drive it with an explicit
+`FlowRunner(..., lock_lease=...)`.
 
 ### The refuted-claim discipline: `map_index` is load-bearing
 

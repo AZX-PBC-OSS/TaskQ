@@ -71,11 +71,14 @@ NOTIFY, are authority.
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import count
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from urllib.parse import parse_qs, unquote, urlparse
 from uuid import UUID
@@ -681,6 +684,7 @@ CALLER_TRANSACTION_PREFLIGHT_SQL: Final[str] = """\
 SELECT pg_catalog.current_setting('transaction_isolation') AS isolation,
        pg_catalog.current_setting('transaction_read_only') AS read_only,
        pg_catalog.current_database() AS database,
+       pg_catalog.transaction_timestamp() AS xact_start,
        (pg_catalog.pg_control_system()).system_identifier AS cluster_id
 """
 
@@ -705,6 +709,172 @@ CLUSTER_IDENTITY_SQL: Final[str] = "SELECT (pg_catalog.pg_control_system()).syst
 _POOL_CLUSTER_IDENTITY: Final[weakref.WeakKeyDictionary[object, int]] = weakref.WeakKeyDictionary()
 
 
+@dataclass
+class _CallerConnState:
+    """One physical connection's caller-ownership bookkeeping.
+
+    asyncpg keeps only the OUTERMOST :class:`asyncpg.transaction.Transaction`
+    (``Connection._top_xact``): a second ``transaction()`` entered while one is
+    open silently becomes a ``SAVEPOINT`` of it, so the second unit's
+    "commit" is a ``RELEASE SAVEPOINT`` that the first unit's ``ROLLBACK``
+    then discards. Nothing raises. These fields are what let this module
+    refuse that overlap deterministically.
+
+    Deliberately holds no strong reference to the connection, its
+    ``Transaction``, or the owning task: the connection is this mapping's weak
+    key, and ``Transaction`` holds a strong back-reference to it, so storing
+    the transaction object here would leak every one-shot caller connection.
+    (``Transaction`` is not weak-referenceable either — it has no
+    ``__weakref__`` slot — which is why the binding is an ``id()`` plus the
+    serial below rather than a weak reference to the transaction.)
+    """
+
+    in_flight: bool = False
+    #: How many top-level transactions asyncpg has opened on this connection.
+    #: The ownership hook bumps it at every transaction start and the door
+    #: bumps it when it has to adopt a transaction the hook did not see, so a
+    #: recorded ``id()`` can never be mistaken for a LATER transaction that
+    #: happened to be allocated at the same address.
+    xact_serial: int = 0
+    #: ``(xact_serial, id(top_xact))`` — the transaction :attr:`consumer_task`
+    #: was bound to, valid only while its serial is still the connection's
+    #: current one.
+    bound: tuple[int, int] | None = None
+    #: ``transaction_timestamp()`` of that binding, present only when the door
+    #: adopted a transaction the ownership hook never saw: with no hook there is
+    #: no serial bump per transaction, so the timestamp is the corroborating
+    #: half of the identity.
+    bound_xact_start: object = None
+    #: The unique :data:`_TX_ANCESTRY` identity of the context that OPENED the
+    #: bound transaction. A task inherits its creator's context, so a caller
+    #: context holding this exact identity for this connection descends from
+    #: the opening unit; an unrelated sibling has no such entry and is refused.
+    opener_seq: int = 0
+    #: The one task that has used the bound transaction through this door.
+    #: Weak so a finished task — and the one-shot connection behind it — stay
+    #: collectable.
+    consumer_task: weakref.ref[asyncio.Task[object]] | None = None
+
+
+_CALLER_CONN_STATE: Final[weakref.WeakKeyDictionary[object, _CallerConnState]] = (
+    weakref.WeakKeyDictionary()
+)
+
+#: Set on the wrapper so a second import (or a second TaskQ copy in the same
+#: process) recognises its own install instead of stacking another frame on it.
+_OWNERSHIP_HOOK_MARKER: Final[str] = "_taskq_caller_ownership_hook"
+
+#: The unique identities of top-level transactions this CONTEXT opened, keyed
+#: by their physical connections. ``asyncio`` copies the current context into
+#: every task it creates, so a task spawned inside a transaction inherits its
+#: identity. Unrelated transaction history cannot forge that identity: values
+#: come from one process-wide sequence, never from a counter local to the
+#: sibling's copied context. Two tasks that both inherited the identity are
+#: still held to one consumer by :attr:`_CallerConnState.consumer_task`.
+_TX_ANCESTRY: Final[ContextVar[weakref.WeakKeyDictionary[object, int] | None]] = ContextVar(
+    "taskq_caller_tx_ancestry", default=None
+)
+_TX_IDENTITY_SEQUENCE: Final = count(1)
+
+
+def _transaction_context() -> weakref.WeakKeyDictionary[object, int]:
+    """The current context's identities, or an empty read-only snapshot."""
+    current = _TX_ANCESTRY.get()
+    return current if current is not None else weakref.WeakKeyDictionary()
+
+
+def _stamp_transaction_context(connection: object, identity: int) -> None:
+    """Add one connection's identity without mutating sibling task contexts.
+
+    Copy-on-write preserves the snapshot a pre-existing sibling inherited;
+    weak keys keep the context from retaining one-shot caller connections.
+    """
+    inherited = _transaction_context().copy()
+    inherited[connection] = identity
+    _TX_ANCESTRY.set(inherited)
+
+
+def _record_top_level_transaction(transaction: object) -> None:
+    """Bind *transaction* to the context that just opened it.
+
+    Called from the transaction-start hook, i.e. at the moment asyncpg opens a
+    transaction — the only point at which the opening unit is knowable at all.
+    A *nested* ``transaction()`` is a savepoint of an already-recorded outer
+    transaction, so it records nothing: the outer binding stands.
+
+    Best effort by design. Failing to record leaves the door's fallback (bind
+    on first TaskQ call) in place, which is strictly better than raising out of
+    a hook that has already STARTED the caller's transaction and would strand
+    it half-opened.
+    """
+    try:
+        if getattr(transaction, "_nested", True):  # pyright: ignore[reportPrivateUsage]  # Why: asyncpg exposes no public read-back of savepoint-vs-top-level, and this hook is the only place that can observe it.
+            return
+        connection: object = getattr(transaction, "_connection", None)  # pyright: ignore[reportPrivateUsage]  # Why: the physical connection is this module's weak key; asyncpg exposes no public accessor on a Transaction.
+        import asyncpg
+
+        if not isinstance(connection, asyncpg.Connection):
+            return
+        state = _CALLER_CONN_STATE.setdefault(connection, _CallerConnState())  # pyright: ignore[reportUnknownArgumentType]  # Why: the type gate above narrowed the runtime value; asyncpg's Connection generics leave the static type partially unknown.
+        state.xact_serial += 1
+        state.bound = (state.xact_serial, id(transaction))
+        state.bound_xact_start = None
+        state.opener_seq = next(_TX_IDENTITY_SEQUENCE)
+        state.consumer_task = None
+        _stamp_transaction_context(cast("object", connection), state.opener_seq)
+    except Exception:  # Why: see the docstring — a best-effort record must never propagate out of asyncpg's already-started transaction.
+        return
+
+
+def install_caller_ownership_hook() -> bool:
+    """Record who opens each top-level asyncpg transaction, process-wide.
+
+    The door's lazy binding cannot see this ordering: task A opens
+    ``conn.transaction()`` and writes application state *before* its first
+    TaskQ call, then task B nests a savepoint and emits. B's page is released
+    into A's transaction and A's rollback discards it, yet B saw success — the
+    same silent loss as the concurrent-unit case, with the outer unit simply
+    having done its own work first.
+
+    No state visible at the door distinguishes those two units: every task
+    inside one transaction sees the SAME ``Connection._top_xact``, and asyncpg
+    0.32 keeps no ``ContextVar``, no task reference and no nesting depth on the
+    connection (a nested ``Transaction`` does not register itself anywhere).
+    Which unit opened the transaction is knowable only where asyncpg opens it,
+    so this wraps ``Transaction.start`` once per process and stamps the
+    opening context there: the duty is then unambiguous and independent of
+    TaskQ's call order. The stamp costs one context-variable update per
+    top-level transaction (measured 0.55 us) and nothing at all for a nested
+    savepoint.
+
+    Installed on import of this module, because the first caller transaction
+    may be opened before any TaskQ call has happened (that is the ordering
+    being closed). The wrapper forwards ``*args, **kwargs`` so a signature
+    change in a newer asyncpg cannot make it a stale-arity trap, and returns
+    ``False`` instead of raising if the entry point is missing or cannot be
+    wrapped: the door's fallback binding then still applies, exactly as before
+    the hook existed.
+    """
+    try:
+        import asyncpg.transaction as _apg_transaction
+
+        original = _apg_transaction.Transaction.start
+        if getattr(original, _OWNERSHIP_HOOK_MARKER, False):
+            return True
+
+        @functools.wraps(original)
+        async def start(self: Any, *args: Any, **kwargs: Any) -> Any:
+            entered = await original(self, *args, **kwargs)
+            _record_top_level_transaction(self)
+            return entered
+
+        setattr(start, _OWNERSHIP_HOOK_MARKER, True)
+        _apg_transaction.Transaction.start = start  # type: ignore[method-assign]  # Why: the seam itself — a write to the library's class, installed once and pinned by tests/test_wf_caller_emit_safety_pins.py.
+    except Exception:  # Why: an asyncpg layout this seam cannot wrap must degrade to the door's fallback binding, never break importing the workflows package.
+        return False
+    return True
+
+
 def _refuse_caller_transaction(message: str) -> Exception:
     """The caller-owner door's one refusal (imported here: the module's own
     ``api`` import law keeps the runner's error home off this module's import
@@ -712,6 +882,44 @@ def _refuse_caller_transaction(message: str) -> Exception:
     from taskq.workflows.api._runner_errors import EmitTransactionError
 
     return EmitTransactionError(message)
+
+
+@asynccontextmanager
+async def caller_conn_guard(conn: ConnLike) -> AsyncGenerator[_CallerConnState, None]:
+    """Refuse two overlapping caller-owned calls on ONE physical connection.
+
+    ``conn=`` promises that a page commits or rolls back as one unit with the
+    caller's own work. Two units of work interleaving statements on one
+    connection cannot keep that promise (asyncpg's single ``_top_xact``), and
+    the symptom — the inner unit's "commit" silently discarded by the outer
+    unit's rollback — is invisible. Both caller-owned entry points
+    (:func:`emit_batch` and ``StepContext.cursor``) hold this guard for their
+    whole call, so the second one is refused before any round trip.
+    """
+    import asyncpg
+
+    physical: object = getattr(conn, "_con", conn)  # pyright: ignore[reportPrivateUsage]  # Why: a PoolConnectionProxy IS its physical connection for ownership purposes, and asyncpg exposes no public accessor.
+    if not isinstance(physical, asyncpg.Connection):
+        # Nothing to key on: a released proxy (its ``_con`` is None) or a
+        # wrapper. The door's own type/state legs refuse those, so this guard
+        # tracks nothing and leaves the call to them — the canonical refusal,
+        # not a second spelling of it here.
+        yield _CallerConnState()
+        return
+    state = _CALLER_CONN_STATE.setdefault(physical, _CallerConnState())  # pyright: ignore[reportUnknownArgumentType]  # Why: the guard above narrowed the runtime value; asyncpg's Connection generics leave the static type partially unknown.
+    if state.in_flight:
+        raise _refuse_caller_transaction(
+            "conn= is already carrying another caller-owned call: exactly one "
+            "unit of work may use a caller connection at a time (asyncpg keeps "
+            "one top-level transaction per connection, so an overlapping call "
+            "would run inside a SAVEPOINT the other unit's rollback discards). "
+            "Give each unit its own connection. Nothing was attempted."
+        )
+    state.in_flight = True
+    try:
+        yield state
+    finally:
+        state.in_flight = False
 
 
 def _pool_database(pool: asyncpg.Pool) -> str | None:
@@ -752,6 +960,34 @@ def _pool_database(pool: asyncpg.Pool) -> str | None:
     return None
 
 
+def _live_pool_holder_connections(pool: asyncpg.Pool) -> list[object]:
+    """The pool's live, current-generation physical connections, newest first.
+
+    ``Pool.expire_connections()`` bumps ``pool._generation`` and leaves the
+    superseded connections in their holders until the next ``acquire()``, so a
+    holder must match the pool's current generation to be trusted as a cache
+    key. ``_PoolConnectionHolderQueue`` hands holders out from the END of
+    ``_holders``, which is why the scan runs backwards: on any pool that never
+    reaches full ``max_size`` concurrency, ``_holders[0]`` is the one holder
+    asyncpg connects LAST. A closed or absent holder contributes nothing, so a
+    cold pool still proves its identity on a fresh dial.
+    """
+    import asyncpg
+
+    holders: object = getattr(pool, "_holders", None)  # pyright: ignore[reportPrivateUsage]  # Why: the pool itself is not weak-referenceable; its owned holder supplies the cache's lifecycle without retaining the pool.
+    if not isinstance(holders, list):
+        return []
+    generation: object = getattr(pool, "_generation", None)  # pyright: ignore[reportPrivateUsage]  # Why: the reconnect boundary ``expire_connections`` bumps; asyncpg exposes no public read-back.
+    found: list[object] = []
+    for holder in reversed(cast("list[object]", holders)):
+        if getattr(holder, "_generation", None) != generation:  # pyright: ignore[reportPrivateUsage]  # Why: an expired holder's connection belongs to the previous generation.
+            continue
+        physical: object = getattr(holder, "_con", None)  # pyright: ignore[reportPrivateUsage]  # Why: the physical connection is the cache's key and reconnect boundary; no statement runs on it.
+        if isinstance(physical, asyncpg.Connection) and not physical.is_closed():
+            found.append(cast("object", physical))
+    return found
+
+
 async def _pool_cluster_identity(pool: asyncpg.Pool) -> int:
     """The cluster *pool* dials, proven by the control file, not by name.
 
@@ -768,18 +1004,12 @@ async def _pool_cluster_identity(pool: asyncpg.Pool) -> int:
     import asyncpg
     import asyncpg.connection as _apg_connection
 
-    holders: object = getattr(pool, "_holders", None)  # pyright: ignore[reportPrivateUsage]  # Why: the pool itself is not weak-referenceable; its owned holder supplies the cache's lifecycle without retaining the pool.
-    holder_list = cast("list[object]", holders) if isinstance(holders, list) else ()
-    current = getattr(holder_list[0], "_con", None) if holder_list else None  # pyright: ignore[reportPrivateUsage]  # Why: the current physical connection is the cache's lifecycle and reconnect boundary; no statement runs on it.
-    cache_key: object | None = (
-        cast("object", current)
-        if isinstance(current, asyncpg.Connection) and not current.is_closed()
-        else None
-    )
-    if cache_key is not None:
-        cached = _POOL_CLUSTER_IDENTITY.get(cache_key)
+    live_holders = _live_pool_holder_connections(pool)
+    for candidate in live_holders:
+        cached = _POOL_CLUSTER_IDENTITY.get(candidate)
         if cached is not None:
             return cached
+    cache_key = live_holders[0] if live_holders else None
     if pool._connect is not _apg_connection.connect:  # pyright: ignore[reportPrivateUsage]  # Why: the pool's connector IS its dial target; asyncpg exposes no public read-back.
         raise _refuse_caller_transaction(
             "this workflow's pool was built with a custom connector, so the "
@@ -823,6 +1053,84 @@ async def _pool_cluster_identity(pool: asyncpg.Pool) -> int:
     return identified
 
 
+def _bind_caller_owner(physical: object, xact_start: object) -> None:
+    """Refuse a transaction that belongs to another unit of work.
+
+    Two orderings reach the same silent loss and both must be refused: unit A
+    finishes ``emit_batch`` and awaits, unit B opens ``async with
+    caller.transaction()`` on the same physical connection — which asyncpg
+    turns into a ``SAVEPOINT`` of A's still-open transaction — and B's page
+    then commits nothing while its block exits cleanly; or A opens the
+    transaction and does its own work before any TaskQ call, and B nests
+    first. A's rollback discards either one.
+
+    Ownership therefore belongs to the TRANSACTION (``id`` of
+    ``Connection._top_xact`` plus the serial that proves it is the current
+    one), never to a moment in TaskQ's call sequence, and it is proven twice:
+
+    * *entry* — the unique transaction identity in :data:`_TX_ANCESTRY`. The
+      ownership hook (:func:`install_caller_ownership_hook`) stamps it in the
+      opening context, and ``asyncio`` copies a context into every task it
+      creates, so a task spawned inside the transaction inherits that exact
+      identity while an unrelated sibling does not. That is what refuses B in
+      the second ordering, where no TaskQ call has ever run on the connection.
+    * *exclusivity* — one task consumes a transaction. A second task (a
+      sibling spawned after the opener, say) is refused even though it
+      inherited the ancestry value.
+
+    When the hook has not seen the transaction (opened before this module
+    loaded, or an asyncpg whose entry point could not be wrapped) the door
+    binds on its first call instead: the ancestry value is adopted from the
+    current context, so the refusal still covers every later task.
+    """
+    top_xact: object = getattr(physical, "_top_xact", None)  # pyright: ignore[reportPrivateUsage]  # Why: asyncpg keeps no public accessor for the outer transaction object.
+    current_task = asyncio.current_task()
+    state = _CALLER_CONN_STATE.setdefault(physical, _CallerConnState())  # pyright: ignore[reportUnknownArgumentType]  # Why: the guard above narrowed the runtime value; asyncpg's Connection generics leave the static type partially unknown.
+    live = (
+        state.bound is not None
+        and state.bound[0] == state.xact_serial
+        and state.bound[1] == id(top_xact)
+        # Only a fallback binding carries a timestamp; a hook binding does not
+        # need one because every transaction start bumps the serial.
+        and (state.bound_xact_start is None or state.bound_xact_start == xact_start)
+    )
+    if not live:
+        # Nothing has recorded this transaction (or the record is a previous
+        # one): adopt it for the calling context, exactly as the door did
+        # before the hook existed.
+        state.xact_serial += 1
+        state.bound = (state.xact_serial, id(top_xact))
+        state.bound_xact_start = xact_start
+        state.opener_seq = next(_TX_IDENTITY_SEQUENCE)
+        state.consumer_task = None
+        _stamp_transaction_context(physical, state.opener_seq)
+    if _transaction_context().get(physical) != state.opener_seq:
+        raise _refuse_caller_transaction(
+            "conn= is carrying a transaction opened by another unit of work: this "
+            "task is not inside it, so its writes would land in a SAVEPOINT of that "
+            "transaction and its 'commit' would be discarded by the other unit's "
+            "rollback. Give each unit of work its own connection. Nothing was "
+            "attempted."
+        )
+    # A recorded consumer is a refusal unless it IS this task. The reference is
+    # weak (a strong one would retain the connection through the consuming
+    # task's frame), so a DEAD reference must read as "some other task
+    # consumed this and has since finished" — never as "unowned". Reading it
+    # the other way round reopens the hole silently: the second page of a
+    # transaction whose first page ran in a short-lived child task would be
+    # admitted, which is exactly the loss this door refuses.
+    if state.consumer_task is not None and state.consumer_task() is not current_task:
+        raise _refuse_caller_transaction(
+            "conn= is already carrying another task's open transaction: asyncpg "
+            "keeps one top-level transaction per connection, so this unit's "
+            "writes would land in a SAVEPOINT of that transaction and its "
+            "'commit' would be discarded by the other task's rollback. Give "
+            "each unit of work its own connection. Nothing was attempted."
+        )
+    if current_task is not None:
+        state.consumer_task = weakref.ref(current_task)
+
+
 async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
     """Prove *conn* can carry a caller-owned emit checkpoint, or refuse.
 
@@ -840,6 +1148,11 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
     is the control file's ``system_identifier`` — the initdb-assigned cluster
     identity — compared between the caller connection (same round trip as the
     settings) and the pool itself.
+
+    Ownership is proven client-side too: the transaction must be one asyncpg
+    itself opened (a raw ``BEGIN`` would only fail later at the savepoint, as
+    an infra-classified ``InterfaceError``) and must not already belong to
+    another :class:`asyncio.Task` (see :func:`_bind_caller_owner`).
 
     Order matters twice: the type/state legs are pure client-side checks, and
     the isolation/read-only/database/identity leg is ONE round trip issued
@@ -879,6 +1192,14 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
             "work, and an autocommit connection would commit it alone. Nothing "
             "was attempted."
         )
+    physical: object = getattr(conn, "_con", conn)  # pyright: ignore[reportPrivateUsage]  # Why: a PoolConnectionProxy IS its physical connection; asyncpg exposes no public accessor.
+    if getattr(physical, "_top_xact", None) is None:  # pyright: ignore[reportPrivateUsage]  # Why: whether asyncpg itself opened the transaction has no public read-back, and ``is_in_transaction()`` is true for a raw-SQL BEGIN too.
+        raise _refuse_caller_transaction(
+            "conn= is in a transaction asyncpg did not open (a raw BEGIN or "
+            "another driver's): the page runs inside a SAVEPOINT of that "
+            "transaction, which only asyncpg can create. Open it with `async "
+            "with conn.transaction(): ...`. Nothing was attempted."
+        )
     expected_database = _pool_database(pool)
     if expected_database is None:
         raise _refuse_caller_transaction(
@@ -909,6 +1230,7 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
         raise _refuse_caller_transaction(
             "conn= answered no transaction preflight row. Nothing was attempted."
         )
+    _bind_caller_owner(physical, row["xact_start"])
     isolation = row["isolation"]
     read_only = row["read_only"]
     database = row["database"]
@@ -1312,16 +1634,73 @@ async def emit_batch(
     catches the error leaves
     no children, edges, or cursor behind when the caller commits anyway.
     *conn* is preflighted before any lock or write (:func:`verify_caller_transaction`,
-    :class:`EmitTransactionError` on any mismatch), the flow's admission
-    lock is taken before *source_id* is touched (the canonical lock order
-    every emit seat keeps, so multi-page caller transactions cannot
-    deadlock), a page carrying a poison record is refused WHOLE before any
-    write (the caller owns the commit: emitting the valid mates would ship a
-    partial page under a cursor that never covered it), and the cursor
-    checkpoint re-stamps the claim lease *claim_lease* — a caller's
-    transaction can outlive the lease, and committing the page without a
-    fresh lease would let the reclaim sweep steal the source immediately.
+    :class:`EmitTransactionError` on any mismatch) and carries exactly ONE
+    unit of work at a time, because asyncpg keeps one top-level transaction
+    per connection (see :func:`caller_conn_guard`). The flow's admission lock
+    is taken before *source_id* is touched (the canonical lock order every
+    emit seat keeps, so multi-page caller transactions cannot deadlock) and
+    only once the page is known to fit: a page the preliminary capacity check
+    or the reserved-width validation refuses never touches it. Once taken it
+    is transaction-scoped, so it is held until the *caller* commits or rolls
+    back — including when a concurrent race loses the locked recheck. A page
+    carrying a poison record is refused WHOLE before any write (the caller
+    owns the commit: emitting the valid mates would ship a partial page under
+    a cursor that never covered it); the cursor checkpoint re-stamps the claim
+    lease *claim_lease* — a caller's transaction can outlive the lease, and
+    committing the page without a fresh lease would let the reclaim sweep
+    steal the source immediately.
     """
+
+    async def _run_page() -> tuple[JobId, ...]:
+        return await _emit_page(
+            pool,
+            wsql,
+            flow_id=flow_id,
+            source_id=source_id,
+            worker_id=worker_id,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+            children=children,
+            cursor=cursor,
+            max_attempts=max_attempts,
+            retry_kind=retry_kind,
+            max_in_flight=max_in_flight,
+            backpressure_timeout_s=backpressure_timeout_s,
+            _window_hook=_window_hook,
+            run_priority=run_priority,
+            conn=conn,
+            claim_lease=claim_lease,
+        )
+
+    if conn is None:
+        return await _run_page()
+    # The caller-owned door's outermost leg: one unit of work per connection.
+    async with caller_conn_guard(conn):
+        return await _run_page()
+
+
+async def _emit_page(
+    pool: asyncpg.Pool,
+    wsql: WorkflowSql,
+    *,
+    flow_id: JobId,
+    source_id: JobId,
+    worker_id: JobId,
+    attempt: int,
+    claim_epoch: int | None,
+    children: Sequence[EmitChild],
+    cursor: dict[str, object],
+    max_attempts: int = 3,
+    retry_kind: str = "transient",
+    max_in_flight: int | None = None,
+    backpressure_timeout_s: float = 30.0,
+    _window_hook: WindowHook | None = None,
+    run_priority: int | None = None,
+    conn: ConnLike | None = None,
+    claim_lease: timedelta | None = None,
+) -> tuple[JobId, ...]:
+    """The page sequence behind :func:`emit_batch`; the door above owns the
+    caller-connection guard that spans every leg here."""
     retry_kind = declared_retry_kind(retry_kind, what="emit retry_kind")
     for child in children:
         if child.map_index is None:  # pyright: ignore[reportUnnecessaryComparison]  # Why: the runtime guard behind the typed door — EmitChild.map_index's int type is the declaration; a hand-built child carrying None must be refused here (the refuted-claim discipline), never trusted to the checker.
@@ -1353,9 +1732,10 @@ async def emit_batch(
             raise _refuse_caller_transaction(
                 "ctx.emit_batch(conn=...) re-stamps the source's claim lease on "
                 "the caller-owned cursor checkpoint, but no claim lease reached "
-                "this context: construct the runner with lock_lease= (the "
-                "worker-hosted door threads its settings value). Nothing was "
-                "attempted."
+                "this context. A caller-owned emit runs under a fleet worker, "
+                "or under an explicit FlowRunner(..., lock_lease=...) — the "
+                "in-process workflows.run() helper is a dev driver and supplies "
+                "no claim lease. Nothing was attempted."
             )
 
     needs_schema_probe = any(
@@ -1392,25 +1772,20 @@ async def emit_batch(
     # source retry deadline. Deliberately no clock/poll loop survives here.
     _ = backpressure_timeout_s
 
-    if conn is not None:
+    if conn is not None and poison:
         # THE CALLER-OWNED DOOR, second leg: the poison page is refused WHOLE
         # (the caller owns the commit, so there are no "valid mates that
-        # already committed"), and only then is the flow's admission lock
-        # taken, before source_id is touched — the canonical order that keeps
-        # multi-page caller transactions deadlock-free against the drain/park
-        # seats.
-        if poison:
-            raise MapIndexExhaustedError(
-                f"the emit's page carries invalid map_index identity: flow "
-                f"{flow_id}, source {source_id}, the offending records' step keys "
-                f"{sorted({c.step_key for c in poison})}, "
-                f"{_poison_detail(poison, bound)} — the WHOLE page was refused "
-                "before any write (the caller owns the commit: emitting the "
-                "valid page-mates would land a partial page under a cursor "
-                f"checkpoint that never covered it). The page's effective "
-                f"identity upper bound is {bound}"
-            )
-        await conn.execute(wsql.emit_admission_lock, str(flow_id))
+        # already committed").
+        raise MapIndexExhaustedError(
+            f"the emit's page carries invalid map_index identity: flow "
+            f"{flow_id}, source {source_id}, the offending records' step keys "
+            f"{sorted({c.step_key for c in poison})}, "
+            f"{_poison_detail(poison, bound)} — the WHOLE page was refused "
+            "before any write (the caller owns the commit: emitting the "
+            "valid page-mates would land a partial page under a cursor "
+            f"checkpoint that never covered it). The page's effective "
+            f"identity upper bound is {bound}"
+        )
 
     caller_owned = conn is not None
 
@@ -1424,9 +1799,9 @@ async def emit_batch(
                 "bound; the loud config refusal, never a silent starve)"
             )
 
-        # Reserved replay: the source was promoted with a page-width
-        # reservation. A smaller or equal page is charge-neutral or freeing
-        # and commits without a new fit test; a wider page was never granted.
+        # Reserved replay: a smaller or equal page is charge-neutral or freeing
+        # while the grant survives the locked re-read; a wider page was never
+        # granted. Once converted by an earlier page, ordinary admission applies.
         async with _page_reader(pool, conn) as reader:
             source_metadata = await _read_source_metadata(reader, wsql, source_id)
         granted = await _reserved_width(source_metadata)
@@ -1441,7 +1816,34 @@ async def emit_batch(
             async with _emit_scope(pool, conn) as page_conn:
                 from taskq.workflows._capability import verify_emit_capacity_objects
 
+                await page_conn.execute(wsql.emit_admission_lock, str(flow_id))
                 await verify_emit_capacity_objects(page_conn, wsql.schema)
+                # The preliminary read refuses an over-wide page without taking
+                # the lock, but it is not the grant's consumption fence. Re-read
+                # after the admission lock: another page may have converted the
+                # reservation while this one waited.
+                locked_metadata = await _read_source_metadata(page_conn, wsql, source_id)
+                locked_grant = await _reserved_width(locked_metadata)
+                if locked_grant is None:
+                    stored_bound = await ensure_emit_capacity(
+                        page_conn, wsql, flow_id=flow_id, bound=max_in_flight
+                    )
+                    inside = await observe_emit_capacity(
+                        page_conn, wsql, flow_id=flow_id, source_id=source_id
+                    )
+                    if inside.charge + len(valid) > stored_bound:
+                        raise EmitBackpressure(
+                            page_width=len(valid),
+                            bound=stored_bound,
+                            outstanding=inside.charge,
+                        )
+                elif len(valid) > locked_grant:
+                    raise EmitReservationExceededError(
+                        flow_id=flow_id,
+                        source_id=source_id,
+                        granted=locked_grant,
+                        presented=len(valid),
+                    )
                 await _emit_tx(
                     page_conn,
                     wsql,
@@ -1478,8 +1880,7 @@ async def emit_batch(
         inside_charge = charge
         try:
             async with _emit_scope(pool, conn) as page_conn:
-                if not caller_owned:
-                    await page_conn.execute(wsql.emit_admission_lock, str(flow_id))
+                await page_conn.execute(wsql.emit_admission_lock, str(flow_id))
                 # The bounded run's one-time adoption: existing active runs
                 # get their immutable bound record stamped at the first
                 # new-binary bounded claim (a no-op probe once stamped).
@@ -1523,6 +1924,8 @@ async def emit_batch(
             ) from None
 
     async with _emit_scope(pool, conn) as page_conn:
+        if caller_owned:
+            await page_conn.execute(wsql.emit_admission_lock, str(flow_id))
         await _emit_tx(
             page_conn,
             wsql,
@@ -1936,3 +2339,14 @@ async def fence_not_draining_parked_sources(
             fenced=fenced,
         )
     return fenced
+
+
+#: Install the transaction-ownership seam when this module loads. It has to be
+#: here rather than at the first caller-door call: the ordering the hook closes
+#: is a caller transaction opened BEFORE that first call, so a lazy install
+#: would arrive one transaction too late for exactly the case it exists for.
+#: ``taskq.workflows`` already requires asyncpg (``_capability`` imports it), so
+#: this cannot be the first asyncpg import in a process; the install returns
+#: ``False`` rather than raising if a future asyncpg moves the entry point, and
+#: the door's fallback binding then applies, which is what shipped before it.
+install_caller_ownership_hook()

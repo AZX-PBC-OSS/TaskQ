@@ -778,3 +778,170 @@ async def test_oldest_running_age_is_per_actor_from_started_at(
     assert ages is not None and set(ages) == {"resize_image", "send_email"}
     assert 85.0 <= ages["resize_image"] <= 100.0, ages
     assert 0.0 <= ages["send_email"] <= 10.0, ages
+
+
+# ── the armed chain-barrier gauges ───────────────────────────────────────
+
+
+async def _drive_one_barrier_sample(
+    ctx: SweepContext,
+) -> tuple[int | None, float | None]:
+    """Run the loop until the armed-barrier gauge pair is fed once."""
+    observed: list[tuple[int, float]] = []
+    original = _leader_sweeps.update_chain_barriers_armed_cache
+
+    def _spy(count: int, oldest_age_s: float) -> None:
+        observed.append((count, oldest_age_s))
+
+    _leader_sweeps.update_chain_barriers_armed_cache = _spy  # type: ignore[assignment]  # Why: test-only instrumentation of the module's imported name, the file's established seam.
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_backlog_detection_loop(ctx, shutdown))
+    try:
+        for _ in range(400):
+            if observed:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        _leader_sweeps.update_chain_barriers_armed_cache = original  # type: ignore[assignment]  # Why: restoring the spied module attribute.
+        shutdown.set()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    return observed[0] if observed else (None, None)
+
+
+async def _seed_armed_barrier(
+    conn: asyncpg.Connection, schema: str, *, created_seconds_ago: float
+) -> UUID:
+    """One armed barrier row — the exact shape the healer's walk keys on."""
+    job_id = new_uuid()
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '  # noqa: S608  # Why: schema is the module fixture's validated identifier; no user input.
+        "retry_kind, status, priority, step_key, deps_pending, created_at, metadata, "
+        "fairness_key) "
+        "VALUES ($1, 'test_actor', 'default', '{}'::jsonb, 1, 'non_retryable', "
+        "'pending', 0, 'src.barrier', 1, clock_timestamp() - make_interval(secs => $2), "
+        "$3::jsonb, $4)",
+        job_id,
+        created_seconds_ago,
+        '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f", "blocking_reason": "chain_barrier"}',
+        "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f",
+    )
+    return job_id
+
+
+@pytest.mark.integration
+async def test_the_armed_barrier_gauges_report_an_exact_count_and_oldest_age(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The armed-barrier backlog must be visible as an exact count plus the
+    OLDEST member's age, from one sample.
+
+    Count alone cannot separate a deep-but-moving backlog from one stuck
+    barrier, and the age alone cannot say how much is waiting; both come from
+    one statement so they never describe two moments.
+    """
+    schema = module_pg_schema.schema_name
+    await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=120.0)
+    await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=5.0)
+
+    ctx = _pg_ctx(clean_pg_conn, schema=schema, is_leader=False)
+    armed, oldest_age = await _drive_one_barrier_sample(ctx)
+
+    assert armed == 2, f"the armed-barrier gauge must be an exact count; got {armed!r}"
+    assert oldest_age is not None and 110.0 <= oldest_age <= 140.0, (
+        f"the oldest armed barrier was seeded 120 s ago; got {oldest_age!r} — the "
+        "age must be the OLDEST member's, not the newest or a mean"
+    )
+
+
+@pytest.mark.integration
+async def test_the_armed_barrier_age_uses_created_at_when_id_order_disagrees(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """UUID order is not the age authority across independently clocked hosts.
+
+    Worker-generated UUIDv7 ids can precede a row whose server-side
+    ``created_at`` is older when workers' clocks disagree (and concurrent
+    inserts can also invert the two orders). The oldest-age gauge must read
+    ``min(created_at)``, not merely the first id's creation stamp.
+    """
+    schema = module_pg_schema.schema_name
+    newer_id = await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=5.0)
+    older_id = await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=120.0)
+    assert newer_id < older_id, "the probe requires id order to disagree with age order"
+
+    ctx = _pg_ctx(clean_pg_conn, schema=schema, is_leader=False)
+    armed, oldest_age = await _drive_one_barrier_sample(ctx)
+
+    assert armed == 2
+    assert oldest_age is not None and 110.0 <= oldest_age <= 140.0, (
+        "the gauge read the lowest id's 5-second age instead of the oldest "
+        f"created_at's 120-second age: {oldest_age!r}"
+    )
+
+
+@pytest.mark.integration
+async def test_the_armed_barrier_gauges_read_zero_for_an_empty_population(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """No armed barrier is a healthy reading of 0, not a missing sample."""
+    ctx = _pg_ctx(clean_pg_conn, schema=module_pg_schema.schema_name, is_leader=False)
+    armed, oldest_age = await _drive_one_barrier_sample(ctx)
+
+    assert armed == 0, f"an empty armed population must read 0; got {armed!r}"
+    assert oldest_age == 0.0, f"an empty armed population has no age; got {oldest_age!r}"
+
+
+@pytest.mark.integration
+async def test_the_armed_barrier_sample_can_use_the_covering_walk_index(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """With the walk index selected, count and MIN(created_at) are index-only.
+
+    A one-row estate may rationally choose a sequential scan, so the probe
+    disables that competing plan rather than mistaking the planner's valid
+    small-table choice for a covering-index failure. Heap-fetch counts depend
+    on visibility-map state and are deliberately not the assertion.
+    """
+    schema = module_pg_schema.schema_name
+    await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=120.0)
+    await clean_pg_conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+    query = _leader_sweeps._QUERY_CHAIN_BARRIERS_ARMED_SQL_TEMPLATE.format(schema=schema)  # pyright: ignore[reportPrivateUsage]  # Why: the production sampler's access path is the contract under test.
+
+    async with clean_pg_conn.transaction():
+        await clean_pg_conn.execute("SET LOCAL enable_seqscan = off")
+        rows = await clean_pg_conn.fetch(f"EXPLAIN (ANALYZE) {query}")
+    plan = "\n".join(str(row["QUERY PLAN"]) for row in rows)
+
+    assert "Index Only Scan using jobs_wf_chain_barrier_walk_idx" in plan, plan
+
+
+async def test_a_failed_armed_barrier_read_is_counted_and_contained(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed barrier read must feed the sampler-failure signal, not kill the tick."""
+    import structlog.testing
+
+    class _BarrierReadFails(_ConnStub):
+        async def fetchrow(self, sql: str, *args: object) -> object:
+            raise asyncpg.exceptions.QueryCanceledError(
+                "canceling the armed-barrier sample due to statement timeout"
+            )
+
+    timeouts: list[str] = []
+    monkeypatch.setattr(_leader_sweeps, "record_sweep_timeout", timeouts.append)
+    ctx = _ctx(dispatcher_pool=_PoolStub(_BarrierReadFails()), is_leader=False)
+
+    with structlog.testing.capture_logs() as captured:
+        armed, oldest_age = await _drive_one_barrier_sample(ctx)
+
+    assert (armed, oldest_age) == (0, 0)
+    assert timeouts == ["chain_barriers"]
+    assert any(entry.get("event") == "chain-barriers-sampling-failed" for entry in captured), (
+        captured
+    )

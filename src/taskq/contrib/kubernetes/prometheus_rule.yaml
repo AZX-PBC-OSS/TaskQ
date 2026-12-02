@@ -49,6 +49,26 @@ spec:
               worker will self-isolate. Investigate PG connectivity
               and lock lease configuration.
 
+        - alert: TaskQLeaseRenewalSkipsAtRisk
+          expr: rate(taskq_heartbeat_lease_renewal_skipped_total{at_risk="true"}[5m]) > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "TaskQ leases are expiring under skipped heartbeats"
+            description: >-
+              A heartbeat beat stepped over due job locks whose remaining
+              lease will lapse before the next beat can renew them,
+              sustained for 15 minutes. The usual cause is a caller-owned
+              emit transaction (ctx.emit_batch(conn=...)) holding its
+              source row past the claim lease: the beat's renewal is SKIP
+              LOCKED, so it cannot renew that row and the reclaim sweep
+              grants it one lease instead
+              (taskq_jobs_caller_page_deferrals_total rises). Left alone
+              this is the leading edge of TaskQRunningLeaseExpired, which
+              pages 5 minutes after a lease actually expires. Runbook:
+              docs/guides/runbooks.md#taskqleaserenewalskipsatrisk.
+
         - alert: TaskQFailedJobRateHigh
           expr: |
             sum(rate(messaging_client_consumed_messages_total{outcome="failed"}[5m]))
@@ -527,6 +547,14 @@ spec:
               reclaim sweep drains expired leases within a tick or two of
               expiry — so a sustained non-zero reading means reclaim is not
               draining: work is claimed and stuck while health probes stay
-              green. Inspect the admin /jobs lease column (or
-              jobs.lock_expires_at) for the holders. Runbook:
+              green. One benign cause reads exactly like this and is
+              deliberate: a long-running uncommitted caller-owned emit
+              (ctx.emit_batch(conn=...)) holds its source row's write lock for
+              the caller's whole transaction, so the worker heartbeat cannot
+              renew it and the reclaim sweep GRANTS it one lease instead of
+              reclaiming (taskq_jobs_caller_page_deferrals_total rises). Confirm
+              with pg_stat_activity below before treating it as a zombie. Inspect the
+              admin /jobs lease column (or jobs.lock_expires_at) and
+              pg_stat_activity for the holders, and check
+              heartbeat-lease-renewal-skipped for the SKIP LOCKED beat. Runbook:
               docs/guides/runbooks.md#taskqrunningleaseexpired.

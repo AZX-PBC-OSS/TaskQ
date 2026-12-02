@@ -20,6 +20,7 @@ stays the sweep-name total and is pinned separately
 (test_rt_worker_sweep_telemetry.py).
 """
 
+import asyncio
 from collections import Counter
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime, timedelta
@@ -487,3 +488,135 @@ async def test_twin_reclaim_survives_an_unmapped_status(
         attrs = dict(dp.attributes or {})
         observed[(str(attrs["actor"]), str(attrs["disposition"]))] += dp.value
     assert observed == Counter({("actor_alpha", "unknown"): 3})
+
+
+# ── the caller-page deferral: counted, logged, and it writes nothing ─────
+
+
+@pytest.fixture
+def deferral_metric_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricReader:
+    """Per-test OTel isolation for the caller-page deferral counter."""
+    from opentelemetry.sdk.metrics import MeterProvider
+
+    import taskq.obs as obs_mod
+    import taskq.obs._otel as otel_mod
+
+    reader = InMemoryMetricReader()
+    new_meter = MeterProvider(metric_readers=[reader]).get_meter(
+        obs_mod.INSTRUMENTATION_NAME,
+        otel_mod._version(),  # pyright: ignore[reportPrivateUsage]  # Why: the instrumentation version is the module's own, not a public surface.
+    )
+    monkeypatch.setattr(
+        otel_mod,
+        "_caller_page_deferrals",
+        new_meter.create_counter("taskq.jobs.caller_page_deferrals"),
+    )
+    return reader
+
+
+async def _seed_deferral_row(
+    conn: object, schema: str, *, actor: str, held: bool, status: str = "pending"
+) -> UUID:
+    """One expired-lease candidate; *held* stamps the caller-page mark."""
+    job_id = new_uuid()
+    metadata = (
+        '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f", "wf_caller_emit_hold": true}'
+        if held
+        else '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f"}'
+    )
+    await conn.execute(  # type: ignore[attr-defined]  # Why: the helper takes the fixture's asyncpg connection.
+        f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier, rendered only after apply_pending created it.
+        "(id, actor, queue, payload, status, max_attempts, retry_kind, attempt, "
+        " scheduled_at, locked_by_worker, lock_expires_at, started_at, step_key, "
+        " deps_pending, metadata, fairness_key) "
+        "VALUES ($1, $2, 'default', '{}'::jsonb, 'running', 3, 'transient', 1, "
+        " clock_timestamp(), NULL, clock_timestamp() - interval '10 seconds', "
+        " clock_timestamp() - interval '30 seconds', 'source', 0, $3::jsonb, $4)",
+        job_id,
+        actor,
+        metadata,
+        "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f",
+    )
+    return job_id
+
+
+@pytest.mark.integration
+async def test_a_deferral_only_pass_counts_and_logs_and_writes_nothing(
+    deferral_metric_reader: InMemoryMetricReader,
+    pg_dsn: str,
+) -> None:
+    """A caller-held candidate is DEFERRED, not reclaimed: the sweep returns 0
+    (its ``int`` contract is unchanged), counts the deferral for the row's
+    actor, logs it, and writes no ``job_attempts`` row, no ``job_events`` row
+    and no wake notify — nothing was reclaimed, so nothing woke the fleet.
+    """
+    import asyncpg
+    import structlog
+
+    from taskq.backend._sweeps import sweep_expired_locks
+    from taskq.constants import wake_channel
+    from taskq.migrate import apply_pending
+    from taskq.testing.otel import counter_data_points
+
+    schema = f"torc_def_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    listener: asyncpg.Connection | None = None
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await apply_pending(conn, schema=schema)
+        job_id = await _seed_deferral_row(conn, schema, actor="builder", held=True)
+
+        # A NOTIFY is only observable to ANOTHER session, so listen for it:
+        # the deferral path must fire no fleet-wide wake (nothing became
+        # dispatchable).
+        notified: list[object] = []
+        listener_notice = asyncio.Event()
+        listener = await asyncpg.connect(pg_dsn)
+        await listener.add_listener(
+            wake_channel(schema),
+            lambda *args: (notified.append(args), listener_notice.set()),
+        )
+
+        with structlog.testing.capture_logs() as logs:
+            swept = await sweep_expired_locks(
+                conn,  # type: ignore[arg-type]  # Why: asyncpg.Connection satisfies ConnLike.
+                _GRACE,
+                _GRACE,
+                schema=schema,
+            )
+
+        assert swept == 0, f"a deferral-only pass reclaims nothing; got {swept!r}"
+        points = counter_data_points(deferral_metric_reader, "taskq.jobs.caller_page_deferrals")
+        assert [(p.value, dict(p.attributes or {})) for p in points] == [
+            (1, {"actor": "builder"})
+        ], points
+        assert any(entry["event"] == "recovery_reclaim_deferred" for entry in logs), logs
+        attempts = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1',  # noqa: S608  # Why: schema is the fixture identifier created above.
+            job_id,
+        )
+        events = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1',  # noqa: S608  # Why: see above.
+            job_id,
+        )
+        assert (int(attempts), int(events)) == (0, 0), (
+            "a deferral grant writes no attempt and no event — the row was "
+            f"never reclaimed (attempts={attempts}, events={events})"
+        )
+        assert (
+            await conn.fetchval(
+                f"SELECT metadata ? 'wf_caller_emit_hold' FROM \"{schema}\".jobs WHERE id = $1",  # noqa: S608  # Why: see above.
+                job_id,
+            )
+            is False
+        ), "the grant must spend the mark"
+        # One bounded delivery window: a local server delivers a committed
+        # notification in single-digit milliseconds, so an empty list here is
+        # the wake gate holding, not a slow queue.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(listener_notice.wait(), timeout=1.0)
+        assert not notified, f"a deferral-only pass fired a wake notify: {notified}"
+    finally:
+        if listener is not None:
+            await listener.close()
+        await conn.close()

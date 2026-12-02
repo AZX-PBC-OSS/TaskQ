@@ -1017,6 +1017,7 @@ metrics.set_meter_provider(MeterProvider(metric_readers=[READER]))
 from taskq.obs import (  # noqa: E402
     record_claim_latency,
     record_cron_skipped_slots,
+    record_lease_renewal_skipped,
     record_sweep_timeout,
     record_sweep_unexpected_error,
     update_wf_progress_cache,
@@ -1028,6 +1029,11 @@ otel_mod.set_otel_enabled(True)
 record_sweep_timeout("scheduled_to_pending")
 record_sweep_unexpected_error("scheduled_to_pending")
 record_cron_skipped_slots("probe_fail_actor", 1)
+# The lease-renewal skip counter: its production emitter is the lock-first
+# renewal's SKIP LOCKED winner set, which no probe run can stage (it needs a
+# concurrent transaction holding a due row). Driven through the same public
+# hook, so the rule's operand is bound to a name the real emitter serves.
+record_lease_renewal_skipped(1, at_risk=True)
 # the leader's sampler's own write to the wf-progress gauge (the typed node view) - the
 # (workflow, state)-keyed cache the observable gauge reads out. The fed
 # values are the promtool cases' fed label values' source of truth.

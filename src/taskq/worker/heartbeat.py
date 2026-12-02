@@ -1086,13 +1086,17 @@ async def heartbeat_loop(
             # successful tick, whether or not the gate renewed any rows,
             # so a late or failing beat lowers it exactly as before and
             # alert thresholds calibrated to the beat cadence
-            # keep their semantics. For rows the gate skipped (still
-            # above the threshold) the true remaining is anywhere up to
-            # the full lease, the sample is the "if this beat renewed
-            # everything" floor, never an overstatement of a renewed
-            # row's remaining, and the threshold's own sizing is pinned
-            # by the _lease_renewal_threshold unit and property tests
-            # rather than by this histogram.
+            # keep their semantics. Rows the renewal skipped are of two
+            # kinds, and neither is measured here: rows above the threshold
+            # (their true remaining is anywhere up to the full lease) and
+            # rows SKIP LOCKED because another transaction holds the row —
+            # a caller-owned emit's own open transaction, whose lease can be
+            # BELOW the threshold and still not be renewable by this beat.
+            # The sample is therefore the "if this beat renewed everything"
+            # floor, never an overstatement of a renewed row's remaining,
+            # and the threshold's own sizing is pinned by the
+            # _lease_renewal_threshold unit and property tests rather than by
+            # this histogram.
             if last_renewal_at is not None:
                 record_lock_expires_in_seconds(
                     str(worker_id),

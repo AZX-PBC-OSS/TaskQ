@@ -2509,7 +2509,9 @@ async def test_the_flow_door_hands_the_seam_the_worker_pool_and_its_render_flag(
             dispatcher_command_timeout=5.0,
             pg_is_pooled=pooled,
             # The flow door threads the worker's claim lease into the runner.
-            lock_lease=60.0,
+            # Deliberately non-default (``DEFAULT_CLAIM_LEASE`` is 60s), so a
+            # silent fallback to the default cannot pass the hand-off below.
+            lock_lease=90.0,
         ),
         producer_stop_event=asyncio.Event(),
         shutdown_phase=ShutdownPhase.NONE,
@@ -2528,7 +2530,7 @@ async def test_the_flow_door_hands_the_seam_the_worker_pool_and_its_render_flag(
         "the door handed the execution seam a pool other than the worker pool"
     )
     assert handed["prefer_sql"] is expected_prefer_sql, handed
-    assert handed["lock_lease"] == timedelta(seconds=60), handed
+    assert handed["lock_lease"] == timedelta(seconds=90), handed
 
 
 # ── the starvation face: more concurrent steps than dispatcher connections ──

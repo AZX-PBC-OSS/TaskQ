@@ -219,7 +219,9 @@ async def import_page(ctx: StepContext) -> None:
     async with app_pool.acquire() as conn:
         async with conn.transaction():
             seen = await ctx.cursor(conn=conn)  # the COMMITTED checkpoint
-        for page in range(int(seen.get("page", -1)) + 1, len(pages)):
+        raw_page = seen.get("page", -1)
+        start = raw_page + 1 if isinstance(raw_page, int) and not isinstance(raw_page, bool) else 0
+        for page in range(start, len(pages)):
             async with conn.transaction():  # one commit per page
                 await stage_application_rows(conn, pages[page])
                 await ctx.emit_batch(
@@ -240,22 +242,27 @@ connection (`.driver_connection`) or open the checkpoint transaction on the
 importer's own `asyncpg` connection/pool instead.
 
 **The preflight is one round trip, and every mismatch is a refusal.** Before
-taking any lock or writing anything, the emit reads on `conn` — all four
+taking any lock or writing anything, the emit reads on `conn` — all
 `pg_catalog`-qualified, so a caller-controlled `search_path` cannot spoof them —
 `current_setting('transaction_isolation')`,
-`current_setting('transaction_read_only')` and `current_database()`, the
-control file's `system_identifier` (the initdb-assigned cluster identity), plus
-the connection's own `is_closed()`/`is_in_transaction()`. Anything but a live,
-open, `READ COMMITTED`, read-write transaction on the pool's **own database on
-the pool's own PostgreSQL cluster** raises `EmitTransactionError`, a
-`WorkflowRunError` subclass that is deterministic: it is never retried and
-never parked. The identity proof compares the control-file identifier read on
-`conn` against the one read from a fresh connection dialed with the pool's own
-connect arguments (never `pool.acquire()`): a matching database NAME is not
-proof — a restored, duplicated, or environment-confused cluster can reuse the
-name while the pool still owns the original estate. A pool built with a custom
-connector, and a role that may not read `pg_control_system`, are refused the
-same way rather than trusted on a name match. `ctx.cursor(conn=...)`
+`current_setting('transaction_read_only')`, `current_database()`,
+`transaction_timestamp()`, the control file's `system_identifier` (the
+initdb-assigned cluster identity), plus the connection's own
+`is_closed()`/`is_in_transaction()` and asyncpg's own outer transaction. Anything
+but an asyncpg-owned, live, open, `READ COMMITTED`, read-write transaction on
+the pool's **own database on the pool's own PostgreSQL cluster** raises
+`EmitTransactionError`, a `WorkflowRunError` subclass that is deterministic: it
+is never retried and never parked. A transaction asyncpg did not open (a raw
+`BEGIN`) is refused here too, rather than surfacing later as asyncpg's own
+`InterfaceError` — which the runner's ladder routes to reclaim as an
+*infrastructure* fault. The identity proof compares the control-file identifier
+read on `conn` against the one read from a fresh connection dialed with the
+pool's own connect arguments (never `pool.acquire()`, and cached against a live
+current-generation pool holder): a matching database NAME is not proof — a
+restored, duplicated, or environment-confused cluster can reuse the name while
+the pool still owns the original estate. A pool built with a custom connector,
+and a role that may not read `pg_control_system`, are refused the same way
+rather than trusted on a name match. `ctx.cursor(conn=...)`
 runs the same preflight, because a wrong-database read would answer `{}` ("no
 page committed") and re-emit page one. A transaction that cannot answer the
 preflight at all (an aborted transaction, a broken transport) propagates its
@@ -263,6 +270,21 @@ own error rather than being dressed as this refusal.
 
 What the join guarantees, and what the caller owns:
 
+- **One unit of work per connection, owned by the context that opened it.**
+  asyncpg keeps one top-level transaction per connection, so a second
+  `async with conn.transaction()` entered while another unit's is open is
+  silently a `SAVEPOINT` of it: that unit's "commit" is a `RELEASE SAVEPOINT`,
+  and the other unit's `ROLLBACK` discards its rows without an error. TaskQ
+  therefore records who opens each top-level transaction (it observes
+  asyncpg's transaction start, so the opener is known even before the first
+  TaskQ call) and refuses with `EmitTransactionError` when the calling task is
+  not part of that unit — a sibling task created before the transaction
+  opened, a second task using an already-consumed transaction, or another
+  in-flight `conn=` call on the same connection. A task created *inside* the
+  caller's transaction (the usual "caller opens the transaction, hands the
+  connection to a worker task" shape) is part of the unit and is admitted;
+  exactly one task may emit through a given caller transaction, so pages that
+  must run in parallel need one connection each.
 - **A `SAVEPOINT`, not the caller's transaction.** A `conn=` page's statements
   run inside `async with conn.transaction()`, which is a `SAVEPOINT` inside the
   caller's open transaction. Catching `EmitFencedError`, `PageDivergedError`
@@ -278,7 +300,13 @@ What the join guarantees, and what the caller owns:
 - **The flow's admission lock comes first.** A `conn=` page takes
   `pg_catalog.pg_advisory_xact_lock(hashtext(<flow_id>))` before it touches the
   source row on both the reserved-replay and unreserved-admission paths, so
-  multi-page caller transactions cannot invert the lock order.
+  multi-page caller transactions cannot invert the lock order. It takes it only
+  once the page is known to fit — a page refused by the capacity bound or by
+  its reservation never touches the lock — and because the lock is
+  transaction-scoped it stays held until the caller commits or rolls back,
+  including when a concurrent emitter wins the locked recheck. Every other
+  emitter of the run, and the promotion drain, waits for that whole
+  transaction.
 - **The caller's codecs and `search_path` cannot corrupt the page.** JSONB
   parameters are bound text-first (`::text::jsonb`, `::text[]::jsonb[]`), so a
   pool with a custom `jsonb` codec round-trips the payload and the cursor
@@ -299,7 +327,26 @@ The operational consequence: the transaction is **yours**, so keep it short.
 The worker heartbeat renews other jobs with `SKIP LOCKED`, so a caller holding
 the source row cannot stall renewal for the pod — but the source's own lease
 cannot be renewed while the caller holds its row; the committed page is what
-re-stamps it.
+re-stamps it. The run's admission lock is held for the same span, so a long
+caller transaction also delays every other emitter and the promotion drain for
+that run, and a row held past `lock_lease` makes `TaskQRunningLeaseExpired`
+page (see the runbook).
+
+**This is a fleet-only surface.** Because the caller-owned cursor checkpoint
+re-stamps the claim lease, it needs a real one: `workflows.run()` constructs
+`FlowRunner` without `lock_lease=`, so a body that emits with `conn=` under
+that helper is refused with `EmitTransactionError`. Run such a workflow under
+a fleet worker, or drive it with an explicit
+`FlowRunner(..., lock_lease=...)`.
+
+**How the ownership is observed.** asyncpg does not record which task opened a
+transaction, so importing `taskq.workflows` installs one narrow seam: it wraps
+`asyncpg.transaction.Transaction.start` and stamps the opening context (and,
+for a task it did not see, the first `conn=` call does the same). The seam is
+idempotent, forwards `*args/**kwargs`, costs nothing for a nested savepoint,
+and degrades to the first-call binding if a future asyncpg moves that entry
+point. It never changes what a transaction does — only who is allowed to emit
+through it.
 
 ## The all-emitted chain barrier (`chain_barrier`, `ChainBarrierSummary`)
 

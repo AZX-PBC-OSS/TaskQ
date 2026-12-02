@@ -1248,8 +1248,11 @@ async def test_the_healer_walk_serializes_on_its_persisted_cursor(
     wf_schema: str,
     wf_conn: asyncpg.Connection,
 ) -> None:
-    """A second leader waits on the cursor row, then resumes from the
-    cursor's advanced value instead of walking the same armed range."""
+    """A second leader waits on the cursor row, then resumes into the SAME
+    ceiling-bounded cycle instead of walking the same armed range — and closes
+    that cycle once it visits the ceiling."""
+    # Both barriers exist before the first pass, so the pass opens ONE cycle
+    # whose ceiling is the newest armed barrier and walks it one row at a time.
     draining = await _seed_barrier_disposition(
         wf_conn,
         wf_schema,
@@ -1257,8 +1260,6 @@ async def test_the_healer_walk_serializes_on_its_persisted_cursor(
         source="succeeded",
         leaves=["running"],
     )
-    wsql = render_workflow_sql(wf_schema)
-    assert (await sweep_chain_barriers(wf_conn, wsql, batch_size=1)).released == 0
     ready = await _seed_barrier_disposition(
         wf_conn,
         wf_schema,
@@ -1267,6 +1268,8 @@ async def test_the_healer_walk_serializes_on_its_persisted_cursor(
         leaves=["succeeded"],
     )
     assert draining < ready
+    wsql = render_workflow_sql(wf_schema)
+    assert (await sweep_chain_barriers(wf_conn, wsql, batch_size=1)).released == 0
 
     async with wf_pool.acquire() as holder, wf_pool.acquire() as waiter:
         holder_tx = holder.transaction()
@@ -1276,11 +1279,12 @@ async def test_the_healer_walk_serializes_on_its_persisted_cursor(
         holder_released = False
         waiter_committed = False
         try:
-            cursor = await holder.fetchval(
-                f'SELECT cursor_a FROM "{wf_schema}".wf_rootless_sweep_state '
+            bounds = await holder.fetchrow(
+                f'SELECT cursor_a, cursor_b FROM "{wf_schema}".wf_rootless_sweep_state '
                 "WHERE arm = 'wf_chain_barrier' FOR UPDATE"
             )
-            assert cursor == str(draining)
+            assert bounds is not None
+            assert (bounds["cursor_a"], bounds["cursor_b"]) == (str(draining), str(ready))
             holder_xid = await holder.fetchval("SELECT pg_current_xact_id()::xid::text")
             waiter_pid = await waiter.fetchval("SELECT pg_backend_pid()")
             walk = asyncio.create_task(sweep_chain_barriers(waiter, wsql, batch_size=1))
@@ -1321,11 +1325,14 @@ async def test_the_healer_walk_serializes_on_its_persisted_cursor(
                 await waiter_tx.rollback()
 
     assert await _fire_count(wf_conn, wf_schema, ready) == 1
-    cursor = await wf_conn.fetchval(
-        f'SELECT cursor_a FROM "{wf_schema}".wf_rootless_sweep_state '
+    closed = await wf_conn.fetchrow(
+        f'SELECT cursor_a, cursor_b FROM "{wf_schema}".wf_rootless_sweep_state '
         "WHERE arm = 'wf_chain_barrier'"
     )
-    assert cursor == str(ready)
+    assert closed is not None
+    # Visiting the ceiling ends the cycle: the next pass re-walks whatever is
+    # still armed from the front, which is the liveness guarantee.
+    assert (closed["cursor_a"], closed["cursor_b"]) == (None, None)
 
 
 @pytest.mark.integration
@@ -1646,12 +1653,14 @@ async def test_a_release_waiting_on_a_dead_flow_fence_cannot_overwrite_it(
                 f"UPDATE \"{wf_schema}\".jobs SET status = 'failed' WHERE id = $1",
                 flow_id,
             )
-            fenced = await settle_chain_barriers(fencer, wsql, [barrier_id])
+            fenced = await settle_chain_barriers(fencer, wsql, [barrier_id], seat="reactive")
             assert (fenced.released, fenced.fenced) == (0, 1)
 
             fencer_xid = await fencer.fetchval("SELECT pg_current_xact_id()::xid::text")
             releaser_pid = await releaser.fetchval("SELECT pg_backend_pid()")
-            release = asyncio.create_task(settle_chain_barriers(releaser, wsql, [barrier_id]))
+            release = asyncio.create_task(
+                settle_chain_barriers(releaser, wsql, [barrier_id], seat="reactive")
+            )
 
             async def _release_is_waiting() -> bool:
                 return bool(
@@ -1695,6 +1704,312 @@ async def test_a_release_waiting_on_a_dead_flow_fence_cannot_overwrite_it(
     assert barrier["deps_pending"] == 1
     assert barrier["metadata"]["blocking_reason"] == "flow_dead"
     assert await _fire_count(wf_conn, wf_schema, barrier_id) == 0
+
+
+@pytest.mark.integration
+async def test_a_healer_cannot_fence_a_retry_from_a_stale_failed_row(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+) -> None:
+    """A failed-row read must serialize with that row's manual retry.
+
+    Hold the barrier row so the healer reads the failed leaf and then waits.
+    The retry either wins first (the healer must see no failed row) or waits
+    for the fence and reopens it. Letting the retry commit in the gap while the
+    healer still fences from its stale read leaves a live leaf behind a
+    failed_parent barrier that can never release.
+    """
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.workflows._barrier import settle_chain_barriers
+
+    barrier_id = await _seed_barrier_disposition(
+        wf_conn,
+        wf_schema,
+        root="running",
+        source="succeeded",
+        leaves=["failed"],
+    )
+    wsql = render_workflow_sql(wf_schema)
+    flow_id = await wf_conn.fetchval(
+        f"SELECT (metadata->>'flow_id')::uuid FROM \"{wf_schema}\".jobs WHERE id = $1",
+        barrier_id,
+    )
+
+    async with wf_pool.acquire() as blocker, wf_pool.acquire() as healer:
+        blocker_tx = blocker.transaction()
+        healer_tx = healer.transaction()
+        await blocker_tx.start()
+        await healer_tx.start()
+        settle: asyncio.Task[Any] | None = None
+        retry: asyncio.Task[int] | None = None
+        blocker_committed = False
+        healer_committed = False
+        try:
+            await blocker.fetchval(
+                f'SELECT id FROM "{wf_schema}".jobs WHERE id = $1 FOR UPDATE',
+                barrier_id,
+            )
+            blocker_xid = await blocker.fetchval("SELECT pg_current_xact_id()::xid::text")
+            healer_xid = await healer.fetchval("SELECT pg_current_xact_id()::xid::text")
+            healer_pid = await healer.fetchval("SELECT pg_backend_pid()")
+            settle = asyncio.create_task(
+                settle_chain_barriers(healer, wsql, [barrier_id], seat="healer")
+            )
+
+            async def healer_is_waiting() -> bool:
+                return bool(
+                    await wf_conn.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks "
+                        "WHERE locktype = 'transactionid' AND NOT granted "
+                        "AND transactionid::text = $1 AND pid = $2)",
+                        blocker_xid,
+                        healer_pid,
+                    )
+                )
+
+            await wait_for_condition(
+                healer_is_waiting,
+                description="the healer waiting on the held barrier after reading the failed leaf",
+                timeout=10.0,
+            )
+
+            retry = asyncio.create_task(
+                retry_workflow_node(
+                    wf_pool,
+                    schema=wf_schema,
+                    flow_id=flow_id,
+                    node_key="leaf",
+                )
+            )
+
+            async def retry_finished_or_serialized() -> bool:
+                if retry.done():
+                    return True
+                # A correct healer holds the failed leaf before fencing. The
+                # retry then waits for that healer instead of committing into
+                # its stale snapshot. Before the repair it completes here.
+                return bool(
+                    await wf_conn.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks "
+                        "WHERE locktype = 'transactionid' AND NOT granted "
+                        "AND transactionid::text = $1 AND pid <> $2)",
+                        healer_xid,
+                        healer_pid,
+                    )
+                )
+
+            await wait_for_condition(
+                retry_finished_or_serialized,
+                description="the retry either finishing before the fence or serializing behind it",
+                timeout=10.0,
+            )
+            await blocker_tx.commit()
+            blocker_committed = True
+            await asyncio.wait_for(settle, timeout=10.0)
+            await healer_tx.commit()
+            healer_committed = True
+            assert await asyncio.wait_for(retry, timeout=10.0) == 1
+        finally:
+            for task in (settle, retry):
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            if not blocker_committed:
+                await blocker_tx.rollback()
+            if not healer_committed:
+                await healer_tx.rollback()
+
+    rows = await _rows(wf_conn, wf_schema, flow_id)
+    barrier = _by_key(rows, _BARRIER_KEY)[0]
+    leaf = _by_key(rows, "leaf")[0]
+    assert leaf["status"] == "pending", leaf
+    assert barrier["metadata"]["blocking_reason"] == "chain_barrier", (
+        "the healer fenced from a failed row that the retry had already re-armed; "
+        f"leaf={leaf['status']}, barrier={barrier['metadata']}"
+    )
+
+
+@pytest.mark.integration
+async def test_healer_and_reactive_settle_do_not_deadlock_on_a_failed_chain(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+) -> None:
+    """Healer (candidate lock -> failed-row lock) and reactive settle (failed-row
+    lock -> barrier lock) must not invert lock order into a 40P01 deadlock, and
+    the barrier must be fenced exactly once across both seats."""
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.workflows._barrier import settle_chain_barriers
+
+    barrier_id = await _seed_barrier_disposition(
+        wf_conn,
+        wf_schema,
+        root="running",
+        source="succeeded",
+        leaves=["failed"],
+    )
+    wsql = render_workflow_sql(wf_schema)
+
+    async with wf_pool.acquire() as healer, wf_pool.acquire() as reactive:
+        healer_tx = healer.transaction()
+        reactive_tx = reactive.transaction()
+        await healer_tx.start()
+        await reactive_tx.start()
+        healer_committed = False
+        reactive_committed = False
+        reactive_task: asyncio.Task[Any] | None = None
+        try:
+            # Healer's first statement locks the armed barrier row FOR UPDATE SKIP LOCKED.
+            cand = await healer.fetchrow(wsql.chain_barrier_sweep_candidates, 10)
+            assert cand is not None and [JobId(v) for v in cand["ids"]] == [barrier_id]
+            healer_xid = await healer.fetchval("SELECT pg_current_xact_id()::xid::text")
+            reactive_pid = await reactive.fetchval("SELECT pg_backend_pid()")
+
+            # Reactive settle probes the failed chain row, then attempts to
+            # fence the barrier row (waiting behind the healer's barrier lock).
+            reactive_task = asyncio.create_task(
+                settle_chain_barriers(reactive, wsql, [barrier_id], seat="reactive")
+            )
+
+            async def reactive_waiting_on_healer() -> bool:
+                return bool(
+                    await wf_conn.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks "
+                        "WHERE locktype = 'transactionid' AND NOT granted "
+                        "AND transactionid::text = $1 AND pid = $2)",
+                        healer_xid,
+                        reactive_pid,
+                    )
+                )
+
+            await wait_for_condition(
+                reactive_waiting_on_healer,
+                description="reactive settle holding the failed-row lock and waiting on the barrier",
+                timeout=10.0,
+            )
+
+            # Healer's second statement must acquire its read lock on the same
+            # failed chain row without deadlocking with the waiting reactive settle.
+            healer_settled = await asyncio.wait_for(
+                settle_chain_barriers(healer, wsql, [barrier_id], seat="healer"),
+                timeout=10.0,
+            )
+            await healer_tx.commit()
+            healer_committed = True
+
+            reactive_settled = await asyncio.wait_for(reactive_task, timeout=10.0)
+            await reactive_tx.commit()
+            reactive_committed = True
+        finally:
+            if reactive_task is not None and not reactive_task.done():
+                reactive_task.cancel()
+                await asyncio.gather(reactive_task, return_exceptions=True)
+            if not healer_committed:
+                await healer_tx.rollback()
+            if not reactive_committed:
+                await reactive_tx.rollback()
+
+    assert (healer_settled.released, healer_settled.fenced_failed_parent) == (0, 1)
+    assert (reactive_settled.released, reactive_settled.fenced) == (0, 0), (
+        "the waiting reactive settle must not double-fence an already-fenced barrier: "
+        f"{reactive_settled!r}"
+    )
+
+
+@pytest.mark.integration
+async def test_a_racing_fence_waiting_on_a_committed_fence_does_not_overwrite_or_double_count(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+) -> None:
+    """EPQ on the ``fenced`` UPDATE must re-prove the armed marker.
+
+    When a reactive ``failed_parent`` fence commits while a healer ``flow_dead``
+    settle is waiting on the barrier row lock, the waiting settle must see that
+    the row is no longer armed — leaving the ``failed_parent`` stamp intact and
+    reporting zero fences instead of overwriting it with ``flow_dead`` and
+    double-counting the settlement counter.
+    """
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.workflows._barrier import settle_chain_barriers, stamp_failed_chain_barrier
+
+    barrier_id = await _seed_barrier_disposition(
+        wf_conn,
+        wf_schema,
+        root="failed",
+        source="succeeded",
+        leaves=["running"],
+    )
+    wsql = render_workflow_sql(wf_schema)
+    flow_id = JobId(
+        await wf_conn.fetchval(
+            f"SELECT (metadata->>'flow_id')::uuid FROM \"{wf_schema}\".jobs WHERE id = $1",
+            barrier_id,
+        )
+    )
+    failed_leaf_id = JobId(new_uuid())
+
+    async with wf_pool.acquire() as fencer, wf_pool.acquire() as healer:
+        fencer_tx = fencer.transaction()
+        healer_tx = healer.transaction()
+        await fencer_tx.start()
+        await healer_tx.start()
+        fencer_committed = False
+        healer_committed = False
+        healer_task: asyncio.Task[Any] | None = None
+        try:
+            await stamp_failed_chain_barrier(
+                fencer,
+                wsql,
+                flow_id=flow_id,
+                step_key="leaf",
+                failed_node_id=failed_leaf_id,
+            )
+            fencer_xid = await fencer.fetchval("SELECT pg_current_xact_id()::xid::text")
+            healer_pid = await healer.fetchval("SELECT pg_backend_pid()")
+            healer_task = asyncio.create_task(
+                settle_chain_barriers(healer, wsql, [barrier_id], seat="healer")
+            )
+
+            async def healer_waiting_on_fencer() -> bool:
+                return bool(
+                    await wf_conn.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks "
+                        "WHERE locktype = 'transactionid' AND NOT granted "
+                        "AND transactionid::text = $1 AND pid = $2)",
+                        fencer_xid,
+                        healer_pid,
+                    )
+                )
+
+            await wait_for_condition(
+                healer_waiting_on_fencer,
+                description="healer settle waiting behind committed failed_parent fence",
+                timeout=10.0,
+            )
+
+            await fencer_tx.commit()
+            fencer_committed = True
+            healer_settled = await asyncio.wait_for(healer_task, timeout=10.0)
+            await healer_tx.commit()
+            healer_committed = True
+        finally:
+            if healer_task is not None and not healer_task.done():
+                healer_task.cancel()
+                await asyncio.gather(healer_task, return_exceptions=True)
+            if not fencer_committed:
+                await fencer_tx.rollback()
+            if not healer_committed:
+                await healer_tx.rollback()
+
+    assert (healer_settled.released, healer_settled.fenced) == (0, 0), (
+        f"the waiting healer overwrote or double-counted a committed fence: {healer_settled!r}"
+    )
+    rows = await _rows(wf_conn, wf_schema, flow_id)
+    barrier = _by_key(rows, _BARRIER_KEY)[0]
+    assert barrier["metadata"]["blocking_reason"] == "failed_parent", barrier["metadata"]
+    assert barrier["metadata"]["failed_parent"] == str(failed_leaf_id), barrier["metadata"]
 
 
 @pytest.mark.integration
@@ -2266,3 +2581,123 @@ async def test_the_operator_retry_and_exit_verbs_are_flow_scoped_not_estate_scop
         assert f"Seq Scan on {wf_schema}.jobs" not in write_plan, (
             f"{name} walks the whole estate instead of the run:\n" + write_plan
         )
+
+
+# ── the settlement signal: one counter, split by outcome and seat ──────────
+
+
+@pytest.fixture
+def barrier_metric_reader(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Per-test OTel isolation for the barrier-settlement counter."""
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    import taskq.obs as obs_mod
+    import taskq.obs._otel as otel_mod
+
+    reader = InMemoryMetricReader()
+    new_meter = MeterProvider(metric_readers=[reader]).get_meter(
+        obs_mod.INSTRUMENTATION_NAME,
+        otel_mod._version(),  # pyright: ignore[reportPrivateUsage]  # Why: the instrumentation version is the module's own, not a public surface.
+    )
+    monkeypatch.setattr(
+        otel_mod,
+        "_chain_barrier_settled",
+        new_meter.create_counter("taskq.workflows.chain_barrier.settled"),
+    )
+    return reader
+
+
+async def test_every_settle_outcome_is_counted_apart_by_outcome_and_seat(
+    barrier_metric_reader: Any,
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+) -> None:
+    """The four ways a barrier settles are four distinct operator stories, so
+    the counter must distinguish them — and must say which seat settled.
+
+    A single folded ``fenced`` integer hid whether a chain failed (a real
+    failure to investigate) or a run died with its barrier armed (a cancel or a
+    dead releasing transaction), and hid whether the healer was doing the work
+    the reactive seat should have done.
+    """
+    import structlog
+
+    from taskq.testing.otel import counter_data_points
+    from taskq.workflows._barrier import (
+        release_ready_chain_barriers,
+        stamp_failed_chain_barrier,
+        sweep_chain_barriers,
+    )
+
+    wsql = render_workflow_sql(wf_schema)
+
+    async def _flow_of(barrier_id: JobId) -> JobId:
+        return JobId(
+            await wf_conn.fetchval(
+                f"SELECT (metadata->>'flow_id')::uuid FROM \"{wf_schema}\".jobs WHERE id = $1",
+                barrier_id,
+            )
+        )
+
+    with structlog.testing.capture_logs() as logs:
+        # 1. reactive release: the chain drained and the finalize settled it.
+        ready = await _seed_barrier_disposition(
+            wf_conn, wf_schema, root="running", source="succeeded", leaves=["succeeded"]
+        )
+        released = await release_ready_chain_barriers(wf_conn, wsql, flow_id=await _flow_of(ready))
+        assert released.released == 1
+
+        # 2. healer release: the same shape, healed by the sweep arm.
+        ready_healed = await _seed_barrier_disposition(
+            wf_conn, wf_schema, root="running", source="succeeded", leaves=["succeeded"]
+        )
+        healed = await sweep_chain_barriers(wf_conn, wsql, batch_size=50)
+        assert healed.released == 1
+
+        # 3. failed_parent fence, reactive seat: the chain's source failed and
+        #    the finalize that recorded it stamped the barrier.
+        failing = await _seed_barrier_disposition(
+            wf_conn, wf_schema, root="running", source="failed", leaves=["pending"]
+        )
+        failing_flow = await _flow_of(failing)
+        await stamp_failed_chain_barrier(
+            wf_conn,
+            wsql,
+            flow_id=failing_flow,
+            step_key="src",
+            failed_node_id=JobId(new_uuid()),
+        )
+
+        # 4. flow_dead fence, healer seat: the run terminalized underneath an
+        #    armed barrier and only the sweep is left to notice.
+        dead = await _seed_barrier_disposition(
+            wf_conn, wf_schema, root="failed", source="succeeded", leaves=["running"]
+        )
+        await sweep_chain_barriers(wf_conn, wsql, batch_size=50)
+    _ = dead, ready_healed
+
+    counted = {
+        (attributes["outcome"], attributes["seat"]): point.value
+        for point in counter_data_points(
+            barrier_metric_reader, "taskq.workflows.chain_barrier.settled"
+        )
+        for attributes in (point.attributes or {},)
+    }
+    assert counted == {
+        ("released", "reactive"): 1,
+        ("released", "healer"): 1,
+        ("failed_parent", "reactive"): 1,
+        ("flow_dead", "healer"): 1,
+    }, counted
+    logged = {
+        (entry["outcome"], entry["seat"])
+        for entry in logs
+        if entry["event"] == "wf.chain_barrier_settled"
+    }
+    assert logged == {
+        ("released", "reactive"),
+        ("released", "healer"),
+        ("failed_parent", "reactive"),
+        ("flow_dead", "healer"),
+    }, logged

@@ -720,6 +720,9 @@ async def test_the_operator_record_read_warns_when_it_absorbs_a_cancel() -> None
             self.calls += 1
             if self.calls == 1:
                 raise asyncio.CancelledError()
+            assert "cancel_reason" in sql, (
+                f"_FlakyConn models the cancel-record read; got {sql[:120]!r}"
+            )
             return {"cancel_reason": "offboard", "cancel_principal": "ops"}
 
     class _FlakyPool:

@@ -47,6 +47,7 @@ from taskq.obs import (
     update_actor_oldest_pending_age_cache,
     update_actor_oldest_running_age_cache,
     update_cancel_pending_cache,
+    update_chain_barriers_armed_cache,
     update_jobs_by_status_cache,
     update_jobs_retry_headroom_cache,
     update_jobs_retrying_cache,
@@ -2645,6 +2646,23 @@ _QUERY_OLDEST_DUE_AGE_SQL_TEMPLATE = (
 # post-scan Filter over the expired-lease candidates the Index Cond already
 # bounded: the top-level `lock_expires_at < statement_timestamp()` stays the
 # index condition, and count(*) visits those rows anyway.
+# The armed chain-barrier population: its exact size and its oldest member's
+# age, from ONE statement so the two operands describe the same instant. Both
+# ride ``jobs_wf_chain_barrier_walk_idx``, which is partial to the armed shape
+# (pending, still owing its reserved dependency, still carrying the
+# chain_barrier marker) and INCLUDEs created_at, so one index-only aggregate
+# covers a one-row-per-declaring-run population without touching terminal
+# history. MIN(created_at), not the lowest UUID, is the age authority: ids are
+# minted on independently clocked workers while created_at uses the server
+# clock. Exact, never capped: a capped backlog count reads a constant past its
+# cap and hides growth during exactly the stall these gauges expose.
+_QUERY_CHAIN_BARRIERS_ARMED_SQL_TEMPLATE = (
+    "SELECT count(*)::int AS armed, "
+    "EXTRACT(EPOCH FROM (clock_timestamp() - min(j.created_at)))::float8 AS oldest_age_s "
+    'FROM "{schema}".jobs j '
+    "WHERE j.status = 'pending' AND j.deps_pending > 0 "
+    'AND j.metadata @> \'{{"blocking_reason": "chain_barrier"}}\'::jsonb'
+)
 _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE = (
     (
         'SELECT count(*) FROM "{schema}".jobs '
@@ -2810,6 +2828,7 @@ async def _backlog_detection_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
     running_by_actor_sql = _QUERY_RUNNING_BY_ACTOR_SQL_TEMPLATE.format(schema=schema)
     retrying_sql = _QUERY_JOBS_RETRYING_SQL_TEMPLATE.format(schema=schema)
     scheduled_horizon_sql = _QUERY_SCHEDULED_HORIZON_SQL_TEMPLATE.format(schema=schema)
+    chain_barriers_armed_sql = _QUERY_CHAIN_BARRIERS_ARMED_SQL_TEMPLATE.format(schema=schema)
     while not shutdown.is_set():
         ctx.deps.liveness.tick(
             "leader.backlog_detection", period=ctx.deps.settings.queue_depth_interval
@@ -2847,6 +2866,24 @@ async def _backlog_detection_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
                 # the same not-a-missing-sample convention
                 # oldest_due_age follows at its own empty arm.
                 scheduled_horizon: float | None = await conn.fetchval(scheduled_horizon_sql)
+                # Isolated like the per-actor reads: an armed-barrier sample
+                # that fails must not cost the tick its fleet-wide operands.
+                # The empty fallback zeroes both series (an unreadable armed
+                # population is "nothing measured", never a stale plateau).
+                try:
+                    armed_row = await conn.fetchrow(chain_barriers_armed_sql)
+                    chain_barriers_armed = int(armed_row["armed"] or 0) if armed_row else 0
+                    oldest_armed_age = (
+                        float(armed_row["oldest_age_s"])
+                        if armed_row and armed_row["oldest_age_s"] is not None
+                        else 0.0
+                    )
+                except Exception as exc:
+                    _sampler_read_failed(
+                        ctx, "chain_barriers", "chain-barriers-sampling-failed", exc
+                    )
+                    chain_barriers_armed = 0
+                    oldest_armed_age = 0.0
                 # Isolated like the per-actor backlog read below, and for the
                 # same reason: a grouped per-actor read that fails must not
                 # cost the tick its fleet-wide samples. The empty fallback
@@ -2910,6 +2947,7 @@ async def _backlog_detection_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
             update_scheduled_horizon_cache(
                 float(scheduled_horizon) if scheduled_horizon is not None else 0.0
             )
+            update_chain_barriers_armed_cache(chain_barriers_armed, oldest_armed_age)
             # Rebuilt whole from the snapshot: an actor whose retrying
             # rows all resolved (succeeded or gone terminal) vanishes
             # from both series instead of freezing at its last depth.

@@ -447,17 +447,6 @@ ignore = [
 # against _IDENT_RE at the bundle's construction; every caller-controlled
 # value uses $N parameter binding.
 "src/taskq/workflows/_sql_finalize.py" = ["S608"]
-# The chain barrier's statement constants: the schema name is validated
-# against _IDENT_RE at WorkflowSql construction, and the only interpolation
-# is the module's own fixed metadata-key/status vocabulary — every
-# caller-controlled value uses $N parameter binding.
-"src/taskq/workflows/_sql_barrier.py" = ["S608"]
-# The runner's statement templates: the schema identifier is validated at
-# render and every value is $N-bound; the retry-closure statement composes
-# its barrier-aware predicate from the barrier module's own fixed metadata-key
-# constants (one spelling of the keys, rather than a second copy that could
-# drift).
-"src/taskq/workflows/api/_sql_runner.py" = ["S608"]
 "src/taskq/workflows/_capability.py" = ["S608"]
 # The #718 controls: the pre-registration's variables mirror the contract's
 # lane-table symbols (P/S/R/B/J/C) verbatim — the counts and labels may not
