@@ -512,16 +512,19 @@ async def test_hoisted_observation_at_the_control2_shape(
     execution, planning = _buffers(document)
 
     # THE DUAL PLAN GRAMMAR (§2.3): exactly one jobs node, in one of the two
-    # legal forms — Index Scan on jobs_wf_flow_nodes_idx, or Bitmap Heap
-    # Scan on jobs whose sole child is one Bitmap Index Scan on that index.
+    # legal forms — Index Scan on the live-step partial index, or Bitmap Heap
+    # Scan on jobs whose sole child is one Bitmap Index Scan on it. That
+    # index's predicate is the flow's live workflow rows, so the scan's
+    # population is exactly the live rows (the live-status restriction is the
+    # index's own predicate, not an Index Cond).
     jobs_nodes = [n for n in nodes if n.get("Relation Name") == "jobs"]
     assert len(jobs_nodes) == 1, document
     jobs_node = jobs_nodes[0]
-    scan_nodes = [n for n in nodes if n.get("Index Name") == "jobs_wf_flow_nodes_idx"]
+    scan_nodes = [n for n in nodes if n.get("Index Name") == "jobs_wf_active_step_idx"]
     assert len(scan_nodes) == 1, document
     legal = (
         jobs_node["Node Type"] == "Index Scan"
-        and jobs_node.get("Index Name") == "jobs_wf_flow_nodes_idx"
+        and jobs_node.get("Index Name") == "jobs_wf_active_step_idx"
     ) or (
         jobs_node["Node Type"] == "Bitmap Heap Scan"
         and scan_nodes[0]["Node Type"] == "Bitmap Index Scan"
@@ -530,12 +533,7 @@ async def test_hoisted_observation_at_the_control2_shape(
     assert legal, document
     cond = str(scan_nodes[0].get("Index Cond", ""))
     normalized = "".join(cond.split())
-    assert (
-        "flow_id" in normalized
-        and "pending" in normalized
-        and "scheduled" in normalized
-        and "running" in normalized
-    ), cond
+    assert "flow_id" in normalized, cond
     actual_rows = int(scan_nodes[0].get("Actual Rows", 0))
     assert actual_rows == 201, (
         f"the feeding scan examines exactly 201 rows (200 live + 1 park, no "

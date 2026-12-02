@@ -220,6 +220,19 @@ def stuck_lines(node: FlowNodeRow, run_id: str) -> list[str]:
                 "failed upstream node to retry; only terminalising the "
                 "retained row directly (a hand UPDATE) clears it",
             ]
+        if reason == "chain_barrier":
+            # An armed barrier is a wait on REAL work (the source's remaining
+            # pages and every emitted record's branch), not a failed upstream:
+            # the retry remedy below names a node that is not failed.
+            return [
+                f"  {node.step_key}: BLOCKED — chain_barrier "
+                "(source: the row's metadata.blocking_reason stamp): the barrier "
+                "waits for its chain source to finish emitting and for every "
+                "emitted record's chain branch to reach a terminal state",
+                "       remedy: none — the barrier fires itself when the chain "
+                "drains; if it stays armed, inspect the chain source's row and "
+                f"its emitted children with taskq flows status {run_id}",
+            ]
         if reason == "failed_parent":
             lines = [
                 f"  {node.step_key}: BLOCKED — failed_parent "

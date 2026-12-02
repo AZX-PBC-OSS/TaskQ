@@ -581,10 +581,18 @@ RETURNING id
 """
 
 
+#: The metadata key the create stamps on a chain barrier and every static node
+#: reachable downstream of it. The emit-capacity observation is its only
+#: reader: those rows' pending dependency waits are exempt from the live
+#: charge, because a barrier behind a full-capacity page must not consume the
+#: budget its own chain needs to drain.
+WF_POST_BARRIER_KEY: Final[str] = "wf_post_barrier"
+
+
 #: The derived observation — the sole capacity authority and the folded home
 #: of the legacy in-flight count. The status leg is HOISTED outside the
-#: aggregate so the scan stays on ``jobs_wf_flow_nodes_idx`` (its required
-#: key: the flow uuid, then the full pending/scheduled/running domain); the
+#: aggregate so the scan stays on ``jobs_wf_active_step_idx`` (the flow uuid,
+#: step key and id, partial to the full pending/scheduled/running domain); the
 #: examined rows are the live non-root rows plus exact parks admitted by
 #: those predicates — never terminal history, so the observation is
 #: ``Theta(live + parked)``. ``$2`` is the running source's own id for
@@ -592,10 +600,23 @@ RETURNING id
 #: NULL for terminal, park, and drain observations — in particular the park
 #: observation includes its own newly written row. No persisted charge
 #: exists to drift: every counted leg derives from these real rows.
+#:
+#: ``is_barrier_wait`` is the ONE exemption from the live charge: a pending
+#: row behind an armed chain barrier, waiting on its reserved dependency, is
+#: not consuming the chain's materialization capacity — it cannot run until
+#: the barrier fires, and charging it would wedge the barrier when the page
+#: width equals the bound. The create stamps ``wf_post_barrier`` on the
+#: barrier and every static node downstream of it, so only that family is
+#: exempt; every ordinary join-wait row stays charged (the generic join
+#: contract is unchanged). A post-barrier row whose dependencies have
+#: resolved (``deps_pending = 0``) is live work and is charged.
 WF_EMIT_CAPACITY_OBSERVATION_SQL = (
     "WITH observed AS MATERIALIZED (\n"
     "    SELECT\n"
     "        (" + _wf_emit_park_predicate("j") + ") AS is_park,\n"
+    "        (j.status = 'pending'\n"
+    "         AND j.deps_pending > 0\n"
+    "         AND j.metadata ? '" + WF_POST_BARRIER_KEY + "') AS is_barrier_wait,\n"
     "        " + _wf_emit_validated_park_width("j") + " AS park_width,\n"
     "        " + _wf_emit_validated_reservation_width("j") + " AS reservation_width\n"
     "    FROM {schema}.jobs AS j\n"
@@ -606,7 +627,7 @@ WF_EMIT_CAPACITY_OBSERVATION_SQL = (
     "      AND j.step_key <> '__flow__'\n"
     "      AND ($2::uuid IS NULL OR j.id <> $2::uuid)\n"
     ")\n"
-    "SELECT count(*) FILTER (WHERE NOT is_park) AS live_rows,\n"
+    "SELECT count(*) FILTER (WHERE NOT is_park AND NOT is_barrier_wait) AS live_rows,\n"
     "       coalesce(sum(reservation_width), 0)::bigint AS reservations,\n"
     "       min(park_width) FILTER (WHERE is_park) AS min_waiting_width\n"
     "FROM observed\n"

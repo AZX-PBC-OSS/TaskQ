@@ -348,9 +348,10 @@ async def test_the_cancelled_claim_recovery_read_is_index_bounded(
     ``CANCELLED_CLAIM_CANDIDATES_SQL`` is the ONLY owner of a cancel-marked workflow
     node past the grace ladder, and it runs on every leader maintenance tick. Its
     predicate is an ``OR`` of two row-dependent deadlines, so no range index can serve
-    it; what must bound the scan is the node partial index
-    (``jobs_wf_flow_nodes_idx``, ``WHERE step_key IS NOT NULL AND metadata ?
-    'flow_id'``) whose conjuncts the statement restates. The seed is the estate's
+    it; what must bound the scan is the live-step partial index
+    (``jobs_wf_active_step_idx``, ``WHERE status IN ('pending', 'scheduled',
+    'running') AND step_key IS NOT NULL AND metadata ? 'flow_id'``) whose
+    conjuncts the statement restates. The seed is the estate's
     fleet ratio — a handful of eligible nodes among thousands of rows that must not
     match — because on a dense-fleet fixture a ``jobs_pkey`` walk with the whole
     predicate in ``Filter`` would look acceptable.
@@ -434,9 +435,9 @@ async def test_the_cancelled_claim_recovery_read_is_index_bounded(
         "the cancelled-claim recovery read seq-scans the fleet table on every leader "
         f"tick (it must stay inside the node partial index): {type_counts}"
     )
-    node_scans = [node for node in nodes if node.get("Index Name") == "jobs_wf_flow_nodes_idx"]
+    node_scans = [node for node in nodes if node.get("Index Name") == "jobs_wf_active_step_idx"]
     assert node_scans, (
-        "the recovery read does not walk jobs_wf_flow_nodes_idx — its node conjuncts no "
+        "the recovery read does not walk jobs_wf_active_step_idx — its node conjuncts no "
         f"longer bound the population (nodes: {type_counts})"
     )
     assert node_scans[0]["Actual Rows"] == expired_nodes, (

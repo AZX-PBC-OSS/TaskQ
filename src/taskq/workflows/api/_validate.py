@@ -148,6 +148,7 @@ from taskq.workflows.api._graph import (
 )
 from taskq.workflows.api._hints import body_hints, ctx_input_reads, inner_fn, own_source
 from taskq.workflows.api._reflect import CallableMemo
+from taskq.workflows.chain import ChainBarrierSummary
 from taskq.workflows.definitions import MAX_FAN_IN_PER_JOIN
 
 if TYPE_CHECKING:
@@ -389,7 +390,14 @@ def _rule_acyclicity(compiled: CompiledWorkflow) -> list[WorkflowValidationError
 
     def visit(key: str, path: tuple[str, ...]) -> WorkflowValidationError | None:
         color[key] = gray
-        for parent in compiled.nodes[key].parents:
+        node = compiled.nodes[key]
+        # A chain barrier's wait is a dependency even though it deliberately
+        # has no wf_edge: omitting it here would let a source/downstream/
+        # barrier cycle compile into rows that can never release one another.
+        parents = (
+            node.parents if node.barrier_source is None else (*node.parents, node.barrier_source)
+        )
+        for parent in parents:
             if color.get(parent, white) == gray:
                 cycle = (*path, key, parent)
                 return WorkflowValidationError(
@@ -419,6 +427,12 @@ def _rule_residuals(compiled: CompiledWorkflow) -> list[WorkflowValidationError]
     explicitly, or named the terminal — anything else is the unconsumed
     residual (work that will never be acknowledged)."""
     consumed = {parent for node in compiled.nodes.values() for parent in node.parents}
+    # A chain barrier consumes its source's COMPLETION without an edge (its
+    # reserved dependency is the barrier's own metadata, never a wf_edge), so
+    # the source it waits on is a consumed promise all the same.
+    consumed |= {
+        node.barrier_source for node in compiled.nodes.values() if node.barrier_source is not None
+    }
     diagnostics: list[WorkflowValidationError] = []
     for key in compiled.nodes:
         if key in consumed or key in compiled.sunk or key == compiled.terminal:
@@ -558,7 +572,12 @@ def _rule_consumer_compat(compiled: CompiledWorkflow) -> list[WorkflowValidation
             # param under a join of ``Report`` sources crossed unvalidated. The
             # shape is derived here; no sources → no shape → the skip is
             # honest.
-            if parent.body is None:
+            if parent.kind == "chain_barrier":
+                # the barrier has no body either, but its produced shape is
+                # NOT derived from parents: it always hands the drained
+                # chain's summary downstream.
+                produced = ChainBarrierSummary
+            elif parent.body is None:
                 produced = _join_produced_shape(compiled, parent)
             else:
                 produced = body_hints(parent.body).get("return")
@@ -593,7 +612,7 @@ def _rule_consumer_compat(compiled: CompiledWorkflow) -> list[WorkflowValidation
                 (elem,) = get_args(param)
                 if not (isinstance(elem, type) and issubclass(elem, BaseModel)):
                     continue  # list[non-model] — the codec's TypeAdapter owns it
-                if parent.body is not None:
+                if parent.body is not None or parent.kind == "chain_barrier":
                     diagnostics.append(
                         WorkflowValidationError(
                             "E5-incompatible-consumer",

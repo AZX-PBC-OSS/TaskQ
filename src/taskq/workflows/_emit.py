@@ -1164,9 +1164,9 @@ async def emit_batch(
     :class:`PageDivergedError` when the page's rows already exist (the
     cursor diverged from the row history — the tx rolled back, nothing
     written). Raises :class:`MapIndexExhaustedError` when a record's
-    ``map_index`` is invalid or past the schema-resolved upper bound — after
-    emitting the valid page-mates (the batch semantics: a poison record kills
-    ITSELF loudly, never its mates — the valid work SURVIVES on the record).
+    ``map_index`` is invalid or past the schema-resolved upper bound. A
+    TaskQ-owned transaction commits the valid page-mates first; a caller-owned
+    page is refused whole before any write.
     Raises :class:`taskq.workflows._types.MapIndexSchemaError` before writing
     anything when a high candidate meets a missing, mixed or unsupported
     carrier shape. Raises :class:`WorkflowWorkerCapabilityError` before any
@@ -1177,9 +1177,10 @@ async def emit_batch(
 
     ``conn`` JOINS THE CALLER'S TRANSACTION. When it is given, every
     statement this page issues runs on *conn* (zero acquisitions from
-    *pool*), inside a ``SAVEPOINT`` of the caller's transaction, so the
-    caller's application writes and this page commit or roll back as one
-    unit — and a page that fails after the caller catches the error leaves
+    *pool*), and the page's write phase runs inside a ``SAVEPOINT`` of the
+    caller's transaction, so the caller's application writes and this page
+    commit or roll back as one unit — and a page that fails after the caller
+    catches the error leaves
     no children, edges, or cursor behind when the caller commits anyway.
     *conn* is preflighted before any lock or write (:func:`verify_caller_transaction`,
     :class:`EmitTransactionError` on any mismatch), the flow's admission

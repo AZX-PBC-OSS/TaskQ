@@ -42,7 +42,7 @@ from taskq.workflows._policy import (
 )
 from taskq.workflows._types import EdgeFailurePolicy, FiniteRetryKind, duration_seconds
 from taskq.workflows.api._hints import body_hints, ctx_input_reads, inner_fn, own_source
-from taskq.workflows.chain import Chain
+from taskq.workflows.chain import Chain, ChainBarrierSummary
 
 if TYPE_CHECKING:
     from typing import Never
@@ -68,6 +68,7 @@ __all__ = [
     "WorkflowBuildError",
     "active_graph",
     "build",
+    "chain_barrier",
     "check_start_to_close_decl",
     "declared_exit_return",
     "gather",
@@ -724,11 +725,11 @@ class NodeDecl:
     #: projected literal on every boot. The projection carries it into the
     #: cohort's ``ActorConfig``.
     capacity_owner: str = "operator"
-    #: The compile's node discriminator. Exactly five values are assigned:
+    #: The compile's node discriminator. Exactly six values are assigned:
     #: ``"step"`` (the default), ``"gather"``, ``"map_join"``,
-    #: ``"chain_source"`` and ``"loop"``. ``"map_source"`` is NOT one of
-    #: them: ``map_item is not None`` is the map-source marker (the
-    #: runner's fork decision reads it). ``is_fork_spawned_join`` below is
+    #: ``"chain_source"``, ``"chain_barrier"`` and ``"loop"``. ``"map_source"``
+    #: is NOT one of them: ``map_item is not None`` is the map-source marker
+    #: (the runner's fork decision reads it). ``is_fork_spawned_join`` below is
     #: the single predicate for the ``"map_join"`` row the static insert
     #: skips and the fork builders refuse to name as a consumer.
     kind: str = "step"
@@ -778,6 +779,14 @@ class NodeDecl:
     # from the compiled workflow's chains. ``chain is not None`` is the source
     # marker.
     chain: object | None = None
+    #: The ``chain_source`` node key a ``chain_barrier`` waits on
+    #: (``None`` for every other kind). The barrier is NOT wired as a child
+    #: edge of the source: its reservation is the barrier's own metadata, so
+    #: the source promise is consumed here in the dataflow's sense only. The
+    #: field is the graph's one record of which chain the barrier drains
+    #: (the emit-capacity exemption's descendant walk and the Mermaid wait
+    #: edge read it).
+    barrier_source: str | None = None
     #: The fully resolved source policy. Chain steps use Chain.resolved_policy.
     execution_policy: ResolvedExecutionPolicy | None = None
     # the node's result may serve a later run over the same body + the same
@@ -2106,6 +2115,94 @@ def chain_source(
         )
     )
     return Promise(node_key, None, graph)
+
+
+def chain_barrier(
+    source: Promise[object],
+    *,
+    actor: str | None = None,
+    queue: str | None = None,
+) -> Promise[ChainBarrierSummary]:
+    """Wire the ALL-EMITTED barrier over a ``chain_source``: the barrier
+    node resolves once the source has finished emitting and every emitted
+    record's chain branch is terminal, and hands the
+    :class:`ChainBarrierSummary` downstream.
+
+    The promise arrives through a plain ``step`` argument like any other
+    produced value; the WAIT itself is not an edge from the source (the
+    barrier is born with its own reserved dependency, so the source to
+    barrier relation must never be counted as a join parent). Everything
+    downstream of the barrier is stamped as post-barrier at create, and the
+    emit-capacity observation exempts those rows' dependency waits — an armed
+    barrier behind a full-capacity page must not deadlock its own chain.
+
+    ``actor=None`` / ``queue=None`` inherit the source node's RESOLVED
+    placement; an explicit value overrides that field alone. Empty or
+    whitespace-only explicit values are refused here, before any row exists.
+
+    Fail-closed in this shape: the barrier reports a summary only when every
+    record has a terminal verdict, so there is no ``on_failure`` collection
+    mode to declare.
+    """
+    graph = active_graph()
+    node_key = f"{source.key}.barrier"
+    if any(node_key in chain.steps for chain in graph.chains):
+        raise WorkflowBuildError(
+            f"chain_barrier({source.key!r}) derives the node key {node_key!r}, "
+            "which a declared chain already uses as a step key — a step key is "
+            "the ledger's identity, never a shadow; rename the chain step"
+        )
+    if source.graph is not graph:
+        # The cross-graph smuggles are RECORDED, never raised mid-build (the
+        # one-pass report): validate's E7 refuses the graph before any row.
+        graph.record_smuggle(node_key, source.key)
+    source_node = graph.nodes.get(source.key) if source.graph is graph else None
+    if source.graph is graph and source_node is None:
+        raise WorkflowBuildError(
+            f"chain_barrier(source={source.key!r}): the promise names no node in "
+            "this workflow's graph — wire the barrier over the promise a "
+            "chain_source returned"
+        )
+    if source_node is not None and source_node.kind != "chain_source":
+        raise WorkflowBuildError(
+            f"chain_barrier(source={source.key!r}): the barrier waits on a "
+            f"chain_source's emitted records, but this node is a "
+            f"{source_node.kind!r} — the all-emitted barrier has no meaning "
+            "over a node that emits no chain records"
+        )
+    if any(node.barrier_source == source.key for node in graph.nodes.values()):
+        raise WorkflowBuildError(
+            f"chain_barrier(source={source.key!r}): this source already has a "
+            "barrier — one barrier per chain (two would race to release the "
+            "same drained chain)"
+        )
+    if actor is not None and not actor.strip():
+        raise WorkflowBuildError(
+            f"chain_barrier(source={source.key!r}) declares actor={actor!r} — "
+            "an explicit actor must be a non-empty string (pass None to "
+            "inherit the chain source's actor)"
+        )
+    if queue is not None and not queue.strip():
+        raise WorkflowBuildError(
+            f"chain_barrier(source={source.key!r}) declares queue={queue!r} — "
+            "an explicit queue must be a non-empty string (pass None to "
+            "inherit the chain source's queue)"
+        )
+    # The placement inherits the source's RESOLVED terms; an explicit value
+    # overrides one field independently. A smuggled source carries no node
+    # here, and the graph is already refused by E7, so the fallback placement
+    # is never materialized.
+    graph.add(
+        NodeDecl(
+            key=node_key,
+            actor=actor if actor is not None else (source_node.actor if source_node else "wf"),
+            queue=queue if queue is not None else (source_node.queue if source_node else "default"),
+            body=None,
+            kind="chain_barrier",
+            barrier_source=source.key,
+        )
+    )
+    return Promise(node_key, ChainBarrierSummary, graph)
 
 
 def sink(*dropped: Promise[object]) -> None:

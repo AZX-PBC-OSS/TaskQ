@@ -582,7 +582,8 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # the redundant-index drops, the LZ4 TOAST round (07 for the
         # child/workflow tables, 08 for the queue alone,
         # 09 for the hypertables) and the server-side uuid7 defaults (03 for
-        # the child/workflow tables, 12 for the queue alone).
+        # the child/workflow tables, 12 for the queue alone); 45_01 adds the
+        # chain barrier's two index-only access paths.
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
@@ -602,6 +603,7 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.44_10:pre",
             "01.00.44_11:pre",
             "01.00.44_12:pre",
+            "01.00.45_01:pre",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608

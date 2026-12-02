@@ -1441,11 +1441,11 @@ async def test_archive_candidate_root_child_hold_uses_flow_index(
 ) -> None:
     """One eligible root must probe its own flow, not the active fleet.
 
-    The held-root CTE's child probe is a correlated scalar on the flow/status
-    expression index (``jobs_wf_flow_nodes_idx``): one bounded seek per
-    candidate root. The held set itself rides ``jobs_wf_root_retention_idx``,
-    and its exclusion from the outer window is the hashed subplan — the child
-    scan is never decorrelated across the live workflow population.
+    The held-root CTE's child probe is a correlated scalar on a flow-led live
+    index (``jobs_wf_active_step_idx``): one bounded seek per candidate root.
+    The held set itself rides ``jobs_wf_root_retention_idx``, and its
+    exclusion from the outer window is the hashed subplan — the child scan is
+    never decorrelated across the live workflow population.
     """
     schema = prune_audit_schema
     conn = await asyncpg.connect(pg_dsn)
@@ -1504,12 +1504,10 @@ async def test_archive_candidate_root_child_hold_uses_flow_index(
         assert "jobs_wf_root_retention_idx" in plan, (
             "the held-root set no longer rides the root-only retention index:\n" + plan
         )
-        _assert_index_cond_line(
-            plan,
-            "jobs_wf_flow_nodes_idx",
-            "metadata ->> 'flow_id'",
-            "status",
-        )
+        # The probe rides the live-step partial index: its population is the
+        # run's live workflow rows, so the live-status restriction is the
+        # index's own predicate rather than an Index Cond.
+        _assert_index_cond_line(plan, "jobs_wf_active_step_idx", "metadata ->> 'flow_id'")
     finally:
         await tx.rollback()
         await conn.close()
@@ -1524,7 +1522,7 @@ async def test_archive_candidate_root_hold_row_work_is_bounded_by_roots(
     A decorrelated hold would hash every active workflow row into a ``= ANY``
     set; the held-root CTE instead evaluates its correlated scalar once per
     terminal-aged root. With one finished root and thousands of unrelated
-    live children, the flow-index probe's ``Actual Loops`` must equal the
+    live children, the flow-led probe's ``Actual Loops`` must equal the
     candidate roots (one), not the live population.
     """
     schema = prune_audit_schema
@@ -1595,9 +1593,9 @@ async def test_archive_candidate_root_hold_row_work_is_bounded_by_roots(
             node
             for node in _plan_nodes(plan)
             if node.get("Relation Name") == "jobs"
-            and node.get("Index Name") == "jobs_wf_flow_nodes_idx"
+            and node.get("Index Name") == "jobs_wf_active_step_idx"
         ]
-        assert child_probe, "the held CTE's child probe left the flow index"
+        assert child_probe, "the held CTE's child probe left the live-step index"
         child_row_work = sum(
             float(node.get("Actual Rows") or 0) * float(node.get("Actual Loops") or 0)
             for node in child_probe

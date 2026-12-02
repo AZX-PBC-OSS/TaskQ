@@ -4,7 +4,8 @@ same module -> same Mermaid, byte-stable and deterministic.
 * edge labels = the promise types (the data that flows, spelled on the
   edge);
 * node shapes by kind — stadium ``([])`` = map source, hexagon ``{{}}`` =
-  collapsed map (the join), rectangle ``[]`` = plain actor, ``[[(...)]]
+  collapsed map (the join), diamond ``{}`` = the chain barrier, rectangle
+  ``[]`` = plain actor, ``[[(...)]]
   ``-shaped ``[(...)]`` = the HITL interrupt points (the declared gates,
   rendered with their signal types + timeout policy — the hold gate consumes
   the same declaration);
@@ -23,6 +24,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from taskq.workflows._types import duration_seconds
+from taskq.workflows.chain import ChainBarrierSummary
 
 if TYPE_CHECKING:
     from taskq.workflows.api._app import CompiledWorkflow
@@ -48,6 +50,8 @@ def _shape(node_kind: str, gated: bool) -> tuple[str, str]:
         return ("([", "])")
     if node_kind == "map_join":
         return ("{{", "}}")
+    if node_kind == "chain_barrier":
+        return ("{", "}")
     if node_kind == "gather":
         return ("[[", "]]")
     return ("[", "]")
@@ -98,18 +102,30 @@ def render_mermaid(compiled: CompiledWorkflow) -> str:
             arms_note = f" ⇢ route: {arms}"
         elif node.map_item is not None:
             arms_note = f" ⇢ map: {_body_name(node.map_item)}"
-        lines.append(f'    {key}{open_}"{key}{glyph}{gate_note}{arms_note}"{close}')
+        barrier_note = ""
+        if node.barrier_source is not None:
+            barrier_note = f" ⏸ waits on {node.barrier_source}"
+        lines.append(f'    {key}{open_}"{key}{glyph}{gate_note}{arms_note}{barrier_note}"{close}')
     edges: list[str] = []
     for key in sorted(compiled.nodes):
         node = compiled.nodes[key]
+        if node.barrier_source is not None and node.barrier_source in compiled.nodes:
+            # The barrier's wait is NOT a wf_edge (the source to barrier
+            # relation is the barrier's own reserved dependency), so the
+            # emission spells it as the dashed wait it is.
+            edges.append(f"    {node.barrier_source} -.->|all emitted| {key}")
         for parent in node.parents:
             if parent not in compiled.nodes:
                 continue  # the E3 refusal's subject, not the render's lie
-            label = _label_of(
-                compiled.nodes[parent].body.__annotations__.get("return")
-                if compiled.nodes[parent].body is not None
-                else None
-            )
+            parent_node = compiled.nodes[parent]
+            if parent_node.kind == "chain_barrier":
+                label = _label_of(ChainBarrierSummary)
+            else:
+                label = _label_of(
+                    parent_node.body.__annotations__.get("return")
+                    if parent_node.body is not None
+                    else None
+                )
             edges.append(f"    {parent} -->|{label}| {key}")
     lines.extend(sorted(edges))
     return "\n".join(lines) + "\n"

@@ -44,7 +44,7 @@ the same methods, the same rows.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -99,6 +99,7 @@ from taskq.workflows._sql_finalize import (
     COLLECT_TRUNCATION_RECEIPT_SQL,
     FANIN_FAILURES_BYTE_CAP,
     NODE_INSERT_SQL,
+    WF_POST_BARRIER_KEY,
 )
 from taskq.workflows._types import (
     ChildSpec,
@@ -117,6 +118,7 @@ from taskq.workflows.api._deps import deps_param_declared
 from taskq.workflows.api._deps_factory import DepsResolution, DepsRotation, Generation
 from taskq.workflows.api._graph import (
     Exit,
+    NodeDecl,
     keyed_rate_limit_names,
     rate_limit_names,
     reservation_names,
@@ -328,6 +330,31 @@ def _first_declared(*levels: timedelta | None) -> timedelta | None:
         if value is not None:
             return value
     return None
+
+
+def _post_barrier_nodes(nodes: Mapping[str, NodeDecl]) -> frozenset[str]:
+    """Every node that lives behind a declared chain barrier: each barrier
+    and every node reachable downstream from it.
+
+    The create stamps ``wf_post_barrier`` on this family so the emit-capacity
+    observation exempts their dependency waits: an armed barrier behind a
+    full-capacity page must not charge against the very budget its own chain
+    needs to drain. Reachability is graph-directional (parent links), the same
+    edges the static insert writes.
+    """
+    children: dict[str, list[str]] = {}
+    for key, node in nodes.items():
+        for parent in node.parents:
+            children.setdefault(parent, []).append(key)
+    behind: set[str] = set()
+    stack = [key for key, node in nodes.items() if node.kind == "chain_barrier"]
+    while stack:
+        key = stack.pop()
+        if key in behind:
+            continue
+        behind.add(key)
+        stack.extend(children.get(key, ()))
+    return frozenset(behind)
 
 
 def _list_width(value: object) -> int:
@@ -907,6 +934,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         run_priority: int | None = None,
         required_worker_schema: int | None = None,
     ) -> None:
+        post_barrier = _post_barrier_nodes(self.compiled.nodes)
         for key in sorted(self.compiled.nodes):
             node = self.compiled.nodes[key]
             if node.is_fork_spawned_join:
@@ -981,6 +1009,20 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # first claim. Park/wake preserve it; only P0's genuine source
                 # failure disposition advances it.
                 row_meta["wf_source_logical_attempt"] = 1
+            if key in post_barrier:
+                # The emit-capacity exemption's marker: the family behind a
+                # barrier is stamped so only its pending dependency waits are
+                # exempt from the live charge (see
+                # ``WF_EMIT_CAPACITY_OBSERVATION_SQL``).
+                row_meta[WF_POST_BARRIER_KEY] = True
+            barrier_dependency = node.kind == "chain_barrier"
+            if barrier_dependency:
+                # The barrier's dependency is RESERVED, not an edge: it must
+                # never carry a wf_edge from its source (the source to barrier
+                # relation is not a join), so the counter that arms it is the
+                # row's own birth stamp and the barrier's release owns the
+                # decrement.
+                row_meta["blocking_reason"] = "chain_barrier"
             if node.kind == "gather" and node.body is None:
                 # THE DURABLE FLATTEN MARKER (born with the row, the
                 # create transaction's own write): a bodyless ``gather``
@@ -1008,7 +1050,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 None,
                 None,
                 spec.step_key,
-                spec.deps_pending,
+                1 if barrier_dependency else spec.deps_pending,
                 None,
                 _jsonb(row_meta),
                 step_idempotency_scope(flow_id),

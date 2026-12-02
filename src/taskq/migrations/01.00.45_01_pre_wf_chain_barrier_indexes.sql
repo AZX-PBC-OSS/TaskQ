@@ -1,0 +1,54 @@
+-- The chain-barrier probe's two access paths. Forward-only index-only file;
+-- there is no down migration. To revert, drop both indexes. The literal
+-- "{schema}" token is substituted at apply time by the migration runner.
+--
+-- WHY. A chain barrier arms on a pending row that waits for its streaming
+-- source to finish emitting and for every emitted record's chain branch to
+-- reach a terminal state. Two tiny partial indexes serve the whole barrier
+-- life cycle:
+--
+-- * jobs_wf_chain_barrier_idx finds a run's ARMED barriers from the jobs
+--   side: the reactive probe after a chain branch finalizes, and the crash
+--   healer that re-derives a barrier whose releasing transaction died. The
+--   population is one pending row per run that declares a barrier, so the
+--   scan is O(armed barriers), never O(live workflow rows). The metadata
+--   containment predicate is the same one the create stamps
+--   (blocking_reason = 'chain_barrier'), so the planner proves the partial
+--   predicate from the probe's own clause and the index is the only path.
+--
+-- * jobs_wf_active_step_idx answers "does this run still have a live row for
+--   any of these chain step keys?" during the barrier's drain tail. The key
+--   is (flow uuid, step_key, id) so a probe over a set of step keys is one
+--   index seek per key, and the id column lets the backward
+--   ORDER BY id DESC LIMIT 1 scan start at the newest row instead of
+--   walking past the run's terminal (dead) history. The partial predicate
+--   names the live statuses and requires the step key and flow link the
+--   probe filters on, so terminal rows are never in the index at all.
+--
+-- LOCK SCOPE. Plain CREATE INDEX inside the runner's per-file transaction:
+-- each build takes a SHARE lock on "jobs" (reads proceed, writes queue for
+-- the build's duration) and both are held to COMMIT. The files that build a
+-- transactional index must not co-transact with anything touching another
+-- table, so this file holds nothing but the two builds. There are no ALTER
+-- TABLE statements here: the indexes are pure additions over existing
+-- columns, so no row is rewritten and no column or constraint changes.
+-- Re-running the file is idempotent (IF NOT EXISTS).
+--
+-- The reactive probe's required keys are exactly these: the armed-barrier
+-- probe filters on the flow uuid plus the barrier marker, and the drain-tail
+-- probe filters on the flow uuid plus the chain's step keys. Both are read
+-- on the finalize path of a chain branch (and on the source's own
+-- finalization), which is why they are narrow partial indexes rather than
+-- extensions of the existing flow-node index.
+
+CREATE INDEX IF NOT EXISTS jobs_wf_chain_barrier_idx
+    ON "{schema}".jobs (((metadata->>'flow_id')::uuid), id)
+    WHERE status = 'pending'
+      AND deps_pending > 0
+      AND metadata @> '{{"blocking_reason": "chain_barrier"}}'::jsonb;
+
+CREATE INDEX IF NOT EXISTS jobs_wf_active_step_idx
+    ON "{schema}".jobs (((metadata->>'flow_id')::uuid), step_key, id)
+    WHERE status IN ('pending', 'scheduled', 'running')
+      AND step_key IS NOT NULL
+      AND metadata ? 'flow_id';
