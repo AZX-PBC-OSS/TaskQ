@@ -381,6 +381,49 @@ async def test_parallel_acquisitions_of_one_run_take_one_seat(
         await _drop_buckets(wf_conn, wf_schema, bucket)
 
 
+async def test_acquisition_bounds_the_root_lock_wait_not_only_pool_checkout(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """A peer transaction holding the run root can outlive a pool checkout.
+    The acquisition bound must cover that lock wait too, or one claimed row
+    occupies its consumer indefinitely instead of parking as unavailable."""
+    suffix = _suffix()
+    bucket = f"lock-bound-{suffix}"
+    flow_id = JobId(new_uuid())
+    reservation = _bucket(wf_schema, bucket)
+    await reservation.ensure_slots(wf_pool)
+    await _seed_root(wf_conn, wf_schema, flow_id)
+    wsql = _wsql(wf_schema)
+    await wf_conn.execute("BEGIN")
+    await wf_conn.fetchval(wsql.run_reservation_root_lock, flow_id)
+
+    async def release_root_after_the_acquisition_deadline() -> None:
+        # Keep the lock past the acquisition's own bound. An implementation
+        # that times only pool checkout completes here and fails the assertion.
+        await asyncio.sleep(0.25)
+        await wf_conn.execute("ROLLBACK")
+
+    release = asyncio.create_task(release_root_after_the_acquisition_deadline())
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                acquire_run_reservations(
+                    wf_pool,
+                    wsql,
+                    flow_id=flow_id,
+                    buckets=[reservation],
+                    acquire_timeout=0.05,
+                ),
+                timeout=1,
+            )
+        assert await _run_shape(wf_conn, wf_schema, flow_id) == []
+    finally:
+        await release
+        if wf_conn.is_in_transaction():
+            await wf_conn.execute("ROLLBACK")
+        await _drop_buckets(wf_conn, wf_schema, bucket)
+
+
 async def test_a_bucket_whose_rows_were_reclaimed_is_materialised_before_the_denial(
     wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
 ) -> None:
@@ -1262,6 +1305,66 @@ async def test_the_claim_tail_bounds_its_eager_release_pool_checkout(
     await runner._release_run_slots_if_drained(claim.flow_id)  # pyright: ignore[reportPrivateUsage]  # Why: the claim tail's production wrapper is the seam that must forward its configured bound.
 
     assert counter.acquire_timeouts == [0.125]
+
+
+@pytest.mark.parametrize("operation", ["release", "reclaim"], ids=lambda value: value)
+async def test_lifecycle_calls_bound_a_query_that_never_answers(operation: str) -> None:
+    """A post-terminal cleanup statement must not outlive its existing bound.
+
+    Checkout can succeed while the statement itself black-holes. The eager
+    release degrades to its logged reclaim backstop; the leader's reclaim raises
+    the timeout its sweep instrumentation records. Neither may remain pending.
+    """
+
+    class _HangingQueryPool:
+        def __init__(self) -> None:
+            self.query_started = asyncio.Event()
+
+        def acquire(self, *, timeout: float | None = None) -> Any:
+            del timeout
+            owner = self
+
+            class _Acquire:
+                async def __aenter__(self) -> Any:
+                    return owner
+
+                async def __aexit__(self, *_exc: object) -> None:
+                    return None
+
+            return _Acquire()
+
+        async def fetchval(self, _sql: str, *_args: object) -> None:
+            self.query_started.set()
+            await asyncio.Event().wait()
+
+    pool = _HangingQueryPool()
+    flow_id = JobId(new_uuid())
+    wsql = _wsql("taskq")
+
+    async def _call() -> object:
+        if operation == "release":
+            return await release_run_slots_if_drained(
+                cast("asyncpg.Pool", pool), wsql, flow_id, acquire_timeout=0
+            )
+        return await reclaim_dead_run_slots(
+            cast("asyncpg.Pool", pool), wsql, batch_size=1, acquire_timeout=0
+        )
+
+    task = asyncio.create_task(_call())
+    await asyncio.wait_for(pool.query_started.wait(), timeout=1)
+    for _ in range(20):
+        if task.done():
+            break
+        await asyncio.sleep(0)
+    if not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        pytest.fail(f"{operation} remained pending after its query deadline")
+    if operation == "reclaim":
+        with pytest.raises(TimeoutError):
+            await task
+    else:
+        await task
 
 
 async def test_an_ordinary_workflow_never_touches_the_run_reservation_surface(

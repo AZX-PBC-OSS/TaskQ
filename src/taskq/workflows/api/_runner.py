@@ -1672,6 +1672,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         run_priority: int | None = None,
         flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None,
+        admission_refusal: Exception | None = None,
     ) -> str:
         """the WORKER-HOSTED EXECUTION DOOR (the execution verdict's gap-1
         fix): *row* is a node the FLEET's queue-routed dispatch already
@@ -1770,6 +1771,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ledger_claimed_at=claim.claimed_at,
             flow_input=flow_input,
             cancel_state=cancel_state,
+            admission_refusal=admission_refusal,
         )
 
     async def _execute_claimed(
@@ -1786,6 +1788,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ledger_claimed_at: Any = None,
         flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None,
+        admission_refusal: Exception | None = None,
     ) -> str:
         """The shared execution tail, from the ledger claim to the
         terminal: the in-process driver (:meth:`_run_node`) and the
@@ -1861,6 +1864,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         ledger_claimed_at=ledger_claimed_at,
                         flow_input=flow_input,
                         cancel_state=cancel_state,
+                        admission_refusal=admission_refusal,
                     )
             except Exception:
                 # safe_start_span's fallback recorded the scrubbed error on its
@@ -1877,7 +1881,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # all; the helper's O(1) probe short-circuits every mid-graph
                 # terminal. Runs on the failure path too — the probe decides
                 # from the rows, not from this attempt's outcome.
-                if self._run_reservation_decls:
+                if self._run_reservation_decls or admission_refusal is not None:
+                    # An unguarded child can still be refused for a dynamic
+                    # step-level ancestor conflict. Its terminal node must end
+                    # the root now too, or the waiting parent sleeps until an
+                    # unrelated maintenance pass notices the finished graph.
                     await self._release_run_slots_if_drained(flow_id)
             finish_step_span(span, outcome)
             return outcome
@@ -1905,6 +1913,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ledger_claimed_at: Any = None,
         flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None,
+        admission_refusal: Exception | None = None,
     ) -> str:
         """The claim tail's body — :meth:`_execute_claimed` wraps THIS
         call in the step span; the semantics, the fences and the
@@ -1914,6 +1923,24 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # marker live in the worker's own modules — ``import taskq`` never
         # imports them through the authoring surface).
         from taskq.worker._handlers import _StartToCloseExceededError
+
+        if admission_refusal is not None:
+            # The admission gate refused this attempt before its body: the node
+            # still owes a terminal, and the ladder is the one owner of that
+            # write (a deterministic refusal lands on this attempt with its class
+            # on the record, so the run itself can end and wake whoever waits on
+            # it). Re-raising here instead would strand the claimed row running
+            # until some unrelated door terminalized it.
+            return await self._route_refused_attempt(
+                flow_id,
+                row,
+                attempt,
+                node,
+                admission_refusal,
+                claim_epoch=claim_epoch,
+                ledger_id=ledger_id,
+                ledger_claimed_at=ledger_claimed_at,
+            )
 
         # the claim seam's additive write, class='auto', the one stream.
         # Best-effort: a lost projection is a logged freshness loss, never a
@@ -1956,7 +1983,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     raise SkippedFanOutSourceError(row["step_key"])
                 should_skip = node.skip(await self._flow_state(flow_id))
             except Exception as exc:  # Why: the gate is outside the body-failure boundary — every raise must be routed, or the claimed node is stranded.
-                route = await self._ladder_or_fail(
+                return await self._route_refused_attempt(
                     flow_id,
                     row,
                     attempt,
@@ -1966,12 +1993,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     ledger_id=ledger_id,
                     ledger_claimed_at=ledger_claimed_at,
                 )
-                if route == "deferred":
-                    return "deferred"
-                record_step_laddered(trace.get_current_span(), exc, retried=route == "retried")
-                if route in ("cancelled", "fenced"):
-                    return route
-                return "laddered"
             if should_skip:
                 skipped_final = await self._finalize_skipped(
                     flow_id,
@@ -2103,7 +2124,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             boundary, where the buffer is still armed (the close is an
             idempotent no-op for the finalize seats, which already closed it)."""
             await emitter.aclose()
-            route = await self._ladder_or_fail(
+            return await self._route_refused_attempt(
                 flow_id,
                 row,
                 attempt,
@@ -2113,15 +2134,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 ledger_id=ledger_id,
                 ledger_claimed_at=ledger_claimed_at,
             )
-            if route == "deferred":
-                return "deferred"
-            if route in ("cancelled", "fenced"):
-                # A fenced attempt wrote no terminal: it is not a laddered
-                # failure and must not emit the ladder's retried=False event
-                # (the caller's label echoes the ledger row, which says fenced).
-                return route
-            record_step_laddered(trace.get_current_span(), exc, retried=route == "retried")
-            return "laddered"
 
         try:
             # the parents' results' read and the arg resolution ran before the

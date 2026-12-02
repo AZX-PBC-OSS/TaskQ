@@ -133,10 +133,20 @@ _RESERVATIONS_SQL = (
 )
 
 _HELD_SLOTS_SQL = (
-    "SELECT bucket_name, slot_index, job_id, held_by_worker_id, lease_expires_at "
-    'FROM "{schema}".reservation_slots '
-    "WHERE job_id IS NOT NULL "
-    "ORDER BY bucket_name, slot_index "
+    # A run-coupled hold (``job_id`` = the run's root, no worker, no lease) is a
+    # whole workflow run's exclusion, so the page names WHAT it holds: the run's
+    # workflow and root status come off the root row, and ``acquired_at`` is the
+    # hold's own lifecycle stamp. The LEFT JOIN's ``held_by_worker_id IS NULL``
+    # is what keeps the ordinary worker-leased rows rendering as they always did
+    # (a worker-held slot belongs to a job lease; its ``job_id`` is no run).
+    "SELECT rs.bucket_name, rs.slot_index, rs.job_id, rs.held_by_worker_id, "
+    "rs.lease_expires_at, rs.acquired_at, "
+    "r.metadata->>'workflow' AS workflow, r.status::text AS root_status "
+    'FROM "{schema}".reservation_slots rs '
+    'LEFT JOIN "{schema}".jobs r '
+    "ON r.id = rs.job_id AND rs.held_by_worker_id IS NULL "
+    "WHERE rs.job_id IS NOT NULL "
+    "ORDER BY rs.bucket_name, rs.slot_index "
     f"LIMIT {_HELD_SLOTS_PAGE_SIZE}"
 )
 
@@ -1169,7 +1179,12 @@ def register(router: APIRouter) -> None:
                 )
 
         realtime_mode, mode_label = realtime_ctx
-        held_slots: list[dict[str, object]] = [dict(r) for r in held_slot_rows]
+        # The durable run-hold shape (no worker lease) is the discriminant the
+        # template renders on: one spelling here rather than a Jinja condition
+        # repeated per cell.
+        held_slots: list[dict[str, object]] = [
+            {**dict(r), "root_coupled": r["held_by_worker_id"] is None} for r in held_slot_rows
+        ]
         html = tmpl.get_template("reservations.html").render(
             reservations=reservations,
             reservations_installed=reservations_installed,

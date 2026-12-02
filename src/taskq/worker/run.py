@@ -47,12 +47,13 @@ from taskq._ids import new_uuid
 from taskq._shield import shield_until_complete, shield_with_retrieval
 from taskq.actor import ActorRef
 from taskq.actor_config_ops import ActorConfigRow
-from taskq.backend._protocol import Backend, JobId, JobRow
+from taskq.backend._protocol import Backend, DenialReason, JobId, JobRow, SnoozeOutcome
 from taskq.backend._sql import WORKER_REGISTRATION_SQL_TEMPLATE
 from taskq.backend.clock import Clock
 from taskq.client._enqueuer import SubJobEnqueuer, parent_tags
 from taskq.connections import role_reaches_pooler
 from taskq.constants import (
+    WF_LOOP_ESCALATION_STEP_KEY,
     require_schema,
 )
 from taskq.context import CancelOrigin, JobContext
@@ -64,6 +65,7 @@ from taskq.obs import (
     is_debug_events_enabled,
     record_consumed_message,
     record_ratelimit_denial,
+    record_reservation_denial,
 )
 from taskq.ratelimit.composition import AcquiredResource
 from taskq.ratelimit.refs import KeyedReservationRef
@@ -136,7 +138,13 @@ if TYPE_CHECKING:
     # The execution record's static face (the runtime import stays inside
     # the intercept's lazy seam — the import law).
     from taskq.workflows._worker_execution import (
+        ClaimedFlowHeader as ClaimedFlowHeader,
+    )
+    from taskq.workflows._worker_execution import (
         FlowExecution as FlowExecution,
+    )
+    from taskq.workflows.api._runner_errors import (
+        RunReservationAncestorConflictError as RunReservationAncestorConflictError,
     )
 
 
@@ -842,6 +850,17 @@ class _FlowSlotGate(NamedTuple):
     denied: ReservationUnavailable | None
     dependency_failure: BaseException | None
     parked_kind: str | None = None
+    #: The attempt's admission header, read once here and carried into the
+    #: execution door (which would otherwise read the same row again).
+    header: "ClaimedFlowHeader | None" = None
+    #: The structural deadlock verdict: the child flow can never acquire the
+    #: bucket it was denied, so the attempt fails deterministically instead of
+    #: snoozing (see ``_reservation_deadlock_conflict``).
+    conflict: "RunReservationAncestorConflictError | None" = None
+    #: Whether the denial came from this RUN's own seats (its
+    #: ``run_reservations``) rather than a step-level bucket: the two are paced
+    #: differently, because only a step-level holder has a lease to price.
+    run_reservation_denied: bool = False
 
 
 class _UnknownFlowRateLimitError(RuntimeError):
@@ -919,6 +938,367 @@ def _flow_denial_snooze_metadata(
     }
 
 
+class _FlowAdmission(NamedTuple):
+    """One claimed flow row's admission verdict, before any rate-limit
+    composition: the attempt's header (carried into the execution door), the
+    run-reservation refusal when there is one, and the structural deadlock
+    verdict when the denial is provably permanent."""
+
+    header: "ClaimedFlowHeader | None" = None
+    denied: ReservationUnavailable | None = None
+    failure: BaseException | None = None
+    parked_kind: str | None = None
+    conflict: "RunReservationAncestorConflictError | None" = None
+    #: The run-level buckets this attempt must take, resolved and materialised
+    #: but NOT yet acquired (see ``_take_run_seats``).
+    buckets: tuple[str, ...] = ()
+
+
+def _run_reservation_exempt(job: JobRow, header: "ClaimedFlowHeader | None") -> bool:
+    """Whether this claimed row executes OUTSIDE its run's strict exclusion.
+
+    Post-terminal effects and the loop escalation row are dispatched after (or
+    around) the run's ordinary graph and acquire no run seat by construction —
+    the same two families every run-membership read excludes. Letting them take
+    the run's seats would deadlock the run against itself: an effect runs after
+    the root terminalised, i.e. after the seats were released.
+    """
+    from taskq.workflows._effects import TERMINAL_EFFECT_METADATA
+
+    if TERMINAL_EFFECT_METADATA in job.metadata:
+        return True
+    return header is not None and header.step_key == WF_LOOP_ESCALATION_STEP_KEY
+
+
+async def _run_reservation_plan(
+    rl_registry: RateLimitRegistry | None,
+    job: JobRow,
+    deps: WorkerDeps,
+    *,
+    job_log: structlog.stdlib.BoundLogger,
+) -> _FlowAdmission:
+    """The claimed node's run-scoped admission terms, RESOLVED but not taken.
+
+    Reads the attempt's header ONCE (the execution door reuses it) and resolves
+    what this attempt must take: the run's declared buckets, materialised
+    through the registry's own keyed path. No seat is acquired here —
+    :func:`_take_run_seats` does that, and the caller only reaches it once the
+    ROW's own admission terms have resolved. A fail-closed park must never hold
+    a bucket: a node that can never run (a corrupted stamp) would otherwise keep
+    its run's exclusion until an operator cancelled the run, denying every
+    competitor the feature exists to interleave.
+
+    Fail closed, never admit unprotected: a malformed run-level stamp, a bucket
+    this worker's registry cannot resolve, a store or registry outage all park
+    the row (the caller snoozes it ``unavailable``) with a WARNING naming the
+    arm. An ordinary workflow, and every exempt row, pays one primary-key read
+    and nothing else.
+    """
+    from taskq.workflows._worker_execution import read_claimed_flow_header
+
+    if _workflow_execution_seam() is None:
+        # No workflow seam in this process: nothing here can resolve the
+        # workflow's declaration, and the caller's own flow dispatch never
+        # runs without one.
+        return _FlowAdmission()
+    try:
+        header = await read_claimed_flow_header(
+            deps.worker_pool,
+            deps.settings.schema_name,
+            job.id,
+            acquire_timeout=deps.settings.dispatcher_command_timeout,
+        )
+    except _RATE_LIMIT_DEPENDENCY_EXCEPTIONS as exc:
+        # The store could not answer, so whether this run is guarded is
+        # unknowable: admitting on a guess is the unprotected-admission lie.
+        job_log.warning(
+            "dispatch-flow-admission-read-unavailable",
+            job_id=str(job.id),
+            queue=job.queue,
+            error_class=type(exc).__name__,
+        )
+        return _FlowAdmission(failure=exc, parked_kind="flow-run-reservation-dependency-failure")
+    if header is None or not header.is_node or _run_reservation_exempt(job, header):
+        return _FlowAdmission(header=header)
+    if header.run_reservations_malformed:
+        job_log.warning(
+            "dispatch-flow-run-reservation-metadata-malformed",
+            job_id=str(job.id),
+            flow_id=str(job.metadata.get("flow_id")),
+            remedy="the stamp is the workflow's own resolved declaration; a "
+            "hand-written value cannot be honoured",
+        )
+        return _FlowAdmission(
+            header=header,
+            failure=_UnknownFlowRateLimitError(str(job.id)),
+            parked_kind="flow-run-reservation-metadata-malformed",
+        )
+    declared = header.run_reservations
+    if not declared:
+        return _FlowAdmission(header=header)
+    if header.root_status != "running":
+        # The run ended between the dispatch claim and this read (an operator
+        # cancel, a peer's failure cascade, the run's own completion): the node
+        # owes no exclusion and the run's seats are being released, so there is
+        # nothing to take. The acquire's own root-lock check is the authority;
+        # this is the same verdict without the round trip.
+        job_log.info(
+            "dispatch-flow-run-reservation-skipped",
+            job_id=str(job.id),
+            flow_id=str(job.metadata.get("flow_id")),
+            root_status=header.root_status,
+        )
+        return _FlowAdmission(header=header)
+    if rl_registry is None:
+        # A guarded run on a worker whose scope resolved no registry: the
+        # declaration cannot be materialised, so the exclusion cannot be taken.
+        job_log.warning(
+            "dispatch-flow-run-reservation-registry-missing",
+            job_id=str(job.id),
+            flow_id=str(job.metadata.get("flow_id")),
+            buckets=list(declared),
+            remedy="the worker's boot resolves the rate-limit registry; a run "
+            "cannot be admitted unprotected",
+        )
+        return _FlowAdmission(
+            header=header,
+            failure=_UnknownFlowRateLimitError(str(job.id)),
+            parked_kind="flow-run-reservation-dependency-failure",
+        )
+    names = list(declared)
+    unknown = [name for name in names if not rl_registry.has_reservation(name)]
+    if unknown:
+        try:
+            # The worker pool has no client command timeout, and the registry's
+            # first-time ensure_slots call runs there. Bound the statement as
+            # well as checkout so a black-holed store becomes an unavailable park.
+            async with asyncio.timeout(deps.settings.dispatcher_command_timeout):
+                unknown = await rl_registry.materialize_keyed_reservations(
+                    unknown, settings=deps.settings, pg_pool=deps.worker_pool
+                )
+        except ReservationUnavailable as exc:
+            record_reservation_denial(exc.bucket_name, exc.source)
+            return _FlowAdmission(header=header, denied=exc)
+        except _RATE_LIMIT_DEPENDENCY_EXCEPTIONS as exc:
+            job_log.warning(
+                "dispatch-flow-run-reservation-materialise-failed",
+                job_id=str(job.id),
+                flow_id=str(job.metadata.get("flow_id")),
+                buckets=unknown,
+                error_class=type(exc).__name__,
+            )
+            return _FlowAdmission(
+                header=header,
+                failure=exc,
+                parked_kind="flow-run-reservation-dependency-failure",
+            )
+    if unknown:
+        job_log.warning(
+            "dispatch-flow-run-reservation-unknown-bucket",
+            job_id=str(job.id),
+            flow_id=str(job.metadata.get("flow_id")),
+            buckets=unknown,
+            remedy="the workflow declares these run-level buckets and the boot "
+            "collects them; register the reservation or fix the declaration",
+        )
+        return _FlowAdmission(
+            header=header,
+            failure=_UnknownFlowRateLimitError(", ".join(unknown)),
+            parked_kind="flow-run-reservation-unknown-bucket",
+        )
+    return _FlowAdmission(header=header, buckets=tuple(names))
+
+
+async def _take_run_seats(
+    plan: _FlowAdmission,
+    rl_registry: RateLimitRegistry | None,
+    job: JobRow,
+    deps: WorkerDeps,
+    *,
+    job_log: structlog.stdlib.BoundLogger,
+) -> _FlowAdmission:
+    """Take the run's seats for one admitted attempt — or report why not.
+
+    Through :func:`taskq.workflows._run_reservations.acquire_run_reservations`,
+    never through the denial-retry helper: that helper's local re-probe prices a
+    LEASE, and a run seat has none — it would only burn this worker's consumer
+    slot against a seat no worker holds and no lease will free.
+
+    Runs after the row's own admission terms have resolved, so an attempt
+    refused by one of those fail-closed arms never takes the run's seats.
+    """
+    from taskq.workflows._run_reservations import acquire_run_reservations
+    from taskq.workflows.engine import render_workflow_sql
+
+    header = plan.header
+    if not plan.buckets:
+        # An unguarded run (and every exempt row) owes no seat. A guarded run on
+        # a registry-less worker never gets here — the plan parked it.
+        return plan
+    # The plan resolved these names through this registry, so it exists: a
+    # missing one would silently admit the run without its exclusion.
+    assert rl_registry is not None
+    try:
+        buckets = [rl_registry.get_reservation(name) for name in plan.buckets]
+    except KeyError as exc:
+        # Step-level materialization between plan and take is an interleaving
+        # point for idle keyed-entry eviction. Park rather than letting KeyError
+        # kill the consumer; the next claim re-materializes the declaration.
+        job_log.warning(
+            "dispatch-flow-run-reservation-evicted",
+            job_id=str(job.id),
+            flow_id=str(job.metadata.get("flow_id")),
+            buckets=list(plan.buckets),
+        )
+        return _FlowAdmission(
+            header=header,
+            failure=exc,
+            parked_kind="flow-run-reservation-dependency-failure",
+        )
+    try:
+        await acquire_run_reservations(
+            deps.worker_pool,
+            render_workflow_sql(deps.settings.schema_name),
+            flow_id=JobId(UUID(str(job.metadata["flow_id"]))),
+            buckets=buckets,
+            acquire_timeout=deps.settings.dispatcher_command_timeout,
+        )
+    except ReservationUnavailable as exc:
+        record_reservation_denial(exc.bucket_name, exc.source)
+        conflict = await _reservation_deadlock_conflict(header, job, deps, exc, job_log=job_log)
+        return _FlowAdmission(header=header, buckets=plan.buckets, denied=exc, conflict=conflict)
+    except _RATE_LIMIT_DEPENDENCY_EXCEPTIONS as exc:
+        # The store could not complete the acquisition. Never admit on that
+        # guess; the claimed row takes the same unavailable park as a failed
+        # header read. If the commit's response was lost, the run owns any seats
+        # it committed until its ordinary terminal/release doors — no rollback.
+        job_log.warning(
+            "dispatch-flow-run-reservation-acquire-failed",
+            job_id=str(job.id),
+            flow_id=str(job.metadata.get("flow_id")),
+            buckets=list(plan.buckets),
+            error_class=type(exc).__name__,
+        )
+        return _FlowAdmission(
+            header=header,
+            buckets=plan.buckets,
+            failure=exc,
+            parked_kind="flow-run-reservation-dependency-failure",
+        )
+    return plan
+
+
+async def _reservation_deadlock_conflict(
+    header: "ClaimedFlowHeader | None",
+    job: JobRow,
+    deps: WorkerDeps,
+    denied: ReservationUnavailable,
+    *,
+    job_log: structlog.stdlib.BoundLogger,
+) -> "RunReservationAncestorConflictError | None":
+    """The structural self-deadlock verdict for a denied CHILD flow.
+
+    A child that resolves a reservation key from its own input can collide with a
+    bucket a live ancestor holds — a collision the spawn-time check cannot see.
+    When the ancestor chain is WAITING on this child (unbounded child-join holds)
+    and holds every slot of the denied bucket, the seat can never be freed: those
+    ancestors can only terminalise after this child finishes. One read-only
+    cycle-safe snapshot settles it; anything short of the full proof — a
+    fire-and-forget spawn, a bounded or expired wait, a released ancestor, a
+    non-ancestor holder — is ordinary contention and returns ``None`` so the
+    waiter backs off and runs once capacity frees.
+
+    A top-level flow (no ``parent_flow_id``) and a rate-limit denial cost no
+    query at all.
+    """
+    from taskq.workflows._run_reservations import blocking_ancestor_roots
+    from taskq.workflows.api._runner_errors import RunReservationAncestorConflictError
+    from taskq.workflows.engine import render_workflow_sql
+
+    if header is None or header.parent_flow_id is None or denied.source != "reservation":
+        return None
+    flow_raw = job.metadata.get("flow_id")
+    try:
+        ancestors = await blocking_ancestor_roots(
+            deps.worker_pool,
+            render_workflow_sql(deps.settings.schema_name),
+            flow_id=JobId(UUID(str(flow_raw))),
+            bucket_name=denied.bucket_name,
+            acquire_timeout=deps.settings.dispatcher_command_timeout,
+        )
+    except _RATE_LIMIT_DEPENDENCY_EXCEPTIONS as exc:
+        # The proof is unavailable, so the denial stays ordinary contention —
+        # the waiter backs off rather than failing a run on an unproven guess.
+        job_log.warning(
+            "dispatch-flow-reservation-deadlock-probe-unavailable",
+            job_id=str(job.id),
+            flow_id=str(flow_raw),
+            bucket=denied.bucket_name,
+            error_class=type(exc).__name__,
+        )
+        return None
+    if not ancestors:
+        return None
+    conflict = RunReservationAncestorConflictError(
+        flow_id=flow_raw,
+        child_workflow=header.workflow_name or job.actor,
+        buckets=(denied.bucket_name,),
+        ancestors=ancestors,
+    )
+    job_log.warning(
+        "dispatch-flow-reservation-ancestor-deadlock",
+        job_id=str(job.id),
+        flow_id=str(flow_raw),
+        bucket=denied.bucket_name,
+        ancestors=[str(ancestor) for ancestor in ancestors],
+        remedy="give the child a disjoint reservation bucket, or spawn it outside the guarded run",
+    )
+    return conflict
+
+
+async def _flow_denial(
+    header: "ClaimedFlowHeader | None",
+    job: JobRow,
+    deps: WorkerDeps,
+    denied: ReservationUnavailable,
+    *,
+    job_log: structlog.stdlib.BoundLogger,
+) -> _FlowSlotGate:
+    """The gate's denial verdict: the denial itself, plus the structural
+    deadlock verdict when the denied bucket can never free."""
+    conflict = await _reservation_deadlock_conflict(header, job, deps, denied, job_log=job_log)
+    return _FlowSlotGate([], None, denied, None, header=header, conflict=conflict)
+
+
+def _flow_denial_terms(
+    gate: _FlowSlotGate, job: JobRow
+) -> tuple[timedelta, SnoozeOutcome, DenialReason]:
+    """How long a refused claim waits, and WHY it is going back.
+
+    The outcome decides the counters: an admission denial tallies
+    ``rate_limit_blocked_count`` and leaves ``snooze_count`` alone, so a row that
+    starved for capacity never reads as one that asked to wait. The delay is the
+    denial's own kind: a run's seats are held for the run's whole life (no lease
+    to price), so they are paced by the row's own patience ladder; a step-level
+    bucket's holder does hold a lease, so its ``retry_after`` hint stands; a
+    fail-closed park is budget-free backpressure, never a capacity signal.
+    """
+    from taskq.workflows._run_reservations import run_reservation_backoff
+
+    if gate.denied is not None:
+        reason: DenialReason = "capacity"
+        if gate.denied.source != "reservation":
+            return gate.denied.retry_after, "rate_limit_denied", reason
+        if gate.run_reservation_denied:
+            return (
+                run_reservation_backoff(job.rate_limit_blocked_count),
+                "reservation_denied",
+                reason,
+            )
+        return gate.denied.retry_after, "reservation_denied", reason
+    return timedelta(seconds=10), "reservation_denied", "unavailable"
+
+
 async def _flow_rate_limit_gate(
     rl_registry: RateLimitRegistry | None,
     clock: Clock,
@@ -956,12 +1336,37 @@ async def _flow_rate_limit_gate(
     cannot see: the dispatch SQL's headroom fold reads
     ``reservation_slots.job_id → jobs.actor`` regardless of row kind, so
     a workflow row's held slot damps the fleet's next claim round the
-    same way a vanilla row's does. A ``None`` registry (the worker's
-    scope never resolved one) is the no-CAPS fleet: the gate passes
-    everything through, the vanilla path's own shape."""
+    same way a vanilla row's does.
+
+    It is also the RUN's admission: a node of a ``run_reservations`` run takes
+    its run's seats HERE, through :func:`_take_run_seats` and before the
+    step-level composition, once :func:`_run_reservation_plan` has resolved the
+    row's terms (one primary-key header read that the execution door then
+    reuses). The seats are taken LAST of the admission decisions and released by
+    nobody here: a node the gate refuses never holds its run's exclusion, and a
+    node that runs keeps it for the run. A ``None`` registry (the worker's scope
+    never resolved one) is the no-CAPS fleet for step-level buckets — the vanilla
+    path's own shape — but a GUARDED run on one parks fail-closed: an exclusion
+    this worker cannot take is never an exclusion it may skip."""
+    admission = await _run_reservation_plan(rl_registry, job, deps, job_log=job_log)
+    header = admission.header
+    if admission.failure is not None:
+        return _FlowSlotGate(
+            [],
+            None,
+            None,
+            admission.failure,
+            parked_kind=admission.parked_kind,
+            header=header,
+        )
+    # A step never re-acquires a bucket its own run owns (the compile refuses the
+    # overlap at authoring time; this drops the row-shaped residue of a
+    # hand-crafted stamp instead of deadlocking on it).
+    run_buckets: frozenset[str] = frozenset(admission.buckets)
     if rl_registry is None:
-        return _FlowSlotGate([], None, None, None)  # no registry — no caps anywhere
-        # the names the fork/static insert stamped. A non-list or non-str entry is
+        # no registry — no step-level caps anywhere to honour
+        return _FlowSlotGate([], None, None, None, header=header)
+    # the names the fork/static insert stamped. A non-list or non-str entry is
     # the hand-crafted row's shape — the same fail-closed arm (the metadata
     # lies, the row parks).
     names_raw = _str_list_metadata(job.metadata, "rate_limits")
@@ -978,6 +1383,7 @@ async def _flow_rate_limit_gate(
             None,
             _UnknownFlowRateLimitError(str(job.id)),
             parked_kind="flow-rate-limit-metadata-malformed",
+            header=header,
         )
     names = names_raw
     # the reservation names the fork/static insert stamped beside
@@ -999,8 +1405,9 @@ async def _flow_rate_limit_gate(
             None,
             _UnknownFlowRateLimitError(str(job.id)),
             parked_kind="flow-reservation-metadata-malformed",
+            header=header,
         )
-    res_names = res_raw
+    res_names = [name for name in res_raw if name not in run_buckets]
     # a name this registry does not carry directly may be a fork-stamped keyed
     # concrete name ("base:key") — it resolves back through the boot's
     # collected keyed decls and the concrete bucket materializes on first claim
@@ -1019,7 +1426,7 @@ async def _flow_rate_limit_gate(
             )
         except ReservationUnavailable as exc:
             record_ratelimit_denial("postgres")
-            return _FlowSlotGate([], None, exc, None)
+            return await _flow_denial(header, job, deps, exc, job_log=job_log)
     keyed_res_unknown = [n for n in res_names if not rl_registry.has_reservation(n)]
     if keyed_res_unknown:
         try:
@@ -1028,7 +1435,7 @@ async def _flow_rate_limit_gate(
             )
         except ReservationUnavailable as exc:
             record_ratelimit_denial("postgres")
-            return _FlowSlotGate([], None, exc, None)
+            return await _flow_denial(header, job, deps, exc, job_log=job_log)
     unknown = keyed_unknown
     if unknown:
         # the row names a bucket this worker's registry does not carry —
@@ -1048,6 +1455,7 @@ async def _flow_rate_limit_gate(
             None,
             _UnknownFlowRateLimitError(", ".join(unknown)),
             parked_kind="flow-rate-limit-unknown-bucket",
+            header=header,
         )
     unknown_res = keyed_res_unknown
     if unknown_res:
@@ -1068,11 +1476,40 @@ async def _flow_rate_limit_gate(
             None,
             _UnknownFlowRateLimitError(", ".join(unknown_res)),
             parked_kind="flow-reservation-unknown-bucket",
+            header=header,
+        )
+    # The row's own admission terms have resolved: take the run's seats NOW,
+    # after every fail-closed arm, so a permanently parked node never holds its
+    # run's exclusion merely because its metadata is corrupt. From here on the
+    # seats are the run's: a step-level denial below must not release them.
+    admission = await _take_run_seats(admission, rl_registry, job, deps, job_log=job_log)
+    if admission.failure is not None:
+        return _FlowSlotGate(
+            [],
+            None,
+            None,
+            admission.failure,
+            parked_kind=admission.parked_kind,
+            header=header,
+        )
+    if admission.conflict is not None:
+        # A provable structural deadlock: admitted-not, snoozed-not — the caller
+        # fails the node deterministically (see ``_FlowAdmission``).
+        return _FlowSlotGate([], None, None, None, header=header, conflict=admission.conflict)
+    if admission.denied is not None:
+        return _FlowSlotGate(
+            [],
+            None,
+            admission.denied,
+            None,
+            header=header,
+            run_reservation_denied=True,
         )
     queue_cap = queue_concurrency_reservation_name(job.queue)
     capped = rl_registry.has_reservation(queue_cap)
     if not capped and not names and not res_names:
-        return _FlowSlotGate([], None, None, None)  # the common case: no caps anywhere
+        # the common case: no caps anywhere
+        return _FlowSlotGate([], None, None, None, header=header)
     try:
         acquired = await _acquire_for_actor_with_denial_retry(
             rl_registry,
@@ -1089,11 +1526,78 @@ async def _flow_rate_limit_gate(
         )
     except ReservationUnavailable as exc:
         record_ratelimit_denial("postgres")
-        return _FlowSlotGate([], None, exc, None)
+        return await _flow_denial(header, job, deps, exc, job_log=job_log)
     except _RATE_LIMIT_DEPENDENCY_EXCEPTIONS as exc:
         record_ratelimit_denial("postgres")
-        return _FlowSlotGate([], None, None, exc, parked_kind="flow-rate-limit-dependency-failure")
-    return _FlowSlotGate(acquired, rl_registry, None, None)
+        return _FlowSlotGate(
+            [],
+            None,
+            None,
+            exc,
+            parked_kind="flow-rate-limit-dependency-failure",
+            header=header,
+        )
+    return _FlowSlotGate(acquired, rl_registry, None, None, header=header)
+
+
+async def _snooze_flow_denial(
+    backend: Backend,
+    job: JobRow,
+    worker_id: UUID,
+    deps: WorkerDeps,
+    gate: _FlowSlotGate,
+) -> None:
+    """Park a refused claim back on the pending pool, marked with its own arm.
+
+    No assert, no disown: the row goes back budget-free, the denial's class rides
+    its counters (a capacity starvation must not read as an actor-requested
+    snooze) and the arm's mark rides its metadata, so an operator reading the row
+    sees which arm parked it and why. An operator-cancelled row terminalises
+    ``cancelled`` instead of stranding (see ``_release_unstarted_claim``); a
+    disown here would churn instead — the heartbeat stops renewing, the reclaim
+    hands the row back, the re-claim re-denies, at lease cadence forever.
+
+    The refusal's own terms are :func:`_flow_denial_terms`'.
+    """
+    delay, outcome, denial_reason = _flow_denial_terms(gate, job)
+    if gate.denied is not None:
+        _consumer_log.info(
+            "dispatch-flow-rate-limit-denied",
+            job_id=str(job.id),
+            queue=job.queue,
+            bucket=gate.denied.bucket_name,
+            retry_after_s=delay.total_seconds(),
+            outcome=outcome,
+            denial_reason=denial_reason,
+        )
+    else:
+        # the limiter's store could not answer — an outage is not a job
+        # outcome; the snooze is budget-free, the warning names the
+        # unavailability, and the denial is counted (an operator scaling
+        # capacity on denial counts must not chase an outage).
+        record_ratelimit_denial("postgres")
+        _consumer_log.warning(
+            "dispatch-flow-rate-limit-dependency-failure",
+            job_id=str(job.id),
+            queue=job.queue,
+            error_class=type(gate.dependency_failure).__name__,
+            parked_kind=gate.parked_kind,
+        )
+    await _release_unstarted_claim(
+        backend,
+        job,
+        worker_id,
+        deps,
+        event_prefix="dispatch-flow-rate-limit",
+        snooze_for=delay,
+        # the release_reason names the arm's kind and the denied bucket's own
+        # name rides beside it — a reservation denial's row names the
+        # reservation.
+        metadata_update=_flow_denial_snooze_metadata(gate.denied, parked_kind=gate.parked_kind),
+        workflow_cancel=True,
+        outcome=outcome,
+        denial_reason=denial_reason,
+    )
 
 
 async def _terminalize_flow_operator_claim(
@@ -1206,6 +1710,8 @@ async def _release_unstarted_claim_write(
     cancel_fallback: (
         Callable[[], Awaitable[Literal["cancelled", "noop", "failed", "not_workflow"]]] | None
     ) = None,
+    outcome: SnoozeOutcome = "snoozed",
+    denial_reason: DenialReason = "capacity",
 ) -> str | None:
     """Hand a claimed-but-never-started row back, terminalising a cancel.
 
@@ -1258,6 +1764,8 @@ async def _release_unstarted_claim_write(
         released_event=None,
         released_kind=None,
         cancel_fallback=cancel_fallback,
+        outcome=outcome,
+        denial_reason=denial_reason,
     )
 
 
@@ -1271,6 +1779,8 @@ async def _release_unstarted_claim(
     snooze_for: timedelta,
     metadata_update: dict[str, object],
     workflow_cancel: bool = False,
+    outcome: SnoozeOutcome = "snoozed",
+    denial_reason: DenialReason = "capacity",
 ) -> str | None:
     """Keep the complete release-and-cancel sequence owned through teardown.
 
@@ -1294,6 +1804,8 @@ async def _release_unstarted_claim(
                 if workflow_cancel
                 else None
             ),
+            outcome=outcome,
+            denial_reason=denial_reason,
         )
     )
 
@@ -1393,6 +1905,8 @@ async def _dispatch_flow_job(
     enqueuer: SubJobEnqueuer,
     flow_seam: ModuleType,
     flow_slot: "tuple[list[AcquiredResource], RateLimitRegistry] | None" = None,
+    header: "ClaimedFlowHeader | None" = None,
+    admission_refusal: Exception | None = None,
 ) -> str:
     """one claimed workflow row's execution through the workflow
     machinery (the intercept's engine room).
@@ -1412,7 +1926,15 @@ async def _dispatch_flow_job(
     (the one-mechanism law: the same queue-cap reservation the vanilla
     path prepends). Released once on every exit path — a HELD outcome
     releases too (the wait is not occupancy), and a cancelled, laddered or
-    shutdown-handed-back attempt never leaks the slot.
+    shutdown-handed-back attempt never leaks the slot. It is the ONLY seat
+    released here: the run's ``run_reservations`` seats outlive this node (they
+    belong to the run until its root terminalises), so this door must never
+    release them.
+
+    *header* is the attempt's admission header, read once by the gate that
+    admitted it; *admission_refusal* is the structural deadlock that gate proved
+    (``None`` otherwise), which the execution door settles as this node's
+    deterministic terminal instead of running a body that can never be admitted.
     """
     flow_execute = flow_seam.execute_flow_job
 
@@ -1475,6 +1997,8 @@ async def _dispatch_flow_job(
                 acquire_timeout=deps.settings.dispatcher_command_timeout,
                 on_node_classification=_classify_node,
                 prefer_sql=role_reaches_pooler(deps.settings, direct_role=False),
+                header=header,
+                admission_refusal=admission_refusal,
             )
 
     from taskq.worker.cancel import apply_node_classification
@@ -1977,58 +2501,11 @@ async def di_consumer_loop(
                         job_id=str(job.id), actor=job.actor, queue=job.queue
                     ),
                 )
-                if _flow_gate.denied is not None or _flow_gate.dependency_failure is not None:
-                    if _flow_gate.denied is not None:
-                        _consumer_log.info(
-                            "dispatch-flow-rate-limit-denied",
-                            job_id=str(job.id),
-                            queue=job.queue,
-                            bucket=_flow_gate.denied.bucket_name,
-                            retry_after_s=_flow_gate.denied.retry_after.total_seconds(),
-                        )
-                        _flow_snooze = _flow_gate.denied.retry_after
-                    else:
-                        # the limiter's store could not answer — an outage is
-                        # not a job outcome; the snooze is budget-free, the
-                        # warning names the unavailability. The gate's own
-                        # invariant puts an arm in ``dependency_failure`` here
-                        # (the outer if guaranteed one arm set, and ``denied``
-                        # is None on this branch) — no assert, the churn door
-                        # is gone.
-                        _consumer_log.warning(
-                            "dispatch-flow-rate-limit-dependency-failure",
-                            job_id=str(job.id),
-                            queue=job.queue,
-                            error_class=type(_flow_gate.dependency_failure).__name__,
-                        )
-                        _flow_snooze = timedelta(seconds=10)
+                if _flow_gate.conflict is None and (
+                    _flow_gate.denied is not None or _flow_gate.dependency_failure is not None
+                ):
                     try:
-                        # no assert, no disown. the row goes back to the
-                        # pending pool budget-free, the stamp naming its arm on
-                        # the record (the helper's two shapes — the denial's
-                        # bucket, the fail-closed park's kind), and an
-                        # operator-cancelled row terminalises cancelled instead
-                        # of stranding (see _release_unstarted_claim). A disown
-                        # here would churn: an assert failure in this try's
-                        # except → _disown_job → the heartbeat stops renewing →
-                        # the reclaim hands the row back → the re-claim
-                        # re-denies, at lease cadence, forever.
-                        await _release_unstarted_claim(
-                            backend,
-                            job,
-                            worker_id,
-                            deps,
-                            event_prefix="dispatch-flow-rate-limit",
-                            snooze_for=_flow_snooze,
-                            # the release_reason names the arm's kind and the
-                            # denied bucket's own name rides beside it — a
-                            # reservation denial's row names the reservation.
-                            metadata_update=_flow_denial_snooze_metadata(
-                                _flow_gate.denied,
-                                parked_kind=_flow_gate.parked_kind,
-                            ),
-                            workflow_cancel=True,
-                        )
+                        await _snooze_flow_denial(backend, job, worker_id, deps, _flow_gate)
                     finally:
                         deps.active_jobs.resolve_claim(job.id, _claim)
                         if slot_freed_event is not None:
@@ -2045,12 +2522,20 @@ async def di_consumer_loop(
                         # the acquired queue-cap reservation rides the door —
                         # released in the door's own finally (the hold's slot
                         # law: a held outcome releases too, the wait is not
-                        # occupancy).
+                        # occupancy). The run's own seats do NOT ride it: they
+                        # belong to the run, and this door's finally must never
+                        # release them.
                         flow_slot=(
                             (_flow_gate.acquired, _flow_gate.registry)
                             if _flow_gate.acquired and _flow_gate.registry is not None
                             else None
                         ),
+                        # the attempt's admission header (one read, shared with
+                        # the execution door) and the structural deadlock the
+                        # gate proved, if any: the door fails the node
+                        # deterministically instead of running it.
+                        header=_flow_gate.header,
+                        admission_refusal=_flow_gate.conflict,
                     )
                 except _flow_seam.WorkflowRootMissingError:
                     # THE ROOT-MISSING RELEASE (A9.2): durable run-root

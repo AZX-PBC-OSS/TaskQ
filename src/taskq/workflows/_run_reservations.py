@@ -26,7 +26,11 @@ their run's seat must not reach a second run before they finish.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
+from datetime import timedelta
+from typing import Final
+from uuid import UUID
 
 import asyncpg
 import structlog
@@ -36,16 +40,84 @@ from taskq.constants import DEFAULT_RESERVATION_BACKOFF
 from taskq.exceptions import ReservationUnavailable
 from taskq.obs import get_logger
 from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.retry import apply_jitter
 from taskq.workflows._sql import WorkflowSql
 
 __all__ = [
     "acquire_run_reservations",
+    "blocking_ancestor_roots",
     "read_run_reservation_backlog",
     "reclaim_dead_run_slots",
     "release_run_slots_if_drained",
+    "run_reservation_backoff",
 ]
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+#: The wait ladder a denied run-reservation waiter climbs, keyed on the row's
+#: ``rate_limit_blocked_count``.
+#:
+#: A run seat has no lease: its holder keeps it until its run terminalises, which
+#: can be minutes, hours or a human's response time. The lease-priced
+#: ``retry_after`` hint every other admission denial carries is therefore
+#: meaningless here (it prices a crash, not a completion), so the waiter is paced
+#: by its own patience instead — long enough that a saturated bucket costs one
+#: claim/deny cycle per waiter per rung rather than a spin, short enough that the
+#: first rungs still pick up a seat the moment its holder finishes.
+_RUN_RESERVATION_BACKOFF_LADDER_S: Final[tuple[float, ...]] = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
+
+#: The ladder's multiplicative-symmetric jitter: waiters denied in one round
+#: would otherwise re-attempt in lockstep on every rung.
+_RUN_RESERVATION_BACKOFF_JITTER: Final[float] = 0.2
+
+
+def run_reservation_backoff(blocked_count: int) -> timedelta:
+    """The wait before a run-reservation waiter re-attempts its claim.
+
+    *blocked_count* is the row's ``rate_limit_blocked_count`` as the denied
+    attempt read it (the denial's own write increments it), so successive
+    denials climb ``1s -> 2s -> 4s -> 8s -> 15s -> 30s`` and stay at the ceiling
+    after that. The rung is spread by ``±20%`` — distinct waiters de-synchronise,
+    and one rung's band never overlaps the next.
+    """
+    rung = min(max(blocked_count, 0), len(_RUN_RESERVATION_BACKOFF_LADDER_S) - 1)
+    return apply_jitter(
+        timedelta(seconds=_RUN_RESERVATION_BACKOFF_LADDER_S[rung]),
+        _RUN_RESERVATION_BACKOFF_JITTER,
+    )
+
+
+async def blocking_ancestor_roots(
+    pool: asyncpg.Pool,
+    wsql: WorkflowSql,
+    *,
+    flow_id: JobId,
+    bucket_name: str,
+    acquire_timeout: float | None = None,
+) -> tuple[UUID, ...]:
+    """The ancestors that provably cannot ever free the bucket this flow was
+    just denied — empty unless the denial is a structural self-deadlock.
+
+    Walks this flow's ``parent_flow_id`` chain upward (see
+    ``RUN_RESERVATION_ANCESTOR_DEADLOCK_SQL``): non-terminal ancestors, each
+    waiting on the child below it through an active unbounded child-join hold,
+    between them holding EVERY slot of *bucket_name*. Anything short of all
+    three facts — a fire-and-forget spawn, a bounded or expired wait, a released
+    ancestor, a non-ancestor holder, a free row — is capacity contention the
+    waiter outlives, and returns empty.
+
+    Read-only and lock-free: the probe runs inside a denial, and taking locks
+    here would invert the canonical ``jobs -> reservation_slots`` order against
+    the terminalization doors.
+    """
+    async with (
+        asyncio.timeout(acquire_timeout),
+        pool.acquire(timeout=acquire_timeout) as conn,
+    ):
+        ancestors = await conn.fetchval(
+            wsql.run_reservation_ancestor_deadlock, flow_id, bucket_name
+        )
+    return tuple(UUID(str(ancestor)) for ancestor in (ancestors or ()))
 
 
 async def acquire_run_reservations(
@@ -74,10 +146,11 @@ async def acquire_run_reservations(
     A run whose root is not live acquires nothing: its rows are terminalizing,
     the run owes no exclusion, and the node's own claim fence owns its fate.
 
-    *acquire_timeout* bounds the acquisition's pool checkout: the caller's
-    admission window is a bound the acquire must not outlive. Every statement it
-    issues (including the shortfall heal) runs on that one connection, so a
-    saturated pool can never deadlock against a connection this call holds.
+    *acquire_timeout* bounds the whole acquisition, including pool checkout,
+    the root-lock wait and every statement: the caller's admission window is a
+    bound the acquire must not outlive. Every statement it issues (including the
+    shortfall heal) runs on that one connection, so a saturated pool can never
+    deadlock against a connection this call holds.
 
     Raises :class:`ReservationUnavailable` when a bucket denies after its own
     shortfall heal — the admitting caller owns the backoff it then applies.
@@ -85,7 +158,11 @@ async def acquire_run_reservations(
     ordered = sorted(buckets, key=lambda bucket: bucket.name)
     if not ordered:
         return
-    async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
+    async with (
+        asyncio.timeout(acquire_timeout),
+        pool.acquire(timeout=acquire_timeout) as conn,
+        conn.transaction(),
+    ):
         root_status = await conn.fetchval(wsql.run_reservation_root_lock, flow_id)
         if root_status != "running":
             logger.info(
@@ -151,7 +228,10 @@ async def release_run_slots_if_drained(
     it would otherwise hide behind a warning forever while the seat leaked.
     """
     try:
-        async with pool.acquire(timeout=acquire_timeout) as conn:
+        async with (
+            asyncio.timeout(acquire_timeout),
+            pool.acquire(timeout=acquire_timeout) as conn,
+        ):
             if await conn.fetchval(wsql.run_reservation_live_work, flow_id):
                 return
             maintained = await conn.fetchrow(wsql.workflow_root_maintain_one, flow_id)
@@ -191,7 +271,10 @@ async def reclaim_dead_run_slots(
 
     Returns the seats this batch freed.
     """
-    async with pool.acquire(timeout=acquire_timeout) as conn:
+    async with (
+        asyncio.timeout(acquire_timeout),
+        pool.acquire(timeout=acquire_timeout) as conn,
+    ):
         reclaimed = await conn.fetchval(wsql.reclaim_dead_run_slots, batch_size)
     return int(reclaimed or 0)
 

@@ -409,6 +409,8 @@ async def test_di_consumer_loop_signals_slot_release_on_the_release_not_the_take
             *,
             metadata_update: dict[str, object] | None = None,
             progress_seq: int = 0,
+            outcome: str = "snoozed",
+            denial_reason: str = "capacity",
             attempt: int | None = None,
             claim_epoch: int | None = None,
         ) -> str:

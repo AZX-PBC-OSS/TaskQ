@@ -97,6 +97,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CancelVerdictResult",
+    "ClaimedFlowHeader",
     "FlowExecution",
     "WorkflowActorCapacityConflictError",
     "WorkflowActorQueueConflictError",
@@ -109,6 +110,7 @@ __all__ = [
     "get_compiled_workflow",
     "iter_imported_apps",
     "project_workflow_actor_configs",
+    "read_claimed_flow_header",
     "record_compiled",
     "register_app",
     "reload_worker_workflow_state",
@@ -126,25 +128,38 @@ logger = get_logger(__name__)
 #: workflow node at all, and whether this call's fenced terminal landed.
 CancelVerdictResult = Literal["not_workflow", "applied", "fenced"]
 
-#: The node-row read the execution door makes: the claimed row's step
-#: identity (the dispatch decode drops ``step_key``/``map_index`` — the
-#: vanilla JobRow has no fields for them) + the flow root's stamped
-#: workflow name + the run's stamped priority override (the wf-priority
-#: fix — ``create_flow(priority=…)`` wrote it; the door's fork builds
-#: resolve it as the precedence law's first level) + the root's own id,
-#: the existence leg the door classifies a missing root row on (a NULL
-#: here is absent durable state, never an unstamped name) + the root's
-#: payload (the run's ``ctx.input``, folded in so the step's context
-#: costs no second query), one bounded primary-key round trip per
-#: claimed flow row (the same cost class the leader's fire arm pays for
-#: the same stamped name).
+#: The node-row read the admission gate and the execution door SHARE — one
+#: bounded primary-key round trip per claimed flow row, made once and carried
+#: into the runner. It returns the claimed row's step identity (the dispatch
+#: decode drops ``step_key``/``map_index`` — the vanilla JobRow has no fields for
+#: them), the flow root's stamped workflow name, its status, its
+#: ``run_reservations`` declaration (the run's strict-exclusion buckets), its
+#: ``parent_flow_id`` lineage (the child-flow leg of the ancestor-deadlock
+#: probe), its priority override (``create_flow(priority=…)`` — the door's fork
+#: builds resolve it as the precedence law's first level), the root's own id
+#: (the existence leg the door classifies a missing root row on — a NULL here is
+#: absent durable state, never an unstamped name), and the root's payload (the
+#: run's ``ctx.input``, folded in so the step's context costs no second query).
+#:
+#: ``run_reservations`` is unnested ONLY when it is an array, so a hand-crafted
+#: non-array stamp yields NULL here (the caller's fail-closed arm requires the
+#: ``run_reserved`` flag to tell that from "declared none") instead of raising
+#: mid-read.
 _CLAIMED_NODE_READ_SQL_TEMPLATE = """
 -- Classify BEFORE casting: vanilla metadata.flow_id is free-form text, so a
 -- non-node must be able to reach the step_key refusal without a UUID cast error.
 SELECT j.step_key, j.map_index,
        root.id AS root_id,
+       root.status::text AS root_status,
        root.metadata->>'workflow' AS workflow,
        root.metadata->>'wf_priority' AS wf_priority,
+       root.metadata->>'parent_flow_id' AS parent_flow_id,
+       CASE WHEN jsonb_typeof(root.metadata->'run_reservations') = 'array'
+            THEN ARRAY(
+                SELECT jsonb_array_elements_text(root.metadata->'run_reservations')
+            )
+       END AS run_reservations,
+       (root.metadata ? 'run_reservations') AS run_reserved,
        -- the run's declared input, read HERE so a step's ctx.input costs no
        -- second round trip (the root row is already joined).
        root.payload AS flow_payload
@@ -341,6 +356,94 @@ class FlowExecution(NamedTuple):
     step_key: str
     workflow_name: str
     flow_id: str
+
+
+class ClaimedFlowHeader(NamedTuple):
+    """One claimed flow row's admission header, read once per attempt.
+
+    The fleet admission gate and the execution door both need it — the gate to
+    admit the row against its run's strict-exclusion buckets and carry them into
+    the workflow's lineage, the door to resolve the body, the priority and the
+    run's input — so it is read ONCE (:func:`read_claimed_flow_header`) and
+    carried, never re-read per step.
+
+    ``step_key is None``: the row is not a workflow node (a vanilla row carrying
+    a free-form ``flow_id``). ``root_id is None``: the run's ``__flow__`` root
+    row is gone. ``workflow_name is None`` on a node means the root carries no
+    workflow stamp. ``run_reservations_malformed`` says the root's
+    ``run_reservations`` stamp exists but is not an array of names — the
+    admission gate's fail-closed arm, never a silent "declared none".
+    """
+
+    step_key: str | None
+    map_index: int | None
+    root_id: UUID | None
+    root_status: str | None
+    workflow_name: str | None
+    run_priority: str | None
+    parent_flow_id: UUID | None
+    run_reservations: tuple[str, ...]
+    run_reservations_malformed: bool
+    flow_payload: object
+
+    @property
+    def is_node(self) -> bool:
+        """Whether the claimed row is an ordinary workflow node (the only rows
+        that acquire a run's seats)."""
+        return self.step_key is not None and self.step_key != "__flow__"
+
+
+async def read_claimed_flow_header(
+    pool: asyncpg.Pool,
+    schema: str,
+    job_id: JobId,
+    *,
+    acquire_timeout: float | None = None,
+) -> ClaimedFlowHeader | None:
+    """The claimed row's admission header, in one primary-key round trip.
+
+    ``None`` means the row itself is gone (a peer's retention purge between the
+    claim and this read); every other shape is reported as the field it is, so
+    the caller decides — the admission gate admits or parks, and the execution
+    door raises its own typed refusals.
+    """
+    async with (
+        asyncio.timeout(acquire_timeout),
+        pool.acquire(timeout=acquire_timeout) as conn,
+    ):
+        read = await conn.fetchrow(render_sql(_CLAIMED_NODE_READ_SQL_TEMPLATE, schema), job_id)
+    if read is None:
+        return None
+    reservations = cast("tuple[object, ...]", tuple(read["run_reservations"] or ()))
+    names_are_valid = all(isinstance(name, str) for name in reservations)
+    return ClaimedFlowHeader(
+        step_key=read["step_key"],
+        map_index=read["map_index"],
+        root_id=read["root_id"],
+        root_status=read["root_status"],
+        workflow_name=read["workflow"],
+        run_priority=read["wf_priority"],
+        parent_flow_id=_optional_uuid(read["parent_flow_id"]),
+        run_reservations=tuple(name for name in reservations if isinstance(name, str)),
+        run_reservations_malformed=(bool(read["run_reserved"]) and read["run_reservations"] is None)
+        or not names_are_valid,
+        flow_payload=read["flow_payload"],
+    )
+
+
+def _optional_uuid(raw: object) -> UUID | None:
+    """A stamped id column as a UUID, ``None`` when it is absent or unparseable.
+
+    The lineage link is engine-written, so an unparseable value is a hand-crafted
+    row: it ends the ancestor walk (the conservative answer — a chain the probe
+    cannot read is never proved to be a deadlock).
+    """
+    if raw is None:
+        return None
+    try:
+        return UUID(str(raw))
+    except ValueError:
+        return None
 
 
 # ── the app registry + the compiled cache ───────────────────────────────
@@ -1710,6 +1813,8 @@ async def execute_flow_job(
     acquire_timeout: float | None = None,
     on_node_classification: Callable[[bool], None] | None = None,
     prefer_sql: bool = False,
+    header: ClaimedFlowHeader | None = None,
+    admission_refusal: Exception | None = None,
 ) -> FlowExecution:
     """Execute one claimed workflow row on THIS worker.
 
@@ -1735,6 +1840,21 @@ async def execute_flow_job(
     reports whether the claimed row is a workflow node. ``prefer_sql`` declares
     whether *pool* sits behind a transaction-mode pooler.
 
+    ``header`` is the attempt's :class:`ClaimedFlowHeader` when the caller
+    already read it (the fleet admission gate does, on the same claimed row):
+    the door then resolves the body from it instead of paying a second
+    primary-key read. ``None`` = this caller did not (the direct/tool callers,
+    the tests), and the door reads it itself.
+
+    ``admission_refusal`` is a refusal the caller's admission gate PROVED before
+    the body could run (a child flow whose live waiting ancestors hold the
+    bucket it needs — a structural deadlock no retry can break). The door routes
+    it through the runner's ladder, where a deterministic class terminal-fails
+    the node on this attempt with the class on the record and the run's own
+    terminal follows, so the child flow ends rather than snooze-looping. The
+    claim's identity is spent by then, which is why the refusal is settled HERE
+    and not by the caller.
+
     Returns the execution record (:class:`FlowExecution`) — the outcome
     label (``succeeded`` / ``laddered`` / ``held`` / ``deferred`` /
     ``fenced`` — the tail's outcome faces, including control-flow and
@@ -1755,19 +1875,20 @@ async def execute_flow_job(
             f"job {job.id} carries no flow_id in its metadata — the "
             "execution door is for workflow rows only"
         )
-    async with pool.acquire() as conn:
-        read = await conn.fetchrow(render_sql(_CLAIMED_NODE_READ_SQL_TEMPLATE, schema), job.id)
-    if on_node_classification is not None:
-        on_node_classification(
-            read is not None and read["step_key"] is not None and read["step_key"] != "__flow__"
+    claimed = header
+    if claimed is None:
+        claimed = await read_claimed_flow_header(
+            pool, schema, job.id, acquire_timeout=acquire_timeout
         )
-    if read is None or read["step_key"] is None:
+    if on_node_classification is not None:
+        on_node_classification(claimed is not None and claimed.is_node)
+    if claimed is None or claimed.step_key is None:
         raise WorkflowBodyUnresolvableError(
             f"the claimed row {job.id} is gone or carries no step_key — "
             "the execution door resolves workflow rows only"
         )
-    workflow_name = read["workflow"]
-    if read["root_id"] is None:
+    workflow_name = claimed.workflow_name
+    if claimed.root_id is None:
         # The run's ``__flow__`` root row is GONE (retention archived it out
         # from under a surviving child, or the row was deleted outright). The
         # ``LEFT JOIN`` above collapses that to a NULL workflow name, which is
@@ -1809,12 +1930,12 @@ async def execute_flow_job(
     # degrade cascade (``resolve_priority_stamp`` — a stamp a hand-crafted row
     # rendered unparseable or out-of-domain degrades to no override, never a
     # door death).
-    raw_priority: object | None = read["wf_priority"]
+    raw_priority: object | None = claimed.run_priority
     run_priority = resolve_priority_stamp(raw_priority)
     row = {
         "id": job.id,
-        "step_key": read["step_key"],
-        "map_index": read["map_index"],
+        "step_key": claimed.step_key,
+        "map_index": claimed.map_index,
         "payload": job.payload,
         "trace_id": job.trace_id,
         # the dispatch claim's own decode carries the column (the vanilla
@@ -1851,8 +1972,9 @@ async def execute_flow_job(
             attempt=job.attempt,
             claim_epoch=job.claim_epoch,
             run_priority=run_priority,
-            flow_input=decode_flow_input(read["flow_payload"]),
+            flow_input=decode_flow_input(claimed.flow_payload),
             cancel_state=cancel_state,
+            admission_refusal=admission_refusal,
         )
     except WorkflowRootMissingError:
         # THE ROOT-MISSING PASS-THROUGH (A9.2): durable run-root corruption
@@ -1919,11 +2041,11 @@ async def execute_flow_job(
         # failures escape. The root-missing corruption above is the ONE
         # exception: it passes through unwrapped to its own arm.
         raise WorkflowBodyUnresolvableError(
-            f"row {job.id}'s step {read['step_key']!r} is unresolvable in this process: {exc}"
+            f"row {job.id}'s step {claimed.step_key!r} is unresolvable in this process: {exc}"
         ) from exc
     return FlowExecution(
         outcome=outcome,
-        step_key=str(read["step_key"]),
+        step_key=claimed.step_key,
         workflow_name=workflow_name,
         flow_id=str(flow_raw),
     )

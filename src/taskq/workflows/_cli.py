@@ -40,6 +40,7 @@ __all__ = [
     "FLOW_ROOT_STEP_KEY",
     "FlowListRow",
     "FlowNodeRow",
+    "FlowRunHoldRow",
     "code_version_drift_lines",
     "derive_flow_status",
     "format_flow_list",
@@ -457,6 +458,63 @@ def _running_lines(
     return out
 
 
+@dataclass(frozen=True, slots=True)
+class FlowRunHoldRow:
+    """One root-coupled reservation hold of a run: a ``reservation_slots`` row
+    whose ``job_id`` is the run's root and whose lease columns are NULL (the
+    seat the run owns for its whole life, see ``_run_reservations``)."""
+
+    bucket_name: str
+    slot_index: int
+    acquired_at: datetime | None = None
+
+
+def run_reservation_lines(
+    run_reservations: Sequence[str] | None,
+    holds: Sequence[FlowRunHoldRow] | None,
+    *,
+    now: datetime | None = None,
+) -> list[str]:
+    """The run's strict-exclusion section: what it declared, and what it holds.
+
+    A run that adopted ``run_reservations`` renders its declared buckets and,
+    for each live root-coupled hold, the bucket, the slot and how long it has
+    held it (the ``acquired_at`` stamp the lifecycle maintains). A run that
+    declared none renders NOTHING — the section is an addition, never a change
+    to an ordinary run's report. A declared run with no hold yet says so
+    explicitly: "holds none" is STATE, not a blank line.
+    """
+    declared = list(run_reservations or ())
+    if not declared:
+        return []
+    lines = [
+        "run_reservations: "
+        + ", ".join(declared)
+        + " (run-scoped strict exclusion; source: the root row's stamp)"
+    ]
+    if not holds:
+        lines.append(
+            "  holds: none — no node has been admitted under the run's seats yet "
+            "(or the run already released them)"
+        )
+        return lines
+    clock = now if now is not None else datetime.now(UTC)
+    for hold in holds:
+        if hold.acquired_at is None:
+            lines.append(f"  holds {hold.bucket_name} slot {hold.slot_index}")
+            continue
+        acquired = (
+            hold.acquired_at if hold.acquired_at.tzinfo else hold.acquired_at.replace(tzinfo=UTC)
+        )
+        age_s = max(int((clock - acquired).total_seconds()), 0)
+        age = f"{age_s // 3600:02d}:{(age_s % 3600) // 60:02d}:{age_s % 60:02d}"
+        lines.append(
+            f"  holds {hold.bucket_name} slot {hold.slot_index} "
+            f"(acquired {acquired.strftime('%H:%M:%S')} UTC, age {age})"
+        )
+    return lines
+
+
 def format_flow_status(
     *,
     run_id: str,
@@ -466,6 +524,8 @@ def format_flow_status(
     cancel_in_flight: bool = False,
     registry_node_keys: Sequence[str] | None = None,
     code_version_stamps: Sequence[tuple[str, str | None]] | None = None,
+    run_reservations: Sequence[str] | None = None,
+    run_holds: Sequence[FlowRunHoldRow] | None = None,
     now: datetime | None = None,
     running_face_after_s: float = 60.0,
 ) -> list[str]:
@@ -479,9 +539,11 @@ def format_flow_status(
     *registry_node_keys* is given: the ``--app`` door) + the §22.1
     stamps' drift face (when the run's rows carry >1 distinct
     ``code_version`` — the stamps are the data, no ``--app`` needed) —
-    then the remedy footer. The root row's own status is reported as the
-    cache it is (G7's law: the rows are the truth, the root row is a
-    cache)."""
+    then the remedy footer. A run that adopted ``run_reservations`` carries its
+    strict-exclusion section (what it declared, what it currently holds) right
+    after the counts; every other run's report is byte-identical to before. The
+    root row's own status is reported as the cache it is (G7's law: the rows are
+    the truth, the root row is a cache)."""
     derived = derive_flow_status(nodes) if nodes else "pending"
     lines = [
         f"run {run_id}",
@@ -489,19 +551,6 @@ def format_flow_status(
         f"status: {derived}  (derived from the node rows — §17.5; "
         f"the root row caches {root_status!r})",
     ]
-    if registry_node_keys is not None and nodes:
-        lines.extend(
-            stranded_lines(
-                [n.step_key for n in nodes],
-                registry_node_keys,
-                workflow=workflow,
-            )
-        )
-    if code_version_stamps:
-        lines.extend(code_version_drift_lines(code_version_stamps))
-        # the stranded-node surface (only when *registry_node_keys* is given: the
-    # --app door) + the stamps' drift face (the stamps are the data, no --app
-    # needed).
     if registry_node_keys is not None and nodes:
         lines.extend(
             stranded_lines(
@@ -522,9 +571,27 @@ def format_flow_status(
             "was created but its nodes are not inserted, or the id names no run)"
         )
         lines.append("       remedy: check the id — taskq flows list shows the recent runs")
+        # The run's exclusion is a property of the RUN, not of its node rows: a
+        # guarded run whose nodes are not inserted yet still declared (and may
+        # hold) its seats, and that is exactly the "why is the bucket full"
+        # question this face answers.
+        lines.extend(
+            run_reservation_lines(
+                run_reservations,
+                run_holds,
+                now=now if now is not None else datetime.now(UTC),
+            )
+        )
         return lines
     counts = ", ".join(f"{c} {s}" for s, c in _counts_by_status(nodes))
     lines.append(f"nodes: {len(nodes)} — {counts} (source: jobs rows by metadata.flow_id)")
+    lines.extend(
+        run_reservation_lines(
+            run_reservations,
+            run_holds,
+            now=now if now is not None else datetime.now(UTC),
+        )
+    )
     # the running face — before the stuck lines: a hung body's row is
     # 'running', which no stuck arm ever names.
     running_face = _running_lines(

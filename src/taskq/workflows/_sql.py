@@ -120,6 +120,7 @@ from taskq.workflows._sql_run_reservation import (
     RECLAIM_DEAD_RUN_SLOTS_SWEEP_SQL,
     RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL,
     RUN_RESERVATION_ACQUIRE_BUCKET_SQL,
+    RUN_RESERVATION_ANCESTOR_DEADLOCK_SQL,
     RUN_RESERVATION_BACKLOG_SQL,
     RUN_RESERVATION_LIVE_WORK_SQL,
     RUN_RESERVATION_ROOT_LOCK_SQL,
@@ -317,6 +318,9 @@ class WorkflowSql:
     run_reservation_root_lock: str
     run_reservation_acquire_bucket: str
     run_reservation_slot_count: str
+    #: The denied child flow's structural self-deadlock probe: does the waiting
+    #: ancestor chain hold every slot of the bucket it was denied?
+    run_reservation_ancestor_deadlock: str
     release_dead_run_slots_for_flow: str
     reclaim_dead_run_slots: str
     run_reservation_backlog: str
@@ -478,6 +482,7 @@ class WorkflowSql:
             run_reservation_root_lock=render(RUN_RESERVATION_ROOT_LOCK_SQL),
             run_reservation_acquire_bucket=render(RUN_RESERVATION_ACQUIRE_BUCKET_SQL),
             run_reservation_slot_count=render(RUN_RESERVATION_SLOT_COUNT_SQL),
+            run_reservation_ancestor_deadlock=render(RUN_RESERVATION_ANCESTOR_DEADLOCK_SQL),
             release_dead_run_slots_for_flow=render(RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL),
             reclaim_dead_run_slots=render(RECLAIM_DEAD_RUN_SLOTS_SWEEP_SQL),
             run_reservation_backlog=render(RUN_RESERVATION_BACKLOG_SQL),

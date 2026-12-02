@@ -28,11 +28,86 @@ parameter binding (the JSONB-landmine rule, _sql.py's docstring).
 from __future__ import annotations
 
 from taskq.workflows._sql_status import (
+    TERMINAL_STATUS_SQL,
     ordinary_member_predicate,
     run_coupled_dead_hold_predicate,
+    run_coupled_hold_shape_predicate,
 )
 
 # ruff: noqa: S608  # Why: every statement here is module-constant text whose only token is the validated schema; the fragments it concatenates are the same module-level vocabulary, and every caller-controlled value is $-bound.
+
+#: The structural self-deadlock check a DENIED child flow runs before it
+#: concedes to ordinary backoff: does the ancestor chain that is WAITING on this
+#: flow hold every slot of the bucket it was just denied?
+#:
+#: Three conditions, one read-only snapshot, no locks:
+#:
+#: 1. an unbroken chain of NON-TERMINAL ancestors, each link proven by an
+#:    active UNBOUNDED child-join hold (``wf_signals`` ``__child__:<id>``,
+#:    ``held``, ``expires_at IS NULL``) — a fire-and-forget child, a
+#:    ``wait(timeout_s=…)`` join, an expired wait or a terminal ancestor breaks
+#:    the chain, and the denial is then ordinary capacity contention;
+#: 2. at least one ancestor in that chain holds a root-coupled slot of the
+#:    denied bucket;
+#: 3. EVERY slot row of the bucket is held by a root in that chain — a bucket
+#:    with an unrelated holder, or a free row, is contention the waiter can
+#:    outlive.
+#:
+#: The walk is cycle-safe (a visited path stops a ``parent_flow_id`` loop) and
+#: FULL DEPTH — it is never truncated at ``DEFAULT_SPAWN_MAX_DEPTH``, because an
+#: unexamined link must never be silently classified as ordinary contention.
+#: ``pg_input_is_valid`` keeps a hand-crafted non-UUID parent link from raising
+#: mid-walk; it simply ends the chain, which is the conservative answer.
+RUN_RESERVATION_ANCESTOR_DEADLOCK_SQL = (
+    """\
+WITH RECURSIVE waiting_ancestors AS (
+    SELECT root.id,
+           root.metadata->>'parent_flow_id' AS parent_text,
+           ARRAY[root.id] AS path
+    FROM {schema}.jobs root
+    WHERE root.id = $1::uuid
+      AND root.step_key = '__flow__'
+    UNION ALL
+    SELECT parent.id,
+           parent.metadata->>'parent_flow_id',
+           w.path || parent.id
+    FROM waiting_ancestors w
+    JOIN {schema}.jobs child ON child.id = w.id
+    JOIN {schema}.jobs parent
+      ON parent.id = CASE WHEN pg_input_is_valid(w.parent_text, 'uuid')
+                          THEN w.parent_text::uuid END
+     AND parent.step_key = '__flow__'
+    WHERE parent.status NOT IN """
+    + TERMINAL_STATUS_SQL
+    + """
+      AND EXISTS (
+          SELECT 1 FROM {schema}.wf_signals s
+          WHERE s.workflow_id = parent.id
+            AND s.signal_name = '__child__:' || child.id::text
+            AND s.status = 'held'
+            AND s.expires_at IS NULL
+      )
+      AND NOT (parent.id = ANY(w.path))
+),
+holding AS (
+    SELECT DISTINCT w.id
+    FROM waiting_ancestors w
+    JOIN {schema}.reservation_slots rs
+      ON rs.job_id = w.id
+     AND rs.bucket_name = $2
+     AND """
+    + run_coupled_hold_shape_predicate("rs")
+    + """
+)
+SELECT array_agg(h.id)::text[] AS ancestor_ids
+FROM holding h
+WHERE NOT EXISTS (
+    SELECT 1 FROM {schema}.reservation_slots other
+    WHERE other.bucket_name = $2
+      AND (other.job_id IS NULL
+           OR other.job_id NOT IN (SELECT id FROM waiting_ancestors))
+)"""
+)
 
 #: The acquire's root seat: the run's own live ``__flow__`` row, locked FOR
 #: UPDATE. This is the acquisition's serialization point — two parallel entry

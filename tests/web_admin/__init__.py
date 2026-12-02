@@ -200,7 +200,7 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     # batch detail: the member listing
     "SELECT id, queue, actor, status, scheduled_at, attempt, max_attempts": [],
     # reservations page: the slot listing
-    "SELECT bucket_name, slot_index, job_id, held_by_worker_id": [],
+    "SELECT rs.bucket_name, rs.slot_index, rs.job_id, rs.held_by_worker_id": [],
     # job detail: no row scripted - the render tests script their own
     # workers page: the fleet listing
     "SELECT w.*, (ml.worker_id IS NOT NULL) AS is_leader": [],
