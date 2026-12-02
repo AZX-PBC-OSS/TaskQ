@@ -2769,21 +2769,18 @@ answer `{}` ("no page committed") and re-emit page one.
 
 What the join gives you, and what stays yours:
 
-- **One unit of work per connection, owned by the context that opened it.**
-  asyncpg keeps ONE top-level transaction per connection, so a second
-  `async with conn.transaction()` entered while another unit's is open is
-  silently a `SAVEPOINT` of it — that unit's "commit" is a `RELEASE
-  SAVEPOINT`, and the other unit's `ROLLBACK` discards its rows without an
-  error. TaskQ records who opens each top-level transaction (it observes
-  asyncpg's transaction start, so the opener is known even before your first
-  TaskQ call) and refuses with `EmitTransactionError` when the emitting task
-  is not part of that unit: a sibling task created before the transaction
-  opened, a second task using an already-consumed transaction, or another
-  in-flight `conn=` call on the same connection. A task you spawn *inside*
-  the transaction (open the transaction, then hand the connection to a worker
-  task) is part of the unit and is admitted — but exactly one task may emit
-  through a given caller transaction, so pages that must run in parallel need
-  one connection each.
+- **One unit of work per connection, never shared across tasks.**
+  `asyncpg` connections are single-task and keep ONE top-level transaction per
+  connection, so a second `async with conn.transaction()` entered while
+  another unit's is open is silently a `SAVEPOINT` of it — that unit's
+  "commit" is a `RELEASE SAVEPOINT`, and the other unit's `ROLLBACK` discards
+  its rows without an error. Never share a caller connection across concurrent
+  tasks. TaskQ enforces this at the `conn=` door without monkey-patching
+  `asyncpg`: it refuses overlapping in-flight `conn=` calls on the same
+  physical connection and binds each open caller transaction to the first
+  `asyncio.Task` that emits or reads a cursor through it, refusing any second
+  task with `EmitTransactionError`. Pages that must run in parallel need one
+  connection each.
 - **A savepoint, not your transaction.** Each `conn=` page runs inside
   `async with conn.transaction()` (a `SAVEPOINT` in your open transaction), so
   catching `EmitFencedError`, `PageDivergedError` or `MapIndexExhaustedError`

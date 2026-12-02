@@ -71,14 +71,11 @@ NOTIFY, are authority.
 from __future__ import annotations
 
 import asyncio
-import functools
 import os
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
-from itertools import count
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from urllib.parse import parse_qs, unquote, urlparse
 from uuid import UUID
@@ -717,39 +714,27 @@ class _CallerConnState:
     (``Connection._top_xact``): a second ``transaction()`` entered while one is
     open silently becomes a ``SAVEPOINT`` of it, so the second unit's
     "commit" is a ``RELEASE SAVEPOINT`` that the first unit's ``ROLLBACK``
-    then discards. Nothing raises. These fields are what let this module
-    refuse that overlap deterministically.
+    then discards. Nothing raises. These fields let this module refuse
+    overlapping calls and cross-task reuse of an open caller transaction
+    without mutating or monkey-patching asyncpg.
 
     Deliberately holds no strong reference to the connection, its
     ``Transaction``, or the owning task: the connection is this mapping's weak
     key, and ``Transaction`` holds a strong back-reference to it, so storing
     the transaction object here would leak every one-shot caller connection.
     (``Transaction`` is not weak-referenceable either — it has no
-    ``__weakref__`` slot — which is why the binding is an ``id()`` plus the
-    serial below rather than a weak reference to the transaction.)
+    ``__weakref__`` slot — which is why the binding pairs ``id(top_xact)``
+    with PostgreSQL's ``transaction_timestamp()`` rather than holding a
+    reference to the transaction.)
     """
 
     in_flight: bool = False
-    #: How many top-level transactions asyncpg has opened on this connection.
-    #: The ownership hook bumps it at every transaction start and the door
-    #: bumps it when it has to adopt a transaction the hook did not see, so a
-    #: recorded ``id()`` can never be mistaken for a LATER transaction that
-    #: happened to be allocated at the same address.
-    xact_serial: int = 0
-    #: ``(xact_serial, id(top_xact))`` — the transaction :attr:`consumer_task`
-    #: was bound to, valid only while its serial is still the connection's
-    #: current one.
-    bound: tuple[int, int] | None = None
-    #: ``transaction_timestamp()`` of that binding, present only when the door
-    #: adopted a transaction the ownership hook never saw: with no hook there is
-    #: no serial bump per transaction, so the timestamp is the corroborating
-    #: half of the identity.
+    #: ``id(Connection._top_xact)`` of the open caller transaction
+    #: :attr:`consumer_task` was bound to, corroborated by
+    #: :attr:`bound_xact_start` so a later transaction at the same address is
+    #: never mistaken for the previous one.
+    bound_xact_id: int | None = None
     bound_xact_start: object = None
-    #: The unique :data:`_TX_ANCESTRY` identity of the context that OPENED the
-    #: bound transaction. A task inherits its creator's context, so a caller
-    #: context holding this exact identity for this connection descends from
-    #: the opening unit; an unrelated sibling has no such entry and is refused.
-    opener_seq: int = 0
     #: The one task that has used the bound transaction through this door.
     #: Weak so a finished task — and the one-shot connection behind it — stay
     #: collectable.
@@ -759,120 +744,6 @@ class _CallerConnState:
 _CALLER_CONN_STATE: Final[weakref.WeakKeyDictionary[object, _CallerConnState]] = (
     weakref.WeakKeyDictionary()
 )
-
-#: Set on the wrapper so a second import (or a second TaskQ copy in the same
-#: process) recognises its own install instead of stacking another frame on it.
-_OWNERSHIP_HOOK_MARKER: Final[str] = "_taskq_caller_ownership_hook"
-
-#: The unique identities of top-level transactions this CONTEXT opened, keyed
-#: by their physical connections. ``asyncio`` copies the current context into
-#: every task it creates, so a task spawned inside a transaction inherits its
-#: identity. Unrelated transaction history cannot forge that identity: values
-#: come from one process-wide sequence, never from a counter local to the
-#: sibling's copied context. Two tasks that both inherited the identity are
-#: still held to one consumer by :attr:`_CallerConnState.consumer_task`.
-_TX_ANCESTRY: Final[ContextVar[weakref.WeakKeyDictionary[object, int] | None]] = ContextVar(
-    "taskq_caller_tx_ancestry", default=None
-)
-_TX_IDENTITY_SEQUENCE: Final = count(1)
-
-
-def _transaction_context() -> weakref.WeakKeyDictionary[object, int]:
-    """The current context's identities, or an empty read-only snapshot."""
-    current = _TX_ANCESTRY.get()
-    return current if current is not None else weakref.WeakKeyDictionary()
-
-
-def _stamp_transaction_context(connection: object, identity: int) -> None:
-    """Add one connection's identity without mutating sibling task contexts.
-
-    Copy-on-write preserves the snapshot a pre-existing sibling inherited;
-    weak keys keep the context from retaining one-shot caller connections.
-    """
-    inherited = _transaction_context().copy()
-    inherited[connection] = identity
-    _TX_ANCESTRY.set(inherited)
-
-
-def _record_top_level_transaction(transaction: object) -> None:
-    """Bind *transaction* to the context that just opened it.
-
-    Called from the transaction-start hook, i.e. at the moment asyncpg opens a
-    transaction — the only point at which the opening unit is knowable at all.
-    A *nested* ``transaction()`` is a savepoint of an already-recorded outer
-    transaction, so it records nothing: the outer binding stands.
-
-    Best effort by design. Failing to record leaves the door's fallback (bind
-    on first TaskQ call) in place, which is strictly better than raising out of
-    a hook that has already STARTED the caller's transaction and would strand
-    it half-opened.
-    """
-    try:
-        if getattr(transaction, "_nested", True):  # pyright: ignore[reportPrivateUsage]  # Why: asyncpg exposes no public read-back of savepoint-vs-top-level, and this hook is the only place that can observe it.
-            return
-        connection: object = getattr(transaction, "_connection", None)  # pyright: ignore[reportPrivateUsage]  # Why: the physical connection is this module's weak key; asyncpg exposes no public accessor on a Transaction.
-        import asyncpg
-
-        if not isinstance(connection, asyncpg.Connection):
-            return
-        state = _CALLER_CONN_STATE.setdefault(connection, _CallerConnState())  # pyright: ignore[reportUnknownArgumentType]  # Why: the type gate above narrowed the runtime value; asyncpg's Connection generics leave the static type partially unknown.
-        state.xact_serial += 1
-        state.bound = (state.xact_serial, id(transaction))
-        state.bound_xact_start = None
-        state.opener_seq = next(_TX_IDENTITY_SEQUENCE)
-        state.consumer_task = None
-        _stamp_transaction_context(cast("object", connection), state.opener_seq)
-    except Exception:  # Why: see the docstring — a best-effort record must never propagate out of asyncpg's already-started transaction.
-        return
-
-
-def install_caller_ownership_hook() -> bool:
-    """Record who opens each top-level asyncpg transaction, process-wide.
-
-    The door's lazy binding cannot see this ordering: task A opens
-    ``conn.transaction()`` and writes application state *before* its first
-    TaskQ call, then task B nests a savepoint and emits. B's page is released
-    into A's transaction and A's rollback discards it, yet B saw success — the
-    same silent loss as the concurrent-unit case, with the outer unit simply
-    having done its own work first.
-
-    No state visible at the door distinguishes those two units: every task
-    inside one transaction sees the SAME ``Connection._top_xact``, and asyncpg
-    0.32 keeps no ``ContextVar``, no task reference and no nesting depth on the
-    connection (a nested ``Transaction`` does not register itself anywhere).
-    Which unit opened the transaction is knowable only where asyncpg opens it,
-    so this wraps ``Transaction.start`` once per process and stamps the
-    opening context there: the duty is then unambiguous and independent of
-    TaskQ's call order. The stamp costs one context-variable update per
-    top-level transaction (measured 0.55 us) and nothing at all for a nested
-    savepoint.
-
-    Installed on import of this module, because the first caller transaction
-    may be opened before any TaskQ call has happened (that is the ordering
-    being closed). The wrapper forwards ``*args, **kwargs`` so a signature
-    change in a newer asyncpg cannot make it a stale-arity trap, and returns
-    ``False`` instead of raising if the entry point is missing or cannot be
-    wrapped: the door's fallback binding then still applies, exactly as before
-    the hook existed.
-    """
-    try:
-        import asyncpg.transaction as _apg_transaction
-
-        original = _apg_transaction.Transaction.start
-        if getattr(original, _OWNERSHIP_HOOK_MARKER, False):
-            return True
-
-        @functools.wraps(original)
-        async def start(self: Any, *args: Any, **kwargs: Any) -> Any:
-            entered = await original(self, *args, **kwargs)
-            _record_top_level_transaction(self)
-            return entered
-
-        setattr(start, _OWNERSHIP_HOOK_MARKER, True)
-        _apg_transaction.Transaction.start = start  # type: ignore[method-assign]  # Why: the seam itself — a write to the library's class, installed once and pinned by tests/test_wf_caller_emit_safety_pins.py.
-    except Exception:  # Why: an asyncpg layout this seam cannot wrap must degrade to the door's fallback binding, never break importing the workflows package.
-        return False
-    return True
 
 
 def _refuse_caller_transaction(message: str) -> Exception:
@@ -1054,71 +925,33 @@ async def _pool_cluster_identity(pool: asyncpg.Pool) -> int:
 
 
 def _bind_caller_owner(physical: object, xact_start: object) -> None:
-    """Refuse a transaction that belongs to another unit of work.
+    """Bind an open caller transaction to a single consuming :class:`asyncio.Task`.
 
-    Two orderings reach the same silent loss and both must be refused: unit A
-    finishes ``emit_batch`` and awaits, unit B opens ``async with
-    caller.transaction()`` on the same physical connection — which asyncpg
-    turns into a ``SAVEPOINT`` of A's still-open transaction — and B's page
-    then commits nothing while its block exits cleanly; or A opens the
-    transaction and does its own work before any TaskQ call, and B nests
-    first. A's rollback discards either one.
-
-    Ownership therefore belongs to the TRANSACTION (``id`` of
-    ``Connection._top_xact`` plus the serial that proves it is the current
-    one), never to a moment in TaskQ's call sequence, and it is proven twice:
-
-    * *entry* — the unique transaction identity in :data:`_TX_ANCESTRY`. The
-      ownership hook (:func:`install_caller_ownership_hook`) stamps it in the
-      opening context, and ``asyncio`` copies a context into every task it
-      creates, so a task spawned inside the transaction inherits that exact
-      identity while an unrelated sibling does not. That is what refuses B in
-      the second ordering, where no TaskQ call has ever run on the connection.
-    * *exclusivity* — one task consumes a transaction. A second task (a
-      sibling spawned after the opener, say) is refused even though it
-      inherited the ancestry value.
-
-    When the hook has not seen the transaction (opened before this module
-    loaded, or an asyncpg whose entry point could not be wrapped) the door
-    binds on its first call instead: the ancestry value is adopted from the
-    current context, so the refusal still covers every later task.
+    asyncpg keeps one top-level transaction per connection: if task B enters
+    ``async with caller.transaction()`` while task A's transaction is open,
+    asyncpg turns it into a ``SAVEPOINT`` of A's transaction so B's "commit"
+    is only a ``RELEASE SAVEPOINT`` that A's rollback later discards. Binding
+    each open transaction — identified by ``(id(Connection._top_xact),
+    transaction_timestamp())`` — to the first task that emits or reads a
+    cursor through it refuses any second task deterministically without
+    monkey-patching asyncpg.
     """
     top_xact: object = getattr(physical, "_top_xact", None)  # pyright: ignore[reportPrivateUsage]  # Why: asyncpg keeps no public accessor for the outer transaction object.
+    top_xact_id = id(top_xact)
     current_task = asyncio.current_task()
     state = _CALLER_CONN_STATE.setdefault(physical, _CallerConnState())  # pyright: ignore[reportUnknownArgumentType]  # Why: the guard above narrowed the runtime value; asyncpg's Connection generics leave the static type partially unknown.
-    live = (
-        state.bound is not None
-        and state.bound[0] == state.xact_serial
-        and state.bound[1] == id(top_xact)
-        # Only a fallback binding carries a timestamp; a hook binding does not
-        # need one because every transaction start bumps the serial.
-        and (state.bound_xact_start is None or state.bound_xact_start == xact_start)
-    )
+    live = state.bound_xact_id == top_xact_id and state.bound_xact_start == xact_start
     if not live:
-        # Nothing has recorded this transaction (or the record is a previous
-        # one): adopt it for the calling context, exactly as the door did
-        # before the hook existed.
-        state.xact_serial += 1
-        state.bound = (state.xact_serial, id(top_xact))
+        state.bound_xact_id = top_xact_id
         state.bound_xact_start = xact_start
-        state.opener_seq = next(_TX_IDENTITY_SEQUENCE)
-        state.consumer_task = None
-        _stamp_transaction_context(physical, state.opener_seq)
-    if _transaction_context().get(physical) != state.opener_seq:
-        raise _refuse_caller_transaction(
-            "conn= is carrying a transaction opened by another unit of work: this "
-            "task is not inside it, so its writes would land in a SAVEPOINT of that "
-            "transaction and its 'commit' would be discarded by the other unit's "
-            "rollback. Give each unit of work its own connection. Nothing was "
-            "attempted."
-        )
+        state.consumer_task = weakref.ref(current_task) if current_task is not None else None
+        return
     # A recorded consumer is a refusal unless it IS this task. The reference is
     # weak (a strong one would retain the connection through the consuming
     # task's frame), so a DEAD reference must read as "some other task
     # consumed this and has since finished" — never as "unowned". Reading it
-    # the other way round reopens the hole silently: the second page of a
-    # transaction whose first page ran in a short-lived child task would be
-    # admitted, which is exactly the loss this door refuses.
+    # the other way round reopens the hole silently: a second task entering a
+    # transaction whose first consumer finished would be admitted.
     if state.consumer_task is not None and state.consumer_task() is not current_task:
         raise _refuse_caller_transaction(
             "conn= is already carrying another task's open transaction: asyncpg "
@@ -2339,14 +2172,3 @@ async def fence_not_draining_parked_sources(
             fenced=fenced,
         )
     return fenced
-
-
-#: Install the transaction-ownership seam when this module loads. It has to be
-#: here rather than at the first caller-door call: the ordering the hook closes
-#: is a caller transaction opened BEFORE that first call, so a lazy install
-#: would arrive one transaction too late for exactly the case it exists for.
-#: ``taskq.workflows`` already requires asyncpg (``_capability`` imports it), so
-#: this cannot be the first asyncpg import in a process; the install returns
-#: ``False`` rather than raising if a future asyncpg moves the entry point, and
-#: the door's fallback binding then applies, which is what shipped before it.
-install_caller_ownership_hook()

@@ -339,14 +339,14 @@ that helper is refused with `EmitTransactionError`. Run such a workflow under
 a fleet worker, or drive it with an explicit
 `FlowRunner(..., lock_lease=...)`.
 
-**How the ownership is observed.** asyncpg does not record which task opened a
-transaction, so importing `taskq.workflows` installs one narrow seam: it wraps
-`asyncpg.transaction.Transaction.start` and stamps the opening context (and,
-for a task it did not see, the first `conn=` call does the same). The seam is
-idempotent, forwards `*args/**kwargs`, costs nothing for a nested savepoint,
-and degrades to the first-call binding if a future asyncpg moves that entry
-point. It never changes what a transaction does — only who is allowed to emit
-through it.
+**Connection ownership.** `asyncpg` connections are single-task and keep one
+top-level transaction per connection; never share an `asyncpg.Connection` across
+concurrent tasks. TaskQ enforces this at the `conn=` door without
+monkey-patching `asyncpg`: it guards against overlapping in-flight `conn=`
+calls on the same physical connection and binds each open caller transaction
+(keyed on the top-level transaction identity and `transaction_timestamp()`) to
+the first `asyncio.Task` that uses it, refusing any second task with
+`EmitTransactionError`.
 
 ## The all-emitted chain barrier (`chain_barrier`, `ChainBarrierSummary`)
 

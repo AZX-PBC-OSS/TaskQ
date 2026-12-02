@@ -4,23 +4,23 @@
 Each test pins a distinct contract that must hold on the caller-owned emit path:
 
 1. Two concurrent units sharing one caller connection are refused with
-   ``EmitTransactionError`` (no silent savepoint commit discarded by an outer rollback),
-   including when the outer unit has made no TaskQ call yet — the transaction
-   ownership seam records the opener at ``Transaction.start``, so "the inner unit
-   emits first" is refused rather than silently released into the outer rollback.
+   ``EmitTransactionError`` (no silent savepoint commit discarded by an outer
+   rollback), and a transaction opened outside asyncpg (raw ``BEGIN``) is
+   refused deterministically up front rather than surfacing as an infra
+   ``InterfaceError``.
 2. ``_pool_cluster_identity`` caches its cluster proof against a live connected
    pool holder so a warmed pool dials once across multiple caller pages instead of
    re-dialing every page.
-3. A caller page refused by the preliminary ``max_in_flight`` capacity check does
-   not acquire and hold the run-wide admission lock across the caller's open
-   transaction.
+3. An accepted caller page holds the run-wide admission lock until commit, while
+   a caller page refused by the preliminary ``max_in_flight`` capacity check
+   never takes or holds that lock.
 4. The caller path resolves every cast target type name from ``pg_catalog`` so a
    caller-controlled ``search_path`` cannot shadow it — proven end to end under
    an incompatible composite-type decoy in
    ``tests/test_wf_caller_path_type_name_qualification.py``.
-5. The ownership seam that makes (1) order-independent is pinned on its own terms:
-   installed once (never stacked), transparent to plain asyncpg transactions, and
-   recording nothing for a savepoint or an unreadable target.
+5. Importing ``taskq.workflows._emit`` never monkey-patches
+   ``asyncpg.transaction.Transaction.start``, and the per-connection ownership
+   state holds no strong reference back to one-shot caller connections.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ import pytest
 from taskq.backend._protocol import JobId
 from taskq.workflows import EmitBackpressure, EmitTransactionError
 from taskq.workflows._emit import emit_batch, verify_caller_transaction
+from taskq.workflows.api._runner_ladder import is_infra_fault
 from tests._wf_fixtures import seed_flow
 from tests.test_wf_emit_tx_pins import claim_source, make_source, page_children
 
@@ -162,166 +163,132 @@ async def test_concurrent_units_sharing_one_caller_connection_are_refused(
 
 
 @pytest.mark.integration
-async def test_a_connection_shared_before_the_first_emit_is_refused(
+async def test_a_manually_started_caller_transaction_is_a_deterministic_refusal(
     wf_conn: asyncpg.Connection,
     wf_pool: asyncpg.Pool,
     wf_schema: str,
     wf_sql: Any,
 ) -> None:
-    """The outer unit's application write must not make its ownership invisible.
-
-    The outer task opens the asyncpg transaction and writes application state,
-    but has not called TaskQ yet when a second task nests a savepoint and emits.
-    The second unit must still be refused: otherwise its successful return is
-    only a savepoint release, and the outer rollback silently discards it.
-    """
+    """A transaction opened with raw SQL ``BEGIN`` must be refused up front as
+    ``EmitTransactionError`` rather than escaping at savepoint creation as an
+    infra-classified ``asyncpg.InterfaceError``."""
     flow_id, source_id, worker, attempt, epoch = await _claimed_source(wf_conn, wf_schema, wf_sql)
-    outer_started = asyncio.Event()
-    inner_done = asyncio.Event()
-
-    class _OuterRollbackError(Exception):
-        pass
-
-    caller = await wf_pool.acquire()
+    await wf_conn.execute("BEGIN")
     try:
-
-        async def outer_unit() -> str:
-            try:
-                async with caller.transaction():
-                    await caller.execute(
-                        f'INSERT INTO "{wf_schema}".queues (name) VALUES ($1)',
-                        "stage-outer-before-emit",
-                    )
-                    outer_started.set()
-                    await asyncio.wait_for(inner_done.wait(), timeout=10.0)
-                    raise _OuterRollbackError
-            except _OuterRollbackError:
-                return "rolled_back"
-
-        async def inner_unit() -> str:
-            await outer_started.wait()
-            try:
-                async with caller.transaction():
-                    await caller.execute(
-                        f'INSERT INTO "{wf_schema}".queues (name) VALUES ($1)',
-                        "stage-inner-before-emit",
-                    )
-                    await emit_batch(
-                        wf_pool,
-                        wf_sql,
-                        flow_id=flow_id,
-                        source_id=source_id,
-                        worker_id=worker,
-                        attempt=attempt,
-                        claim_epoch=epoch,
-                        children=page_children([0], flow_id),
-                        cursor={"page": 0},
-                        conn=caller,
-                        claim_lease=_LEASE,
-                    )
-                return "committed"
-            finally:
-                inner_done.set()
-
-        outcome_a, outcome_b = await asyncio.gather(
-            outer_unit(), inner_unit(), return_exceptions=True
-        )
+        with pytest.raises(BaseException) as caught:
+            await emit_batch(
+                wf_pool,
+                wf_sql,
+                flow_id=flow_id,
+                source_id=source_id,
+                worker_id=worker,
+                attempt=attempt,
+                claim_epoch=epoch,
+                children=page_children([0], flow_id),
+                cursor={"page": 0},
+                conn=wf_conn,
+                claim_lease=_LEASE,
+            )
     finally:
-        await wf_pool.release(caller)
+        await wf_conn.execute("ROLLBACK")
 
-    assert outcome_a == "rolled_back", outcome_a
-    assert isinstance(outcome_b, EmitTransactionError), (
-        "the inner unit reported success on the outer unit's connection before "
-        "the outer unit had made a TaskQ call; its savepoint release was then "
-        f"discarded by the outer rollback: {outcome_b!r}; "
-        f"children={await _children_count(wf_conn, wf_schema, source_id)}, "
-        f"stages={await _stage_names(wf_conn, wf_schema)!r}"
+    raised = caught.value
+    assert isinstance(raised, EmitTransactionError), (
+        "a transaction started outside asyncpg reached the savepoint and "
+        f"escaped as {type(raised).__name__}: {raised} "
+        f"(routes to reclaim as an infra fault: {is_infra_fault(raised)})"
     )
 
 
 @pytest.mark.integration
-async def test_unrelated_transaction_history_does_not_make_a_sibling_the_owner(
+async def test_a_caller_owned_page_holds_the_runs_admission_lock_until_commit(
     wf_conn: asyncpg.Connection,
     wf_pool: asyncpg.Pool,
     wf_schema: str,
     wf_sql: Any,
 ) -> None:
-    """A sibling's unrelated transaction count must not prove ancestry.
-
-    The sibling is created before the caller transaction, then advances its
-    own copied context through two transactions on another connection. Its
-    counter is consequently higher than the caller's when it nests a
-    savepoint. That unrelated history must not authorise an emit the outer
-    unit's rollback will discard.
-    """
+    """The engine-owned page releases the flow lock at the page; a caller-owned
+    page keeps it until the caller's ``COMMIT``, so a second emitter in the same
+    run blocks for the whole caller transaction."""
     flow_id, source_id, worker, attempt, epoch = await _claimed_source(wf_conn, wf_schema, wf_sql)
-    sibling_warmed = asyncio.Event()
-    outer_started = asyncio.Event()
-    inner_done = asyncio.Event()
 
-    class _OuterRollbackError(Exception):
-        pass
+    await emit_batch(
+        wf_pool,
+        wf_sql,
+        flow_id=flow_id,
+        source_id=source_id,
+        worker_id=worker,
+        attempt=attempt,
+        claim_epoch=epoch,
+        children=page_children([0], flow_id),
+        cursor={"page": 0},
+        max_in_flight=8,
+    )
+    assert await wf_conn.fetchval(_ADMISSION_LOCK_FREE_SQL, str(flow_id)) is True, (
+        "the engine-owned page left the run's admission lock held after the page"
+    )
 
-    caller = await wf_pool.acquire()
-    unrelated = await wf_pool.acquire()
+    caller = await asyncpg.connect(wf_pool._connect_args[0])  # pyright: ignore[reportPrivateUsage]  # Why: needs a second physical connection on the same target.
+    other = await asyncpg.connect(wf_pool._connect_args[0])  # pyright: ignore[reportPrivateUsage]
+    tx = caller.transaction()
+    await tx.start()
+    second_emit: asyncio.Task[Any] | None = None
     try:
-
-        async def outer_unit() -> str:
-            await sibling_warmed.wait()
-            try:
-                async with caller.transaction():
-                    await caller.execute(
-                        f'INSERT INTO "{wf_schema}".queues (name) VALUES ($1)',
-                        "stage-counter-outer",
-                    )
-                    outer_started.set()
-                    await asyncio.wait_for(inner_done.wait(), timeout=10.0)
-                    raise _OuterRollbackError
-            except _OuterRollbackError:
-                return "rolled_back"
-
-        async def sibling_unit() -> str:
-            for value in range(2):
-                async with unrelated.transaction():
-                    await unrelated.execute("SELECT $1::int", value)
-            sibling_warmed.set()
-            await outer_started.wait()
-            try:
-                async with caller.transaction():
-                    await caller.execute(
-                        f'INSERT INTO "{wf_schema}".queues (name) VALUES ($1)',
-                        "stage-counter-sibling",
-                    )
-                    await emit_batch(
-                        wf_pool,
-                        wf_sql,
-                        flow_id=flow_id,
-                        source_id=source_id,
-                        worker_id=worker,
-                        attempt=attempt,
-                        claim_epoch=epoch,
-                        children=page_children([0], flow_id),
-                        cursor={"page": 0},
-                        conn=caller,
-                        claim_lease=_LEASE,
-                    )
-                return "committed"
-            finally:
-                inner_done.set()
-
-        outcome_a, outcome_b = await asyncio.gather(
-            outer_unit(), sibling_unit(), return_exceptions=True
+        await emit_batch(
+            wf_pool,
+            wf_sql,
+            flow_id=flow_id,
+            source_id=source_id,
+            worker_id=worker,
+            attempt=attempt,
+            claim_epoch=epoch,
+            children=page_children([1], flow_id),
+            cursor={"page": 1},
+            max_in_flight=8,
+            conn=caller,
+            claim_lease=_LEASE,
         )
-    finally:
-        await wf_pool.release(unrelated)
-        await wf_pool.release(caller)
+        free_while_open = await other.fetchval(_ADMISSION_LOCK_FREE_SQL, str(flow_id))
 
-    assert outcome_a == "rolled_back", outcome_a
-    assert isinstance(outcome_b, EmitTransactionError), (
-        "a sibling with a higher counter from unrelated transactions was "
-        f"admitted and its savepoint release was discarded: {outcome_b!r}; "
-        f"children={await _children_count(wf_conn, wf_schema, source_id)}, "
-        f"stages={await _stage_names(wf_conn, wf_schema)!r}"
+        second_tx = other.transaction()
+        await second_tx.start()
+        second_emit = asyncio.create_task(
+            emit_batch(
+                wf_pool,
+                wf_sql,
+                flow_id=flow_id,
+                source_id=source_id,
+                worker_id=worker,
+                attempt=attempt,
+                claim_epoch=epoch,
+                children=page_children([2], flow_id),
+                cursor={"page": 2},
+                max_in_flight=8,
+                conn=other,
+                claim_lease=_LEASE,
+            )
+        )
+        done, _pending = await asyncio.wait({second_emit}, timeout=1.0)
+        assert not done, (
+            "a second unit of work in the same run completed while the caller's "
+            "transaction was open — the admission lock is not held to COMMIT"
+        )
+        await tx.commit()
+        await asyncio.wait_for(second_emit, timeout=20.0)
+        await second_tx.commit()
+    finally:
+        if second_emit is not None and not second_emit.done():
+            second_emit.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await second_emit
+        if caller.is_in_transaction():
+            await tx.rollback()
+        await caller.close()
+        await other.close()
+
+    assert free_while_open is False, (
+        "the caller-owned page released the run's admission lock when its "
+        "savepoint ended; the flow-wide lock is held only to the caller's COMMIT"
     )
 
 
@@ -512,138 +479,29 @@ async def test_the_caller_ownership_state_does_not_retain_the_connection(
     )
 
 
-@pytest.mark.integration
-async def test_the_transaction_ownership_hook_is_idempotent_and_transparent(
-    wf_pool: asyncpg.Pool,
-) -> None:
-    """The ownership seam wraps asyncpg once and changes nothing else.
-
-    ``_emit`` installs the hook on import so an outer unit that opens its
-    transaction before any TaskQ call is still recorded. That is a write to a
-    third-party class, so it carries two obligations beyond the refusal it
-    buys: installing again must not stack a second wrapper (every transaction
-    would then pay for — and pin — two), and a transaction that never touches
-    the caller door must behave exactly as asyncpg's own (commit persists,
-    nested savepoint release/rollback still scoped by its outer block).
-    """
+def test_importing_emit_does_not_monkey_patch_asyncpg_transaction_start() -> None:
+    """Importing ``taskq.workflows._emit`` must never mutate asyncpg globally."""
     import asyncpg.transaction as _apg_transaction
 
-    from taskq.workflows import _emit
-
-    before = _apg_transaction.Transaction.start
-    assert _emit.install_caller_ownership_hook() is True
-    assert _emit.install_caller_ownership_hook() is True
-    assert _apg_transaction.Transaction.start is before, (
-        "a second install stacked another wrapper on Transaction.start"
-    )
-    assert getattr(before, "_taskq_caller_ownership_hook", False) is True
-
-    caller = await asyncpg.connect(wf_pool._connect_args[0])  # pyright: ignore[reportPrivateUsage]  # Why: a one-shot connection, as the documented caller flow uses.
-    try:
-        # A plain transaction with no TaskQ involvement: commit persists.
-        async with caller.transaction():
-            await caller.execute("CREATE TEMP TABLE hook_commit (v int) ON COMMIT PRESERVE ROWS")
-            await caller.execute("INSERT INTO hook_commit VALUES (1)")
-
-        # A nested savepoint still rolls back only its own block.
-        async with caller.transaction():
-            await caller.execute("INSERT INTO hook_commit VALUES (2)")
-            with pytest.raises(RuntimeError):
-                async with caller.transaction():
-                    await caller.execute("INSERT INTO hook_commit VALUES (3)")
-                    raise RuntimeError("inner block fails")
-        rows = [int(row[0]) for row in await caller.fetch("SELECT v FROM hook_commit ORDER BY v")]
-        assert rows == [1, 2], rows
-    finally:
-        await caller.close()
-
-
-def test_the_ownership_hook_records_only_top_level_transactions() -> None:
-    """A savepoint records nothing, and an unreadable target never escapes.
-
-    A nested ``transaction()`` is a savepoint of a transaction the hook already
-    recorded; recording it would rebind the connection to whichever task
-    happened to open a savepoint, and the outer unit's rollback would then be
-    attributed to the wrong owner. The recorder is also the one place
-    positioned to raise INSIDE asyncpg's already-started transaction, so an
-    object it cannot read must be ignored rather than propagated into the
-    caller's ``async with``.
-    """
-    from taskq.workflows import _emit
-
-    # A real ``asyncpg.Connection`` (so the recorder's own type gate passes)
-    # built without a protocol, which is all the recorder touches.
-    fake_conn = object.__new__(asyncpg.Connection)
-    fake_conn._aborted = True  # pyright: ignore[reportPrivateUsage]  # Why: keeps asyncpg's ``__del__`` quiet for a protocol-less instance.
-    ancestry_before = _emit._transaction_context()  # pyright: ignore[reportPrivateUsage]  # Why: the context snapshot this pin drives and must restore.
-
-    class _TopLevel:
-        _nested = False
-
-    class _Nested:
-        _nested = True
-
-    class _Unreadable:
-        @property
-        def _nested(self) -> bool:
-            raise AttributeError("no nesting flag here")
-
-    top_level = _TopLevel()
-    top_level._connection = fake_conn  # pyright: ignore[reportAttributeAccessIssue]  # Why: the recorder's private read, spelled explicitly in the double.
-    nested = _Nested()
-    nested._connection = fake_conn  # pyright: ignore[reportAttributeAccessIssue]  # Why: same.
-    try:
-        _emit._record_top_level_transaction(top_level)  # pyright: ignore[reportPrivateUsage]  # Why: the recorder is the unit under pin.
-        state = _emit._CALLER_CONN_STATE[fake_conn]  # pyright: ignore[reportPrivateUsage]  # Why: the ledger the recorder writes.
-        assert state.xact_serial == 1
-        assert state.bound == (1, id(top_level))
-        assert state.consumer_task is None, "opening a transaction consumed it"
-        assert state.opener_seq == _emit._transaction_context().get(fake_conn), (
-            "the opening context must carry the exact identity the door compares against"
-        )
-        assert state.opener_seq != ancestry_before.get(fake_conn), (
-            "a new transaction reused its parent's identity"
-        )
-
-        _emit._record_top_level_transaction(nested)  # pyright: ignore[reportPrivateUsage]  # Why: the savepoint case under pin.
-        _emit._record_top_level_transaction(_Unreadable())  # pyright: ignore[reportPrivateUsage]  # Why: the malformed-target case under pin.
-        assert (
-            _emit._CALLER_CONN_STATE[  # pyright: ignore[reportPrivateUsage]  # Why: unchanged proves neither call recorded.
-                fake_conn
-            ].xact_serial
-            == 1
-        ), "a savepoint or an unreadable target stole the transaction's binding"
-        assert _emit._transaction_context().get(fake_conn) == state.opener_seq
-    finally:
-        _emit._TX_ANCESTRY.set(ancestry_before)  # pyright: ignore[reportPrivateUsage]  # Why: restore the context snapshot this pin advanced.
+    assert _apg_transaction.Transaction.start.__module__ == "asyncpg.transaction"
 
 
 @pytest.mark.integration
-async def test_the_door_discriminates_a_child_of_the_unit_from_a_sibling(
+async def test_the_door_binds_an_open_transaction_to_a_single_consuming_task(
     wf_conn: asyncpg.Connection,
     wf_pool: asyncpg.Pool,
     wf_schema: str,
     wf_sql: Any,
 ) -> None:
-    """Inside ONE caller transaction, three roles meet three rules.
+    """Inside ONE caller transaction, once a task consumes the transaction,
+    every subsequent task is refused — even after the first consumer finishes.
 
-    asyncpg gives every task inside a transaction the same ``_top_xact``, so
-    only the ownership seam can tell them apart, and each rule is asserted in
-    the SAME transaction: proving them in separate tests would let a cheap
-    over-refusal ("any task but the opener") pass the sibling pin while a
-    cheap under-refusal ("only overlapping calls") passes the child pin.
-
-    * a task the unit SPAWNS, first use: part of the unit, admitted (the
-      documented "open the transaction, hand the connection to a worker"
-      shape);
-    * a second such task: refused — the transaction has its one consumer, and
-      a sequential handoff is two units whose savepoints the unit's rollback
-      would discard. The consumer reference is weak, so this also pins that a
-      FINISHED consumer still refuses (a collected task must never read as
-      "unowned");
-    * a task created BEFORE the transaction opened: refused outright — it never
-      inherited the unit's context, so its emit is the savepoint-into-another-
-      unit loss this door exists to prevent.
+    * first task using the open transaction: binds it and commits its page;
+    * a second spawned task after the first finishes: refused — the weak
+      consumer reference is dead and must read as "already consumed by another
+      task", never as "unowned";
+    * a concurrent sibling task nesting a savepoint on the same connection:
+      refused with ``EmitTransactionError``.
     """
     flow_id, source_id, worker, attempt, epoch = await _claimed_source(wf_conn, wf_schema, wf_sql)
 
