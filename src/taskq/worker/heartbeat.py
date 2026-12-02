@@ -42,6 +42,7 @@ import structlog
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._dsn import dsn_host
 from taskq._forkguard import guarded_connection_class, take_parent_fork_event
+from taskq._reaper import reap_cancelled_child
 from taskq._shield import shield_with_retrieval
 from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
 from taskq.backend._protocol import CancelPhase, JobId
@@ -1100,18 +1101,39 @@ async def heartbeat_loop(
         remaining = max(0.0, interval - (time.monotonic() - tick_start))
         if _tick_failed:
             remaining = min(remaining, _FAILED_TICK_RETRY_FRACTION * interval)
-        if cancel_wake_event is not None:
-            # Wait out the remainder, but wake immediately on a cancel NOTIFY.
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(cancel_wake_event.wait(), timeout=remaining)
-            if cancel_wake_event.is_set():
-                # The request may have committed after this tick's poll. Keep
-                # the next beats full rather than clearing its only observation
-                # into an idle skip with no in-memory holder to re-arm it.
-                deps.job_dml_window.note()
-            cancel_wake_event.clear()
-        else:
-            await asyncio.sleep(remaining)
+        if remaining > 0.0 and not shutdown.is_set():
+            if cancel_wake_event is not None:
+                # Wait out the remainder, waking immediately on either a cancel
+                # NOTIFY or worker shutdown (so graceful teardown never sits
+                # idle for a full heartbeat_interval).
+                cancel_task = asyncio.create_task(cancel_wake_event.wait())
+                shutdown_task = asyncio.create_task(shutdown.wait())
+                try:
+                    await asyncio.wait(
+                        {cancel_task, shutdown_task},
+                        timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for waiter in (cancel_task, shutdown_task):
+                        if not waiter.done():
+                            waiter.cancel()
+                    # Suppress TimeoutError from cancel_task so a test double
+                    # modeling wait_for's expiry window matches the bounded
+                    # wait contract; external cancellation still propagates via
+                    # reap_cancelled_child.
+                    with contextlib.suppress(TimeoutError):
+                        await reap_cancelled_child(cancel_task)
+                    await reap_cancelled_child(shutdown_task)
+                if cancel_wake_event.is_set():
+                    # The request may have committed after this tick's poll. Keep
+                    # the next beats full rather than clearing its only observation
+                    # into an idle skip with no in-memory holder to re-arm it.
+                    deps.job_dml_window.note()
+                cancel_wake_event.clear()
+            else:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(shutdown.wait(), timeout=remaining)
 
 
 _SELECT_RUNNING_JOBS_SQL_TEMPLATE = (

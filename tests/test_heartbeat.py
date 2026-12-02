@@ -261,6 +261,7 @@ async def _run_tick(
 
     def _record_and_signal(value: float, *args: object, **kwargs: object) -> None:
         prev_record(value, *args, **kwargs)
+        shutdown.set()
         tick_done.set()
 
     hb_mod._tick_duration.record = _record_and_signal  # type: ignore[method-assign,reportPrivateUsage]
@@ -268,7 +269,6 @@ async def _run_tick(
         heartbeat_loop(deps, new_uuid(), shutdown, cancel_controller=cancel_controller)
     )
     await wait_for(tick_done, timeout=5.0)
-    shutdown.set()
     await task
     return deps, shutdown
 
@@ -1242,6 +1242,62 @@ async def test_shutdown_exits_loop_without_acquiring() -> None:
     shutdown.set()
     await heartbeat_loop(deps, new_uuid(), shutdown)
     assert pool.acquire_count == 0
+
+
+@pytest.mark.parametrize("with_cancel_wake", [False, True])
+async def test_shutdown_interrupts_inter_beat_sleep(with_cancel_wake: bool) -> None:
+    """Shutdown must wake heartbeat_loop immediately out of its inter-beat wait.
+
+    Regression: both the cancel_wake_event wait and the plain asyncio.sleep
+    branch ignored *shutdown*, stalling graceful teardown for up to a full
+    heartbeat_interval (10 s default).
+    """
+    from taskq.testing.assertions import wait_for_condition
+
+    await _patch_tick_duration(lambda v: None)
+    pool = FakePool()
+    deps = _make_deps(heartbeat_pool=pool, heartbeat_interval=10.0, lock_lease=60.0)
+    shutdown = asyncio.Event()
+    cancel_wake = asyncio.Event() if with_cancel_wake else None
+    task = asyncio.create_task(
+        heartbeat_loop(deps, new_uuid(), shutdown, cancel_wake_event=cancel_wake)
+    )
+    try:
+        await wait_for_condition(
+            lambda: pool.acquire_count >= 1,
+            description="heartbeat loop must complete its first tick",
+        )
+        await asyncio.sleep(0)
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=0.5)
+    finally:
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
+async def test_external_cancel_propagates_during_cancel_wake_wait() -> None:
+    """Cancelling heartbeat_loop during its cancel-wake wait must propagate
+    CancelledError rather than swallowing it while reaping waiter tasks."""
+    from taskq.testing.assertions import wait_for_condition
+
+    await _patch_tick_duration(lambda v: None)
+    pool = FakePool()
+    deps = _make_deps(heartbeat_pool=pool, heartbeat_interval=10.0, lock_lease=60.0)
+    shutdown = asyncio.Event()
+    cancel_wake = asyncio.Event()
+    task = asyncio.create_task(
+        heartbeat_loop(deps, new_uuid(), shutdown, cancel_wake_event=cancel_wake)
+    )
+    await wait_for_condition(
+        lambda: pool.acquire_count >= 1,
+        description="heartbeat loop must complete its first tick",
+    )
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=0.5)
 
 
 # ── C-02 regression: schema_name flows through to all heartbeat SQL ──────
@@ -2321,6 +2377,7 @@ async def _run_budget_tick(
         max_heartbeat_failures=3,
         heartbeat_command_timeout=heartbeat_command_timeout,
     )
+    shutdown = asyncio.Event()
     tick_done = asyncio.Event()
     recorded: list[float] = []
     prev_record = hb_mod._tick_duration.record  # type: ignore[reportPrivateUsage]
@@ -2328,15 +2385,14 @@ async def _run_budget_tick(
     def _record_and_signal(value: float, *args: object, **kwargs: object) -> None:
         prev_record(value, *args, **kwargs)
         recorded.append(value)
+        shutdown.set()
         tick_done.set()
 
     hb_mod._tick_duration.record = _record_and_signal  # type: ignore[method-assign,reportPrivateUsage]
-    shutdown = asyncio.Event()
     task = asyncio.create_task(
         heartbeat_loop(deps, new_uuid(), shutdown, cancel_controller=cancel_controller)
     )
     await wait_for(tick_done, timeout=10.0)
-    shutdown.set()
     await task
     return deps, recorded[0]
 

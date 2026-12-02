@@ -760,7 +760,15 @@ async def test_disowned_row_lease_lapses_and_the_sweep_reclaims_it(
     assert deps.disowned_jobs == set()
 
     # The common tick binds an empty disowned array against live Postgres
-    # and still renews everything this worker holds.
+    # and still renews everything this worker holds. Move the sibling's
+    # lease inside the gated renewal threshold first so the next tick must
+    # renew it even when _one_tick exits immediately after the previous beat.
+    async with deps.worker_pool.acquire() as conn:
+        await conn.execute(
+            f"UPDATE \"{schema}\".jobs SET lock_expires_at = now() + interval '1 second' "  # noqa: S608  # Why: schema is the fixture's validated identifier; the value is $-bound.
+            "WHERE id = $1",
+            sibling_id,
+        )
     sibling_lease = await _lease(sibling_id)
     await _one_tick(deps, worker_id)
     assert await _lease(sibling_id) > sibling_lease

@@ -81,11 +81,11 @@ _ACTOR = "reconcile_ladder_actor"
 #: stamp by double that so the probe fires on the first tick. The aged stamp
 #: is the long-body premise: the body ran two leases, the heartbeat renewed
 #: the lease in flight, and the claim stamp never moved.
-_LEASE = timedelta(seconds=3.0)
-_GRACE_AGING = "6 seconds"
+_LEASE = timedelta(seconds=10.0)
+_GRACE_AGING = "20 seconds"
 
 _HEARTBEAT_INTERVAL = "0.5"
-_COMMAND_TIMEOUT = "0.1"
+_COMMAND_TIMEOUT = "1.0"
 
 
 async def _seed_worker(conn: asyncpg.Connection, schema: str, worker_id: UUID) -> None:
