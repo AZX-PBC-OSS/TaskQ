@@ -827,9 +827,10 @@ backend that implements only the legacy maintenance surface keeps the
 arms off):
 
 * `wf_join_rederive` — the lock-first re-derive (`FOR UPDATE SKIP LOCKED`
-  the join-wait children, count un-terminal parents from the edge ledger,
-  reconcile the cache, stamp orphans, fire the firable) + the set-based
-  fire;
+  the join-wait children, count the unresolved parent-edges from the edge
+  ledger — an edge resolves only on a succeeded parent, or on a failure
+  terminal its declared policy absorbs — reconcile the cache, stamp
+  orphans, fire the firable) + the set-based fire;
 * `wf_signal_sweep` — the held rows' clock: the expiry arm (an overdue
   `timeout_s` hold → the defined `abandoned` state, one batch of 100 per
   tick) and the timer arm (`__timer__` holds due now → resolved

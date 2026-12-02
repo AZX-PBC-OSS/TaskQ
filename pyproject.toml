@@ -442,6 +442,12 @@ ignore = [
 # against _IDENT_RE at the bundle's construction; every caller-controlled
 # value uses $N parameter binding.
 "src/taskq/workflows/_sql_finalize.py" = ["S608"]
+# The sweep-arm statement constants (REDERIVE_SWEEP_SQL / SWEEP_FIRE_SQL)
+# compose the shared join parent-edge predicates from _sql_status.py —
+# module-owned constant text, the same pattern as _sql_finalize.py's
+# renderers. Schema name is validated against _IDENT_RE at WorkflowSql
+# construction; every caller-controlled value uses $N parameter binding.
+"src/taskq/workflows/_sql_sweep.py" = ["S608"]
 "src/taskq/workflows/_capability.py" = ["S608"]
 # The #718 controls: the pre-registration's variables mirror the contract's
 # lane-table symbols (P/S/R/B/J/C) verbatim — the counts and labels may not

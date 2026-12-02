@@ -293,10 +293,70 @@ def absorbed_projection(node_alias: str, *, absorbed: str | None = None) -> str:
     probe = absorbed if absorbed is not None else absorbed_exists(node_alias)
     return (
         "CASE WHEN "
-        f"{node_alias}.status IN ('failed', 'crashed', 'abandoned')\n"
+        f"{node_alias}.status IN {_FAILURE_TERMINAL_STATUSES_SQL}\n"
         f"            THEN {probe}\n"
         "            ELSE FALSE\n"
         "       END"
+    )
+
+
+# ── the join parent-edge contract (sweep + finalize accounting) ──
+# When does one join parent-edge count as RESOLVED? Spelled once so the
+# direct finalize path's zero-guard (_sql_finalize.py's
+# _DECREMENT_ZERO_GUARD_SQL) and both sweep statements' counts CTEs
+# (_sql_sweep.py's REDERIVE_SWEEP_SQL / SWEEP_FIRE_SQL) cannot drift
+# apart — the drift by which the sweep kept firing joins over cancelled
+# and crashed work the guard had already hardened against. ``{parent}``
+# is the parent job row's alias, ``{edge}`` the wf_edge row's alias; the
+# edge-existence legs (``e.child_id IS NOT NULL AND p.id IS NOT NULL``
+# in the sweep, ``p2.id IS NULL`` in the guard) stay at each site.
+#
+# Resolved means: the parent succeeded on any policy, or terminal-failed
+# on an ABSORBING edge (the fan-in landed at its finalize). Everything
+# else is unresolved: a cancelled parent resolves nothing on every
+# policy (engine._run_tx2's cancelled arm skips the decrement), and a
+# failure terminal on a non-absorbing edge must never let the join fire
+# — failing closed for any non-absorbing policy value, not just the
+# literal 'fail_closed'.
+#
+# The failed-required companion is the blocked_required arm's trigger: a
+# failure terminal on a non-absorbing edge blocks the join with
+# 'failed_parent'. It excludes 'cancelled' (a cancelled parent stays
+# blocking_reason='join' — a cancel resolves nothing, it does not
+# fail the parent) and non-terminal statuses (a mid-ladder retry must
+# never trip blocked_required).
+#
+# BOTH return a parenthesized group: AND binds tighter than OR in SQL, so
+# an unparenthesized OR-chain spliced after a site's own ``AND`` legs would
+# silently drop them from every leg but the first. The group makes each
+# predicate self-contained — a caller ANDs or ORs it without re-grouping.
+
+#: The statuses the failure class folds together (the same vocabulary
+#: absorbed_projection and WORKFLOW_ROOT_MAINTAIN_SQL's has_failed gate on).
+_FAILURE_TERMINAL_STATUSES_SQL = "('failed', 'crashed', 'abandoned')"
+
+
+def join_parent_unresolved_predicate(parent_alias: str, edge_alias: str) -> str:
+    """The unresolved join parent-edge predicate (see the section comment)."""
+    return (
+        "(\n"
+        f"                 {parent_alias}.status NOT IN {TERMINAL_STATUS_SQL}\n"
+        f"                 OR {parent_alias}.status = 'cancelled'\n"
+        "                 OR (\n"
+        f"                     {parent_alias}.status <> 'succeeded'\n"
+        f"                     AND {edge_alias}.failure_policy NOT IN {_ABSORBING_POLICIES_SQL}\n"
+        "                 )\n"
+        "             )"
+    )
+
+
+def join_parent_failed_required_predicate(parent_alias: str, edge_alias: str) -> str:
+    """The failed-required join parent-edge predicate (see the section comment)."""
+    return (
+        "(\n"
+        f"                 {parent_alias}.status IN {_FAILURE_TERMINAL_STATUSES_SQL}\n"
+        f"                 AND {edge_alias}.failure_policy NOT IN {_ABSORBING_POLICIES_SQL}\n"
+        "             )"
     )
 
 

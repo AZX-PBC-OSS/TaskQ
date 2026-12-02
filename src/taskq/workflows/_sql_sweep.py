@@ -9,14 +9,22 @@ from __future__ import annotations
 
 from taskq._sql_render import render as shared_render
 from taskq.backend._sql_fragments import RECLAIM_CANCEL_LADDER_SQL, WORKFLOW_NODE_ROW_SQL
-from taskq.workflows._sql_status import released_run_slots_cte
+from taskq.workflows._sql_status import (
+    join_parent_failed_required_predicate,
+    join_parent_unresolved_predicate,
+    released_run_slots_cte,
+)
 
 # The sweep's lock-first re-derive — one batched statement. The fanout
 # shape beats the per-join round-trip variant on measure: 14.9 ms @ 200
 # joins vs the unscoped seq-scan 83.7 ms @ 75k
 # (``.measurements/runs/sweep-cost-scale-curve-*.json``). Lock first (for
-# UPDATE skip locked the join-wait children), then count un-terminal
-# parents from the edge ledger inside the same transaction. In-flight
+# UPDATE skip locked the join-wait children), then count the UNRESOLVED
+# parent-edges from the edge ledger inside the same transaction — an edge
+# resolves only on a succeeded parent, or a failure terminal the edge's
+# policy absorbs (``_sql_status.join_parent_unresolved_predicate``: a
+# cancelled parent resolves nothing on every policy, and a failure terminal
+# on a non-absorbing edge never counts toward the fire). In-flight
 # decrements are skipped this pass (the healthy worker wins); committed
 # decrements are visible to the count. Stale writes impossible by
 # construction: there is no snapshot-derived counter write — the
@@ -33,7 +41,8 @@ from taskq.workflows._sql_status import released_run_slots_cte
 # and an edge-less live row defers while another live row can still
 # write its edge (a static consumer of a fork-spawned join is born that
 # way — the nested fork's edge is the only thing that releases it).
-REDERIVE_SWEEP_SQL = """\
+REDERIVE_SWEEP_SQL = (
+    """\
 WITH locked AS (
     SELECT c.id, c.step_key, c.metadata->>'flow_id' AS flow_id, c.deps_pending,
            c.metadata->'reserved_parents' AS reserved_parents
@@ -57,23 +66,34 @@ counts AS (
            l.flow_id AS flow_id,
            count(*) FILTER (WHERE e.child_id IS NOT NULL) AS edge_count,
            count(*) FILTER (WHERE e.child_id IS NOT NULL AND p.id IS NULL) AS missing_parents,
+           -- the shared unresolved-parent-edge predicate (_sql_status.py):
+           -- only a succeeded parent on any policy, or a failure terminal
+           -- on an absorbing edge, counts as resolved — a cancelled parent
+           -- resolves nothing on every policy, and a failure terminal on a
+           -- non-absorbing edge stays unresolved (the direct path's
+           -- zero-guard, one spelling for both sweep statements).
            count(*) FILTER (
                WHERE e.child_id IS NOT NULL
                  AND p.id IS NOT NULL
-                 AND p.status NOT IN {terminal}
+                 AND """
+    + join_parent_unresolved_predicate("p", "e")
+    + """
            ) AS unterminal,
-           -- the propagation's compose: a FAILED parent on a FAIL_CLOSED edge never
-           -- fires the join — the heal resolves it the way the direct
-           -- path's cascade would have (the crash window ate the child's
-           -- tx2): the blocked_required arm stamps it, the firable arm
-           -- excludes it. A collect join's failed parent is RESOLVED
-           -- (terminal — the fan-in landed at its finalize); the count
-           -- above is all it reads.
+           -- the failed-required companion: a failure terminal on a
+           -- non-absorbing edge never fires the join — the heal resolves
+           -- it the way the direct path's cascade would have (the crash
+           -- window ate the child's tx2): the blocked_required arm stamps
+           -- it, the firable arm excludes it. A collect/maybe join's
+           -- failed parent is RESOLVED (absorbed — the fan-in landed at
+           -- its finalize); the count above is all it reads. 'cancelled'
+           -- is NOT failed-required: a cancelled parent keeps the 'join'
+           -- sentinel, it never stamps 'failed_parent'.
            count(*) FILTER (
                WHERE e.child_id IS NOT NULL
                  AND p.id IS NOT NULL
-                 AND p.status = 'failed'
-                 AND e.failure_policy = 'fail_closed'
+                 AND """
+    + join_parent_failed_required_predicate("p", "e")
+    + """
            ) AS failed_required
     FROM locked l
     -- LEFT-JOIN, not INNER: a join-wait row with NO edge rows (a public
@@ -310,6 +330,7 @@ SELECT
     (SELECT count(*) FROM reconciled) AS reconciled,
     (SELECT count(*) FROM firable) AS firable
 """
+)
 
 
 # The sweep's fire arm: set-based (never one round trip per join — the
@@ -323,7 +344,8 @@ SELECT
 # inserted (it stays firable next pass — there is no pool to run dry).
 # The flow-status leg rides inside the fire statement (pin 5): a flow
 # that cancelled refuses here, in the sweep's own fire statement.
-SWEEP_FIRE_SQL = """\
+SWEEP_FIRE_SQL = (
+    """\
 WITH locked AS (
     SELECT c.id, c.step_key,
            -- The metadata flow link CAST HERE: the flow-status leg compares
@@ -353,20 +375,29 @@ counts AS (
     SELECT l.id AS child_id,
            count(*) FILTER (WHERE e.child_id IS NOT NULL) AS edge_count,
            count(*) FILTER (WHERE e.child_id IS NOT NULL AND p.id IS NULL) AS missing_parents,
+           -- the shared unresolved-parent-edge predicate (the rederive's
+           -- counts CTE, one spelling): a cancelled parent resolves
+           -- nothing and a failure terminal on a non-absorbing edge stays
+           -- unresolved, so neither can ever make this row firable.
            count(*) FILTER (
                WHERE e.child_id IS NOT NULL
                  AND p.id IS NOT NULL
-                 AND p.status NOT IN {terminal}
+                 AND """
+    + join_parent_unresolved_predicate("p", "e")
+    + """
            ) AS unterminal,
-           -- The propagation: a failed parent on a fail_closed edge never fires (the
-           -- rederive's blocked_required arm owns that row's resolution;
-           -- the fire arm excludes it from the firable set — the same
-           -- guard, stated twice because both statements re-derive).
+           -- The propagation: a failure terminal on a non-absorbing edge
+           -- never fires (the rederive's blocked_required arm owns that
+           -- row's resolution; the fire arm excludes it from the firable
+           -- set — the same guard, stated twice because both statements
+           -- re-derive). 'cancelled' is not failed-required (it keeps the
+           -- 'join' sentinel; the unresolved count above blocks it).
            count(*) FILTER (
                WHERE e.child_id IS NOT NULL
                  AND p.id IS NOT NULL
-                 AND p.status = 'failed'
-                 AND e.failure_policy = 'fail_closed'
+                 AND """
+    + join_parent_failed_required_predicate("p", "e")
+    + """
            ) AS failed_required
     FROM locked l
     -- LEFT-JOIN, not INNER (the rederive arm's hardened shape): an
@@ -440,6 +471,7 @@ FROM wins w
 JOIN {schema}.jobs j ON j.id = w.join_job_id
 JOIN {schema}.jobs root ON root.id = w.flow_id
 """
+)
 
 
 OUTBOX_FETCH_UNDELIVERED_SQL = """\
@@ -741,7 +773,7 @@ SELECT count(*) FROM reaped
     "__released_run_slots__",
     # Why: the fragment is module-constant text holding only the validated
     # schema token; every value is $-bound.
-    released_run_slots_cte("SELECT id FROM reaped") + "\n",  # noqa: S608
+    released_run_slots_cte("SELECT id FROM reaped") + "\n",
 )
 
 # The hold-stamp wedge (measured in the soak): a non-terminal node row
