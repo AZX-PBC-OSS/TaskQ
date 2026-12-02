@@ -144,7 +144,7 @@ _HELD_SLOTS_SQL = (
     "r.metadata->>'workflow' AS workflow, r.status::text AS root_status "
     'FROM "{schema}".reservation_slots rs '
     'LEFT JOIN "{schema}".jobs r '
-    "ON r.id = rs.job_id AND rs.held_by_worker_id IS NULL "
+    "ON r.id = rs.job_id AND rs.held_by_worker_id IS NULL AND rs.lease_expires_at IS NULL "
     "WHERE rs.job_id IS NOT NULL "
     "ORDER BY rs.bucket_name, rs.slot_index "
     f"LIMIT {_HELD_SLOTS_PAGE_SIZE}"
@@ -1183,7 +1183,11 @@ def register(router: APIRouter) -> None:
         # template renders on: one spelling here rather than a Jinja condition
         # repeated per cell.
         held_slots: list[dict[str, object]] = [
-            {**dict(r), "root_coupled": r["held_by_worker_id"] is None} for r in held_slot_rows
+            {
+                **dict(r),
+                "root_coupled": (r["held_by_worker_id"] is None and r["lease_expires_at"] is None),
+            }
+            for r in held_slot_rows
         ]
         html = tmpl.get_template("reservations.html").render(
             reservations=reservations,

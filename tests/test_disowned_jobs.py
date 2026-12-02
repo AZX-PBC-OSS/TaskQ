@@ -795,6 +795,8 @@ async def test_failed_actor_not_found_release_disowns_the_job() -> None:
             progress_seq: int = 0,
             attempt: int | None = None,
             claim_epoch: int | None = None,
+            outcome: str = "snoozed",
+            denial_reason: str = "capacity",
         ) -> str:
             shutdown_event.set()
             raise OSError("connection reset by peer")

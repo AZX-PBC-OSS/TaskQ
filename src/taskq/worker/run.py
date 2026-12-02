@@ -994,15 +994,14 @@ async def _run_reservation_plan(
     arm. An ordinary workflow, and every exempt row, pays one primary-key read
     and nothing else.
     """
-    from taskq.workflows._worker_execution import read_claimed_flow_header
-
-    if _workflow_execution_seam() is None:
+    seam = _workflow_execution_seam()
+    if seam is None:
         # No workflow seam in this process: nothing here can resolve the
         # workflow's declaration, and the caller's own flow dispatch never
         # runs without one.
         return _FlowAdmission()
     try:
-        header = await read_claimed_flow_header(
+        header = await seam.read_claimed_flow_header(
             deps.worker_pool,
             deps.settings.schema_name,
             job.id,
@@ -1418,6 +1417,19 @@ async def _flow_rate_limit_gate(
             header=header,
         )
     res_names = [name for name in res_raw if name not in run_buckets]
+    if admission.denied is not None:
+        # Run-level keyed materialization already denied on the registry entry
+        # cap; step-level metadata shape has passed fail-closed validation, so
+        # return the run-reservation denial directly without redundant step-level
+        # materialization work.
+        return _FlowSlotGate(
+            [],
+            None,
+            admission.denied,
+            None,
+            header=header,
+            run_reservation_denied=True,
+        )
     # a name this registry does not carry directly may be a fork-stamped keyed
     # concrete name ("base:key") — it resolves back through the boot's
     # collected keyed decls and the concrete bucket materializes on first claim

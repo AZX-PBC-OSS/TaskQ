@@ -117,12 +117,15 @@ from taskq.workflows._sql_progress import (
     PROGRESS_STREAM_APPEND_TRIM_SQL,
 )
 from taskq.workflows._sql_run_reservation import (
-    RECLAIM_DEAD_RUN_SLOTS_SWEEP_SQL,
-    RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL,
+    RECLAIM_DEAD_RUN_SLOTS_LOCK_SQL,
+    RECLAIM_LOCKED_DEAD_RUN_SLOTS_SQL,
+    RELEASE_DEAD_RUN_SLOTS_LOCK_SQL,
     RUN_RESERVATION_ACQUIRE_BUCKET_SQL,
     RUN_RESERVATION_ANCESTOR_DEADLOCK_SQL,
     RUN_RESERVATION_BACKLOG_SQL,
+    RUN_RESERVATION_CLAIM_LOCKED_SLOT_SQL,
     RUN_RESERVATION_LIVE_WORK_SQL,
+    RUN_RESERVATION_LOCK_STEAL_CANDIDATE_SQL,
     RUN_RESERVATION_ROOT_LOCK_SQL,
     RUN_RESERVATION_SLOT_COUNT_SQL,
 )
@@ -317,12 +320,15 @@ class WorkflowSql:
     run_reservation_live_work: str
     run_reservation_root_lock: str
     run_reservation_acquire_bucket: str
+    run_reservation_lock_steal_candidate: str
+    run_reservation_claim_locked_slot: str
     run_reservation_slot_count: str
     #: The denied child flow's structural self-deadlock probe: does the waiting
     #: ancestor chain hold every slot of the bucket it was denied?
     run_reservation_ancestor_deadlock: str
-    release_dead_run_slots_for_flow: str
-    reclaim_dead_run_slots: str
+    release_dead_run_slots_lock: str
+    reclaim_dead_run_slots_lock: str
+    reclaim_locked_dead_run_slots: str
     run_reservation_backlog: str
     # The progress surface (the two-channel persistence + the faces).
     progress_state_upsert: str
@@ -481,10 +487,13 @@ class WorkflowSql:
             run_reservation_live_work=render(RUN_RESERVATION_LIVE_WORK_SQL),
             run_reservation_root_lock=render(RUN_RESERVATION_ROOT_LOCK_SQL),
             run_reservation_acquire_bucket=render(RUN_RESERVATION_ACQUIRE_BUCKET_SQL),
+            run_reservation_lock_steal_candidate=render(RUN_RESERVATION_LOCK_STEAL_CANDIDATE_SQL),
+            run_reservation_claim_locked_slot=render(RUN_RESERVATION_CLAIM_LOCKED_SLOT_SQL),
             run_reservation_slot_count=render(RUN_RESERVATION_SLOT_COUNT_SQL),
             run_reservation_ancestor_deadlock=render(RUN_RESERVATION_ANCESTOR_DEADLOCK_SQL),
-            release_dead_run_slots_for_flow=render(RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL),
-            reclaim_dead_run_slots=render(RECLAIM_DEAD_RUN_SLOTS_SWEEP_SQL),
+            release_dead_run_slots_lock=render(RELEASE_DEAD_RUN_SLOTS_LOCK_SQL),
+            reclaim_dead_run_slots_lock=render(RECLAIM_DEAD_RUN_SLOTS_LOCK_SQL),
+            reclaim_locked_dead_run_slots=render(RECLAIM_LOCKED_DEAD_RUN_SLOTS_SQL),
             run_reservation_backlog=render(RUN_RESERVATION_BACKLOG_SQL),
             progress_state_upsert=render(PROGRESS_STATE_UPSERT_SQL),
             progress_stream_append=render(PROGRESS_STREAM_APPEND_TRIM_SQL),

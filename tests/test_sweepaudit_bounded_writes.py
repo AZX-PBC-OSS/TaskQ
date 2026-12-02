@@ -66,9 +66,6 @@ from taskq.worker._leader_shared import (  # pyright: ignore[reportPrivateUsage]
     _EXPIRY_CTE_SQL,
     _run_prune_archive_batch,
 )
-from taskq.workflows._sql_run_reservation import (  # pyright: ignore[reportPrivateUsage]  # Why: again — the production statement, not a copy.
-    RECLAIM_DEAD_RUN_SLOTS_SWEEP_SQL,
-)
 
 _WRITE_RE = re.compile(r"\b(UPDATE|DELETE)\b")
 
@@ -408,13 +405,30 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "``FOR UPDATE`` locks exactly the acquiring run's own __flow__ row — "
         "one row, keyed by the run id, never a backlog scan",
     ),
+    "RUN_RESERVATION_CLAIM_LOCKED_SLOT_SQL": (
+        "WHERE rs.bucket_name = $1",
+        "Statement 2 of the acquire-time dead-hold steal: updates the single "
+        "``(bucket_name, slot_index)`` primary-key row already locked by "
+        "``RUN_RESERVATION_LOCK_STEAL_CANDIDATE_SQL``",
+    ),
     "RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL": (
         "WHERE rs.job_id = ANY($1::uuid[])",
-        "the standalone run-slot release: the caller's bound is the array it "
-        "binds (one eager drain, the terminalized roots of a bounded batch, or "
-        "one sweep pass), and each named run holds at most the buckets its own "
+        "the root-locked run-slot release: the caller's bound is the array it "
+        "binds, and each named run holds at most the buckets its own "
         "declaration named — the row set is bounded by the caller, never by a "
         "backlog scan",
+    ),
+    "RELEASE_DEAD_RUN_SLOTS_LOCK_SQL": (
+        "WHERE rs.job_id = ANY($1::uuid[])",
+        "Statement 1 of standalone per-flow run-slot release: locks only the "
+        "slots held by the caller's bounded flow_id array",
+    ),
+    "RECLAIM_LOCKED_DEAD_RUN_SLOTS_SQL": (
+        "SELECT * FROM unnest($1::text[], $2::int[])",
+        "Statement 2 of bounded run-slot reclaim and standalone release: "
+        "updates only the exact ``(bucket_name, slot_index)`` pairs locked by "
+        "Statement 1 (capped by ``LIMIT $1`` in ``RECLAIM_DEAD_RUN_SLOTS_LOCK_SQL`` "
+        "or the caller's flow_id array in ``RELEASE_DEAD_RUN_SLOTS_LOCK_SQL``)",
     ),
     "WF_FLOW_FAILED_GATED_SQL": (
         "WHERE f.id = $1::uuid",
@@ -882,7 +896,6 @@ _WINDOWED_WRITE_STATEMENTS: dict[str, str] = {
     "_SWEEP_IDLE_KEYED_SLOTS_SQL": _SWEEP_IDLE_KEYED_SLOTS_SQL,
     "_PRUNE_OLD_BATCHES_SQL": _PRUNE_OLD_BATCHES_SQL,
     "_ABORT_BATCH_JOBS_SQL": _ABORT_BATCH_JOBS_SQL,
-    "RECLAIM_DEAD_RUN_SLOTS_SWEEP_SQL": RECLAIM_DEAD_RUN_SLOTS_SWEEP_SQL,
 }
 
 

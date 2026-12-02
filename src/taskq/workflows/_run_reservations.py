@@ -120,6 +120,67 @@ async def blocking_ancestor_roots(
     return tuple(UUID(str(ancestor)) for ancestor in (ancestors or ()))
 
 
+class _CandidateBecameLiveError(Exception):
+    """Sentinel rolled back through a savepoint to release a live slot lock."""
+
+
+async def _steal_dead_run_slot(
+    conn: ConnLike,
+    wsql: WorkflowSql,
+    *,
+    bucket_name: str,
+    flow_id: JobId,
+    max_attempts: int,
+) -> bool:
+    """Lock-then-verify dead-hold steal (or newly freed slot) under a fresh snapshot.
+
+    Under ``READ COMMITTED``, PostgreSQL EPQ refreshes only the locked
+    ``reservation_slots`` tuple; correlated subqueries against ``jobs`` keep
+    reading the statement's original snapshot. Locking the candidate first and
+    claiming it in a second statement inside a savepoint ensures liveness is
+    checked against a post-lock snapshot and immediately drops the row lock if
+    the candidate turned out live.
+    """
+    excluded: list[int] = []
+    for _ in range(max_attempts):
+        try:
+            async with conn.transaction():
+                slot_index = await conn.fetchval(
+                    wsql.run_reservation_lock_steal_candidate,
+                    bucket_name,
+                    excluded,
+                )
+                if slot_index is None:
+                    return False
+                if await conn.fetchrow(
+                    wsql.run_reservation_claim_locked_slot,
+                    bucket_name,
+                    flow_id,
+                    slot_index,
+                ):
+                    return True
+                excluded.append(int(slot_index))
+                raise _CandidateBecameLiveError
+        except _CandidateBecameLiveError:
+            continue
+    return False
+
+
+async def _reclaim_dead_run_slots_on(
+    conn: ConnLike,
+    wsql: WorkflowSql,
+    batch_size: int,
+) -> int:
+    """Lock up to *batch_size* dead run-slot candidates, then clear under a post-lock snapshot."""
+    candidates = await conn.fetch(wsql.reclaim_dead_run_slots_lock, batch_size)
+    if not candidates:
+        return 0
+    buckets = [str(row["bucket_name"]) for row in candidates]
+    slots = [int(row["slot_index"]) for row in candidates]
+    reclaimed = await conn.fetchval(wsql.reclaim_locked_dead_run_slots, buckets, slots)
+    return int(reclaimed or 0)
+
+
 async def acquire_run_reservations(
     pool: asyncpg.Pool,
     wsql: WorkflowSql,
@@ -175,6 +236,14 @@ async def acquire_run_reservations(
         for bucket in ordered:
             if await conn.fetchrow(wsql.run_reservation_acquire_bucket, bucket.name, flow_id):
                 continue
+            if await _steal_dead_run_slot(
+                conn,
+                wsql,
+                bucket_name=bucket.name,
+                flow_id=flow_id,
+                max_attempts=max(bucket.slots, 1) + 4,
+            ):
+                continue
             # The denial's own verdict: ordinary contention (the bucket is full)
             # denies as-is; only a bucket holding FEWER rows than its
             # registration declares is a shortfall, and only a shortfall is
@@ -219,7 +288,8 @@ async def release_run_slots_if_drained(
     * the root is still ``running``: the single-run maintenance door terminalizes
       it and releases the seats in the same statement;
     * the root is already terminal (the post-cooperative-cancel drain): the
-      standalone release frees the seats directly.
+      two-statement lock-then-verify release frees the seats under a fresh
+      post-lock snapshot without touching a concurrently retried run.
 
     A store or transport failure here is reported and swallowed: the run's
     terminal has already committed, and the reclaim sweep is this layer's
@@ -239,7 +309,12 @@ async def release_run_slots_if_drained(
                 # The maintenance door released the run's seats with the root's
                 # terminal (same transaction, one round trip).
                 return
-            await conn.execute(wsql.release_dead_run_slots_for_flow, [flow_id])
+            async with conn.transaction():
+                candidates = await conn.fetch(wsql.release_dead_run_slots_lock, [flow_id])
+                if candidates:
+                    buckets = [str(row["bucket_name"]) for row in candidates]
+                    slots = [int(row["slot_index"]) for row in candidates]
+                    await conn.fetchval(wsql.reclaim_locked_dead_run_slots, buckets, slots)
     except (
         asyncpg.PostgresError,
         asyncpg.InterfaceError,
@@ -263,20 +338,21 @@ async def reclaim_dead_run_slots(
 ) -> int:
     """One bounded reclaim batch: free the seats of dead runs.
 
-    Each call is one statement with its own committed transaction, so the
-    caller's drain loop bounds the whole tick and a stopped drain is a pause
-    rather than a rollback. The statement's ``LIMIT`` window is MATERIALIZED,
-    which is what makes the bound real (an inlined window could move more rows
-    than the LIMIT admits).
+    Each call runs in its own committed transaction so the caller's drain loop
+    bounds the whole tick and a stopped drain is a pause rather than a rollback.
+    Locking up to *batch_size* candidates first and re-verifying liveness in a
+    second statement ensures a fresh post-lock snapshot under ``READ COMMITTED``
+    so a newly created or retried live run can never lose its seat to stale EPQ
+    evaluation. Returns 0 in one round trip when idle.
 
     Returns the seats this batch freed.
     """
     async with (
         asyncio.timeout(acquire_timeout),
         pool.acquire(timeout=acquire_timeout) as conn,
+        conn.transaction(),
     ):
-        reclaimed = await conn.fetchval(wsql.reclaim_dead_run_slots, batch_size)
-    return int(reclaimed or 0)
+        return await _reclaim_dead_run_slots_on(conn, wsql, batch_size)
 
 
 async def read_run_reservation_backlog(conn: ConnLike, wsql: WorkflowSql) -> tuple[int, int, float]:

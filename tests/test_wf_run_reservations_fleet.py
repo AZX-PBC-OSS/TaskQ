@@ -127,14 +127,14 @@ class Probe:
         (self.tmp_path / f"{flow}.unwind").touch()
 
 
-def _load_probe(tmp_path: Path, schema: str) -> Probe:
+def _load_probe(tmp_path: Path, schema: str, monkeypatch: pytest.MonkeyPatch) -> Probe:
     """Register this scenario's probe app under its own tag.
 
     The definitions registry is process-global, so the tag is what makes two
     scenarios' names distinct; the module is the checked-in probe every worker
     process imports under the same tag.
     """
-    os.environ["TASKQ_PROBE_TAG"] = new_uuid().hex[-10:]
+    monkeypatch.setenv("TASKQ_PROBE_TAG", new_uuid().hex[-10:])
     module = importlib.reload(probe_module)
     return Probe(module, schema, tmp_path)
 
@@ -545,8 +545,10 @@ async def _wait_seat_held(
 
 
 @pytest.fixture
-def probe(module_pg_schema: ModulePgSchema, tmp_path: Path) -> Probe:
-    return _load_probe(tmp_path, module_pg_schema.schema_name)
+def probe(
+    module_pg_schema: ModulePgSchema, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Probe:
+    return _load_probe(tmp_path, module_pg_schema.schema_name, monkeypatch)
 
 
 # ── the ledger's ordering assertions ─────────────────────────────────────

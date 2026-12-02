@@ -523,6 +523,7 @@ async def test_inner_timeout_cancels_and_awaits_all_step_tasks_before_teardown(
         run_priority: int | None = None,
         flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None = None,
+        admission_refusal: Exception | None = None,
     ) -> Any:
         nonlocal record_calls, real_record_calls
         if row["step_key"] != "record":
@@ -535,6 +536,7 @@ async def test_inner_timeout_cancels_and_awaits_all_step_tasks_before_teardown(
                 run_priority=run_priority,
                 flow_input=flow_input,
                 cancel_state=cancel_state,
+                admission_refusal=admission_refusal,
             )
         record_calls += 1
         call_index = record_calls
@@ -555,6 +557,7 @@ async def test_inner_timeout_cancels_and_awaits_all_step_tasks_before_teardown(
                 claim_epoch=claim_epoch,
                 run_priority=run_priority,
                 cancel_state=cancel_state,
+                admission_refusal=admission_refusal,
             )
         if call_index == 1 or call_index % 5:
             # Mirrors a coroutine queued on ``pool.acquire()``: it cancels on the
@@ -747,6 +750,7 @@ async def test_claimed_step_failure_cancels_and_awaits_sibling_tasks(
         run_priority: int | None = None,
         flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None = None,
+        admission_refusal: Exception | None = None,
     ) -> Any:
         nonlocal record_calls
         if row["step_key"] != "record":
@@ -759,6 +763,7 @@ async def test_claimed_step_failure_cancels_and_awaits_sibling_tasks(
                 run_priority=run_priority,
                 flow_input=flow_input,
                 cancel_state=cancel_state,
+                admission_refusal=admission_refusal,
             )
         record_calls += 1
         if record_calls == 1:
@@ -841,6 +846,7 @@ async def test_both_pods_share_every_claimed_page(
         run_priority: int | None = None,
         flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None = None,
+        admission_refusal: Exception | None = None,
     ) -> Any:
         nonlocal record_steps_entered
         # Hold every record batch until both pods hold record work. The
@@ -859,6 +865,7 @@ async def test_both_pods_share_every_claimed_page(
             run_priority=run_priority,
             flow_input=flow_input,
             cancel_state=cancel_state,
+            admission_refusal=admission_refusal,
         )
 
     monkeypatch.setattr(Pod, "claim", spying_claim)

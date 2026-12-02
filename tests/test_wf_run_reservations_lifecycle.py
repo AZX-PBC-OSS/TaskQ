@@ -37,8 +37,13 @@ from taskq.workflows import (
     loop,
     step,
 )
+from taskq.workflows._childflow import (
+    _ANCESTOR_CHAIN_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: regression pin on malformed jsonb ancestor stamps.
+)
 from taskq.workflows._run_reservations import (
+    _reclaim_dead_run_slots_on,  # pyright: ignore[reportPrivateUsage]  # Why: exercised directly under SET LOCAL enable_indexscan = off.
     acquire_run_reservations,
+    blocking_ancestor_roots,
     read_run_reservation_backlog,
     reclaim_dead_run_slots,
     release_run_slots_if_drained,
@@ -1202,7 +1207,7 @@ async def test_reclaim_ignores_an_unrelated_vanilla_job_with_a_free_form_flow_li
             await conn.execute("SET LOCAL enable_bitmapscan = off")
             live, reclaimable, _age = await read_run_reservation_backlog(conn, wsql)
             assert (live, reclaimable) == (0, 1)
-            assert await conn.fetchval(wsql.reclaim_dead_run_slots, 10) == 1
+            assert await _reclaim_dead_run_slots_on(conn, wsql, 10) == 1
         async with wf_pool.acquire() as conn:
             assert await read_run_reservation_backlog(conn, wsql) == (0, 0, 0.0)
     finally:
@@ -1331,6 +1336,21 @@ async def test_lifecycle_calls_bound_a_query_that_never_answers(operation: str) 
                     return None
 
             return _Acquire()
+
+        def transaction(self) -> Any:
+            class _Tx:
+                async def __aenter__(self) -> None:
+                    return None
+
+                async def __aexit__(self, *_exc: object) -> None:
+                    return None
+
+            return _Tx()
+
+        async def fetch(self, _sql: str, *_args: object) -> list[Any]:
+            self.query_started.set()
+            await asyncio.Event().wait()
+            return []
 
         async def fetchval(self, _sql: str, *_args: object) -> None:
             self.query_started.set()
@@ -1527,3 +1547,296 @@ class _CountingAcquire:
 
     async def __aexit__(self, *exc: object) -> object:
         return await self._inner.__aexit__(*exc)
+
+
+# ── EPQ concurrency fences & edge-case regressions ───────────────────────
+
+
+async def test_reentry_epq_fence_rejects_slot_stolen_while_waiting(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """When Tx1 steals slot 0 from run_a while run_a's re-entry blocks on the
+    slot row, EPQ must reject the stale match rather than admitting run_a
+    alongside run_b on a slots=1 bucket."""
+    suffix = _suffix()
+    bucket = f"epq-reentry-{suffix}"
+    run_a = JobId(new_uuid())
+    run_b = JobId(new_uuid())
+    await _seed_root(wf_conn, wf_schema, run_a)
+    await _seed_root(wf_conn, wf_schema, run_b)
+    try:
+        wsql = _wsql(wf_schema)
+        res = _bucket(wf_schema, bucket, slots=1)
+        await acquire_run_reservations(wf_pool, wsql, flow_id=run_a, buckets=[res])
+
+        async with wf_pool.acquire() as tx1, wf_pool.acquire() as tx3:
+            async with tx1.transaction():
+                # Tx1 locks slot 0 and reassigns it to run_b (uncommitted).
+                await tx1.execute(
+                    f'UPDATE "{wf_schema}".reservation_slots '  # noqa: S608
+                    "SET job_id = $2::uuid, acquired_at = clock_timestamp(), "
+                    "    lease_expires_at = NULL, held_by_worker_id = NULL "
+                    "WHERE bucket_name = $1 AND slot_index = 0",
+                    bucket,
+                    run_b,
+                )
+                # Tx3 runs run_a's re-entry concurrently; under its snapshot
+                # slot 0 still reads job_id = run_a, so `held FOR UPDATE`
+                # blocks until Tx1 commits.
+                reentry_task = asyncio.create_task(
+                    tx3.fetchrow(wsql.run_reservation_acquire_bucket, bucket, run_a)
+                )
+                # Wait until PostgreSQL actually registers Tx3 as waiting on Tx1.
+                for _ in range(50):
+                    waiting = await wf_conn.fetchval(
+                        "SELECT EXISTS ("
+                        "  SELECT 1 FROM pg_stat_activity "
+                        "  WHERE datname = current_database() "
+                        "    AND wait_event_type = 'Lock' "
+                        "    AND query LIKE '%reservation_slots%'"
+                        ")"
+                    )
+                    if waiting:
+                        break
+                    await asyncio.sleep(0.02)
+            # Tx1 committed run_b's ownership; Tx3 wakes up and EPQ must reject.
+            row = await asyncio.wait_for(reentry_task, timeout=5.0)
+            assert row is None
+
+        # Full acquire for run_a must deny and leave run_b as sole holder.
+        with pytest.raises(ReservationUnavailable):
+            await acquire_run_reservations(wf_pool, wsql, flow_id=run_a, buckets=[res])
+        holder = await wf_conn.fetchval(
+            f'SELECT job_id FROM "{wf_schema}".reservation_slots '  # noqa: S608
+            "WHERE bucket_name = $1 AND slot_index = 0",
+            bucket,
+        )
+        assert holder == run_b
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket)
+
+
+async def test_post_lock_snapshot_preserves_retried_and_newly_created_live_runs(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """Statement 2 of reclaim and steal runs under a post-lock snapshot, so a
+    slot locked while stale-dead cannot be cleared or stolen if its holder was
+    retried back to running or replaced by a newly created live run."""
+    suffix = _suffix()
+    bucket_retried = f"epq-retried-{suffix}"
+    bucket_new = f"epq-new-{suffix}"
+    run_retried = JobId(new_uuid())
+    run_dead = JobId(new_uuid())
+    run_new = JobId(new_uuid())
+    run_rival = JobId(new_uuid())
+    await _seed_root(wf_conn, wf_schema, run_retried)
+    await _seed_root(wf_conn, wf_schema, run_dead)
+    await _seed_root(wf_conn, wf_schema, run_rival)
+    try:
+        wsql = _wsql(wf_schema)
+        await acquire_run_reservations(
+            wf_pool, wsql, flow_id=run_retried, buckets=[_bucket(wf_schema, bucket_retried)]
+        )
+        await acquire_run_reservations(
+            wf_pool, wsql, flow_id=run_dead, buckets=[_bucket(wf_schema, bucket_new)]
+        )
+        await _finish_root(wf_conn, wf_schema, run_retried, status="failed")
+        await _finish_root(wf_conn, wf_schema, run_dead, status="failed")
+
+        # Case A: lock dead candidate in tx_reclaim, concurrently retry run_retried
+        # back to running (and commit), then run Statement 2 in tx_reclaim.
+        async with wf_pool.acquire() as tx_reclaim, tx_reclaim.transaction():
+            candidates = await tx_reclaim.fetch(wsql.reclaim_dead_run_slots_lock, 10)
+            locked_keys = {(str(r["bucket_name"]), int(r["slot_index"])) for r in candidates}
+            assert (bucket_retried, 0) in locked_keys
+            await wf_conn.execute(
+                f"UPDATE \"{wf_schema}\".jobs SET status = 'running', finished_at = NULL "  # noqa: S608
+                "WHERE id = $1::uuid",
+                run_retried,
+            )
+            reclaimed = await tx_reclaim.fetchval(
+                wsql.reclaim_locked_dead_run_slots,
+                [bucket_retried],
+                [0],
+            )
+            assert reclaimed == 0
+
+        # Case B: newly created run_new steals bucket_new before a rival's
+        # claim-locked-slot runs; Statement 2 sees run_new is live and refuses.
+        await _seed_root(wf_conn, wf_schema, run_new)
+        await acquire_run_reservations(
+            wf_pool, wsql, flow_id=run_new, buckets=[_bucket(wf_schema, bucket_new)]
+        )
+        async with wf_pool.acquire() as tx_rival, tx_rival.transaction():
+            claimed = await tx_rival.fetchrow(
+                wsql.run_reservation_claim_locked_slot, bucket_new, run_rival, 0
+            )
+            assert claimed is None
+
+        assert (
+            await wf_conn.fetchval(
+                f'SELECT job_id FROM "{wf_schema}".reservation_slots '  # noqa: S608
+                "WHERE bucket_name = $1 AND slot_index = 0",
+                bucket_retried,
+            )
+            == run_retried
+        )
+        assert (
+            await wf_conn.fetchval(
+                f'SELECT job_id FROM "{wf_schema}".reservation_slots '  # noqa: S608
+                "WHERE bucket_name = $1 AND slot_index = 0",
+                bucket_new,
+            )
+            == run_new
+        )
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket_retried, bucket_new)
+
+
+async def test_eager_release_does_not_strand_seat_on_failed_parent_blocked_join(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """A pending join stamped ``blocking_reason = 'failed_parent'`` after a
+    parallel branch failure is resolved-blocked, not live work: eager release
+    must terminalize the root and free the seat immediately."""
+    suffix = _suffix()
+    bucket = f"eager-blocked-{suffix}"
+    flow_id = JobId(new_uuid())
+    await _seed_root(wf_conn, wf_schema, flow_id)
+    try:
+        wsql = _wsql(wf_schema)
+        await acquire_run_reservations(
+            wf_pool, wsql, flow_id=flow_id, buckets=[_bucket(wf_schema, bucket)]
+        )
+        branch_a = await _seed_running_node(wf_conn, wf_schema, flow_id, step_key="branch_a")
+        branch_b = await _seed_running_node(wf_conn, wf_schema, flow_id, step_key="branch_b")
+        join_id = await _seed_running_node(
+            wf_conn,
+            wf_schema,
+            flow_id,
+            step_key="join_c",
+            extra_metadata={"blocking_reason": "failed_parent"},
+        )
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET status = $2, finished_at = clock_timestamp() '  # noqa: S608
+            "WHERE id = $1::uuid",
+            branch_a,
+            "failed",
+        )
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET status = $2, finished_at = clock_timestamp() '  # noqa: S608
+            "WHERE id = $1::uuid",
+            branch_b,
+            "succeeded",
+        )
+        await wf_conn.execute(
+            f"UPDATE \"{wf_schema}\".jobs SET status = 'pending', lock_expires_at = NULL "  # noqa: S608
+            "WHERE id = $1::uuid",
+            join_id,
+        )
+
+        assert await wf_conn.fetchval(wsql.run_reservation_live_work, flow_id) is False
+        await release_run_slots_if_drained(wf_pool, wsql, flow_id)
+
+        root_status = await wf_conn.fetchval(
+            f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1::uuid',  # noqa: S608
+            flow_id,
+        )
+        holder = await wf_conn.fetchval(
+            f'SELECT job_id FROM "{wf_schema}".reservation_slots '  # noqa: S608
+            "WHERE bucket_name = $1 AND slot_index = 0",
+            bucket,
+        )
+        assert root_status == "failed"
+        assert holder is None
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket)
+
+
+async def test_ancestor_chain_sql_handles_null_and_scalar_run_reservations(
+    wf_conn: asyncpg.Connection, wf_schema: str
+) -> None:
+    """JSON null or scalar ``run_reservations`` stamps on ancestor roots must
+    yield empty arrays instead of raising PostgreSQL 22023."""
+    parent_id = JobId(new_uuid())
+    child_id = JobId(new_uuid())
+    await _seed_root(wf_conn, wf_schema, parent_id)
+    await _seed_root(wf_conn, wf_schema, child_id)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '  # noqa: S608
+        "SET metadata = metadata || '{\"run_reservations\": null}'::jsonb "
+        "WHERE id = $1::uuid",
+        parent_id,
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '  # noqa: S608
+        "SET metadata = metadata || jsonb_build_object("
+        "    'parent_flow_id', $2::text, 'run_reservations', 'not-an-array'::text"
+        ") WHERE id = $1::uuid",
+        child_id,
+        str(parent_id),
+    )
+
+    rows = await wf_conn.fetch(_ANCESTOR_CHAIN_SQL.format(schema=wf_schema), child_id, 16)
+    assert len(rows) == 2
+    assert all(list(row["run_reservations"]) == [] for row in rows)
+
+
+async def test_deadlock_probe_excludes_child_self_and_requires_root_coupled_shape(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """The ancestor deadlock probe must never report the child flow itself as a
+    blocking ancestor, and must not treat a worker-leased slot as a root-coupled
+    structural deadlock."""
+    suffix = _suffix()
+    bucket_self = f"probe-self-{suffix}"
+    bucket_leased = f"probe-leased-{suffix}"
+    parent_id = JobId(new_uuid())
+    child_id = JobId(new_uuid())
+    await _seed_root(wf_conn, wf_schema, parent_id)
+    await _seed_root(wf_conn, wf_schema, child_id)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '  # noqa: S608
+        "SET metadata = metadata || jsonb_build_object('parent_flow_id', $2::text) "
+        "WHERE id = $1::uuid",
+        child_id,
+        str(parent_id),
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".wf_signals '  # noqa: S608
+        "(id, workflow_id, node_key, signal_name, hold_epoch, call_id, status, expires_at) "
+        "VALUES ($1::uuid, $2::uuid, 'parent_step', $3, 1, $4, 'held', NULL)",
+        JobId(new_uuid()),
+        parent_id,
+        f"__child__:{child_id}",
+        str(new_uuid()),
+    )
+    try:
+        wsql = _wsql(wf_schema)
+        await acquire_run_reservations(
+            wf_pool, wsql, flow_id=child_id, buckets=[_bucket(wf_schema, bucket_self)]
+        )
+        assert (
+            await blocking_ancestor_roots(wf_pool, wsql, flow_id=child_id, bucket_name=bucket_self)
+            == ()
+        )
+
+        # Seed a worker-leased slot stamped with parent_id (not root-coupled).
+        await _bucket(wf_schema, bucket_leased).ensure_slots_on(wf_conn)
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".reservation_slots '  # noqa: S608
+            "SET job_id = $2::uuid, held_by_worker_id = $3::uuid, "
+            "    lease_expires_at = clock_timestamp() + interval '60 seconds' "
+            "WHERE bucket_name = $1 AND slot_index = 0",
+            bucket_leased,
+            parent_id,
+            new_uuid(),
+        )
+        assert (
+            await blocking_ancestor_roots(
+                wf_pool, wsql, flow_id=child_id, bucket_name=bucket_leased
+            )
+            == ()
+        )
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket_self, bucket_leased)

@@ -1088,11 +1088,10 @@ WITH RECURSIVE chain AS (
         0 AS depth,
         status::text AS status,
         (metadata->>'parent_flow_id')::uuid AS parent,
-        ARRAY(
-            SELECT jsonb_array_elements_text(
-                COALESCE(metadata->'run_reservations', '[]'::jsonb)
-            )
-        ) AS run_reservations,
+        CASE WHEN jsonb_typeof(metadata->'run_reservations') = 'array'
+             THEN ARRAY(SELECT jsonb_array_elements_text(metadata->'run_reservations'))
+             ELSE ARRAY[]::text[]
+        END AS run_reservations,
         required_worker_schema
     FROM {schema}.jobs WHERE id = $1 AND step_key = '__flow__'
     UNION ALL
@@ -1100,11 +1099,10 @@ WITH RECURSIVE chain AS (
         c.depth + 1,
         r.status::text,
         (r.metadata->>'parent_flow_id')::uuid,
-        ARRAY(
-            SELECT jsonb_array_elements_text(
-                COALESCE(r.metadata->'run_reservations', '[]'::jsonb)
-            )
-        ),
+        CASE WHEN jsonb_typeof(r.metadata->'run_reservations') = 'array'
+             THEN ARRAY(SELECT jsonb_array_elements_text(r.metadata->'run_reservations'))
+             ELSE ARRAY[]::text[]
+        END,
         r.required_worker_schema
     FROM chain c
     JOIN {schema}.jobs r ON r.id = c.parent AND r.step_key = '__flow__'
