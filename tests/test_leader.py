@@ -4251,6 +4251,68 @@ async def test_watchdog_loop_exits_on_shutdown_while_awaiting_leadership() -> No
     await asyncio.wait_for(task, timeout=2.0)
 
 
+async def test_watchdog_loop_exits_promptly_on_shutdown_while_sleeping() -> None:
+    """Shutdown must interrupt the watchdog's post-probe sleep immediately.
+
+    Regression: a bare ``asyncio.sleep(_WATCHDOG_INTERVAL_SECS)`` (5 s) kept
+    every graceful leader shutdown (including ``until_idle=True`` drains)
+    waiting up to 5 seconds for the TaskGroup child to finish.
+    """
+    leader, _deps, _backend, conn, _pool, shutdown = await _make_leader(is_leader=True)
+    probed = asyncio.Event()
+
+    async def _probe(sql: str, *args: Any) -> int:
+        probed.set()
+        return 1
+
+    conn.fetchval = _probe  # type: ignore[method-assign]
+    leader._leader_monitor_conn = conn  # type: ignore[assignment]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used throughout this module.
+    task = asyncio.create_task(leader._watchdog_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    await wait_for_condition(probed.is_set, description="watchdog must complete its first probe")
+    # Yield once so the loop enters its inter-probe sleep.
+    await asyncio.sleep(0)
+    shutdown.set()
+    await asyncio.wait_for(task, timeout=0.5)
+
+
+async def test_scheduled_wake_loop_exits_promptly_on_shutdown_while_sleeping() -> None:
+    """Shutdown must interrupt ``_scheduled_wake_loop``'s 1 s cadence sleep."""
+    leader, _deps, backend, _conn, _pool, shutdown = await _make_leader(is_leader=True)
+    swept = asyncio.Event()
+
+    async def _wake() -> int:
+        swept.set()
+        return 0
+
+    backend.scheduled_to_pending = _wake  # type: ignore[method-assign]
+    task = asyncio.create_task(leader._scheduled_wake_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    await wait_for_condition(swept.is_set, description="scheduled_wake must run once")
+    await asyncio.sleep(0)
+    shutdown.set()
+    await asyncio.wait_for(task, timeout=0.3)
+
+
+async def test_cron_loop_exits_promptly_on_shutdown_while_sleeping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown must interrupt ``_cron_loop``'s 1 s cadence sleep."""
+    conn = _RepairRecordingCronConn()
+    leader, _deps = _cron_loop_leader(conn, monkeypatch)
+    ticked = asyncio.Event()
+
+    async def _tick(*args: Any, **kwargs: Any) -> int:
+        ticked.set()
+        return 0
+
+    monkeypatch.setattr("taskq.worker.leader.tick_cron", _tick)
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader._cron_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    await wait_for_condition(ticked.is_set, description="cron loop must tick once")
+    await asyncio.sleep(0)
+    shutdown.set()
+    await asyncio.wait_for(task, timeout=0.3)
+
+
 # ── Leader loops survive PG loss ──────────────────────────────────────────
 #
 # Regression (PG-restart chaos): a maintenance loop that lets an infra

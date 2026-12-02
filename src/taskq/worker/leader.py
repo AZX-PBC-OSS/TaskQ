@@ -1974,7 +1974,7 @@ class MaintenanceLeader:
                     await self._step_down("probe_failed", error=repr(exc))
                     guard.unexpected(exc)
                     break
-                await asyncio.sleep(_WATCHDOG_INTERVAL_SECS)
+                await _sleep_interruptible(shutdown, _WATCHDOG_INTERVAL_SECS)
             # Leaving the inner loop means the gate closed: demotion (the
             # probe-failure break above, which clears is_leader), a dropped
             # monitor conn, or shutdown. Drop the registration here, before
@@ -2064,7 +2064,7 @@ class MaintenanceLeader:
                     _metric_rows("scheduled_to_pending", rows)
                     record_sweep_success("scheduled_to_pending")
                     _dbg("scheduled_wake_tick", "scheduled_wake_tick", rows, start)
-            await asyncio.sleep(1.0)
+            await _sleep_interruptible(shutdown, 1.0)
 
     def _terminate_unrepairable_cron_conn(
         self, conn: asyncpg.Connection, *, consecutive: int
@@ -2144,7 +2144,7 @@ class MaintenanceLeader:
             self._deps.liveness.tick("leader.cron", period=1.0)
             conn = self._cron_conn
             if conn is None:
-                await asyncio.sleep(1)
+                await _sleep_interruptible(shutdown, 1.0)
                 continue
             if dirty_conn is not None and conn is not dirty_conn:
                 # A rebuilt conn is a different situation: the record and
@@ -2481,7 +2481,9 @@ class MaintenanceLeader:
             # validator enforces at load time. An iteration that never
             # passes the deadline sleeps the full period, exactly as before.
             period_overshoot = max(0.0, time.monotonic() - start - tick_deadline)
-            await asyncio.sleep(max(0.0, _CRON_TICK_PERIOD_SECS - period_overshoot))
+            await _sleep_interruptible(
+                shutdown, max(0.0, _CRON_TICK_PERIOD_SECS - period_overshoot)
+            )
 
     async def _sweep_loop(self, shutdown: asyncio.Event) -> None:
         await _sweep_loop(self._sweep_ctx, shutdown)
