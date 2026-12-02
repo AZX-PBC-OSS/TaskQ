@@ -16,22 +16,27 @@ import sys
 import types
 from asyncio import to_thread
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from pydantic import BaseModel
 from typer.testing import CliRunner
 
+from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
 from taskq.cli import app
 from taskq.testing.assertions import plain_cli_output
 from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, step
 from taskq.workflows._cli import (
     FlowNodeRow,
+    FlowRunHoldRow,
     derive_flow_status,
     format_flow_list,
+    format_flow_status,
     format_holds,
     parse_decision,
+    run_reservation_lines,
     stuck_lines,
 )
 from taskq.workflows.api import GateDecl
@@ -613,6 +618,106 @@ def test_stuck_lines_name_the_undeadlined_hold() -> None:
     )
     lines = stuck_lines(row, "r")
     assert any("NO deadline" in line for line in lines)
+
+
+# ── the run's strict-exclusion section ─────────────────────────────────
+
+
+def test_run_reservation_lines_render_the_declared_buckets_and_the_hold_age() -> None:
+    """A run that adopted ``run_reservations`` names what it declared and what it
+    currently holds, with the hold's own age — the operator's answer to "is a
+    competitor run what is blocking me, and since when"."""
+    now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    lines = run_reservation_lines(
+        ["tenant-lock", "tenant-lock:b"],
+        [
+            FlowRunHoldRow(
+                bucket_name="tenant-lock",
+                slot_index=0,
+                acquired_at=datetime(2026, 1, 1, 11, 58, 29, tzinfo=UTC),
+            )
+        ],
+        now=now,
+    )
+    body = "\n".join(lines)
+    assert "run_reservations: tenant-lock, tenant-lock:b" in body
+    assert "source: the root row's stamp" in body
+    assert "holds tenant-lock slot 0" in body
+    assert "age 00:01:31" in body
+
+
+def test_run_reservation_lines_say_so_when_the_run_holds_nothing_yet() -> None:
+    """A declared run with no live hold is STATE, not a blank line: the section
+    says the run has not been admitted yet (or already released)."""
+    lines = run_reservation_lines(["tenant-lock"], [])
+    assert any("run_reservations: tenant-lock" in line for line in lines)
+    assert any("holds: none" in line for line in lines)
+
+
+def test_an_ordinary_runs_status_report_carries_no_reservation_section() -> None:
+    """The section is an addition, never a change: a run that declared no
+    run-level buckets renders exactly the report it always did."""
+    node = FlowNodeRow(step_key="leaf", status="succeeded")
+    plain = format_flow_status(
+        run_id="r-1", workflow="plain_flow", root_status="running", nodes=[node]
+    )
+    declared = format_flow_status(
+        run_id="r-1",
+        workflow="plain_flow",
+        root_status="running",
+        nodes=[node],
+        run_reservations=(),
+        run_holds=(),
+    )
+    assert plain == declared
+    assert not any("run_reservations" in line for line in plain)
+
+
+async def test_status_shows_a_guarded_runs_seats_and_leaves_ordinary_runs_alone(
+    cli_settings: Any, wf_pool: Any, wf_schema: str, wf_conn: Any
+) -> None:
+    """The real read: ``flows status`` shows the run's declared buckets and its
+    live seat, and a run without ``run_reservations`` renders no section at all."""
+    suffix = JobId(new_uuid()).hex[:12]
+    bucket = f"cli-run-lock-{suffix}"
+    guarded_name = f"cli_run_reservations_{suffix}"
+    app_obj = WorkflowApp()
+
+    @app_obj.actor(queue="default", max_attempts=1)
+    async def leaf(ctx: Any) -> dict[str, object]:
+        return {}
+
+    ordinary_name = f"cli_plain_{suffix}"
+
+    @app_obj.workflow(guarded_name, run_reservations=(bucket,))  # pyright: ignore[reportArgumentType]  # Why: the tuple is a real declaration here.
+    def guarded_flow() -> Promise[object]:
+        return build(step(leaf, key="leaf"))
+
+    @app_obj.workflow(ordinary_name)
+    def ordinary_flow() -> Promise[object]:
+        return build(step(leaf, key="leaf"))
+
+    run_id = (await FlowRunner(app_obj.get(guarded_name), wf_pool, wf_schema).create_flow()).flow_id
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".reservation_slots '
+        "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, lease_expires_at) "
+        "VALUES ($1, 0, $2, NULL, clock_timestamp() - interval '90 seconds', NULL)",
+        bucket,
+        run_id,
+    )
+    result = await to_thread(runner.invoke, app, ["flows", "status", str(run_id)])
+    assert result.exit_code == 0, result.output
+    out = plain_cli_output(result.output)
+    assert f"run_reservations: {bucket}" in out
+    assert f"holds {bucket} slot 0" in out
+    assert "age 00:01:3" in out, out
+
+    ordinary = (
+        await FlowRunner(app_obj.get(ordinary_name), wf_pool, wf_schema).create_flow()
+    ).flow_id
+    plain = await to_thread(runner.invoke, app, ["flows", "status", str(ordinary)])
+    assert plain.exit_code == 0, plain.output
+    assert "run_reservations" not in plain_cli_output(plain.output)
 
 
 def test_format_flow_list_is_the_honest_zero() -> None:

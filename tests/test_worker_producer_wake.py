@@ -409,6 +409,8 @@ async def test_di_consumer_loop_signals_slot_release_on_the_release_not_the_take
             *,
             metadata_update: dict[str, object] | None = None,
             progress_seq: int = 0,
+            outcome: str = "snoozed",
+            denial_reason: str = "capacity",
             attempt: int | None = None,
             claim_epoch: int | None = None,
         ) -> str:
@@ -630,6 +632,8 @@ class _FlowReleaseBackend:
         progress_seq: int = 0,
         attempt: int | None = None,
         claim_epoch: int | None = None,
+        outcome: str = "snoozed",
+        denial_reason: str = "capacity",
     ) -> str:
         self.snoozed.append(job_id)
         self._shutdown_event.set()
@@ -694,7 +698,11 @@ async def _drive_one_flow_job_through_di_loop(
         assert door is not None, "a denied row must never reach the execution door"
         return await door(shutdown_event)
 
+    async def _read_header(*args: object, **kwargs: object) -> None:
+        return None
+
     seam.execute_flow_job = _execute  # type: ignore[attr-defined]  # Why: the module stand-in installs the real seam's own name — the stub's dynamism is the subject, not a type surprise.
+    seam.read_claimed_flow_header = _read_header  # type: ignore[attr-defined]  # Why: isolates the consumer-wake unit test from Postgres; unguarded flow header.
     seam.WorkflowRootMissingError = WorkflowRootMissingError  # type: ignore[attr-defined]  # Why: the stub's exception vocabulary is copied VERBATIM from the real seam (the identity law the loop's except arms read).
     seam.WorkflowBodyUnresolvableError = WorkflowBodyUnresolvableError  # type: ignore[attr-defined]  # Why: as above.
 

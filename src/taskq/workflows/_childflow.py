@@ -87,12 +87,13 @@ from __future__ import annotations
 import re
 import types
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Protocol, get_origin
+from typing import TYPE_CHECKING, Final, Protocol, cast, get_origin
 
 from pydantic import BaseModel, ValidationError
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import ConnLike, JobId
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.workflows._sql_status import ordinary_member_predicate
 from taskq.workflows.api._ctx_wait import (
     Expired,
@@ -104,6 +105,7 @@ from taskq.workflows.api._ctx_wait import (
 )
 from taskq.workflows.api._runner_codec import decode_result_with_detail
 from taskq.workflows.api._runner_errors import (
+    RunReservationAncestorConflictError,
     WorkflowResultDetailUnavailableError,
     WorkflowRunError,
 )
@@ -113,6 +115,7 @@ if TYPE_CHECKING:
     import asyncpg
 
     from taskq.workflows._sql import WorkflowSql
+    from taskq.workflows.api._app import CompiledWorkflow
 
 __all__ = [
     "DEFAULT_SPAWN_MAX_DEPTH",
@@ -131,11 +134,6 @@ __all__ = [
 ]
 
 from taskq.workflows.api._hitl import CHILD_JOIN_SIGNAL_PREFIX
-
-#: The verdict set the join reads as the child's terminal (the state
-#: machine's own vocabulary, re-read from the terminal-statuses door at
-#: call time — never a re-spelled literal drift).
-_TERMINAL = frozenset({"succeeded", "failed", "cancelled", "crashed", "abandoned"})
 
 #: An author key shaped exactly like the unkeyed run key's slot segment. The
 #: keyed derivation splices the author's string into the same position the
@@ -661,6 +659,38 @@ def _offending_value_name(value: object) -> str:
     return f"an instance of {type(value).__name__}"
 
 
+def _spawnable_reservation_names(compiled: CompiledWorkflow, spawn_input: object) -> set[str]:
+    """Every concrete reservation bucket the child can acquire from
+    SPAWN-TIME information alone: its own run-level reservations, every static
+    reservation its nodes, route arms, chain steps and terminal effects
+    declare, and the keyed and finite-cohort buckets the rows ``create_flow``
+    inserts resolve from the spawn input and the step's own declared args.
+
+    A bucket only a parent's *result* could resolve is not spawn-time
+    resolvable and is out of scope here."""
+    from taskq.workflows._policy import (
+        iter_reservation_declaration_sites,
+        resolve_reservation_names,
+    )
+    from taskq.workflows.api._graph import reservation_names
+
+    names: set[str] = set(
+        resolve_reservation_names(
+            compiled.run_reservations,
+            (spawn_input,),
+            what=f"workflow {compiled.name!r}'s run_reservations",
+        )
+    )
+    for site in iter_reservation_declaration_sites(compiled):
+        if site.declared_args is None:
+            # Not created from the run's input: only its static names can fire.
+            names.update(reservation_names(site.declarations, what=site.label))
+            continue
+        payloads = ((spawn_input,) if site.input_scoped else ()) + site.declared_args
+        names.update(resolve_reservation_names(site.declarations, payloads, what=site.label))
+    return names
+
+
 class CtxSpawnOps(_SpawnHost):
     """The context's spawn mixin (the machinery's home; the context
     composes it — beside :class:`CtxWaitOps`)."""
@@ -751,6 +781,7 @@ class CtxSpawnOps(_SpawnHost):
                 "model class pydantic can schema; pass that class; "
                 f"{result.__name__} failed ({type(exc).__name__})"
             ) from exc
+        from taskq.workflows._capability import WORKFLOW_EXECUTION_SCHEMA
         from taskq.workflows._worker_execution import get_compiled_workflow
 
         try:
@@ -798,10 +829,11 @@ class CtxSpawnOps(_SpawnHost):
         # both (a cycle's walk reaches the cap and fires the same bound).
         bound = DEFAULT_SPAWN_MAX_DEPTH if max_depth is None else max_depth
         async with self._pool.acquire() as conn:
-            chain_depth = await conn.fetchval(
-                render_sql(_ANCESTOR_DEPTH_SQL, self._wsql.schema), self.flow_id, bound
+            chain = await conn.fetch(
+                render_sql(_ANCESTOR_CHAIN_SQL, self._wsql.schema), self.flow_id, bound
             )
-        if int(chain_depth) >= bound:
+        chain_depth = max((int(row["depth"]) for row in chain), default=0)
+        if chain_depth >= bound:
             raise SpawnDepthExceededError(
                 f"spawn under flow {self.flow_id} exceeds the declared max "
                 f"spawn depth ({bound}): the ancestor chain walked the rows' "
@@ -810,8 +842,53 @@ class CtxSpawnOps(_SpawnHost):
                 "(flatten the recursion into a loop over a ledgered step), "
                 "or declare max_depth= at the spawn site."
             )
+        # The ancestor's run-scoped strict reservations are held for as long as
+        # the ancestor lives, so a child acquiring the same bucket waits on a
+        # hold that can only be released after the child it is waiting for — a
+        # structural self-deadlock. A TERMINAL ancestor holds nothing: only the
+        # live ones contribute buckets (the depth count above stays over the
+        # full chain regardless of status, so the bound never moves). The
+        # terminal set is the state machine's own — the same constant the
+        # claim-time ancestor probe's SQL half spells through
+        # ``TERMINAL_STATUS_SQL``, so the two halves of one verdict cannot
+        # drift apart.
+        live_ancestors = [row for row in chain if str(row["status"]) not in TERMINAL_STATUSES]
+        ancestor_buckets = {
+            name for row in live_ancestors for name in cast("list[str]", row["run_reservations"])
+        }
+        if ancestor_buckets:
+            conflicting = sorted(
+                ancestor_buckets.intersection(_spawnable_reservation_names(compiled_obj, input))
+            )
+            if conflicting:
+                raise RunReservationAncestorConflictError(
+                    flow_id=self.flow_id,
+                    child_workflow=name,
+                    buckets=tuple(conflicting),
+                )
+        # The capability fence propagates monotonically down the chain: the
+        # child of a guarded run must never be claimable by a worker that
+        # ignores run-scoped exclusion, even when the child declares no
+        # run_reservations of its own (its descendants may still acquire
+        # run-level buckets). The ancestor bucket lists are NOT copied onto the
+        # child — the parent pointer is the lineage seam, and a copied list
+        # would go stale the moment the ancestor terminalises.
+        parent_requires = next(
+            (
+                int(cast("int | None", row["required_worker_schema"]) or 0)
+                for row in chain
+                if int(row["depth"]) == 0
+            ),
+            0,
+        )
+        inherited_requirement: int | None = (
+            WORKFLOW_EXECUTION_SCHEMA
+            if parent_requires >= WORKFLOW_EXECUTION_SCHEMA
+            or any(cast("list[str]", row["run_reservations"]) for row in live_ancestors)
+            else None
+        )
 
-            # the per-claim spawn cursor is claimed in one atomic statement — the
+        # the per-claim spawn cursor is claimed in one atomic statement — the
         # increment and the returned slot are one row-CAS, so concurrent spawns
         # take distinct slots. The attempt's key carries claim_epoch, because a
         # refund (a deferral, the lost-claim reconcile) re-uses the attempt
@@ -892,6 +969,7 @@ class CtxSpawnOps(_SpawnHost):
                 "parent_node_id": str(self.job_id),
                 "parent_step_key": self.node_key,
             },
+            _required_worker_schema=inherited_requirement,
         )
         handle = ChildHandle[G](
             site=JoinSite(
@@ -996,20 +1074,41 @@ LIMIT 1
 
 #: the chain of the parent flow's own ancestors read from the rows'
 #: ``parent_flow_id`` links, capped at the declared bound (the cap is what
-#: makes a cycle's walk terminate — the bound fires on it). The result is the
-#: parent's ancestor count $depth$; the child would be depth+1, so a walk that
-#: reaches the bound is the refusal.
-_ANCESTOR_DEPTH_SQL = """
+#: makes a cycle's walk terminate — the bound fires on it). Depth 0 is the
+#: spawning flow's own root, so the chain is the full ancestor set the spawn
+#: has to reason about: ``MAX(depth)`` is the same ancestor count the depth
+#: bound has always counted, ``status`` and ``run_reservations`` are what the
+#: conflict check reads (a terminal ancestor holds nothing), and
+#: ``required_worker_schema`` is the capability fence the child inherits.
+#: ``run_reservations`` is unnested here, so no caller has to know how jsonb
+#: arrives on an un-coded connection.
+_ANCESTOR_CHAIN_SQL = """
 WITH RECURSIVE chain AS (
-    SELECT 0 AS depth, (metadata->>'parent_flow_id')::uuid AS parent
+    SELECT
+        0 AS depth,
+        status::text AS status,
+        (metadata->>'parent_flow_id')::uuid AS parent,
+        CASE WHEN jsonb_typeof(metadata->'run_reservations') = 'array'
+             THEN ARRAY(SELECT jsonb_array_elements_text(metadata->'run_reservations'))
+             ELSE ARRAY[]::text[]
+        END AS run_reservations,
+        required_worker_schema
     FROM {schema}.jobs WHERE id = $1 AND step_key = '__flow__'
     UNION ALL
-    SELECT c.depth + 1, (r.metadata->>'parent_flow_id')::uuid
+    SELECT
+        c.depth + 1,
+        r.status::text,
+        (r.metadata->>'parent_flow_id')::uuid,
+        CASE WHEN jsonb_typeof(r.metadata->'run_reservations') = 'array'
+             THEN ARRAY(SELECT jsonb_array_elements_text(r.metadata->'run_reservations'))
+             ELSE ARRAY[]::text[]
+        END,
+        r.required_worker_schema
     FROM chain c
     JOIN {schema}.jobs r ON r.id = c.parent AND r.step_key = '__flow__'
     WHERE c.depth < $2
 )
-SELECT COALESCE(MAX(depth), 0) FROM chain
+SELECT depth, status, run_reservations, required_worker_schema FROM chain
 """
 
 _CHILD_ROOT_STATUS_SQL = """

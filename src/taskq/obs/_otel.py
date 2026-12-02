@@ -77,6 +77,7 @@ __all__ = [
     "ConsumedOutcome",
     "StrandedReason",
     "TimeoutKind",
+    "clear_run_reservations_cache",
     "get_meter",
     "get_tracer",
     "otel_enabled",
@@ -136,6 +137,7 @@ __all__ = [
     "update_queue_utilization_cache",
     "update_ratelimit_bucket_tokens_cache",
     "update_reservation_slots_cache",
+    "update_run_reservations_cache",
     "update_scheduled_horizon_cache",
 ]
 
@@ -1720,6 +1722,75 @@ _reservation_slots_gauge = get_meter().create_observable_gauge(
     description="In-use reservation slots per bucket, sampled by the leader.",
     unit="1",
     callbacks=[_observe_reservation_slots],
+)
+
+# The run-coupled hold split, sampled by the same leader read: a run whose root
+# is live (or still unwinding under a cooperative cancel) HOLDS its seats
+# legitimately, while a run that is over and whose graph has drained is due for
+# reclaim. One undifferentiated slots_used count cannot tell a fleet that is
+# fully occupied from one whose reclaim keeps failing, which is exactly the
+# silence that lets orphaned holds grow behind a healthy-looking gauge.
+_run_reservations_cache: dict[str, float] = {}
+
+
+def update_run_reservations_cache(
+    *, live: int, reclaimable: int, oldest_reclaimable_age_seconds: float
+) -> None:
+    """Replace the run-coupled hold sample (copy-on-write, like its siblings:
+    the OTel reader thread iterates these while the leader writes them)."""
+    global _run_reservations_cache
+    _run_reservations_cache = {
+        "live": float(live),
+        "reclaimable": float(reclaimable),
+        "oldest_age": float(oldest_reclaimable_age_seconds),
+    }
+
+
+def _observe_run_reservations(options: CallbackOptions) -> Iterable[Observation]:
+    for state in ("live", "reclaimable"):
+        if state in _run_reservations_cache:
+            yield Observation(_run_reservations_cache[state], {"state": state})
+
+
+def _observe_oldest_reclaimable_run_hold(options: CallbackOptions) -> Iterable[Observation]:
+    if "oldest_age" in _run_reservations_cache:
+        yield Observation(_run_reservations_cache["oldest_age"])
+
+
+def clear_run_reservations_cache() -> None:
+    """Drop the run-coupled hold sample entirely — the demotion clear.
+
+    Emptiness, not zero: the same discipline ``clear_leader_lease_expires_in_seconds``
+    follows at the same site. A demoted process exporting zeros would assert
+    that no run holds any seat, which is a claim it no longer samples.
+    """
+    global _run_reservations_cache
+    _run_reservations_cache = {}
+
+
+_run_reservations_gauge = get_meter().create_observable_gauge(
+    name="taskq.reservation.run_holds",
+    description=(
+        "Root-coupled run-reservation slot holds, by state: 'live' "
+        "(the run's root is still live, or its graph is still unwinding under "
+        "a cooperative cancel) or 'reclaimable' (the run is over and its graph "
+        "has drained, so the reclaim sweep should free it). Sampled by the "
+        "leader."
+    ),
+    unit="1",
+    callbacks=[_observe_run_reservations],
+)
+
+_run_reservations_oldest_age_gauge = get_meter().create_observable_gauge(
+    name="taskq.reservation.oldest_reclaimable_run_hold_seconds",
+    description=(
+        "Age in seconds of the oldest reclaimable run-coupled reservation "
+        "hold (0 when none is due). A value that keeps growing while "
+        'taskq.reservation.run_holds{state="reclaimable"} stays non-zero is '
+        "a reclaim sweep that is not landing. Sampled by the leader."
+    ),
+    unit="s",
+    callbacks=[_observe_oldest_reclaimable_run_hold],
 )
 
 

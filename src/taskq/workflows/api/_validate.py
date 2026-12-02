@@ -97,6 +97,12 @@ compile's version of over-rejection).
   the first time the predicate returns true: the skip path never spawns
   the fork, so the derived ``<source>.join`` never exists. Refused at
   the map/route attachment; re-proved here.
+* E23 run-reservation-overlap — a workflow's ``run_reservations`` bucket
+  that overlaps one its own nodes, route arms, chain steps or terminal
+  effects acquire is the run waiting on a bucket it holds itself: a
+  self-deadlock no retry or sweep can break. Checked by exact bucket
+  name and by keyed base namespace (``tenant`` covers ``tenant:foo``, in
+  either direction), plus finite-cohort buckets.
 * W1 the-eternal-wait — a node whose gate declares no timeout: a workflow
   that waits forever on a human is a support ticket (the explicitness
   warning, the hold's ``timeout=None`` rule).
@@ -124,13 +130,19 @@ from __future__ import annotations
 import ast
 import inspect
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from itertools import count
 from typing import TYPE_CHECKING, Any, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel
 
+from taskq.ratelimit.refs import KeyedReservationRef
+from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.workflows._policy import (
+    FiniteReservationCohort,
+    iter_reservation_declaration_sites,
+)
 from taskq.workflows._types import duration_seconds
 from taskq.workflows.api._graph import (
     GateDecl,
@@ -355,6 +367,7 @@ def _run_rules(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
     diagnostics += _rule_cache_exit_body(compiled)
     diagnostics += _rule_cache_unverifiable_source(compiled)
     diagnostics += _rule_skip_fan_out_source(compiled)
+    diagnostics += _rule_run_reservation_overlap(compiled)
     diagnostics += _rule_gate_door(compiled)
     diagnostics += _rule_gate_wiring(compiled)
     diagnostics += _rule_fan_in_bound(compiled)
@@ -1381,6 +1394,107 @@ def _rule_skip_fan_out_source(compiled: CompiledWorkflow) -> list[WorkflowValida
                 "is nothing to fan out (the empty join fires immediately "
                 "with the honest []), or move skip= onto a step that does "
                 "not fork",
+            )
+        )
+    return diagnostics
+
+
+def _reservation_coverage(
+    declarations: Sequence[object],
+) -> tuple[frozenset[str], frozenset[str]]:
+    """The (concrete bucket names, keyed base-name families) one declaration
+    list covers. A name is a bucket the run or node actually takes; a family is
+    the whole ``base:<key>`` namespace a keyed ref can mint. The bare base is
+    not a concrete member: keyed keys are non-empty. A finite cohort covers
+    exactly its own declared keys — it can never mint an
+    arbitrary per-record bucket, so it is never a family."""
+    concrete: set[str] = set()
+    families: set[str] = set()
+    for entry in declarations:
+        if isinstance(entry, str):
+            concrete.add(entry)
+        elif isinstance(entry, ConcurrencyReservation):
+            concrete.add(entry.name)
+        elif isinstance(entry, KeyedReservationRef):
+            families.add(entry.base_name)
+        elif isinstance(entry, FiniteReservationCohort):
+            concrete.update(reservation.name for reservation in entry.reservations())
+    return frozenset(concrete), frozenset(families)
+
+
+def _under_family(name: str, family: str) -> bool:
+    """Whether *name* is a concrete bucket the keyed family can mint.
+
+    Keys are non-empty and may contain ``:``, so every member is strictly below
+    ``family:``; the bare family name is not itself an acquirable bucket.
+    """
+    prefix = f"{family}:"
+    return name.startswith(prefix) and name != prefix
+
+
+def _reservation_collision(
+    left: tuple[frozenset[str], frozenset[str]],
+    right: tuple[frozenset[str], frozenset[str]],
+) -> str | None:
+    """The first bucket the two coverages can both hold, or ``None`` when they
+    are provably disjoint. Two keyed families collide when either one's base
+    lives inside the other's namespace (a key may carry ``:``, so ``tenant``
+    can mint ``tenant:foo`` and ``tenant:foo`` can mint ``tenant:foo:x``)."""
+    left_names, left_families = left
+    right_names, right_families = right
+    for name in sorted(left_names):
+        if name in right_names:
+            return name
+        for family in sorted(right_families):
+            if _under_family(name, family):
+                return name
+    for name in sorted(right_names):
+        for family in sorted(left_families):
+            if _under_family(name, family):
+                return name
+    for family in sorted(left_families):
+        for other in sorted(right_families):
+            # Namespace overlap is lexical, including a trailing-colon base:
+            # ``tenant`` (key ``:x``) and ``tenant:`` (key ``x``) both mint
+            # ``tenant::x``. Concrete-name matching above additionally excludes
+            # the empty-key spelling, which no keyed ref can mint.
+            if family == other or family.startswith(f"{other}:") or other.startswith(f"{family}:"):
+                return family
+    return None
+
+
+def _rule_run_reservation_overlap(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
+    """E23 (the run-scoped SELF-DEADLOCK'S REFUSAL): a workflow's
+    ``run_reservations`` must not overlap the reservations any of its own
+    nodes, route arms, chain steps or terminal effects acquire. The run holds
+    its run-level buckets for as long as it lives, so an overlapping node
+    declaration makes the run wait on a bucket it holds itself — a deadlock no
+    retry, sweep or operator action can break, and one that only appears under
+    contention in production. The check is both ways and both shapes: an exact
+    bucket-name collision, and a keyed base name against a concrete bucket
+    under it (static ``"tenant:foo"`` vs keyed ``"tenant"``), plus a finite
+    cohort's own buckets and two keyed families whose namespaces nest."""
+    declarations = tuple(getattr(compiled, "run_reservations", ()))
+    if not declarations:
+        return []
+    run_coverage = _reservation_coverage(declarations)
+    diagnostics: list[WorkflowValidationError] = []
+    for site in iter_reservation_declaration_sites(compiled):
+        if not site.declarations:
+            continue
+        bucket = _reservation_collision(run_coverage, _reservation_coverage(site.declarations))
+        if bucket is None:
+            continue
+        diagnostics.append(
+            WorkflowValidationError(
+                "E23-run-reservation-overlap",
+                "error",
+                f"workflow {compiled.name!r} declares run_reservations overlapping "
+                f"{site.label}: both cover the bucket {bucket!r}. A run holds its "
+                "run-level reservations for as long as it lives, so the node would "
+                "wait on a bucket its own run holds — a deadlock no retry, sweep or "
+                "operator action can break. Give the node its own bucket, or drop "
+                "the run-level declaration and rely on the node's own reservation",
             )
         )
     return diagnostics

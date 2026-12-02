@@ -587,6 +587,52 @@ def test_reservations_template_held_slots_with_job_links(
     assert "worker-1" in html
 
 
+def test_reservations_template_renders_run_coupled_hold_metadata(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """reservations.html renders a root-coupled hold with the run link, the
+    workflow, the root status, the acquisition age, and the run label — the
+    fields the ops page hands it for a seat a whole workflow run owns."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    env = bundle.templates
+    template = env.get_template("reservations.html")
+    acquired = datetime.now(UTC) - timedelta(minutes=3)
+    html = template.render(
+        reservations=[
+            {
+                "bucket_name": "tenant-lock",
+                "configured_slots": 1,
+                "lease": "0:00:30",
+                "held_count": 1,
+                "free_count": 0,
+                "total_slots": 1,
+            },
+        ],
+        reservations_installed=True,
+        notice_text="",
+        held_slots=[
+            {
+                "bucket_name": "tenant-lock",
+                "slot_index": 0,
+                "job_id": "run-42",
+                "held_by_worker_id": None,
+                "acquired_at": acquired,
+                "lease_expires_at": None,
+                "workflow": "tenant_ingest",
+                "root_status": "running",
+                "root_coupled": True,
+            },
+        ],
+    )
+    assert "/workflows/run-42" in html
+    assert "/jobs/run-42" not in html
+    assert "tenant_ingest" in html
+    assert "root running" in html
+    assert "workflow run (root-coupled)" in html
+    assert "minutes ago" in html
+
+
 def test_reservations_template_empty(monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool) -> None:
     """reservations.html shows 'No reservation buckets registered' when list is empty."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
@@ -1443,6 +1489,65 @@ async def test_reservations_page_with_configured_reservations(
     assert free_chip is not None and free_chip.group(1) == "2", (
         f"the free-slot count chip must carry the real free roll-up: {free_chip and free_chip.group(1)!r}"
     )
+
+
+async def test_reservations_page_names_a_root_coupled_run_hold(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A run-coupled hold (a whole run's exclusion) reads as what it is: the run
+    id linked to the run page, its workflow and root status, and the hold's own
+    acquisition age — never the page's `None`/`None` worker-lease shape. An
+    ordinary worker-held slot in the same bucket keeps rendering as a job link."""
+    schema = module_pg_schema.schema_name
+    bucket = f"run-coupled-{new_base62()}".lower()
+    run_id = new_uuid()
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, status, step_key, metadata, max_attempts, retry_kind) "
+        "VALUES ($1, 'wf', 'default', '{}'::jsonb, 'running', '__flow__', $2::jsonb, 1, "
+        "'transient')",
+        run_id,
+        '{"workflow": "tenant_ingest"}',
+    )
+    now = datetime.now(UTC)
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".reservation_slots '
+        "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, lease_expires_at) "
+        "VALUES ($1, 0, $2, NULL, $3, NULL)",
+        bucket,
+        run_id,
+        now - timedelta(minutes=2),
+    )
+    worker_slot_job = new_uuid()
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".reservation_slots '
+        "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, lease_expires_at) "
+        "VALUES ($1, 1, $2, $3, $4, $5)",
+        bucket,
+        worker_slot_job,
+        new_uuid(),
+        now,
+        now + timedelta(seconds=30),
+    )
+    app = _ops_app(module_pg_pool, schema)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.get("/reservations")
+
+    assert resp.status_code == 200
+    body = resp.text
+    assert f"/workflows/{run_id}" in body, "the run-coupled hold is not linked to its run"
+    assert f"/jobs/{run_id}" not in body, "a run-coupled hold was linked as a job"
+    assert "tenant_ingest" in body
+    assert "root running" in body
+    assert "workflow run (root-coupled)" in body
+    # The hold age is the acquired_at stamp rendered against the database clock.
+    assert re.search(r"\d+ minutes? ago", body), "the hold's age never rendered"
+    # The ordinary worker-held slot beside it is unchanged: a job link, its worker.
+    assert f"/jobs/{worker_slot_job}" in body
 
 
 async def test_reservations_page_table_missing(

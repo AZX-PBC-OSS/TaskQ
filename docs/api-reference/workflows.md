@@ -259,8 +259,48 @@ a terminal flow's claim still admits). `on_exhausted="fail"`
 terminal-fails the flow and enqueues NOTHING.
 
 The workflow declaration: `@app.workflow(name, *, capture="none" |
-"errors-only" | "all" = "errors-only", redact=None)` — §10.3's policies
-per workflow. The redact hook **post-composes on the default chain's
+"errors-only" | "all" = "errors-only", redact=None, run_reservations=None)`
+— §10.3's policies per workflow. `run_reservations=` declares buckets the
+whole RUN holds instead of one claimed node (a bucket name, a
+`ConcurrencyReservation`, a `KeyedReservationRef` resolved from the run's
+input, or a `FiniteReservationCohort`): `create_flow` resolves them once
+from the run's input, stamps the sorted concrete names on the root
+(`metadata.run_reservations`, which `root_metadata_extra=` may not write),
+and stamps `required_worker_schema = 3` so a pre-upgrade worker refuses the
+run instead of ignoring its exclusion. The seat is a `reservation_slots`
+row keyed by the run's root id with NO worker lease and NO expiry: it is
+held from the run's first admitted node to its root's terminal — across
+worker crashes, drains, retry backoff, human holds and timers — released by
+the root-terminalising doors (and eagerly by the node whose terminal leaves
+no live work), stolen by the next acquisition when its run is dead, and
+swept by the maintenance leader's `wf_run_reservation_reclaim`. Every
+release honours the cooperative-cancel barrier: the root must be terminal
+and no reservation-scoped node may still be running under a live lease.
+A run-level bucket that overlaps one the graph's own nodes, route arms,
+chain steps or terminal effects acquire is refused at compile
+(`E23-run-reservation-overlap`); a child spawned under a live ancestor
+holding one of its buckets is refused at `ctx.spawn_flow` with
+`RunReservationAncestorConflictError` (see below). A guarded run is
+FLEET-ONLY: `FlowRunner.drive(execute=True)` refuses it with
+`WorkflowWorkerCapabilityError`, and a denied waiter parks as a capacity
+denial on the capped jittered ladder (`1s → 30s`, ±20%) keyed on its row's
+`rate_limit_blocked_count`.
+
+`taskq.workflows.RunReservationAncestorConflictError` — the typed refusal
+of a nested run that would wait on a bucket its own live ancestor holds.
+Two faces, one class: `ctx.spawn_flow` raises it BEFORE the child's rows
+exist when the child's buckets resolve at spawn time, and the admission
+gate raises it for a child whose bucket only resolves at run time (a
+per-record/chain step) once the ancestor walk proves the deadlock — every
+link waiting on the child below through an unbounded `ChildHandle.wait()`
+and the ancestors holding every slot of the denied bucket. In the runtime
+case the child's node fails on its FIRST attempt (`snooze_count` stays 0,
+no retry budget spent) and the child run terminalises failed, which wakes
+the waiting parent's join with `ChildFailed`. The walk is full-depth and
+cycle-safe; a fire-and-forget spawn, a bounded or expired wait, a terminal
+ancestor, or a non-ancestor slot holder are ordinary contention instead.
+The redact hook
+**post-composes on the default chain's
 output** (chain → hook, unconditional): it can only redact MORE, never
 less — a hook that returns raw fixture text still lands a MASKED row
 (the pin: an un-redacted canary never reaches a row).
@@ -302,9 +342,9 @@ refuses two different declarations for one actor name.
 Runs in pytest, CI, and at worker boot; RETURNS the diagnostics — the
 one-pass report as a tuple of validation errors, EMPTY when clean (the
 zero-warning budget a doc example claims is assertable against the
-return); the ERROR-class diagnostics also raise. The TWENTY-EIGHT rules
+return); the ERROR-class diagnostics also raise. The TWENTY-NINE rules
 shipped (read
-from `taskq/workflows/api/_validate.py`'s `_run_rules` — E1–E20, E22, W1, the
+from `taskq/workflows/api/_validate.py`'s `_run_rules` — E1–E20, E22, E23, W1, the
 two W2 faces, W3, W4, W5, and W6), each classified —
 **the zero-false-positive doctrine: over-refusing valid graphs is the
 compile's version of over-rejection.**
@@ -332,6 +372,7 @@ compile's version of over-rejection.**
 | `E19-cache-exit-body` | error | `cache=True` on an Exit-returning body — the sentinel terminalizes through the exit finalize, which the success-only store never sees: the cache silently no-ops (every run re-executes the body while the operator believes it caches) |
 | `E20-cache-unverifiable-source` | error | `cache=True` on a body whose own source is not verifiable (a builtin, a partial, an exec'd fragment) — the address requires the code-version canon and the pre-refusal shape was the SILENTLY uncached step: the wiring accepted `cache=True`, every run re-executed the body, the only trace a log line. The refusal is deterministic (the claim path's hash reads the same source through the same seam) |
 | `E22-skip-fan-out-source` | error | `skip=` on a fan-out SOURCE (a node carrying `map_item`/`map_arms`, or the parent of the derived `map_join` the fork writes) — the first time the predicate returns true the dispatch-time skip finalizes the source `succeeded` WITHOUT spawning its fork, so the derived `<source>.join` row never exists: a downstream consumer reserved on that join waits forever (the root stands `running` with no error row anywhere), and a terminal map reads `succeeded` over a `result()` of `None`. Refused at the `map_source` / `route` attachment; the runner's graph-aware guard terminal-fails a graph mutated after construction. Return `[]` from the source body instead (the empty join fires immediately with the honest `[]`) |
+| `E23-run-reservation-overlap` | error | a workflow's `run_reservations` bucket that overlaps one its own nodes, route arms, chain steps or terminal effects acquire — the run holds its run-level buckets for as long as it lives, so the node waits on a bucket its own run holds: a self-deadlock no retry, sweep or operator action can break. Checked as an exact bucket-name collision, as a keyed base name against a concrete bucket under it (`tenant` covers `tenant:foo`, in either direction), and over a finite cohort's own declared keys |
 | `W6-actor-queue-cohort` | warning | THE DERIVED JOIN'S COHORT LAW (the docshelf adoption team's F3): a ROUTE attachment whose derived join (the verb's `queue=`, default `default`) differs from the SOURCE NODE's own queue under the SAME actor splits one actor name over two queues — `actor_config` is keyed by actor (one queue per actor), so a FLEET deployment's boot projection will refuse the graph (or strand its rows) at 3am. This rule reports the conflict AT THE WIRING instead (the W2 precedent's severity: probably wrong, never a refusal — the boot projection's one-queue law stays the refusal door). The remedy for a fleet deployment: DISTINCT actor names per queue (the arm's `RouteArm(actor=..., queue=...)`), or wire the route's `queue=` to the source's own. The plain map's explicit `queue=` (the doc-ingest guide's Shape-4 knob) is an explicit author placement, not the ambush — it stays silent here |
 | `W1-eternal-wait` | warning | a gate with no declared timeout — "a workflow that waits forever on a human is a support ticket" |
 | `W2-unknown-queue` | warning | a node projected onto a queue this app cannot see (the actor-not-found parking shape, named at validate) |

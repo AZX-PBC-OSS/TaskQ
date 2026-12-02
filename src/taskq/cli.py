@@ -4665,7 +4665,7 @@ def flows_status(
 async def _flows_status(
     settings: TaskQSettings, run_id: str, *, app_ref: str | None = None
 ) -> None:
-    from taskq.workflows._cli import FlowNodeRow, format_flow_status
+    from taskq.workflows._cli import FlowNodeRow, FlowRunHoldRow, format_flow_status
     from taskq.workflows._sql import WorkflowSql
     from taskq.workflows.api._validate import WorkflowValidationError
 
@@ -4676,8 +4676,11 @@ async def _flows_status(
     try:
         root = await conn.fetchrow(
             f"SELECT status, actor, metadata->>'workflow' AS workflow, "  # noqa: S608  # Why: schema identifier-validated above.
-            "cancel_requested_at FROM "
-            f"\"{settings.schema_name}\".jobs WHERE id = $1 AND step_key = '__flow__'",
+            "cancel_requested_at, "
+            "CASE WHEN jsonb_typeof(metadata->'run_reservations') = 'array' "
+            "THEN ARRAY(SELECT jsonb_array_elements_text(metadata->'run_reservations')) "
+            "END AS run_reservations "
+            f"FROM \"{settings.schema_name}\".jobs WHERE id = $1 AND step_key = '__flow__'",
             parsed,
         )
         if root is None:
@@ -4705,6 +4708,19 @@ async def _flows_status(
             "WHERE workflow_id = $1 AND status = 'held'",
             parsed,
         )
+        # The run's own seats are read ONLY for a run that adopted
+        # run_reservations: an ordinary run's status pays no extra round trip.
+        run_reservations = list(root["run_reservations"] or ())
+        run_holds: list[Any] = []
+        if run_reservations:
+            run_holds = await conn.fetch(
+                "SELECT bucket_name, slot_index, acquired_at FROM "  # noqa: S608  # Why: schema identifier-validated above.
+                f'"{settings.schema_name}".reservation_slots '
+                "WHERE job_id = $1 "
+                "AND held_by_worker_id IS NULL AND lease_expires_at IS NULL "
+                "ORDER BY bucket_name, slot_index",
+                parsed,
+            )
     finally:
         await close_conn_bounded(conn, "flows-status", CLOSE_TIMEOUT_SECS)
 
@@ -4777,6 +4793,17 @@ async def _flows_status(
         # the run's own rows' stamps — one coherent drift section with the
         # stranded face above.
         code_version_stamps=stamps,
+        # the run's strict-exclusion declaration and its live seats (empty for
+        # every run that declared none, which then renders no section at all).
+        run_reservations=run_reservations,
+        run_holds=[
+            FlowRunHoldRow(
+                bucket_name=row["bucket_name"],
+                slot_index=int(row["slot_index"]),
+                acquired_at=row["acquired_at"],
+            )
+            for row in run_holds
+        ],
     ):
         typer.echo(line)
 

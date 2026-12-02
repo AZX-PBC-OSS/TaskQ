@@ -663,7 +663,7 @@ async def test_the_assembled_hot_path_serves_concurrent_cached_childflow_and_emi
 
         # The backoff buys savings, never stalled completion: the waiter
         # observes the finished run on its next pass. The bound prices the
-        # pass itself (the ceiling sleep + six sweep arms over a container
+        # pass itself (the ceiling sleep + the sweep arms over a container
         # four loaded workers share), not a wall-clock ideal; a wedged
         # waiter would never return at all.
         assert await asyncio.wait_for(waiter, timeout=30.0) == "terminal"

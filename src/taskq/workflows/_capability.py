@@ -1,9 +1,11 @@
 """Internal workflow execution-schema capability primitives.
 
 Schema level 1 contains the physical claim trigger and direct-driver refusal;
-level 2 additionally implements guarded durable terminal effects. The boot
-stamp below is the level this build actually implements, never an operator
-override.
+level 2 additionally implements guarded durable terminal effects; level 3
+additionally implements workflow run-scoped strict reservations
+(``run_reservations``), which a pre-level-3 worker would silently ignore. The
+boot stamp below is the level this build actually implements, never an
+operator override.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ if TYPE_CHECKING:
     from taskq.workflows.api._runner import FlowRunner
     from taskq.workflows.ledger import RunClaim
 
-WORKFLOW_EXECUTION_SCHEMA: Final[int] = 2
+WORKFLOW_EXECUTION_SCHEMA: Final[int] = 3
 #: The workflow execution-schema level THIS build implements. Worker boot
 #: stamps exactly this value; it is raised only by the package that genuinely
 #: implements the level's semantics, never by configuration.

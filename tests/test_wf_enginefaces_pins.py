@@ -181,6 +181,9 @@ class _CountingConn:
             "actor": "wf-scenario",
             "workflow": "drill_hang",
             "cancel_requested_at": None,
+            # The root's strict-exclusion stamp, selected by the same read: an
+            # ordinary run declares none, so the status pays no extra query.
+            "run_reservations": None,
         }
 
     async def fetch(self, sql: str, *args: object) -> Any:

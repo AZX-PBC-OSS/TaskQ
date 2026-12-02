@@ -116,11 +116,25 @@ from taskq.workflows._sql_progress import (
     PROGRESS_STATE_UPSERT_SQL,
     PROGRESS_STREAM_APPEND_TRIM_SQL,
 )
+from taskq.workflows._sql_run_reservation import (
+    RECLAIM_DEAD_RUN_SLOTS_LOCK_SQL,
+    RECLAIM_LOCKED_DEAD_RUN_SLOTS_SQL,
+    RELEASE_DEAD_RUN_SLOTS_LOCK_SQL,
+    RUN_RESERVATION_ACQUIRE_BUCKET_SQL,
+    RUN_RESERVATION_ANCESTOR_DEADLOCK_SQL,
+    RUN_RESERVATION_BACKLOG_SQL,
+    RUN_RESERVATION_CLAIM_LOCKED_SLOT_SQL,
+    RUN_RESERVATION_LIVE_WORK_SQL,
+    RUN_RESERVATION_LOCK_STEAL_CANDIDATE_SQL,
+    RUN_RESERVATION_ROOT_LOCK_SQL,
+    RUN_RESERVATION_SLOT_COUNT_SQL,
+)
 from taskq.workflows._sql_status import (
     WORKFLOW_MAP_PROGRESS_SOURCES_SQL,
     WORKFLOW_MAP_PROGRESS_SQL,
     WORKFLOW_NODES_SQL,
     WORKFLOW_ROLLUP_SQL,
+    WORKFLOW_ROOT_MAINTAIN_ONE_SQL,
     WORKFLOW_ROOT_MAINTAIN_SQL,
 )
 from taskq.workflows._sql_sweep import (
@@ -294,6 +308,28 @@ class WorkflowSql:
     workflow_map_progress: str
     workflow_map_progress_sources: str
     workflow_root_maintain: str
+    #: The same derivation for ONE run the caller names (the eager release's
+    #: own root) — one bound parameter, the run id, instead of a batch window.
+    workflow_root_maintain_one: str
+    # The run-reservation lifecycle (``_sql_run_reservation``): the O(1)
+    # liveness probe the eager release short-circuits on, the multi-bucket
+    # acquire (one bucket per round trip, all inside the caller's transaction so
+    # a denial rolls the whole acquisition back), the transactional release the
+    # terminalization doors defer to, the bounded reclaim sweep, and the leader
+    # backlog read behind the two run-hold gauges.
+    run_reservation_live_work: str
+    run_reservation_root_lock: str
+    run_reservation_acquire_bucket: str
+    run_reservation_lock_steal_candidate: str
+    run_reservation_claim_locked_slot: str
+    run_reservation_slot_count: str
+    #: The denied child flow's structural self-deadlock probe: does the waiting
+    #: ancestor chain hold every slot of the bucket it was denied?
+    run_reservation_ancestor_deadlock: str
+    release_dead_run_slots_lock: str
+    reclaim_dead_run_slots_lock: str
+    reclaim_locked_dead_run_slots: str
+    run_reservation_backlog: str
     # The progress surface (the two-channel persistence + the faces).
     progress_state_upsert: str
     progress_stream_append: str
@@ -447,6 +483,18 @@ class WorkflowSql:
             workflow_map_progress=render(WORKFLOW_MAP_PROGRESS_SQL),
             workflow_map_progress_sources=render(WORKFLOW_MAP_PROGRESS_SOURCES_SQL),
             workflow_root_maintain=render(WORKFLOW_ROOT_MAINTAIN_SQL),
+            workflow_root_maintain_one=render(WORKFLOW_ROOT_MAINTAIN_ONE_SQL),
+            run_reservation_live_work=render(RUN_RESERVATION_LIVE_WORK_SQL),
+            run_reservation_root_lock=render(RUN_RESERVATION_ROOT_LOCK_SQL),
+            run_reservation_acquire_bucket=render(RUN_RESERVATION_ACQUIRE_BUCKET_SQL),
+            run_reservation_lock_steal_candidate=render(RUN_RESERVATION_LOCK_STEAL_CANDIDATE_SQL),
+            run_reservation_claim_locked_slot=render(RUN_RESERVATION_CLAIM_LOCKED_SLOT_SQL),
+            run_reservation_slot_count=render(RUN_RESERVATION_SLOT_COUNT_SQL),
+            run_reservation_ancestor_deadlock=render(RUN_RESERVATION_ANCESTOR_DEADLOCK_SQL),
+            release_dead_run_slots_lock=render(RELEASE_DEAD_RUN_SLOTS_LOCK_SQL),
+            reclaim_dead_run_slots_lock=render(RECLAIM_DEAD_RUN_SLOTS_LOCK_SQL),
+            reclaim_locked_dead_run_slots=render(RECLAIM_LOCKED_DEAD_RUN_SLOTS_SQL),
+            run_reservation_backlog=render(RUN_RESERVATION_BACKLOG_SQL),
             progress_state_upsert=render(PROGRESS_STATE_UPSERT_SQL),
             progress_stream_append=render(PROGRESS_STREAM_APPEND_TRIM_SQL),
             progress_ring_prune=render(PROGRESS_RING_PRUNE_SQL),

@@ -847,6 +847,16 @@ arms off):
 * `wf_nodeless_root_reap` — the orphan root's belt: a flow root with
   ZERO node rows (the create-atomicity's debris shape) is
   reaped `failed` past the grace — the derivation can never develop it.
+* `wf_run_reservation_reclaim` — the `run_reservations` seat's third
+  defence layer: a root-coupled hold whose root is terminal or gone, and
+  whose graph has drained (the cooperative-cancel barrier), is freed so a
+  run that died holding its bucket cannot deny it forever. The transactional
+  release doors and the acquire-time steal are the first two; this arm is
+  what a crash between them leaves behind. Leader-gated on
+  `workflow_sweeps_capable`, and its backlog is the
+  `taskq.reservation.run_holds{state="live"|"reclaimable"}` split plus
+  `taskq.reservation.oldest_reclaimable_run_hold_seconds` — a non-zero
+  `reclaimable` that does not fall is this arm not landing.
 * `wf_step_cache_retention` — the cross-run step cache's expiry arm
   The cache's own retention: the expired rows pruned (the in-DB TTL's dead weight; the
   freshness decision is the lookup's — the pruner never touches a fresh
@@ -1280,6 +1290,117 @@ worker's dispatch claim is also where the declared `rate_limits=` bind
 rate-limiting guide's "which door honors the buckets"). Any behavior
 that lives at the CLAIM (rate limiting, queue caps, fairness) is a
 fleet-door behavior; the dev-loop door is for the wiring's logic.
+
+## Run-scoped strict exclusion — `run_reservations`
+
+`reservations=` on a NODE bounds that node: the bucket is taken when the node is
+claimed and given back when it terminalises. A run whose exclusion must hold
+across its WHOLE graph — one tenant's import pipeline must never overlap
+another run of the same tenant, even while the two runs' nodes are different —
+declares the buckets on the workflow instead:
+
+```python
+from datetime import timedelta
+
+from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
+
+app = WorkflowApp()
+tenant_imports = ConcurrencyReservation(name="tenant-import", slots=1, lease=timedelta(minutes=30))
+
+
+async def fetch(ctx: StepContext) -> str:
+    return "tenant documents"
+
+
+async def publish(ctx: StepContext, fetched: str) -> str:
+    return fetched
+
+
+@app.workflow("tenant_import", run_reservations=(tenant_imports,))
+def tenant_import() -> Promise[object]:
+    fetched = step(fetch, key="fetch")
+    return build(step(publish, fetched, key="publish"))
+
+
+app.get("tenant_import")  # Compile and validate the guarded declaration.
+```
+
+The declaration reuses the node surface's own union — a bucket name, a
+`ConcurrencyReservation`, a `KeyedReservationRef` (resolved from the run's
+INPUT, one bucket per run), or a `FiniteReservationCohort`. `create_flow`
+resolves it ONCE against the run's input, sorts and de-duplicates the concrete
+names, and stamps them on the root's `metadata.run_reservations`, so every later
+reader — the admission gate, the release doors, the reclaim sweep, the admin's
+reservations page — resolves one set of names from one row. A caller may not
+pass `run_reservations` through `root_metadata_extra`: a hand-written stamp would
+name buckets the declaration never validated.
+
+**The hold is the run's, not the worker's.** The seat is a
+`reservation_slots` row with `job_id` = the run's root id, no worker lease and
+no expiry (`held_by_worker_id IS NULL`, `lease_expires_at IS NULL`), so it is
+owed for exactly as long as the root row is live. Nothing that happens to a
+WORKER can expire it: a `SIGKILL`, a `SIGTERM` drain, a retry backoff, a
+multi-day human hold or a timer all leave the seat with the run. Two runs of one
+`slots=1` bucket therefore never interleave their graphs, and two runs of
+different keyed buckets run at the same time.
+
+**Where the seat is taken and given back.** The admission gate takes the run's
+seats for a claimed node (before the body runs, and only for an attempt the gate
+will actually execute — a fail-closed park never holds a bucket). It is given
+back at every door that terminalises the root, in the same transaction; and the
+node whose terminal leaves no live work behind runs the eager release, so a
+finished run frees its bucket immediately instead of at the next sweep tick. Two
+defence layers back the doors up: an acquisition takes a DEAD run's seat when the
+bucket is full, and the maintenance leader's `wf_run_reservation_reclaim` sweep
+frees what both missed. The release and the reclaim require the run's root to be
+terminal (or gone) AND no reservation-scoped node of the run to still be running
+under a live lease — the COOPERATIVE CANCEL BARRIER, so an operator cancel keeps
+the seat while the cancelled body finishes unwinding.
+
+**The self-deadlock is refused twice.** A run-level bucket that overlaps one a
+node, route arm, chain step or terminal effect of the SAME workflow acquires is
+`E23-run-reservation-overlap` at compile: the node would wait on a bucket its own
+run holds, which no retry or sweep can break. Nested runs cannot be checked
+statically — a child spawned under a live ancestor that already holds the bucket
+would do the same thing — so `ctx.spawn_flow` refuses a child whose own
+reservations (run-level, or any node/arm/chain/effect declaration resolvable at
+spawn time) intersect the live ancestors' buckets, raising
+`RunReservationAncestorConflictError` BEFORE the child's rows exist. A child
+whose bucket only resolves at RUN time — a per-record step, or a chain step
+whose key rides the emitted record — cannot be refused there; it is claimed,
+denied, and proven: the gate walks the ancestor chain (to FULL depth, cycle-safe)
+and, when every link is waiting on the child below through an unbounded
+`ChildHandle.wait()` and the ancestors between them hold every slot of the denied
+bucket, the child's node fails deterministically with
+`RunReservationAncestorConflictError` on its first attempt instead of
+snooze-looping forever — and the waiting parent's join is woken with
+`ChildFailed`. A waived shape stays ordinary contention: a fire-and-forget spawn,
+a bounded `wait(timeout_s=…)`, an expired wait, a terminal ancestor or a
+non-ancestor holder all back off and run once capacity frees.
+
+**Fleet-only execution.** A guarded run stamps `required_worker_schema = 3` on its
+root (and every descendant inherits the floor through the spawn pointer, without
+copying the ancestor's bucket list). A pre-upgrade worker — one booted before the
+`run_reservations` machinery existed — never claims such a row at all (the
+physical claim trigger refuses it), so a rolling deploy can never let an old
+worker run a guarded graph unprotected. The in-process dev-loop door is refused
+outright: `FlowRunner.drive(execute=True)` on a guarded run raises
+`WorkflowWorkerCapabilityError`, naming the fleet as the door that can honour the
+declaration. Ordinary runs are unaffected. The rollout order is in
+[Upgrading](upgrading.md#workflow-run-scoped-strict-reservations-workflow-schema-3).
+
+**Honest handoff latency.** The seat's release has no cross-worker wake channel:
+the run's bucket is handed to the next waiter at the waiter's NEXT claim, and a
+denied waiter parks on a capped, jittered ladder keyed on its row's
+`rate_limit_blocked_count` — **1s, 2s, 4s, 8s, 15s, 30s**, each rung spread by
+±20%, plateauing at 30s. A denial is a CAPACITY denial (the counter climbs, the
+row's `snooze_count` does not move) and never the step-level local retry spin, so
+a saturated bucket costs one claim-and-deny cycle per waiter per rung. The
+practical consequence for an operator: a finished run's bucket is handed on
+within one poll interval if a waiter happens to be claiming then, and otherwise
+at its current rung — up to ~30s on a long-contended bucket. There is no
+sub-second wake, and nothing in this release claims one.
 
 ## The build-time validators
 

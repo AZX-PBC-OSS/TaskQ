@@ -116,7 +116,11 @@ from taskq.workflows.api._runner import (
     WorkflowRunCancelledError,
     WorkflowRunError,
 )
-from taskq.workflows.api._runner_errors import DuplicateSubstepError, EmitOutsideChainSourceError
+from taskq.workflows.api._runner_errors import (
+    DuplicateSubstepError,
+    EmitOutsideChainSourceError,
+    RunReservationAncestorConflictError,
+)
 from taskq.workflows.api._runner_exit import cancel_workflow_run, retry_workflow_node
 from taskq.workflows.chain import (
     DONE,
@@ -183,6 +187,7 @@ __all__ = [
     "RouteArm",
     "RouterNotTotal",
     "RunClaim",
+    "RunReservationAncestorConflictError",
     "SpawnDepthExceededError",
     "SpawnKeyReservedError",
     "SpawnResultModelError",

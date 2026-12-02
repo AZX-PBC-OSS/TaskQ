@@ -36,6 +36,7 @@ from uuid import UUID
 
 import structlog
 
+from taskq.backend._protocol import ConnLike
 from taskq.backend.clock import Clock
 from taskq.constants import (
     DEFAULT_RESERVATION_BACKOFF,
@@ -866,9 +867,25 @@ class ConcurrencyReservation:
         EXCLUDED.keyed`` skips the write entirely when a static ensure meets
         static rows: nothing would change, and the skipped UPDATE leaves no
         dead tuple behind on a table every worker boot hits.
+
+        Callers that ALREADY hold a connection (and often a transaction) must
+        use :meth:`ensure_slots_on` instead: checking a second connection out of
+        the same pool while holding one turns pool saturation into a
+        self-deadlock bounded only by the checkout's timeout.
         """
         async with pool.acquire(timeout=timeout) as conn:
-            await conn.execute(self._ensure_sql, self._name, self._slots, self._keyed)
+            await self.ensure_slots_on(conn)
+
+    async def ensure_slots_on(self, conn: "asyncpg.Connection | ConnLike") -> None:
+        """The same idempotent pre-allocation on a connection the caller owns.
+
+        The caller owns the bound (its ``command_timeout``/statement timeout) and
+        the transaction, so this method neither checks a connection out nor
+        commits: a caller inside a transaction gets the materialisation in that
+        transaction, and a saturated pool can never deadlock against a
+        connection the caller is holding.
+        """
+        await conn.execute(self._ensure_sql, self._name, self._slots, self._keyed)
 
     async def slot_rows_exist(
         self,

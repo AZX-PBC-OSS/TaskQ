@@ -51,8 +51,10 @@ from taskq.backend._protocol import (
     Backend,
     CancelPhase,
     ConnLike,
+    DenialReason,
     EnqueueArgs,
     JobRow,
+    SnoozeOutcome,
 )
 from taskq.backend.clock import Clock
 from taskq.client._enqueuer import SubJobEnqueuer, _parent_job_id_var, _parent_tags_var
@@ -1063,6 +1065,8 @@ async def _release_unstarted_row(
     cancel_fallback: (
         Callable[[], Awaitable[Literal["cancelled", "noop", "failed", "not_workflow"]]] | None
     ) = None,
+    outcome: SnoozeOutcome = "snoozed",
+    denial_reason: DenialReason = "capacity",
 ) -> str | None:
     """Release a pre-registration row and finish any cancel fall-through.
 
@@ -1099,6 +1103,13 @@ async def _release_unstarted_row(
     of its own after all), so this release's generic fenced terminal is the
     writer and runs in its place.
 
+    *outcome* and *denial_reason* say WHY the row is going back, which is what
+    the snooze statement keys its counters on: an admission denial
+    (``"reservation_denied"`` / ``"rate_limit_denied"``) tallies
+    ``rate_limit_blocked_count`` and leaves ``snooze_count`` alone, so a row
+    that starved for capacity never reads as one that asked to wait. The
+    default is the ordinary snooze every other arm writes.
+
     The caller owns this whole sequence through cancellation
     (:func:`taskq._shield.shield_until_complete`); neither write is detached
     from the pool it needs.
@@ -1112,6 +1123,8 @@ async def _release_unstarted_row(
             snooze_for,
             metadata_update=metadata_update,
             progress_seq=terminal_seq,
+            outcome=outcome,
+            denial_reason=denial_reason,
             attempt=job.attempt,
             claim_epoch=job.claim_epoch,
         )
@@ -1166,16 +1179,16 @@ async def _release_unstarted_row(
             failed_kind=f"{kind_prefix}_cancel_failed",
         )
 
-    outcome = await (cancel_fallback() if cancel_fallback is not None else _generic_terminal())
-    if outcome == "not_workflow":
+    settled = await (cancel_fallback() if cancel_fallback is not None else _generic_terminal())
+    if settled == "not_workflow":
         # The substituted protocol refused the row (a workflow seam answering
         # NOT_WORKFLOW for a vanilla row carrying a user flow_id): the generic
         # fenced terminal is this release's own writer, so the row does not
         # stay running with nobody owning it.
-        outcome = await _generic_terminal()
-    if outcome == "cancelled":
+        settled = await _generic_terminal()
+    if settled == "cancelled":
         return "cancelled"
-    return None if outcome == "failed" else "noop"
+    return None if settled == "failed" else "noop"
 
 
 async def _release_shutdown_unstarted(

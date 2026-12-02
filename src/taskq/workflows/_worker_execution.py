@@ -66,7 +66,7 @@ from taskq.obs import get_logger
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.reservation import ConcurrencyReservation
-from taskq.workflows._policy import FiniteReservationCohort
+from taskq.workflows._policy import FiniteReservationCohort, iter_reservation_declaration_sites
 from taskq.workflows._sql_claim import current_claim_join
 from taskq.workflows._worker_deps import (
     prepare_worker_deps,
@@ -97,6 +97,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CancelVerdictResult",
+    "ClaimedFlowHeader",
     "FlowExecution",
     "WorkflowActorCapacityConflictError",
     "WorkflowActorQueueConflictError",
@@ -109,6 +110,7 @@ __all__ = [
     "get_compiled_workflow",
     "iter_imported_apps",
     "project_workflow_actor_configs",
+    "read_claimed_flow_header",
     "record_compiled",
     "register_app",
     "reload_worker_workflow_state",
@@ -126,25 +128,47 @@ logger = get_logger(__name__)
 #: workflow node at all, and whether this call's fenced terminal landed.
 CancelVerdictResult = Literal["not_workflow", "applied", "fenced"]
 
-#: The node-row read the execution door makes: the claimed row's step
-#: identity (the dispatch decode drops ``step_key``/``map_index`` — the
-#: vanilla JobRow has no fields for them) + the flow root's stamped
-#: workflow name + the run's stamped priority override (the wf-priority
-#: fix — ``create_flow(priority=…)`` wrote it; the door's fork builds
-#: resolve it as the precedence law's first level) + the root's own id,
-#: the existence leg the door classifies a missing root row on (a NULL
-#: here is absent durable state, never an unstamped name) + the root's
-#: payload (the run's ``ctx.input``, folded in so the step's context
-#: costs no second query), one bounded primary-key round trip per
-#: claimed flow row (the same cost class the leader's fire arm pays for
-#: the same stamped name).
+#: The node-row read the admission gate and the execution door SHARE — one
+#: bounded primary-key round trip per claimed flow row, made once and carried
+#: into the runner. It returns the claimed row's step identity (the dispatch
+#: decode drops ``step_key``/``map_index`` — the vanilla JobRow has no fields for
+#: them), the flow root's stamped workflow name, its status, its
+#: ``run_reservations`` declaration (the run's strict-exclusion buckets), its
+#: ``parent_flow_id`` lineage (the child-flow leg of the ancestor-deadlock
+#: probe), its priority override (``create_flow(priority=…)`` — the door's fork
+#: builds resolve it as the precedence law's first level), the root's own id
+#: (the existence leg the door classifies a missing root row on — a NULL here is
+#: absent durable state, never an unstamped name), and the root's payload (the
+#: run's ``ctx.input``, folded in so the step's context costs no second query).
+#:
+#: ``run_reservations`` is unnested ONLY when it is an array, so a hand-crafted
+#: non-array stamp yields NULL here (the caller's fail-closed arm reads the
+#: ``run_reservations_malformed`` flag to tell that from "declared none")
+#: instead of raising mid-read.
 _CLAIMED_NODE_READ_SQL_TEMPLATE = """
 -- Classify BEFORE casting: vanilla metadata.flow_id is free-form text, so a
 -- non-node must be able to reach the step_key refusal without a UUID cast error.
 SELECT j.step_key, j.map_index,
        root.id AS root_id,
+       root.status::text AS root_status,
        root.metadata->>'workflow' AS workflow,
        root.metadata->>'wf_priority' AS wf_priority,
+       root.metadata->>'parent_flow_id' AS parent_flow_id,
+       CASE WHEN jsonb_typeof(root.metadata->'run_reservations') = 'array'
+            THEN ARRAY(
+                SELECT jsonb_array_elements_text(root.metadata->'run_reservations')
+            )
+       END AS run_reservations,
+       (root.metadata ? 'run_reservations'
+        AND CASE
+            WHEN jsonb_typeof(root.metadata->'run_reservations') = 'array'
+            THEN EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(root.metadata->'run_reservations') AS entry(value)
+                WHERE jsonb_typeof(entry.value) <> 'string'
+            )
+            ELSE TRUE
+        END) AS run_reservations_malformed,
        -- the run's declared input, read HERE so a step's ctx.input costs no
        -- second round trip (the root row is already joined).
        root.payload AS flow_payload
@@ -170,6 +194,12 @@ SELECT CASE WHEN j.step_key IS NOT NULL AND j.step_key <> '__flow__'
             THEN (j.metadata->>'flow_id')::uuid END AS flow_id,
        j.step_key, j.map_index, j.status::text AS status,
        root.metadata->>'workflow' AS workflow,
+       -- Whether this run adopted run_reservations, read off the root in the
+       -- same round trip: the cancelled terminal is a node terminal, so it is
+       -- one of the doors that can leave a guarded run with nothing live — the
+       -- eager release's gate must cost no extra query and must not depend on
+       -- the workflow name resolving in this process.
+       (root.metadata ? 'run_reservations') AS run_reserved,
        j.attempt, j.claim_epoch, j.locked_by_worker,
        -- THE DURABLE CAUSE of a cooperative cancel: a node a peer's failure
        -- (or a loop's exhaustion) marked while the run's root still runs
@@ -337,6 +367,93 @@ class FlowExecution(NamedTuple):
     flow_id: str
 
 
+class ClaimedFlowHeader(NamedTuple):
+    """One claimed flow row's admission header, read once per attempt.
+
+    The fleet admission gate and the execution door both need it — the gate to
+    admit the row against its run's strict-exclusion buckets and carry them into
+    the workflow's lineage, the door to resolve the body, the priority and the
+    run's input — so it is read ONCE (:func:`read_claimed_flow_header`) and
+    carried, never re-read per step.
+
+    ``step_key is None``: the row is not a workflow node (a vanilla row carrying
+    a free-form ``flow_id``). ``root_id is None``: the run's ``__flow__`` root
+    row is gone. ``workflow_name is None`` on a node means the root carries no
+    workflow stamp. ``run_reservations_malformed`` says the root's
+    ``run_reservations`` stamp exists but is not an array of names — the
+    admission gate's fail-closed arm, never a silent "declared none".
+    """
+
+    step_key: str | None
+    map_index: int | None
+    root_id: UUID | None
+    root_status: str | None
+    workflow_name: str | None
+    run_priority: str | None
+    parent_flow_id: UUID | None
+    run_reservations: tuple[str, ...]
+    run_reservations_malformed: bool
+    flow_payload: object
+
+    @property
+    def is_node(self) -> bool:
+        """Whether the claimed row is an ordinary workflow node (the only rows
+        that acquire a run's seats)."""
+        return self.step_key is not None and self.step_key != "__flow__"
+
+
+async def read_claimed_flow_header(
+    pool: asyncpg.Pool,
+    schema: str,
+    job_id: JobId,
+    *,
+    acquire_timeout: float | None = None,
+) -> ClaimedFlowHeader | None:
+    """The claimed row's admission header, in one primary-key round trip.
+
+    ``None`` means the row itself is gone (a peer's retention purge between the
+    claim and this read); every other shape is reported as the field it is, so
+    the caller decides — the admission gate admits or parks, and the execution
+    door raises its own typed refusals.
+    """
+    async with (
+        asyncio.timeout(acquire_timeout),
+        pool.acquire(timeout=acquire_timeout) as conn,
+    ):
+        read = await conn.fetchrow(render_sql(_CLAIMED_NODE_READ_SQL_TEMPLATE, schema), job_id)
+    if read is None:
+        return None
+    reservations = cast("tuple[object, ...]", tuple(read["run_reservations"] or ()))
+    names_are_valid = all(isinstance(name, str) for name in reservations)
+    return ClaimedFlowHeader(
+        step_key=read["step_key"],
+        map_index=read["map_index"],
+        root_id=read["root_id"],
+        root_status=read["root_status"],
+        workflow_name=read["workflow"],
+        run_priority=read["wf_priority"],
+        parent_flow_id=_optional_uuid(read["parent_flow_id"]),
+        run_reservations=tuple(name for name in reservations if isinstance(name, str)),
+        run_reservations_malformed=bool(read["run_reservations_malformed"]) or not names_are_valid,
+        flow_payload=read["flow_payload"],
+    )
+
+
+def _optional_uuid(raw: object) -> UUID | None:
+    """A stamped id column as a UUID, ``None`` when it is absent or unparseable.
+
+    The lineage link is engine-written, so an unparseable value is a hand-crafted
+    row: it ends the ancestor walk (the conservative answer — a chain the probe
+    cannot read is never proved to be a deadlock).
+    """
+    if raw is None:
+        return None
+    try:
+        return UUID(str(raw))
+    except ValueError:
+        return None
+
+
 # ── the app registry + the compiled cache ───────────────────────────────
 
 _apps: weakref.WeakSet[object] = weakref.WeakSet()
@@ -426,17 +543,19 @@ def record_compiled(name: str, compiled: object) -> None:
 
     Idempotent by the compile's own law: same module → same graph, and a
     differing body map is refused by the D1 registry's register(). That
-    equality check cannot see a graph's terminal wiring (a ``WorkflowDef``
-    has no terminal), so the ONE variant it cannot refuse is guarded HERE:
-    a same-name re-record over an IDENTICAL body map whose terminal wiring
-    differs. Two apps declaring one name over equal bodies but different
-    terminals must fail closed, never silently flip the graph the
-    deterministic spawn verdict reads ("one name, one graph; a second
+    equality check cannot see terminal wiring or run reservations (a
+    ``WorkflowDef`` has neither), so those variants are guarded HERE: a
+    same-name re-record over an IDENTICAL body map whose terminal wiring or
+    run reservations differ must fail closed, never silently flip the graph
+    the deterministic spawn verdict reads ("one name, one graph; a second
     registration is a coding error, never a shadow").
 
-    A re-record whose body map differs is the registry's own case: a real
-    redeploy is a new process with no prior entry, and a same-process
-    graph swap (the versioning pins' seam) is not a shadow of one graph.
+    The same guard covers the run-reservation declaration: equal bodies and
+    terminal wiring must not let a second app silently change the buckets a
+    spawn target resolves. A re-record whose body map differs is the registry's
+    own case: a real redeploy is a new process with no prior entry, and a
+    same-process graph swap (the versioning pins' seam) is not a shadow of one
+    graph.
 
     Raises :class:`DuplicateWorkflowError` — the projection's boot loop
     records a skipped projection for it rather than crashing, the
@@ -444,14 +563,21 @@ def record_compiled(name: str, compiled: object) -> None:
     existing = _compiled.get(name)
     if existing is not None and existing is not compiled:
         existing_bodies = _compiled_body_map(existing)
+        terminal_changed = getattr(existing, "terminal", None) != getattr(
+            compiled, "terminal", None
+        )
+        run_reservations_changed = getattr(existing, "run_reservations", ()) != getattr(
+            compiled, "run_reservations", ()
+        )
         if (
             existing_bodies is not None
             and existing_bodies == _compiled_body_map(compiled)
-            and getattr(existing, "terminal", None) != getattr(compiled, "terminal", None)
+            and (terminal_changed or run_reservations_changed)
         ):
+            changed = "terminal wiring" if terminal_changed else "run_reservations"
             raise DuplicateWorkflowError(
-                f"workflow {name!r} is already compiled with a different terminal "
-                "wiring over the same body map in this process; one name, one graph "
+                f"workflow {name!r} is already compiled with different {changed} "
+                "over the same body map in this process; one name, one graph "
                 "— a second registration is a coding error, never a shadow"
             )
     _compiled[name] = compiled
@@ -1035,7 +1161,10 @@ def collect_workflow_reservations(
     each node decl's ``ConcurrencyReservation`` INSTANCE is gathered —
     the ``@app.actor(reservations=[...])`` handle's terms flowing through
     the wiring into the decls, the step's own ``reservations=``
-    beside it, the route arms' own declarations too — and every plain
+    beside it, the route arms' own declarations too, the workflow's
+    run-level ``run_reservations=`` among them (one walk —
+    :func:`taskq.workflows._policy.iter_reservation_declaration_sites` — so
+    no acquiring site is invisible here) — and every plain
     ``str`` name is GATHERED BESIDE THEM (the rate-limits collect's
     own second slot): the bootstrap warns when no registry entry backs
     the name (probably a typo, may be registered by a vanilla actor —
@@ -1142,33 +1271,10 @@ def collect_workflow_reservations(
                 ),
             )
             continue
-        for node in compiled.nodes.values():
-            for entry in node.reservations:
-                _take(entry)
-            if node.map_arms is not None:
-                for arm in node.map_arms.values():
-                    # the arm's reservations collect beside the nodes'.
-                    for entry in getattr(arm, "reservations", ()) or ():
-                        _take(entry)
-        for chain in compiled.chains:
-            for step_key in chain.steps:
-                target = chain.resolved_policy(step_key, resolve_names=False)
-                for entry in target.reservation_decls:
-                    _take(entry)
-        from taskq.workflows._effects import collect_terminal_effects
-        from taskq.workflows._policy import resolve_execution_policy
-
-        for registered in collect_terminal_effects(compiled).values():
-            actor = registered.effect.policy.actor
-            queue = registered.effect.policy.queue
-            assert isinstance(actor, str) and isinstance(queue, str)
-            effect_target = resolve_execution_policy(
-                step_policy=registered.effect.policy,
-                compatibility_actor=actor,
-                compatibility_queue=queue,
-                resolve_names=False,
-            )
-            for entry in effect_target.reservation_decls:
+        for entry in compiled.run_reservations:
+            _take(entry)
+        for site in iter_reservation_declaration_sites(compiled):
+            for entry in site.declarations:
                 _take(entry)
     return [by_name[res_name] for res_name in sorted(by_name)], sorted(set(unknown))
 
@@ -1463,6 +1569,7 @@ async def terminalize_operator_cancelled_claim(
         ledger_id=ledger_id,
         ledger_claimed_at=ledger_claimed_at,
         error_class=cancel_class,
+        run_reserved=bool(rec["run_reserved"]),
         acquire_timeout=acquire_timeout,
         prefer_sql=prefer_sql,
     )
@@ -1577,6 +1684,7 @@ async def _write_cancelled_terminal(
     ledger_id: JobId | None,
     ledger_claimed_at: Any,
     error_class: str,
+    run_reserved: bool,
     acquire_timeout: float | None = None,
     prefer_sql: bool = False,
 ) -> bool:
@@ -1585,6 +1693,12 @@ async def _write_cancelled_terminal(
     Returns whether the fenced terminal landed. A refusal (an absent claim
     identity, a row a peer now owns, an already-terminal row) writes nothing
     and is not an error — the row's actual state is the record.
+
+    *run_reserved* is the run's own adoption of ``run_reservations`` (read off
+    its root by the caller's claim read). This terminal is a node terminal like
+    any other, so a guarded run whose last body unwinds here owes its eager
+    run-slot release — the already-terminal post-cooperative-cancel drain — and
+    an ordinary run pays nothing.
 
     *acquire_timeout* bounds the whole downstream settlement — the engine's
     fenced finalize, the wake write and the projection — when the caller holds
@@ -1651,6 +1765,13 @@ async def _write_cancelled_terminal(
     )
     if not final.applied:
         return False
+    if run_reserved:
+        # The cancelled terminal may be the run's last live work (its root
+        # already terminal after the cooperative unwind): the eager release
+        # frees the run's seats now instead of at the next sweep tick.
+        from taskq.workflows._run_reservations import release_run_slots_if_drained
+
+        await release_run_slots_if_drained(pool, wsql, flow_id, acquire_timeout=acquire_timeout)
     if final.intent_created:
         await _finalize_within(
             acquire_timeout,
@@ -1700,6 +1821,8 @@ async def execute_flow_job(
     acquire_timeout: float | None = None,
     on_node_classification: Callable[[bool], None] | None = None,
     prefer_sql: bool = False,
+    header: ClaimedFlowHeader | None = None,
+    admission_refusal: Exception | None = None,
 ) -> FlowExecution:
     """Execute one claimed workflow row on THIS worker.
 
@@ -1725,6 +1848,21 @@ async def execute_flow_job(
     reports whether the claimed row is a workflow node. ``prefer_sql`` declares
     whether *pool* sits behind a transaction-mode pooler.
 
+    ``header`` is the attempt's :class:`ClaimedFlowHeader` when the caller
+    already read it (the fleet admission gate does, on the same claimed row):
+    the door then resolves the body from it instead of paying a second
+    primary-key read. ``None`` = this caller did not (the direct/tool callers,
+    the tests), and the door reads it itself.
+
+    ``admission_refusal`` is a refusal the caller's admission gate PROVED before
+    the body could run (a child flow whose live waiting ancestors hold the
+    bucket it needs — a structural deadlock no retry can break). The door routes
+    it through the runner's ladder, where a deterministic class terminal-fails
+    the node on this attempt with the class on the record and the run's own
+    terminal follows, so the child flow ends rather than snooze-looping. The
+    claim's identity is spent by then, which is why the refusal is settled HERE
+    and not by the caller.
+
     Returns the execution record (:class:`FlowExecution`) — the outcome
     label (``succeeded`` / ``laddered`` / ``held`` / ``deferred`` /
     ``fenced`` — the tail's outcome faces, including control-flow and
@@ -1745,19 +1883,20 @@ async def execute_flow_job(
             f"job {job.id} carries no flow_id in its metadata — the "
             "execution door is for workflow rows only"
         )
-    async with pool.acquire() as conn:
-        read = await conn.fetchrow(render_sql(_CLAIMED_NODE_READ_SQL_TEMPLATE, schema), job.id)
-    if on_node_classification is not None:
-        on_node_classification(
-            read is not None and read["step_key"] is not None and read["step_key"] != "__flow__"
+    claimed = header
+    if claimed is None:
+        claimed = await read_claimed_flow_header(
+            pool, schema, job.id, acquire_timeout=acquire_timeout
         )
-    if read is None or read["step_key"] is None:
+    if on_node_classification is not None:
+        on_node_classification(claimed is not None and claimed.is_node)
+    if claimed is None or claimed.step_key is None:
         raise WorkflowBodyUnresolvableError(
             f"the claimed row {job.id} is gone or carries no step_key — "
             "the execution door resolves workflow rows only"
         )
-    workflow_name = read["workflow"]
-    if read["root_id"] is None:
+    workflow_name = claimed.workflow_name
+    if claimed.root_id is None:
         # The run's ``__flow__`` root row is GONE (retention archived it out
         # from under a surviving child, or the row was deleted outright). The
         # ``LEFT JOIN`` above collapses that to a NULL workflow name, which is
@@ -1799,12 +1938,12 @@ async def execute_flow_job(
     # degrade cascade (``resolve_priority_stamp`` — a stamp a hand-crafted row
     # rendered unparseable or out-of-domain degrades to no override, never a
     # door death).
-    raw_priority: object | None = read["wf_priority"]
+    raw_priority: object | None = claimed.run_priority
     run_priority = resolve_priority_stamp(raw_priority)
     row = {
         "id": job.id,
-        "step_key": read["step_key"],
-        "map_index": read["map_index"],
+        "step_key": claimed.step_key,
+        "map_index": claimed.map_index,
         "payload": job.payload,
         "trace_id": job.trace_id,
         # the dispatch claim's own decode carries the column (the vanilla
@@ -1841,8 +1980,9 @@ async def execute_flow_job(
             attempt=job.attempt,
             claim_epoch=job.claim_epoch,
             run_priority=run_priority,
-            flow_input=decode_flow_input(read["flow_payload"]),
+            flow_input=decode_flow_input(claimed.flow_payload),
             cancel_state=cancel_state,
+            admission_refusal=admission_refusal,
         )
     except WorkflowRootMissingError:
         # THE ROOT-MISSING PASS-THROUGH (A9.2): durable run-root corruption
@@ -1909,11 +2049,11 @@ async def execute_flow_job(
         # failures escape. The root-missing corruption above is the ONE
         # exception: it passes through unwrapped to its own arm.
         raise WorkflowBodyUnresolvableError(
-            f"row {job.id}'s step {read['step_key']!r} is unresolvable in this process: {exc}"
+            f"row {job.id}'s step {claimed.step_key!r} is unresolvable in this process: {exc}"
         ) from exc
     return FlowExecution(
         outcome=outcome,
-        step_key=str(read["step_key"]),
+        step_key=claimed.step_key,
         workflow_name=workflow_name,
         flow_id=str(flow_raw),
     )

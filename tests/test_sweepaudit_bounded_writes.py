@@ -386,6 +386,50 @@ _EXEMPT: dict[str, tuple[str, str]] = {
         "still-non-terminal peer parents, the one flow root) — bounded by "
         "the join's declared fan-in, never the backlog",
     ),
+    "WORKFLOW_ROOT_MAINTAIN_ONE_SQL": (
+        "WHERE f.id = $1::uuid",
+        "the single-run root-maintenance door: the same derivation as the "
+        "sweep's batch shape, keyed to ONE run root by its own primary key "
+        "($1::uuid) instead of a LIMIT-ed window — the write set is that run's "
+        "root row plus, through the CTE, that run's own run-coupled seats, so "
+        "it cannot grow with any backlog",
+    ),
+    "_ROOT_MAINTAIN_ROOTS_ONE": (
+        "WHERE f.id = $1::uuid",
+        "the single-run door's roots window (a fragment of the statement "
+        "registered above): one root, by primary key, never a scan",
+    ),
+    "RUN_RESERVATION_ROOT_LOCK_SQL": (
+        "WHERE id = $1::uuid",
+        "the run-reservation acquire's root seat: a PRIMARY-KEY read whose "
+        "``FOR UPDATE`` locks exactly the acquiring run's own __flow__ row — "
+        "one row, keyed by the run id, never a backlog scan",
+    ),
+    "RUN_RESERVATION_CLAIM_LOCKED_SLOT_SQL": (
+        "WHERE rs.bucket_name = $1",
+        "Statement 2 of the acquire-time dead-hold steal: updates the single "
+        "``(bucket_name, slot_index)`` primary-key row already locked by "
+        "``RUN_RESERVATION_LOCK_STEAL_CANDIDATE_SQL``",
+    ),
+    "RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL": (
+        "WHERE rs.job_id = ANY($1::uuid[])",
+        "the root-locked run-slot release: the caller's bound is the array it "
+        "binds, and each named run holds at most the buckets its own "
+        "declaration named — the row set is bounded by the caller, never by a "
+        "backlog scan",
+    ),
+    "RELEASE_DEAD_RUN_SLOTS_LOCK_SQL": (
+        "WHERE rs.job_id = ANY($1::uuid[])",
+        "Statement 1 of standalone per-flow run-slot release: locks only the "
+        "slots held by the caller's bounded flow_id array",
+    ),
+    "RECLAIM_LOCKED_DEAD_RUN_SLOTS_SQL": (
+        "SELECT * FROM unnest($1::text[], $2::int[])",
+        "Statement 2 of bounded run-slot reclaim and standalone release: "
+        "updates only the exact ``(bucket_name, slot_index)`` pairs locked by "
+        "Statement 1 (capped by ``LIMIT $1`` in ``RECLAIM_DEAD_RUN_SLOTS_LOCK_SQL`` "
+        "or the caller's flow_id array in ``RELEASE_DEAD_RUN_SLOTS_LOCK_SQL``)",
+    ),
     "WF_FLOW_FAILED_GATED_SQL": (
         "WHERE f.id = $1::uuid",
         "the root's own gated failure (N1): ONE row — the flow root keyed "

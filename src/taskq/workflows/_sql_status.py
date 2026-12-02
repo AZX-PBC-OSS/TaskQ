@@ -5,9 +5,18 @@ a current-status source), the per-node
 variant (the admin page's read, by run id — bounded), the fleet
 wf-progress sampler (the maintenance leader's gauge read, deriving the
 node-state classes IN the query — the gauge's contract is the
-derivation's), and the per-map
+derivation's), the per-map
 done/total (the counter's complement, computed IN the query — not a
-second instrument, one fewer series to keep consistent).
+second instrument, one fewer series to keep consistent), and the
+root-maintenance derivation whose two doors (the sweep's batch window and
+the eager release's single run) also carry the run_reservations release.
+
+It is also the home of the run-membership and run-coupled-hold predicates:
+the ordinary-member exclusion, the hold's shape, the cooperative-cancel
+barrier, and the release CTE the statement-scoped terminalization doors
+embed — one spelling each, so a door's release, the acquire's steal, the
+standalone release and the reclaim sweep cannot disagree about which seats
+are free.
 
 The schema identifier is the only interpolated value (validated at
 WorkflowSql.build); every caller-controlled value uses ``$N`` positional
@@ -18,7 +27,16 @@ from __future__ import annotations
 
 from typing import Final
 
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
+
+#: The terminal-status SQL set as a literal, derived from the state machine's
+#: own vocabulary so a status added there is terminal for these reads without a
+#: second edit. A literal rather than the bundle's ``{terminal}`` token because
+#: the predicates built here are shared by statements on BOTH render paths — the
+#: bundle's (which substitutes ``{terminal}``) and the runner's plain replace
+#: (which does not).
+TERMINAL_STATUS_SQL: Final[str] = "(" + ",".join(f"'{s}'" for s in sorted(TERMINAL_STATUSES)) + ")"
 
 
 # ── the ordinary workflow graph member ───────────────────
@@ -41,6 +59,143 @@ def ordinary_member_predicate(alias: str) -> str:
         f"NOT ({alias}.metadata ? 'wf_after_terminal_effect')"
         f" AND {alias}.step_key <> '{WF_LOOP_ESCALATION_STEP_KEY}'"
     )
+
+
+def run_coupled_hold_shape_predicate(alias: str) -> str:
+    """The shape of a durable run hold: no worker lease, no expiry.
+
+    ``{alias}`` is a ``reservation_slots`` row. A run owes its seat exactly as
+    long as its root row is live, so ``held_by_worker_id IS NULL`` with a NULL
+    ``lease_expires_at`` is the definition of a run hold, not an optimisation: a
+    worker-held slot belongs to the job lease machinery and is never a run's.
+    """
+    return f"{alias}.held_by_worker_id IS NULL\n      AND {alias}.lease_expires_at IS NULL"
+
+
+def run_coupled_hold_barrier_predicate(alias: str) -> str:
+    """The shape legs plus the cooperative-cancel barrier: a run-coupled hold
+    that no layer may reclaim while one of its bodies can still execute.
+
+    An operator cancel flips the root and leaves the running bodies to unwind
+    under their own lease; freeing the run's seat before those bodies finish
+    would let a second run into the bucket while the first is still doing work,
+    which is the whole exclusion the seat exists to provide. Post-terminal
+    effects and loop escalation rows run outside ``run_reservations`` by
+    construction (the compiled graph refuses the overlap), so they are excluded
+    exactly as the run-membership predicate excludes them.
+
+    The read is an unlocked MVCC check: a reclaim seat must never take the dead
+    holder's node row locks, or it would invert the canonical
+    ``jobs -> reservation_slots`` order against every terminalization door.
+    """
+    return (
+        run_coupled_hold_shape_predicate(alias) + "\n"
+        "      AND NOT EXISTS (\n"
+        "          SELECT 1 FROM {schema}.jobs n\n"
+        f"          WHERE (n.metadata->>'flow_id')::uuid = {alias}.job_id\n"
+        "            AND n.metadata ? 'flow_id'\n"
+        "            AND n.step_key <> '__flow__'\n"
+        "            AND n.status = 'running'\n"
+        "            AND (n.lock_expires_at IS NULL"
+        " OR n.lock_expires_at >= clock_timestamp())\n"
+        f"            AND {ordinary_member_predicate('n')}\n"
+        "      )"
+    )
+
+
+def run_coupled_dead_hold_predicate(alias: str) -> str:
+    """The barrier legs plus the owning root's own liveness: the full victim
+    predicate for the layers that reclaim a seat from OUTSIDE its run — the
+    acquire-time steal, the standalone release and the reclaim sweep.
+
+    The root-liveness leg is deliberately absent from
+    :func:`run_coupled_hold_barrier_predicate`: a statement that terminalizes a
+    root in its own WITH list cannot see its own write (one statement, one
+    snapshot), so a door's release keys on the door's own terminalized set
+    instead of re-reading a root row that still reads ``running`` inside that
+    same statement.
+    """
+    return (
+        run_coupled_hold_barrier_predicate(alias) + "\n"
+        "      AND NOT EXISTS (\n"
+        "          SELECT 1 FROM {schema}.jobs r\n"
+        f"          WHERE r.id = {alias}.job_id\n"
+        "            AND r.step_key = '__flow__'\n"
+        f"            AND r.status NOT IN {TERMINAL_STATUS_SQL}\n"
+        "      )"
+    )
+
+
+def _released_run_slots_cte(terminalized_flows_sql: str, victims_sql: str) -> str:
+    """The release CTE pair, with the victim predicate named by the caller.
+
+    *terminalized_flows_sql* is the door's own ``SELECT`` of the flow ids its
+    statement actually terminalized, so the release set is exactly the roots
+    that transitioned in this statement — never a row the door merely looked
+    at. It rides the door's own round trip as data-modifying CTEs (executed
+    whether or not the door's tail reads them) and therefore commits in the
+    same transaction that ends the run: "the run is over" and "its exclusion
+    is free" are one atomic fact, which is what keeps a cancelled or exhausted
+    run from leaking its seat through a crash between the two.
+
+    ``released_run_slots`` takes ``FOR UPDATE ... SKIP LOCKED`` in
+    ``(bucket_name, slot_index)`` order — the order a multi-bucket acquire
+    walks, so the two can never invert — and skips rather than queues, so a
+    reclaim seat never blocks behind a peer (and cannot form a lock cycle with
+    one). Every target is fenced on the row's own ``job_id``: a release from a
+    dead run can never clear a seat a newer run has since acquired.
+    """
+    return (
+        "released_run_slots AS MATERIALIZED (\n"
+        "    SELECT rs.bucket_name, rs.slot_index\n"
+        "    FROM {schema}.reservation_slots rs\n"
+        f"    WHERE rs.job_id IN ({terminalized_flows_sql})\n"
+        f"      AND {victims_sql}\n"
+        "    ORDER BY rs.bucket_name, rs.slot_index\n"
+        "    FOR UPDATE OF rs SKIP LOCKED\n"
+        "),\n"
+        "released_run_slot_rows AS (\n"
+        "    UPDATE {schema}.reservation_slots rs\n"
+        "    SET job_id = NULL,\n"
+        "        held_by_worker_id = NULL,\n"
+        "        acquired_at = NULL,\n"
+        "        lease_expires_at = NULL,\n"
+        "        last_used_at = clock_timestamp()\n"
+        "    FROM released_run_slots v\n"
+        "    WHERE rs.bucket_name = v.bucket_name\n"
+        "      AND rs.slot_index = v.slot_index\n"
+        ")"
+    )
+
+
+def released_run_slots_cte(terminalized_flows_sql: str) -> str:
+    """The release CTE pair for a door whose snapshot can still show a running
+    body of the run it is ending: it checks the barrier
+    (:func:`run_coupled_hold_barrier_predicate`).
+
+    Used by the doors that terminalize a root over rows this statement does NOT
+    drain — the maintenance derivation and the gated root failure (whose gates
+    already exclude live work, so the barrier only ever defers them), and the
+    orphan-root reap (whose run has no nodes at all). The operator cancel uses
+    the standalone release after its node cascade instead: a dispatch claim
+    committed after the root statement's snapshot must be visible to the barrier.
+    """
+    return _released_run_slots_cte(terminalized_flows_sql, run_coupled_hold_barrier_predicate("rs"))
+
+
+def released_run_slots_cte_for_drained_graph(terminalized_flows_sql: str) -> str:
+    """The release CTE pair for a door that has ALREADY proven the run's graph
+    drained in its own statement, so only the hold's shape is checked.
+
+    The loop-exhaustion doors are that shape: their sibling scan takes every
+    non-terminal ordinary member under ``FOR UPDATE`` and settles it, and the
+    root's terminal is withheld while any of them was still running
+    (``NOT EXISTS (SELECT 1 FROM settled WHERE cooperative)``). Re-checking the
+    barrier here would invert the answer, because this statement's own settle
+    writes are invisible to its snapshot: a sibling it has just marked
+    cooperatively still reads ``running``. The door's gate IS the barrier.
+    """
+    return _released_run_slots_cte(terminalized_flows_sql, run_coupled_hold_shape_predicate("rs"))
 
 
 #: The ``metadata.blocking_reason`` markers that are NOT a resolution once the
@@ -467,9 +622,8 @@ GROUP BY p.id, p.step_key
 # maintenance stamp when the root has no error of its own (the cascade's flip
 # stamps the peer-cancel origin; a root the sweep finalizes carries
 # 'UnabsorbedNodeFailure').
-WORKFLOW_ROOT_MAINTAIN_SQL = (
-    """\
-WITH roots AS (
+_ROOT_MAINTAIN_ROOTS_BATCH: Final[str] = """\
+roots AS (
     SELECT f.id
     FROM {schema}.jobs f
     WHERE f.step_key = '__flow__'
@@ -477,7 +631,41 @@ WITH roots AS (
     ORDER BY f.id
     LIMIT $1
     FOR UPDATE SKIP LOCKED
-),
+)"""
+
+#: The same window for ONE run the caller already named — the eager release's
+#: own root. ``SKIP LOCKED``: a root a peer's transaction holds is left to that
+#: transaction (or the next terminalization) rather than blocking the node that
+#: just finished.
+_ROOT_MAINTAIN_ROOTS_ONE: Final[str] = """\
+roots AS (
+    SELECT f.id
+    FROM {schema}.jobs f
+    WHERE f.id = $1::uuid
+      AND f.step_key = '__flow__'
+      AND f.status = 'running'
+    FOR UPDATE SKIP LOCKED
+)"""
+
+
+def _root_maintain_sql(roots_cte: str) -> str:
+    """The root-maintenance derivation for one roots window.
+
+    Two callers, one body: the sweep's bounded batch (``LIMIT $1`` roots a
+    pass), and the eager release's single named run. The two must never drift —
+    a root finalized by the eager leg and one finalized by the sweep are the
+    same verdict from the same rows, with the same audit event, the same
+    waiter fence and the same run-slot release.
+
+    ``released_run_slots`` rides this statement (see
+    :func:`released_run_slots_cte`), so every root this pass terminalizes frees
+    its run's seats in the same transaction.
+    """
+    return (
+        (
+            "WITH "
+            + roots_cte
+            + """,
 per_flow AS (
     SELECT r.id AS flow_id,
            -- THE ABSORPTION RECORD (the same absorbed_exists POLICY-vs-
@@ -487,8 +675,8 @@ per_flow AS (
            bool_or(
                n.status IN ('failed', 'crashed', 'abandoned')
                AND NOT """
-    + absorbed_exists("n")
-    + """
+            + absorbed_exists("n")
+            + """
            ) AS has_failed,
            -- THE CAUSAL CHILD (F11): the ACTUAL current non-root node that
            -- made has_failed true — the same failed/crashed/abandoned AND
@@ -501,8 +689,8 @@ per_flow AS (
            (array_agg(n.id ORDER BY n.finished_at DESC NULLS LAST, n.id DESC)
                FILTER (WHERE n.status IN ('failed', 'crashed', 'abandoned')
                        AND NOT """
-    + absorbed_exists("n")
-    + """))[1] AS failure_cause_id,
+            + absorbed_exists("n")
+            + """))[1] AS failure_cause_id,
            -- THE FAILED ARM'S LIVENESS (derived against the state machine's
            -- totality table): live UNRESOLVED work holds
            -- a failing run — a RUNNING row (the reclaim arms' ONLY
@@ -551,8 +739,8 @@ per_flow AS (
      AND n.metadata ? 'flow_id'
      AND n.step_key <> '__flow__'
      AND """
-    + ordinary_member_predicate("n")
-    + """
+            + ordinary_member_predicate("n")
+            + """
     GROUP BY r.id
 ),
 maintained AS (
@@ -674,9 +862,24 @@ not_draining AS (
     SELECT {schema}.fence_not_draining_parked(maintained.id, maintained.failure_cause_id) AS fenced
     FROM maintained
     WHERE maintained.failed_root = 1
-)
-SELECT (SELECT count(*)::int FROM maintained) AS roots_updated,
+),
+__released_run_slots__SELECT (SELECT count(*)::int FROM maintained) AS roots_updated,
        COALESCE((SELECT sum(fenced)::int FROM not_draining), 0) AS not_draining_fenced,
        (SELECT count(*)::int FROM fenced_waiters) AS flow_fenced
 """
-).replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
+        )
+        .replace(
+            "__released_run_slots__",
+            released_run_slots_cte("SELECT id FROM maintained") + "\n",
+        )
+        .replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
+    )
+
+
+#: The batch door: the sweep's bounded roots window.
+WORKFLOW_ROOT_MAINTAIN_SQL: Final[str] = _root_maintain_sql(_ROOT_MAINTAIN_ROOTS_BATCH)
+
+#: The single-run door: the eager release names its own root, so the run whose
+#: last live node just finished is finalized (and its seats freed) now rather
+#: than at the next sweep tick — the whole point of the eager layer.
+WORKFLOW_ROOT_MAINTAIN_ONE_SQL: Final[str] = _root_maintain_sql(_ROOT_MAINTAIN_ROOTS_ONE)

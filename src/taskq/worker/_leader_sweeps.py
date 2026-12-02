@@ -57,6 +57,7 @@ from taskq.obs import (
     update_queue_utilization_cache,
     update_ratelimit_bucket_tokens_cache,
     update_reservation_slots_cache,
+    update_run_reservations_cache,
     update_running_lease_expired_cache,
     update_scheduled_count_cache,
     update_scheduled_horizon_cache,
@@ -1003,6 +1004,29 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
+    async def wf_run_reservation_reclaim_call() -> int:
+        # A run that died holding its run_reservations seats (a SIGKILL, a
+        # cancelled run whose drain never finished) would otherwise deny its
+        # bucket forever: this is the third leak-defense layer, the durable
+        # backstop behind the transactional doors and the acquire-time steal.
+        # Bounded per call (the statement's own MATERIALIZED LIMIT window, one
+        # committed batch) and registered as a drain, so a backlog deeper than
+        # one batch drains over further calls inside the same tick. The spec's
+        # failure-path instrumentation is the shared one: duration always in the
+        # `finally`, `record_sweep_timeout("wf_run_reservation_reclaim")` on the
+        # deadline family, and rows only when the call returned (a batch is one
+        # atomic statement, so a failed batch committed nothing to count). The
+        # lazy import keeps the import law.
+        from taskq.workflows._run_reservations import reclaim_dead_run_slots
+        from taskq.workflows.engine import render_workflow_sql
+
+        return await reclaim_dead_run_slots(
+            ctx.deps.dispatcher_pool,
+            render_workflow_sql(ctx.deps.settings.schema_name),
+            batch_size=ctx.deps.settings.event_writer_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
+        )
+
     async def wf_nodeless_root_reap_call() -> int:
         # a root row with zero node rows — the orphan shape a future
         # statement-order regression could commit — past the grace is reaped
@@ -1363,6 +1387,24 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=True,
             dbg_tick=_dbg_tick("wf_cancelled_claims_tick"),
+        ),
+        _SweepSpec(
+            # wf_run_reservation_reclaim — run-scoped strict exclusion's third
+            # leak-defense layer: a run that died holding its run_reservations
+            # seats must not deny its bucket forever. The predicate requires the
+            # owning root to be terminal or absent AND the cooperative-cancel
+            # barrier to be clear, so a running graph's seat is never taken. A
+            # drain: a backlog deeper than one batch keeps draining inside the
+            # tick, every reclaimed seat leaving the predicate. No pre-migration
+            # tolerance is owed — reservation_slots has existed since the first
+            # schema round.
+            name="wf_run_reservation_reclaim",
+            call=wf_run_reservation_reclaim_call,
+            warn_event="sweep-wf-run-reservation-reclaim-failed",
+            warn_kind="sweep_wf_run_reservation_reclaim_failed",
+            gated_on=("workflow_sweeps_capable",),
+            drain=True,
+            dbg_tick=_dbg_tick("wf_run_reservation_reclaim_tick"),
         ),
         _SweepSpec(
             # wf_nodeless_root_reap — the orphan root's belt (the
@@ -2940,6 +2982,23 @@ async def _backlog_detection_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
         await _sleep_interruptible(shutdown, ctx.deps.settings.queue_depth_interval)
 
 
+async def _read_run_hold_sample(ctx: SweepContext, conn: ConnLike) -> tuple[int, int, float]:
+    """One run-coupled hold sample (``live``, ``reclaimable``, oldest due age)
+    for the reservation-slot sampler.
+
+    The lazy import keeps the import law (nothing outside the workflows package
+    imports it at module scope), and the read comes from its one owner so the
+    sampler and every other reader of the split decode the statement
+    identically.
+    """
+    from taskq.workflows._run_reservations import read_run_reservation_backlog
+    from taskq.workflows.engine import render_workflow_sql
+
+    return await read_run_reservation_backlog(
+        conn, render_workflow_sql(ctx.deps.settings.schema_name)
+    )
+
+
 async def _reservation_slots_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     schema = ctx.deps.settings.schema_name
     if not _IDENT_RE.match(schema):
@@ -2953,6 +3012,12 @@ async def _reservation_slots_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
         )
         return
     sql = _QUERY_RESERVATION_SLOTS_SQL_TEMPLATE.format(schema=schema)
+    # The run-coupled backlog (live vs reclaimable holds, and the oldest due
+    # hold's age): the per-bucket count above cannot separate a healthy set of
+    # live runs from holds orphaned behind repeated reclaim failures. Gated on
+    # the backend's workflow capability like every other workflow arm, and read
+    # on the same leader-only tick.
+    run_backlog = hasattr(ctx.backend, "workflow_sweeps_capable")
     while not shutdown.is_set():
         ctx.deps.liveness.tick(
             "leader.reservation_slots", period=ctx.deps.settings.reservation_slots_interval
@@ -2963,8 +3028,16 @@ async def _reservation_slots_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
                     timeout=ctx.deps.settings.dispatcher_command_timeout
                 ) as conn:
                     rows = await conn.fetch(sql)
+                    backlog = await _read_run_hold_sample(ctx, conn) if run_backlog else None
                 cache: dict[str, int] = {row["bucket_name"]: row["count"] for row in rows}
                 update_reservation_slots_cache(cache)
+                if backlog is not None:
+                    live, reclaimable, oldest_age = backlog
+                    update_run_reservations_cache(
+                        live=live,
+                        reclaimable=reclaimable,
+                        oldest_reclaimable_age_seconds=oldest_age,
+                    )
             except Exception as exc:
                 _sampler_read_failed(
                     ctx, "reservation_slots", "reservation-slots-sampling-failed", exc

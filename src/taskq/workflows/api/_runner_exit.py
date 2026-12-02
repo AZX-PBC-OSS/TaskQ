@@ -31,6 +31,7 @@ from taskq.backend._cancel_notify import (
 from taskq.backend._protocol import JobId
 from taskq.constants import WF_CANCEL_METADATA_KEY, WF_CANCEL_PRINCIPAL_KEY, WF_CANCEL_REASON_KEY
 from taskq.obs import get_logger
+from taskq.workflows._sql_run_reservation import RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL
 from taskq.workflows._types import FinalizeResult, _jsonb
 from taskq.workflows.api._runner_errors import WorkflowRunError
 from taskq.workflows.api._sql_runner import (
@@ -248,7 +249,7 @@ async def _cancel_one_run(
 
     async with pool.acquire() as conn, conn.transaction():
         # the cancel's flip is a mutation — the event names it.
-        flipped = await conn.fetchval(
+        flipped = await conn.fetchrow(
             render_sql(CANCEL_ROOT_SQL_TEMPLATE, schema),
             flow_id,
             bounded_reason,
@@ -265,6 +266,15 @@ async def _cancel_one_run(
             flow_id=flow_id,
             cancel_record_param=cancel_record_param,
         )
+        if flipped["run_reserved"]:
+            # This must follow the node cascade's fresh snapshot: dispatch does
+            # not lock the root, so a claim committed after the root statement's
+            # snapshot is invisible to a release CTE embedded there. This later
+            # statement sees that running body and honors the cooperative drain.
+            await conn.execute(
+                render_sql(RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL, schema),
+                [flow_id],
+            )
         held = await cancel_run_signals(conn, schema=schema, workflow_id=flow_id)
         # the audit row (the caller owns the tx — the same-tx
         # guarantee; the lazy import keeps the layering).

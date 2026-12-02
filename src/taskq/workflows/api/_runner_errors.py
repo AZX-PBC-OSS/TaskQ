@@ -6,13 +6,16 @@ refused loudly; never a silent wedge."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Final, Literal, get_args
+from uuid import UUID
 
 __all__ = [
     "ClaimEpochMissingError",
     "DuplicateSubstepError",
     "EmitOutsideChainSourceError",
     "RootMissingSeat",
+    "RunReservationAncestorConflictError",
     "SkippedFanOutSourceError",
     "VanishedNodeError",
     "WorkflowResultDetailUnavailableError",
@@ -54,6 +57,67 @@ class WorkflowRunError(RuntimeError):
     default) on every raise that is not the replay face."""
 
     claim_verdict: str | None = None
+
+
+class RunReservationAncestorConflictError(WorkflowRunError):
+    """A child flow would wait forever on a bucket its own live ancestors hold.
+
+    Two seats raise it, one deadlock:
+
+    * ``ctx.spawn_flow`` refuses deterministically BEFORE the child root is
+      inserted, walking the spawn call's ancestor chain and comparing every
+      bucket the child can acquire from spawn-time information (its own
+      run-level reservations, every static reservation its nodes, arms, chains
+      and effects declare, and the keyed and finite buckets its create-time
+      rows resolve from the spawn input).
+    * the fleet admission gate raises it for a bucket the spawn could not see —
+      a keyed reservation a child resolves from its own input at execution time
+      — once a live snapshot proves the ancestor chain WAITING on that child
+      holds every slot of it (``ancestors`` names them).
+
+    DETERMINISTIC BY CONSTRUCTION (registered in
+    :func:`_deterministic_classes`): re-running cannot give the child a
+    disjoint bucket on the same ancestor chain, so the retry ladder never burns
+    its budget and an endless snooze loop would be the alternative. The remedy:
+    give the child a disjoint bucket, or spawn it outside the guarded run."""
+
+    def __init__(
+        self,
+        *,
+        flow_id: object,
+        child_workflow: str,
+        buckets: tuple[str, ...],
+        ancestors: Sequence[UUID] = (),
+    ) -> None:
+        self.flow_id = flow_id
+        self.child_workflow = child_workflow
+        self.buckets = buckets
+        self.ancestors = tuple(ancestors)
+        held = ", ".join(repr(bucket) for bucket in buckets)
+        if self.ancestors:
+            waiting = ", ".join(str(ancestor) for ancestor in self.ancestors)
+            super().__init__(
+                f"flow {flow_id} ({child_workflow!r}) was denied the run-scoped "
+                f"reservation bucket(s) {held} at admission: every slot is held by "
+                f"an ancestor that is itself waiting on this flow's child join "
+                f"(ancestors: {waiting}). Those ancestors can only terminalise "
+                "after this child does, and this child can only run after they "
+                "release — a structural self-deadlock no retry, sweep or operator "
+                "action can break, so the node fails instead of snoozing forever. "
+                "Give the child a disjoint reservation bucket, or spawn it outside "
+                "the guarded run."
+            )
+        else:
+            super().__init__(
+                f"ctx.spawn_flow({child_workflow!r}) from flow {flow_id} would "
+                f"self-deadlock: a live ancestor holds the run-scoped reservation "
+                f"bucket(s) {held} and this child can acquire the same bucket(s). The "
+                "ancestor holds them until it terminalises, and it cannot terminalise "
+                "while it waits for this child's join — no retry, sweep or operator "
+                "action can break a structural self-deadlock, so the spawn refuses "
+                "before any child row exists. Give the child a disjoint reservation "
+                "bucket, or spawn it outside the guarded run."
+            )
 
 
 class WorkflowRunCancelledError(WorkflowRunError):

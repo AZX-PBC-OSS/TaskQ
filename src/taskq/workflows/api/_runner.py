@@ -50,7 +50,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import asyncpg
 import structlog
@@ -68,6 +68,7 @@ from taskq.obs import get_logger, safe_start_span
 from taskq.retry import RetryPolicy
 from taskq.workflows._cache import CachedStep
 from taskq.workflows._capability import (
+    WORKFLOW_EXECUTION_SCHEMA,
     direct_capability_refusal,
     postgres_capability_error,
     validate_required_worker_schema,
@@ -83,7 +84,12 @@ from taskq.workflows._obs import (
     step_span_attributes,
     step_span_name,
 )
-from taskq.workflows._policy import RetrySpec, declared_retry_kind, row_retry_curve
+from taskq.workflows._policy import (
+    RetrySpec,
+    declared_retry_kind,
+    resolve_reservation_names,
+    row_retry_curve,
+)
 from taskq.workflows._progress import (
     KIND_NODE_STARTED,
     KIND_NODE_TERMINAL,
@@ -114,7 +120,6 @@ from taskq.workflows.api._deps_factory import DepsResolution, DepsRotation, Gene
 from taskq.workflows.api._graph import (
     Exit,
     keyed_rate_limit_names,
-    keyed_reservation_names,
     rate_limit_names,
     reservation_names,
     route_child_key,
@@ -189,6 +194,9 @@ from taskq.workflows.ledger import (
 )
 
 __all__ = ["FlowRunner", "StepContext", "VanishedNodeError", "WorkflowRunError"]
+
+if TYPE_CHECKING:
+    from taskq.workflows._policy import PolicyReservation
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
@@ -481,6 +489,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         self._terminal_effects: dict[str, RegisteredTerminalEffect] = collect_terminal_effects(
             compiled
         )
+        #: The workflow's declared run-scoped strict reservations. Resolved once
+        #: per create against the run's input and stamped on the root, so every
+        #: later reader (the fleet admission gate, the release seats) reads one
+        #: canonical list rather than re-deriving it from the compile.
+        self._run_reservation_decls: tuple[PolicyReservation, ...] = cast(
+            "tuple[PolicyReservation, ...]",
+            tuple(getattr(compiled, "run_reservations", ()) or ()),
+        )
         self.pool = pool
         # Whether this runner's pool reaches a transaction-mode pooler (the
         # deployment's declaration - ``TASKQ_PG_IS_POOLED`` - in the capability
@@ -634,7 +650,12 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
          (domain-checked, and the leg every post-create reader resolves).
          A caller-written stamp would skip the domain check and split the
          run into two cohorts — the create-time rows at one level, every
-         later-materialized row at another, differently per door.
+         later-materialized row at another, differently per door. The key
+         ``"run_reservations"`` is refused the same way: it is the run's
+         durable strict-reservation stamp, resolved here from the
+         workflow's own ``run_reservations=`` declaration against the run's
+         input, canonicalized (sorted, deduplicated), and never copied from
+         a caller.
 
          the PER-CALL PRIORITY OVERRIDE (the priority surface — the
          run's ordering law): *priority* is the run's explicit override —
@@ -667,6 +688,32 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 "a workflow declaring terminal effects requires worker schema >= 2; "
                 "apply the run-epoch/effect PRE migrations and use capable fleet workers"
             )
+        # The run's own strict-reservation buckets, resolved ONCE here from the
+        # run's input (the same law the static rows' node reservations resolve
+        # through) and stamped canonically on the root. ``run_reservations``
+        # rides the declaration, never the caller's metadata: the stamp is the
+        # contract every later admission and release reader resolves.
+        run_reservation_names: tuple[str, ...] = ()
+        if self._run_reservation_decls:
+            run_reservation_names = tuple(
+                sorted(
+                    dict.fromkeys(
+                        resolve_reservation_names(
+                            self._run_reservation_decls,
+                            (input,),
+                            what=f"workflow {self.compiled.name!r}'s run_reservations",
+                        )
+                    )
+                )
+            )
+            # A pre-schema-3 worker ignores the run's exclusion entirely and
+            # silently breaks it during a rolling deploy, so the run's own rows
+            # (and every descendant, through the spawn fence) require schema 3.
+            _required_worker_schema = (
+                WORKFLOW_EXECUTION_SCHEMA
+                if _required_worker_schema is None
+                else max(_required_worker_schema, WORKFLOW_EXECUTION_SCHEMA)
+            )
         if _required_worker_schema is not None:
             # Private producer door used only by workflows._capability; this
             # second validation deliberately rejects post-construction mutation.
@@ -693,6 +740,22 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 "(the fleet door, the adopt door, the outbox drain) resolves the "
                 "caller's value"
             )
+        if root_metadata_extra is not None and "run_reservations" in root_metadata_extra:
+            raise ValueError(
+                "create_flow: root_metadata_extra must not carry 'run_reservations' — "
+                "the key is the run's durable strict-reservation stamp, resolved "
+                "from the workflow's own run_reservations= declaration against the "
+                "run's input. A caller-written list would name buckets the run never "
+                "declared (skipping the compile-time overlap refusal) and split the "
+                "run into two cohorts: this create's rows against whatever every "
+                "post-create reader resolves. Declare run_reservations= on the "
+                "workflow instead"
+            )
+        if run_reservation_names:
+            root_metadata_extra = {
+                **(root_metadata_extra or {}),
+                "run_reservations": list(run_reservation_names),
+            }
         if priority is not None:
             root_metadata_extra = {**(root_metadata_extra or {}), "wf_priority": priority}
         try:
@@ -900,10 +963,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ) + keyed_rate_limit_names(
                 node.rate_limits, key_payloads, what=f"step {key!r}'s rate_limits"
             )
-            static_res = reservation_names(
-                tuple(node.reservations), what=f"step {key!r}'s reservations"
-            ) + keyed_reservation_names(
-                tuple(node.reservations), key_payloads, what=f"step {key!r}'s reservations"
+            static_res = resolve_reservation_names(
+                tuple(node.reservations),
+                key_payloads,
+                what=f"step {key!r}'s reservations",
             )
             row_meta: dict[str, object] = _row_metadata(
                 flow_id,
@@ -1065,7 +1128,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         executes (:meth:`_run_node` → the fork legs). The row is the law:
         a runner handle can create or adopt several runs and drive any of
         them, so the stamp never rides handle state."""
-        await self._refuse_guarded_direct_run(flow_id)
+        if execute:
+            await self._refuse_guarded_direct_run(flow_id)
         run_priority = await self._run_priority_for(flow_id)
         if self._emit_capacity:
             from taskq.workflows._emit import (
@@ -1147,7 +1211,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # and claims its rows too (the fleet door needs nothing: the
             # child's rows are queue-dispatched like any flow's).
             ran |= await self._drive_descendants(flow_id, execute=execute)
-        from taskq.workflows._sweep import drain_outbox, sweep_join_rederive
+        from taskq.workflows._sweep import DEFAULT_BATCH_SIZE, drain_outbox, sweep_join_rederive
 
         await sweep_join_rederive(self.pool, self.wsql)
         # the child's terminal is the join hold's resolver — the arm runs after
@@ -1172,6 +1236,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         from taskq.workflows._sweep import sweep_hold_stamps
 
         await sweep_hold_stamps(self.pool, self.wsql)
+        # The reclaim arm mirrors the leader's: a run that died holding its
+        # run_reservations seats must not deny its bucket until the fleet's
+        # leader happens to run the same sweep — the in-process driver owns the
+        # same belt. One bounded batch per tick (the dev loop's arms are
+        # per-tick, never backlog-proportional).
+        from taskq.workflows._run_reservations import reclaim_dead_run_slots
+
+        await reclaim_dead_run_slots(
+            self.pool,
+            self.wsql,
+            batch_size=DEFAULT_BATCH_SIZE,
+            acquire_timeout=self._acquire_timeout,
+        )
         await drain_outbox(self.pool, self.wsql)
         from taskq.workflows.api._hitl import sweep_due_timers
 
@@ -1596,6 +1673,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         run_priority: int | None = None,
         flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None,
+        admission_refusal: Exception | None = None,
     ) -> str:
         """the WORKER-HOSTED EXECUTION DOOR (the execution verdict's gap-1
         fix): *row* is a node the FLEET's queue-routed dispatch already
@@ -1694,6 +1772,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ledger_claimed_at=claim.claimed_at,
             flow_input=flow_input,
             cancel_state=cancel_state,
+            admission_refusal=admission_refusal,
         )
 
     async def _execute_claimed(
@@ -1710,6 +1789,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ledger_claimed_at: Any = None,
         flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None,
+        admission_refusal: Exception | None = None,
     ) -> str:
         """The shared execution tail, from the ledger claim to the
         terminal: the in-process driver (:meth:`_run_node`) and the
@@ -1785,6 +1865,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         ledger_claimed_at=ledger_claimed_at,
                         flow_input=flow_input,
                         cancel_state=cancel_state,
+                        admission_refusal=admission_refusal,
                     )
             except Exception:
                 # safe_start_span's fallback recorded the scrubbed error on its
@@ -1792,8 +1873,32 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # 'crashed' vocabulary.
                 span.set_attribute("taskq.outcome", "crashed")
                 raise
+            finally:
+                # THE EAGER RUN-SLOT RELEASE: a guarded run owes its
+                # run_reservations seats only while its graph is live, so the
+                # node terminal that leaves no live work behind frees them now
+                # rather than at the next sweep tick. Gated on the run's own
+                # compiled declaration, so an ordinary workflow pays no query at
+                # all; the helper's O(1) probe short-circuits every mid-graph
+                # terminal. Runs on the failure path too — the probe decides
+                # from the rows, not from this attempt's outcome.
+                if self._run_reservation_decls or admission_refusal is not None:
+                    # An unguarded child can still be refused for a dynamic
+                    # step-level ancestor conflict. Its terminal node must end
+                    # the root now too, or the waiting parent sleeps until an
+                    # unrelated maintenance pass notices the finished graph.
+                    await self._release_run_slots_if_drained(flow_id)
             finish_step_span(span, outcome)
             return outcome
+
+    async def _release_run_slots_if_drained(self, flow_id: JobId) -> None:
+        """The eager run-slot release for one drained run (the claim tail's
+        seat; see :func:`taskq.workflows._run_reservations.release_run_slots_if_drained`)."""
+        from taskq.workflows._run_reservations import release_run_slots_if_drained
+
+        await release_run_slots_if_drained(
+            self.pool, self.wsql, flow_id, acquire_timeout=self._acquire_timeout
+        )
 
     async def _execute_claimed_tail(
         self,
@@ -1809,6 +1914,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ledger_claimed_at: Any = None,
         flow_input: object = FLOW_INPUT_UNREAD,
         cancel_state: CancelCarrier | None,
+        admission_refusal: Exception | None = None,
     ) -> str:
         """The claim tail's body — :meth:`_execute_claimed` wraps THIS
         call in the step span; the semantics, the fences and the
@@ -1818,6 +1924,24 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # marker live in the worker's own modules — ``import taskq`` never
         # imports them through the authoring surface).
         from taskq.worker._handlers import _StartToCloseExceededError
+
+        if admission_refusal is not None:
+            # The admission gate refused this attempt before its body: the node
+            # still owes a terminal, and the ladder is the one owner of that
+            # write (a deterministic refusal lands on this attempt with its class
+            # on the record, so the run itself can end and wake whoever waits on
+            # it). Re-raising here instead would strand the claimed row running
+            # until some unrelated door terminalized it.
+            return await self._route_refused_attempt(
+                flow_id,
+                row,
+                attempt,
+                node,
+                admission_refusal,
+                claim_epoch=claim_epoch,
+                ledger_id=ledger_id,
+                ledger_claimed_at=ledger_claimed_at,
+            )
 
         # the claim seam's additive write, class='auto', the one stream.
         # Best-effort: a lost projection is a logged freshness loss, never a
@@ -1860,7 +1984,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     raise SkippedFanOutSourceError(row["step_key"])
                 should_skip = node.skip(await self._flow_state(flow_id))
             except Exception as exc:  # Why: the gate is outside the body-failure boundary — every raise must be routed, or the claimed node is stranded.
-                route = await self._ladder_or_fail(
+                return await self._route_refused_attempt(
                     flow_id,
                     row,
                     attempt,
@@ -1870,12 +1994,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     ledger_id=ledger_id,
                     ledger_claimed_at=ledger_claimed_at,
                 )
-                if route == "deferred":
-                    return "deferred"
-                record_step_laddered(trace.get_current_span(), exc, retried=route == "retried")
-                if route in ("cancelled", "fenced"):
-                    return route
-                return "laddered"
             if should_skip:
                 skipped_final = await self._finalize_skipped(
                     flow_id,
@@ -2007,7 +2125,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             boundary, where the buffer is still armed (the close is an
             idempotent no-op for the finalize seats, which already closed it)."""
             await emitter.aclose()
-            route = await self._ladder_or_fail(
+            return await self._route_refused_attempt(
                 flow_id,
                 row,
                 attempt,
@@ -2017,15 +2135,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 ledger_id=ledger_id,
                 ledger_claimed_at=ledger_claimed_at,
             )
-            if route == "deferred":
-                return "deferred"
-            if route in ("cancelled", "fenced"):
-                # A fenced attempt wrote no terminal: it is not a laddered
-                # failure and must not emit the ladder's retried=False event
-                # (the caller's label echoes the ledger row, which says fenced).
-                return route
-            record_step_laddered(trace.get_current_span(), exc, retried=route == "retried")
-            return "laddered"
 
         try:
             # the parents' results' read and the arg resolution ran before the

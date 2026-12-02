@@ -542,9 +542,13 @@ async def test_worker_release_arm_attempts_the_bounded_noop_release(
     async def _raising_door(**kwargs: object) -> Any:
         raise WorkflowRootMissingError(flow_id, child)
 
+    async def _read_header(*_args: object, **_kwargs: object) -> None:
+        return None
+
     def _seam() -> types.ModuleType:
         stub = types.ModuleType("wf-seam-root-missing")
         stub.execute_flow_job = _raising_door  # type: ignore[attr-defined]  # Why: the SimpleNamespace stand-in installs the real seam's own name — the stub's dynamism is the subject, not a type surprise.
+        stub.read_claimed_flow_header = _read_header  # type: ignore[attr-defined]  # Why: the stubbed seam isolates the root-missing control from the run-reservation header read.
         stub.WorkflowBodyUnresolvableError = real_seam.WorkflowBodyUnresolvableError  # type: ignore[attr-defined]  # Why: the stub's exception vocabulary is copied VERBATIM from the real seam (the identity law the control asserts) — an attribute the static stub type does not declare.
         stub.WorkflowRootMissingError = real_seam.WorkflowRootMissingError  # type: ignore[attr-defined]  # Why: the stub's exception vocabulary is copied VERBATIM from the real seam (the identity law the control asserts) — an attribute the static stub type does not declare.
         return stub

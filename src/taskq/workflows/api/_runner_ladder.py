@@ -14,10 +14,12 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import asyncpg
 import structlog
+from opentelemetry import trace
 
 from taskq.backend._protocol import JobId
 from taskq.obs import get_logger
 from taskq.retry import compute_backoff
+from taskq.workflows._obs import record_step_laddered
 from taskq.workflows._policy import (
     RetrySpec,
     TerminalEffect,
@@ -126,6 +128,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         ClaimEpochMissingError,
         DuplicateSubstepError,
         EmitOutsideChainSourceError,
+        RunReservationAncestorConflictError,
         SkippedFanOutSourceError,
         VanishedNodeError,
         WorkflowResultDetailUnavailableError,
@@ -159,6 +162,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         EmitOutsideChainSourceError,
         SkippedFanOutSourceError,
         WorkflowResultDetailUnavailableError,
+        RunReservationAncestorConflictError,  # the spawn's structural self-deadlock: no re-run gives the child a disjoint bucket.
     )
 
 
@@ -334,6 +338,50 @@ class LadderOps(_LadderHost):
             int(max_attempts),
             canonical_retry_kind(str(retry_kind)),
         )
+
+    async def _route_refused_attempt(
+        self,
+        flow_id: JobId,
+        row: dict[str, Any],
+        attempt: int,
+        node: Any,
+        exc: Exception,
+        *,
+        claim_epoch: int = 0,
+        ledger_id: JobId | None = None,
+        ledger_claimed_at: Any = None,
+    ) -> str:
+        """Settle a claimed attempt the machinery refused BEFORE its body ran.
+
+        The skip predicate's gate and the fleet admission gate both decide about
+        an attempt outside the body boundary, and both owe the same settlement:
+        the ladder's route (a deterministic class terminal-fails on this attempt
+        with its own class on the record; anything else spends the budget it
+        declares) reported in the tail's outcome vocabulary. Nothing may escape
+        here — an escaping raise would leave the just-claimed node ``running``
+        until its lease expired.
+
+        Returns ``"deferred"`` / ``"cancelled"`` / ``"fenced"`` / ``"laddered"``.
+        """
+        route = await self._ladder_or_fail(
+            flow_id,
+            row,
+            attempt,
+            node,
+            exc,
+            claim_epoch=claim_epoch,
+            ledger_id=ledger_id,
+            ledger_claimed_at=ledger_claimed_at,
+        )
+        if route == "deferred":
+            return "deferred"
+        if route in ("cancelled", "fenced"):
+            # A fenced attempt wrote no terminal: it is not a laddered failure
+            # and must not emit the ladder's retried=False event (the caller's
+            # label echoes the ledger row, which says fenced).
+            return route
+        record_step_laddered(trace.get_current_span(), exc, retried=route == "retried")
+        return "laddered"
 
     async def _ladder_or_fail(
         self,

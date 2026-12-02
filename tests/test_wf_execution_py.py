@@ -554,8 +554,12 @@ def _seam_stub(execute: Any) -> types.ModuleType:
     REAL one (the intercept's except reads it off the seam)."""
     from taskq.workflows import _worker_execution as real
 
+    async def _read_header(*_args: object, **_kwargs: object) -> None:
+        return None
+
     stub = types.ModuleType("wf-exec-seam-stub")
     stub.execute_flow_job = execute  # type: ignore[attr-defined]  # Why: the SimpleNamespace stand-in installs the real seam's own name — the stub's dynamism is the subject, not a type surprise.
+    stub.read_claimed_flow_header = _read_header  # type: ignore[attr-defined]  # Why: the stubbed seam isolates the execution-door loop controls from Postgres.
     stub.WorkflowBodyUnresolvableError = real.WorkflowBodyUnresolvableError  # type: ignore[attr-defined]  # Why: the stub's exception vocabulary is copied VERBATIM from the real seam (the identity law the control asserts) — an attribute the static stub type does not declare.
     stub.WorkflowRootMissingError = real.WorkflowRootMissingError  # type: ignore[attr-defined]  # Why: the stub's exception vocabulary is copied VERBATIM from the real seam (the identity law the control asserts) — an attribute the static stub type does not declare.
     return stub
