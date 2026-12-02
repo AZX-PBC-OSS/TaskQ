@@ -142,9 +142,9 @@ CancelVerdictResult = Literal["not_workflow", "applied", "fenced"]
 #: run's ``ctx.input``, folded in so the step's context costs no second query).
 #:
 #: ``run_reservations`` is unnested ONLY when it is an array, so a hand-crafted
-#: non-array stamp yields NULL here (the caller's fail-closed arm requires the
-#: ``run_reserved`` flag to tell that from "declared none") instead of raising
-#: mid-read.
+#: non-array stamp yields NULL here (the caller's fail-closed arm reads the
+#: ``run_reservations_malformed`` flag to tell that from "declared none")
+#: instead of raising mid-read.
 _CLAIMED_NODE_READ_SQL_TEMPLATE = """
 -- Classify BEFORE casting: vanilla metadata.flow_id is free-form text, so a
 -- non-node must be able to reach the step_key refusal without a UUID cast error.
@@ -159,7 +159,16 @@ SELECT j.step_key, j.map_index,
                 SELECT jsonb_array_elements_text(root.metadata->'run_reservations')
             )
        END AS run_reservations,
-       (root.metadata ? 'run_reservations') AS run_reserved,
+       (root.metadata ? 'run_reservations'
+        AND CASE
+            WHEN jsonb_typeof(root.metadata->'run_reservations') = 'array'
+            THEN EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(root.metadata->'run_reservations') AS entry(value)
+                WHERE jsonb_typeof(entry.value) <> 'string'
+            )
+            ELSE TRUE
+        END) AS run_reservations_malformed,
        -- the run's declared input, read HERE so a step's ctx.input costs no
        -- second round trip (the root row is already joined).
        root.payload AS flow_payload
@@ -425,8 +434,7 @@ async def read_claimed_flow_header(
         run_priority=read["wf_priority"],
         parent_flow_id=_optional_uuid(read["parent_flow_id"]),
         run_reservations=tuple(name for name in reservations if isinstance(name, str)),
-        run_reservations_malformed=(bool(read["run_reserved"]) and read["run_reservations"] is None)
-        or not names_are_valid,
+        run_reservations_malformed=bool(read["run_reservations_malformed"]) or not names_are_valid,
         flow_payload=read["flow_payload"],
     )
 

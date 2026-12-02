@@ -157,6 +157,55 @@ adds that column when recording the next migration, so deployments upgraded
 from older TaskQ versions need no manual step; rows applied before the column
 existed read `true`.
 
+## Workflow run-scoped strict reservations (workflow schema 3)
+
+`run_reservations=` — a workflow's run-level buckets — ships with **no
+migration**: the seats reuse `reservation_slots` as nullable-lease rows, and
+the run's own rows only gain a new `required_worker_schema` floor. What changes
+is the WORKER CONTRACT: a worker that predates this release ignores
+`root.metadata.run_reservations` entirely, so a guarded run it claimed would
+execute with no exclusion at all — silently.
+
+Therefore the floor is physical and the rollout is **worker first**:
+
+1. **Upgrade every worker that serves a guarded workflow's queues.** A worker's
+   boot stamps its capability into its own `workers` row
+   (`metadata.workflow_execution_schema`); the physical entry-to-running claim
+   trigger refuses a workflow row whose `required_worker_schema` is above the
+   claimant's. A run that declares `run_reservations` stamps
+   `required_worker_schema = 3` on its root and every node row — and a child
+   flow spawned under a guarded ancestor inherits the floor (it carries the
+   parent pointer, never a copy of the ancestor's bucket list).
+2. **Wait until no pre-upgrade worker is claiming those queues** — read each
+   worker row's `metadata.workflow_execution_schema` from the database. Until
+   then, guarded runs are simply not claimable: their rows stay `pending` (the
+   stranded-work detectors surface them), which is the fail-closed outcome, not
+   a fault.
+3. **Only then create guarded runs** (deploy the authors, or the ingestion
+   code that calls `create_flow` with the guarded workflows).
+
+The reverse order is the failure this floor exists to prevent: guarded runs
+created while an old worker still claims the queue are refused by the trigger,
+so they wait — they are never executed unprotected. Do not "fix" a waiting run
+by manufacturing worker metadata or by relaxing `required_worker_schema`:
+either hand-edits the fence that keeps an old worker out.
+
+Two behaviour notes for the same upgrade:
+
+- **The in-process driver refuses guarded runs.** `FlowRunner.drive(execute=True)`
+  and the packaged `run(..., execute=True)` raise
+  `WorkflowWorkerCapabilityError` for a run that declares `run_reservations`:
+  the direct door cannot re-run a crashed run's claim and cannot honour the
+  fleet's admission gate. Drive such a run with `execute=False` behind real
+  workers. Ordinary (unguarded) runs keep driving directly, unchanged.
+- **A nested spawn can be refused at spawn time.** `ctx.spawn_flow` raises
+  `RunReservationAncestorConflictError` when a child would acquire a bucket a
+  live ancestor already holds; the same class fails a child NODE at run time
+  when its bucket only resolves while the ancestor holds it. Both are the typed
+  refusal of a structural self-deadlock — check the workflow's declarations
+  rather than retrying the run.
+
+
 ## Workflow terminal effects / run incarnation (01.00.38 + 01.00.41)
 
 Apply all three PRE files, in this order, before deploying authors/workers that

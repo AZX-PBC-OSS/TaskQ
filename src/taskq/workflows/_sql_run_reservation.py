@@ -67,6 +67,11 @@ WITH RECURSIVE waiting_ancestors AS (
     FROM {schema}.jobs root
     WHERE root.id = $1::uuid
       AND root.step_key = '__flow__'
+      -- A terminal child has already released its parent's join obligation;
+      -- any post-terminal work it still owes is ordinary contention.
+      AND root.status NOT IN """
+    + TERMINAL_STATUS_SQL
+    + """
     UNION ALL
     SELECT parent.id,
            parent.metadata->>'parent_flow_id',

@@ -264,11 +264,42 @@ The workflow declaration: `@app.workflow(name, *, capture="none" |
 whole RUN holds instead of one claimed node (a bucket name, a
 `ConcurrencyReservation`, a `KeyedReservationRef` resolved from the run's
 input, or a `FiniteReservationCohort`): `create_flow` resolves them once
-from the run's input, stamps the sorted concrete names on the root, and
-stamps `required_worker_schema = 3` so a pre-upgrade worker refuses the run
-instead of ignoring its exclusion. A run-level bucket that overlaps one the
-graph's own nodes, route arms, chain steps or terminal effects acquire is
-refused at compile (`E23-run-reservation-overlap`). The redact hook
+from the run's input, stamps the sorted concrete names on the root
+(`metadata.run_reservations`, which `root_metadata_extra=` may not write),
+and stamps `required_worker_schema = 3` so a pre-upgrade worker refuses the
+run instead of ignoring its exclusion. The seat is a `reservation_slots`
+row keyed by the run's root id with NO worker lease and NO expiry: it is
+held from the run's first admitted node to its root's terminal — across
+worker crashes, drains, retry backoff, human holds and timers — released by
+the root-terminalising doors (and eagerly by the node whose terminal leaves
+no live work), stolen by the next acquisition when its run is dead, and
+swept by the maintenance leader's `wf_run_reservation_reclaim`. Every
+release honours the cooperative-cancel barrier: the root must be terminal
+and no reservation-scoped node may still be running under a live lease.
+A run-level bucket that overlaps one the graph's own nodes, route arms,
+chain steps or terminal effects acquire is refused at compile
+(`E23-run-reservation-overlap`); a child spawned under a live ancestor
+holding one of its buckets is refused at `ctx.spawn_flow` with
+`RunReservationAncestorConflictError` (see below). A guarded run is
+FLEET-ONLY: `FlowRunner.drive(execute=True)` refuses it with
+`WorkflowWorkerCapabilityError`, and a denied waiter parks as a capacity
+denial on the capped jittered ladder (`1s → 30s`, ±20%) keyed on its row's
+`rate_limit_blocked_count`.
+
+`taskq.workflows.RunReservationAncestorConflictError` — the typed refusal
+of a nested run that would wait on a bucket its own live ancestor holds.
+Two faces, one class: `ctx.spawn_flow` raises it BEFORE the child's rows
+exist when the child's buckets resolve at spawn time, and the admission
+gate raises it for a child whose bucket only resolves at run time (a
+per-record/chain step) once the ancestor walk proves the deadlock — every
+link waiting on the child below through an unbounded `ChildHandle.wait()`
+and the ancestors holding every slot of the denied bucket. In the runtime
+case the child's node fails on its FIRST attempt (`snooze_count` stays 0,
+no retry budget spent) and the child run terminalises failed, which wakes
+the waiting parent's join with `ChildFailed`. The walk is full-depth and
+cycle-safe; a fire-and-forget spawn, a bounded or expired wait, a terminal
+ancestor, or a non-ancestor slot holder are ordinary contention instead.
+The redact hook
 **post-composes on the default chain's
 output** (chain → hook, unconditional): it can only redact MORE, never
 less — a hook that returns raw fixture text still lands a MASKED row

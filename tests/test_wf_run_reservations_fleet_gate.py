@@ -44,6 +44,7 @@ from taskq.backend.postgres import PostgresBackend
 from taskq.ratelimit.refs import KeyedReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.reservation import ConcurrencyReservation, sync_slots
+from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.run import (
@@ -58,10 +59,13 @@ from taskq.worker.run import (
 from taskq.workflows import (
     Chain,
     ExecutionPolicy,
+    ExhaustionEvent,
     FlowRunner,
     Promise,
+    RetrySpec,
     Step,
     StepContext,
+    TerminalEffect,
     WorkflowApp,
     build,
     chain_source,
@@ -69,7 +73,7 @@ from taskq.workflows import (
     step,
 )
 from taskq.workflows._run_reservations import blocking_ancestor_roots, run_reservation_backoff
-from taskq.workflows._sweep import sweep_join_rederive
+from taskq.workflows._sweep import drain_outbox, sweep_join_rederive
 from taskq.workflows._worker_execution import read_claimed_flow_header
 from taskq.workflows.api._hitl import sweep_child_joins
 from taskq.workflows.api._runner_errors import RunReservationAncestorConflictError
@@ -858,6 +862,43 @@ async def test_a_run_level_stamp_this_worker_cannot_honour_parks_fail_closed(
     assert _meta(row)["parked"] == gate.parked_kind
 
 
+async def test_a_non_string_run_bucket_is_malformed_even_when_its_text_is_registered(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
+) -> None:
+    """JSONB's text conversion must not launder a malformed numeric member into
+    a valid reservation name when that text happens to be registered."""
+    suffix = _suffix()
+    name = f"run_reservation_non_string_{suffix}"
+    app = _leaf_app(name)
+    await _seed_actor_config(wf_conn, wf_schema, "wf")
+    worker_id = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+    flow_id = await _create_run(wf_pool, wf_schema, app, name)
+    await wf_pool.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb '  # noqa: S608
+        "WHERE id = $1",
+        flow_id,
+        json.dumps({"run_reservations": [1]}),
+    )
+    await _materialise(
+        wf_pool,
+        wf_schema,
+        ConcurrencyReservation(name="1", slots=1, lease=timedelta(seconds=30), schema=wf_schema),
+    )
+    job = await _claim_next(wf_pool, wf_schema, worker_id)
+
+    gate = await _gate(_registry(wf_schema, ("1", 1)), job, wf_pool, wf_schema, worker_id)
+
+    assert gate.dependency_failure is not None
+    assert gate.parked_kind == "flow-run-reservation-metadata-malformed"
+    assert (
+        await wf_pool.fetchval(
+            f'SELECT count(*) FROM "{wf_schema}".reservation_slots WHERE job_id = $1',  # noqa: S608
+            flow_id,
+        )
+        == 0
+    )
+
+
 async def test_a_guarded_run_without_a_registry_parks_fail_closed(
     wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
 ) -> None:
@@ -1076,6 +1117,7 @@ async def test_a_cyclic_parent_graph_terminates_and_still_proves_the_deadlock(
     [
         pytest.param("fire-and-forget", id="fire-and-forget"),
         pytest.param("bounded-wait", id="bounded-wait"),
+        pytest.param("expired-wait", id="expired-wait"),
         pytest.param("terminal-ancestor", id="terminal-ancestor"),
         pytest.param("non-ancestor-holder", id="non-ancestor-holder"),
     ],
@@ -1084,9 +1126,10 @@ async def test_every_shape_that_is_merely_contention_backs_off_instead(
     shape: str, wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
 ) -> None:
     """Only a proven permanent deadlock fails the child. A fire-and-forget spawn,
-    a join with a finite deadline, an already-terminal ancestor, and a bucket
-    whose other slot is held by an unrelated run are all capacity contention the
-    waiter outlives — the probe says so and the child keeps backing off."""
+    a join with a live or expired finite deadline, an already-terminal ancestor,
+    and a bucket whose other slot is held by an unrelated run are all capacity
+    contention the waiter outlives — the probe says so and the child keeps
+    backing off."""
     suffix = _suffix()
     bucket = f"gate-contention-{suffix}"
     chain = _Chain(wf_schema)
@@ -1098,9 +1141,13 @@ async def test_every_shape_that_is_merely_contention_backs_off_instead(
             wf_conn,
             3,
             bucket=bucket,
-            waiting=shape not in ("fire-and-forget", "bounded-wait"),
+            waiting=shape != "fire-and-forget",
             expires_at=(
-                datetime.now(UTC) + timedelta(seconds=30) if shape == "bounded-wait" else None
+                datetime.now(UTC) + timedelta(seconds=30)
+                if shape == "bounded-wait"
+                else datetime.now(UTC) - timedelta(seconds=1)
+                if shape == "expired-wait"
+                else None
             ),
             ancestors_terminal=shape == "terminal-ancestor",
         )
@@ -1122,6 +1169,130 @@ async def test_every_shape_that_is_merely_contention_backs_off_instead(
             timeout=_PROBE_BOUND_S,
         )
         assert ancestors == (), f"{shape} was misread as a structural deadlock: {ancestors}"
+    finally:
+        await wf_pool.execute(
+            f'DELETE FROM "{wf_schema}".reservation_slots WHERE bucket_name = $1',  # noqa: S608
+            bucket,
+        )
+
+
+async def test_a_terminal_childs_post_terminal_effect_is_not_an_ancestor_deadlock(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
+) -> None:
+    """A real dynamically keyed terminal effect outlives its child's root and
+    cannot hold up the parent's join, so its capacity wait is not a deadlock."""
+    suffix = _suffix()
+    base = f"gate-terminal-child-effect-{suffix}"
+    bucket = f"{base}:acme"
+    name = f"run_reservation_terminal_effect_{suffix}"
+    keyed = KeyedReservationRef.typed(
+        _GateInput,
+        base_name=base,
+        key_fn=lambda value: value.tenant,
+        slots=1,
+        lease=timedelta(seconds=30),
+    )
+
+    async def fail_work(ctx: StepContext, record: _GateInput) -> _LeafOut:
+        raise RuntimeError("exhaust the record so its terminal effect materialises")
+
+    async def effect_body(ctx: StepContext, event: ExhaustionEvent) -> None:
+        return None
+
+    effect = TerminalEffect(
+        body=effect_body,
+        policy=ExecutionPolicy(actor="wf", queue="default", reservations=(keyed,)),
+    )
+    record_chain = Chain(
+        name=f"run_reservation_terminal_effect_chain_{suffix}",
+        start="work",
+        steps={
+            "work": Step(
+                body=fail_work,
+                outcomes=_LeafOut,
+                policy=ExecutionPolicy(
+                    retry=RetrySpec(
+                        policy=RetryPolicy(max_attempts=1, jitter=0),
+                        on_exhaustion=effect,
+                    )
+                ),
+            )
+        },
+    )
+    app = WorkflowApp()
+
+    @app.workflow(name)
+    def flow() -> Promise[object]:
+        async def source(ctx: StepContext) -> None:
+            await ctx.emit_batch(
+                [
+                    chain_start(
+                        record_chain,
+                        {"tenant": "acme"},
+                        map_index=0,
+                        trace_id="record-0",
+                    )
+                ],
+                cursor={"page": 0},
+            )
+
+        return build(chain_source(record_chain, source, key="source"))
+
+    compiled = app.get(name)
+    await _seed_actor_config(wf_conn, wf_schema, "wf")
+    worker_id = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+    registry = RateLimitRegistry()
+    registry.register_keyed_reservation_ref(keyed)
+    deps = _deps(wf_pool, wf_schema)
+    lineage = _Chain(wf_schema)
+    try:
+        parent = await lineage.stage(wf_conn, 0, bucket=bucket, waiting=True)
+        await _stage_bucket(wf_pool, wf_schema, bucket)
+        await _hold_seat(wf_conn, wf_schema, bucket, parent)
+        child = (
+            await FlowRunner(compiled, wf_pool, wf_schema).create_flow(
+                root_metadata_extra={"parent_flow_id": str(parent), "parent_step_key": "spawn"}
+            )
+        ).flow_id
+        await lineage.hold(wf_conn, parent, child, waiting=True, expires_at=None)
+
+        async def execute_next() -> str:
+            claimed = await _claim_next(wf_pool, wf_schema, worker_id)
+            admission = await _gate(registry, claimed, wf_pool, wf_schema, worker_id)
+            assert admission.conflict is None
+            return await _dispatch_flow_job(
+                deps=deps,
+                backend=_backend(deps),
+                job=claimed,
+                worker_id=worker_id,
+                enqueuer=_NoEnqueuer(),
+                flow_seam=_seam(),
+                header=admission.header,
+            )
+
+        assert await execute_next() == "succeeded"  # source emits the record
+        assert await execute_next() == "laddered"  # work exhausts and writes the effect intent
+        await sweep_join_rederive(wf_pool, render_workflow_sql(wf_schema), batch_size=10)
+        assert (
+            await wf_conn.fetchval(
+                f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608
+                child,
+            )
+            == "failed"
+        )
+        assert await drain_outbox(wf_pool, render_workflow_sql(wf_schema)) == 1
+
+        job = await _claim_next(wf_pool, wf_schema, worker_id)
+        assert job.metadata["wf_after_terminal_effect"] is True
+        assert job.metadata["reservations"] == [bucket], (
+            "the effect did not resolve its bucket from the emitted record"
+        )
+        gate = await _gate(registry, job, wf_pool, wf_schema, worker_id)
+
+        assert gate.denied is not None, "the live ancestor should occupy the effect's bucket"
+        assert gate.conflict is None, (
+            "a terminal child's post-terminal effect cannot block the parent's child join"
+        )
     finally:
         await wf_pool.execute(
             f'DELETE FROM "{wf_schema}".reservation_slots WHERE bucket_name = $1',  # noqa: S608

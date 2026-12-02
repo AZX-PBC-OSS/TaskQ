@@ -1206,3 +1206,148 @@ def test_wf_cancelled_claims_ownership_is_documented_everywhere_it_bites() -> No
     assert "leader" in sweeps and "wf_cancelled_claims" in sweeps, (
         "the maintenance-sweeps table must state the arm's leader gate"
     )
+
+
+# ── the run-scoped strict-exclusion surface ────────────────────
+
+
+def test_run_reservations_guide_states_the_authoring_forms_and_holding_law() -> None:
+    """The guide's ``run_reservations`` section must teach the declaration's own
+    forms and the root-liveness holding law: a reader who believes the seat is a
+    node lease will size their buckets (and their expectations) wrong."""
+    guide = " ".join(_GUIDE.read_text(encoding="utf-8").split())
+    start = guide.find("## Run-scoped strict exclusion")
+    assert start != -1, "the guide no longer has a run_reservations section"
+    end = guide.find("## The build-time validators", start)
+    assert end != -1, "the run_reservations section's neighbour moved — the witness fails loud"
+    section = guide[start:end]
+
+    for form in (
+        "ConcurrencyReservation",
+        "KeyedReservationRef",
+        "FiniteReservationCohort",
+    ):
+        assert form in section, (
+            f"the guide's run_reservations section no longer names the {form} authoring form"
+        )
+    for term in ("held_by_worker_id IS NULL", "lease_expires_at IS NULL"):
+        assert term in section, (
+            f"the guide does not state the root-coupled hold shape ({term!r}) — "
+            "the reader cannot tell a run seat from a worker lease"
+        )
+    assert "root row is live" in section, (
+        "the guide does not state that the seat lives as long as the run's root row"
+    )
+    assert "cooperative cancel" in section.lower(), (
+        "the guide does not state the cooperative-cancel barrier that keeps the "
+        "seat while a cancelled body unwinds"
+    )
+
+
+def test_run_reservations_guide_names_the_refusals_and_the_fleet_only_door() -> None:
+    """Both refusals and the fleet-only door are the operator's 3am vocabulary:
+    the compile rule, the nested-run conflict class, the capability refusal, and
+    the honest benefit each one denies/names must be in the guide."""
+    guide = " ".join(_GUIDE.read_text(encoding="utf-8").split())
+    start = guide.find("## Run-scoped strict exclusion")
+    end = guide.find("## The build-time validators", start)
+    assert start != -1 and end != -1
+    section = guide[start:end]
+
+    assert "E23-run-reservation-overlap" in section, (
+        "the guide no longer names the compile rule a self-overlapping declaration meets"
+    )
+    assert "RunReservationAncestorConflictError" in section, (
+        "the guide no longer names the nested-run conflict class"
+    )
+    assert "ChildFailed" in section, "the guide does not say how the waiting parent's join is woken"
+    assert "WorkflowWorkerCapabilityError" in section, (
+        "the guide does not state the in-process driver's refusal of guarded runs"
+    )
+    assert "required_worker_schema" in section, (
+        "the guide does not state the schema-3 floor a guarded run stamps"
+    )
+
+
+def test_run_reservations_guide_states_the_honest_handoff_latency() -> None:
+    """The ladder is the contract a capacity planner sizes against: every rung,
+    the ±20% spread, the plateau, and the explicit absence of a sub-second
+    cross-worker wake must be stated — the release has no wake channel, and a
+    doc that implies one would be a lie the first 30-second handoff exposes."""
+    guide = " ".join(_GUIDE.read_text(encoding="utf-8").split())
+    start = guide.find("## Run-scoped strict exclusion")
+    end = guide.find("## The build-time validators", start)
+    assert start != -1 and end != -1
+    section = guide[start:end]
+
+    for rung in ("1s", "2s", "4s", "8s", "15s", "30s"):
+        assert rung in section, f"the guide lost the {rung} rung of the denial ladder"
+    assert "±20%" in section, "the guide no longer states the ladder's jitter spread"
+    assert "rate_limit_blocked_count" in section and "snooze_count" in section, (
+        "the guide does not state which counters a capacity denial moves"
+    )
+    assert "no sub-second wake" in section.lower() or "no cross-worker wake" in section, (
+        "the guide must withdraw the sub-second cross-worker wake claim explicitly"
+    )
+    assert "<250" not in section, (
+        "the guide claims a sub-250ms cross-worker wake the zero-migration release cannot deliver"
+    )
+
+
+def test_run_reservations_upgrade_guide_orders_the_rolling_deploy_worker_first() -> None:
+    """A guarded run executed by a pre-upgrade worker would violate its own
+    exclusion silently, so the upgrade guide must state the worker-first order
+    and the fail-closed outcome of getting it backwards."""
+    text = " ".join((_REPO / "docs" / "guides" / "upgrading.md").read_text().split())
+    start = text.find("## Workflow run-scoped strict reservations")
+    assert start != -1, "the upgrading guide lost the run_reservations section"
+    end = text.find("## Workflow terminal effects", start)
+    assert end != -1 and end > start, "the section's neighbour moved — witness fails loud"
+    section = text[start:end]
+
+    assert "worker first" in section.lower() or "worker-first" in section.lower(), (
+        "the upgrade guide no longer states the worker-first rollout order"
+    )
+    assert "required_worker_schema" in section and "3" in section, (
+        "the upgrade guide does not name the schema-3 floor"
+    )
+    assert "workflow_execution_schema" in section, (
+        "the upgrade guide does not say where a worker's boot capability is visible"
+    )
+    assert "from the database" in section, (
+        "the upgrade guide must point to the worker metadata in the database, "
+        "not to a workers-page column that does not exist"
+    )
+    assert "FlowRunner.drive" in section and "WorkflowWorkerCapabilityError" in section, (
+        "the upgrade guide does not state the in-process driver's refusal"
+    )
+    assert "never executed unprotected" in section, (
+        "the upgrade guide does not state the fail-closed outcome of the reverse deployment order"
+    )
+
+
+def test_run_reservations_api_reference_names_the_conflict_class_and_hold_law() -> None:
+    """The reference is the surface a reader looks a class up in: the conflict
+    class must be named with both of its faces, and the run seat's persistence
+    law stated, or ``RunReservationAncestorConflictError`` in a log resolves to
+    nothing."""
+    reference = " ".join(_API_REF.read_text(encoding="utf-8").split())
+    from taskq.workflows import RunReservationAncestorConflictError, WorkflowRunError
+
+    assert issubclass(RunReservationAncestorConflictError, WorkflowRunError), (
+        "the documented conflict class is not exported as a workflow run error"
+    )
+    assert "RunReservationAncestorConflictError" in reference, (
+        "the api-reference no longer documents the nested-run conflict class"
+    )
+    for term in ("spawn_flow", "ChildFailed", "snooze_count"):
+        assert term in reference, (
+            f"the api-reference's conflict-class documentation lost {term!r} — the "
+            "runtime face is unexplained"
+        )
+    assert "no worker lease" in reference.lower(), (
+        "the api-reference no longer states that a run seat carries no worker lease"
+    )
+    assert "WorkflowWorkerCapabilityError" in reference, (
+        "the api-reference does not state that guarded runs are fleet-only"
+    )

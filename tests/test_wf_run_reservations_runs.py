@@ -39,6 +39,7 @@ from taskq.workflows import (
     FlowRunner,
     Promise,
     RetrySpec,
+    RouteArm,
     RunReservationAncestorConflictError,
     SpawnDepthExceededError,
     Step,
@@ -47,6 +48,7 @@ from taskq.workflows import (
     WorkflowApp,
     build,
     chain_source,
+    route,
     step,
 )
 from taskq.workflows._capability import WORKFLOW_EXECUTION_SCHEMA, WorkflowWorkerCapabilityError
@@ -157,6 +159,22 @@ async def _work(ctx: StepContext, item: object) -> _Outcome:
     return _Outcome()
 
 
+async def _route_source(ctx: StepContext) -> list[_LeafOut]:
+    return []
+
+
+async def _route_work(ctx: StepContext, item: _LeafOut) -> _Outcome:
+    return _Outcome()
+
+
+async def _empty_chain_source(ctx: StepContext) -> None:
+    return None
+
+
+async def _terminal_effect(ctx: StepContext, event: ExhaustionEvent) -> None:
+    return None
+
+
 def _leaf_app(name: str, *, run_reservations: tuple[object, ...] | None = None) -> WorkflowApp:
     app = WorkflowApp()
 
@@ -182,6 +200,54 @@ def _child_app(
     @app.workflow(name, run_reservations=run_reservations)  # pyright: ignore[reportArgumentType]  # Why: see _leaf_app.
     def flow() -> Promise[object]:
         return build(step(leaf, key="leaf", reservations=node_reservations))
+
+    return app
+
+
+def _static_reservation_site_app(name: str, bucket: str, site: str) -> WorkflowApp:
+    """A child whose static bucket lives on the named non-run declaration site."""
+    app = WorkflowApp()
+    if site == "arm":
+
+        @app.workflow(name)
+        def arm_flow() -> Promise[object]:
+            source = step(_route_source, key="source")
+            return build(
+                route(
+                    source,
+                    {_LeafOut: RouteArm(body=_route_work, reservations=(bucket,))},
+                )
+            )
+
+        return app
+
+    effect = (
+        TerminalEffect(
+            body=_terminal_effect,
+            policy=ExecutionPolicy(actor="wf", queue="default", reservations=(bucket,)),
+        )
+        if site == "effect"
+        else None
+    )
+    policy = (
+        ExecutionPolicy(
+            retry=RetrySpec(
+                policy=RetryPolicy(max_attempts=1),
+                on_exhaustion=effect,
+            )
+        )
+        if effect is not None
+        else ExecutionPolicy(reservations=(bucket,))
+    )
+    record_chain = Chain(
+        name=f"{name}_chain",
+        start="work",
+        steps={"work": Step(body=_work, outcomes=_Outcome, policy=policy)},
+    )
+
+    @app.workflow(name)
+    def chain_flow() -> Promise[object]:
+        return build(chain_source(record_chain, _empty_chain_source, key="source"))
 
     return app
 
@@ -484,6 +550,49 @@ async def test_spawn_refuses_a_bucket_a_live_ancestor_holds(
         claim.flow_id,
     )
     assert children == 0, "the refusal must land before the child root is inserted"
+
+
+@pytest.mark.parametrize("reservation_site", ["arm", "chain", "effect"])
+async def test_spawn_refuses_a_static_reservation_on_every_child_declaration_site(
+    reservation_site: str,
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    pg_dsn: str,
+) -> None:
+    """The ancestor check covers route arms, chain steps and terminal effects,
+    not only the child's run-level and ordinary-node declarations."""
+    suffix = _suffix()
+    bucket = f"run-lock-{reservation_site}-{suffix}"
+    child_name = f"run_reservations_{reservation_site}_child_{suffix}"
+    parent_name = f"run_reservations_{reservation_site}_parent_{suffix}"
+    _static_reservation_site_app(child_name, bucket, reservation_site).get(child_name)
+    parent_app = _spawner_app(parent_name, child_name, run_reservations=(bucket,))
+    compiled = parent_app.get(parent_name)
+    claim = await FlowRunner(compiled, wf_pool, wf_schema).create_flow()
+    await _seed_actor_config(wf_conn, wf_schema, "wf")
+    worker = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+
+    await _run_node_as_fleet(wf_pool, wf_schema, compiled, claim.flow_id, worker)
+
+    node = await wf_conn.fetchrow(
+        f'SELECT status, attempt, error_class, error_message FROM "{wf_schema}".jobs '  # noqa: S608
+        "WHERE step_key = 'spawn' AND (metadata->>'flow_id')::uuid = $1",
+        claim.flow_id,
+    )
+    assert node is not None
+    assert (node["status"], node["attempt"], node["error_class"]) == (
+        "failed",
+        1,
+        RunReservationAncestorConflictError.__name__,
+    )
+    assert bucket in str(node["error_message"]), node["error_message"]
+    children = await wf_conn.fetchval(
+        f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__' "  # noqa: S608
+        "AND (metadata->>'parent_flow_id')::uuid = $1",
+        claim.flow_id,
+    )
+    assert children == 0, f"the {reservation_site} conflict minted a child run"
 
 
 @pytest.mark.parametrize(

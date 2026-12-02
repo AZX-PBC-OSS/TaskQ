@@ -1215,7 +1215,13 @@ async def _reservation_deadlock_conflict(
     from taskq.workflows.api._runner_errors import RunReservationAncestorConflictError
     from taskq.workflows.engine import render_workflow_sql
 
-    if header is None or header.parent_flow_id is None or denied.source != "reservation":
+    if (
+        header is None
+        or header.parent_flow_id is None
+        or denied.source != "reservation"
+        or header.root_status != "running"
+        or _run_reservation_exempt(job, header)
+    ):
         return None
     flow_raw = job.metadata.get("flow_id")
     try:
