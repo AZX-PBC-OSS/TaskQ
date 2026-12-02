@@ -442,17 +442,14 @@ async def test_a_bucket_whose_rows_were_reclaimed_is_materialised_before_the_den
     solo_pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=1)
     try:
         await _drop_buckets(wf_conn, wf_schema, bucket)
-        # One connection total: a heal that checks out a second connection from
-        # this pool would time out against the acquisition's own held checkout.
-        await asyncio.wait_for(
-            acquire_run_reservations(
-                solo_pool,
-                _wsql(wf_schema),
-                flow_id=flow_id,
-                buckets=[reservation],
-                acquire_timeout=0.1,
-            ),
-            timeout=2,
+        # One connection total: a second concurrent checkout is refused by the
+        # proxy, so pool self-deadlock fails deterministically rather than when
+        # an arbitrary short timeout happens to expire under host load.
+        await acquire_run_reservations(
+            cast("asyncpg.Pool", _SingleCheckoutPool(solo_pool)),
+            _wsql(wf_schema),
+            flow_id=flow_id,
+            buckets=[reservation],
         )
         assert await _run_shape(wf_conn, wf_schema, flow_id) == [f"{bucket}:0"]
         healed = await wf_conn.fetchval(
@@ -1170,8 +1167,9 @@ async def test_reclaim_honours_the_batch_window_across_calls(
         await _drop_buckets(wf_conn, wf_schema, bucket)
 
 
+@pytest.mark.parametrize("vanilla_status", ["pending", "running"])
 async def test_reclaim_ignores_an_unrelated_vanilla_job_with_a_free_form_flow_link(
-    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+    vanilla_status: str, wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
 ) -> None:
     """Ordinary job metadata is caller-controlled. A non-workflow row whose
     free-form ``flow_id`` is not a UUID must not abort the fleet-wide reclaim
@@ -1183,10 +1181,11 @@ async def test_reclaim_ignores_an_unrelated_vanilla_job_with_a_free_form_flow_li
     await wf_conn.execute(
         f'INSERT INTO "{wf_schema}".jobs '  # noqa: S608
         "(id, actor, queue, payload, status, metadata, fairness_key, max_attempts, retry_kind) "
-        "VALUES ($1, 'vanilla', 'default', '{}'::jsonb, 'pending', $2::jsonb, "
+        "VALUES ($1, 'vanilla', 'default', '{}'::jsonb, $3, $2::jsonb, "
         "$2->>'flow_id', 1, 'transient')",
         JobId(new_uuid()),
         json.dumps({"flow_id": "caller-text-not-a-uuid"}),
+        vanilla_status,
     )
     try:
         wsql = _wsql(wf_schema)
@@ -1426,6 +1425,37 @@ async def test_an_ordinary_workflow_never_touches_the_run_reservation_surface(
         )
     finally:
         await _drop_buckets(wf_conn, wf_schema, bucket)
+
+
+class _SingleCheckoutPool:
+    """Refuse a second checkout while the real one-connection pool is occupied."""
+
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+        self._occupied = False
+
+    def acquire(self, **kwargs: object) -> Any:
+        if self._occupied:
+            raise RuntimeError("the acquisition attempted a second concurrent pool checkout")
+        self._occupied = True
+        inner = self._pool.acquire(**kwargs)
+        owner = self
+
+        class _Acquire:
+            async def __aenter__(self) -> asyncpg.pool.PoolConnectionProxy[asyncpg.Record]:
+                try:
+                    return await inner.__aenter__()
+                except BaseException:
+                    owner._occupied = False
+                    raise
+
+            async def __aexit__(self, *exc: object) -> object:
+                try:
+                    return await inner.__aexit__(*exc)
+                finally:
+                    owner._occupied = False
+
+        return _Acquire()
 
 
 class _RunSlotStatementCounter:

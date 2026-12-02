@@ -460,7 +460,7 @@ async def test_an_idle_drive_backs_off_instead_of_polling_at_fifty_hertz(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
     """An idle ``drive(execute=False)`` — the fleet waiter's shape — must not
-    re-read the run and re-run all six maintenance sweeps every ``tick``.
+    re-read the run and re-run every maintenance sweep arm every ``tick``.
 
     Every pass costs one status read plus the sweeps, so the PASS rate is the
     idle query rate. Measured over a window after the ramp: under 10% of the
@@ -494,7 +494,7 @@ async def test_an_idle_drive_backs_off_instead_of_polling_at_fifty_hertz(
         fixed_poll_passes = window / tick
         assert passes <= 0.1 * fixed_poll_passes, (
             f"{passes} idle passes in {window:.0f}s — a fixed {tick}s tick issues "
-            f"{fixed_poll_passes:.0f} (one status read and six sweeps each), so the "
+            f"{fixed_poll_passes:.0f} (one status read and every sweep arm each), so the "
             "idle poll is not backing off (>90% fewer required)"
         )
     finally:

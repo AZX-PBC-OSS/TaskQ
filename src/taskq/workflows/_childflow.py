@@ -93,6 +93,7 @@ from pydantic import BaseModel, ValidationError
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import ConnLike, JobId
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.workflows._sql_status import ordinary_member_predicate
 from taskq.workflows.api._ctx_wait import (
     Expired,
@@ -133,11 +134,6 @@ __all__ = [
 ]
 
 from taskq.workflows.api._hitl import CHILD_JOIN_SIGNAL_PREFIX
-
-#: The verdict set the join reads as the child's terminal (the state
-#: machine's own vocabulary, re-read from the terminal-statuses door at
-#: call time — never a re-spelled literal drift).
-_TERMINAL = frozenset({"succeeded", "failed", "cancelled", "crashed", "abandoned"})
 
 #: An author key shaped exactly like the unkeyed run key's slot segment. The
 #: keyed derivation splices the author's string into the same position the
@@ -851,8 +847,12 @@ class CtxSpawnOps(_SpawnHost):
         # hold that can only be released after the child it is waiting for — a
         # structural self-deadlock. A TERMINAL ancestor holds nothing: only the
         # live ones contribute buckets (the depth count above stays over the
-        # full chain regardless of status, so the bound never moves).
-        live_ancestors = [row for row in chain if str(row["status"]) not in _TERMINAL]
+        # full chain regardless of status, so the bound never moves). The
+        # terminal set is the state machine's own — the same constant the
+        # claim-time ancestor probe's SQL half spells through
+        # ``TERMINAL_STATUS_SQL``, so the two halves of one verdict cannot
+        # drift apart.
+        live_ancestors = [row for row in chain if str(row["status"]) not in TERMINAL_STATUSES]
         ancestor_buckets = {
             name for row in live_ancestors for name in cast("list[str]", row["run_reservations"])
         }

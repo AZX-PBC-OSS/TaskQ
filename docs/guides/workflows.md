@@ -847,6 +847,16 @@ arms off):
 * `wf_nodeless_root_reap` — the orphan root's belt: a flow root with
   ZERO node rows (the create-atomicity's debris shape) is
   reaped `failed` past the grace — the derivation can never develop it.
+* `wf_run_reservation_reclaim` — the `run_reservations` seat's third
+  defence layer: a root-coupled hold whose root is terminal or gone, and
+  whose graph has drained (the cooperative-cancel barrier), is freed so a
+  run that died holding its bucket cannot deny it forever. The transactional
+  release doors and the acquire-time steal are the first two; this arm is
+  what a crash between them leaves behind. Leader-gated on
+  `workflow_sweeps_capable`, and its backlog is the
+  `taskq.reservation.run_holds{state="live"|"reclaimable"}` split plus
+  `taskq.reservation.oldest_reclaimable_run_hold_seconds` — a non-zero
+  `reclaimable` that does not fall is this arm not landing.
 * `wf_step_cache_retention` — the cross-run step cache's expiry arm
   The cache's own retention: the expired rows pruned (the in-DB TTL's dead weight; the
   freshness decision is the lookup's — the pruner never touches a fresh

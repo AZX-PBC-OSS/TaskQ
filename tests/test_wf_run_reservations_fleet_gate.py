@@ -1176,6 +1176,136 @@ async def test_every_shape_that_is_merely_contention_backs_off_instead(
         )
 
 
+async def test_keyed_registry_capacity_is_not_an_ancestor_bucket_deadlock(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
+) -> None:
+    """The keyed registry's entry cap is not capacity of the base-named bucket.
+
+    Materialization reports that cap with the ref's base name. An ancestor can
+    independently hold a run bucket of that name; treating the materialization
+    failure as proof that the ancestor occupies the child's denied bucket would
+    terminal-fail a child that should back off until registry capacity frees.
+    """
+    suffix = _suffix()
+    base = f"gate-registry-cap-{suffix}"
+    concrete = f"{base}:acme"
+    keyed = KeyedReservationRef.typed(
+        _GateInput,
+        base_name=base,
+        key_fn=lambda value: value.tenant,
+        slots=1,
+        lease=timedelta(seconds=30),
+    )
+    name = f"run_reservation_registry_cap_{suffix}"
+    app = _leaf_app(name)
+    await _seed_actor_config(wf_conn, wf_schema, "wf")
+    worker_id = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+    await _stage_bucket(wf_pool, wf_schema, base)
+    lineage = _Chain(wf_schema)
+    try:
+        await lineage.stage(wf_conn, 1, bucket=base, waiting=True)
+        ancestor = lineage.ids[0]
+        child = await _create_run(wf_pool, wf_schema, app, name, parent=ancestor)
+        await lineage.hold(wf_conn, ancestor, child, waiting=True, expires_at=None)
+        # The concrete step stamp is the shape a dynamically resolved keyed row
+        # carries; the registry still has to materialize it at admission.
+        await wf_pool.execute(
+            f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb '  # noqa: S608
+            "WHERE step_key = 'leaf' AND (metadata->>'flow_id')::uuid = $1",
+            child,
+            json.dumps({"reservations": [concrete]}),
+        )
+        registry = RateLimitRegistry()
+        registry.register_keyed_reservation_ref(keyed)
+        deps = _deps(wf_pool, wf_schema)
+        deps.settings.max_keyed_reservations = 1
+        await registry.materialize_keyed_reservations(
+            [f"{base}:other"], settings=deps.settings, pg_pool=wf_pool
+        )
+        job = await _claim_next(wf_pool, wf_schema, worker_id)
+
+        gate = await _flow_rate_limit_gate(
+            registry, SystemClock(), job, worker_id, deps, job_log=LOG
+        )
+
+        assert gate.denied is not None and gate.denied.bucket_name == base
+        assert gate.conflict is None, (
+            "the registry's key cap was misread as the ancestor occupying the "
+            "child's denied concrete bucket"
+        )
+    finally:
+        await wf_pool.execute(
+            f'DELETE FROM "{wf_schema}".reservation_slots WHERE bucket_name = ANY($1)',  # noqa: S608
+            [base, f"{base}:other"],
+        )
+
+
+async def test_a_run_level_keyed_materialisation_cap_parks_the_row_without_admitting_it(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
+) -> None:
+    """A RUN-LEVEL keyed declaration the registry cannot materialise is a denial.
+
+    The plan resolves the run's declared buckets before any seat is taken, and
+    the take phase hands an unseatable attempt back untouched — so the plan's
+    own entry-cap denial has to survive it and reach the gate's park. Dropping
+    it there would run the body with NO seat held, the unprotected admission the
+    whole gate exists to prevent, and it would be paced by a lease price the
+    seat-less denial has no business carrying.
+    """
+    suffix = _suffix()
+    base = f"gate-run-registry-cap-{suffix}"
+    keyed = KeyedReservationRef.typed(
+        _GateInput,
+        base_name=base,
+        key_fn=lambda value: value.tenant,
+        slots=1,
+        lease=timedelta(seconds=30),
+    )
+    name = f"run_reservation_run_registry_cap_{suffix}"
+    app = _leaf_app(name, run_reservations=(keyed,))  # pyright: ignore[reportArgumentType]  # Why: the helper's declaration face accepts the keyed union, not only the strings its other callers use.
+    await _seed_actor_config(wf_conn, wf_schema, "wf")
+    worker_id = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+    deps = _deps(wf_pool, wf_schema)
+    deps.settings.max_keyed_reservations = 1
+    registry = RateLimitRegistry()
+    registry.register_keyed_reservation_ref(keyed)
+    try:
+        await registry.materialize_keyed_reservations(
+            [f"{base}:other"], settings=deps.settings, pg_pool=wf_pool
+        )
+        claim = await FlowRunner(app.get(name), wf_pool, wf_schema).create_flow(
+            input=_GateInput(tenant="acme")
+        )
+        job = await _claim_next(wf_pool, wf_schema, worker_id)
+
+        gate = await _flow_rate_limit_gate(
+            registry, SystemClock(), job, worker_id, deps, job_log=LOG
+        )
+
+        assert gate.denied is not None and gate.dependency_failure is None, (
+            f"the gate admitted a guarded node it could not seat: {gate}"
+        )
+        assert gate.conflict is None
+        assert (
+            await wf_pool.fetchval(
+                f'SELECT count(*) FROM "{wf_schema}".reservation_slots WHERE job_id = $1',  # noqa: S608
+                claim.flow_id,
+            )
+            == 0
+        ), "the gate took a seat for the run it then denied"
+        delay, outcome, denial_reason = _flow_denial_terms(gate, job)
+        assert (outcome, denial_reason) == ("reservation_denied", "capacity")
+        # The first ladder rung (1s ±20%), never the store's 5s lease-priced
+        # default: a run seat has no lease, so its waiter is paced by its own
+        # patience.
+        assert timedelta(seconds=0.8) <= delay <= timedelta(seconds=1.2), delay
+    finally:
+        await wf_pool.execute(
+            f'DELETE FROM "{wf_schema}".reservation_slots WHERE bucket_name = ANY($1)',  # noqa: S608
+            [base, f"{base}:other", f"{base}:acme"],
+        )
+
+
 async def test_a_terminal_childs_post_terminal_effect_is_not_an_ancestor_deadlock(
     wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
 ) -> None:

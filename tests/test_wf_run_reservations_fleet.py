@@ -964,6 +964,35 @@ async def test_cancelling_a_resting_run_frees_its_seat_in_the_cancel(
             fleet_=running,
         )
         await _wait_seat_held(wf_pool, wf_schema, resting)
+
+        async def _hold_is_durable() -> bool:
+            row = await wf_pool.fetchrow(
+                f"SELECT status::text AS status, metadata ? 'hold' AS hold_stamped "
+                f'FROM "{wf_schema}".jobs '
+                "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'first'",
+                resting,
+            )
+            if row is None or row["status"] != "pending" or not row["hold_stamped"]:
+                return False
+            return (
+                await wf_pool.fetchval(
+                    f'SELECT EXISTS (SELECT 1 FROM "{wf_schema}".wf_signals '
+                    "WHERE workflow_id = $1 AND status = 'held' AND resolved_at IS NULL)",
+                    resting,
+                )
+                is True
+            )
+
+        # The body's "holding" note precedes the hold mint: until the mint's
+        # own transaction has parked the node off its lease (pending,
+        # hold-stamped, standing held-signal row), the node is still running
+        # under a live lease and the coupled-cancel barrier withholds the
+        # release by design — a hold, not a leak.
+        await _wait(
+            _hold_is_durable,
+            description="the run's hold is durable (the node parked onto its hold)",
+            fleet_=running,
+        )
         blocked = await _create_run(wf_pool, wf_schema, probe.compiled("serial"))
         await cancel_workflow_run(
             wf_pool,
@@ -972,8 +1001,10 @@ async def test_cancelling_a_resting_run_frees_its_seat_in_the_cancel(
             reason="acceptance: cancel a held run",
             principal="pytest",
         )
-        assert await _seats(wf_pool, wf_schema, resting) == [], (
-            "the cancel did not release the seat of a run with no body running"
+        seats = await _seats(wf_pool, wf_schema, resting)
+        assert seats == [], (
+            "the cancel did not release the seat of a run with no body running "
+            f"(node={dict(await _node_row(wf_pool, wf_schema, resting, 'first'))})"
         )
         await _wait_root(wf_pool, wf_schema, blocked, "succeeded", fleet_=running)
 
@@ -1609,16 +1640,19 @@ async def test_an_ancestor_held_bucket_fails_the_live_child_and_wakes_the_join(
 
         await _wait_root(wf_pool, wf_schema, parent, "succeeded", fleet_=running)
 
+        # A pre-upgrade worker cannot claim the guarded descendant's rows. Stop
+        # the capable worker while the fleet is still up — teardown's own
+        # SIGTERM would end it gracefully first — and reopen the failed record
+        # so a PENDING guarded row — not an already-terminal one no worker
+        # could claim anyway — meets the trigger.
+        assert await capable_worker.kill() != 0
+
     entries = _events(probe)
     joined = _of(entries, "joined", flow=parent, key="spawn")
     assert [entry["outcome"] for entry in joined] == ["ChildFailed"], (
         f"the parent's join was not woken by the child's failure: {joined}"
     )
 
-    # A pre-upgrade worker cannot claim the guarded descendant's rows. Stop the
-    # capable fleet and reopen the failed record so a PENDING guarded row — not
-    # an already-terminal one no worker could claim anyway — meets the trigger.
-    assert await capable_worker.kill() != 0
     assert (
         await retry_workflow_node(
             wf_pool,

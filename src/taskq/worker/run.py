@@ -1133,7 +1133,11 @@ async def _take_run_seats(
     header = plan.header
     if not plan.buckets:
         # An unguarded run (and every exempt row) owes no seat. A guarded run on
-        # a registry-less worker never gets here — the plan parked it.
+        # a registry-less worker never gets here — the plan parked it. The plan
+        # is returned WHOLE: a denial the plan already proved (its keyed
+        # materialisation hit the registry's entry cap) rides through to the
+        # gate's park, never dropped — dropping it would admit the node with no
+        # seat taken, the unprotected admission this gate exists to prevent.
         return plan
     # The plan resolved these names through this registry, so it exists: a
     # missing one would silently admit the run without its exclusion.
@@ -1441,7 +1445,10 @@ async def _flow_rate_limit_gate(
             )
         except ReservationUnavailable as exc:
             record_ratelimit_denial("postgres")
-            return await _flow_denial(header, job, deps, exc, job_log=job_log)
+            # Keyed materialization denies on the registry's entry cap, whose
+            # exception names the ref's BASE, not a concrete bucket denied by
+            # the store. That is not evidence for the ancestor bucket probe.
+            return _FlowSlotGate([], None, exc, None, header=header)
     unknown = keyed_unknown
     if unknown:
         # the row names a bucket this worker's registry does not carry —

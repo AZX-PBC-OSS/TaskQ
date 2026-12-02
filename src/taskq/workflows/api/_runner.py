@@ -1128,7 +1128,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         executes (:meth:`_run_node` → the fork legs). The row is the law:
         a runner handle can create or adopt several runs and drive any of
         them, so the stamp never rides handle state."""
-        await self._refuse_guarded_direct_run(flow_id)
+        if execute:
+            await self._refuse_guarded_direct_run(flow_id)
         run_priority = await self._run_priority_for(flow_id)
         if self._emit_capacity:
             from taskq.workflows._emit import (

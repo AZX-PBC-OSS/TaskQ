@@ -509,6 +509,34 @@ async def test_the_in_process_driver_refuses_a_run_reservations_run(
     assert await plain_runner.drive(plain_claim.flow_id) == "terminal"
 
 
+async def test_the_orchestration_only_driver_can_wait_for_a_guarded_fleet_run(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """The capability fence refuses direct BODY execution, not orchestration.
+
+    The upgrade guide's fleet remedy is ``drive(execute=False)``: the driver may
+    maintain and wait on the run while real workers own every claimed body.
+    """
+    suffix = _suffix()
+    name = f"run_reservations_orchestration_{suffix}"
+    app = _leaf_app(name, run_reservations=(f"run-lock-{suffix}",))
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+
+    outcome = await runner.drive(claim.flow_id, execute=False, max_ticks=1)
+
+    assert outcome == "max_ticks", "with no fleet worker the run remains live"
+    node = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, attempt FROM "{wf_schema}".jobs '  # noqa: S608
+        "WHERE step_key = 'leaf' AND (metadata->>'flow_id')::uuid = $1",
+        claim.flow_id,
+    )
+    assert node is not None
+    assert (node["status"], node["attempt"]) == ("pending", 0), (
+        "the orchestration-only door claimed or executed the guarded body"
+    )
+
+
 # ── spawn: the ancestor conflict and the inherited floor ───────────────
 
 
