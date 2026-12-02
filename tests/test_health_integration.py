@@ -107,8 +107,17 @@ def _worker_settings_dict(pg_dsn: str, socket_path: str, schema: str) -> dict[st
     }
 
 
-def _worker_env(pg_dsn: str, socket_path: str, schema: str) -> dict[str, str]:
-    return {**os.environ, **_worker_settings_dict(pg_dsn, socket_path, schema)}
+def _worker_env(
+    pg_dsn: str,
+    socket_path: str,
+    schema: str,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env = {**os.environ, **_worker_settings_dict(pg_dsn, socket_path, schema)}
+    if extra_env:
+        env.update(extra_env)
+    return env
 
 
 async def _prepare_schema(pg_dsn: str, schema: str) -> None:
@@ -120,10 +129,17 @@ async def _prepare_schema(pg_dsn: str, schema: str) -> None:
         await conn.close()
 
 
-def _spawn_worker(pg_dsn: str, socket_path: str, schema: str) -> subprocess.Popen[bytes]:
-    return subprocess.Popen(
-        [sys.executable, "-m", "tests._worker_harness"],
-        env=_worker_env(pg_dsn, socket_path, schema),
+def _spawn_worker(
+    pg_dsn: str,
+    socket_path: str,
+    schema: str,
+    *,
+    module: str = "tests._worker_harness",
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(  # noqa: S603  # Why: test harness invokes a fixed in-repo worker module via sys.executable; no untrusted input in argv.
+        [sys.executable, "-m", module],
+        env=_worker_env(pg_dsn, socket_path, schema, extra_env=extra_env),
         stderr=subprocess.PIPE,
         stdout=subprocess.PIPE,
     )
@@ -265,12 +281,20 @@ def test_ti2_ready_fails_when_pg_stopped(
 ) -> None:
     pg_dsn, pg_container, health_schema_name = paused_pg
     socket_path = _next_sock_path()
+    # Keep heartbeat self-isolation above the 2 s PG pause window so this test
+    # exercises /ready degradation and recovery rather than worker isolation.
+    pause_env = {
+        "TASKQ_HEARTBEAT_INTERVAL": "1.5",
+        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.2",
+        "TASKQ_MAX_HEARTBEAT_FAILURES": "5",
+        "TASKQ_LOCK_LEASE": "15.0",
+    }
     proc: subprocess.Popen[bytes] | None = None
     try:
-        proc = _spawn_worker(pg_dsn, socket_path, health_schema_name)
+        proc = _spawn_worker(pg_dsn, socket_path, health_schema_name, extra_env=pause_env)
         _wait_for_socket(socket_path, proc)
 
-        worker_env = _worker_env(pg_dsn, socket_path, health_schema_name)
+        worker_env = _worker_env(pg_dsn, socket_path, health_schema_name, extra_env=pause_env)
 
         pre = _run_cli("health", "ready", env=worker_env)
         assert pre.returncode == 0
@@ -389,45 +413,70 @@ async def test_ti3_fastapi_router_503_on_pg_stop(
 # ── Readiness 503 after SIGTERM ─────────────────────────────
 
 
-def test_ti4_shutdown_phase_after_sigterm(
+@pytest.mark.asyncio
+async def test_ti4_shutdown_phase_after_sigterm(
     pg_dsn: str,
     health_schema_name: str,
 ) -> None:
+    """``health ready`` reports non-zero ``shutdown_phase`` while draining an
+    in-flight job after SIGTERM (an idle worker exits promptly by design)."""
+    from taskq import TaskQ
+    from tests._worker_harness_consv import ConsvPayload, consv_slow
+
     socket_path = _next_sock_path()
-    worker_env = _worker_env(pg_dsn, socket_path, health_schema_name)
+    extra_env = {
+        "TASKQ_QUEUES": "consv_q",
+        "TASKQ_CANCELLATION_GRACE_PERIOD": "3.0",
+        "TASKQ_CLEANUP_GRACE_PERIOD": "1.0",
+        "TASKQ_LOCK_LEASE": "10.0",
+    }
+    worker_env = _worker_env(pg_dsn, socket_path, health_schema_name, extra_env=extra_env)
+    proc = _spawn_worker(
+        pg_dsn,
+        socket_path,
+        health_schema_name,
+        module="tests._worker_harness_consv",
+        extra_env=extra_env,
+    )
+    try:
+        await asyncio.to_thread(_wait_for_socket, socket_path, proc)
 
-    last_err: str | None = None
-    for iteration in range(5):
-        proc = _spawn_worker(pg_dsn, socket_path, health_schema_name)
-        try:
-            _wait_for_socket(socket_path, proc)
+        pre = await asyncio.to_thread(_run_cli, "health", "ready", env=worker_env)
+        assert pre.returncode == 0, f"pre-signal ready failed: {pre.stderr}"
 
-            pre = _run_cli("health", "ready", env=worker_env)
-            assert pre.returncode == 0, f"pre-signal ready failed; iteration {iteration}"
+        async with TaskQ(dsn=pg_dsn, schema=health_schema_name) as client:
+            handle = await client.enqueue(consv_slow, ConsvPayload())
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if (await handle.status()) == "running":
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                pytest.fail("consv_slow did not start running before SIGTERM")
 
-            os.kill(proc.pid, signal.SIGTERM)
-            time.sleep(0.5)
+        os.kill(proc.pid, signal.SIGTERM)
 
-            post = _run_cli("health", "ready", env=worker_env)
-            body = json.loads(post.stdout.strip())
-            shutdown_phase = body.get("shutdown_phase")
-            if (
-                post.returncode == 1
-                and shutdown_phase is not None
-                and isinstance(shutdown_phase, int)
-                and shutdown_phase >= 1
-            ):
-                return
-            last_err = (
-                f"iteration {iteration}: got returncode={post.returncode}, "
-                f"shutdown_phase={shutdown_phase!r}, body={body}"
-            )
-        except AssertionError as e:
-            last_err = str(e)
-        finally:
-            _cleanup_worker(proc, socket_path)
+        last_err: str | None = None
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            post = await asyncio.to_thread(_run_cli, "health", "ready", env=worker_env)
+            raw = post.stdout.strip()
+            if raw:
+                body = json.loads(raw)
+                shutdown_phase = body.get("shutdown_phase")
+                if post.returncode == 1 and isinstance(shutdown_phase, int) and shutdown_phase >= 1:
+                    return
+                last_err = (
+                    f"got returncode={post.returncode}, shutdown_phase={shutdown_phase!r}, "
+                    f"body={body}"
+                )
+            else:
+                last_err = f"empty stdout (rc={post.returncode}, stderr={post.stderr!r})"
+            await asyncio.sleep(0.05)
 
-    pytest.fail(last_err or "no success after 5 iterations")
+        pytest.fail(last_err or "worker never reported shutdown_phase >= 1 after SIGTERM")
+    finally:
+        _cleanup_worker(proc, socket_path)
 
 
 # ── Metrics endpoint integration ────────────────────────────

@@ -42,6 +42,7 @@ import structlog
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._dsn import dsn_host
 from taskq._forkguard import guarded_connection_class, take_parent_fork_event
+from taskq._reaper import reap_cancelled_child
 from taskq._shield import shield_with_retrieval
 from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
 from taskq.backend._protocol import CancelPhase, JobId
@@ -1117,8 +1118,8 @@ async def heartbeat_loop(
                     for waiter in (cancel_task, shutdown_task):
                         if not waiter.done():
                             waiter.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await asyncio.gather(cancel_task, shutdown_task, return_exceptions=True)
+                    for waiter in (cancel_task, shutdown_task):
+                        await reap_cancelled_child(waiter)
                 if cancel_wake_event.is_set():
                     # The request may have committed after this tick's poll. Keep
                     # the next beats full rather than clearing its only observation

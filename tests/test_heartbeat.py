@@ -1277,6 +1277,29 @@ async def test_shutdown_interrupts_inter_beat_sleep(with_cancel_wake: bool) -> N
                 await task
 
 
+async def test_external_cancel_propagates_during_cancel_wake_wait() -> None:
+    """Cancelling heartbeat_loop during its cancel-wake wait must propagate
+    CancelledError rather than swallowing it while reaping waiter tasks."""
+    from taskq.testing.assertions import wait_for_condition
+
+    await _patch_tick_duration(lambda v: None)
+    pool = FakePool()
+    deps = _make_deps(heartbeat_pool=pool, heartbeat_interval=10.0, lock_lease=60.0)
+    shutdown = asyncio.Event()
+    cancel_wake = asyncio.Event()
+    task = asyncio.create_task(
+        heartbeat_loop(deps, new_uuid(), shutdown, cancel_wake_event=cancel_wake)
+    )
+    await wait_for_condition(
+        lambda: pool.acquire_count >= 1,
+        description="heartbeat loop must complete its first tick",
+    )
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=0.5)
+
+
 # ── C-02 regression: schema_name flows through to all heartbeat SQL ──────
 
 

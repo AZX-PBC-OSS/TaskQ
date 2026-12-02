@@ -40,10 +40,11 @@ from .conftest import E2EWorker
 
 if TYPE_CHECKING:
     import asyncpg
+    from testcontainers.core.network import Network
 
     from taskq import TaskQ
 
-    from .conftest import E2EDragonfly, E2ESchema
+    from .conftest import BuiltImage, E2EDragonfly, E2ESchema
 
 pytestmark = [pytest.mark.e2e, pytest.mark.timeout(300)]
 
@@ -163,10 +164,12 @@ async def test_health_live_endpoint(
 
 
 async def test_health_ready_endpoint(
+    request: pytest.FixtureRequest,
     e2e_client: TaskQ,
-    e2e_disposable_worker: E2EWorker,
+    e2e_network: Network,
     e2e_pg_pool: asyncpg.Pool,
     e2e_schema: E2ESchema,
+    e2e_worker_image: BuiltImage,
     run_id: str,
 ) -> None:
     """``GET /ready`` reports health fields while running, then reflects
@@ -180,45 +183,92 @@ async def test_health_ready_endpoint(
     ``shutdown_phase`` is ``null`` (``ShutdownPhase.NONE`` is serialised
     as ``null`` in ``build_ready_body``).
 
-    (b) After SIGTERM, the shutdown orchestration sets
-    ``deps.shutdown_phase`` to ``DRAINING`` (value 1) at the start of
-    phase 1 (``shutdown.py:135``). Polling ``/ready`` shows
-    ``shutdown_phase`` is no longer null and ``ready`` is ``false``.
+    (b) With an in-flight job keeping the worker in graceful drain after
+    SIGTERM, ``deps.shutdown_phase`` advances out of ``NONE`` and polling
+    ``/ready`` shows ``shutdown_phase`` is non-null and ``ready`` is
+    ``false`` (an idle worker exits promptly by design).
     """
-    from .actors import WelcomeEmailPayload, send_welcome_email
+    from taskq._ids import new_uuid
 
-    handle = await e2e_client.enqueue(
+    from .actors import (
+        LongRunningPayload,
+        WelcomeEmailPayload,
+        long_running_job,
         send_welcome_email,
-        WelcomeEmailPayload(run_id=run_id, user_id="u-ready", email="ready@example.com"),
     )
-    await handle.wait(timeout=60)
+    from .conftest import running_worker
 
-    body = await asyncio.to_thread(_exec_health_get, e2e_disposable_worker.container, "/ready")
-    data = json.loads(body)
-    assert data["ready"] is True
-    assert data["live"] is True
-    assert data["shutdown_phase"] is None
-    assert "loop_tick_ages" in data
-    assert "shutdown_elapsed_seconds" in data
+    dedicated_queue = f"e2e_ready_{new_uuid().hex[:6]}"
+    worker_env = {
+        **e2e_schema.worker_env,
+        "TASKQ_QUEUES": dedicated_queue,
+        "TASKQ_CANCELLATION_GRACE_PERIOD": "4.0",
+    }
 
-    wrapped = e2e_disposable_worker.container.get_wrapped_container()
-    await asyncio.to_thread(wrapped.kill, signal="TERM")
+    async with running_worker(
+        request,
+        network=e2e_network,
+        schema=e2e_schema,
+        pg_pool=e2e_pg_pool,
+        image=e2e_worker_image,
+        alias=f"worker-ready-{e2e_schema.schema_name}-{new_uuid().hex[:6]}",
+        env=worker_env,
+        label="disposable e2e ready worker",
+    ) as worker:
+        handle = await e2e_client.enqueue(
+            send_welcome_email,
+            WelcomeEmailPayload(run_id=run_id, user_id="u-ready", email="ready@example.com"),
+            queue=dedicated_queue,
+        )
+        await handle.wait(timeout=60)
 
-    async def _shutdown_visible() -> bool:
-        try:
-            body = await asyncio.to_thread(
-                _exec_health_get, e2e_disposable_worker.container, "/ready"
-            )
-        except RuntimeError:
-            return False
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError:
-            return False
-        return data.get("shutdown_phase") is not None and data.get("ready") is False
+        body = await asyncio.to_thread(_exec_health_get, worker.container, "/ready")
+        data = json.loads(body)
+        assert data["ready"] is True
+        assert data["live"] is True
+        assert data["shutdown_phase"] is None
+        assert "loop_tick_ages" in data
+        assert "shutdown_elapsed_seconds" in data
 
-    await poll_until(
-        _shutdown_visible,
-        timeout=15.0,
-        description="/ready reflecting shutdown state (non-null shutdown_phase, ready=false)",
-    )
+        # Hold the worker in graceful shutdown with an in-flight job on its
+        # dedicated queue so SIGTERM enters DRAINING/CANCELLING instead of
+        # exiting immediately while idle.
+        await e2e_client.enqueue(
+            long_running_job,
+            LongRunningPayload(run_id=run_id),
+            queue=dedicated_queue,
+        )
+
+        async def _has_active_job() -> bool:
+            try:
+                raw = await asyncio.to_thread(_exec_health_get, worker.container, "/ready")
+                parsed = json.loads(raw)
+            except (RuntimeError, json.JSONDecodeError):
+                return False
+            return int(parsed.get("active_jobs", 0)) >= 1
+
+        await poll_until(
+            _has_active_job,
+            timeout=15.0,
+            description="disposable worker claiming long_running_job before SIGTERM",
+        )
+
+        wrapped = worker.container.get_wrapped_container()
+        await asyncio.to_thread(wrapped.kill, signal="TERM")
+
+        async def _shutdown_visible() -> bool:
+            try:
+                raw = await asyncio.to_thread(_exec_health_get, worker.container, "/ready")
+            except RuntimeError:
+                return False
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                return False
+            return parsed.get("shutdown_phase") is not None and parsed.get("ready") is False
+
+        await poll_until(
+            _shutdown_visible,
+            timeout=15.0,
+            description="/ready reflecting shutdown state (non-null shutdown_phase, ready=false)",
+        )

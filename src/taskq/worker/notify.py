@@ -705,21 +705,11 @@ async def _health_check_loop(
     #   3. Its cadence tracks IO, not progress.
     # Detectors 1, 3 and 4 cover this loop instead.
     while not shutdown.is_set():
-        sleep_task = asyncio.create_task(
-            asyncio.sleep(float(deps.settings.notify_health_check_interval))
-        )
-        shutdown_task = asyncio.create_task(shutdown.wait())
-        try:
-            await asyncio.wait(
-                {sleep_task, shutdown_task},
-                return_when=asyncio.FIRST_COMPLETED,
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                shutdown.wait(),
+                timeout=float(deps.settings.notify_health_check_interval),
             )
-        finally:
-            for waiter in (sleep_task, shutdown_task):
-                if not waiter.done():
-                    waiter.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.gather(sleep_task, shutdown_task, return_exceptions=True)
         if shutdown.is_set():
             return
 
