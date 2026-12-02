@@ -98,6 +98,7 @@ from taskq.workflows._sql import (
     BLOCKING_REASON_FAILED_PARENT,
     WorkflowSql,
 )
+from taskq.workflows._sql_barrier import WF_CHAIN_BARRIER_KEY
 from taskq.workflows._sql_finalize import FANIN_FAILURES_BYTE_CAP
 from taskq.workflows._types import (
     MAP_INDEX_CEILING,
@@ -278,6 +279,10 @@ class _Tx1Outcome:
     #: never the operator's ``WorkflowCancelled``).
     error_class: str | None = None
     intent_created: bool = False
+    #: The run's own barrier declaration (the root's ``wf_chain_barrier`` stamp,
+    #: read under tx1's entry lock): a barrier-declaring run's terminals settle
+    #: their armed barrier in tx2, every other run pays nothing there.
+    chain_barrier: bool = False
 
 
 async def _classify_own_ledger_no_match(
@@ -382,7 +387,8 @@ async def _run_tx1(
         # cascade committing while tx1 waits would otherwise be invisible and
         # the late body outcome would win over the already-committed cancel.
         root = await conn.fetchrow(
-            f"SELECT status, run_epoch, metadata->>'workflow' AS workflow_name "
+            f"SELECT status, run_epoch, metadata->>'workflow' AS workflow_name, "
+            f"(metadata ? '{WF_CHAIN_BARRIER_KEY}') AS chain_barrier "
             f"FROM {wsql.schema}.jobs WHERE id = $1 FOR UPDATE",
             flow_id,
         )
@@ -586,6 +592,7 @@ async def _run_tx1(
             outcome=outcome,
             error_class=error_class,
             intent_created=intent_created,
+            chain_barrier=bool(root["chain_barrier"]) if root is not None else False,
         )
 
 
@@ -677,6 +684,7 @@ async def _run_tx2(
     error_traceback: str | None = None,
     notify_targets: list[dict[str, Any]] | None = None,
     skip_fan_in: bool = False,
+    chain_barrier_probe: bool = False,
 ) -> tuple[tuple[DecrementHit, ...], tuple[FiredJoin, ...]]:
     """tx2 in one transaction: the guarded decrement (the edge ledger, the
     flow-status leg, ``deps_pending > 0``); rows hitting 0 → the guarded
@@ -706,6 +714,11 @@ async def _run_tx2(
       root is still 'running' and the decrement would fire a downstream join
       over a node whose work never happened. (An operator cancel's run is
       already terminal, so its decrement was always a no-op.)
+
+    *chain_barrier_probe* rides a barrier-declaring run's terminal (the
+    caller gates it on the node carrying no fork): a success terminal asks the
+    armed barrier whether its chain has drained, and a failed terminal stamps
+    the barrier fail-closed naming this row. A barrier-free run pays nothing.
     """
     async with conn.transaction():
         if outcome == "failed":
@@ -757,6 +770,27 @@ async def _run_tx2(
             )
             if result is not None:
                 fired.append(result)
+        if chain_barrier_probe:
+            # The armed barrier's own settle, in this terminal's transaction:
+            # the release (or the fail-closed fence) commits with the terminal
+            # that made it decidable, so no later reader sees a drained chain
+            # beside a still-armed barrier.
+            from taskq.workflows._barrier import (
+                release_ready_chain_barriers,
+                stamp_failed_chain_barrier,
+            )
+
+            if outcome in ("failed", "crashed", "abandoned"):
+                assert step_key is not None  # _run_tx2's rows always name their node
+                await stamp_failed_chain_barrier(
+                    conn,
+                    wsql,
+                    flow_id=flow_id,
+                    step_key=step_key,
+                    failed_node_id=parent_id,
+                )
+            elif outcome == "succeeded":
+                await release_ready_chain_barriers(conn, wsql, flow_id=flow_id)
         return hits, tuple(fired)
 
 
@@ -1124,6 +1158,13 @@ async def finalize_node(
                 error_traceback=error_traceback,
                 notify_targets=attempt_targets,
                 skip_fan_in=skip_fan_in,
+                # A run that declares a chain barrier settles it here — but
+                # only a node that forked nothing: an intermediate hop of a
+                # chain cannot have drained it, and the barrier's own terminal
+                # re-probe is the one cheap no-op. The declaration rides the
+                # root row tx1 read under its entry lock (zero extra reads for
+                # a barrier-free run).
+                chain_barrier_probe=tx1.chain_barrier and fork is None,
             )
         notify_targets[:] = attempt_targets
         return result

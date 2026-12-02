@@ -1,5 +1,5 @@
 """The workflow sweep arms: the lock-first re-derive + its fire arm,
-the outbox drain, the phantom-ledger reaper.
+the outbox drain, the phantom-ledger reaper, the chain barrier's healer.
 
 Each arm is its own function on its own statement constants (concerns
 separate: the finalize owns tx1/tx2 in ``engine.py``, the arms own the
@@ -162,6 +162,14 @@ class SweepResult:
     #: next sweep interval. Defaulted so existing constructions keep their
     #: meaning.
     roots_updated: int = 0
+    #: The armed chain barriers this pass released (the crash-window heal: a
+    #: chain branch terminalized, the releasing transaction never ran). Reported
+    #: for the same reason ``roots_updated`` is — a pass that only released a
+    #: barrier moved real work.
+    barriers_released: int = 0
+    #: The armed chain barriers this pass fenced because the chain failed or the
+    #: run died under them — the barrier-level half of ``flow_fenced``.
+    barriers_fenced: int = 0
 
 
 async def sweep_join_rederive(
@@ -185,7 +193,9 @@ async def sweep_join_rederive(
     and its batch slot forever)
     → report counts), then the set-based fire arm for the firable set
     (the flow-status leg rides inside the fire statement — a post-cancel
-    re-derive refuses; the unfenced variant is pin 5's red, kept forever).
+    re-derive refuses; the unfenced variant is pin 5's red, kept forever),
+    then the chain barrier's bounded healer arm (an armed barrier whose chain
+    drained — or whose run died — while its releasing transaction never ran).
 
     The whole pass runs in one transaction: the rederive statement's row
     locks are held until the fire arm + outbox rows commit, so the fire's
@@ -329,6 +339,13 @@ async def sweep_join_rederive(
         if maintain is not None and "flow_fenced" in maintain:
             flow_fenced += int(maintain["flow_fenced"] or 0)
             roots_updated = int(maintain["roots_updated"] or 0)
+        # After root maintenance (so barriers see newly terminalized roots),
+        # settle one bounded batch of armed chain barriers via SKIP LOCKED.
+        from taskq.workflows._barrier import sweep_chain_barriers
+
+        barrier_settle = await sweep_chain_barriers(conn, wsql, batch_size=batch_size)
+        barriers_released = barrier_settle.released
+        barriers_fenced = barrier_settle.fenced
         # Log and count durable non-drainage refusals fenced by the
         # maintenance statement's not_draining CTE above.
         if maintain is not None and int(maintain["not_draining_fenced"] or 0):
@@ -355,6 +372,8 @@ async def sweep_join_rederive(
         firable=firable,
         fired=fired,
         roots_updated=roots_updated,
+        barriers_released=barriers_released,
+        barriers_fenced=barriers_fenced,
     )
 
 

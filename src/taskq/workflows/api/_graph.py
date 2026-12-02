@@ -2192,12 +2192,28 @@ def chain_barrier(
     # overrides one field independently. A smuggled source carries no node
     # here, and the graph is already refused by E7, so the fallback placement
     # is never materialized.
+    barrier_steps: tuple[str, ...] = ()
+    barrier_start: str | None = None
+    if source_node is not None and isinstance(source_node.chain, Chain):
+        barrier_steps = tuple(source_node.chain.steps)
+        barrier_start = source_node.chain.start
+    from taskq.workflows._barrier import chain_barrier_body
+
     graph.add(
         NodeDecl(
             key=node_key,
             actor=actor if actor is not None else (source_node.actor if source_node else "wf"),
             queue=queue if queue is not None else (source_node.queue if source_node else "default"),
-            body=None,
+            # The barrier's body is the summary reporter: it runs once the
+            # barrier has released (its reserved dependency resolved) and hands
+            # the drained chain's per-record accounting downstream. The chain's
+            # start and step keys ride the body's closure — they are the graph's
+            # own declaration — and the create stamps the step keys on the row
+            # for the release probe and the crash healer. An unresolvable
+            # declaration (a smuggled source, whose graph E7 refuses) reaches
+            # the body with no chain, and the body fails loudly rather than
+            # reporting an empty account.
+            body=chain_barrier_body(source.key, barrier_start, barrier_steps),
             kind="chain_barrier",
             barrier_source=source.key,
         )

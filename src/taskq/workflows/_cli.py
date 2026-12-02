@@ -33,6 +33,7 @@ from pydantic import BaseModel, ValidationError
 
 from taskq._json import loads as _json_loads
 from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED, CANCEL_ORIGIN_PEER_FAILURE
+from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER
 from taskq.workflows._status import NodeView, WorkflowStatus, derive_workflow_status
 from taskq.workflows.api._hitl import TIMER_SIGNAL_PREFIX, HoldContext, starts_with_timer
 
@@ -220,12 +221,12 @@ def stuck_lines(node: FlowNodeRow, run_id: str) -> list[str]:
                 "failed upstream node to retry; only terminalising the "
                 "retained row directly (a hand UPDATE) clears it",
             ]
-        if reason == "chain_barrier":
+        if reason == BLOCKING_REASON_CHAIN_BARRIER:
             # An armed barrier is a wait on REAL work (the source's remaining
             # pages and every emitted record's branch), not a failed upstream:
             # the retry remedy below names a node that is not failed.
             return [
-                f"  {node.step_key}: BLOCKED — chain_barrier "
+                f"  {node.step_key}: BLOCKED — {BLOCKING_REASON_CHAIN_BARRIER} "
                 "(source: the row's metadata.blocking_reason stamp): the barrier "
                 "waits for its chain source to finish emitting and for every "
                 "emitted record's chain branch to reach a terminal state",

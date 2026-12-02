@@ -94,7 +94,12 @@ from taskq.workflows._progress import (
     ProgressEmitter,
     project_auto_event,
 )
-from taskq.workflows._sql import WorkflowSql
+from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER, WorkflowSql
+from taskq.workflows._sql_barrier import (
+    WF_BARRIER_SOURCE_KEY,
+    WF_BARRIER_STEPS_KEY,
+    WF_CHAIN_BARRIER_KEY,
+)
 from taskq.workflows._sql_finalize import (
     COLLECT_TRUNCATION_RECEIPT_SQL,
     FANIN_FAILURES_BYTE_CAP,
@@ -357,6 +362,25 @@ def _post_barrier_nodes(nodes: Mapping[str, NodeDecl]) -> frozenset[str]:
     return frozenset(behind)
 
 
+def _barrier_step_keys(compiled: CompiledWorkflow, barrier: NodeDecl) -> list[str]:
+    """The step keys of the chain a barrier drains: the chain declared by the
+    ``chain_source`` node the barrier names.
+
+    The barrier row records them so its release probe and crash healer work from
+    the row's own facts — the healer runs in whatever process the leader belt
+    picked, which may never have compiled this graph. The summary body instead
+    uses the compiled chain declaration captured by its closure. The barrier verb
+    requires a ``chain_source`` parent, so the source node and its chain are
+    always present here.
+    """
+    source = compiled.nodes.get(barrier.barrier_source or "")
+    chain = getattr(source, "chain", None) if source is not None else None
+    steps = getattr(chain, "steps", None)
+    if not isinstance(steps, dict):
+        return []
+    return [str(step_key) for step_key in cast("dict[object, object]", steps)]
+
+
 def _list_width(value: object) -> int:
     """The element count of a body-returned list, or 0 for a non-list.
 
@@ -547,6 +571,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         self._chain_steps: dict[str, Chain] = {
             step_key: chain for chain in getattr(compiled, "chains", ()) for step_key in chain.steps
         }
+        #: Whether this workflow declares an all-emitted chain barrier. The
+        #: create stamps it on the run root, and the finalize's tx2 reads the
+        #: stamp to decide whether to settle an armed barrier — a barrier-free
+        #: run never runs the probe.
+        self._declares_chain_barrier = any(
+            node.kind == "chain_barrier" for node in getattr(compiled, "nodes", {}).values()
+        )
         # the child flow's runner resolved once per drive (the root's stamped
         # workflow name → the compile registry).
         self._child_runners: dict[str, FlowRunner] = {}
@@ -788,6 +819,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             }
         if priority is not None:
             root_metadata_extra = {**(root_metadata_extra or {}), "wf_priority": priority}
+        if self._declares_chain_barrier:
+            # The run's barrier declaration: every terminal of this run settles
+            # its armed barrier (the finalize reads this under the root's entry
+            # lock), and the crash healer resolves the same fact from the rows.
+            root_metadata_extra = {**(root_metadata_extra or {}), WF_CHAIN_BARRIER_KEY: True}
         try:
             async with self.pool.acquire() as conn, conn.transaction():
                 claim = await self._insert_root(
@@ -1021,8 +1057,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # never carry a wf_edge from its source (the source to barrier
                 # relation is not a join), so the counter that arms it is the
                 # row's own birth stamp and the barrier's release owns the
-                # decrement.
-                row_meta["blocking_reason"] = "chain_barrier"
+                # decrement. The row also carries WHAT it drains — the source's
+                # step key and the chain's step keys — so the release probe and
+                # crash healer need no compiled graph. The summary body carries
+                # the same declaration in its compiled closure.
+                row_meta["blocking_reason"] = BLOCKING_REASON_CHAIN_BARRIER
+                row_meta[WF_BARRIER_SOURCE_KEY] = node.barrier_source
+                row_meta[WF_BARRIER_STEPS_KEY] = _barrier_step_keys(self.compiled, node)
             if node.kind == "gather" and node.body is None:
                 # THE DURABLE FLATTEN MARKER (born with the row, the
                 # create transaction's own write): a bodyless ``gather``

@@ -168,6 +168,24 @@ def test_a_barrier_compiles_under_the_sources_derived_key() -> None:
     assert compiled.nodes["commit"].parents == ("src.barrier",)
 
 
+def test_recompiling_the_same_barrier_registers_idempotently() -> None:
+    """The compile/registration door is explicitly idempotent for an unchanged
+    definition. The barrier's generated summary body must not make a second
+    ``app.get`` look like a conflicting workflow definition."""
+    app = WorkflowApp()
+
+    @app.workflow("barrier_recompile")
+    def build_flow() -> Promise[dict[str, object]]:
+        src = chain_source(_chain("recompile"), _source_body, key="src")
+        return build(step(_commit_body, chain_barrier(src), key="commit"))
+
+    first = app.get("barrier_recompile")
+    second = app.get("barrier_recompile")
+
+    assert first.nodes.keys() == second.nodes.keys()
+    assert second.nodes["src.barrier"].kind == "chain_barrier"
+
+
 def test_the_mermaid_emission_spells_the_barrier_and_its_wait() -> None:
     """The barrier renders as its own diamond node, the wait on the source is
     the dashed edge it truly is (there is no wf_edge), and the downstream edge
@@ -404,10 +422,10 @@ async def test_a_full_width_page_drains_beside_the_barrier_and_its_transitive_fa
 ) -> None:
     """The deadlock case is behavioural, not just an aggregate fixture: with
     ``page_width == max_in_flight == 2`` the source's first page must be
-    admitted while the armed barrier and every descendant wait for free.
-    The same run pins transitive stamping and the planned runtime seam: after
-    both records finish, the still-armed barrier keeps the run live rather
-    than fabricating a summary or letting the root succeed.
+    admitted while the armed barrier and every descendant wait for free. The
+    same run pins transitive stamping, and that the admitted page then drains
+    through the barrier to completion — the armed barrier never charges the
+    budget its own chain needs.
     """
     app = WorkflowApp()
 
@@ -420,9 +438,10 @@ async def test_a_full_width_page_drains_beside_the_barrier_and_its_transitive_fa
 
     runner = FlowRunner(app.get("barrier_full_width_page"), wf_pool, wf_schema)
     claim = await runner.create_flow()
-    for _ in range(3):
-        await runner.tick(claim.flow_id)
 
+    # The first pass admits the source's full-width page: the armed barrier and
+    # its transitive family wait for free.
+    await runner.tick(claim.flow_id)
     rows = await wf_conn.fetch(
         f'SELECT step_key, status, deps_pending, metadata FROM "{wf_schema}".jobs '
         "WHERE (metadata->>'flow_id')::uuid = $1",
@@ -430,16 +449,28 @@ async def test_a_full_width_page_drains_beside_the_barrier_and_its_transitive_fa
     )
     by_key = {row["step_key"]: row for row in rows}
     assert by_key["src"]["status"] == "succeeded"
-    assert sum(row["status"] == "succeeded" and row["step_key"] == "leaf" for row in rows) == 2
     assert by_key["src.barrier"]["status"] == "pending"
     assert by_key["src.barrier"]["deps_pending"] == 1
-    assert by_key["commit"]["status"] == "pending"
-    assert by_key["after"]["status"] == "pending"
     assert _metadata(by_key["after"]["metadata"])["wf_post_barrier"] is True
+
+    # And the same run then drains: the records run, the barrier releases, and
+    # the post-barrier consumer executes.
+    outcome = await runner.drive(claim.flow_id, tick=0.0, max_ticks=400)
+    assert outcome == "terminal"
+    rows = await wf_conn.fetch(
+        f'SELECT step_key, status FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1",
+        claim.flow_id,
+    )
+    by_key = {row["step_key"]: row for row in rows}
+    assert sum(row["status"] == "succeeded" and row["step_key"] == "leaf" for row in rows) == 2
+    assert by_key["src.barrier"]["status"] == "succeeded"
+    assert by_key["commit"]["status"] == "succeeded"
+    assert by_key["after"]["status"] == "succeeded"
     root_status = await wf_conn.fetchval(
         f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', claim.flow_id
     )
-    assert root_status == "running"
+    assert root_status == "succeeded"
 
 
 @pytest.mark.integration
@@ -511,10 +542,10 @@ def _statement_bodies(sql: str) -> list[str]:
     return bodies
 
 
-def test_the_barrier_migration_is_index_only_and_declares_both_probes() -> None:
-    """The new slot carries exactly the two index builds and nothing else —
-    no ALTER TABLE, no data rewrite — so an upgrade is a pair of index builds
-    under one write-block window."""
+def test_the_barrier_migration_is_index_only_and_declares_its_probes() -> None:
+    """The new slot carries exactly the index builds and nothing else — no
+    ALTER TABLE, no data rewrite — so an upgrade is a few index builds under
+    one write-block window."""
     by_name = {migration.filename: migration for migration in migrate_mod.discover()}
     migration = by_name[BARRIER_MIGRATION]
     rendered = migration.render("taskq")
@@ -522,11 +553,12 @@ def test_the_barrier_migration_is_index_only_and_declares_both_probes() -> None:
 
     assert migration.key == "01.00.45_01:pre"
     assert migration.use_transaction is True
-    assert len(bodies) == 2, bodies
+    assert len(bodies) == 3, bodies
     assert all(body.upper().lstrip().startswith("CREATE INDEX") for body in bodies), bodies
     assert all("ALTER TABLE" not in body.upper() for body in bodies), bodies
 
     assert "jobs_wf_chain_barrier_idx" in rendered
+    assert "jobs_wf_chain_barrier_walk_idx" in rendered
     assert "jobs_wf_active_step_idx" in rendered
     assert "deps_pending > 0" in rendered
     assert 'metadata @> \'{"blocking_reason": "chain_barrier"}\'::jsonb' in rendered
@@ -536,7 +568,7 @@ def test_the_barrier_migration_is_index_only_and_declares_both_probes() -> None:
 @pytest.mark.integration
 async def test_the_barrier_indexes_apply_on_top_of_the_previous_train(pg_dsn: str) -> None:
     """Upgrading a schema at the previous tail applies exactly the new file
-    and leaves both indexes VALID with their partial predicates."""
+    and leaves every index VALID with its partial predicate."""
     schema = f"barrier_idx_{new_base62()}".lower()
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -554,12 +586,21 @@ async def test_the_barrier_indexes_apply_on_top_of_the_previous_train(pg_dsn: st
                 WHERE schemaname = $1 AND tablename = 'jobs' AND indexname = ANY($2::text[])
                 """,
                 schema,
-                ["jobs_wf_chain_barrier_idx", "jobs_wf_active_step_idx"],
+                [
+                    "jobs_wf_chain_barrier_idx",
+                    "jobs_wf_chain_barrier_walk_idx",
+                    "jobs_wf_active_step_idx",
+                ],
             )
         }
-        assert set(definitions) == {"jobs_wf_chain_barrier_idx", "jobs_wf_active_step_idx"}
+        assert set(definitions) == {
+            "jobs_wf_chain_barrier_idx",
+            "jobs_wf_chain_barrier_walk_idx",
+            "jobs_wf_active_step_idx",
+        }
         assert "deps_pending > 0" in definitions["jobs_wf_chain_barrier_idx"]
         assert "chain_barrier" in definitions["jobs_wf_chain_barrier_idx"]
+        assert "deps_pending > 0" in definitions["jobs_wf_chain_barrier_walk_idx"]
         assert "step_key" in definitions["jobs_wf_active_step_idx"]
         assert await migrate_mod.list_invalid_indexes(conn, schema) == []
     finally:

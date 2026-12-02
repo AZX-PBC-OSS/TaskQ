@@ -48,6 +48,14 @@ from taskq.constants import (
     SMALLINT_MIN,
     require_schema,
 )
+from taskq.workflows._sql_barrier import (
+    BLOCKING_REASON_CHAIN_BARRIER,
+    CHAIN_BARRIER_RELEASE_PROBE_SQL,
+    CHAIN_BARRIER_SETTLE_SQL,
+    CHAIN_BARRIER_SUMMARY_SQL,
+    CHAIN_BARRIER_SWEEP_CANDIDATES_SQL,
+    STAMP_FAILED_CHAIN_BARRIER_SQL,
+)
 from taskq.workflows._sql_claim import fence_current_claim_sql
 from taskq.workflows._sql_finalize import (
     COLLECT_FAN_IN_APPEND_SQL,
@@ -159,6 +167,7 @@ from taskq.workflows._sql_sweep import (
 )
 
 __all__ = [
+    "BLOCKING_REASON_CHAIN_BARRIER",
     "BLOCKING_REASON_JOIN",
     "BLOCKING_REASON_ORPHAN_PARENT",
     "TERMINAL_SQL_SET",
@@ -274,6 +283,14 @@ class WorkflowSql:
     emit_marker_sweep: str
     emit_marker_flow_bound: str
     wf_not_draining_fence: str
+    #: The chain barrier's five statements: the reactive release gate, the
+    #: crash healer's cursor walk, the settle (release | fail-closed fence),
+    #: the body's conservation summary, and the failed terminal's stamp.
+    chain_barrier_release_probe: str
+    chain_barrier_sweep_candidates: str
+    chain_barrier_settle: str
+    chain_barrier_summary: str
+    chain_barrier_failed_stamp: str
     fork_join_node: str
     fork_consumer_edges: str
     rederive_sweep: str
@@ -453,6 +470,11 @@ class WorkflowSql:
             emit_marker_sweep=render(WF_EMIT_MARKER_SWEEP_SQL),
             emit_marker_flow_bound=render(WF_EMIT_MARKER_FLOW_BOUND_SQL),
             wf_not_draining_fence=render(WF_NOT_DRAINING_FENCE_SQL),
+            chain_barrier_release_probe=render(CHAIN_BARRIER_RELEASE_PROBE_SQL),
+            chain_barrier_sweep_candidates=render(CHAIN_BARRIER_SWEEP_CANDIDATES_SQL),
+            chain_barrier_settle=render(CHAIN_BARRIER_SETTLE_SQL),
+            chain_barrier_summary=render(CHAIN_BARRIER_SUMMARY_SQL),
+            chain_barrier_failed_stamp=render(STAMP_FAILED_CHAIN_BARRIER_SQL),
             fork_join_node=render(FORK_JOIN_NODE_SQL),
             fork_consumer_edges=render(FORK_CONSUMER_EDGES_SQL),
             rederive_sweep=render(REDERIVE_SWEEP_SQL),

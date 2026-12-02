@@ -11,6 +11,7 @@ from typing import Final, Literal, get_args
 from uuid import UUID
 
 __all__ = [
+    "ChainBarrierConservationError",
     "ClaimEpochMissingError",
     "DuplicateSubstepError",
     "EmitOutsideChainSourceError",
@@ -352,6 +353,21 @@ class _RouteForkMissingError(RuntimeError):  # pyright: ignore[reportUnusedClass
     fences is ever wrong, the refusal lands on the deterministic terminal
     (the named class on the row, the retry ladder unburned) instead of
     escaping the machinery boundary as an unnamed ``running`` row."""
+
+
+class ChainBarrierConservationError(WorkflowRunError):
+    """A ``chain_barrier`` body found its drained chain's records do not
+    reconcile: a record's chain row is still live, an emitted record has no
+    chain rows (or a chain row exists for a record the source never emitted),
+    or the per-record verdicts do not partition the emitted total.
+
+    The barrier is fail-closed: its whole contract is that the summary handed
+    downstream accounts for every emitted record exactly once, so a chain that
+    does not reconcile fails the barrier instead of reporting an accounting
+    that does not add up. DETERMINISTIC BY CONSTRUCTION (registered in
+    ``_deterministic_classes``): the rows are the record, and re-running the
+    body reads the same rows — the ladder's retry budget is never spent on it.
+    The message names the violated conservation fact and the source key."""
 
 
 class WorkflowRootMissingError(WorkflowRunError):

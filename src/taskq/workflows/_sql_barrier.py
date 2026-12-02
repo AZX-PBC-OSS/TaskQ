@@ -1,0 +1,534 @@
+"""The chain barrier's statements: the armed row's release, its crash-window
+healer, its fail-closed fence, and the conservation summary it reports.
+
+A barrier is born armed — pending, ``deps_pending = 1``,
+``blocking_reason = 'chain_barrier'`` — with no ``wf_edge`` from its source
+(the wait is a RESERVED dependency, not a join). It resolves by exactly one of
+three write paths, all of which run under the barrier row's own lock and never
+take the run root's:
+
+* RELEASE — the source succeeded, no chain step row for the run is live, no
+  chain step failed, and the run root is still running: the reserved counter
+  drops to zero, the marker is stripped, one ``wf_join_fire`` row records the
+  fire, and the queue is notified so a claim round picks the now-ordinary row
+  up. The UNIQUE on ``wf_join_fire(join_job_id)`` is what makes the release
+  exactly-once however many finalizes race the last chain leaves;
+* FAIL-CLOSED — the source or any chain step reached a failed terminal: the
+  barrier is stamped ``blocking_reason = 'failed_parent'`` naming the failed
+  row, so the record says why the run never reached downstream work;
+* DEAD FLOW — the run root terminalized while the barrier was still armed
+  (the releasing transaction died, or a cancellation raced it): the barrier is
+  stamped ``flow_dead``. A terminal run's rows are unclaimable, so leaving the
+  barrier armed would report a live wait on a dead run forever.
+
+``jobs_wf_chain_barrier_idx`` (flow uuid, id, partial to the armed shape)
+serves the reactive probe; the crash healer's walk — the only estate-wide scan
+of the armed population — rides ``jobs_wf_chain_barrier_walk_idx`` (id, the
+same partial shape) and advances the persisted cursor
+``wf_rootless_sweep_state``'s ``wf_chain_barrier`` arm past every row it
+visited, so one pass examines at most its batch while a front of long-lived
+barriers drains over passes instead of starving the crash window behind it.
+The drain tail's "is any chain step still live?" probe rides
+``jobs_wf_active_step_idx``
+with a BACKWARD ``ORDER BY id DESC LIMIT 1`` per step key, so the newest rows —
+the ones a still-draining chain writes — are reached first and a completed
+step key's dead entries are the only ones walked.
+
+The metadata keys ``wf_barrier_source`` / ``wf_barrier_steps`` are the row's
+own record of what it drains. They are written at create and read by the settle
+and healer (a process that never compiled the graph), so release does not depend
+on the finalizer's process. The summary body separately carries the same chain
+declaration in its compiled closure.
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+__all__ = [
+    "BLOCKING_REASON_CHAIN_BARRIER",
+    "CHAIN_BARRIER_RELEASE_PROBE_SQL",
+    "CHAIN_BARRIER_SETTLE_SQL",
+    "CHAIN_BARRIER_SUMMARY_SQL",
+    "CHAIN_BARRIER_SWEEP_CANDIDATES_SQL",
+    "STAMP_FAILED_CHAIN_BARRIER_SQL",
+    "WF_BARRIER_SOURCE_KEY",
+    "WF_BARRIER_STEPS_KEY",
+    "WF_CHAIN_BARRIER_KEY",
+]
+
+#: The armed barrier's ``metadata.blocking_reason`` value (the create stamps
+#: it; every statement here keys on it, and the partial index's predicate is
+#: the same containment test).
+BLOCKING_REASON_CHAIN_BARRIER: Final[str] = "chain_barrier"
+
+#: The barrier row's own record of the ``chain_source`` node key it drains.
+WF_BARRIER_SOURCE_KEY: Final[str] = "wf_barrier_source"
+
+#: The barrier row's own record of its chain's step keys (a jsonb array of
+#: step-key strings — the drain tail's live probe iterates them).
+WF_BARRIER_STEPS_KEY: Final[str] = "wf_barrier_steps"
+
+#: The run root's declaration stamp: the workflow compiles a ``chain_barrier``,
+#: so every terminal of this run settles its armed barrier. The root row is
+#: this fact's durable carrier — the finalize already reads the root under its
+#: entry lock, so a barrier-free run pays no extra round trip and an
+#: out-of-band terminal seat needs no wiring to know about the barrier.
+WF_CHAIN_BARRIER_KEY: Final[str] = "wf_chain_barrier"
+
+#: The failed terminal class: a row here died without absorbing (``crashed``
+#: and ``abandoned`` are terminal states, never retried) — the barrier's
+#: fail-closed fence keys on the same set the status derivation folds into
+#: the failed class.
+_FAILED_TERMINAL_SQL: Final[str] = "('failed','crashed','abandoned')"
+
+#: The live statuses — the same set ``jobs_wf_active_step_idx`` is partial to,
+#: spelled on the query side so the planner can prove the partial predicate.
+_LIVE_STATUSES_SQL: Final[str] = "('pending','scheduled','running')"
+
+#: The terminal statuses (``TERMINAL_SQL_SET``'s twin for the root's own
+#: liveness test; the flow root is live exactly while it is 'running').
+_TERMINAL_SQL: Final[str] = "('succeeded','failed','cancelled','crashed','abandoned')"
+
+
+def _armed(alias: str) -> str:
+    """The armed-barrier predicate for *alias*, spelled exactly as
+    ``jobs_wf_chain_barrier_idx``'s own partial predicate: the three
+    conjuncts are what let the planner use the tiny partial index instead of
+    walking the run's — or the estate's — pending rows."""
+    return (
+        alias
+        + ".status = 'pending' AND "
+        + alias
+        + ".deps_pending > 0 AND "
+        + alias
+        + '.metadata @> \'{{"blocking_reason": "'
+        + BLOCKING_REASON_CHAIN_BARRIER
+        + "\"}}'::jsonb"
+    )
+
+
+def _flow_row(alias: str) -> str:
+    """The flow-scoped row predicate (the expression index's own clauses, so
+    the run's node reads prove ``jobs_wf_flow_nodes_idx``)."""
+    return (
+        "("
+        + alias
+        + ".metadata->>'flow_id')::uuid = $1::uuid AND "
+        + alias
+        + ".metadata ? 'flow_id' AND "
+        + alias
+        + ".step_key IS NOT NULL"
+    )
+
+
+def _flow_of(barrier: str) -> str:
+    """The barrier row's flow link, cast (the expression
+    ``jobs_wf_chain_barrier_idx``/``jobs_wf_active_step_idx`` are keyed on)."""
+    return "(" + barrier + ".metadata->>'flow_id')::uuid"
+
+
+def _source_key_of(barrier: str) -> str:
+    """The barrier row's own record of the chain source node key it drains."""
+    return barrier + ".metadata->>'" + WF_BARRIER_SOURCE_KEY + "'"
+
+
+def _step_keys_of(barrier: str) -> str:
+    """The barrier row's own record of its chain's step keys as a text array.
+
+    A missing or non-array record reads as the empty array so the probe does not
+    error on a row it is trying to classify. A valid create always writes the
+    chain's non-empty step-key array; the compiled summary body does not read
+    this persisted record."""
+    return (
+        "ARRAY(\n"
+        "               SELECT steps.step_key\n"
+        "               FROM jsonb_array_elements_text(\n"
+        "                        CASE\n"
+        "                            WHEN jsonb_typeof("
+        + barrier
+        + ".metadata->'"
+        + WF_BARRIER_STEPS_KEY
+        + "') = 'array'\n"
+        "                            THEN "
+        + barrier
+        + ".metadata->'"
+        + WF_BARRIER_STEPS_KEY
+        + "'\n"
+        "                            ELSE '[]'::jsonb\n"
+        "                        END\n"
+        "                    ) AS steps(step_key)\n"
+        "           )"
+    )
+
+
+def _probe_joins(flow: str, source_key: str, step_keys: str) -> str:
+    """The disposition probes for one candidate barrier: the run root, the
+    source row, the first failed chain row, and the newest live chain row.
+
+    *flow*, *source_key* and *step_keys* are expressions the caller resolves
+    the barrier's own record by (from ``metadata`` on the base row). Every join
+    is a keyed index probe. Only the settle composes this text: the healer's
+    walk must not ask other tables anything, or its ``LIMIT`` would bound its
+    returned rows while the whole armed front was still probed every pass.
+    """
+    return (
+        "-- The run root: live exactly while it is 'running'. A PK probe per\n"
+        "-- barrier; the root's row lock is never taken here (a barrier's own\n"
+        "-- resolution must never queue behind the run's canonical root\n"
+        "-- order).\n"
+        "LEFT JOIN {schema}.jobs root ON root.id = " + flow + "\n"
+        "-- The source row: its terminal verdict is the streaming gate.\n"
+        "LEFT JOIN LATERAL (\n"
+        "    SELECT s.status\n"
+        "    FROM {schema}.jobs s\n"
+        "    WHERE (s.metadata->>'flow_id')::uuid = " + flow + "\n"
+        "      AND s.metadata ? 'flow_id'\n"
+        "      AND s.step_key IS NOT NULL\n"
+        "      AND s.step_key = " + source_key + "\n"
+        "    ORDER BY s.id DESC\n"
+        "    LIMIT 1\n"
+        ") src ON true\n"
+        "-- The first failed row of this chain: the source itself or any\n"
+        "-- emitted chain step.\n"
+        "LEFT JOIN LATERAL (\n"
+        "    SELECT f.id AS failed_id, f.step_key AS failed_step\n"
+        "    FROM {schema}.jobs f\n"
+        "    WHERE (f.metadata->>'flow_id')::uuid = " + flow + "\n"
+        "      AND f.metadata ? 'flow_id'\n"
+        "      AND f.step_key IS NOT NULL\n"
+        "      AND f.status IN " + _FAILED_TERMINAL_SQL + "\n"
+        "      AND (f.step_key = " + source_key + " OR f.step_key = ANY(" + step_keys + "))\n"
+        "    ORDER BY f.id\n"
+        "    LIMIT 1\n"
+        ") failed ON true\n"
+        "-- The drain tail: is any row of any chain step key still live? One\n"
+        "-- backward seek per step key on jobs_wf_active_step_idx — the newest\n"
+        "-- row first, so the live rows a draining chain keeps writing are hit\n"
+        "-- before a completed step key's dead entries are walked. The seek's\n"
+        "-- row is PROJECTED, never an EXISTS: an existence test lets the\n"
+        "-- planner drop the ordering, and a dropped ordering turns this probe\n"
+        "-- into a forward walk over the run's dead history.\n"
+        "LEFT JOIN LATERAL (\n"
+        "    SELECT newest_live.id\n"
+        "    FROM unnest(" + step_keys + ") AS k(step_key)\n"
+        "    JOIN LATERAL (\n"
+        "        SELECT l.id\n"
+        "        FROM {schema}.jobs l\n"
+        "        WHERE (l.metadata->>'flow_id')::uuid = " + flow + "\n"
+        "          AND l.metadata ? 'flow_id'\n"
+        "          AND l.step_key IS NOT NULL\n"
+        "          AND l.step_key = k.step_key\n"
+        "          AND l.status IN " + _LIVE_STATUSES_SQL + "\n"
+        "        ORDER BY l.id DESC\n"
+        "        LIMIT 1\n"
+        "    ) AS newest_live ON true\n"
+        "    LIMIT 1\n"
+        ") live ON true"
+    )
+
+
+#: The reactive release gate: this run's armed barriers whose source has
+#: SUCCEEDED. While the source is still streaming nothing here matches, so a
+#: chain branch's finalize pays one indexed probe and stops — the barrier is
+#: locked only once the materialization is complete and the drain tail is the
+#: only thing left to check. ``$1`` is the run id.
+CHAIN_BARRIER_RELEASE_PROBE_SQL = (
+    """\
+SELECT j.id
+FROM {schema}.jobs j
+JOIN {schema}.jobs src
+  ON (src.metadata->>'flow_id')::uuid = $1::uuid
+ AND src.metadata ? 'flow_id'
+ AND src.step_key IS NOT NULL
+ AND src.step_key = j.metadata->>'"""
+    + WF_BARRIER_SOURCE_KEY
+    + """'
+WHERE """
+    + _flow_row("j")
+    + """
+  AND """
+    + _armed("j")
+    + """
+  AND src.status = 'succeeded'
+"""
+)
+
+
+#: The crash healer's walk: the estate's armed barriers, oldest first, one
+#: bounded batch, ``SKIP LOCKED`` so the pass never waits on a finalizer
+#: already settling a row. ``$1`` is the batch bound.
+#:
+#: FAIR PROGRESS, BOUNDED WORK. An id-ordered window over the armed population
+#: is bounded only if the walk MOVES: a front of long-lived barriers (chains
+#: held on a signal or a timer) would be re-read on every pass and a crash
+#: window behind them would never be reached. Filtering the front out is not
+#: the cure — recognising a decidable barrier asks three other tables, so the
+#: LIMIT would bound the returned rows while the front was still probed in
+#: full, every pass, for as long as the front lives. The estate's own cure for
+#: exactly this walk is the persisted cursor (``wf_rootless_sweep_state``,
+#: migration 01.00.36_01): the walk seeks strictly PAST the last VISITED row,
+#: so a front is visited once and the next pass starts behind it — a crash
+#: window is reached within ``ceil(armed / $_1)`` passes — while ``LIMIT``
+#: bounds what one pass examines. The advance rides this arm's own transaction
+#: (the sweep's single transaction commits the walk and its settles together),
+#: so the cursor can never claim a row whose settle rolled back, and the walk
+#: rewinds to the sentinel when it finds nothing above the cursor — a barrier
+#: that turns decidable after the walk passed is re-examined on the next cycle.
+CHAIN_BARRIER_SWEEP_CANDIDATES_SQL = (
+    """\
+WITH cur AS (
+    -- The walk's persisted cursor. FOR UPDATE serializes a concurrent pass of
+    -- the same arm (the loser reads the winner's advanced cursor); a missing
+    -- row (fresh schema, truncated estate) is the sentinel = from the start,
+    -- and the advance below seeds it.
+    SELECT s.cursor_a AS cursor_a
+    FROM {schema}.wf_rootless_sweep_state s
+    WHERE s.arm = 'wf_chain_barrier'
+    FOR UPDATE
+),
+visited AS (
+    -- The bounded walk: the LIMIT bounds the SCAN (at most $1 armed rows
+    -- examined per pass), and the seek past the cursor rides the id-ordered
+    -- partial index — no sort, no filtered backlog.
+    SELECT j.id
+    FROM {schema}.jobs j
+    WHERE """
+    + _armed("j")
+    + """
+      AND j.id > COALESCE(
+          (SELECT cursor_a FROM cur), '00000000-0000-0000-0000-000000000000'
+      )::uuid
+    ORDER BY j.id
+    LIMIT $1
+    FOR UPDATE OF j SKIP LOCKED
+),
+last_visit AS (
+    -- The advance's key: the last VISITED row — visited, not settled (an
+    -- undecidable barrier IS the advance; it is the reactive seat's or a
+    -- later cycle's work).
+    SELECT v.id
+    FROM visited v
+    ORDER BY v.id DESC
+    LIMIT 1
+),
+advanced AS (
+    INSERT INTO {schema}.wf_rootless_sweep_state (arm, cursor_a, updated_at)
+    SELECT 'wf_chain_barrier',
+           (SELECT id::text FROM last_visit),
+           statement_timestamp()
+    WHERE EXISTS (SELECT 1 FROM visited)
+    ON CONFLICT (arm) DO UPDATE
+        SET cursor_a = EXCLUDED.cursor_a,
+            updated_at = EXCLUDED.updated_at
+),
+rewound AS (
+    -- The wraparound: nothing above the cursor — the walk re-seeks from the
+    -- start next pass (one empty pass per full cycle, the batch still bounding
+    -- every pass).
+    UPDATE {schema}.wf_rootless_sweep_state s
+    SET cursor_a = NULL, updated_at = statement_timestamp()
+    WHERE s.arm = 'wf_chain_barrier'
+      AND (SELECT cursor_a FROM cur) IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM visited)
+    RETURNING s.arm
+)
+SELECT (SELECT COALESCE(array_agg(v.id ORDER BY v.id), '{}'::uuid[]) FROM visited v)
+           AS ids,
+       -- The cursor this pass STARTED from: an empty walk that resumed means it
+       -- just rewound itself, so the caller can walk again from the beginning
+       -- in the same pass.
+       (SELECT cursor_a IS NOT NULL FROM cur) AS resumed
+"""
+)
+
+
+#: The settle: one statement decides each candidate barrier's resolution from
+#: the rows as they stand and writes it — the release (with its fire row), the
+#: fail-closed fence, or the dead-flow fence. Nothing is written for a barrier
+#: whose chain is still draining.
+#:
+#: The release's ``UPDATE`` is the blocking single-row lock the barrier's
+#: exactly-once boundary rides: a racing finalize waits here, and the guarded
+#: predicate, re-evaluated against the row version the lock handed it
+#: (``deps_pending > 0``), refuses the second writer. The fire row is inserted
+#: from ``released``'s own RETURNING, so it exists exactly when this statement
+#: actually released the row.
+#:
+#: ``$1`` is the candidate id array — the caller's own probe window (the
+#: reactive probe's ids) or the healer's LIMIT-ed batch.
+CHAIN_BARRIER_SETTLE_SQL = (
+    """\
+WITH armed AS (
+    SELECT j.id, j.step_key, j.queue,
+           """
+    + _flow_of("j")
+    + """ AS flow_id,
+           """
+    + _source_key_of("j")
+    + """ AS source_key,
+           """
+    + _step_keys_of("j")
+    + """ AS step_keys
+    FROM {schema}.jobs j
+    WHERE j.id = ANY($1::uuid[])
+      AND """
+    + _armed("j")
+    + """
+),
+facts AS (
+    SELECT a.id, a.step_key, a.queue, a.flow_id,
+           root.status::text AS root_status,
+           src.status::text AS source_status,
+           failed.failed_id, failed.failed_step,
+           live.id AS live_row_id
+    FROM armed a
+    """
+    + _probe_joins("a.flow_id", "a.source_key", "a.step_keys")
+    + """
+),
+ready AS (
+    SELECT f.id, f.step_key, f.queue, f.flow_id
+    FROM facts f
+    WHERE f.failed_id IS NULL
+      AND f.root_status = 'running'
+      AND f.source_status = 'succeeded'
+      AND f.live_row_id IS NULL
+),
+released AS (
+    UPDATE {schema}.jobs j
+    SET deps_pending = 0,
+        metadata = j.metadata - 'blocking_reason'
+    FROM ready r
+    WHERE j.id = r.id
+      AND j.status = 'pending'
+      AND j.deps_pending > 0
+    RETURNING j.id, j.step_key, j.queue, (j.metadata->>'flow_id')::uuid AS flow_id
+),
+fired AS (
+    INSERT INTO {schema}.wf_join_fire (join_job_id, flow_id, step_key, fired_by)
+    SELECT r.id, r.flow_id, r.step_key, 'chain_barrier'
+    FROM released r
+    ON CONFLICT (join_job_id) DO NOTHING
+    RETURNING join_job_id
+),
+fenced AS (
+    UPDATE {schema}.jobs j
+    SET metadata = j.metadata || jsonb_strip_nulls(jsonb_build_object(
+            'blocking_reason',
+            CASE WHEN f.failed_id IS NOT NULL THEN 'failed_parent' ELSE 'flow_dead' END,
+            'failed_parent', f.failed_id,
+            'failed_step', f.failed_step
+        ))
+    FROM facts f
+    WHERE j.id = f.id
+      AND (
+          f.failed_id IS NOT NULL
+          OR f.root_status IN """
+    + _TERMINAL_SQL
+    + """
+      )
+      AND j.status = 'pending'
+      AND j.deps_pending > 0
+    RETURNING j.id
+)
+SELECT (SELECT count(*)::int FROM released) AS released,
+       (SELECT COALESCE(array_agg(DISTINCT r.queue), '{}'::text[]) FROM released r)
+           AS released_queues,
+       (SELECT count(*)::int FROM fenced) AS fenced
+"""
+)
+
+
+#: The fail-closed fence for the failed finalize's own transaction: this run's
+#: armed barriers that drain the failed node — it is the barrier's source or
+#: one of its chain steps — are stamped ``failed_parent`` naming the exact
+#: failed row. Keyed to ONE run's armed barriers (a definition-time constant),
+#: never a backlog. ``$1`` run id, ``$2`` the failed step key, ``$3`` the
+#: failed row id.
+STAMP_FAILED_CHAIN_BARRIER_SQL = (
+    """\
+UPDATE {schema}.jobs j
+SET metadata = j.metadata || jsonb_build_object(
+        'blocking_reason', 'failed_parent',
+        'failed_parent', $3::uuid,
+        'failed_step', $2::text
+    )
+WHERE """
+    + _flow_row("j")
+    + """
+  AND """
+    + _armed("j")
+    + """
+  AND (
+      j.metadata->>'"""
+    + WF_BARRIER_SOURCE_KEY
+    + """' = $2::text
+      OR (j.metadata->'"""
+    + WF_BARRIER_STEPS_KEY
+    + """') ? ($2::text)
+  )
+RETURNING j.id
+"""
+)
+
+
+#: The per-record conservation summary — computed INSIDE the barrier body,
+#: never by the release probe. ``$1`` run id, ``$2`` the chain source's node
+#: key (the row that carries the cursor checkpoint), ``$3`` the chain's START
+#: step key (one row per emitted record), ``$4`` every chain step key.
+#:
+#: One group per emitted record (``map_index``), each with the precedence
+#: ``failed > cancelled > succeeded`` over its rows; ``still_live`` counts the
+#: groups with any live row. The body cross-checks the three conservation
+#: facts: no live group, one group per emitted record, and
+#: ``emitted = succeeded + failed + cancelled``.
+CHAIN_BARRIER_SUMMARY_SQL = (
+    """\
+WITH records AS (
+    SELECT j.map_index,
+           bool_or(j.status IN """
+    + _LIVE_STATUSES_SQL
+    + """) AS any_live,
+           bool_or(j.status IN """
+    + _FAILED_TERMINAL_SQL
+    + """) AS any_failed,
+           bool_or(j.status = 'cancelled') AS any_cancelled
+    FROM {schema}.jobs j
+    WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
+      AND j.metadata ? 'flow_id'
+      AND j.step_key IS NOT NULL
+      AND j.step_key = ANY($4::text[])
+      AND j.map_index IS NOT NULL
+    GROUP BY j.map_index
+),
+emitted AS (
+    SELECT count(*)::int AS emitted_records
+    FROM {schema}.jobs j
+    WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
+      AND j.metadata ? 'flow_id'
+      AND j.step_key IS NOT NULL
+      AND j.step_key = $3::text
+      AND j.map_index IS NOT NULL
+)
+SELECT (SELECT emitted_records FROM emitted) AS emitted_records,
+       (SELECT count(*)::int FROM records) AS record_groups,
+       count(*) FILTER (WHERE any_live)::int AS still_live,
+       count(*) FILTER (WHERE any_failed)::int AS failed_records,
+       count(*) FILTER (
+           WHERE NOT any_failed AND any_cancelled
+       )::int AS cancelled_records,
+       count(*) FILTER (
+           WHERE NOT any_failed AND NOT any_cancelled
+       )::int AS succeeded_records,
+       (SELECT j.metadata -> 'emit_cursor'
+        FROM {schema}.jobs j
+        WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
+          AND j.metadata ? 'flow_id'
+          AND j.step_key IS NOT NULL
+          AND j.step_key = $2::text
+        ORDER BY j.id DESC
+        LIMIT 1) AS cursor
+FROM records
+"""
+)

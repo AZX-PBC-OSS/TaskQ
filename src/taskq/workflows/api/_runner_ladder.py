@@ -121,6 +121,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
     from taskq.workflows._progress import ProgressRefusedError
     from taskq.workflows._types import MapIndexSchemaError
     from taskq.workflows.api._runner_errors import (
+        ChainBarrierConservationError,
         ClaimEpochMissingError,
         DuplicateSubstepError,
         EmitOutsideChainSourceError,
@@ -161,6 +162,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         SkippedFanOutSourceError,
         WorkflowResultDetailUnavailableError,
         RunReservationAncestorConflictError,  # the spawn's structural self-deadlock: no re-run gives the child a disjoint bucket.
+        ChainBarrierConservationError,
     )
 
 

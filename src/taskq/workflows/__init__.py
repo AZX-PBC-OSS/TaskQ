@@ -110,6 +110,7 @@ from taskq.workflows.api._runner import (
     WorkflowRunError,
 )
 from taskq.workflows.api._runner_errors import (
+    ChainBarrierConservationError,
     DuplicateSubstepError,
     EmitOutsideChainSourceError,
     EmitTransactionError,
@@ -137,6 +138,7 @@ __all__ = [
     "CancelOrigin",
     "CancelState",
     "Chain",
+    "ChainBarrierConservationError",
     "ChainBarrierSummary",
     "ChildCancelled",
     "ChildFailed",

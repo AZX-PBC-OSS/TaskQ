@@ -29,12 +29,14 @@ from taskq.backend._cancel_notify import (
 from taskq.backend._protocol import JobId
 from taskq.constants import WF_CANCEL_METADATA_KEY, WF_CANCEL_PRINCIPAL_KEY, WF_CANCEL_REASON_KEY
 from taskq.obs import get_logger
+from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER
 from taskq.workflows._sql_run_reservation import RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL
 from taskq.workflows._types import FinalizeResult, _jsonb
 from taskq.workflows.api._runner_errors import WorkflowRunError
 from taskq.workflows.api._sql_runner import (
     CANCEL_ROOT_SQL_TEMPLATE,
     EXIT_SKIP_SQL_TEMPLATE,
+    RETRY_DESCENDANTS_SQL,
     RETRY_FLOW_REOPEN_SQL_TEMPLATE,
     RETRY_NODE_CAS_SQL_TEMPLATE,
     RETRY_REOPEN_CLOSURE_SQL_TEMPLATE,
@@ -491,13 +493,21 @@ async def retry_workflow_node(
         ordinary_rearmed = any(bool(row["is_ordinary"]) for row in rows)
         if ordinary_rearmed:
             descendants = await conn.fetch(
-                render_sql(_DESCENDANTS_SQL, schema), flow_id, [node_key]
+                render_sql(RETRY_DESCENDANTS_SQL, schema), flow_id, [node_key]
             )
-            keys = [r["step_key"] for r in descendants]
-            if keys:
-                await conn.execute(
-                    render_sql(RETRY_REOPEN_CLOSURE_SQL_TEMPLATE, schema), flow_id, keys
-                )
+            # The retried node itself rides the reopen set with its transitive
+            # descendants. The closure's links include the barrier's key-based
+            # wait relation, so a chain retry reaches the barrier and every
+            # downstream consumer even though no source-to-barrier wf_edge exists.
+            # The third bind is the barrier's armed reason: a reopened barrier
+            # returns to its reserved-dependency wait, not to join-wait.
+            keys = [node_key, *(r["step_key"] for r in descendants)]
+            await conn.execute(
+                render_sql(RETRY_REOPEN_CLOSURE_SQL_TEMPLATE, schema),
+                flow_id,
+                keys,
+                BLOCKING_REASON_CHAIN_BARRIER,
+            )
             # the run's exit-skipped rows (the typed early-exit's downstream mark —
             # the engine's own SKIPPED_RESULT contract, ``{"skipped": true}``
             # containment) return to pending with the envelope cleared — the
@@ -528,12 +538,3 @@ async def retry_workflow_node(
             },
         )
     return len(rows)
-
-
-_DESCENDANTS_SQL = """
-SELECT DISTINCT c.step_key
-FROM {schema}.wf_edge e
-JOIN {schema}.jobs c ON c.id = e.child_id
-JOIN {schema}.jobs p ON p.id = e.parent_id
-WHERE (p.metadata->>'flow_id')::uuid = $1 AND p.step_key = ANY($2)
-"""

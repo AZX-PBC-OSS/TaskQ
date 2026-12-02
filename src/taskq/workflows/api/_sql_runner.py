@@ -18,6 +18,7 @@ from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql_fragments import emit_park_marker_core
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
+from taskq.workflows._sql_barrier import WF_BARRIER_SOURCE_KEY, WF_BARRIER_STEPS_KEY
 from taskq.workflows._sql_claim import current_claim_join, fence_current_claim_sql
 from taskq.workflows._sql_finalize import validated_reservation_width
 from taskq.workflows._sql_status import absorbed_exists, ordinary_member_predicate
@@ -770,14 +771,82 @@ RETURNING j.id, ("""
 #: the cascade's blocked rows return to join-wait — the sweep's re-derive
 #: re-derives them from the edge ledger (a stamp is the cache, never the
 #: truth).
-RETRY_REOPEN_CLOSURE_SQL_TEMPLATE = """
-UPDATE {schema}.jobs
-SET metadata = jsonb_set(metadata, '{blocking_reason}', '"join"'::jsonb, true)
-WHERE (metadata->>'flow_id')::uuid = $1
-  AND step_key = ANY($2)
-  AND metadata @> '{"blocking_reason": "failed_parent"}'::jsonb
-  AND status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
+#:
+#: A chain barrier is re-armed, not re-joined: its wait is a RESERVED
+#: dependency with no edge, so the retry reopening the failure must restore
+#: ``blocking_reason = 'chain_barrier'`` (the armed state the release probe
+#: keys on) rather than the join-wait sentinel. The caller's recursive closure
+#: includes the barrier's key-based wait relation and every ordinary descendant;
+#: both failure and dead-flow stamps belong to the episode being reopened.
+RETRY_REOPEN_CLOSURE_SQL_TEMPLATE = (
+    """
+UPDATE {schema}.jobs j
+SET metadata = j.metadata || jsonb_build_object(
+        'blocking_reason',
+        CASE WHEN j.metadata ? '"""
+    + WF_BARRIER_SOURCE_KEY
+    + """' THEN $3::text ELSE 'join' END
+    )
+WHERE (j.metadata->>'flow_id')::uuid = $1
+  AND j.status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
+  AND j.metadata->>'blocking_reason' IN ('failed_parent', 'flow_dead')
+  AND j.step_key = ANY($2)
 """
+)
+
+#: The retried node's transitive closure. Ordinary wf_edge links are augmented
+#: with the barrier's source/step-key wait relation, which deliberately has no
+#: source-to-barrier edge. The link relation is inlined rather than materializing
+#: a run's whole history; UNION deduplicates descendants and stops at cycles.
+RETRY_DESCENDANTS_SQL = (
+    """
+WITH RECURSIVE links(parent_key, child_key) AS NOT MATERIALIZED (
+    SELECT p.step_key, c.step_key
+    FROM {schema}.wf_edge e
+    JOIN {schema}.jobs p ON p.id = e.parent_id
+    JOIN {schema}.jobs c ON c.id = e.child_id
+    WHERE (p.metadata->>'flow_id')::uuid = $1
+      AND p.metadata ? 'flow_id'
+      AND (c.metadata->>'flow_id')::uuid = $1
+      AND c.metadata ? 'flow_id'
+    UNION ALL
+    SELECT b.metadata->>'"""
+    + WF_BARRIER_SOURCE_KEY
+    + """', b.step_key
+    FROM {schema}.jobs b
+    WHERE (b.metadata->>'flow_id')::uuid = $1
+      AND b.metadata ? 'flow_id'
+      AND b.metadata ? '"""
+    + WF_BARRIER_SOURCE_KEY
+    + """'
+    UNION ALL
+    SELECT steps.step_key, b.step_key
+    FROM {schema}.jobs b
+    CROSS JOIN LATERAL jsonb_array_elements_text(
+        CASE
+            WHEN jsonb_typeof(b.metadata->'"""
+    + WF_BARRIER_STEPS_KEY
+    + """') = 'array' THEN b.metadata->'"""
+    + WF_BARRIER_STEPS_KEY
+    + """'
+            ELSE '[]'::jsonb
+        END
+    ) AS steps(step_key)
+    WHERE (b.metadata->>'flow_id')::uuid = $1
+      AND b.metadata ? 'flow_id'
+      AND b.metadata ? '"""
+    + WF_BARRIER_SOURCE_KEY
+    + """'
+), closure(step_key) AS (
+    SELECT l.child_key FROM links l WHERE l.parent_key = ANY($2)
+    UNION
+    SELECT l.child_key
+    FROM links l
+    JOIN closure d ON l.parent_key = d.step_key
+)
+SELECT DISTINCT step_key FROM closure
+"""
+)
 
 #: a terminal-failed root returns to running (the manual resume's own
 #: linearization; a cancelled root stays closed). The failure episode's marker
