@@ -261,6 +261,7 @@ async def _run_tick(
 
     def _record_and_signal(value: float, *args: object, **kwargs: object) -> None:
         prev_record(value, *args, **kwargs)
+        shutdown.set()
         tick_done.set()
 
     hb_mod._tick_duration.record = _record_and_signal  # type: ignore[method-assign,reportPrivateUsage]
@@ -268,7 +269,6 @@ async def _run_tick(
         heartbeat_loop(deps, new_uuid(), shutdown, cancel_controller=cancel_controller)
     )
     await wait_for(tick_done, timeout=5.0)
-    shutdown.set()
     await task
     return deps, shutdown
 
@@ -2377,6 +2377,7 @@ async def _run_budget_tick(
         max_heartbeat_failures=3,
         heartbeat_command_timeout=heartbeat_command_timeout,
     )
+    shutdown = asyncio.Event()
     tick_done = asyncio.Event()
     recorded: list[float] = []
     prev_record = hb_mod._tick_duration.record  # type: ignore[reportPrivateUsage]
@@ -2384,15 +2385,14 @@ async def _run_budget_tick(
     def _record_and_signal(value: float, *args: object, **kwargs: object) -> None:
         prev_record(value, *args, **kwargs)
         recorded.append(value)
+        shutdown.set()
         tick_done.set()
 
     hb_mod._tick_duration.record = _record_and_signal  # type: ignore[method-assign,reportPrivateUsage]
-    shutdown = asyncio.Event()
     task = asyncio.create_task(
         heartbeat_loop(deps, new_uuid(), shutdown, cancel_controller=cancel_controller)
     )
     await wait_for(tick_done, timeout=10.0)
-    shutdown.set()
     await task
     return deps, recorded[0]
 
