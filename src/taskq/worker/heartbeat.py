@@ -1100,18 +1100,34 @@ async def heartbeat_loop(
         remaining = max(0.0, interval - (time.monotonic() - tick_start))
         if _tick_failed:
             remaining = min(remaining, _FAILED_TICK_RETRY_FRACTION * interval)
-        if cancel_wake_event is not None:
-            # Wait out the remainder, but wake immediately on a cancel NOTIFY.
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(cancel_wake_event.wait(), timeout=remaining)
-            if cancel_wake_event.is_set():
-                # The request may have committed after this tick's poll. Keep
-                # the next beats full rather than clearing its only observation
-                # into an idle skip with no in-memory holder to re-arm it.
-                deps.job_dml_window.note()
-            cancel_wake_event.clear()
-        else:
-            await asyncio.sleep(remaining)
+        if remaining > 0.0 and not shutdown.is_set():
+            if cancel_wake_event is not None:
+                # Wait out the remainder, waking immediately on either a cancel
+                # NOTIFY or worker shutdown (so graceful teardown never sits
+                # idle for a full heartbeat_interval).
+                cancel_task = asyncio.create_task(cancel_wake_event.wait())
+                shutdown_task = asyncio.create_task(shutdown.wait())
+                try:
+                    await asyncio.wait(
+                        {cancel_task, shutdown_task},
+                        timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for waiter in (cancel_task, shutdown_task):
+                        if not waiter.done():
+                            waiter.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.gather(cancel_task, shutdown_task, return_exceptions=True)
+                if cancel_wake_event.is_set():
+                    # The request may have committed after this tick's poll. Keep
+                    # the next beats full rather than clearing its only observation
+                    # into an idle skip with no in-memory holder to re-arm it.
+                    deps.job_dml_window.note()
+                cancel_wake_event.clear()
+            else:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(shutdown.wait(), timeout=remaining)
 
 
 _SELECT_RUNNING_JOBS_SQL_TEMPLATE = (

@@ -309,3 +309,23 @@ async def test_listener_teardown_unlisten_hang_is_bounded() -> None:
         f"teardown must attempt UNLISTEN for every channel; got {remove_calls!r}"
     )
     assert not _active_listeners, "the teardown must complete its bookkeeping"
+
+
+async def test_health_check_loop_exits_promptly_on_shutdown() -> None:
+    """Shutdown must wake _health_check_loop immediately instead of waiting out
+    notify_health_check_interval (5 s default)."""
+    deps = _make_deps(notify_health_check_interval="5.0")
+    backend = _make_backend()
+    shutdown = asyncio.Event()
+    channels = _make_channels(backend)
+    task = asyncio.create_task(_health_check_loop(deps, backend, shutdown, channels))
+    try:
+        # Let _health_check_loop start and suspend inside its 5 s wait.
+        await asyncio.sleep(0.02)
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=0.5)
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task

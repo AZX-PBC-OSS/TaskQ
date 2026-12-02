@@ -1244,6 +1244,39 @@ async def test_shutdown_exits_loop_without_acquiring() -> None:
     assert pool.acquire_count == 0
 
 
+@pytest.mark.parametrize("with_cancel_wake", [False, True])
+async def test_shutdown_interrupts_inter_beat_sleep(with_cancel_wake: bool) -> None:
+    """Shutdown must wake heartbeat_loop immediately out of its inter-beat wait.
+
+    Regression: both the cancel_wake_event wait and the plain asyncio.sleep
+    branch ignored *shutdown*, stalling graceful teardown for up to a full
+    heartbeat_interval (10 s default).
+    """
+    from taskq.testing.assertions import wait_for_condition
+
+    await _patch_tick_duration(lambda v: None)
+    pool = FakePool()
+    deps = _make_deps(heartbeat_pool=pool, heartbeat_interval=10.0, lock_lease=60.0)
+    shutdown = asyncio.Event()
+    cancel_wake = asyncio.Event() if with_cancel_wake else None
+    task = asyncio.create_task(
+        heartbeat_loop(deps, new_uuid(), shutdown, cancel_wake_event=cancel_wake)
+    )
+    try:
+        await wait_for_condition(
+            lambda: pool.acquire_count >= 1,
+            description="heartbeat loop must complete its first tick",
+        )
+        await asyncio.sleep(0)
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=0.5)
+    finally:
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
 # ── C-02 regression: schema_name flows through to all heartbeat SQL ──────
 
 
