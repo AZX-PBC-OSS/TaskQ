@@ -71,7 +71,7 @@ generation pin greps this package).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, cast
@@ -364,6 +364,7 @@ async def _run_tx1(
     emit_capacity: bool = False,
     terminal_effect: TerminalEffect | None = None,
     terminal_reason: TerminalEffectReason = "retry_exhausted",
+    exit_descendants: Sequence[str] = (),
 ) -> _Tx1Outcome:
     """tx1 in one transaction: the fenced terminal mark; the ledger's
     terminal write; the fork's children + edges + join node. Returns
@@ -524,6 +525,17 @@ async def _run_tx1(
                     conn, wsql, ledger_id, flow_id, step_key, outcome
                 )
 
+        if exit_descendants and outcome == "succeeded":
+            # The early exit's terminal and its downstream skips are ONE tx1.
+            # A separate post-finalize write opened both a claimable race and
+            # an unrecoverable terminal-to-skip crash window. The converted
+            # outcome above is authoritative: a cancelled exit skips nothing.
+            await conn.execute(
+                wsql.exit_skip,
+                flow_id,
+                _jsonb({"skipped": True, "exit_from": step_key}),
+                list(exit_descendants),
+            )
         if fork is not None:
             await insert_fork(
                 conn,
@@ -1037,6 +1049,7 @@ async def finalize_node(
     terminal_effect: TerminalEffect | None = None,
     terminal_reason: TerminalEffectReason = "retry_exhausted",
     skip_fan_in: bool = False,
+    exit_descendants: Sequence[str] = (),
 ) -> FinalizeResult:
     """Finalize one workflow node: tx1 then (rowcount-gated) tx2.
 
@@ -1062,7 +1075,12 @@ async def finalize_node(
     tx1 (one indexed exact-marker probe; only a marker-positive probe
     derives capacity and may create the durable promotion intent). It is a
     declaration fact of the run, never a wake seat: no promotion executes
-    here."""
+    here.
+
+    *exit_descendants* is the early exit's compiled skip closure. Its rows
+    terminalize in the same tx1 as the exited node, so neither a barrier nor
+    an ordinary consumer can run in a terminal-to-skip gap; a cancelled or
+    fenced exit writes no skips."""
     # THE LEDGER-TRUTH LAW, fail closed at the door: an APPLIED terminal
     # must carry its claim's ledger identity. The history write keys the
     # claim's own RETURNING id (LEDGER_TERMINAL_BY_ID_SQL) — a finalize
@@ -1128,6 +1146,7 @@ async def finalize_node(
                 emit_capacity=emit_capacity,
                 terminal_effect=terminal_effect,
                 terminal_reason=terminal_reason,
+                exit_descendants=exit_descendants,
             )
 
     tx1 = await _deadlock_retry(_tx1)

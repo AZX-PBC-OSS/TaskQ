@@ -44,6 +44,7 @@ from taskq.workflows import (
     ChainBarrierSummary,
     ChildOk,
     ExecutionPolicy,
+    Exit,
     FlowRunner,
     Promise,
     RetrySpec,
@@ -61,8 +62,17 @@ from taskq.workflows import (
 )
 from taskq.workflows import engine as engine_module
 from taskq.workflows._barrier import sweep_chain_barriers
+from taskq.workflows._sql_barrier import BLOCKING_REASON_CHAIN_BARRIER
+from taskq.workflows._sql_finalize import EXIT_SKIP_SQL_TEMPLATE
 from taskq.workflows._sweep import sweep_join_rederive
 from taskq.workflows.api._hitl import HitlClient
+from taskq.workflows.api._sql_runner import (
+    RETRY_DESCENDANTS_SQL,
+    RETRY_NODE_CAS_SQL_TEMPLATE,
+    RETRY_REOPEN_CLOSURE_SQL_TEMPLATE,
+    RETRY_SKIP_REARM_SQL_TEMPLATE,
+    render_sql,
+)
 from taskq.workflows.chain import DONE
 from taskq.workflows.engine import render_workflow_sql
 
@@ -386,6 +396,175 @@ async def test_a_zero_record_source_releases_the_barrier_with_an_empty_summary(
         "cancelled_records": 0,
         "cursor": {},
     }
+
+
+@pytest.mark.integration
+async def test_an_early_exit_from_the_source_skips_the_barrier_and_its_consumers(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+) -> None:
+    """The barrier's reserved wait is a downstream relation for an early
+    exit too: a source that exits must not release into a commit the author
+    explicitly cut short."""
+    chain = _single_step_chain("barrier-source-exit-chain")
+
+    async def exiting_source(ctx: StepContext) -> Exit[None]:
+        return Exit(None)
+
+    app = _summary_app("barrier_source_exit_flow", chain, exiting_source)
+    runner = FlowRunner(app.get("barrier_source_exit_flow"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+
+    assert await _drive(runner, flow_id) == "terminal"
+
+    rows = await _rows(wf_conn, wf_schema, flow_id)
+    for key in (_BARRIER_KEY, _COMMIT_KEY, _TAIL_KEY):
+        row = _by_key(rows, key)[0]
+        assert row["status"] == "succeeded"
+        assert isinstance(row["result"], dict)
+        assert row["result"]["skipped"] is True
+        assert row["result"]["exit_from"] == "src"
+    assert _by_key(rows, "__flow__")[0]["status"] == "succeeded"
+
+
+@pytest.mark.integration
+async def test_an_exit_cannot_race_a_released_barrier_into_execution(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reactive release must not make the barrier claimable in the gap
+    between the source's exit terminal and the exit's downstream skip write."""
+    chain = _single_step_chain("barrier-source-exit-race-chain")
+
+    async def exiting_source(ctx: StepContext) -> Exit[None]:
+        return Exit(None)
+
+    app = _summary_app("barrier_source_exit_race_flow", chain, exiting_source)
+    compiled = app.get("barrier_source_exit_race_flow")
+    runner = FlowRunner(compiled, wf_pool, wf_schema)
+    other = FlowRunner(compiled, wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    exit_finalized = asyncio.Event()
+    finish_exit = asyncio.Event()
+
+    async def pause_after_exit_finalize(flow_id: JobId, intent_created: bool) -> None:
+        del flow_id, intent_created
+        exit_finalized.set()
+        await finish_exit.wait()
+
+    monkeypatch.setattr(runner, "_drain_created_intent", pause_after_exit_finalize)
+    exiting = asyncio.create_task(runner.tick(flow_id))
+    try:
+        await asyncio.wait_for(exit_finalized.wait(), timeout=5)
+        # The source's finalize has committed. Neither the reactive seat nor
+        # the independent crash healer may release into the exit's skip gap.
+        healed = await sweep_join_rederive(wf_pool, render_workflow_sql(wf_schema))
+        assert healed.barriers_released == 0
+        # If either seat released the barrier, this independent runner can now
+        # claim and execute the summary body before the exit's skip lands.
+        await other.tick(flow_id)
+    finally:
+        finish_exit.set()
+        await asyncio.wait_for(exiting, timeout=5)
+
+    rows = await _rows(wf_conn, wf_schema, flow_id)
+    for key in (_BARRIER_KEY, _COMMIT_KEY, _TAIL_KEY):
+        row = _by_key(rows, key)[0]
+        assert isinstance(row["result"], dict)
+        assert row["result"].get("skipped") is True, (key, row)
+    assert await _barrier_executions(wf_conn, wf_schema, flow_id) == 0
+
+
+@pytest.mark.integration
+async def test_an_exit_skip_failure_rolls_back_the_source_terminal(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+) -> None:
+    """The source terminal and its skip closure are one transaction: a real
+    PostgreSQL refusal on the barrier's skip must leave the source running and
+    the barrier armed, never a committed exit beside unskipped consumers."""
+    chain = _single_step_chain("barrier-source-exit-rollback-chain")
+
+    async def exiting_source(ctx: StepContext) -> Exit[None]:
+        return Exit(None)
+
+    app = _summary_app("barrier_source_exit_rollback_flow", chain, exiting_source)
+    runner = FlowRunner(app.get("barrier_source_exit_rollback_flow"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    suffix = new_uuid().hex[:10]
+    function = f"reject_exit_skip_{suffix}"
+    trigger = f"reject_exit_skip_{suffix}"
+    await wf_conn.execute(
+        f'CREATE FUNCTION "{wf_schema}"."{function}"() RETURNS trigger '
+        "LANGUAGE plpgsql AS $$ BEGIN "
+        "IF NEW.step_key = 'src.barrier' "
+        "AND NEW.result @> '{\"skipped\":true}'::jsonb THEN "
+        "RAISE EXCEPTION 'exit skip rejected by test trigger'; "
+        "END IF; RETURN NEW; END $$"
+    )
+    await wf_conn.execute(
+        f'CREATE TRIGGER "{trigger}" BEFORE UPDATE ON "{wf_schema}".jobs '
+        f'FOR EACH ROW EXECUTE FUNCTION "{wf_schema}"."{function}"()'
+    )
+    try:
+        with pytest.raises(asyncpg.PostgresError, match="exit skip rejected"):
+            await runner.tick(flow_id)
+    finally:
+        await wf_conn.execute(f'DROP TRIGGER "{trigger}" ON "{wf_schema}".jobs')
+        await wf_conn.execute(f'DROP FUNCTION "{wf_schema}"."{function}"()')
+
+    rows = await _rows(wf_conn, wf_schema, flow_id)
+    assert _by_key(rows, "src")[0]["status"] == "running"
+    barrier = _by_key(rows, _BARRIER_KEY)[0]
+    assert barrier["status"] == "pending"
+    assert barrier["deps_pending"] == 1
+    assert barrier["metadata"]["blocking_reason"] == "chain_barrier"
+    for key in (_COMMIT_KEY, _TAIL_KEY):
+        row = _by_key(rows, key)[0]
+        assert row["status"] == "pending"
+        assert row["result"] is None
+    assert await _fire_count(wf_conn, wf_schema, barrier["id"]) == 0
+
+
+@pytest.mark.integration
+async def test_an_explicit_barrier_placement_override_executes_downstream(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+) -> None:
+    """An explicit, fleet-valid actor+queue override is not just persisted:
+    the released barrier executes there and delivers its summary downstream."""
+    chain = _single_step_chain("barrier-override-runtime-chain")
+    app = WorkflowApp()
+
+    @app.workflow("barrier_override_runtime_flow")
+    def flow() -> Promise[dict[str, object]]:
+        src = chain_source(
+            chain,
+            _record_source(chain, [{"index": 0}]),
+            key="src",
+            actor="chain-src",
+            queue="chain-q",
+        )
+        barrier = chain_barrier(src, actor="barrier-actor", queue="barrier-q")
+        return build(step(_commit, barrier, key=_COMMIT_KEY))
+
+    runner = FlowRunner(app.get("barrier_override_runtime_flow"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await _drive(runner, flow_id) == "terminal"
+
+    rows = await _rows(wf_conn, wf_schema, flow_id)
+    barrier = _by_key(rows, _BARRIER_KEY)[0]
+    placement = await wf_conn.fetchrow(
+        f'SELECT actor, queue FROM "{wf_schema}".jobs WHERE id = $1', barrier["id"]
+    )
+    assert placement is not None
+    assert (placement["actor"], placement["queue"]) == ("barrier-actor", "barrier-q")
+    assert _summary_from_row(_by_key(rows, _COMMIT_KEY)[0])["emitted_records"] == 1
 
 
 @pytest.mark.integration
@@ -1819,11 +1998,15 @@ async def test_the_release_probe_and_healer_are_index_served_under_held_oldest_x
     wf_conn: asyncpg.Connection,
     pg_dsn: str,
 ) -> None:
-    """``EXPLAIN (ANALYZE, BUFFERS)`` on the barrier's own statements, with a
-    long-held snapshot pinning ``OldestXmin`` behind the chain's dead rows: the
-    release probe and the healer ride ``jobs_wf_chain_barrier_idx``, the drain
-    tail rides ``jobs_wf_active_step_idx``, and no plan walks ``jobs``
-    sequentially."""
+    """``EXPLAIN (ANALYZE, BUFFERS, VERBOSE)`` on the barrier's own statements,
+    with a long-held snapshot pinning ``OldestXmin`` behind the chain's dead
+    rows: the release probe and the healer ride
+    ``jobs_wf_chain_barrier_idx``, the drain tail rides
+    ``jobs_wf_active_step_idx``, and no plan walks ``jobs`` sequentially.
+
+    VERBOSE is load-bearing: a plain EXPLAIN prints the relation UNQUALIFIED
+    (``Seq Scan on jobs``, whatever the search_path), so the qualified
+    ``{schema}.jobs`` assertions below could never fail without it."""
     wsql = render_workflow_sql(wf_schema)
     flow = new_uuid()
     source_id = new_uuid()
@@ -1900,13 +2083,15 @@ async def test_the_release_probe_and_healer_are_index_served_under_held_oldest_x
 
         probe_plan = _plan(
             await wf_conn.fetch(
-                f"EXPLAIN (ANALYZE, BUFFERS) {wsql.chain_barrier_release_probe}", flow
+                f"EXPLAIN (ANALYZE, BUFFERS, VERBOSE) {wsql.chain_barrier_release_probe}",
+                flow,
             )
         )
         assert "jobs_wf_chain_barrier_idx" in probe_plan, probe_plan
         candidates_plan = _plan(
             await wf_conn.fetch(
-                f"EXPLAIN (ANALYZE, BUFFERS) {wsql.chain_barrier_sweep_candidates}", 50
+                f"EXPLAIN (ANALYZE, BUFFERS, VERBOSE) {wsql.chain_barrier_sweep_candidates}",
+                50,
             )
         )
         assert "jobs_wf_chain_barrier_walk_idx" in candidates_plan, candidates_plan
@@ -1919,7 +2104,8 @@ async def test_the_release_probe_and_healer_are_index_served_under_held_oldest_x
         try:
             settle_plan = _plan(
                 await wf_conn.fetch(
-                    f"EXPLAIN (ANALYZE, BUFFERS) {wsql.chain_barrier_settle}", [barrier_id]
+                    f"EXPLAIN (ANALYZE, BUFFERS, VERBOSE) {wsql.chain_barrier_settle}",
+                    [barrier_id],
                 )
             )
         finally:
@@ -1939,3 +2125,144 @@ async def test_the_release_probe_and_healer_are_index_served_under_held_oldest_x
     finally:
         await holder_tx.rollback()
         await holder.close()
+
+
+@pytest.mark.integration
+async def test_the_operator_retry_and_exit_verbs_are_flow_scoped_not_estate_scoped(
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+) -> None:
+    """``EXPLAIN`` over the operator verbs' flow-led ``jobs`` statements: every
+    leg rides ``jobs_wf_flow_nodes_idx``, no plan walks the estate sequentially,
+    and the closure still reaches the barrier and its downstream consumer.
+
+    ``jobs_wf_flow_nodes_idx`` is partial (``WHERE step_key IS NOT NULL AND
+    metadata ? 'flow_id'``) and predicate provability is syntactic: a statement
+    filtering on ``(metadata->>'flow_id')::uuid = $1`` alone cannot use it,
+    however selective that filter is, because the planner will not infer the
+    key's existence from a cast. The only remaining path is a sequential scan of
+    the whole ``jobs`` table — the ESTATE, not the run.
+
+    The closure read is the worst shape: a recursive union re-evaluates its arms
+    per level, and its barrier arms filter on ``metadata ? 'wf_barrier_source'``,
+    a predicate no index's partial clause implies on its own. Measured on a
+    240k-row estate holding one 20k-record chain, a single operator retry paid
+    349ms / 668k buffer hits across four ``Parallel Seq Scan on jobs`` nodes
+    before the legs and 52ms / 162k after. The three writes in the same
+    transaction and the early-exit's downstream mark carried the same omission
+    (planner costs 10,051 / 11,551 / 10,051 / 10,351 for a full-table scan each),
+    all of it inside the transaction that already holds the root's ``FOR
+    UPDATE`` — the CLI's and the admin UI's retry verb.
+    """
+    flow = new_uuid()
+    source_id = new_uuid()
+    barrier_id = new_uuid()
+    commit_id = new_uuid()
+    leaf_ids = [new_uuid() for _ in range(40)]
+    flow_meta = json.dumps({"flow_id": str(flow)})
+
+    await wf_conn.executemany(
+        f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, status, max_attempts, '
+        "retry_kind, step_key, metadata, fairness_key) VALUES "
+        "($1, 'wf', 'default', '{}', $2, 3, 'transient', $3, $4::jsonb, $5)",
+        [
+            (new_uuid(), "running", "__flow__", flow_meta, str(flow)),
+            (source_id, "succeeded", "src", flow_meta, str(flow)),
+            (commit_id, "pending", "commit", flow_meta, str(flow)),
+            *[(leaf, "succeeded", "leaf", flow_meta, str(flow)) for leaf in leaf_ids],
+        ],
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, status, max_attempts, '
+        "retry_kind, step_key, deps_pending, metadata, fairness_key) VALUES "
+        "($1, 'wf', 'default', '{}', 'pending', 3, 'transient', $2, 1, $3::jsonb, $4)",
+        barrier_id,
+        _BARRIER_KEY,
+        json.dumps(
+            {
+                "flow_id": str(flow),
+                "blocking_reason": "chain_barrier",
+                "wf_barrier_source": "src",
+                "wf_barrier_steps": ["leaf"],
+            }
+        ),
+        str(flow),
+    )
+    await wf_conn.executemany(
+        f'INSERT INTO "{wf_schema}".wf_edge (child_id, parent_id, flow_id) VALUES ($1, $2, $3)',
+        [(leaf, source_id, flow) for leaf in leaf_ids],
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".wf_edge (child_id, parent_id, flow_id) VALUES ($1, $2, $3)',
+        commit_id,
+        barrier_id,
+        flow,
+    )
+    # The steady-state estate shape the sibling access-path pin uses: a large
+    # population of other runs' rows beside the one run being retried, so a
+    # sequential scan of ``jobs`` is a statement about the estate rather than
+    # about a 40-row table. The population is TERMINAL WITH RESULTS and split
+    # across the two verdicts, because that is what prices the flow index's
+    # estate-led competitors honestly: ``jobs_finished_at_idx`` is status-led
+    # and ``jobs_result_expires_at_idx`` is partial on ``result IS NOT NULL``,
+    # so an estate of result-less rows makes both look nearly free and the
+    # planner picks them for a reason production would not reproduce.
+    other_flow = new_uuid()
+    other_meta = json.dumps({"flow_id": str(other_flow)})
+    await wf_conn.executemany(
+        f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, status, max_attempts, '
+        "retry_kind, step_key, result, metadata, fairness_key) VALUES "
+        "($1, 'wf', 'default', '{}', $2, 3, 'transient', 'other', '{\"ok\": true}'::jsonb, "
+        "$3::jsonb, $4)",
+        [
+            (new_uuid(), "failed" if index % 4 == 0 else "succeeded", other_meta, str(other_flow))
+            for index in range(5_000)
+        ],
+    )
+    await wf_conn.execute(f'ANALYZE "{wf_schema}".jobs')
+
+    sql = render_sql(RETRY_DESCENDANTS_SQL, wf_schema)
+    # VERBOSE, as in the sibling access-path pin: a plain EXPLAIN prints the
+    # relation unqualified, so the ``{schema}.jobs`` assertion could never fail.
+    plan = _plan(await wf_conn.fetch(f"EXPLAIN (ANALYZE, BUFFERS, VERBOSE) {sql}", flow, ["src"]))
+    assert "jobs_wf_flow_nodes_idx" in plan, plan
+    assert f"Seq Scan on {wf_schema}.jobs" not in plan, (
+        "the retry closure walks the whole estate instead of the run:\n" + plan
+    )
+
+    # The legs are index-provability, not a narrower relation: the closure
+    # still reaches every ordinary descendant, the armed barrier's own key and
+    # the consumer downstream of it.
+    reached = {row["step_key"] for row in await wf_conn.fetch(sql, flow, ["src"])}
+    assert reached == {"leaf", _BARRIER_KEY, _COMMIT_KEY}, reached
+
+    # THE REST OF THE VERB FAMILY. The closure is one read in a transaction
+    # whose three writes — the node CAS, the closure reopen and the skip
+    # re-arm — are flow-led over the same table, and the early-exit's
+    # downstream mark is the same shape on its own path. A write set bounded by
+    # one run (the bounded-writes audit's claim) is still an ESTATE-WIDE scan
+    # when the predicate cannot prove the partial index, so each is EXPLAINed
+    # too — never ANALYZEd: these are UPDATEs, and which index serves a
+    # predicate is a planning-time fact.
+    writes = (
+        ("retry_node_cas", RETRY_NODE_CAS_SQL_TEMPLATE, (flow, "src")),
+        (
+            "retry_reopen_closure",
+            RETRY_REOPEN_CLOSURE_SQL_TEMPLATE,
+            (flow, ["leaf"], BLOCKING_REASON_CHAIN_BARRIER),
+        ),
+        ("retry_skip_rearm", RETRY_SKIP_REARM_SQL_TEMPLATE, (flow,)),
+        (
+            "exit_skip",
+            EXIT_SKIP_SQL_TEMPLATE,
+            (flow, json.dumps({"skipped": True}), ["leaf"]),
+        ),
+    )
+    for name, template, binds in writes:
+        write_plan = _plan(
+            await wf_conn.fetch(f"EXPLAIN (VERBOSE) {render_sql(template, wf_schema)}", *binds)
+        )
+        assert "jobs_wf_flow_nodes_idx" in write_plan, f"{name} left the flow index:\n{write_plan}"
+        assert f"Seq Scan on {wf_schema}.jobs" not in write_plan, (
+            f"{name} walks the whole estate instead of the run:\n" + write_plan
+        )

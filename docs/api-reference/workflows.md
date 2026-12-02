@@ -240,14 +240,22 @@ connection (`.driver_connection`) or open the checkpoint transaction on the
 importer's own `asyncpg` connection/pool instead.
 
 **The preflight is one round trip, and every mismatch is a refusal.** Before
-taking any lock or writing anything, the emit reads on `conn` — all three
+taking any lock or writing anything, the emit reads on `conn` — all four
 `pg_catalog`-qualified, so a caller-controlled `search_path` cannot spoof them —
 `current_setting('transaction_isolation')`,
-`current_setting('transaction_read_only')` and `current_database()`, plus the
-connection's own `is_closed()`/`is_in_transaction()`. Anything but a live,
-open, `READ COMMITTED`, read-write transaction on the pool's **own database**
-raises `EmitTransactionError`, a `WorkflowRunError` subclass that is
-deterministic: it is never retried and never parked. `ctx.cursor(conn=...)`
+`current_setting('transaction_read_only')` and `current_database()`, the
+control file's `system_identifier` (the initdb-assigned cluster identity), plus
+the connection's own `is_closed()`/`is_in_transaction()`. Anything but a live,
+open, `READ COMMITTED`, read-write transaction on the pool's **own database on
+the pool's own PostgreSQL cluster** raises `EmitTransactionError`, a
+`WorkflowRunError` subclass that is deterministic: it is never retried and
+never parked. The identity proof compares the control-file identifier read on
+`conn` against the one read from a fresh connection dialed with the pool's own
+connect arguments (never `pool.acquire()`): a matching database NAME is not
+proof — a restored, duplicated, or environment-confused cluster can reuse the
+name while the pool still owns the original estate. A pool built with a custom
+connector, and a role that may not read `pg_control_system`, are refused the
+same way rather than trusted on a name match. `ctx.cursor(conn=...)`
 runs the same preflight, because a wrong-database read would answer `{}` ("no
 page committed") and re-emit page one. A transaction that cannot answer the
 preflight at all (an aborted transaction, a broken transport) propagates its
@@ -323,9 +331,9 @@ def durable_import() -> Promise[dict[str, object]]:
     return build(step(commit_import, chain_barrier(src), key="commit_import"))
 ```
 
-**The account.**
+**The account.** A field list of the summary, never a runnable fragment:
 
-```python no-exec — not executed: the model's field list, never a runnable fragment
+```text
 ChainBarrierSummary(
     source_key: str,             # the source node's key
     emitted_records: int,        # chain-start rows the source emitted

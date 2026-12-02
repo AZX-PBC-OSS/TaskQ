@@ -936,6 +936,25 @@ class BuildGraph:
                 f"node {node.key!r} is declared twice in one workflow — a "
                 "step key is the ledger's identity, never a shadow"
             )
+        # A registered chain's step keys are node keys too, but they live in
+        # ``self.chains`` and never in ``self.nodes`` — so the ``key in
+        # self.nodes`` check above cannot see them, and ``chain_source``'s own
+        # clash check runs BEFORE the chain is registered, against the nodes
+        # declared so far. A node wired AFTER the chain therefore shadowed one
+        # of its step keys silently. The runner resolves a claimed row through
+        # the chain router by step key, so the shadow misroutes one of the two:
+        # the chain's records execute the static body, or the static node's own
+        # row is finalized as a chain step and its fork is discarded — and a
+        # barrier over that chain counts the static node's rows among
+        # ``wf_barrier_steps``. Refused here, in the one place every wiring verb
+        # adds a node, so no verb can re-open the door (the ``__flow__`` guard's
+        # own rationale).
+        if any(node.key in chain.steps for chain in self.chains):
+            raise WorkflowBuildError(
+                f"node {node.key!r} shadows a declared chain's step key — a "
+                "step key is the ledger's identity, never a shadow; rename the "
+                "node or the chain step"
+            )
         self.nodes[node.key] = node
 
 

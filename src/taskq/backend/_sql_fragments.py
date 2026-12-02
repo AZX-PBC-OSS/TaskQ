@@ -37,6 +37,7 @@ __all__ = [
     "double_braces",
     "emit_park_marker_core",
     "emit_park_predicate",
+    "emit_park_predicate_qualified",
     "workflow_cancel_excluded_row",
 ]
 
@@ -281,6 +282,41 @@ def _render_park_legs(alias: str, first: int) -> str:
     the unqualified form; otherwise the alias qualifies every leg."""
     q = f"{alias}." if alias else ""
     return "\n  AND ".join(leg.replace("{q}", q) for leg in _PARK_LEGS[first:])
+
+
+#: The caller-path resolution of the SAME seven legs, in the same order,
+#: with every operator reference pinned to ``pg_catalog``: PostgreSQL
+#: resolves unqualified OPERATORS through the connection's ``search_path``
+#: exactly as it resolves unqualified functions, and the caller-owned
+#: emit's admission statements run on a connection whose ``search_path``
+#: the caller controls — a decoy ``@(jsonb, jsonb)`` defined in an earlier
+#: schema could turn a live row into a zero-width park and over-admit
+#: past the bound. The unqualified list above stays the engine/catalog
+#: spelling bound by the written-literal parity control; this list is the
+#: SAME design at the caller's resolution, and
+#: ``tests/test_wf_park_predicate_parity.py`` owns the boundary between
+#: them (the written qualified literal + the inverse-map structural
+#: binding to :func:`emit_park_predicate`).
+_PARK_LEGS_CALLER_SAFE: Final[tuple[str, ...]] = (
+    "{q}status OPERATOR(pg_catalog.=) 'scheduled'",
+    '{q}metadata OPERATOR(pg_catalog.@>) \'{"blocking_reason":"backpressure"}\'::jsonb',
+    '{q}metadata OPERATOR(pg_catalog.@>) \'{"wf_deferral":{"signal":"EmitBackpressure","consume_budget":false,"attempt":0}}\'::jsonb',
+    '{q}metadata OPERATOR(pg_catalog.@>) \'{"wf_emit_backpressure":{"version":1}}\'::jsonb',
+    "{q}step_key IS NOT NULL",
+    "{q}step_key OPERATOR(pg_catalog.<>) '__flow__'",
+    "{q}metadata OPERATOR(pg_catalog.?) 'flow_id'",
+)
+
+
+def emit_park_predicate_qualified(alias: str) -> str:
+    """The COMPLETE exact-park predicate ``P(a)`` in its caller-path
+    resolution: the same seven legs in the same order, every operator
+    reference ``pg_catalog``-qualified (see
+    :data:`_PARK_LEGS_CALLER_SAFE`). Bound to the shared leaf by the
+    parity control's structural inverse-map test — a leg drift in either
+    spelling reds."""
+    q = f"{alias}." if alias else ""
+    return "\n  AND ".join(leg.replace("{q}", q) for leg in _PARK_LEGS_CALLER_SAFE)
 
 
 def emit_park_predicate(alias: str) -> str:

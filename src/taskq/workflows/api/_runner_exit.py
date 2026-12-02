@@ -35,7 +35,6 @@ from taskq.workflows._types import FinalizeResult, _jsonb
 from taskq.workflows.api._runner_errors import WorkflowRunError
 from taskq.workflows.api._sql_runner import (
     CANCEL_ROOT_SQL_TEMPLATE,
-    EXIT_SKIP_SQL_TEMPLATE,
     RETRY_DESCENDANTS_SQL,
     RETRY_FLOW_REOPEN_SQL_TEMPLATE,
     RETRY_NODE_CAS_SQL_TEMPLATE,
@@ -109,6 +108,9 @@ class ExitOps(_ExitHost):
         so this tail cannot encode a second, divergent shape.
         """
         step_key: str = row["step_key"]
+        # The exited node and this compiled closure commit together in tx1.
+        # A cancelled or fenced exit's converted outcome writes no skips.
+        descendants = tuple(sorted(self._descendants_of(step_key)))
         exit_final = await finalize_node(
             self.pool,
             self.wsql,
@@ -124,27 +126,9 @@ class ExitOps(_ExitHost):
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
             emit_capacity=self._emit_capacity,
+            exit_descendants=descendants,
         )
         await self._drain_created_intent(flow_id, exit_final.intent_created)
-        # the compiled graph's descendants (the wiring's own edges — never a
-        # runtime guess), skipped with the record. Bounded by the graph's size;
-        # a downstream row that is already terminal (or does not exist — an
-        # unspawned map join) is untouched.
-        # A late Exit on a run that already committed a terminal (a cancelled
-        # run's `cancelled`, a fenced claim whose row had already moved) cannot
-        # resolve descendants as skipped-succeeded: only a finalize that
-        # actually committed `succeeded` owns them.
-        descendants: set[str] = (
-            self._descendants_of(step_key) if exit_final.outcome == "succeeded" else set()
-        )
-        if descendants:
-            async with self.pool.acquire() as conn:
-                await conn.execute(
-                    render_sql(EXIT_SKIP_SQL_TEMPLATE, self.schema),
-                    flow_id,
-                    _jsonb({"skipped": True, "exit_from": step_key}),
-                    sorted(descendants),
-                )
         return exit_final
 
     def _descendants_of(self, node_key: str) -> set[str]:
@@ -152,7 +136,15 @@ class ExitOps(_ExitHost):
         wiring's children adjacency — the exit's marked set)."""
         children: dict[str, list[str]] = {}
         for key, node in self.compiled.nodes.items():
-            for parent in node.parents:
+            # A chain barrier's reserved wait is downstream of its source even
+            # though it deliberately has no wf_edge; an early exit must skip
+            # that barrier and its ordinary consumers with the rest of the graph.
+            parents = (
+                node.parents
+                if node.barrier_source is None
+                else (*node.parents, node.barrier_source)
+            )
+            for parent in parents:
                 children.setdefault(parent, []).append(key)
         seen: set[str] = set()
         frontier = [node_key]

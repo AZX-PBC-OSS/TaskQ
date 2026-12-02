@@ -281,6 +281,43 @@ def test_a_barrier_key_that_shadows_a_chain_step_is_refused() -> None:
         app.get("barrier_key_shadow")
 
 
+def test_a_static_node_wired_after_a_chain_cannot_shadow_its_step_key() -> None:
+    """``chain_source``'s clash check runs BEFORE the chain is registered, so it
+    can only see the nodes declared so far; the symmetric half belongs to the
+    graph's one add choke point. Without it a static node wired after the chain
+    takes one of the chain's step keys silently, and the runner — which resolves
+    a claimed row through the chain router by step key — misroutes one of the
+    two: the chain's records execute the static body, or the static node's own
+    row is finalized as a chain step and its fork is discarded."""
+    app = WorkflowApp()
+
+    @app.workflow("shadow_after_chain")
+    def build_flow() -> Promise[dict[str, object]]:
+        src = chain_source(_chain("shadow"), _source_body, key="src")
+        return build(step(_unrelated_body, src, key="leaf"))
+
+    with pytest.raises(WorkflowBuildError, match="shadows a declared chain's step key"):
+        app.get("shadow_after_chain")
+
+
+def test_a_post_barrier_node_cannot_shadow_a_chain_step_key() -> None:
+    """The barrier's consumer is the shape that corrupts the barrier's own
+    arithmetic: ``wf_barrier_steps`` is the chain's step-key tuple, so a static
+    node holding one of those keys puts rows the barrier counts as chain
+    branches behind a body that is not the chain's — the all-emitted verdict
+    then reads a node the chain never emitted."""
+    app = WorkflowApp()
+
+    @app.workflow("shadow_behind_barrier")
+    def build_flow() -> Promise[dict[str, object]]:
+        src = chain_source(_chain("shadow-barrier"), _source_body, key="src")
+        barrier = chain_barrier(src)
+        return build(step(_commit_body, barrier, key="leaf"))
+
+    with pytest.raises(WorkflowBuildError, match="shadows a declared chain's step key"):
+        app.get("shadow_behind_barrier")
+
+
 def test_a_downstream_consumer_of_the_wrong_payload_model_is_refused_by_e5() -> None:
     """The barrier always hands ``ChainBarrierSummary`` downstream; a consumer
     declaring an unrelated model is a build refusal, not a runtime decode

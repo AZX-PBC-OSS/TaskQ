@@ -70,6 +70,7 @@ from taskq.workflows._sql_finalize import (
     EMIT_EDGES_SQL,
     EMIT_ROOT_LOCK_SQL,
     EMIT_ROOT_LOCKS_SQL,
+    EXIT_SKIP_SQL_TEMPLATE,
     FAIL_CLOSED_CASCADE_SQL,
     FIRE_SQL,
     FLOW_STATUS_SQL,
@@ -261,6 +262,8 @@ class WorkflowSql:
     #: The caller-owned transaction's checkpoint: the same fence with the
     #: claim lease re-stamped (see :data:`_sql_finalize.EMIT_CURSOR_CALLER_TX_SQL`).
     emit_cursor_caller_tx: str
+    #: The early exit's downstream skip, written in the exited node's own tx1.
+    exit_skip: str
     emit_admission_lock: str
     emit_root_lock: str
     emit_root_locks: str
@@ -451,6 +454,7 @@ class WorkflowSql:
             emit_edges=render(EMIT_EDGES_SQL),
             emit_cursor=render(EMIT_CURSOR_SQL),
             emit_cursor_caller_tx=render(EMIT_CURSOR_CALLER_TX_SQL),
+            exit_skip=render(EXIT_SKIP_SQL_TEMPLATE),
             emit_admission_lock=render(EMIT_ADMISSION_LOCK_SQL),
             emit_root_lock=render(EMIT_ROOT_LOCK_SQL),
             emit_root_locks=render(EMIT_ROOT_LOCKS_SQL),

@@ -1984,9 +1984,14 @@ audited, CAS-guarded re-arm of a TERMINAL-FAILED node. The attempt
 ordinal CONTINUES (never resets — the ladder's own 'failed' count is
 the budget, so each manual retry buys exactly ONE more attempt); the
 re-run is safe by the step ledger (`ctx.substep` returns recorded
-results); the cascade's blocked closure re-opens (the stamps return to
-join-wait — the sweep's re-derive re-derives them, a stamp is the
-cache); a terminal-FAILED flow root returns to `running` (a CANCELLED
+results); the node's TRANSITIVE blocked closure re-opens — the barrier's
+key-based wait relation is part of that closure, so retrying a chain
+source reaches its barrier and every consumer behind it even though no
+`wf_edge` links them (the stamps return to join-wait — the sweep's
+re-derive re-derives them, a stamp is the cache — except a chain
+barrier's, which returns to its own armed `chain_barrier` wait: that
+dependency is reserved and edgeless, so join-wait would strand it
+forever); a terminal-FAILED flow root returns to `running` (a CANCELLED
 root stays closed — the cancel was deliberate). "Who retried this" is a
 ROW (`workflow.retry_node`). Surfaced as the `taskq flows retry` verb.
 
@@ -2989,9 +2994,10 @@ def durable_import() -> Promise[dict[str, object]]:
     return build(step(commit_import, chain_barrier(src), key="commit_import"))
 ```
 
-**The account — a per-record conservation, not a progress hint.**
+**The account — a per-record conservation, not a progress hint.** A field list
+of the summary, never a runnable fragment:
 
-```python no-exec — not executed: the model's field list, never a runnable fragment
+```text
 ChainBarrierSummary(
     source_key: str,             # the source node's key
     emitted_records: int,        # chain-start rows the source emitted

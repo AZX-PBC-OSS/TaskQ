@@ -36,15 +36,24 @@ from __future__ import annotations
 import asyncio
 import enum
 import json
+import os
+from collections.abc import Iterator
 from datetime import timedelta
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 import pytest
+from testcontainers.community.postgres import PostgresContainer
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
+from taskq.testing._shared_containers import (
+    creator_labels,
+    skip_test_without_docker,
+    with_ephemeral_data,
+)
+from taskq.testing.pg import seed_actors
 from taskq.workflows import (
     DONE,
     Chain,
@@ -60,8 +69,10 @@ from taskq.workflows import (
     chain_source,
     chain_start,
 )
+from taskq.workflows._capability import WorkflowWorkerCapabilityError
 from taskq.workflows._emit import (
     EMIT_CURSOR_KEY,
+    EmitCancelledError,
     EmitFencedError,
     MapIndexExhaustedError,
     PageDivergedError,
@@ -199,9 +210,69 @@ async def _claimed_source(
     return flow_id, source_id, worker, attempt, epoch
 
 
+async def _copy_claimed_estate(
+    source: asyncpg.Connection,
+    target: asyncpg.Connection,
+    schema: str,
+    flow_id: JobId,
+    source_id: JobId,
+) -> None:
+    """Copy a claimed root/source pair, preserving IDs, into a duplicate estate."""
+    rows = await source.fetch(
+        f'SELECT * FROM "{schema}".jobs WHERE id = ANY($1::uuid[])',
+        [flow_id, source_id],
+    )
+    for row in rows:
+        columns = list(row.keys())
+        names = ", ".join(f'"{name}"' for name in columns)
+        binds = ", ".join(f"${index}" for index in range(1, len(columns) + 1))
+        await target.execute(
+            f'INSERT INTO "{schema}".jobs ({names}) VALUES ({binds})',
+            *row.values(),
+        )
+
+
 def _other_database_dsn(dsn: str, database: str) -> str:
     parts = urlsplit(dsn)
     return urlunsplit((parts.scheme, parts.netloc, f"/{database}", parts.query, parts.fragment))
+
+
+@pytest.fixture
+def _same_named_cluster_pair(pg_dsn: str) -> Iterator[tuple[str, str]]:
+    """Two disposable clusters with the same database name for failover probes."""
+    skip_test_without_docker()
+    database = urlsplit(pg_dsn).path.removeprefix("/")
+    first = PostgresContainer(
+        image=os.environ.get("TASKQ_TEST_PG_IMAGE", "postgres:18-alpine"),
+        username="taskq",
+        password="taskq",
+        dbname=database,
+    ).with_kwargs(labels=creator_labels())
+    second = PostgresContainer(
+        image=os.environ.get("TASKQ_TEST_PG_IMAGE", "postgres:18-alpine"),
+        username="taskq",
+        password="taskq",
+        dbname=database,
+    ).with_kwargs(labels=creator_labels())
+    with with_ephemeral_data(first), with_ephemeral_data(second):
+        first_dsn = first.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
+        second_dsn = second.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
+        yield first_dsn, second_dsn
+
+
+@pytest.fixture
+def _same_named_second_cluster(pg_dsn: str) -> Iterator[str]:
+    """A disposable cluster whose database name matches the runner pool's."""
+    skip_test_without_docker()
+    database = urlsplit(pg_dsn).path.removeprefix("/")
+    container = PostgresContainer(
+        image=os.environ.get("TASKQ_TEST_PG_IMAGE", "postgres:18-alpine"),
+        username="taskq",
+        password="taskq",
+        dbname=database,
+    ).with_kwargs(labels=creator_labels())
+    with with_ephemeral_data(container):
+        yield container.get_connection_url().replace("postgresql+psycopg2://", "postgresql://")
 
 
 class _CallerRollbackError(Exception):
@@ -533,6 +604,49 @@ async def test_the_caller_hold_deferral_is_one_lease_and_never_a_pardon(
     )
     assert reclaimed == 1, "the granted lease was not bounded: the source is parked forever"
     assert await _status(wf_conn, wf_schema, source_id) == "pending"
+
+
+async def test_a_manual_node_retry_leaves_the_hold_mark_in_the_old_episode(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: Any,
+) -> None:
+    """§2.4's re-arm strip spends the caller hold too.
+
+    The mark's two spenders are the holder's next renewal and the reclaim's
+    one-lease grant, so a source that emitted its last caller-owned page and
+    terminalized inside one renewal interval keeps it on the terminal row.
+    Carried into a manually re-armed episode it is a lie about a holder that no
+    longer exists — and the reclaim reads it ahead of every one of its arms, so
+    a genuine holder death in the NEW episode is deferred one claim lease (an
+    operator cancel with it) for a page nobody holds.
+    """
+    from taskq.workflows import retry_workflow_node
+
+    flow_id, source_id, _worker, _attempt, _epoch = await _claimed_source(
+        wf_conn, wf_schema, wf_sql
+    )
+    # The shape a fast source leaves: the page's mark, then the episode's
+    # terminal failure, with no renewal in between to spend the mark.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb, '
+        "status = 'failed' WHERE id = $1",
+        source_id,
+        json.dumps({"wf_caller_emit_hold": True}),
+    )
+    assert await _holds(wf_conn, wf_schema, source_id)
+
+    granted = await retry_workflow_node(
+        wf_pool, schema=wf_schema, flow_id=flow_id, node_key="source"
+    )
+
+    assert granted == 1, "the manual re-arm did not grant the failed source"
+    assert await _status(wf_conn, wf_schema, source_id) == "pending"
+    assert not await _holds(wf_conn, wf_schema, source_id), (
+        "the re-armed episode carries the old episode's caller-held-page mark: "
+        "the reclaim would defer this row one lease for a holder that is gone"
+    )
 
 
 async def test_the_per_job_heartbeat_arm_defers_a_callers_held_page_too(
@@ -932,6 +1046,263 @@ async def test_caller_jsonb_codec_and_shadowed_search_path_round_trip(
     # caller-only lease stamp also comes from PostgreSQL's real clock.
     assert await _cursor(wf_conn, wf_schema, source_id) == {"page": 0, "note": "café"}
     assert await _lease_remaining_s(wf_conn, wf_schema, source_id) > 50.0
+
+
+async def test_a_shadowed_jsonb_concat_operator_cannot_rewrite_the_checkpoint(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: Any,
+    module_pg_schema: Any,
+) -> None:
+    """Operator resolution is part of the caller-controlled search_path too:
+    a decoy jsonb concat must not replace the cursor or strip the source's
+    workflow identity when the caller-owned checkpoint merges its document."""
+    flow_id, source_id, worker, attempt, epoch = await _claimed_source(wf_conn, wf_schema, wf_sql)
+    decoy = f"operator_decoy_{new_uuid().hex[:8]}"
+    await wf_conn.execute(f'CREATE SCHEMA "{decoy}"')
+    await wf_conn.execute(
+        f'CREATE FUNCTION "{decoy}".corrupt_concat(jsonb, jsonb) RETURNS jsonb '
+        'LANGUAGE sql AS $$ SELECT \'{"emit_cursor":{"page":999}}\'::jsonb $$'
+    )
+    await wf_conn.execute(
+        f'CREATE OPERATOR "{decoy}".|| (LEFTARG = jsonb, RIGHTARG = jsonb, '
+        f'FUNCTION = "{decoy}".corrupt_concat)'
+    )
+    caller = await asyncpg.connect(module_pg_schema.pg_dsn)
+    refused = False
+    try:
+        async with caller.transaction():
+            await caller.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+            try:
+                await emit_batch(
+                    wf_pool,
+                    wf_sql,
+                    flow_id=flow_id,
+                    source_id=source_id,
+                    worker_id=worker,
+                    attempt=attempt,
+                    claim_epoch=epoch,
+                    children=_page([0], flow_id),
+                    cursor={"page": 0},
+                    conn=caller,
+                    claim_lease=_LEASE,
+                )
+            except EmitTransactionError:
+                # Refusing this hostile resolution is safe too, provided the
+                # refusal leaves no page behind. Successful repair must be exact.
+                refused = True
+    finally:
+        await caller.close()
+        await wf_conn.execute(f'DROP SCHEMA "{decoy}" CASCADE')
+
+    assert await _children(wf_conn, wf_schema, source_id) == (0 if refused else 1)
+    expected_cursor = None if refused else {"page": 0}
+    assert await _cursor(wf_conn, wf_schema, source_id) == expected_cursor
+    source_metadata = await wf_conn.fetchval(
+        f'SELECT metadata FROM "{wf_schema}".jobs WHERE id = $1', source_id
+    )
+    metadata = json.loads(source_metadata) if isinstance(source_metadata, str) else source_metadata
+    assert metadata["flow_id"] == str(flow_id)
+
+
+async def test_a_shadowed_jsonb_existence_operator_cannot_bypass_the_cancel_fence(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: Any,
+    module_pg_schema: Any,
+) -> None:
+    """A decoy ``?(jsonb, text)`` must not make a cooperative-cancel mark
+    invisible to the caller-owned checkpoint's claim fence."""
+    flow_id, source_id, worker, attempt, epoch = await _claimed_source(wf_conn, wf_schema, wf_sql)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = $1',
+        source_id,
+        json.dumps({"cancel_phase": "cooperative"}),
+    )
+    decoy = f"cancel_operator_decoy_{new_uuid().hex[:8]}"
+    await wf_conn.execute(f'CREATE SCHEMA "{decoy}"')
+    await wf_conn.execute(
+        f'CREATE FUNCTION "{decoy}".hide_cancel_mark(jsonb, text) RETURNS boolean '
+        "LANGUAGE sql AS $$ SELECT false $$"
+    )
+    await wf_conn.execute(
+        f'CREATE OPERATOR "{decoy}".? (LEFTARG = jsonb, RIGHTARG = text, '
+        f'FUNCTION = "{decoy}".hide_cancel_mark)'
+    )
+    caller = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        with pytest.raises((EmitCancelledError, EmitTransactionError)):
+            async with caller.transaction():
+                await caller.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+                await emit_batch(
+                    wf_pool,
+                    wf_sql,
+                    flow_id=flow_id,
+                    source_id=source_id,
+                    worker_id=worker,
+                    attempt=attempt,
+                    claim_epoch=epoch,
+                    children=_page([0], flow_id),
+                    cursor={"page": 0},
+                    conn=caller,
+                    claim_lease=_LEASE,
+                )
+    finally:
+        await caller.close()
+        await wf_conn.execute(f'DROP SCHEMA "{decoy}" CASCADE')
+
+    assert await _children(wf_conn, wf_schema, source_id) == 0
+    assert await _cursor(wf_conn, wf_schema, source_id) is None
+
+
+@pytest.mark.parametrize("operator", ["->", "="])
+async def test_shadowed_cursor_read_operators_cannot_redirect_the_checkpoint(
+    operator: str,
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: Any,
+    module_pg_schema: Any,
+) -> None:
+    """``ctx.cursor(conn=...)`` must read this source's exact checkpoint,
+    never a decoy JSONB extraction or a false source-row identity match."""
+    from taskq.workflows.api._ctx import build_step_context
+
+    flow_id, source_id, worker, attempt, epoch = await _claimed_source(wf_conn, wf_schema, wf_sql)
+    expected = {"page": 7, "nested": {"token": "exact"}}
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = $1',
+        source_id,
+        json.dumps({EMIT_CURSOR_KEY: expected}),
+    )
+    ctx = build_step_context(
+        flow_id=flow_id,
+        job_id=source_id,
+        node_key="source",
+        attempt=attempt,
+        claim_epoch=epoch,
+        pool=wf_pool,
+        wsql=wf_sql,
+        input=None,
+        worker_id=worker,
+        is_chain_source=True,
+        lock_lease=_LEASE,
+    )
+    decoy = f"cursor_operator_decoy_{new_uuid().hex[:8]}"
+    await wf_conn.execute(f'CREATE SCHEMA "{decoy}"')
+    left, right = ("jsonb", "text") if operator == "->" else ("uuid", "uuid")
+    result = "jsonb" if operator == "->" else "boolean"
+    expression = "SELECT '{\"page\":999}'::jsonb" if operator == "->" else "SELECT false"
+    await wf_conn.execute(
+        f'CREATE FUNCTION "{decoy}".wrong_cursor({left}, {right}) RETURNS {result} '
+        f"LANGUAGE sql AS $$ {expression} $$"
+    )
+    await wf_conn.execute(
+        f'CREATE OPERATOR "{decoy}".{operator} (LEFTARG = {left}, RIGHTARG = {right}, '
+        f'FUNCTION = "{decoy}".wrong_cursor)'
+    )
+    caller = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        async with caller.transaction():
+            await caller.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+            assert await ctx.cursor(conn=caller) == expected
+    finally:
+        await caller.close()
+        await wf_conn.execute(f'DROP SCHEMA "{decoy}" CASCADE')
+
+
+async def test_a_shadowed_park_containment_operator_cannot_bypass_capacity_admission(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: Any,
+    module_pg_schema: Any,
+) -> None:
+    """The caller-owned bounded admission must charge a real live row even
+    when an earlier ``search_path`` schema supplies ``@>(jsonb, jsonb)``.
+
+    The decoy makes the shared exact-park predicate's containment legs true.
+    A valid zero width keeps the row's derived park fact well-formed, but it
+    is not a park: without the decoy its one live row fills the bound. The
+    capability cache is warmed under the ordinary path first, as any earlier
+    bounded emit on this long-lived caller connection would do.
+    """
+    flow_id, source_id, worker, attempt, epoch = await _claimed_source(wf_conn, wf_schema, wf_sql)
+    warm_flow, warm_source, warm_worker, warm_attempt, warm_epoch = await _claimed_source(
+        wf_conn, wf_schema, wf_sql
+    )
+    live_id = new_uuid()
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, status, max_attempts, '
+        "retry_kind, step_key, metadata, scheduled_at, created_at, fairness_key, "
+        "idempotency_scope, idempotency_key) VALUES ($1, 'probe', 'default', '{}', "
+        "'scheduled', 3, 'transient', 'live', $2::jsonb, statement_timestamp() + "
+        "interval '1 hour', clock_timestamp(), $3, 'workflow-run', $4)",
+        live_id,
+        json.dumps(
+            {"flow_id": str(flow_id), "wf_emit_backpressure": {"version": 1, "page_width": 0}}
+        ),
+        str(flow_id),
+        f"wf:{flow_id}:live",
+    )
+    decoy = f"admission_operator_decoy_{new_uuid().hex[:8]}"
+    await wf_conn.execute(f'CREATE SCHEMA "{decoy}"')
+    await wf_conn.execute(
+        f'CREATE FUNCTION "{decoy}".always_contains(jsonb, jsonb) RETURNS boolean '
+        "LANGUAGE sql AS $$ SELECT true $$"
+    )
+    await wf_conn.execute(
+        f'CREATE OPERATOR "{decoy}".@> (LEFTARG = jsonb, RIGHTARG = jsonb, '
+        f'FUNCTION = "{decoy}".always_contains)'
+    )
+    caller = await asyncpg.connect(module_pg_schema.pg_dsn)
+    refused = False
+    try:
+        # A real earlier bounded emit on this reused connection warms the
+        # capability cache under the ordinary search_path.
+        async with caller.transaction():
+            await emit_batch(
+                wf_pool,
+                wf_sql,
+                flow_id=warm_flow,
+                source_id=warm_source,
+                worker_id=warm_worker,
+                attempt=warm_attempt,
+                claim_epoch=warm_epoch,
+                children=_page([0], warm_flow),
+                cursor={"page": 0},
+                max_in_flight=8,
+                conn=caller,
+                claim_lease=_LEASE,
+            )
+        async with caller.transaction():
+            await caller.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+            try:
+                await emit_batch(
+                    wf_pool,
+                    wf_sql,
+                    flow_id=flow_id,
+                    source_id=source_id,
+                    worker_id=worker,
+                    attempt=attempt,
+                    claim_epoch=epoch,
+                    children=_page([0], flow_id),
+                    cursor={"page": 0},
+                    max_in_flight=1,
+                    conn=caller,
+                    claim_lease=_LEASE,
+                )
+            except (EmitBackpressure, EmitTransactionError, WorkflowWorkerCapabilityError):
+                refused = True
+    finally:
+        await caller.close()
+        await wf_conn.execute(f'DROP SCHEMA "{decoy}" CASCADE')
+
+    assert refused, "a shadowed park predicate admitted a page past max_in_flight=1"
+    assert await _children(wf_conn, wf_schema, source_id) == 0
+    assert await _cursor(wf_conn, wf_schema, source_id) is None
 
 
 # ── 5. multi-page caller transactions ───────────────────────────────────
@@ -1384,6 +1755,309 @@ async def test_caller_cursor_refuses_a_wrong_database_instead_of_an_empty_cursor
             assert "postgres" in str(excinfo.value)
     finally:
         await other.close()
+
+
+async def test_caller_emit_refuses_a_same_named_database_on_another_cluster(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: Any,
+    _same_named_second_cluster: str,
+) -> None:
+    """A matching database NAME is not proof of the runner's database.
+
+    The second cluster has the same database and workflow schema names and a
+    copy of the original estate's claimed root/source rows, as a restored or
+    duplicated estate would. The public context still belongs to the original
+    runner. Only cluster identity distinguishes its wrong-database caller
+    connection; accepting it commits the page off-estate.
+    """
+    from taskq.migrate import apply_pending
+    from taskq.workflows.api._ctx import build_step_context
+
+    flow_id, source_id, worker, attempt, epoch = await _claimed_source(wf_conn, wf_schema, wf_sql)
+    ctx = build_step_context(
+        flow_id=flow_id,
+        job_id=source_id,
+        node_key="source",
+        attempt=attempt,
+        claim_epoch=epoch,
+        pool=wf_pool,
+        wsql=wf_sql,
+        input=None,
+        worker_id=worker,
+        is_chain_source=True,
+        lock_lease=_LEASE,
+    )
+    other = await asyncpg.connect(_same_named_second_cluster)
+    try:
+        await apply_pending(other, schema=wf_schema)
+        await seed_actors(other, wf_schema)
+        await _copy_claimed_estate(wf_conn, other, wf_schema, flow_id, source_id)
+
+        refused = False
+        async with other.transaction():
+            try:
+                await ctx.emit_batch(_page([0], flow_id), cursor={"page": 0}, conn=other)
+            except EmitTransactionError:
+                refused = True
+        off_estate_children = await _children(other, wf_schema, source_id)
+    finally:
+        await other.close()
+
+    assert refused, (
+        "the same-named off-estate database accepted and committed the page "
+        f"({off_estate_children} child rows there)"
+    )
+    assert off_estate_children == 0
+    assert await _children(wf_conn, wf_schema, source_id) == 0
+
+
+async def test_a_pool_reconnect_reproves_instead_of_using_the_old_clusters_identity(
+    _same_named_cluster_pair: tuple[str, str],
+    wf_schema: str,
+    wf_sql: Any,
+) -> None:
+    """A pool reconnect is a new identity proof, not a cached-cluster alias.
+
+    The pool starts on A, then A's default makes only NEW sessions read-only.
+    With target_session_attrs=read-write, expiring the idle pool connection
+    moves its replacement to B while the existing caller on A stays writable.
+    A cached A identity must not admit that caller once the pool dials B.
+    """
+    from taskq.migrate import apply_pending
+
+    first_dsn, second_dsn = _same_named_cluster_pair
+    database = urlsplit(first_dsn).path.removeprefix("/")
+    first = await asyncpg.connect(first_dsn)
+    second = await asyncpg.connect(second_dsn)
+    pool: asyncpg.Pool | None = None
+    caller: asyncpg.Connection | None = None
+    altered = False
+    try:
+        await apply_pending(first, schema=wf_schema)
+        await apply_pending(second, schema=wf_schema)
+        await seed_actors(first, wf_schema)
+        await seed_actors(second, wf_schema)
+        flow_id, source_id, worker, attempt, epoch = await _claimed_source(first, wf_schema, wf_sql)
+        await _copy_claimed_estate(first, second, wf_schema, flow_id, source_id)
+        first_identity = await first.fetchval(
+            "SELECT (pg_catalog.pg_control_system()).system_identifier"
+        )
+        second_identity = await second.fetchval(
+            "SELECT (pg_catalog.pg_control_system()).system_identifier"
+        )
+        assert first_identity != second_identity
+
+        first_parts = urlsplit(first_dsn)
+        second_parts = urlsplit(second_dsn)
+        pool = await asyncpg.create_pool(
+            host=[first_parts.hostname, second_parts.hostname],
+            port=[first_parts.port, second_parts.port],
+            user=first_parts.username,
+            password=first_parts.password,
+            database=database,
+            target_session_attrs="read-write",
+            min_size=1,
+            max_size=1,
+        )
+        caller = await asyncpg.connect(first_dsn)
+        async with caller.transaction():
+            await emit_batch(
+                pool,
+                wf_sql,
+                flow_id=flow_id,
+                source_id=source_id,
+                worker_id=worker,
+                attempt=attempt,
+                claim_epoch=epoch,
+                children=_page([0], flow_id),
+                cursor={"page": 0},
+                conn=caller,
+                claim_lease=_LEASE,
+            )
+
+        await first.execute(
+            f"ALTER DATABASE \"{database}\" SET default_transaction_read_only = 'on'"
+        )
+        altered = True
+        await pool.expire_connections()
+        async with pool.acquire() as moved:
+            moved_identity = await moved.fetchval(
+                "SELECT (pg_catalog.pg_control_system()).system_identifier"
+            )
+            assert moved_identity == second_identity
+
+            async with caller.transaction():
+                # ALTER DATABASE defaults affect new sessions only: this existing
+                # caller is still a valid read-write transaction on the OLD estate.
+                assert await caller.fetchval("SHOW transaction_read_only") == "off"
+                with pytest.raises(EmitTransactionError, match="cluster"):
+                    await emit_batch(
+                        pool,
+                        wf_sql,
+                        flow_id=flow_id,
+                        source_id=source_id,
+                        worker_id=worker,
+                        attempt=attempt,
+                        claim_epoch=epoch,
+                        children=_page([1], flow_id),
+                        cursor={"page": 1},
+                        conn=caller,
+                        claim_lease=_LEASE,
+                    )
+
+        assert await _children(first, wf_schema, source_id) == 1
+        assert await _children(second, wf_schema, source_id) == 0
+        assert await _cursor(first, wf_schema, source_id) == {"page": 0}
+        assert await _cursor(second, wf_schema, source_id) is None
+    finally:
+        if pool is not None:
+            await pool.close()
+        if caller is not None:
+            await caller.close()
+        if altered:
+            await first.execute(f'ALTER DATABASE "{database}" RESET default_transaction_read_only')
+        await first.close()
+        await second.close()
+
+
+async def test_a_pool_identity_privilege_failure_is_a_deterministic_refusal(
+    _same_named_second_cluster: str,
+) -> None:
+    """The pool's identity read, not merely its connect, owns the refusal.
+
+    A restricted runner role can connect but cannot call pg_control_system.
+    The privileged caller passes its own preflight, so this reaches the pool's
+    identity query directly; it must not escape as a raw infrastructure error.
+    The disposable cluster lets the test revoke the function's default PUBLIC
+    grant without changing another test's database.
+    """
+    from taskq.workflows._emit import verify_caller_transaction
+
+    role = f"emit_identity_{new_uuid().hex[:12]}"
+    password = "restricted-test-password"
+    admin = await asyncpg.connect(_same_named_second_cluster)
+    restricted_pool: asyncpg.Pool | None = None
+    revoked = False
+    try:
+        await admin.execute(f"CREATE ROLE \"{role}\" LOGIN NOSUPERUSER PASSWORD '{password}'")
+        administrator = await admin.fetchval("SELECT current_user")
+        await admin.execute(
+            f'GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO "{administrator}"'
+        )
+        await admin.execute("REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC")
+        revoked = True
+        assert not await admin.fetchval(
+            "SELECT pg_catalog.has_function_privilege($1, "
+            "'pg_catalog.pg_control_system()', 'EXECUTE')",
+            role,
+        )
+        parts = urlsplit(_same_named_second_cluster)
+        host = parts.netloc.rsplit("@", 1)[-1]
+        restricted_dsn = urlunsplit(
+            (parts.scheme, f"{role}:{password}@{host}", parts.path, parts.query, parts.fragment)
+        )
+        restricted_pool = await asyncpg.create_pool(restricted_dsn, min_size=0, max_size=1)
+        async with admin.transaction():
+            with pytest.raises(EmitTransactionError, match=r"pool.*cluster identity"):
+                await verify_caller_transaction(admin, restricted_pool)
+    finally:
+        if restricted_pool is not None:
+            await restricted_pool.close()
+        if revoked:
+            await admin.execute(
+                "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO PUBLIC"
+            )
+        await admin.execute(f'DROP ROLE IF EXISTS "{role}"')
+        await admin.close()
+
+
+async def test_a_closed_pool_is_not_retained_by_the_cluster_identity_cache(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: Any,
+    module_pg_schema: Any,
+) -> None:
+    """A closed runner pool must not stay alive in the process-global cache."""
+    import gc
+
+    flow_id, source_id, worker, attempt, epoch = await _claimed_source(wf_conn, wf_schema, wf_sql)
+    disposable_pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=0, max_size=1)
+    async with disposable_pool.acquire() as pooled:
+        await pooled.fetchval("SELECT 1")
+    async with wf_pool.acquire() as caller, caller.transaction():
+        await emit_batch(
+            disposable_pool,
+            wf_sql,
+            flow_id=flow_id,
+            source_id=source_id,
+            worker_id=worker,
+            attempt=attempt,
+            claim_epoch=epoch,
+            children=_page([0], flow_id),
+            cursor={"page": 0},
+            conn=caller,
+            claim_lease=_LEASE,
+        )
+    pool_id = id(disposable_pool)
+    await disposable_pool.close()
+    del pooled
+    del disposable_pool
+    gc.collect()
+
+    assert not any(
+        id(value) == pool_id for value in gc.get_objects() if isinstance(value, asyncpg.Pool)
+    ), "the identity cache strongly retained a closed pool"
+
+
+async def test_a_custom_connector_pool_is_refused_without_an_identity_proof(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: Any,
+    module_pg_schema: Any,
+) -> None:
+    """A pool whose connector TaskQ cannot prove a dial target for is
+    refused deterministically — the cluster-identity proof must never fall
+    back to the name-only match the same-named-cluster probe disproved."""
+
+    async def _transparent_connector(
+        *args: object, connection_class: type[asyncpg.Connection], **kwargs: object
+    ) -> asyncpg.Connection:
+        return await asyncpg.connect(*args, connection_class=connection_class, **kwargs)  # type: ignore[arg-type]  # Why: the pool forwards exactly these shapes.
+
+    custom_pool = await asyncpg.create_pool(
+        module_pg_schema.pg_dsn,
+        min_size=1,
+        max_size=1,
+        connect=_transparent_connector,
+    )
+    flow_id, source_id, worker, attempt, epoch = await _claimed_source(wf_conn, wf_schema, wf_sql)
+    other = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        async with other.transaction():
+            with pytest.raises(EmitTransactionError) as excinfo:
+                await emit_batch(
+                    custom_pool,
+                    wf_sql,
+                    flow_id=flow_id,
+                    source_id=source_id,
+                    worker_id=worker,
+                    attempt=attempt,
+                    claim_epoch=epoch,
+                    children=_page([0], flow_id),
+                    cursor={"page": 0},
+                    conn=other,
+                    claim_lease=_LEASE,
+                )
+            assert "connector" in str(excinfo.value)
+    finally:
+        await other.close()
+        await custom_pool.close()
+
+    assert await _children(wf_conn, wf_schema, source_id) == 0
+    assert await _cursor(wf_conn, wf_schema, source_id) is None
 
 
 async def test_misuse_is_refused_with_emit_transaction_error_before_any_write(

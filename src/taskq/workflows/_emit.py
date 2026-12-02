@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -310,11 +311,17 @@ class MapIndexExhaustedError(RuntimeError):
 
 
 EMIT_REFUSAL_STATUS_SQL_TEMPLATE = """\
+-- Caller-owned-connection read (the fence refused; this names the durable
+-- discriminator): every operator and cast type name is pg_catalog-qualified
+-- — the caller's search_path resolves unqualified operators and type names
+-- too, and a shadowed one could disguise a cancelled source as a fenced or
+-- pending one, misdirecting the caller's retry decision.
 SELECT j.status, j.metadata, j.cancel_phase, root.status AS root_status
 FROM {schema}.jobs AS j
 LEFT JOIN {schema}.jobs AS root
-  ON root.id = (j.metadata->>'flow_id')::uuid
-WHERE j.id = $1
+  ON root.id OPERATOR(pg_catalog.=)
+        (j.metadata OPERATOR(pg_catalog.->>) 'flow_id')::pg_catalog.uuid
+WHERE j.id OPERATOR(pg_catalog.=) $1
 """
 
 
@@ -653,7 +660,7 @@ async def emit_capacity_event_locked(
             "at its overflow bound (fail-closed corruption refusal)"
         )
     await conn.execute(
-        "SELECT pg_notify($1, $2)",
+        "SELECT pg_catalog.pg_notify($1, $2)",
         wf_emit_capacity_channel(wsql.schema),
         str(flow_id),
     )
@@ -673,12 +680,29 @@ class _AdmissionLostError(Exception):
 CALLER_TRANSACTION_PREFLIGHT_SQL: Final[str] = """\
 SELECT pg_catalog.current_setting('transaction_isolation') AS isolation,
        pg_catalog.current_setting('transaction_read_only') AS read_only,
-       pg_catalog.current_database() AS database
+       pg_catalog.current_database() AS database,
+       (pg_catalog.pg_control_system()).system_identifier AS cluster_id
 """
 
 #: The pool's connect kwargs may name the database explicitly; asyncpg accepts
 #: no other spelling (`dbname` is not a keyword it reads).
 _POOL_DATABASE_KEYS: Final[tuple[str, ...]] = ("database",)
+
+#: The control file's initdb identity — read-only, callable by any role in
+#: vanilla PostgreSQL (some managed providers restrict it; those refuse the
+#: caller-owned door deterministically rather than trusting a name match).
+CLUSTER_IDENTITY_SQL: Final[str] = "SELECT (pg_catalog.pg_control_system()).system_identifier"
+
+#: The pool's control-file identity is fetched by dialing the pool's OWN
+#: connect arguments — never by ``pool.acquire()``. A caller-owned emit must
+#: stay off the workflow pool's connections (that pin is load-bearing). The
+#: cache is keyed weakly by the pool holder's current physical connection:
+#: asyncpg pools are neither weak-referenceable nor instance-extensible, while
+#: the weak connection key retains neither the pool nor its holder. A reconnect
+#: changes the key and therefore re-proves the target; a closed or uninitialised
+#: connection simply re-proves too. A custom connector cannot be proven to dial
+#: any one target — the door refuses it rather than trusting a name match.
+_POOL_CLUSTER_IDENTITY: Final[weakref.WeakKeyDictionary[object, int]] = weakref.WeakKeyDictionary()
 
 
 def _refuse_caller_transaction(message: str) -> Exception:
@@ -728,6 +752,77 @@ def _pool_database(pool: asyncpg.Pool) -> str | None:
     return None
 
 
+async def _pool_cluster_identity(pool: asyncpg.Pool) -> int:
+    """The cluster *pool* dials, proven by the control file, not by name.
+
+    ``system_identifier`` is the initdb-assigned 64-bit identity of one
+    PostgreSQL cluster: it survives rename, restore-in-place, and re-dial,
+    and two clusters that happen to share a database name (a restored,
+    duplicated, or environment-confused estate) still carry different
+    identifiers. The value is read from a fresh connection dialed with the
+    pool's own connect arguments — the pool's ``acquire`` is deliberately
+    never used (a caller-owned emit acquires nothing from the workflow
+    pool) — and cached weakly against its current physical connection, so a
+    reconnect cannot serve the previous target's identity.
+    """
+    import asyncpg
+    import asyncpg.connection as _apg_connection
+
+    holders: object = getattr(pool, "_holders", None)  # pyright: ignore[reportPrivateUsage]  # Why: the pool itself is not weak-referenceable; its owned holder supplies the cache's lifecycle without retaining the pool.
+    holder_list = cast("list[object]", holders) if isinstance(holders, list) else ()
+    current = getattr(holder_list[0], "_con", None) if holder_list else None  # pyright: ignore[reportPrivateUsage]  # Why: the current physical connection is the cache's lifecycle and reconnect boundary; no statement runs on it.
+    cache_key: object | None = (
+        cast("object", current)
+        if isinstance(current, asyncpg.Connection) and not current.is_closed()
+        else None
+    )
+    if cache_key is not None:
+        cached = _POOL_CLUSTER_IDENTITY.get(cache_key)
+        if cached is not None:
+            return cached
+    if pool._connect is not _apg_connection.connect:  # pyright: ignore[reportPrivateUsage]  # Why: the pool's connector IS its dial target; asyncpg exposes no public read-back.
+        raise _refuse_caller_transaction(
+            "this workflow's pool was built with a custom connector, so the "
+            "cluster it dials cannot be proven against the caller's "
+            "connection; the caller-owned door refuses rather than trusting "
+            "a database-name match. Nothing was attempted."
+        )
+    try:
+        dial = await _apg_connection.connect(
+            *pool._connect_args,  # pyright: ignore[reportPrivateUsage]  # Why: the pool's dial arguments are its target; there is no public read-back.
+            **pool._connect_kwargs,  # pyright: ignore[reportPrivateUsage]  # Why: same — the resolved target the pool itself dials.
+        )
+    except asyncpg.InsufficientPrivilegeError as exc:
+        raise _refuse_caller_transaction(
+            "this workflow's pool may not read the cluster identity "
+            "(pg_control_system is restricted on this server); the caller-owned "
+            "door refuses rather than trusting a database-name match. "
+            "Nothing was attempted."
+        ) from exc
+    try:
+        identity = await dial.fetchval(CLUSTER_IDENTITY_SQL)
+    except asyncpg.InsufficientPrivilegeError as exc:
+        raise _refuse_caller_transaction(
+            "this workflow's pool may not read the cluster identity "
+            "(pg_control_system is restricted on this server); the caller-owned "
+            "door refuses rather than trusting a database-name match. "
+            "Nothing was attempted."
+        ) from exc
+    finally:
+        await dial.close()
+    if identity is None:  # pragma: no cover - pg_control_system always returns one row
+        raise _refuse_caller_transaction(
+            "this workflow's pool could not report its cluster identity "
+            "(pg_control_system().system_identifier); a caller-owned emit "
+            "cannot be proven to land on the same PostgreSQL cluster. "
+            "Nothing was attempted."
+        )
+    identified = int(identity)
+    if cache_key is not None:
+        _POOL_CLUSTER_IDENTITY[cache_key] = identified
+    return identified
+
+
 async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
     """Prove *conn* can carry a caller-owned emit checkpoint, or refuse.
 
@@ -738,12 +833,17 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
     the caller owns (an autocommit connection would commit the page on its
     own), at ``read committed`` (the capacity and claim fences must re-read
     the latest committed state on each statement rather than a stale snapshot),
-    writable, and on this workflow's own database (a page written into another database
-    is silent divergence, not an error).
+    writable, and on this workflow's own database ON the workflow's own
+    PostgreSQL cluster. A matching database NAME is not proof: a restored,
+    duplicated, or environment-confused cluster can reuse the same database
+    and schema names while the pool still owns the original estate. The proof
+    is the control file's ``system_identifier`` — the initdb-assigned cluster
+    identity — compared between the caller connection (same round trip as the
+    settings) and the pool itself.
 
     Order matters twice: the type/state legs are pure client-side checks, and
-    the isolation/read-only/database leg is ONE round trip issued before any
-    lock or write. Every refusal is :class:`EmitTransactionError` —
+    the isolation/read-only/database/identity leg is ONE round trip issued
+    before any lock or write. Every refusal is :class:`EmitTransactionError` —
     deterministic, never retried, never parked.
     """
     import asyncpg
@@ -792,7 +892,19 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
     # transport fault or an already-aborted caller transaction propagates as
     # itself so the ordinary retry/reclaim machinery owns it — wrapping it here
     # would dress a recoverable fault as this deterministic, never-retried class.
-    row = await conn.fetchrow(CALLER_TRANSACTION_PREFLIGHT_SQL)
+    # Only a role that may not READ the control file is turned into the
+    # deterministic refusal: an environment that hides cluster identity cannot
+    # get a name-only match instead (fail closed, never fail open).
+    try:
+        row = await conn.fetchrow(CALLER_TRANSACTION_PREFLIGHT_SQL)
+    except asyncpg.InsufficientPrivilegeError as exc:
+        raise _refuse_caller_transaction(
+            "conn= may not read the cluster identity (pg_control_system is "
+            "restricted on this server); the caller-owned door refuses rather "
+            "than trusting a database-name match. Grant the calling role read "
+            "access to pg_control_system, or use the engine's own pool. "
+            "Nothing was attempted."
+        ) from exc
     if row is None:  # pragma: no cover - the settings statement always returns one row
         raise _refuse_caller_transaction(
             "conn= answered no transaction preflight row. Nothing was attempted."
@@ -817,6 +929,21 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
             f"pool is {expected_database!r}. The page would diverge from the "
             "rows it belongs to. Nothing was attempted."
         )
+    cluster_id = row["cluster_id"]
+    if cluster_id is None:  # pragma: no cover - pg_control_system always returns one row
+        raise _refuse_caller_transaction(
+            "conn= answered no cluster identity. Nothing was attempted."
+        )
+    pool_identity = await _pool_cluster_identity(pool)
+    if int(cluster_id) != pool_identity:
+        raise _refuse_caller_transaction(
+            f"conn= is connected to database {database!r} on PostgreSQL cluster "
+            f"{int(cluster_id)}, but this workflow's pool dials the same database "
+            f"name on cluster {pool_identity}. A matching database NAME does not "
+            "prove the same cluster (a restored or duplicated estate can reuse "
+            "it); the page would diverge from the rows it belongs to. Nothing "
+            "was attempted."
+        )
 
 
 def _metadata_document(raw: object) -> dict[str, object]:
@@ -829,7 +956,9 @@ def _metadata_document(raw: object) -> dict[str, object]:
 #: The source row's whole metadata document — the reservation stamp and the
 #: cursor checkpoint both live at its top level. ``{schema}`` is the validated
 #: identifier from :class:`WorkflowSql`; the id is bound.
-_EMIT_SOURCE_METADATA_SQL: Final[str] = "SELECT metadata FROM {schema}.jobs WHERE id = $1"
+_EMIT_SOURCE_METADATA_SQL: Final[str] = (
+    "SELECT metadata FROM {schema}.jobs WHERE id OPERATOR(pg_catalog.=) $1"
+)
 
 
 async def _read_source_metadata(reader: ConnLike, wsql: WorkflowSql, source_id: JobId) -> object:

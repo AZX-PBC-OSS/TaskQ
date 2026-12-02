@@ -583,7 +583,7 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # child/workflow tables, 08 for the queue alone,
         # 09 for the hypertables) and the server-side uuid7 defaults (03 for
         # the child/workflow tables, 12 for the queue alone); 45_01 adds the
-        # chain barrier's two index-only access paths.
+        # chain barrier's three index-only access paths.
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
