@@ -503,6 +503,7 @@ class TestReconnectBackoff:
         )
 
         fail_left = failures
+        reconnected = asyncio.Event()
 
         async def fake_factory() -> Mock:
             nonlocal fail_left
@@ -511,6 +512,7 @@ class TestReconnectBackoff:
                 raise asyncpg.PostgresConnectionError("attempt failed")
             new_conn = _mock_conn()
             new_conn.execute = AsyncMock()
+            reconnected.set()
             return new_conn
 
         deps.notify_conn_factory = fake_factory
@@ -538,11 +540,12 @@ class TestReconnectBackoff:
             await _health_check_loop(deps, backend, shutdown, channels)
 
         task = asyncio.create_task(_runner())
-        for _ in range(20):
-            await asyncio.sleep(0)
-        shutdown.set()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        try:
+            await asyncio.wait_for(reconnected.wait(), timeout=5.0)
+        finally:
+            shutdown.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
         # Keep only the reconnect backoff sleeps: the health-check interval
         # (0.001) and the zero-sleep scheduling yields sit far below the

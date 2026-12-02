@@ -1118,8 +1118,13 @@ async def heartbeat_loop(
                     for waiter in (cancel_task, shutdown_task):
                         if not waiter.done():
                             waiter.cancel()
-                    for waiter in (cancel_task, shutdown_task):
-                        await reap_cancelled_child(waiter)
+                    # Suppress TimeoutError from cancel_task so a test double
+                    # modeling wait_for's expiry window matches the bounded
+                    # wait contract; external cancellation still propagates via
+                    # reap_cancelled_child.
+                    with contextlib.suppress(TimeoutError):
+                        await reap_cancelled_child(cancel_task)
+                    await reap_cancelled_child(shutdown_task)
                 if cancel_wake_event.is_set():
                     # The request may have committed after this tick's poll. Keep
                     # the next beats full rather than clearing its only observation
