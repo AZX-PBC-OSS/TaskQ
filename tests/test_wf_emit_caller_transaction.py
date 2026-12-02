@@ -843,6 +843,13 @@ async def test_caller_jsonb_codec_and_shadowed_search_path_round_trip(
     payloads, metadata and cursor as OBJECTS and stamps a live lease: the binds
     are text-first casts and the functions are ``pg_catalog``-qualified."""
     flow_id, source_id, worker, attempt, epoch = await _claimed_source(wf_conn, wf_schema, wf_sql)
+    reserved_row = await make_source(wf_conn, wf_schema, flow_id, wf_sql)
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET step_key = 'reserved-source', "
+        "metadata = metadata || $2::jsonb WHERE id = $1",
+        reserved_row,
+        json.dumps({"wf_emit_reservation": {"version": 1, "width": 1}}),
+    )
     decoy = f"decoy_{new_uuid().hex[:8]}"
     await wf_conn.execute(f'CREATE SCHEMA "{decoy}"')
     # Shadow the lock and caller-checkpoint functions: unqualified calls would
@@ -855,6 +862,22 @@ async def test_caller_jsonb_codec_and_shadowed_search_path_round_trip(
         f'CREATE FUNCTION "{decoy}".pg_advisory_xact_lock(bigint) RETURNS void '
         "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed advisory lock reached'; END $$"
     )
+    # Bounded admission also runs the catalog-capability and capacity-
+    # observation statements on this caller connection. Their catalog/JSONB
+    # functions must be just as shadow-proof as the emit's lock/checkpoint helpers.
+    for signature, result in (
+        ("pg_get_indexdef(oid)", "text"),
+        ("format_type(oid, integer)", "text"),
+        ("pg_get_constraintdef(oid)", "text"),
+        ("to_regclass(text)", "regclass"),
+        ("to_regtype(text)", "regtype"),
+        ("pg_type_is_visible(oid)", "boolean"),
+        ("jsonb_typeof(jsonb)", "text"),
+    ):
+        await wf_conn.execute(
+            f'CREATE FUNCTION "{decoy}".{signature} RETURNS {result} '
+            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed catalog function reached'; END $$"
+        )
     await wf_conn.execute(
         f'CREATE FUNCTION "{decoy}".jsonb_build_object(text, boolean) RETURNS jsonb '
         'LANGUAGE sql AS $$ SELECT \'{"emit_cursor":{"page":999}}\'::jsonb $$'
@@ -882,6 +905,7 @@ async def test_caller_jsonb_codec_and_shadowed_search_path_round_trip(
                 claim_epoch=epoch,
                 children=_page([0, 1], flow_id),
                 cursor={"page": 0, "note": "café"},
+                max_in_flight=8,
                 conn=caller,
                 claim_lease=_LEASE,
             )

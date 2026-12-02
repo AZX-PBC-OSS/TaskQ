@@ -26,6 +26,7 @@ from taskq._json import dumps_str
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import (
+    DEFAULT_CLAIM_LEASE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     DEFAULT_MAX_RETRY_BACKOFF,
@@ -99,6 +100,8 @@ class _TestBackendSettings:
     # doctrine as every knob above. Default mirrors WorkerSettings'
     # (24 h, the module constant).
     max_retry_backoff: timedelta = DEFAULT_MAX_RETRY_BACKOFF
+    # The claim lease the reclaim sweep uses for a caller-held page.
+    lock_lease: float = DEFAULT_CLAIM_LEASE.total_seconds()
     # The pooler declaration the capability probe reads - same doctrine.
     # Default mirrors WorkerSettings' (False: direct connections).
     pg_is_pooled: bool = False

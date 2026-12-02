@@ -401,8 +401,12 @@ released AS (
         metadata = j.metadata - 'blocking_reason'
     FROM ready r
     WHERE j.id = r.id
-      AND j.status = 'pending'
-      AND j.deps_pending > 0
+      -- EPQ must re-prove the ARMED marker after a row-lock wait, not just
+      -- its status/counter: a dead-flow or failed-parent fence keeps both of
+      -- those unchanged, and must not be overwritten by a waiting release.
+      AND """
+    + _armed("j")
+    + """
     RETURNING j.id, j.step_key, j.queue, (j.metadata->>'flow_id')::uuid AS flow_id
 ),
 fired AS (

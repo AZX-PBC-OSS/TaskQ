@@ -838,10 +838,10 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
 
     # 4. wf_emit_capacity columns, NOT NULL flags, CHECK constraints, and PRIMARY KEY.
     cols = await conn.fetch(
-        """SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS t, a.attnotnull
-           FROM pg_attribute a
-           JOIN pg_class t ON t.oid = a.attrelid
-           JOIN pg_namespace n ON n.oid = t.relnamespace
+        """SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) AS t, a.attnotnull
+           FROM pg_catalog.pg_attribute a
+           JOIN pg_catalog.pg_class t ON t.oid = a.attrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
            WHERE n.nspname = $1 AND t.relname = 'wf_emit_capacity'
              AND NOT a.attisdropped AND a.attnum > 0""",
         schema,
@@ -866,10 +866,10 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
 
     # 5. wf_emit_intent_rotation columns, CHECK constraint, PRIMARY KEY, and singleton row.
     rotation_cols = await conn.fetch(
-        """SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS t, a.attnotnull
-           FROM pg_attribute a
-           JOIN pg_class t ON t.oid = a.attrelid
-           JOIN pg_namespace n ON n.oid = t.relnamespace
+        """SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) AS t, a.attnotnull
+           FROM pg_catalog.pg_attribute a
+           JOIN pg_catalog.pg_class t ON t.oid = a.attrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
            WHERE n.nspname = $1 AND t.relname = 'wf_emit_intent_rotation'
              AND NOT a.attisdropped AND a.attnum > 0""",
         schema,

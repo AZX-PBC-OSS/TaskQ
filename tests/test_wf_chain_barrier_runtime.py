@@ -1423,6 +1423,102 @@ async def test_cancelling_the_run_fences_the_armed_barrier(
 
 
 @pytest.mark.integration
+async def test_a_release_waiting_on_a_dead_flow_fence_cannot_overwrite_it(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+) -> None:
+    """A release's row-lock wait must re-prove that the barrier is still armed.
+
+    The dead-flow healer terminalizes the root and fences the barrier in one
+    uncommitted transaction. A reactive releaser can read the previously
+    running root, then wait for the fence's barrier row lock. When the fence
+    commits, the waiting write must not strip its ``flow_dead`` marker and
+    fire the barrier anyway.
+    """
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.workflows._barrier import settle_chain_barriers
+
+    barrier_id = await _seed_barrier_disposition(
+        wf_conn,
+        wf_schema,
+        root="running",
+        source="succeeded",
+        leaves=["succeeded"],
+    )
+    wsql = render_workflow_sql(wf_schema)
+
+    async with wf_pool.acquire() as fencer, wf_pool.acquire() as releaser:
+        fence_tx = fencer.transaction()
+        release_tx = releaser.transaction()
+        await fence_tx.start()
+        await release_tx.start()
+        fence_committed = False
+        release_committed = False
+        release: asyncio.Task[Any] | None = None
+        try:
+            # The seed helper returns the barrier id; resolve the root through
+            # the same durable flow link the production settle reads.
+            flow_id = await fencer.fetchval(
+                f"SELECT (metadata->>'flow_id')::uuid FROM \"{wf_schema}\".jobs WHERE id = $1",
+                barrier_id,
+            )
+            await fencer.execute(
+                f"UPDATE \"{wf_schema}\".jobs SET status = 'failed' WHERE id = $1",
+                flow_id,
+            )
+            fenced = await settle_chain_barriers(fencer, wsql, [barrier_id])
+            assert (fenced.released, fenced.fenced) == (0, 1)
+
+            fencer_xid = await fencer.fetchval("SELECT pg_current_xact_id()::xid::text")
+            releaser_pid = await releaser.fetchval("SELECT pg_backend_pid()")
+            release = asyncio.create_task(settle_chain_barriers(releaser, wsql, [barrier_id]))
+
+            async def _release_is_waiting() -> bool:
+                return bool(
+                    await wf_conn.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks "
+                        "WHERE locktype = 'transactionid' AND NOT granted "
+                        "AND transactionid::text = $1 AND pid = $2)",
+                        fencer_xid,
+                        releaser_pid,
+                    )
+                )
+
+            await wait_for_condition(
+                _release_is_waiting,
+                description="the reactive release waiting behind the dead-flow fence",
+                timeout=10.0,
+            )
+            assert not release.done()
+
+            await fence_tx.commit()
+            fence_committed = True
+            settled = await asyncio.wait_for(release, timeout=10.0)
+            await release_tx.commit()
+            release_committed = True
+
+            assert (settled.released, settled.fenced) == (0, 0), (
+                "the waiting release overwrote the committed dead-flow fence"
+            )
+        finally:
+            if release is not None and not release.done():
+                release.cancel()
+                await asyncio.gather(release, return_exceptions=True)
+            if not fence_committed:
+                await fence_tx.rollback()
+            if not release_committed:
+                await release_tx.rollback()
+
+    rows = await _rows(wf_conn, wf_schema, flow_id)
+    barrier = _by_key(rows, _BARRIER_KEY)[0]
+    assert barrier["status"] == "pending"
+    assert barrier["deps_pending"] == 1
+    assert barrier["metadata"]["blocking_reason"] == "flow_dead"
+    assert await _fire_count(wf_conn, wf_schema, barrier_id) == 0
+
+
+@pytest.mark.integration
 async def test_an_operator_retry_reopens_the_barrier_and_the_run_completes(
     wf_pool: asyncpg.Pool,
     wf_schema: str,

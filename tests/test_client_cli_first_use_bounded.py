@@ -55,7 +55,7 @@ from typer.testing import CliRunner
 from taskq._json import loads
 from taskq.cli import app
 from taskq.client._taskq import TaskQ
-from taskq.constants import DEFAULT_MAX_RETRY_BACKOFF
+from taskq.constants import DEFAULT_CLAIM_LEASE, DEFAULT_MAX_RETRY_BACKOFF
 from tests._pg_capability_stub import pg_capability_checkout, server_version_metadata
 
 runner = CliRunner()
@@ -1564,6 +1564,7 @@ _KNOB_DEFAULT_FIELDS: tuple[tuple[str, Any], ...] = (
     ("unique_for_lock_timeout_ms", 5000.0),
     ("idempotency_lock_timeout_ms", 5000.0),
     ("max_retry_backoff", DEFAULT_MAX_RETRY_BACKOFF),
+    ("lock_lease", DEFAULT_CLAIM_LEASE.total_seconds()),
     # The claim cursor's knob, mirrored at the opt-in default (0 =
     # disabled): the predictor is default-on, the fix waits for evidence.
     ("claim_cursor_reset_seconds", 0.0),
