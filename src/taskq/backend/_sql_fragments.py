@@ -23,6 +23,7 @@ from taskq.constants import MIN_DEFERRAL_INTERVAL
 
 __all__ = [
     "ATTEMPT_REFUND_SQL",
+    "CALLER_EMIT_HOLD_ROW_SQL",
     "DEADLINE_EXCEEDED_MESSAGE",
     "DEADLINE_RETRY_EXCEEDED_MESSAGE",
     "JOB_FENCE_BOUND_SQL",
@@ -51,6 +52,15 @@ __all__ = [
 #: not become a template dependency.
 WORKFLOW_NODE_ROW_SQL: Final[str] = (
     "(metadata ? 'flow_id' AND step_key IS NOT NULL AND step_key <> '__flow__')"
+)
+
+#: The caller-owned emit's internal hold mark, recognised only on the
+#: canonical workflow-node shape. Vanilla job metadata is caller-owned: a
+#: coincidental key must neither be stripped by a heartbeat nor defer the
+#: generic reclaim. Unqualified for the same single-row-scope consumers as
+#: WORKFLOW_NODE_ROW_SQL.
+CALLER_EMIT_HOLD_ROW_SQL: Final[str] = (
+    f"({WORKFLOW_NODE_ROW_SQL} AND metadata ? 'wf_caller_emit_hold')"
 )
 
 #: The ownership partition: TRUE exactly for the rows a generic cancel must

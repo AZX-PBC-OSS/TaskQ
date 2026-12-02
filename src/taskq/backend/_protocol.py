@@ -1831,6 +1831,12 @@ class BackendSettings(Protocol):
     # default DEFAULT_MAX_RETRY_BACKOFF (24 h). Read where the sweep's
     # $4 ceiling parameter is bound.
     max_retry_backoff: timedelta
+    # The fleet's claim lease (seconds), the setting a worker stamps on every
+    # claim it holds; default DEFAULT_CLAIM_LEASE (60 s). Read where the
+    # reclaim sweep binds the one deferred lease it grants a row a
+    # caller-owned emit marked instead of re-pending it on a lapse its own
+    # caller transaction caused.
+    lock_lease: float
     # Whether the worker DSN routes through a transaction-mode pooler
     # (TASKQ_PG_IS_POOLED). Read where the backend probes the server's
     # capabilities, so a pooler's own startup version answer is not
@@ -2567,6 +2573,11 @@ class Backend(Protocol):
         The expiry check is arbitrated by the backend's own clock; the
         grace parameters only widen the carve-out for jobs with an
         in-flight cancel request.  Returns the count of reclaimed rows.
+
+        A row a CALLER-owned emit marked is not reclaimed on the strength
+        of a lease that lapsed while the caller's own transaction held its
+        row lock: it is granted ``settings.lock_lease`` instead (see
+        :func:`taskq.backend._sweeps.sweep_expired_locks`).
         """
         ...
 

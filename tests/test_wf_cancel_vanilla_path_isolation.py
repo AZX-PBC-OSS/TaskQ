@@ -48,7 +48,11 @@ from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import JobRow
 from taskq.backend._sweeps import _SWEEP_1_SQL
 from taskq.client._enqueuer import SubJobEnqueuer
-from taskq.constants import DEFAULT_EVENT_WRITER_BATCH_SIZE, DEFAULT_MAX_RETRY_BACKOFF
+from taskq.constants import (
+    DEFAULT_CLAIM_LEASE,
+    DEFAULT_EVENT_WRITER_BATCH_SIZE,
+    DEFAULT_MAX_RETRY_BACKOFF,
+)
 from taskq.context import CancelOrigin, JobContext
 from taskq.migrate import apply_pending
 from taskq.obs import bind_job_context
@@ -597,6 +601,7 @@ async def test_vanilla_rows_keep_generic_recovery_ownership(
         timedelta(seconds=5),
         DEFAULT_EVENT_WRITER_BATCH_SIZE,
         DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
+        DEFAULT_CLAIM_LEASE.total_seconds(),
     )
     statuses = {
         r["id"]: r["status"]
@@ -683,6 +688,7 @@ async def test_the_generic_recovery_statements_still_run_on_the_mid_round_schema
         timedelta(seconds=5),
         DEFAULT_EVENT_WRITER_BATCH_SIZE,
         DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
+        DEFAULT_CLAIM_LEASE.total_seconds(),
     )
     assert (
         await clean_pg_conn.fetchval(

@@ -581,7 +581,7 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # out of 01's lock window, 06 doing the same for the archive tables),
         # the redundant-index drops, the LZ4 TOAST round (07 for the
         # child/workflow tables, 08 for the queue alone,
-        # 09 for the hypertables), and the server-side uuid7 defaults (03 for
+        # 09 for the hypertables) and the server-side uuid7 defaults (03 for
         # the child/workflow tables, 12 for the queue alone).
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",

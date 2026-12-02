@@ -145,14 +145,19 @@ async def _read_job(
 async def _renew(conn: asyncpg.Connection, schema: str, worker_id: UUID) -> int:
     """Run one gated renewal beat exactly as the heartbeat loop binds it."""
     _liveness, jobs_sql, _slots = build_heartbeat_sql(schema, renewal_threshold=_THRESHOLD)
-    tag = await conn.execute(
+    row = await conn.fetchrow(
         jobs_sql,
         worker_id,
         _LEASE,
         [],  # nothing disowned here
         _THRESHOLD,
     )
-    return int(tag.rsplit(" ", 1)[-1])
+    assert row is not None, "the gated renewal always answers its facts row"
+    assert int(row["skipped_count"]) == 0, (
+        "nothing holds these rows, so the lock-first winner set must step over "
+        f"nothing: {dict(row)}"
+    )
+    return int(row["renewed_count"])
 
 
 async def _reclaim_event_count(conn: asyncpg.Connection, schema: str, job_id: UUID) -> int:

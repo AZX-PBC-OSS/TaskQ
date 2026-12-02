@@ -111,6 +111,7 @@ from taskq.workflows.api._runner import (
 from taskq.workflows.api._runner_errors import (
     DuplicateSubstepError,
     EmitOutsideChainSourceError,
+    EmitTransactionError,
     RunReservationAncestorConflictError,
 )
 from taskq.workflows.api._runner_exit import cancel_workflow_run, retry_workflow_node
@@ -151,6 +152,7 @@ __all__ = [
     "EmitBackpressure",
     "EmitOutsideChainSourceError",
     "EmitReservationExceededError",
+    "EmitTransactionError",
     "ExecutionPolicy",
     "ExhaustionEvent",
     "Exit",

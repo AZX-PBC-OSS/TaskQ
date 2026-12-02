@@ -31,23 +31,28 @@ from tests.conftest import _FakePool
 class FakeConn:
     """The heartbeat double.
 
-    FAIL CLOSED (the house rule): the tick's own
-    statement shapes are the named answers - the three renewal UPDATEs
-    (workers liveness, jobs lock, reservation leases) get the honest
-    ``UPDATE 1`` tag ``parse_rowcount`` reads, the two reconcile probes
-    (the still-held select and the claim-loss refund select) get an empty
-    page, and any OTHER statement raises naming the fragment. The blind
-    modulo-tag the old double answered was a rowcount lie no reader could
-    trust.
+    FAIL CLOSED (the house rule): the tick's own statement shapes are the
+    named answers - the two renewal UPDATEs (workers liveness, reservation
+    leases) get the honest ``UPDATE 1`` tag ``parse_rowcount`` reads, the
+    lock-first jobs renewal's ``fetchrow`` answers its facts row, the two
+    reconcile probes (the still-held select and the claim-loss refund select)
+    get an empty page, and any OTHER statement raises naming the fragment.
+    The blind modulo-tag the old double answered was a rowcount lie no reader
+    could trust.
     """
 
     def __init__(self) -> None:
         self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
+        #: The lock-first renewal's ``fetchrow`` calls (its facts row).
+        self.fetchrow_calls: list[tuple[str, tuple[object, ...]]] = []
+        #: EVERY statement this conn was handed, in order (execute + fetchrow).
+        self.statement_calls: list[tuple[str, tuple[object, ...]]] = []
         self.closed = False
         self.terminated = False
 
     async def execute(self, sql: str, *args: object) -> str:
         self.execute_calls.append((sql, args))
+        self.statement_calls.append((sql, args))
         normalized = " ".join(sql.split()).upper()
         named = (
             normalized.startswith("UPDATE")
@@ -60,6 +65,24 @@ class FakeConn:
         raise AssertionError(
             f"FakeConn: no named answer for statement {sql!r} (args {args!r}) - "
             "the fail-closed rule forbids a "
+            "silent default: name the statement shape or fix the wiring"
+        )
+
+    async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+        """The jobs-lock renewal's own facts row (the lock-first winner set)."""
+        self.fetchrow_calls.append((sql, args))
+        self.statement_calls.append((sql, args))
+        normalized = " ".join(sql.split()).upper()
+        if (
+            normalized.startswith("WITH DUE AS")
+            and ".JOBS" in normalized
+            and "UPDATE" in normalized
+            and "SKIP LOCKED" in normalized
+        ):
+            return {"renewed_count": 1, "skipped_count": 0, "skipped_min_remaining_s": None}
+        raise AssertionError(
+            f"FakeConn: no named answer for statement {sql!r} (args {args!r}) - "
+            "the fail-closed rule (tests/test_suite_hygiene.py) forbids a "
             "silent default: name the statement shape or fix the wiring"
         )
 
@@ -141,6 +164,19 @@ class FakePool:
         if self._conn is None:
             return []
         return self._conn.execute_calls
+
+    @property
+    def fetchrow_calls(self) -> list[tuple[str, tuple[object, ...]]]:
+        if self._conn is None:
+            return []
+        return self._conn.fetchrow_calls
+
+    @property
+    def statement_calls(self) -> list[tuple[str, tuple[object, ...]]]:
+        """Every statement the one conn was handed, in order."""
+        if self._conn is None:
+            return []
+        return self._conn.statement_calls
 
 
 class _RecordingController:
@@ -392,7 +428,7 @@ async def test_tick_advances_liveness_and_lock_extends() -> None:
     deps, _shutdown = await _run_tick(pool=pool, is_leader=True)
 
     assert deps.heartbeat_failures == 0
-    calls = pool.execute_calls
+    calls = pool.statement_calls
     assert len(calls) >= 3
     assert "workers" in calls[0][0]
     assert "jobs" in calls[1][0]
@@ -1212,7 +1248,7 @@ async def test_cancel_controller_not_called_when_none() -> None:
     await _patch_tick_duration(lambda v: None)
     pool = FakePool()
     await _run_tick(pool=pool, cancel_controller=None)
-    assert len(pool.execute_calls) == 3
+    assert len(pool.statement_calls) == 3
 
 
 # ── cancel_controller raising rolls back and increments counter ───
@@ -1758,10 +1794,16 @@ async def test_isolate_self_sweep1_row_state_identical(
             )
             # Third argument is the sweep's batch cap (LIMIT $3), added when
             # the sweep was bounded; the fourth is the reclaim delay's
-            # effective-cap ceiling ($4, max_retry_backoff in seconds). The
-            # production defaults are used so this direct-SQL drive mirrors
-            # what the sweep loop executes.
-            from taskq.constants import DEFAULT_EVENT_WRITER_BATCH_SIZE, DEFAULT_MAX_RETRY_BACKOFF
+            # effective-cap ceiling ($4, max_retry_backoff in seconds); the
+            # fifth is the claim lease a caller-held page is granted instead
+            # of being re-pended ($5, ``claim_lease``). The production
+            # defaults are used so this direct-SQL drive mirrors what the
+            # sweep loop executes.
+            from taskq.constants import (
+                DEFAULT_CLAIM_LEASE,
+                DEFAULT_EVENT_WRITER_BATCH_SIZE,
+                DEFAULT_MAX_RETRY_BACKOFF,
+            )
 
             await conn.execute(
                 _SWEEP_1_SQL.format(schema=schema),
@@ -1769,6 +1811,7 @@ async def test_isolate_self_sweep1_row_state_identical(
                 timedelta(seconds=30),
                 DEFAULT_EVENT_WRITER_BATCH_SIZE,
                 DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
+                DEFAULT_CLAIM_LEASE.total_seconds(),
             )
 
             columns = "status, locked_by_worker, lock_expires_at, scheduled_at, finished_at"
@@ -2289,7 +2332,7 @@ async def test_heartbeat_loop_binds_the_renewal_threshold() -> None:
     await _patch_tick_duration(lambda v: None)
     pool = FakePool()
     deps, _shutdown = await _run_tick(pool=pool)
-    jobs_calls = [(sql, args) for sql, args in pool.execute_calls if "lock_expires_at" in sql]
+    jobs_calls = [(sql, args) for sql, args in pool.fetchrow_calls if "lock_expires_at" in sql]
     assert jobs_calls, "the tick must issue the jobs-lock renewal"
     sql, args = jobs_calls[0]
     assert "lock_expires_at <= statement_timestamp() + $4::interval" in sql
@@ -2318,9 +2361,17 @@ class _SlowConn(FakeConn):
         self._per_statement = per_statement
         self._fail_on = fail_on
 
+    async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+        self.statement_calls.append((sql, args))
+        self.fetchrow_calls.append((sql, args))
+        if self._fail_on is not None and len(self.statement_calls) == self._fail_on:
+            raise asyncpg.PostgresSyntaxError("boom")
+        await asyncio.sleep(self._per_statement)
+        return {"renewed_count": 1, "skipped_count": 0, "skipped_min_remaining_s": None}
+
     async def execute(self, sql: str, *args: object) -> str:
-        self.execute_calls.append((sql, args))
-        if self._fail_on is not None and len(self.execute_calls) == self._fail_on:
+        self.statement_calls.append((sql, args))
+        if self._fail_on is not None and len(self.statement_calls) == self._fail_on:
             raise asyncpg.PostgresSyntaxError("boom")
         await asyncio.sleep(self._per_statement)
         return f"UPDATE {len(sql) % 10}"
@@ -2419,8 +2470,8 @@ async def test_the_tick_command_budget_cuts_a_brownout_tick() -> None:
     # The budget cut the tick inside its second statement (the first
     # took 0.8x the budget; the second was cut 0.2x in): the third -
     # and the still-held probe and hook after it - never started.
-    assert len(conn.execute_calls) == 2, (
-        f"the tick issued {len(conn.execute_calls)} statements - the "
+    assert len(conn.statement_calls) == 2, (
+        f"the tick issued {len(conn.statement_calls)} statements - the "
         "budget must cut the sequence before it outlives one command "
         "timeout"
     )
@@ -2460,7 +2511,7 @@ async def test_an_ordinary_statement_failure_rolls_back_within_the_budget() -> N
     # reasoning).
     assert deps.heartbeat_failures == 1
     assert not conn.closed, "an ordinary failure must roll back and pool the conn"
-    assert len(conn.execute_calls) == 2
+    assert len(conn.statement_calls) == 2
 
 
 async def test_post_tx_is_deferred_when_the_budget_is_exhausted() -> None:
@@ -2657,6 +2708,7 @@ class _TickConn(FakeConn):
             # Recorded before the raise, so the failing beat's own issue is
             # still legible to the test.
             self.execute_calls.append((sql, args))
+            self.statement_calls.append((sql, args))
             raise asyncpg.PostgresConnectionError("connection lost mid-beat")
         return await super().execute(sql, *args)
 
@@ -2688,7 +2740,7 @@ class _TickPool:
 
     @property
     def tick_statements(self) -> list[list[str]]:
-        return [[sql for sql, _args in conn.execute_calls] for conn in self.conns]
+        return [[sql for sql, _args in conn.statement_calls] for conn in self.conns]
 
     @property
     def tick_probes(self) -> list[list[str]]:

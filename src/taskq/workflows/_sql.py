@@ -57,6 +57,7 @@ from taskq.workflows._sql_finalize import (
     EMIT_ADMISSION_LOCK_SQL,
     EMIT_BACKPRESSURE_WAKE_SQL,
     EMIT_CHILDREN_SQL,
+    EMIT_CURSOR_CALLER_TX_SQL,
     EMIT_CURSOR_SQL,
     EMIT_EDGES_SQL,
     EMIT_ROOT_LOCK_SQL,
@@ -248,6 +249,9 @@ class WorkflowSql:
     emit_children: str
     emit_edges: str
     emit_cursor: str
+    #: The caller-owned transaction's checkpoint: the same fence with the
+    #: claim lease re-stamped (see :data:`_sql_finalize.EMIT_CURSOR_CALLER_TX_SQL`).
+    emit_cursor_caller_tx: str
     emit_admission_lock: str
     emit_root_lock: str
     emit_root_locks: str
@@ -429,6 +433,7 @@ class WorkflowSql:
             emit_children=render(EMIT_CHILDREN_SQL),
             emit_edges=render(EMIT_EDGES_SQL),
             emit_cursor=render(EMIT_CURSOR_SQL),
+            emit_cursor_caller_tx=render(EMIT_CURSOR_CALLER_TX_SQL),
             emit_admission_lock=render(EMIT_ADMISSION_LOCK_SQL),
             emit_root_lock=render(EMIT_ROOT_LOCK_SQL),
             emit_root_locks=render(EMIT_ROOT_LOCKS_SQL),

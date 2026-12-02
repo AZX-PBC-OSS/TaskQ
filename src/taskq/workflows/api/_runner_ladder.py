@@ -124,6 +124,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         ClaimEpochMissingError,
         DuplicateSubstepError,
         EmitOutsideChainSourceError,
+        EmitTransactionError,
         RunReservationAncestorConflictError,
         SkippedFanOutSourceError,
         VanishedNodeError,
@@ -156,6 +157,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         VanishedNodeError,
         DuplicateSubstepError,
         EmitOutsideChainSourceError,
+        EmitTransactionError,
         SkippedFanOutSourceError,
         WorkflowResultDetailUnavailableError,
         RunReservationAncestorConflictError,  # the spawn's structural self-deadlock: no re-run gives the child a disjoint bucket.

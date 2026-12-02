@@ -102,6 +102,7 @@ from taskq.connections import (
 )
 from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
+    DEFAULT_CLAIM_LEASE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     DEFAULT_MAX_RETRY_BACKOFF,
@@ -460,6 +461,13 @@ class _ClientSettings:
     # clamp's $N. The default mirrors WorkerSettings' (24 h), so a
     # client-built backend behaves exactly as an unconfigured worker would.
     max_retry_backoff: timedelta = DEFAULT_MAX_RETRY_BACKOFF
+    # The fleet's claim lease, declared on BackendSettings: a client-built
+    # backend that runs the reclaim sweep grants a caller-held page this
+    # lease instead of re-pending it. It stays at the WorkerSettings default
+    # here rather than carrying a loaded value: the knob lives on
+    # WorkerSettings, and the reclaim sweep is leader-only (a client never
+    # runs it), so the client-side base settings object has nothing to carry.
+    lock_lease: float = DEFAULT_CLAIM_LEASE.total_seconds()
     # Whether the operator declared the client's DSN to route through a
     # transaction-mode pooler. Carried from the loaded TaskQSettings so the
     # capability probe (open() and every rotation's re-probe) asks the

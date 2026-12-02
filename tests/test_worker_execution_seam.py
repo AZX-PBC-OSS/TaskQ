@@ -2478,6 +2478,7 @@ async def test_the_flow_door_hands_the_seam_the_worker_pool_and_its_render_flag(
     async def _door(**kwargs: Any) -> seam.FlowExecution:
         handed["pool"] = kwargs["pool"]
         handed["prefer_sql"] = kwargs["prefer_sql"]
+        handed["lock_lease"] = kwargs["lock_lease"]
         return seam.FlowExecution(
             outcome="succeeded", step_key="solo", workflow_name="w", flow_id=flow_id
         )
@@ -2507,6 +2508,8 @@ async def test_the_flow_door_hands_the_seam_the_worker_pool_and_its_render_flag(
             default_start_to_close=None,
             dispatcher_command_timeout=5.0,
             pg_is_pooled=pooled,
+            # The flow door threads the worker's claim lease into the runner.
+            lock_lease=60.0,
         ),
         producer_stop_event=asyncio.Event(),
         shutdown_phase=ShutdownPhase.NONE,
@@ -2525,6 +2528,7 @@ async def test_the_flow_door_hands_the_seam_the_worker_pool_and_its_render_flag(
         "the door handed the execution seam a pool other than the worker pool"
     )
     assert handed["prefer_sql"] is expected_prefer_sql, handed
+    assert handed["lock_lease"] == timedelta(seconds=60), handed
 
 
 # ── the starvation face: more concurrent steps than dispatcher connections ──

@@ -475,9 +475,9 @@ INSERT INTO {schema}.jobs
      required_worker_schema)
 SELECT page.*, source.required_worker_schema
 FROM unnest(
-    $1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::smallint[],
+    $1::uuid[], $2::text[], $3::text[], $4::text[]::jsonb[], $5::smallint[],
     $6::text[], $7::uuid[], $8::bigint[], $9::text[], $10::text[],
-    $11::jsonb[], $12::text[], $13::text[], $14::text[],
+    $11::text[]::jsonb[], $12::text[], $13::text[], $14::text[],
     $15::smallint[], $16::interval[], $17::double precision[],
     $18::double precision[], $19::text[], $20::double precision[]
 ) AS page(
@@ -496,6 +496,15 @@ SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[])
 """
 
 
+# The two JSONB payload binds are TEXT-FIRST (``$4::text[]::jsonb[]``,
+# ``$11::text[]::jsonb[]``, and ``$2::text::jsonb`` in the cursor
+# statements below) so a caller-owned connection whose pool registered
+# ``set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads)`` — or
+# none at all — encodes the same bytes: the parameters ride as text and
+# PostgreSQL parses them into jsonb. Bound as ``jsonb[]`` instead, a
+# caller's encoder re-serialises the already-serialised document and the
+# row stores a jsonb STRING where the payload object belongs.
+
 # the cursor checkpoint — the fence carrier. A zombie source (its claim
 # superseded by the reclaim + re-claim) updates NOTHING → the emit
 # refuses (EmitFencedError) → the children above roll back with the tx.
@@ -512,7 +521,50 @@ SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[])
 # root-missing vocabulary.
 EMIT_CURSOR_SQL = """\
 UPDATE {schema}.jobs
-SET metadata = (metadata - 'wf_emit_reservation') || $2::jsonb
+SET metadata = (metadata - 'wf_emit_reservation') || $2::text::jsonb
+WHERE id = $1
+  AND status = 'running'
+  AND locked_by_worker = $3
+  AND attempt = $4
+  AND claim_epoch = $5
+  AND cancel_phase = 0
+  AND NOT metadata ? 'cancel_phase'
+  AND NOT EXISTS (
+      SELECT 1 FROM {schema}.jobs AS root
+      WHERE root.id = ({schema}.jobs.metadata->>'flow_id')::uuid
+        AND root.status IN ('succeeded','failed','cancelled','crashed','abandoned')
+  )
+RETURNING id
+"""
+
+#: The same checkpoint for a CALLER-OWNED transaction (``conn=``). Two
+#: differences, both from one fact: this row write is a WRITE LOCK held until
+#: the caller commits, so the holder's heartbeat cannot renew this row while
+#: the transaction is open (its renewal is ``SKIP LOCKED``, which is exactly
+#: how a caller hold must not stall or isolate it).
+#:
+#: 1. The lease is re-stamped here (the caller's real claim lease, ``$6``,
+#:    never a default), so a page written by a caller that has already sat on
+#:    the row for most of a lease still commits with a live one.
+#: 2. The row is MARKED (``wf_caller_emit_hold``). That stamp is frozen at the
+#:    emit instant: nothing inside the caller's transaction can move it to the
+#:    commit instant, and no commit-time hook is available that the caller
+#:    cannot force (a DEFERRABLE INITIALLY DEFERRED trigger fires early on
+#:    ``SET CONSTRAINTS ALL IMMEDIATE``). So a caller that keeps working past
+#:    the lease and then commits leaves a durable page beside a lapsed lease.
+#:    The mark says so to the one owner that can act on it: the reclaim sweep,
+#:    which grants the row one ordinary lease instead of re-pending it (see
+#:    ``_SWEEP_1_BODY``'s ``held_page`` CTE). The mark rides this statement, so
+#:    it commits and rolls back with the page: a refused page, a rollback and a
+#:    killed backend all leave no mark behind.
+#: The checkpoint's function calls are ``pg_catalog``-qualified for the same
+#: caller-controlled ``search_path`` immunity as the preflight and admission lock.
+EMIT_CURSOR_CALLER_TX_SQL = """\
+UPDATE {schema}.jobs
+SET metadata = (metadata - 'wf_emit_reservation') || $2::text::jsonb
+                   || pg_catalog.jsonb_build_object('wf_caller_emit_hold', true),
+    last_heartbeat_at = pg_catalog.clock_timestamp(),
+    lock_expires_at = pg_catalog.clock_timestamp() + $6::interval
 WHERE id = $1
   AND status = 'running'
   AND locked_by_worker = $3
@@ -800,8 +852,12 @@ WF_NOT_DRAINING_FENCE_SQL = (
     "       (SELECT coalesce(array_agg(id), '{}'::uuid[]) FROM fenced) AS fenced_ids\n"
 )
 
+#: The flow admission arbitration lock. Both functions are ``pg_catalog``
+#: qualified: a caller-owned connection may run under a ``search_path`` whose
+#: earlier schema shadows ``hashtext`` or ``pg_advisory_xact_lock``, and a
+#: shadowed hash would serialise a different key (or none at all) mid-page.
 EMIT_ADMISSION_LOCK_SQL = """\
-SELECT pg_advisory_xact_lock(hashtext($1::text))
+SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1::text))
 """
 
 #: Canonical live root lock: every drain chunk locks the run's live root row

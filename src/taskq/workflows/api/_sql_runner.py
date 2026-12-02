@@ -177,6 +177,14 @@ RETURNING attempt, claim_epoch
 """.replace("__WF_ROOT_FENCE__", _CLAIM_ROOT_FENCE)
 )
 
+#: The runner's configured-claim form. Keep the two-parameter template above
+#: for its direct-SQL compatibility callers; an explicit runner lease binds
+#: the same interval the caller-owned cursor checkpoint later re-stamps.
+NODE_CLAIM_WITH_LEASE_SQL_TEMPLATE = NODE_CLAIM_SQL_TEMPLATE.replace(
+    "lock_expires_at = now() + interval '90 seconds'",
+    "lock_expires_at = now() + $3::interval",
+)
+
 # The ordinary re-pend statement lives with its claim/ledger transaction
 # in ``api._attempt``; no weaker claimant-only statement remains here.
 

@@ -74,6 +74,10 @@ class _FakeTickConn:
         self.execute_calls.append((sql, args))
         return "UPDATE 1"
 
+    async def fetchrow(self, _sql: str, *_args: object) -> dict[str, object]:
+        """The lock-first jobs renewal's facts row (one row renewed, none skipped)."""
+        return {"renewed_count": 1, "skipped_count": 0, "skipped_min_remaining_s": None}
+
     async def fetch(self, _sql: str, *_args: object) -> list[dict[str, object]]:
         return []
 

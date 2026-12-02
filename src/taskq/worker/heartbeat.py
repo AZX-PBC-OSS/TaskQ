@@ -69,6 +69,7 @@ from taskq.obs import (
     get_logger,
     get_meter,
     record_heartbeat_miss,
+    record_lease_renewal_skipped,
     record_lock_expires_in_seconds,
     update_heartbeat_consecutive_failures,
 )
@@ -453,6 +454,61 @@ _loop_idle_fraction = _meter.create_histogram(
 )
 
 
+def _observe_skipped_renewals(
+    worker_id: UUID,
+    *,
+    skipped: int,
+    soonest_remaining_s: object,
+    next_beat_gap_s: float,
+) -> None:
+    """Report the due leases this beat's lock-first renewal stepped over.
+
+    The renewal takes ``FOR NO KEY UPDATE ... SKIP LOCKED``, so a row another
+    transaction holds is skipped instead of waited for (the waiting shape
+    stalled the whole beat into self-isolation). The skip is counted, and it
+    WARNS when the skipped row's remaining lease is under the worst gap to the
+    next beat (``interval + heartbeat_command_timeout``): that lease lapses
+    before any beat can renew it, so the reclaim sweep will hand back a job
+    this worker still holds. A skipped row with a comfortable lease — another
+    writer's short statement, a reclaim mid-flight — is counted without a
+    warning.
+
+    ``skipped_min_remaining_s`` is the statement's server-side measurement (a
+    lease-less row reads as already lapsed): the reclaim's own clock, never a
+    client timestamp.
+    """
+    at_risk = False
+    remaining_s: float | None = None
+    if skipped:
+        if soonest_remaining_s is not None:
+            remaining_s = float(cast("float", soonest_remaining_s))
+            at_risk = remaining_s <= next_beat_gap_s
+        record_lease_renewal_skipped(skipped, at_risk=at_risk)
+        if at_risk:
+            logger.warning(
+                "heartbeat-lease-renewal-skipped",
+                kind="state_change",
+                worker_id=str(worker_id),
+                skipped=skipped,
+                skipped_min_remaining_s=round(remaining_s, 3) if remaining_s is not None else None,
+                next_beat_gap_s=round(next_beat_gap_s, 3),
+                detail=(
+                    "a due job-lock lease could not be renewed this beat (the "
+                    "row is held by another transaction) and it expires before "
+                    "the next beat; the reclaim sweep may hand the job back"
+                ),
+            )
+        else:
+            logger.debug(
+                "heartbeat-lease-renewal-skipped-benign",
+                worker_id=str(worker_id),
+                skipped=skipped,
+                skipped_min_remaining_s=(
+                    round(remaining_s, 3) if remaining_s is not None else None
+                ),
+            )
+
+
 async def _failed_tick_ledger(
     deps: WorkerDeps,
     worker_id: UUID,
@@ -554,6 +610,12 @@ async def heartbeat_loop(
         deps.settings.max_heartbeat_failures,
         deps.settings.heartbeat_command_timeout,
     )
+    # The worst gap between this beat's renewal and the next one (the lease
+    # model's own ``worst_beat_gap`` term, see _lease_renewal_threshold): a
+    # renewal the winner set had to SKIP leaves a row whose lease may lapse
+    # before the next beat can renew it, and that is the shape the alarm in
+    # _observe_skipped_renewals names.
+    renewal_at_risk_gap_s = interval + tick_command_budget
     (
         update_worker_liveness_sql,
         update_jobs_lock_sql,
@@ -743,7 +805,7 @@ async def heartbeat_loop(
                             renewal_at = time.monotonic()
                             # The two statement results the post-commit block
                             # reads, empty when this tick skipped the job DML.
-                            jobs_tag: str | None = None
+                            jobs_renewed = 0
                             lost_rows: list[asyncpg.Record] = []
                             job_dml_swept_at: float | None = None
                             if run_job_dml:
@@ -752,14 +814,29 @@ async def heartbeat_loop(
                                 # with no lease stamp, and rows at/under the
                                 # threshold renew; fresh leases are left alone so a
                                 # healthy beat stops paying a non-hot update per
-                                # running row per tick. parse_rowcount on the tag
-                                # now counts rows renewed this tick, not rows held.
-                                jobs_tag = await conn.execute(
+                                # running row per tick. The statement's facts are
+                                # its returned row: rows renewed this tick (not
+                                # rows held) and the due rows the lock-first
+                                # winner set had to step over.
+                                renewal = await conn.fetchrow(
                                     update_jobs_lock_sql,
                                     worker_id,
                                     lock_lease,
                                     disowned,
                                     renewal_threshold,
+                                )
+                                if (
+                                    renewal is None
+                                ):  # pragma: no cover - the statement always returns one row
+                                    raise RuntimeError(
+                                        "the jobs-lock renewal returned no facts row"
+                                    )
+                                jobs_renewed = int(renewal["renewed_count"])
+                                _observe_skipped_renewals(
+                                    worker_id,
+                                    skipped=int(renewal["skipped_count"]),
+                                    soonest_remaining_s=renewal["skipped_min_remaining_s"],
+                                    next_beat_gap_s=renewal_at_risk_gap_s,
                                 )
                                 await conn.execute(
                                     update_reservation_leases_sql,
@@ -1026,7 +1103,7 @@ async def heartbeat_loop(
                 "heartbeat-tick-success",
                 worker_id=str(worker_id),
                 tick_duration_ms=int(tick_duration_s * 1000),
-                jobs_extended=parse_rowcount(jobs_tag) if jobs_tag is not None else 0,
+                jobs_extended=jobs_renewed,
                 job_dml_skipped=not run_job_dml,
                 is_leader=deps.is_leader.is_set(),
             )

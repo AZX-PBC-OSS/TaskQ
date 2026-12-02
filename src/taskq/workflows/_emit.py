@@ -72,9 +72,11 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from urllib.parse import parse_qs, unquote, urlparse
 from uuid import UUID
 
 import structlog
@@ -96,6 +98,8 @@ from taskq.workflows._types import (
 )
 
 if TYPE_CHECKING:
+    from datetime import timedelta
+
     import asyncpg
 
     from taskq.backend._protocol import ConnLike
@@ -296,9 +300,11 @@ class MapIndexExhaustedError(RuntimeError):
     a high candidate checks the actual schema once). Bool, float and string
     are refused without coercion: coercing one would format a different
     idempotency key or reach the SQL codec mid-transaction. the BATCH
-    SEMANTICS: a poison record kills ITSELF loudly, never ITS MATES — the
-    emit emits the VALID page-mates first (their tx commits; the valid work
-    survives), then raises THIS naming the offending identity. An all-poison
+    SEMANTICS on a TaskQ-owned transaction: a poison record kills ITSELF
+    loudly, never ITS MATES — the emit emits the VALID page-mates first
+    (their tx commits; the valid work survives), then raises THIS naming the
+    offending identity. A caller-owned page (``conn=``) is instead refused
+    WHOLE before any write, because the caller owns the commit. An all-poison
     page writes nothing. The deterministic route terminalizes the source with
     the bound on the record."""
 
@@ -658,11 +664,208 @@ class _AdmissionLostError(Exception):
     """The locked recheck lost capacity; roll back before typed parking."""
 
 
+#: The caller-owned transaction's single-round-trip preflight: the facts that
+#: decide whether this connection can carry the emit's checkpoint. Every one
+#: is server state, so one statement answers all three — and every call is
+#: ``pg_catalog``-qualified, the same shadowing guard the canonical lock and
+#: caller-owned checkpoint carry: these three answers ARE the refusal decision,
+#: so a caller-controlled ``search_path`` must not be able to substitute them.
+CALLER_TRANSACTION_PREFLIGHT_SQL: Final[str] = """\
+SELECT pg_catalog.current_setting('transaction_isolation') AS isolation,
+       pg_catalog.current_setting('transaction_read_only') AS read_only,
+       pg_catalog.current_database() AS database
+"""
+
+#: The pool's connect kwargs may name the database explicitly; asyncpg accepts
+#: no other spelling (`dbname` is not a keyword it reads).
+_POOL_DATABASE_KEYS: Final[tuple[str, ...]] = ("database",)
+
+
+def _refuse_caller_transaction(message: str) -> Exception:
+    """The caller-owner door's one refusal (imported here: the module's own
+    ``api`` import law keeps the runner's error home off this module's import
+    graph)."""
+    from taskq.workflows.api._runner_errors import EmitTransactionError
+
+    return EmitTransactionError(message)
+
+
+def _pool_database(pool: asyncpg.Pool) -> str | None:
+    """The database *pool* dials, read from its constructor state.
+
+    asyncpg exposes no public read-back of a pool's connect target, so this
+    reads the same stores the pool itself dials from: an explicit
+    ``database=`` keyword, the DSN's path, or its ``dbname``/``database``
+    query parameter. ``None`` means the pool's constructor state names no
+    database (for example, libpq environment configuration), which carries no
+    name this door can verify — a caller-owned emit then fails closed rather
+    than writing a page into a connection it cannot identify.
+    """
+    raw_kwargs: object = getattr(pool, "_connect_kwargs", None)  # pyright: ignore[reportPrivateUsage]  # Why: asyncpg has no public accessor for the resolved connect target; the pool's constructor state is the only read-back.
+    if isinstance(raw_kwargs, Mapping):
+        kwargs = cast("Mapping[str, object]", raw_kwargs)
+        for key in _POOL_DATABASE_KEYS:
+            value = kwargs.get(key)
+            if isinstance(value, str) and value:
+                return value
+    raw_args: object = getattr(pool, "_connect_args", ())  # pyright: ignore[reportPrivateUsage]  # Why: same read-back; ``create_pool(dsn)`` stores the DSN as the pool's one positional connect argument.
+    if isinstance(raw_args, tuple) and raw_args:
+        dsn: object = cast("tuple[object, ...]", raw_args)[0]
+        if isinstance(dsn, str):
+            parsed = urlparse(dsn)
+            if parsed.path.startswith("/") and len(parsed.path) > 1:
+                return unquote(parsed.path[1:])
+            query = parse_qs(parsed.query, strict_parsing=True)
+            # asyncpg gives ``dbname`` precedence when both are present.
+            for key in ("dbname", "database"):
+                values = query.get(key)
+                if values and values[-1]:
+                    return values[-1]
+        elif isinstance(dsn, Mapping):
+            value = cast("Mapping[str, object]", dsn).get("database")
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
+async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
+    """Prove *conn* can carry a caller-owned emit checkpoint, or refuse.
+
+    The caller passes its OWN connection so its application writes, the
+    emitted children/edges and the cursor checkpoint commit or roll back as
+    one unit. That is only safe when the connection is one asyncpg connection
+    (a wrapper would need its own SQL dispatch), open, inside a transaction
+    the caller owns (an autocommit connection would commit the page on its
+    own), at ``read committed`` (the capacity and claim fences must re-read
+    the latest committed state on each statement rather than a stale snapshot),
+    writable, and on this workflow's own database (a page written into another database
+    is silent divergence, not an error).
+
+    Order matters twice: the type/state legs are pure client-side checks, and
+    the isolation/read-only/database leg is ONE round trip issued before any
+    lock or write. Every refusal is :class:`EmitTransactionError` —
+    deterministic, never retried, never parked.
+    """
+    import asyncpg
+
+    if not isinstance(conn, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the runtime guard behind the typed door — ``ConnLike`` is the accepted union, and a caller passing a wrapper must be REFUSED here, never trusted to the checker.
+        raise _refuse_caller_transaction(
+            f"conn= accepts an asyncpg connection or pool connection proxy; got "
+            f"{type(conn).__name__}. A wrapper (for example a SQLAlchemy "
+            "AsyncConnection) must be unwrapped first — its .driver_connection / "
+            "run_sync(raw) surface, or the asyncpg connection it was built from. "
+            "Nothing was attempted."
+        )
+    try:
+        closed = conn.is_closed()
+        in_transaction = conn.is_in_transaction()
+    except asyncpg.InterfaceError as exc:
+        # A released PoolConnectionProxy has no connection to interrogate.
+        # This client-side state refusal is deterministic misuse, not a
+        # transport fault from the server-side preflight below.
+        raise _refuse_caller_transaction(
+            "conn= was given a released pool connection proxy; reacquire the "
+            "connection and open a transaction before emitting. Nothing was attempted."
+        ) from exc
+    if closed:
+        raise _refuse_caller_transaction(
+            "conn= was given a closed connection; the emit joins the caller's "
+            "transaction and cannot reopen it. Nothing was attempted."
+        )
+    if not in_transaction:
+        raise _refuse_caller_transaction(
+            "conn= must be inside a transaction the caller owns (async with "
+            "conn.transaction(): ...): the page commits with the caller's own "
+            "work, and an autocommit connection would commit it alone. Nothing "
+            "was attempted."
+        )
+    expected_database = _pool_database(pool)
+    if expected_database is None:
+        raise _refuse_caller_transaction(
+            "this runner's pool does not name its database in asyncpg's "
+            "constructor state, so a caller-owned connection cannot be "
+            "verified against it. Build the pool with an explicit dsn or "
+            "database= to use ctx.emit_batch(conn=...). Nothing "
+            "was attempted."
+        )
+    # No catch: a connection that cannot answer is NOT a misuse refusal. A
+    # transport fault or an already-aborted caller transaction propagates as
+    # itself so the ordinary retry/reclaim machinery owns it — wrapping it here
+    # would dress a recoverable fault as this deterministic, never-retried class.
+    row = await conn.fetchrow(CALLER_TRANSACTION_PREFLIGHT_SQL)
+    if row is None:  # pragma: no cover - the settings statement always returns one row
+        raise _refuse_caller_transaction(
+            "conn= answered no transaction preflight row. Nothing was attempted."
+        )
+    isolation = row["isolation"]
+    read_only = row["read_only"]
+    database = row["database"]
+    if isolation != "read committed":
+        raise _refuse_caller_transaction(
+            f"conn= is in a {isolation} transaction; the emit's capacity and "
+            "claim fences must re-read the latest committed state on each "
+            "statement, so only read committed is supported. Use a read "
+            "committed transaction. Nothing was attempted."
+        )
+    if read_only != "off":
+        raise _refuse_caller_transaction(
+            "conn= is in a read-only transaction; the emit writes the page. Nothing was attempted."
+        )
+    if database != expected_database:
+        raise _refuse_caller_transaction(
+            f"conn= is connected to database {database!r}, but this workflow's "
+            f"pool is {expected_database!r}. The page would diverge from the "
+            "rows it belongs to. Nothing was attempted."
+        )
+
+
 def _metadata_document(raw: object) -> dict[str, object]:
     decoded: object = _json_loads(raw) if isinstance(raw, str) else raw
     if not isinstance(decoded, dict):
         raise ValueError("a live emit-backpressure row must have object metadata")
     return cast("dict[str, object]", decoded)
+
+
+#: The source row's whole metadata document — the reservation stamp and the
+#: cursor checkpoint both live at its top level. ``{schema}`` is the validated
+#: identifier from :class:`WorkflowSql`; the id is bound.
+_EMIT_SOURCE_METADATA_SQL: Final[str] = "SELECT metadata FROM {schema}.jobs WHERE id = $1"
+
+
+async def _read_source_metadata(reader: ConnLike, wsql: WorkflowSql, source_id: JobId) -> object:
+    """The claimed source row's metadata, read wherever the page will write."""
+    return await reader.fetchval(
+        _EMIT_SOURCE_METADATA_SQL.replace("{schema}", wsql.schema), source_id
+    )
+
+
+@asynccontextmanager
+async def _page_reader(pool: asyncpg.Pool, conn: ConnLike | None) -> AsyncGenerator[ConnLike, None]:
+    """The page's read seat BEFORE its writes: a short pool checkout, or the
+    caller's own connection (a caller-owned page performs zero acquisitions)."""
+    if conn is not None:
+        yield conn
+        return
+    async with pool.acquire() as reader:
+        yield reader
+
+
+@asynccontextmanager
+async def _emit_scope(pool: asyncpg.Pool, conn: ConnLike | None) -> AsyncGenerator[ConnLike, None]:
+    """The page's write scope: a pooled connection in its own transaction, or
+    the caller's connection inside a ``SAVEPOINT`` of the caller's transaction.
+
+    The savepoint is what makes a caught emit failure honest under ``conn=``:
+    the caller may catch :class:`EmitFencedError` / :class:`PageDivergedError`
+    and commit its OWN work, and the rolled-back page leaves no child row,
+    edge, or cursor mutation behind.
+    """
+    if conn is not None:
+        async with conn.transaction():
+            yield conn
+        return
+    async with pool.acquire() as pooled, pooled.transaction():
+        yield pooled
 
 
 async def _reserved_width(metadata: object) -> int | None:
@@ -709,10 +912,17 @@ async def _emit_tx(
     retry_kind: str,
     _window_hook: WindowHook | None,
     run_priority: int | None = None,
+    caller_owned: bool = False,
+    claim_lease: timedelta | None = None,
 ) -> None:
     """The emit tx's body (the caller owns the transaction): the children
     INSERT, the edge rows, the cursor checkpoint — the certified fork
     shapes re-bound, chunked parallel arrays, ids minted app-side.
+
+    ``caller_owned`` selects the checkpoint statement: the plain fence when
+    the emit owns its transaction, and the lease-refreshing one when the
+    transaction belongs to the caller (see
+    :data:`taskq.workflows._sql_finalize.EMIT_CURSOR_CALLER_TX_SQL`).
 
     The children INSERT is the page's
     only unique-violation surface (the
@@ -802,14 +1012,30 @@ async def _emit_tx(
     # a top-level concat under one key: the caller's cursor document is never
     # diffed field-by-field, and the row's other metadata (flow_id, the hold
     # stamps) survives.
-    fenced = await conn.fetchval(
-        wsql.emit_cursor,
-        source_id,
-        _jsonb({EMIT_CURSOR_KEY: cursor}),
-        worker_id,
-        attempt,
-        claim_epoch,
-    )
+    if caller_owned:
+        if claim_lease is None:  # pragma: no cover - the door refuses this before any write
+            raise ValueError(
+                "a caller-owned emit needs the claim lease its cursor "
+                "checkpoint re-stamps; it was not wired through the context"
+            )
+        fenced = await conn.fetchval(
+            wsql.emit_cursor_caller_tx,
+            source_id,
+            _jsonb({EMIT_CURSOR_KEY: cursor}),
+            worker_id,
+            attempt,
+            claim_epoch,
+            claim_lease,
+        )
+    else:
+        fenced = await conn.fetchval(
+            wsql.emit_cursor,
+            source_id,
+            _jsonb({EMIT_CURSOR_KEY: cursor}),
+            worker_id,
+            attempt,
+            claim_epoch,
+        )
     if _window_hook is not None:
         await _window_hook("emit:3", conn)
     if fenced is None:
@@ -894,6 +1120,8 @@ async def emit_batch(
     backpressure_timeout_s: float = 30.0,
     _window_hook: WindowHook | None = None,
     run_priority: int | None = None,
+    conn: ConnLike | None = None,
+    claim_lease: timedelta | None = None,
 ) -> tuple[JobId, ...]:
     """Emit one page of chain starts: the children + the edges + the
     cursor checkpoint, one transaction, while the source stays
@@ -945,7 +1173,25 @@ async def emit_batch(
     write on a bounded LOW page — reserved replay or unreserved admission —
     against a missing, mixed or botched carrier shape (a high candidate's
     authoring-door resolve refuses a missing or mixed shape as
-    :class:`MapIndexSchemaError` first)."""
+    :class:`MapIndexSchemaError` first).
+
+    ``conn`` JOINS THE CALLER'S TRANSACTION. When it is given, every
+    statement this page issues runs on *conn* (zero acquisitions from
+    *pool*), inside a ``SAVEPOINT`` of the caller's transaction, so the
+    caller's application writes and this page commit or roll back as one
+    unit — and a page that fails after the caller catches the error leaves
+    no children, edges, or cursor behind when the caller commits anyway.
+    *conn* is preflighted before any lock or write (:func:`verify_caller_transaction`,
+    :class:`EmitTransactionError` on any mismatch), the flow's admission
+    lock is taken before *source_id* is touched (the canonical lock order
+    every emit seat keeps, so multi-page caller transactions cannot
+    deadlock), a page carrying a poison record is refused WHOLE before any
+    write (the caller owns the commit: emitting the valid mates would ship a
+    partial page under a cursor that never covered it), and the cursor
+    checkpoint re-stamps the claim lease *claim_lease* — a caller's
+    transaction can outlive the lease, and committing the page without a
+    fresh lease would let the reclaim sweep steal the source immediately.
+    """
     retry_kind = declared_retry_kind(retry_kind, what="emit retry_kind")
     for child in children:
         if child.map_index is None:  # pyright: ignore[reportUnnecessaryComparison]  # Why: the runtime guard behind the typed door — EmitChild.map_index's int type is the declaration; a hand-built child carrying None must be refused here (the refuted-claim discipline), never trusted to the checker.
@@ -969,13 +1215,29 @@ async def emit_batch(
     # all-bigint activates immediately, with no restart or cached permission.
     # Missing, unknown or mixed carriers refuse the whole batch before writing.
     # The partition compares direct values — never dataclass/payload equality.
+    if conn is not None:
+        # THE CALLER-OWNED DOOR's first leg: prove the connection before it
+        # answers a single statement (the schema probe below included).
+        await verify_caller_transaction(conn, pool)
+        if claim_lease is None:
+            raise _refuse_caller_transaction(
+                "ctx.emit_batch(conn=...) re-stamps the source's claim lease on "
+                "the caller-owned cursor checkpoint, but no claim lease reached "
+                "this context: construct the runner with lock_lease= (the "
+                "worker-hosted door threads its settings value). Nothing was "
+                "attempted."
+            )
+
     needs_schema_probe = any(
         type(c.map_index) is int and c.map_index > MAP_INDEX_CEILING for c in children
     )
     bound = MAP_INDEX_CEILING
     if needs_schema_probe:
-        async with pool.acquire() as probe_conn:
-            bound = await resolve_map_index_domain(probe_conn, wsql.schema)
+        if conn is not None:
+            bound = await resolve_map_index_domain(conn, wsql.schema)
+        else:
+            async with pool.acquire() as probe_conn:
+                bound = await resolve_map_index_domain(probe_conn, wsql.schema)
 
     valid: list[EmitChild] = []
     poison: list[EmitChild] = []
@@ -1000,6 +1262,28 @@ async def emit_batch(
     # source retry deadline. Deliberately no clock/poll loop survives here.
     _ = backpressure_timeout_s
 
+    if conn is not None:
+        # THE CALLER-OWNED DOOR, second leg: the poison page is refused WHOLE
+        # (the caller owns the commit, so there are no "valid mates that
+        # already committed"), and only then is the flow's admission lock
+        # taken, before source_id is touched — the canonical order that keeps
+        # multi-page caller transactions deadlock-free against the drain/park
+        # seats.
+        if poison:
+            raise MapIndexExhaustedError(
+                f"the emit's page carries invalid map_index identity: flow "
+                f"{flow_id}, source {source_id}, the offending records' step keys "
+                f"{sorted({c.step_key for c in poison})}, "
+                f"{_poison_detail(poison, bound)} — the WHOLE page was refused "
+                "before any write (the caller owns the commit: emitting the "
+                "valid page-mates would land a partial page under a cursor "
+                f"checkpoint that never covered it). The page's effective "
+                f"identity upper bound is {bound}"
+            )
+        await conn.execute(wsql.emit_admission_lock, str(flow_id))
+
+    caller_owned = conn is not None
+
     if max_in_flight is not None:
         # an admission that can never succeed is refused at the door.
         if len(valid) > max_in_flight:
@@ -1013,11 +1297,8 @@ async def emit_batch(
         # Reserved replay: the source was promoted with a page-width
         # reservation. A smaller or equal page is charge-neutral or freeing
         # and commits without a new fit test; a wider page was never granted.
-        async with pool.acquire() as conn:
-            source_metadata = await conn.fetchval(
-                "SELECT metadata FROM {schema}.jobs WHERE id = $1".replace("{schema}", wsql.schema),
-                source_id,
-            )
+        async with _page_reader(pool, conn) as reader:
+            source_metadata = await _read_source_metadata(reader, wsql, source_id)
         granted = await _reserved_width(source_metadata)
         if granted is not None:
             if len(valid) > granted:
@@ -1027,12 +1308,12 @@ async def emit_batch(
                     granted=granted,
                     presented=len(valid),
                 )
-            async with pool.acquire() as conn, conn.transaction():
+            async with _emit_scope(pool, conn) as page_conn:
                 from taskq.workflows._capability import verify_emit_capacity_objects
 
-                await verify_emit_capacity_objects(conn, wsql.schema)
+                await verify_emit_capacity_objects(page_conn, wsql.schema)
                 await _emit_tx(
-                    conn,
+                    page_conn,
                     wsql,
                     flow_id=flow_id,
                     source_id=source_id,
@@ -1046,6 +1327,8 @@ async def emit_batch(
                     retry_kind=retry_kind,
                     _window_hook=_window_hook,
                     run_priority=run_priority,
+                    caller_owned=caller_owned,
+                    claim_lease=claim_lease,
                 )
             bump_emit_census("admission_decisions")
             if poison:
@@ -1055,17 +1338,18 @@ async def emit_batch(
         # The single authoritative unreserved admission: `$2 = source_id` plus
         # `charge + W <= bound` over the shared derived observation. There is
         # no own-row subtraction and no second comparison.
-        async with pool.acquire() as conn:
+        async with _page_reader(pool, conn) as reader:
             observation = await observe_emit_capacity(
-                conn, wsql, flow_id=flow_id, source_id=source_id
+                reader, wsql, flow_id=flow_id, source_id=source_id
             )
         charge = observation.charge
         if charge + len(valid) > max_in_flight:
             raise EmitBackpressure(page_width=len(valid), bound=max_in_flight, outstanding=charge)
         inside_charge = charge
         try:
-            async with pool.acquire() as conn, conn.transaction():
-                await conn.execute(wsql.emit_admission_lock, str(flow_id))
+            async with _emit_scope(pool, conn) as page_conn:
+                if not caller_owned:
+                    await page_conn.execute(wsql.emit_admission_lock, str(flow_id))
                 # The bounded run's one-time adoption: existing active runs
                 # get their immutable bound record stamped at the first
                 # new-binary bounded claim (a no-op probe once stamped).
@@ -1073,16 +1357,16 @@ async def emit_batch(
                 # reads the stored bound back and fails closed on mismatch with the
                 # compiled declaration so deploy skew never widens a live run's bound.
                 stored_bound = await ensure_emit_capacity(
-                    conn, wsql, flow_id=flow_id, bound=max_in_flight
+                    page_conn, wsql, flow_id=flow_id, bound=max_in_flight
                 )
                 inside = await observe_emit_capacity(
-                    conn, wsql, flow_id=flow_id, source_id=source_id
+                    page_conn, wsql, flow_id=flow_id, source_id=source_id
                 )
                 inside_charge = inside.charge
                 if inside_charge + len(valid) > stored_bound:
                     raise _AdmissionLostError
                 await _emit_tx(
-                    conn,
+                    page_conn,
                     wsql,
                     flow_id=flow_id,
                     source_id=source_id,
@@ -1096,6 +1380,8 @@ async def emit_batch(
                     retry_kind=retry_kind,
                     _window_hook=_window_hook,
                     run_priority=run_priority,
+                    caller_owned=caller_owned,
+                    claim_lease=claim_lease,
                 )
             bump_emit_census("admission_decisions")
             if poison:
@@ -1106,9 +1392,9 @@ async def emit_batch(
                 page_width=len(valid), bound=max_in_flight, outstanding=inside_charge
             ) from None
 
-    async with pool.acquire() as conn, conn.transaction():
+    async with _emit_scope(pool, conn) as page_conn:
         await _emit_tx(
-            conn,
+            page_conn,
             wsql,
             flow_id=flow_id,
             source_id=source_id,
@@ -1122,6 +1408,8 @@ async def emit_batch(
             retry_kind=retry_kind,
             _window_hook=_window_hook,
             run_priority=run_priority,
+            caller_owned=caller_owned,
+            claim_lease=claim_lease,
         )
     # the poison's loud death is outside the tx (the valid work committed).
     if poison:

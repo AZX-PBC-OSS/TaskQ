@@ -19,13 +19,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 import asyncpg
 
 from taskq._json import loads as _json_loads
-from taskq.backend._protocol import JobId
+from taskq.backend._protocol import ConnLike, JobId
 from taskq.workflows._childflow import CtxSpawnOps
 from taskq.workflows._progress import ProgressEmitter, validate_emission
 from taskq.workflows._sql import WorkflowSql
@@ -76,6 +76,7 @@ def build_step_context(
     run_priority: int | None = None,
     loop_iteration: int | None = None,
     cancel_state: CancelCarrier | None = None,
+    lock_lease: timedelta | None = None,
 ) -> StepContext:
     """The one context construction (the claim seam's factory). Both the
     runner's step path and the loop driver's iteration path build through
@@ -133,6 +134,7 @@ def build_step_context(
         budget_remaining_ms=budget_remaining_ms,
         _claim_attempt=attempt if physical_attempt is None else physical_attempt,
         _run_priority=run_priority,
+        _claim_lease=lock_lease,
         _cancel=cancel_state if cancel_state is not None else CancelState(),
     )
 
@@ -219,6 +221,13 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
     _claim_attempt: int = 0
     #: Durable run-priority override for chain starts emitted by this attempt.
     _run_priority: int | None = None
+    #: The claim lease this attempt's row was claimed with (the worker's
+    #: ``lock_lease``), threaded by the runner that claimed it. A caller-owned
+    #: emit re-stamps ``lock_expires_at`` with it when the caller's own
+    #: transaction commits a page, so the source survives its lease lapsing
+    #: while the caller's transaction was open. ``None`` = no lease was wired,
+    #: and a ``conn=`` emit then refuses loudly rather than guessing one.
+    _claim_lease: timedelta | None = None
     # ── the runtime info (the context contract — the observability
     # primitive for body authors) ────────────────────────────────────
     flow_name: str | None = None
@@ -329,20 +338,29 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         ledger does)."""
         return self._runtime.get("hold_epoch")
 
-    async def cursor(self) -> dict[str, object]:
+    async def cursor(self, *, conn: ConnLike | None = None) -> dict[str, object]:
         """Read from
         THIS source row's own metadata — the emit tx's checkpoint, under
         the ``emit_cursor`` key. ``{}`` before the first emit; the
         resume's body re-reads it to continue from the last COMMITTED
-        page (never N-1, never N+1)."""
-        from taskq.workflows._emit import EMIT_CURSOR_KEY
+        page (never N-1, never N+1).
 
-        async with self._pool.acquire() as conn:
-            raw = await conn.fetchval(
-                render_sql(SOURCE_CURSOR_SQL_TEMPLATE, self._wsql.schema),
-                self.job_id,
-                EMIT_CURSOR_KEY,
-            )
+        ``conn`` reads through a connection the CALLER owns (inside its own
+        open transaction), so a paged body resumes from the pages it has
+        already emitted in that transaction rather than from a separate
+        snapshot that cannot see them. The connection is preflighted exactly
+        as ``emit_batch(conn=...)``'s is — the same refusals, the same
+        :class:`EmitTransactionError` — because a wrong-database read would
+        answer ``{}`` ("no page committed") and re-emit page one."""
+        from taskq.workflows._emit import EMIT_CURSOR_KEY, verify_caller_transaction
+
+        statement = render_sql(SOURCE_CURSOR_SQL_TEMPLATE, self._wsql.schema)
+        if conn is not None:
+            await verify_caller_transaction(conn, self._pool)
+            raw = await conn.fetchval(statement, self.job_id, EMIT_CURSOR_KEY)
+        else:
+            async with self._pool.acquire() as pooled:
+                raw = await pooled.fetchval(statement, self.job_id, EMIT_CURSOR_KEY)
         if raw is None:
             return {}
         decoded: Any = _json_loads(raw) if isinstance(raw, str) else raw
@@ -355,13 +373,21 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         *,
         cursor: dict[str, object],
         backpressure_timeout_s: float = 30.0,
+        conn: ConnLike | None = None,
     ) -> tuple[JobId, ...]:
         """This page's chain starts +
         the edges + THIS node's cursor checkpoint, one transaction, while
         the source stays ``running`` (see ``taskq.workflows._emit`` — the
         fork-atomicity law at page granularity; a kill at any statement
         window rolls the whole page back). Each yield of the paged
-        generator body is one ``ctx.emit_batch`` call."""
+        generator body is one ``ctx.emit_batch`` call.
+
+        ``conn`` joins the CALLER's open transaction: the body's own
+        application writes and this page then commit or roll back together
+        (``_emit.emit_batch``'s contract — preflight, savepoint, canonical
+        lock order, whole-page poison refusal). A connection this context
+        cannot verify is refused with :class:`taskq.workflows.EmitTransactionError`.
+        """
         from taskq.workflows._emit import emit_batch as _emit_batch
 
         if self._worker_id is None:
@@ -385,6 +411,8 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
             max_in_flight=self._max_in_flight,
             backpressure_timeout_s=backpressure_timeout_s,
             run_priority=self._run_priority,
+            conn=conn,
+            claim_lease=self._claim_lease,
         )
 
     async def progress(

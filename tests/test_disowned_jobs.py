@@ -292,16 +292,22 @@ async def test_landed_terminal_write_does_not_disown() -> None:
 class _RecordingConn:
     """asyncpg connection stand-in recording every statement with its
     bound parameters; ``fetch`` answers the disowned-prune probe with the
-    ids the test declares still held."""
+    ids the test declares still held, and ``fetchrow`` answers the lock-first
+    jobs renewal's facts row."""
 
     def __init__(self, *, still_held: list[UUID]) -> None:
         self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
         self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.fetchrow_calls: list[tuple[str, tuple[object, ...]]] = []
         self._still_held = still_held
 
     async def execute(self, sql: str, *args: object) -> str:
         self.execute_calls.append((sql, args))
         return "UPDATE 1"
+
+    async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+        self.fetchrow_calls.append((sql, args))
+        return {"renewed_count": 1, "skipped_count": 0, "skipped_min_remaining_s": None}
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         self.fetch_calls.append((sql, args))
@@ -399,7 +405,7 @@ async def _one_tick(deps: WorkerDeps, worker_id: UUID) -> None:
 
 
 def _lease_renewals(conn: _RecordingConn) -> list[tuple[str, tuple[object, ...]]]:
-    return [(sql, args) for sql, args in conn.execute_calls if "lock_expires_at" in sql]
+    return [(sql, args) for sql, args in conn.fetchrow_calls if "lock_expires_at" in sql]
 
 
 async def test_heartbeat_excludes_disowned_jobs_from_lease_renewal() -> None:

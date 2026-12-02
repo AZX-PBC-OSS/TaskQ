@@ -533,6 +533,10 @@ class _FailOnNthLivenessConn:
                 raise asyncpg.QueryCanceledError("budget")
         return await self._inner.execute(sql, *args)
 
+    async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+        # The lock-first jobs renewal's facts row.
+        return {"renewed_count": 1, "skipped_count": 0, "skipped_min_remaining_s": None}
+
     async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         return []
 

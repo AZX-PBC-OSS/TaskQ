@@ -119,6 +119,7 @@ from taskq.backend._sql import (
     strip_sql_comments,
 )
 from taskq.backend._sql_fragments import (
+    CALLER_EMIT_HOLD_ROW_SQL,
     DEADLINE_EXCEEDED_MESSAGE,
     RECLAIM_CANCEL_LADDER_SQL,
     WORKFLOW_NODE_ROW_SQL,
@@ -127,6 +128,7 @@ from taskq.backend._sql_fragments import (
 )
 from taskq.backend._txn_gucs import bounded_batch_gucs, is_transaction_timeout
 from taskq.constants import (
+    DEFAULT_CLAIM_LEASE,
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
@@ -697,10 +699,48 @@ heartbeat_arm AS MATERIALIZED (
     LIMIT $3
     FOR UPDATE SKIP LOCKED
 ),
-snap AS (
+snap AS MATERIALIZED (
     SELECT * FROM lease_arm
     UNION ALL
     SELECT * FROM heartbeat_arm
+),
+-- THE CALLER-HELD PAGE: the one shape these arms must NOT reclaim. A
+-- caller-owned emit writes its page inside a transaction the caller owns,
+-- and that same row write (the fence + the reservation conversion + the
+-- claim's lease stamp) is a WRITE LOCK held until the caller commits. The
+-- holder's heartbeat therefore cannot renew that row while the transaction
+-- is open -- its renewal is SKIP LOCKED, which is exactly what keeps a
+-- caller hold from stalling or isolating the beat -- so the lease FREEZES
+-- at the emit instant. A caller that keeps working past it and commits
+-- leaves a durable page beside a lapsed lease. No commit-time hook can
+-- restamp it from inside that transaction (Postgres has none a caller
+-- cannot force: a DEFERRABLE INITIALLY DEFERRED trigger fires early on
+-- ``SET CONSTRAINTS ALL IMMEDIATE``), so the reclaim is the owner that must
+-- not read this lapse as abandonment.
+--
+-- The emit marks the row (``wf_caller_emit_hold``, riding the same write, so
+-- it commits and rolls back with the page). This grant gives a marked
+-- candidate exactly one ordinary lease -- the same two stamps a heartbeat
+-- makes -- and drops the mark, leaving it out of the release below, which
+-- cannot see this statement's own write and so still reads the mark. The
+-- holder's next due renewal then keeps the row alive on its own; a holder
+-- that never renews sees it reclaimed when the granted lease lapses, one
+-- lease later than before. Bounded: one grant per committed caller page,
+-- and its candidate set is the arms' own index-driven snap -- never a scan
+-- over the mark. A marked row that is ALSO cancel-flagged keeps its cancel
+-- columns untouched here (this grant writes only the lease and the mark), so
+-- the cancel arms own it as soon as the granted lease lapses. The CTE is
+-- deliberately unreferenced: a data-modifying CTE still runs exactly once,
+-- and the release below sees the mark (a statement cannot read its own
+-- write), so no row can be both granted and released.
+held_page AS MATERIALIZED (
+    UPDATE "{schema}".jobs AS j
+    SET last_heartbeat_at = clock_timestamp(),
+        lock_expires_at = clock_timestamp() + make_interval(secs => $5::double precision),
+        metadata = j.metadata - 'wf_caller_emit_hold'
+    FROM snap
+    WHERE j.id = snap.id
+      AND {caller_emit_hold}
 )
 UPDATE "{schema}".jobs j
 SET status = CASE
@@ -804,6 +844,10 @@ SET status = CASE
     END
 FROM snap
 WHERE j.id = snap.id
+  -- The held_page deferral: a marked candidate was granted its one lease,
+  -- never released. This statement's own write is invisible here, so the
+  -- test is on the candidate's own (pre-grant) metadata.
+  AND NOT ({caller_emit_hold})
 -- j.actor rides the RETURNING for the reclaimed-jobs counter: it is a
 -- plain column of the row this statement already locked and updated, so
 -- reading it in RETURNING adds no join and no second visit to jobs:
@@ -835,9 +879,11 @@ RETURNING j.id, j.status, j.attempt, j.started_at, j.actor,
 #: and tests render it with ``.format(schema=...)`` and nothing else.
 #: ``$4`` is the effective-cap ceiling (max_retry_backoff, seconds), the
 #: statement's fourth parameter after the two grace intervals and the
-#: batch LIMIT.
+#: batch LIMIT; ``$5`` is the claim lease (``claim_lease``, seconds) the
+#: ``held_page`` deferral grants a caller-held page.
 _SWEEP_1_SQL = (
     _SWEEP_1_BODY.replace("{has_budget}", _RECLAIM_HAS_BUDGET_SQL)
+    .replace("{caller_emit_hold}", CALLER_EMIT_HOLD_ROW_SQL)
     .replace("{workflow_node}", WORKFLOW_NODE_ROW_SQL)
     .replace("{reclaim_delay}", _RECLAIM_DELAY_SQL)
     .replace("{max_backoff_seconds}", "$4")
@@ -1595,6 +1641,7 @@ async def sweep_expired_locks(
     batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
     statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     max_retry_backoff: timedelta = DEFAULT_MAX_RETRY_BACKOFF,
+    claim_lease: timedelta = DEFAULT_CLAIM_LEASE,
 ) -> int:
     """Sweep 1: reclaim running jobs whose holder broke its liveness
     promise, one bounded batch per eligibility arm per call.
@@ -1624,6 +1671,17 @@ async def sweep_expired_locks(
       and *max_retry_backoff*, the operator's global ceiling, the same
       effective cap the failure path's ``compute_backoff`` applies.
     - Otherwise: transition to ``'crashed'``.
+
+    One shape is NOT reclaimed by either deadline arm: a running row
+    carrying the caller-owned emit's mark (``wf_caller_emit_hold``). A
+    caller's transaction holds that row's write lock until it commits, so
+    the holder's heartbeat cannot renew it and its lease freezes at the
+    emit instant; a caller that keeps working past the lease therefore
+    commits a durable page beside a lapsed lease. The row is granted one
+    ordinary lease (``claim_lease``, the same two stamps a heartbeat
+    makes) and loses the mark instead of being re-pended -- the holder's
+    next renewal keeps it alive, and a holder that never renews sees it
+    reclaimed one lease later. See ``_SWEEP_1_BODY``'s ``held_page`` CTE.
 
     Both terminal branches set ``finished_at = clock_timestamp()``; the
     re-pend branch leaves it NULL. The cancel columns are reset only on
@@ -1735,7 +1793,12 @@ async def sweep_expired_locks(
         conn, statement_timeout_ms=statement_timeout_ms, statement_count=4
     ):
         rows = await conn.fetch(
-            sql, cancel_grace, cleanup_grace, batch_size, max_retry_backoff.total_seconds()
+            sql,
+            cancel_grace,
+            cleanup_grace,
+            batch_size,
+            max_retry_backoff.total_seconds(),
+            claim_lease.total_seconds(),
         )
 
         if rows:

@@ -52,6 +52,7 @@ from taskq.connections import (
 )
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    DEFAULT_CLAIM_LEASE,
     DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
     DEFAULT_EVENT_RETENTION_PERIOD,
@@ -1778,7 +1779,7 @@ class WorkerSettings(TaskQSettings):
         validator=_finite_float,
     )
     lock_lease: float = Field(
-        default=60.0,
+        default=DEFAULT_CLAIM_LEASE.total_seconds(),
         ge=1.0,
         description="TASKQ_LOCK_LEASE (seconds). Time before a held lock is "
         "reclaimed by the recovery sweep. "

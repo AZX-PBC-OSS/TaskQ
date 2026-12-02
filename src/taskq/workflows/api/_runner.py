@@ -167,6 +167,7 @@ from taskq.workflows.api._sql_runner import (
     ITEM_KEY,
     NODE_BY_STEP_KEY_SQL_TEMPLATE,
     NODE_CLAIM_SQL_TEMPLATE,
+    NODE_CLAIM_WITH_LEASE_SQL_TEMPLATE,
     PARENT_RESULTS_BY_KEY_SQL_TEMPLATE,
     RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE,
     ROOT_PRIORITY_STAMP_SQL_TEMPLATE,
@@ -418,6 +419,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         cancel_state: CancelCarrier | None = None,
         acquire_timeout: float | None = None,
         prefer_sql: bool = False,
+        lock_lease: timedelta | None = None,
     ) -> None:
         from taskq.workflows.api._deps_factory import DepsResolver, deps_factory_declaration
         from taskq.workflows.api._validate import validate_compiled
@@ -551,6 +553,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         self._acquire_timeout = (
             DEFAULT_DISPATCHER_COMMAND_TIMEOUT if acquire_timeout is None else acquire_timeout
         )
+        #: The claim lease this runner's rows are claimed with (the worker's
+        #: ``lock_lease``), threaded to every ``StepContext`` so a body's
+        #: caller-owned emit can re-stamp the source's lease when the caller's
+        #: own transaction commits a page. ``None`` = no lease known (the
+        #: direct/dev door that never passes one): a ``conn=`` emit then
+        #: refuses loudly instead of inventing a lease.
+        self._lock_lease = lock_lease
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -1323,6 +1332,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             cancel_state=self._cancel_state,
             acquire_timeout=self._acquire_timeout,
             prefer_sql=self.wsql.prefer_sql,
+            lock_lease=self._lock_lease,
         )
         self._child_runners[str(flow_id)] = child
         return child
@@ -1331,6 +1341,20 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(render_sql(CLAIMABLE_NODES_SQL_TEMPLATE, self.schema), flow_id)
         return [dict(r) for r in rows]
+
+    async def _claim_node_row(self, conn: ConnLike, node_id: JobId) -> asyncpg.Record | None:
+        """Claim with the lease this runner later threads into caller-owned
+        emit checkpoints; the no-configuration door keeps its legacy 90s."""
+        if self._lock_lease is None:
+            return await conn.fetchrow(
+                render_sql(NODE_CLAIM_SQL_TEMPLATE, self.schema), node_id, self._worker_id
+            )
+        return await conn.fetchrow(
+            render_sql(NODE_CLAIM_WITH_LEASE_SQL_TEMPLATE, self.schema),
+            node_id,
+            self._worker_id,
+            self._lock_lease,
+        )
 
     async def _run_node(
         self, flow_id: JobId, row: dict[str, Any], *, run_priority: int | None
@@ -1372,9 +1396,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         entry_claim: LedgerClaim | None = None
         async with self.pool.acquire() as conn:
             try:
-                claimed_row = await conn.fetchrow(
-                    render_sql(NODE_CLAIM_SQL_TEMPLATE, self.schema), row["id"], self._worker_id
-                )
+                claimed_row = await self._claim_node_row(conn, JobId(row["id"]))
             except asyncpg.PostgresError as claim_exc:
                 mapped = postgres_capability_error(
                     claim_exc, flow_id=flow_id, job_id=JobId(row["id"])
@@ -1456,9 +1478,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         entry_claim: LedgerClaim | None = None
         async with self.pool.acquire() as conn:
             try:
-                claimed_row = await conn.fetchrow(
-                    render_sql(NODE_CLAIM_SQL_TEMPLATE, self.schema), row["id"], self._worker_id
-                )
+                claimed_row = await self._claim_node_row(conn, JobId(row["id"]))
             except asyncpg.PostgresError as claim_exc:
                 mapped = postgres_capability_error(
                     claim_exc, flow_id=flow_id, job_id=JobId(row["id"])
@@ -2091,6 +2111,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 claimed_at=datetime.now(UTC),
                 run_priority=run_priority,
                 cancel_state=cancel_state,
+                lock_lease=self._lock_lease,
             )
         except asyncio.CancelledError:
             # The unfolded path's flow-input read is an await between the

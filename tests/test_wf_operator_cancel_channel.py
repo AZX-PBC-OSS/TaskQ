@@ -3944,6 +3944,7 @@ async def test_the_dispatch_declares_its_attempt_a_workflow_claim() -> None:
             schema_name="wf_schema",
             default_start_to_close=None,
             dispatcher_command_timeout=5.0,
+            lock_lease=60.0,
         ),
         producer_stop_event=asyncio.Event(),
         shutdown_phase=ShutdownPhase.NONE,

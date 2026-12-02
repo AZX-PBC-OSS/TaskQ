@@ -134,6 +134,10 @@ class _FakeConn:
     async def execute(self, sql: str, *args: object) -> str:
         return "UPDATE 1"
 
+    async def fetchrow(self, _sql: str, *_args: object) -> dict[str, object]:
+        # The lock-first jobs renewal's facts row: one row renewed here.
+        return {"renewed_count": 1, "skipped_count": 0, "skipped_min_remaining_s": None}
+
     async def fetch(self, _sql: str, *_args: object) -> list[dict[str, object]]:
         # The tick's claim-loss reconcile probe reads its lost-claim rows
         # here; this harness runs no orphaned claims, so the canned

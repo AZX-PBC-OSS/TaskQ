@@ -98,6 +98,7 @@ __all__ = [
     "record_heartbeat_miss",
     "record_job_abandoned",
     "record_leader_lease_expires_in_seconds",
+    "record_lease_renewal_skipped",
     "record_lock_expires_in_seconds",
     "record_process_duration",
     "record_progress_flush_failure",
@@ -1132,6 +1133,32 @@ _heartbeat_misses = get_meter().create_counter(
     description="Heartbeat renewal failures.",
     unit="1",
 )
+
+_lease_renewal_skipped = get_meter().create_counter(
+    "taskq.heartbeat.lease_renewal_skipped",
+    description=(
+        "Due job-lock leases a heartbeat beat could not renew because "
+        "another transaction held the row (the lock-first renewal's "
+        "SKIP LOCKED winner set). One dimension, at_risk (true/false): true "
+        "when the skipped row's remaining lease will lapse before the next "
+        "beat can renew it. A steady rate of at_risk=true means the worker is "
+        "holding jobs whose leases expire under a caller-owned transaction - "
+        "the reclaim sweep will hand them back."
+    ),
+    unit="{row}",
+)
+
+
+def record_lease_renewal_skipped(skipped: int, *, at_risk: bool) -> None:
+    """Count the due leases one beat stepped over (SKIP LOCKED).
+
+    Called in heartbeat.py on a beat whose lock-first renewal skipped rows,
+    with the count and whether any skipped lease lapses before the next
+    beat. Respects ``_otel_enabled``, no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _lease_renewal_skipped.add(skipped, {"at_risk": "true" if at_risk else "false"})
 
 
 def record_heartbeat_miss(worker_id: str) -> None:

@@ -68,6 +68,7 @@ from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Wh
 )
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    DEFAULT_CLAIM_LEASE,
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_PRUNE_BATCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the production batch/retention the daily prune runs with; the corpus is seeded around them.
     DEFAULT_PRUNE_RETENTION,  # pyright: ignore[reportPrivateUsage]  # Why: same.
@@ -639,6 +640,7 @@ async def test_sweep_1_snap_is_index_bounded(audit_schema: Any, pg_dsn: str) -> 
             timedelta(seconds=10),
             100,
             DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
+            DEFAULT_CLAIM_LEASE.total_seconds(),
         )
         _assert_index_cond(
             plan,
@@ -675,6 +677,7 @@ async def test_sweep_1_heartbeat_arm_is_index_bounded(audit_schema: Any, pg_dsn:
             timedelta(seconds=10),
             100,
             DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
+            DEFAULT_CLAIM_LEASE.total_seconds(),
         )
         _assert_index_cond(
             plan,
