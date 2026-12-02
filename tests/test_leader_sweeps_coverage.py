@@ -263,6 +263,97 @@ async def test_emit_marker_sweep_declares_the_dispatchers_pooler_topology(
     assert seen == [True]
 
 
+async def test_wf_join_rederive_call_counts_a_cancelled_parent_batch_as_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``wf_join_rederive_call`` must report a cancelled-parent batch as work.
+
+    The sweep terminalizes one bounded batch of unreachable joins per
+    statement, so a burst deeper than ``event_writer_batch_size`` only clears
+    within one tick if the drain sees it. ``roots_updated`` cannot stand in:
+    a run whose unreachable join sits beside live work has no root to
+    terminalize, so the count is the only signal that the pass did anything.
+    An omitted field leaves every join past the first batch waiting for the
+    next ``sweep_interval``.
+
+    The sweep itself is stubbed (the arithmetic is what this unit owns); its
+    real writes are covered against PostgreSQL by
+    ``tests/test_wf_sweep_terminal_accounting.py`` and the batch-progress
+    probes.
+    """
+    from dataclasses import replace
+
+    from taskq.workflows import _sweep, engine
+
+    real_spec = _leader_sweeps._SweepSpec  # pyright: ignore[reportPrivateUsage]  # Why: isolate the production table's join-rederive entry without running unrelated sweeps.
+
+    def _join_rederive_only_spec(*args: object, **kwargs: object) -> object:
+        spec = real_spec(*args, **kwargs)  # pyright: ignore[reportCallIssue]  # Why: forwards the production dataclass's own signature unchanged.
+        if spec.name != "wf_join_rederive":  # pyright: ignore[reportAttributeAccessIssue]  # Why: real_spec constructs the production SweepSpec.
+            return replace(spec, gated_on=("_not_the_join_rederive",))
+        return spec
+
+    monkeypatch.setattr(_leader_sweeps, "_SweepSpec", _join_rederive_only_spec)
+    monkeypatch.setattr(engine, "render_workflow_sql", engine.WorkflowSql.build)
+
+    calls: list[int] = []
+
+    async def _rederive_stub(
+        pool: object,
+        wsql: object,
+        *,
+        batch_size: int = 0,
+        orphan_blocking_reason: str = "",
+        failed_parent_blocking_reason: str = "",
+        flow_dead_blocking_reason: str = "",
+    ) -> object:
+        # The whole call's arguments are modelled so this double cannot drift from
+        # the real signature; the pass's own shape is what the assertions read.
+        del pool, wsql, orphan_blocking_reason, failed_parent_blocking_reason
+        del flow_dead_blocking_reason
+        calls.append(batch_size)
+        # The first pass terminalizes one unreachable join; the drain's second
+        # pass finds nothing left — the batch shape a deep burst produces.
+        return _sweep.SweepResult(
+            blocked=0,
+            reconciled=0,
+            firable=0,
+            cancelled_parent=1 if len(calls) == 1 else 0,
+        )
+
+    monkeypatch.setattr(_sweep, "sweep_join_rederive", _rederive_stub)
+
+    # A long interval so a second call can only be the in-tick drain: one
+    # call per ``sweep_interval`` would clear the burst a minute at a time.
+    deps = _make_deps(is_leader=True, sweep_interval=60.0)
+    ctx = SweepContext(
+        deps=deps,
+        backend=_WorkflowCapableBackend(),  # type: ignore[arg-type]  # Why: every other spec is gated off above; the join arm needs only this capability attribute.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        worker_id=new_uuid(),
+    )
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+    try:
+        await wait_for_condition(
+            lambda: len(calls) >= 2,
+            description=(
+                "a cancelled-parent batch must engage the in-tick drain: the "
+                "returned work count must include summary.cancelled_parent"
+            ),
+            timeout=2.0,
+        )
+    finally:
+        await _stop_loop(task, shutdown)
+
+    assert calls == [deps.settings.event_writer_batch_size] * 2, (
+        "expected the initial pass plus exactly one drain pass (both at the "
+        "configured batch bound), got "
+        f"{calls} — a return value omitting summary.cancelled_parent clears one "
+        "batch per sweep_interval instead of one tick"
+    )
+
+
 class _InstantCroniter:
     """Croniter stub that always fires ~50 ms in the future."""
 

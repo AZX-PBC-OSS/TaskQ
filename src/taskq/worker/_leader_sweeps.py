@@ -641,6 +641,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         return (
             summary.blocked
             + summary.blocked_required
+            + summary.cancelled_parent
             + summary.flow_fenced
             + summary.reconciled
             + summary.roots_updated

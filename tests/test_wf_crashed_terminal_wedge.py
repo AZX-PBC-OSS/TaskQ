@@ -280,7 +280,10 @@ def test_the_liveness_predicates_exclude_the_terminal_crash_class() -> None:
     future edit that re-adds crashed/abandoned to a liveness set reds
     here (the predicate that predates the streaming router and was never re-attacked, now
     attacked permanently)."""
-    from taskq.workflows._sql_status import WORKFLOW_ROOT_MAINTAIN_SQL
+    from taskq.workflows._sql_status import (
+        FAILURE_TERMINAL_STATUSES_SQL,
+        WORKFLOW_ROOT_MAINTAIN_SQL,
+    )
 
     # The liveness sets: running (+ the unresolved pending/scheduled leg)
     # — crashed/abandoned are terminals, never liveness.
@@ -288,5 +291,11 @@ def test_the_liveness_predicates_exclude_the_terminal_crash_class() -> None:
     assert "'running', 'crashed'" not in WORKFLOW_ROOT_MAINTAIN_SQL
     assert "'running','crashed'" not in WORKFLOW_ROOT_MAINTAIN_SQL
     assert "IN ('pending', 'running', 'scheduled', 'crashed'" not in WORKFLOW_ROOT_MAINTAIN_SQL
-    # The failed arm: the terminal-crash class is the failed class.
-    assert "n.status IN ('failed', 'crashed', 'abandoned')" in WORKFLOW_ROOT_MAINTAIN_SQL
+    # The failed arm: the terminal-crash class is the failed class. The set is
+    # derived from the state machine (so the membership legs below are the
+    # guard's teeth: a status added to TERMINAL_STATUSES arrives here without
+    # an edit, and the negative legs above still keep it out of every liveness
+    # set).
+    assert f"n.status IN {FAILURE_TERMINAL_STATUSES_SQL}" in WORKFLOW_ROOT_MAINTAIN_SQL
+    for terminal in ("failed", "crashed", "abandoned"):
+        assert f"'{terminal}'" in FAILURE_TERMINAL_STATUSES_SQL

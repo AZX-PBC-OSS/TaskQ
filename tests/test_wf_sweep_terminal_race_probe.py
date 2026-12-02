@@ -1,0 +1,341 @@
+# ruff: noqa: S608  # Why: the schema is a fixture-derived test identifier; every value is $-bound.
+"""Race pins: the sweep's join accounting against a finalize caught between tx1 and tx2.
+
+``REDERIVE_SWEEP_SQL`` / ``SWEEP_FIRE_SQL`` and ``_DECREMENT_ZERO_GUARD_SQL``
+now share one parent-edge resolution predicate, and the sweep's counts CTEs
+treat a ``cancelled`` parent as unresolved and a failure terminal on a
+non-absorbing edge as failed-required. The serial truth table of those
+predicates is pinned elsewhere; what these cases pin is the *interleaving* the
+zero-guard exists for — the window in which a parent's tx1 has committed its
+terminal status but its tx2 (the decrement / cascade) has not run yet, with a
+sweep pass landing inside it.
+
+Three properties, each of which a serial seed cannot establish:
+
+* a ``crashed`` parent on a ``fail_closed`` edge must reach the
+  ``blocked_required`` / ``failed_parent`` resolution even when the sibling's
+  terminal is already committed and its decrement is still outstanding, and
+  that resolution must not be re-derived by the following pass (the drain's
+  work count);
+* a ``cancelled`` parent must keep the join's counter above zero when the
+  sibling's delayed tx2 arrives afterwards — the zero-guard and the sweep's
+  count must agree, or the join fires over work that never happened;
+* the join must never fire in either window.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Literal
+
+import asyncpg
+import pytest
+
+from taskq.backend._protocol import JobId
+from taskq.workflows._reducers import forget_flow_reducers, register_flow_reducers
+from taskq.workflows._sql import WorkflowSql
+from taskq.workflows._sweep import sweep_join_rederive
+from taskq.workflows.engine import _run_tx1, _run_tx2
+from tests._wf_fixtures import fire_count, node_state, seed_flow, seed_join, seed_running_node
+
+pytestmark = pytest.mark.integration
+
+#: Long enough for the shipped pass to finish on this shape, short enough that
+#: a pass which queued behind the holder is unambiguous.
+_PASS_WAIT_S = 5.0
+
+
+def _policy_edge_sql(schema: str) -> str:
+    return (
+        f'INSERT INTO "{schema}".wf_edge (child_id, parent_id, flow_id, failure_policy) '
+        "VALUES ($1, $2, $3, $4)"
+    )
+
+
+async def _seed_policy_edge(
+    conn: asyncpg.Connection,
+    schema: str,
+    child_id: JobId,
+    parent_id: JobId,
+    flow_id: JobId,
+    *,
+    policy: str,
+) -> None:
+    await conn.execute(_policy_edge_sql(schema), child_id, parent_id, flow_id, policy)
+
+
+async def _commit_tx1(
+    conn: asyncpg.Connection,
+    schema: str,
+    wsql: WorkflowSql,
+    *,
+    flow_id: JobId,
+    job_id: JobId,
+    step_key: str,
+    outcome: Literal["succeeded"] = "succeeded",
+) -> None:
+    """Commit the parent's tx1 (its terminal status) and leave tx2 un-run: the
+    window the zero-guard exists for."""
+    claim = await conn.fetchrow(
+        f'SELECT locked_by_worker, attempt, claim_epoch FROM "{schema}".jobs WHERE id = $1',
+        job_id,
+    )
+    assert claim is not None and claim["locked_by_worker"] is not None
+    tx1 = await _run_tx1(
+        conn,
+        wsql,
+        flow_id=flow_id,
+        job_id=job_id,
+        worker_id=JobId(claim["locked_by_worker"]),
+        attempt=int(claim["attempt"]),
+        claim_epoch=int(claim["claim_epoch"]),
+        outcome=outcome,
+        result={"ok": True},
+        error_class=None,
+        error_message=None,
+        error_traceback=None,
+        fork=None,
+        capture=None,
+        step_key=step_key,
+    )
+    assert tx1.applied
+
+
+async def test_crash_window_sweep_blocks_before_sibling_tx2(
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """A ``crashed`` parent on a fail_closed edge is healed by the sweep even
+    when the sibling's terminal is already committed and its decrement is still
+    outstanding; the heal is not re-derived on a second pass, and never fires."""
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    bad = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="bad")
+    good = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="good")
+    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="join", deps=2)
+    await _seed_policy_edge(wf_conn, wf_schema, join_id, bad, flow_id, policy="fail_closed")
+    await _seed_policy_edge(wf_conn, wf_schema, join_id, good, flow_id, policy="fail_closed")
+
+    # The out-of-band producer of the crashed class (the generic reclaim sweep).
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'crashed', "
+        "finished_at = clock_timestamp(), "
+        "locked_by_worker = NULL, lock_expires_at = NULL WHERE id = $1",
+        bad,
+    )
+    # The sibling's tx1 has committed; its tx2 (the decrement) has not run yet.
+    await _commit_tx1(wf_conn, wf_schema, wf_sql, flow_id=flow_id, job_id=good, step_key="good")
+
+    first = await sweep_join_rederive(wf_pool, wf_sql)
+    assert first.blocked_required == 1, first
+    assert first.reconciled == 0, first
+    assert first.firable == 0, first
+    assert first.fired == (), first
+    state = await node_state(wf_conn, wf_schema, join_id)
+    assert state["metadata"].get("blocking_reason") == "failed_parent", state
+    assert await fire_count(wf_conn, wf_schema, join_id) == 0
+
+    # The delayed sibling decrement must not resurrect the join: no fire, and
+    # the counter may only move within the blocked row's own accounting.
+    hits, fired = await _run_tx2(
+        wf_conn, wf_sql, flow_id=flow_id, parent_id=good, reducers=None, outcome="succeeded"
+    )
+    assert fired == ()
+    assert await fire_count(wf_conn, wf_schema, join_id) == 0
+    state_after = await node_state(wf_conn, wf_schema, join_id)
+    assert state_after["deps_pending"] != 0, (hits, state_after)
+    assert state_after["metadata"].get("blocking_reason") == "failed_parent", state_after
+
+    # The heal is stamped once: the next pass reports no work for the row (the
+    # leader's drain gate must not spin on it).
+    second = await sweep_join_rederive(wf_pool, wf_sql)
+    assert second.blocked_required == 0, second
+    assert second.reconciled == 0, second
+    assert second.fired == (), second
+    assert (await node_state(wf_conn, wf_schema, flow_id))["status"] == "failed"
+
+
+@pytest.mark.parametrize("policy", ["fail_closed", "collect", "maybe"])
+async def test_cancelled_parent_never_fires_across_sibling_tx2_window(
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+    *,
+    policy: str,
+) -> None:
+    """A ``cancelled`` parent stays unresolved on every policy across the
+    tx1/tx2 window: the sweep reconciles the sibling away, the delayed tx2 hits
+    the zero-guard, and the join never fires."""
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    cancelled_p = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="cancelled_p")
+    good = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="good")
+    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="join", deps=2)
+    await _seed_policy_edge(wf_conn, wf_schema, join_id, cancelled_p, flow_id, policy=policy)
+    await _seed_policy_edge(wf_conn, wf_schema, join_id, good, flow_id, policy=policy)
+
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled', "
+        "finished_at = clock_timestamp(), "
+        "locked_by_worker = NULL, lock_expires_at = NULL WHERE id = $1",
+        cancelled_p,
+    )
+    await _commit_tx1(wf_conn, wf_schema, wf_sql, flow_id=flow_id, job_id=good, step_key="good")
+
+    first = await sweep_join_rederive(wf_pool, wf_sql)
+    # Resolution-agnostic: whichever arm ends up owning a cancelled parent's
+    # edge, the join must not fire and the counter must not be reconciled past
+    # the unresolved edge.
+    assert first.firable == 0, first
+    assert first.fired == (), first
+    assert (await node_state(wf_conn, wf_schema, join_id))["deps_pending"] == 1
+
+    # The sibling's delayed decrement must not take 1 -> 0 over a cancelled parent.
+    hits, fired = await _run_tx2(
+        wf_conn, wf_sql, flow_id=flow_id, parent_id=good, reducers=None, outcome="succeeded"
+    )
+    assert (hits, fired) == ((), ())
+    state = await node_state(wf_conn, wf_schema, join_id)
+    assert state["deps_pending"] == 1, state
+    assert await fire_count(wf_conn, wf_schema, join_id) == 0
+
+    # A repeat pass never makes the row firable and never fires it.
+    second = await sweep_join_rederive(wf_pool, wf_sql)
+    assert second.firable == 0, second
+    assert second.fired == (), second
+    assert await fire_count(wf_conn, wf_schema, join_id) == 0
+
+
+async def test_a_contended_join_defers_the_block_and_stamps_it_once(
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """The sweep never queues behind a join row another transaction holds: the
+    ``blocked_required`` heal is skipped, not waited on, and lands exactly once
+    on a later pass (a second leader must not duplicate it)."""
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    bad = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="bad")
+    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="join", deps=1)
+    await _seed_policy_edge(wf_conn, wf_schema, join_id, bad, flow_id, policy="fail_closed")
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'crashed', "
+        "finished_at = clock_timestamp(), "
+        "locked_by_worker = NULL, lock_expires_at = NULL WHERE id = $1",
+        bad,
+    )
+
+    tx = wf_conn.transaction()
+    await tx.start()
+    try:
+        await wf_conn.execute(f'SELECT 1 FROM "{wf_schema}".jobs WHERE id = $1 FOR UPDATE', join_id)
+        contended = await asyncio.wait_for(
+            sweep_join_rederive(wf_pool, wf_sql), timeout=_PASS_WAIT_S
+        )
+    finally:
+        await tx.rollback()
+
+    assert contended.blocked_required == 0, contended  # skipped, never queued
+    deferred = await node_state(wf_conn, wf_schema, join_id)
+    assert deferred["metadata"].get("blocking_reason") == "join", deferred
+
+    healed = await sweep_join_rederive(wf_pool, wf_sql)
+    assert healed.blocked_required == 1, healed
+    once = await node_state(wf_conn, wf_schema, join_id)
+    assert once["metadata"].get("blocking_reason") == "failed_parent", once
+
+    again = await sweep_join_rederive(wf_pool, wf_sql)
+    assert again.blocked_required == 0, again
+
+
+async def test_a_raising_reducer_rolls_back_the_whole_pass_including_the_heal(
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """The pass is one transaction: a fired join's body raising must roll back
+    the *same pass's* ``blocked_required`` stamp too, and the retry must heal
+    and fire exactly once. A stamp committed outside the pass would leave a
+    heal standing for a batch that never landed."""
+    # The row this pass would heal.
+    flow_heal = await seed_flow(wf_conn, wf_schema)
+    bad = await seed_running_node(wf_conn, wf_schema, flow_heal, step_key="bad")
+    heal_join = await seed_join(wf_conn, wf_schema, flow_heal, step_key="heal", deps=1)
+    await _seed_policy_edge(wf_conn, wf_schema, heal_join, bad, flow_heal, policy="fail_closed")
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'crashed', "
+        "finished_at = clock_timestamp(), "
+        "locked_by_worker = NULL, lock_expires_at = NULL WHERE id = $1",
+        bad,
+    )
+
+    # The row whose body raises, in the same batch.
+    flow_fire = await seed_flow(wf_conn, wf_schema)
+    ok = await seed_running_node(wf_conn, wf_schema, flow_fire, step_key="ok")
+    fire_join = await seed_join(wf_conn, wf_schema, flow_fire, step_key="boom", deps=1)
+    await _seed_policy_edge(wf_conn, wf_schema, fire_join, ok, flow_fire, policy="collect")
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'succeeded', "
+        "finished_at = clock_timestamp(), "
+        "locked_by_worker = NULL, lock_expires_at = NULL WHERE id = $1",
+        ok,
+    )
+
+    async def _boom() -> None:
+        raise RuntimeError("the fired join's body failed")
+
+    register_flow_reducers(flow_fire, {"boom": _boom})
+    try:
+        with pytest.raises(RuntimeError, match="the fired join's body failed"):
+            await sweep_join_rederive(wf_pool, wf_sql)
+    finally:
+        forget_flow_reducers(flow_fire)
+
+    # Nothing from that pass survived: not the fire, not the heal.
+    assert await fire_count(wf_conn, wf_schema, fire_join) == 0
+    rolled_back = await node_state(wf_conn, wf_schema, heal_join)
+    assert rolled_back["metadata"].get("blocking_reason") == "join", rolled_back
+
+    # The retry heals and fires, each exactly once.
+    healed = await sweep_join_rederive(wf_pool, wf_sql)
+    assert healed.blocked_required == 1, healed
+    assert [f.join_job_id for f in healed.fired] == [fire_join], healed
+    assert (await node_state(wf_conn, wf_schema, heal_join))["metadata"].get(
+        "blocking_reason"
+    ) == "failed_parent"
+    assert await fire_count(wf_conn, wf_schema, fire_join) == 1
+
+
+async def test_a_crashed_parent_on_a_terminal_flow_is_stamped_by_one_arm_only(
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """``blocked_required`` versus ``flow_fenced`` ownership for the newly
+    widened class: with the root already terminal, exactly one arm counts and
+    stamps the row, and the following pass counts nothing (no double-charge in
+    the leader's drain gate)."""
+    flow_id = await seed_flow(wf_conn, wf_schema, status="failed")
+    bad = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="bad")
+    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="join", deps=1)
+    await _seed_policy_edge(wf_conn, wf_schema, join_id, bad, flow_id, policy="fail_closed")
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'abandoned', "
+        "finished_at = clock_timestamp(), "
+        "locked_by_worker = NULL, lock_expires_at = NULL WHERE id = $1",
+        bad,
+    )
+
+    first = await sweep_join_rederive(wf_pool, wf_sql)
+    # ``blocked_required`` has no flow-liveness leg and ``flow_fenced`` excludes
+    # the rows it stamped: the heal owns this class on a dead flow, and the
+    # fence does not also charge it.
+    assert (first.blocked_required, first.flow_fenced) == (1, 0), first
+    assert await fire_count(wf_conn, wf_schema, join_id) == 0
+
+    second = await sweep_join_rederive(wf_pool, wf_sql)
+    assert second.blocked_required + second.flow_fenced == 0, second

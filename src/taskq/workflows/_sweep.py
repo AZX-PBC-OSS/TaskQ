@@ -136,9 +136,16 @@ class SweepResult:
     blocked: int
     reconciled: int
     firable: int
-    #: The heal: fail_closed joins whose parent terminal-failed while
-    #: their own tx2 never ran — blocked-with-reason by this pass.
+    #: The heal: joins whose parent terminal-failed on a non-absorbing edge
+    #: while their own tx2 never ran — blocked-with-reason by this pass. Covers
+    #: the whole failure class (``failed`` / ``crashed`` / ``abandoned``), not
+    #: only a ``fail_closed`` parent's ``failed`` terminal.
     blocked_required: int = 0
+    #: The unreachable join: pending join-wait rows a ``cancelled`` parent left
+    #: with no resolution (a cancel resolves nothing on any policy) —
+    #: terminalized cancelled by this pass with
+    #: ``CancelledByCancelledParent`` and the parent named on the record.
+    cancelled_parent: int = 0
     #: The flow-fenced fix: never-fired join rows whose resolution the flow's own
     #: death fenced (the fire's flow-status leg refuses a terminal flow) —
     #: stamped blocked-with-reason by this pass, never a hanging claimable
@@ -174,6 +181,9 @@ async def sweep_join_rederive(
     edge (the heal) → stamp the flow-fenced joins (the flow-fenced join
     fix: a never-fired join row on a TERMINAL flow can never fire again —
     the fence is not absorption, the arm resolves it blocked-with-reason)
+    → cancel the joins a ``cancelled`` parent left unreachable (no policy
+    resolves a cancelled edge, so the row would otherwise hold its run live
+    and its batch slot forever)
     → report counts), then the set-based fire arm for the firable set
     (the flow-status leg rides inside the fire statement — a post-cancel
     re-derive refuses; the unfenced variant is pin 5's red, kept forever).
@@ -351,6 +361,7 @@ async def sweep_join_rederive(
     return SweepResult(
         blocked=summary["blocked"],
         blocked_required=summary["blocked_required"],
+        cancelled_parent=summary["cancelled_parent"],
         flow_fenced=flow_fenced,
         reconciled=summary["reconciled"],
         firable=firable,

@@ -28,7 +28,7 @@ from __future__ import annotations
 from typing import Final
 
 from taskq.backend.statemachine import TERMINAL_STATUSES
-from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
+from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED, WF_LOOP_ESCALATION_STEP_KEY
 
 #: The terminal-status SQL set as a literal, derived from the state machine's
 #: own vocabulary so a status added there is terminal for these reads without a
@@ -215,6 +215,19 @@ CLAIMABLE_MARKERS_SQL: Final[str] = ", ".join(
 )
 
 
+#: The failure class the derivation folds together (``failed`` / ``crashed`` /
+#: ``abandoned``) — every terminal status that is neither a success nor a
+#: cancel, derived from the state machine's own vocabulary like
+#: :data:`TERMINAL_STATUS_SQL` so a failure-class status added there reaches
+#: every predicate built on it without a second edit. A literal, not a
+#: ``{...}`` token: the statements built here are shared by two render paths
+#: (the bundle's token table and the runner's plain replace), and the plain
+#: path substitutes only the schema.
+FAILURE_TERMINAL_STATUSES_SQL: Final[str] = (
+    "(" + ",".join(f"'{s}'" for s in sorted(TERMINAL_STATUSES - {"succeeded", "cancelled"})) + ")"
+)
+
+
 # ── the absorption record (the flow-fenced join fix) ──────
 # One predicate, and every rendering site applies its own status gate:
 # ``absorbed_exists`` is the POLICY-vs-FENCE probe and is status-blind on
@@ -238,11 +251,27 @@ CLAIMABLE_MARKERS_SQL: Final[str] = ", ".join(
 #   probe, and joins it as ``a.id IS NOT NULL``.
 #
 # The probe itself: the edge's declared policy (collect | maybe) alone
-# absorbs nothing — the record must show the absorption ran, and a join row
-# blocked with a terminal reason ('failed_parent' — a failed parent's
-# fail-closed/fenced resolution — 'orphan_parent', or 'flow_dead' — the
-# flow's own death fencing the fire) can never deliver the fan-in. The
-# EXISTS-any-absorbing-edge variant marked every mixed-policy failure
+# absorbs nothing — the record must show the absorption ran, and a child row
+# that can never deliver the fan-in delivers nothing. Two legs fence such a
+# row:
+#
+# * a PENDING join row stamped with a terminal reason ('failed_parent' — a
+#   failed parent's fail-closed/fenced resolution — 'orphan_parent', or
+#   'flow_dead' — the flow's own death fencing the fire);
+# * a join row the sweep already CANCELED because a parent terminalized
+#   cancelled (``CANCEL_ORIGIN_PARENT_CANCELLED``): the cancel resolves
+#   nothing on any policy, so the fan-in never landed. The clause is scoped
+#   to that origin, not to ``status = 'cancelled'`` wholesale: an
+#   operator-cancelled (``WorkflowCancelled``) or cascade-cancelled
+#   (``CancelledByPeerFailure``) child keeps its historical absorption
+#   semantics, so already-persisted operator-cancelled runs keep deriving the
+#   verdict their own root carries. ``IS NOT DISTINCT FROM`` rather than
+#   ``=``: a cancelled row whose ``error_class`` is NULL (the
+#   crash-during-cancel shape ``docs/guides/cancellation.md`` records) would
+#   make ``NOT (TRUE AND NULL)`` evaluate to NULL in ``WHERE ... AND``,
+#   falsely fencing that row out of absorption — the 3-valued trap.
+#
+# The EXISTS-any-absorbing-edge variant marked every mixed-policy failure
 # absorbed, and the derivation could never say 'failed' for a failed-closed
 # run — the envelope lied. ``{node}`` is the failed node's row alias.
 
@@ -255,11 +284,14 @@ _FENCED_BLOCKING_REASONS_SQL = "('failed_parent', 'orphan_parent', 'flow_dead')"
 
 
 def _child_unfenced_predicate(alias: str) -> str:
-    """The child row is not fenced out of the fan-in: a pending row blocked
-    with a terminal reason can never deliver its edge's absorption."""
+    """The child row can still deliver its edge's fan-in: it is neither a
+    pending row blocked with a terminal reason nor a join the sweep cancelled
+    because a parent terminalized cancelled."""
     return (
         f"NOT ({alias}.status = 'pending'"
         f" AND {alias}.metadata->>'blocking_reason' IN {_FENCED_BLOCKING_REASONS_SQL})"
+        f" AND NOT ({alias}.status = 'cancelled'"
+        f" AND {alias}.error_class IS NOT DISTINCT FROM '{CANCEL_ORIGIN_PARENT_CANCELLED}')"
     )
 
 
@@ -293,7 +325,7 @@ def absorbed_projection(node_alias: str, *, absorbed: str | None = None) -> str:
     probe = absorbed if absorbed is not None else absorbed_exists(node_alias)
     return (
         "CASE WHEN "
-        f"{node_alias}.status IN {_FAILURE_TERMINAL_STATUSES_SQL}\n"
+        f"{node_alias}.status IN {FAILURE_TERMINAL_STATUSES_SQL}\n"
         f"            THEN {probe}\n"
         "            ELSE FALSE\n"
         "       END"
@@ -321,19 +353,23 @@ def absorbed_projection(node_alias: str, *, absorbed: str | None = None) -> str:
 #
 # The failed-required companion is the blocked_required arm's trigger: a
 # failure terminal on a non-absorbing edge blocks the join with
-# 'failed_parent'. It excludes 'cancelled' (a cancelled parent stays
-# blocking_reason='join' — a cancel resolves nothing, it does not
-# fail the parent) and non-terminal statuses (a mid-ladder retry must
-# never trip blocked_required).
+# 'failed_parent'. It excludes 'cancelled' (a cancelled parent resolves
+# nothing, it does not fail the parent) and non-terminal statuses (a
+# mid-ladder retry must never trip blocked_required).
+#
+# A cancelled parent therefore leaves ONE cell no stamp resolves: the
+# sweep's ``cancelled_parent`` arm owns it and terminalizes the join row
+# itself (status 'cancelled', error_class 'CancelledByCancelledParent', the
+# parent named on the record) — a pending row here would hold its run live
+# forever and sit at the head of every join-wait batch. The row keeps
+# ``blocking_reason='join'`` as the joined-row family discriminator (the
+# map-progress readers exclude the family by it), which is why every block
+# classification gates that marker on ``status = 'pending'``.
 #
 # BOTH return a parenthesized group: AND binds tighter than OR in SQL, so
 # an unparenthesized OR-chain spliced after a site's own ``AND`` legs would
 # silently drop them from every leg but the first. The group makes each
 # predicate self-contained — a caller ANDs or ORs it without re-grouping.
-
-#: The statuses the failure class folds together (the same vocabulary
-#: absorbed_projection and WORKFLOW_ROOT_MAINTAIN_SQL's has_failed gate on).
-_FAILURE_TERMINAL_STATUSES_SQL = "('failed', 'crashed', 'abandoned')"
 
 
 def join_parent_unresolved_predicate(parent_alias: str, edge_alias: str) -> str:
@@ -354,7 +390,7 @@ def join_parent_failed_required_predicate(parent_alias: str, edge_alias: str) ->
     """The failed-required join parent-edge predicate (see the section comment)."""
     return (
         "(\n"
-        f"                 {parent_alias}.status IN {_FAILURE_TERMINAL_STATUSES_SQL}\n"
+        f"                 {parent_alias}.status IN {FAILURE_TERMINAL_STATUSES_SQL}\n"
         f"                 AND {edge_alias}.failure_policy NOT IN {_ABSORBING_POLICIES_SQL}\n"
         "             )"
     )
@@ -402,7 +438,9 @@ GROUP BY j.status
 # The 3am columns at the source: the row
 # also carries started_at (the running face's age source), the
 # failed_parent stamp (metadata.failed_parent — the dead parent's id,
-# named on the record by the failed-parent cascade), and the lease face's columns
+# named on the record by the failed-parent cascade), the sweep-cancelled
+# join's own attribution (metadata.cancelled_parent / cancelled_step), and
+# the lease face's columns
 # (lock_expires_at + last_heartbeat_at — the reclaim-requires-a-leader
 # marker's derivation input). Every status surface reads this query; the
 # columns at the source are one read — no CLI-side supplement fetch
@@ -446,6 +484,14 @@ SELECT j.id, j.step_key, j.map_index, j.status, j.deps_pending, j.parent_id,
             THEN extract(epoch from (j.started_at + j.start_to_close) - clock_timestamp())
             ELSE NULL END AS deadline_remaining_s,
        j.metadata->>'failed_parent' AS failed_parent,
+       -- THE SWEEP-CANCELLED JOIN'S ATTRIBUTION (the same 3am column family as
+       -- failed_parent): the parent the sweep found cancelled when it
+       -- terminalized this join (metadata.cancelled_parent /
+       -- cancelled_step, stamped beside error_class
+       -- 'CancelledByCancelledParent'). The why-stuck face names it where the
+       -- operator stands — never a hand-walk of wf_edge.
+       j.metadata->>'cancelled_parent' AS cancelled_parent,
+       j.metadata->>'cancelled_step' AS cancelled_step,
        j.lock_expires_at, j.last_heartbeat_at,
        j.code_version,
        """
@@ -518,7 +564,8 @@ ORDER BY j.id
 # member is classified explicitly, so a future one surfaces loudly instead
 # of silently folding into the queue bucket.
 WORKFLOW_PROGRESS_SQL = (
-    """\
+    (
+        """\
 WITH nodes AS MATERIALIZED (
     SELECT n.id, n.status, n.deps_pending, n.cancel_phase,
            (n.metadata ? 'hold') AS held,
@@ -528,8 +575,8 @@ WITH nodes AS MATERIALIZED (
     WHERE n.metadata ? 'flow_id'
       AND n.step_key IS NOT NULL AND n.step_key <> '__flow__'
       AND """
-    + ordinary_member_predicate("n")
-    + """
+        + ordinary_member_predicate("n")
+        + """
 ),
 roots AS MATERIALIZED (
     SELECT r.id, r.metadata->>'workflow' AS workflow
@@ -537,7 +584,7 @@ roots AS MATERIALIZED (
     WHERE r.step_key = '__flow__'
 ),
 failed_nodes AS MATERIALIZED (
-    SELECT id FROM nodes WHERE status IN ('failed', 'crashed', 'abandoned')
+    SELECT id FROM nodes WHERE status IN __failure_terminal_statuses__
 ),
 failed_ids AS MATERIALIZED (
     SELECT array_agg(id) AS ids FROM failed_nodes
@@ -550,8 +597,8 @@ edge_parents AS MATERIALIZED (
         FROM "{schema}".wf_edge e
         WHERE e.parent_id = ANY(fi.ids)
           AND e.failure_policy IN """
-    + _ABSORBING_POLICIES_SQL
-    + """
+        + _ABSORBING_POLICIES_SQL
+        + """
     ) e
     GROUP BY e.parent_id
 ),
@@ -563,8 +610,8 @@ absorbed AS MATERIALIZED (
         FROM "{schema}".jobs j2
         WHERE j2.id = ANY(ep.child_ids)
           AND """
-    + _child_unfenced_predicate("j2")
-    + """
+        + _child_unfenced_predicate("j2")
+        + """
         LIMIT 1
     ) hit ON TRUE
 )
@@ -574,10 +621,10 @@ SELECT COALESCE(rt.workflow, '_other_') AS workflow,
            WHEN n.status IN ('pending', 'scheduled') AND n.cancel_phase > 0
                THEN 'running'
            WHEN """
-    + absorbed_projection("n", absorbed="a.id IS NOT NULL")
-    + """
+        + absorbed_projection("n", absorbed="a.id IS NOT NULL")
+        + """
                THEN 'complete'
-           WHEN n.status IN ('failed', 'crashed', 'abandoned') THEN 'failed'
+           WHEN n.status IN __failure_terminal_statuses__ THEN 'failed'
            WHEN n.status = 'succeeded' THEN 'complete'
            WHEN n.status = 'cancelled' THEN 'cancelled'
            WHEN n.status = 'pending' AND (
@@ -595,7 +642,10 @@ JOIN roots rt ON rt.id = n.flow_id
 LEFT JOIN absorbed a ON a.id = n.id
 GROUP BY 1, 2
 """
-).replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
+    )
+    .replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
+    .replace("__failure_terminal_statuses__", FAILURE_TERMINAL_STATUSES_SQL)
+)
 
 
 # The per-map done/total (the counter's complement — "417/1000 · 3
@@ -733,7 +783,7 @@ per_flow AS (
            -- and the root finalize can never drift): a failed node whose
            -- failure the flow's fence never delivered is NOT absorbed.
            bool_or(
-               n.status IN ('failed', 'crashed', 'abandoned')
+               n.status IN __failure_terminal_statuses__
                AND NOT """
             + absorbed_exists("n")
             + """
@@ -747,7 +797,7 @@ per_flow AS (
            -- ledger row, named the wrong child). The §5.4 fence's causal
            -- record is the node rows' own truth.
            (array_agg(n.id ORDER BY n.finished_at DESC NULLS LAST, n.id DESC)
-               FILTER (WHERE n.status IN ('failed', 'crashed', 'abandoned')
+               FILTER (WHERE n.status IN __failure_terminal_statuses__
                        AND NOT """
             + absorbed_exists("n")
             + """))[1] AS failure_cause_id,
@@ -890,7 +940,7 @@ fenced_waiters AS (
         FROM {schema}.wf_edge e
         JOIN {schema}.jobs p ON p.id = e.parent_id
         WHERE e.child_id = fc.id
-          AND p.status = 'failed'
+          AND p.status IN __failure_terminal_statuses__
         ORDER BY p.id
         LIMIT 1
     ) fp ON true
@@ -933,6 +983,7 @@ __released_run_slots__SELECT (SELECT count(*)::int FROM maintained) AS roots_upd
             released_run_slots_cte("SELECT id FROM maintained") + "\n",
         )
         .replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
+        .replace("__failure_terminal_statuses__", FAILURE_TERMINAL_STATUSES_SQL)
     )
 
 
