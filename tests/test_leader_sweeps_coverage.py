@@ -106,23 +106,29 @@ async def test_emit_marker_sweep_declares_the_dispatchers_pooler_topology(
     assert seen == [True]
 
 
-async def test_wf_join_rederive_call_counts_a_cancelled_parent_batch_as_work(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "counted_field",
+    [
+        pytest.param("cancelled_parent", id="unreachable-joins"),
+        pytest.param("barriers_cancelled_source", id="cancelled-source-barriers"),
+    ],
+)
+async def test_wf_join_rederive_call_counts_a_terminalizing_batch_as_work(
+    monkeypatch: pytest.MonkeyPatch, counted_field: str
 ) -> None:
-    """``wf_join_rederive_call`` must report a cancelled-parent batch as work.
+    """``wf_join_rederive_call`` must report a terminalizing batch as work.
 
-    The sweep terminalizes one bounded batch of unreachable joins per
-    statement, so a burst deeper than ``event_writer_batch_size`` only clears
-    within one tick if the drain sees it. ``roots_updated`` cannot stand in:
-    a run whose unreachable join sits beside live work has no root to
-    terminalize, so the count is the only signal that the pass did anything.
-    An omitted field leaves every join past the first batch waiting for the
-    next ``sweep_interval``.
+    Each arm resolves one bounded batch per statement, so a burst deeper than
+    ``event_writer_batch_size`` only clears within one tick if the drain sees
+    it. ``roots_updated`` cannot stand in: a run whose terminalized row sits
+    beside live work has no root to terminalize, so the count is the only
+    signal that the pass did anything. An omitted field leaves every row past
+    the first batch waiting for the next ``sweep_interval``.
 
     The sweep itself is stubbed (the arithmetic is what this unit owns); its
     real writes are covered against PostgreSQL by
-    ``tests/test_wf_sweep_terminal_accounting.py`` and the batch-progress
-    probes.
+    ``tests/test_wf_sweep_terminal_accounting.py``, the batch-progress probes,
+    and the cancelled-source barrier's own runtime test.
     """
 
     from taskq.workflows import _sweep, engine
@@ -154,13 +160,13 @@ async def test_wf_join_rederive_call_counts_a_cancelled_parent_batch_as_work(
         del pool, wsql, orphan_blocking_reason, failed_parent_blocking_reason
         del flow_dead_blocking_reason
         calls.append(batch_size)
-        # The first pass terminalizes one unreachable join; the drain's second
-        # pass finds nothing left — the batch shape a deep burst produces.
+        # The first pass terminalizes one batch; the drain's second pass finds
+        # nothing left — the shape a deep burst produces.
         return _sweep.SweepResult(
             blocked=0,
             reconciled=0,
             firable=0,
-            cancelled_parent=1 if len(calls) == 1 else 0,
+            **{counted_field: 1 if len(calls) == 1 else 0},
         )
 
     monkeypatch.setattr(_sweep, "sweep_join_rederive", _rederive_stub)
@@ -180,8 +186,8 @@ async def test_wf_join_rederive_call_counts_a_cancelled_parent_batch_as_work(
         await wait_for_condition(
             lambda: len(calls) >= 2,
             description=(
-                "a cancelled-parent batch must engage the in-tick drain: the "
-                "returned work count must include summary.cancelled_parent"
+                "a terminalizing batch must engage the in-tick drain: the "
+                f"returned work count must include summary.{counted_field}"
             ),
             timeout=2.0,
         )
@@ -191,7 +197,7 @@ async def test_wf_join_rederive_call_counts_a_cancelled_parent_batch_as_work(
     assert calls == [deps.settings.event_writer_batch_size] * 2, (
         "expected the initial pass plus exactly one drain pass (both at the "
         "configured batch bound), got "
-        f"{calls} — a return value omitting summary.cancelled_parent clears one "
+        f"{calls} — a return value omitting summary.{counted_field} clears one "
         "batch per sweep_interval instead of one tick"
     )
 

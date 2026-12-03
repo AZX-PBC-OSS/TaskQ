@@ -347,15 +347,15 @@ cancelled_parent_events AS (
 -- transaction holds.
 flow_fenced AS (
     UPDATE {schema}.jobs j
-    SET metadata = j.metadata
-        || jsonb_build_object(
+    SET metadata = (j.metadata - 'failed_parent' - 'failed_step')
+        || jsonb_strip_nulls(jsonb_build_object(
                'blocking_reason',
                CASE WHEN cand.parent_id IS NOT NULL THEN $3::text ELSE $4::text END,
                'failed_parent',
                cand.parent_id,
                'failed_step',
                cand.step_key
-           )
+           ))
     FROM (
         SELECT jj.id, fp.parent_id, fp.step_key
         FROM {schema}.jobs jj

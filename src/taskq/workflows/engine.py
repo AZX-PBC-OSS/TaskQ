@@ -732,9 +732,11 @@ async def _run_tx2(
       already terminal, so its decrement was always a no-op.)
 
     *chain_barrier_probe* rides a barrier-declaring run's terminal (the
-    caller gates it on the node carrying no fork): a success terminal asks the
-    armed barrier whether its chain has drained, and a failed terminal stamps
-    the barrier fail-closed naming this row. A barrier-free run pays nothing.
+    caller gates it on the node carrying no fork): a success or cancel terminal
+    asks the armed barrier to settle (release on a drained chain, the
+    cancelled-source terminal when the source was cancelled), and a failed
+    terminal stamps the barrier fail-closed naming this row. A barrier-free run
+    pays nothing.
     """
     async with conn.transaction():
         if outcome == "failed":
@@ -788,15 +790,15 @@ async def _run_tx2(
                 fired.append(result)
         if chain_barrier_probe:
             # The armed barrier's own settle, in this terminal's transaction:
-            # the release (or the fail-closed fence) commits with the terminal
-            # that made it decidable, so no later reader sees a drained chain
-            # beside a still-armed barrier. The report travels back to the
-            # caller, which publishes its telemetry only after the commit —
-            # this transaction can still roll back (the deadlock retry is the
-            # common case), and a settlement that never committed must leave
-            # no counter behind.
+            # the release, the cancelled-source terminal (or the fail-closed
+            # fence) commits with the terminal that made it decidable, so no
+            # later reader sees a decided chain beside a still-armed barrier.
+            # The report travels back to the caller, which publishes its
+            # telemetry only after the commit — this transaction can still
+            # roll back (the deadlock retry is the common case), and a
+            # settlement that never committed must leave no counter behind.
             from taskq.workflows._barrier import (
-                release_ready_chain_barriers,
+                settle_flow_chain_barriers,
                 stamp_failed_chain_barrier,
             )
 
@@ -809,11 +811,11 @@ async def _run_tx2(
                     step_key=step_key,
                     failed_node_id=parent_id,
                 )
-            elif outcome == "succeeded":
-                settle = await release_ready_chain_barriers(conn, wsql, flow_id=flow_id)
             else:
-                settle = None
-            if settle is not None and barrier_settles is not None:
+                # ``succeeded`` or ``cancelled``: the chain source reached a
+                # state the barrier settles from.
+                settle = await settle_flow_chain_barriers(conn, wsql, flow_id=flow_id)
+            if barrier_settles is not None:
                 barrier_settles.append(settle)
         return hits, tuple(fired)
 

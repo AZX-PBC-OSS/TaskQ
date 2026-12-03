@@ -4,7 +4,9 @@ An armed barrier row has ``status = 'pending'``, ``deps_pending > 0``, and
 ``metadata @> '{"blocking_reason": "chain_barrier"}'`` with no ``wf_edge`` from
 its source. Every settlement transitions the row under its own row lock:
 release (zero counter, strip marker, record ``wf_join_fire``), ``failed_parent``
-fence, or ``flow_dead`` fence.
+fence, ``flow_dead`` fence, or — when the chain source was cancelled — the
+terminal a cancelled parent leaves (``status = 'cancelled'`` with the
+``CancelledByCancelledParent`` contract every reader already understands).
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from typing import Final
 __all__ = [
     "BLOCKING_REASON_CHAIN_BARRIER",
     "CHAIN_BARRIER_LOCK_CANDIDATES_SQL",
-    "CHAIN_BARRIER_RELEASE_PROBE_SQL",
+    "CHAIN_BARRIER_SETTLE_PROBE_SQL",
     "CHAIN_BARRIER_SETTLE_SQL",
     "CHAIN_BARRIER_SUMMARY_SQL",
     "CHAIN_BARRIER_SWEEP_CANDIDATES_SQL",
@@ -105,7 +107,7 @@ def _probe_joins(flow: str, source_key: str, step_keys: str) -> str:
         ") root ON true\n"
         "-- Static source row (map_index IS NULL matches jobs_wf_static_step_idx).\n"
         "LEFT JOIN LATERAL (\n"
-        "    SELECT s.status\n"
+        "    SELECT s.id AS source_id, s.status\n"
         "    FROM {schema}.jobs s\n"
         "    WHERE (s.metadata->>'flow_id')::uuid = " + flow + "\n"
         "      AND s.metadata ? 'flow_id'\n"
@@ -148,8 +150,10 @@ def _probe_joins(flow: str, source_key: str, step_keys: str) -> str:
     )
 
 
-#: Reactive probe ($1 = flow_id): armed barriers whose source succeeded.
-CHAIN_BARRIER_RELEASE_PROBE_SQL = (
+#: Reactive probe ($1 = flow_id): armed barriers whose source reached a
+#: settlement-deciding terminal (succeeded -> release, cancelled -> the
+#: cancelled-source terminal).
+CHAIN_BARRIER_SETTLE_PROBE_SQL = (
     """\
 SELECT j.id
 FROM {schema}.jobs j
@@ -167,7 +171,7 @@ WHERE """
   AND """
     + _armed("j")
     + """
-  AND src.status = 'succeeded'
+  AND src.status IN ('succeeded', 'cancelled')
 """
 )
 
@@ -285,8 +289,9 @@ WITH armed AS (
     + """
 ),
 facts AS (
-    SELECT a.id, a.step_key, a.queue, a.flow_id,
+    SELECT a.id, a.step_key, a.queue, a.flow_id, a.source_key,
            root.status::text AS root_status,
+           src.source_id,
            src.status::text AS source_status,
            failed.failed_id, failed.failed_step,
            live.id AS live_row_id
@@ -306,7 +311,9 @@ ready AS (
 released AS (
     UPDATE {schema}.jobs j
     SET deps_pending = 0,
-        metadata = j.metadata - 'blocking_reason'
+        -- The episode is over: the failure attribution belongs to it, never to
+        -- the released row's next wait.
+        metadata = j.metadata - 'blocking_reason' - 'failed_parent' - 'failed_step'
     FROM ready r
     WHERE j.id = r.id
       -- Re-check armed marker under EPQ so a release never overwrites a committed fence.
@@ -324,7 +331,8 @@ fired AS (
 ),
 fenced AS (
     UPDATE {schema}.jobs j
-    SET metadata = j.metadata || jsonb_strip_nulls(jsonb_build_object(
+    SET metadata = (j.metadata - 'failed_parent' - 'failed_step')
+        || jsonb_strip_nulls(jsonb_build_object(
             'blocking_reason',
             CASE WHEN f.failed_id IS NOT NULL THEN 'failed_parent' ELSE 'flow_dead' END,
             'failed_parent', f.failed_id,
@@ -346,18 +354,74 @@ fenced AS (
               j.id AS id,
               (j.metadata->>'flow_id')::uuid AS flow_id
 ),
+-- THE CANCELLED-SOURCE TERMINAL: the chain's source was cancelled and no
+-- chain row failed or is still live, so this barrier can never release and no
+-- fence arm can re-open it. A cancelled source resolves nothing (the sweep's
+-- ``cancelled_parent`` arm states the same contract for joins), so the
+-- barrier takes that arm's terminal disposition: cancelled, attributed to the
+-- source that stopped it, with the audit row every terminal write carries.
+-- Its ``wf_edge`` consumers are cancelled by the next sweep pass and the run
+-- derives a truthful verdict instead of resting ``running`` on a row no seat
+-- can settle.
+cancelled_source AS (
+    UPDATE {schema}.jobs j
+    SET status = 'cancelled'::"{schema}".job_status,
+        finished_at = clock_timestamp(),
+        -- The reserved source dependency is terminal, and the armed episode's
+        -- markers (barrier/failure stamps, emit reservation) belong to a wait
+        -- that will never resolve.
+        deps_pending = 0,
+        error_class = 'CancelledByCancelledParent',
+        metadata = (j.metadata - 'blocking_reason' - 'failed_parent' - 'failed_step'
+                    - 'wf_emit_reservation' - 'wf_caller_emit_hold')
+            || jsonb_build_object(
+                   'cancelled_parent', f.source_id,
+                   'cancelled_step', f.source_key
+               )
+    FROM facts f
+    WHERE j.id = f.id
+      AND f.failed_id IS NULL
+      AND f.root_status = 'running'
+      AND f.source_status = 'cancelled'
+      AND f.live_row_id IS NULL
+      -- Re-check armed marker under EPQ so this terminal never overwrites a
+      -- release or a fence committed beside it.
+      AND """
+    + _armed("j")
+    + """
+    RETURNING j.id AS id, (j.metadata->>'flow_id')::uuid AS flow_id,
+              j.error_class AS error_class,
+              j.metadata->>'cancelled_parent' AS cancelled_parent,
+              j.metadata->>'cancelled_step' AS cancelled_step
+),
+cancelled_source_events AS (
+    INSERT INTO {schema}.job_events (job_id, occurred_at, kind, detail)
+    SELECT c.id, clock_timestamp(), 'state_change',
+           jsonb_build_object(
+               'from_state', 'pending',
+               'to_state', 'cancelled',
+               'error_class', c.error_class,
+               'cancelled_parent', c.cancelled_parent,
+               'cancelled_step', c.cancelled_step
+           )
+    FROM cancelled_source c
+),
 settled AS (
     SELECT 'released'::text AS outcome, r.id, r.flow_id, r.queue
     FROM released r
     UNION ALL
     SELECT f.outcome, f.id, f.flow_id, NULL::text
     FROM fenced f
+    UNION ALL
+    SELECT 'cancelled_source'::text, c.id, c.flow_id, NULL::text
+    FROM cancelled_source c
 )
 SELECT count(*) FILTER (WHERE s.outcome = 'released')::int AS released,
        COALESCE(array_agg(DISTINCT s.queue) FILTER (WHERE s.outcome = 'released'),
                 '{}'::text[]) AS released_queues,
        count(*) FILTER (WHERE s.outcome = 'failed_parent')::int AS fenced_failed_parent,
        count(*) FILTER (WHERE s.outcome = 'flow_dead')::int AS fenced_flow_dead,
+       count(*) FILTER (WHERE s.outcome = 'cancelled_source')::int AS cancelled_source,
        COALESCE(array_agg(s.id ORDER BY s.id)
                     FILTER (WHERE s.outcome = 'released'), '{}'::uuid[]) AS released_ids,
        COALESCE(array_agg(DISTINCT s.flow_id)
@@ -370,7 +434,13 @@ SELECT count(*) FILTER (WHERE s.outcome = 'released')::int AS released,
        COALESCE(array_agg(s.id ORDER BY s.id)
                     FILTER (WHERE s.outcome = 'flow_dead'), '{}'::uuid[]) AS flow_dead_ids,
        COALESCE(array_agg(DISTINCT s.flow_id)
-                    FILTER (WHERE s.outcome = 'flow_dead'), '{}'::uuid[]) AS flow_dead_flow_ids
+                    FILTER (WHERE s.outcome = 'flow_dead'), '{}'::uuid[]) AS flow_dead_flow_ids,
+       COALESCE(array_agg(s.id ORDER BY s.id)
+                    FILTER (WHERE s.outcome = 'cancelled_source'), '{}'::uuid[])
+           AS cancelled_source_ids,
+       COALESCE(array_agg(DISTINCT s.flow_id)
+                    FILTER (WHERE s.outcome = 'cancelled_source'), '{}'::uuid[])
+           AS cancelled_source_flow_ids
 FROM settled s
 """
 )

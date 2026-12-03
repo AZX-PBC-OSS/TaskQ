@@ -81,7 +81,7 @@ class _Claim:
             claim_lease=lease,
         )
 
-    def ctx(self) -> wf.StepContext:
+    def ctx(self, *, max_in_flight: int | None = None) -> wf.StepContext:
         return build_step_context(
             flow_id=self.flow_id,
             job_id=self.source_id,
@@ -94,6 +94,7 @@ class _Claim:
             worker_id=self.worker_id,
             is_chain_source=True,
             lock_lease=_LEASE,
+            max_in_flight=max_in_flight,
         )
 
     async def obs(self, conn: Any) -> dict[str, Any]:
@@ -174,6 +175,53 @@ async def test_caller_commit_atomically_lands_app_write_children_and_cursor(
 
     assert await c.summary(wf_conn) == (["app-row"], 3, 3, {"page": 1}, True)
     assert float((await c.obs(wf_conn))["lease_s"]) > 50.0
+
+
+async def test_caller_jsonb_codec_round_trips_payload_metadata_and_cursor_as_objects(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+    module_pg_schema: Any,
+) -> None:
+    """A caller pool's JSONB codec cannot turn page documents into JSON strings.
+
+    The emit binds payload/metadata text-first precisely so a pool configured
+    with ``json.dumps``/``json.loads`` sees the same stored shape as an
+    uncustomized pool. Assert the decoded objects, not merely the row counts:
+    a nested JSON string would preserve those counts while corrupting the page.
+    """
+
+    async def _register_jsonb_codec(conn: asyncpg.Connection) -> None:
+        await conn.set_type_codec(
+            "jsonb", schema="pg_catalog", encoder=json.dumps, decoder=json.loads
+        )
+
+    codec_pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, setup=_register_jsonb_codec)
+    try:
+        c = await _claim(wf_conn, codec_pool, wf_schema, wf_sql)
+        async with codec_pool.acquire() as caller, caller.transaction():
+            await c.emit(
+                [0, 1],
+                {"page": 0, "checkpoint": {"committed": True}},
+                conn=caller,
+                max_in_flight=3,
+            )
+
+        async with codec_pool.acquire() as reader:
+            observed = await c.obs(reader)
+            assert observed["cursor"] == {"page": 0, "checkpoint": {"committed": True}}
+            rows = await reader.fetch(
+                f'SELECT payload, metadata FROM "{wf_schema}".jobs '
+                "WHERE parent_id = $1 AND step_key = 'screen' ORDER BY map_index",
+                c.source_id,
+            )
+            assert len(rows) == 2
+            for index, row in enumerate(rows):
+                assert row["payload"] == {"application": {"app_id": index}}
+                assert isinstance(row["metadata"], dict)
+                assert row["metadata"]["flow_id"] == str(c.flow_id)
+    finally:
+        await codec_pool.close()
 
 
 async def test_caller_rollback_discards_app_write_children_and_cursor(
@@ -300,6 +348,89 @@ async def test_caller_misuse_wrong_database_and_trigger_search_path_refused(
     assert await c.summary(wf_conn) == ([], 0, 0, None, False)
 
 
+async def test_caller_path_statements_resolve_catalog_operators_under_a_decoy_schema(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+    module_pg_schema: Any,
+) -> None:
+    """The caller-run emit path must resolve ``pg_catalog``'s operators.
+
+    A caller's connection may carry any ``search_path``. A schema that defines
+    its own ``@>``/``?`` operators wins name resolution over ``pg_catalog`` for
+    an unqualified expression, so the decoy here raises: every caller-path
+    statement is either catalog-qualified (the round trip below succeeds) or it
+    fails loudly on the decoy instead of silently answering from a shadowed
+    operator. The controls prove the decoy really is what an unqualified
+    expression reaches.
+    """
+    c = await _claim(wf_conn, wf_pool, wf_schema, wf_sql)
+    decoy = f"opdecoy_{new_uuid().hex[:8]}"
+    await wf_conn.execute(
+        f'CREATE SCHEMA "{decoy}"; '
+        f'CREATE FUNCTION "{decoy}".boom(jsonb, jsonb) RETURNS boolean '
+        "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
+        f'CREATE FUNCTION "{decoy}".boom(jsonb, text) RETURNS boolean '
+        "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
+        f'CREATE OPERATOR "{decoy}".@> (LEFTARG = jsonb, RIGHTARG = jsonb, '
+        f'FUNCTION = "{decoy}".boom); '
+        f'CREATE OPERATOR "{decoy}".? (LEFTARG = jsonb, RIGHTARG = text, '
+        f'FUNCTION = "{decoy}".boom); '
+        f'CREATE FUNCTION "{decoy}".boom_text(jsonb, text) RETURNS text '
+        "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
+        f'CREATE OPERATOR "{decoy}".->> (LEFTARG = jsonb, RIGHTARG = text, '
+        f'FUNCTION = "{decoy}".boom_text); '
+        f'CREATE FUNCTION "{decoy}".boom_text_text(text, text) RETURNS boolean '
+        "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
+        f'CREATE OPERATOR "{decoy}".<> (LEFTARG = text, RIGHTARG = text, '
+        f'FUNCTION = "{decoy}".boom_text_text); '
+        f'CREATE OPERATOR "{decoy}".= (LEFTARG = text, RIGHTARG = text, '
+        f'FUNCTION = "{decoy}".boom_text_text); '
+        f'CREATE FUNCTION "{decoy}".boom_int4(integer, integer) RETURNS boolean '
+        "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
+        f'CREATE FUNCTION "{decoy}".boom_int8(bigint, bigint) RETURNS boolean '
+        "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
+        f'CREATE OPERATOR "{decoy}".> (LEFTARG = integer, RIGHTARG = integer, '
+        f'FUNCTION = "{decoy}".boom_int4); '
+        f'CREATE OPERATOR "{decoy}".> (LEFTARG = bigint, RIGHTARG = bigint, '
+        f'FUNCTION = "{decoy}".boom_int8); '
+        f'CREATE OPERATOR "{decoy}".>= (LEFTARG = bigint, RIGHTARG = bigint, '
+        f'FUNCTION = "{decoy}".boom_int8)'
+    )
+    caller = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        for probe in (
+            "SELECT '{}'::jsonb @> '{}'::jsonb",
+            "SELECT '{}'::jsonb ? 'flow_id'",
+            "SELECT '{}'::jsonb ->> 'flow_id'",
+            "SELECT 'a' <> 'b'",
+            "SELECT 'a' = 'b'",
+            "SELECT 2 > 1",
+            "SELECT 2::bigint > 1::bigint",
+            "SELECT 2::bigint >= 1::bigint",
+        ):
+            async with caller.transaction():
+                await caller.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+                with pytest.raises(asyncpg.RaiseError, match="decoy operator resolved"):
+                    await caller.execute(probe)
+
+        async with caller.transaction():
+            await caller.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+            ctx = c.ctx(max_in_flight=3)
+            assert await ctx.cursor(conn=caller) == {}
+            kids = await ctx.emit_batch(
+                page_children([0, 1], c.flow_id), cursor={"page": 0}, conn=caller
+            )
+            assert len(kids) == 2
+            assert await ctx.cursor(conn=caller) == {"page": 0}
+    finally:
+        await caller.close()
+        await wf_conn.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
+
+    assert await c.summary(wf_conn) == ([], 2, 2, {"page": 0}, True)
+
+
 async def test_caller_backpressure_and_reserved_arm_precheck_before_lock(
     wf_conn: asyncpg.Connection,
     wf_pool: asyncpg.Pool,
@@ -396,6 +527,101 @@ async def test_hold_mark_sweep1_deferral_and_lease_renewal_visibility(
         == 1
     )
     assert (await c.obs(wf_conn))["status"] == "pending"
+
+
+async def test_overlapping_caller_units_on_one_connection_are_refused(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, wf_sql: WorkflowSql
+) -> None:
+    """One connection carries ONE caller-owned unit at a time.
+
+    asyncpg keeps one transaction per connection, so a second caller-owned unit
+    that enters while the first is still in flight would silently become part
+    of the first's transaction. The refusal is the contract; the sequential
+    control proves the same connection is reusable once the unit finishes.
+    """
+    c = await _claim(wf_conn, wf_pool, wf_schema, wf_sql)
+    ctx = c.ctx()
+    async with wf_pool.acquire() as caller, caller.transaction():
+        outcomes = await asyncio.gather(
+            c.emit([0], {"page": 0}, conn=caller),
+            c.emit([1], {"page": 0}, conn=caller),
+            return_exceptions=True,
+        )
+        refused = [o for o in outcomes if isinstance(o, wf.EmitTransactionError)]
+        landed = [o for o in outcomes if not isinstance(o, BaseException)]
+        assert len(refused) == 1 and len(landed) == 1, outcomes
+        assert "own connection" in str(refused[0])
+
+    # Sequential reuse on the same connection is the supported shape.
+    async with wf_pool.acquire() as caller, caller.transaction():
+        await c.emit([2], {"page": 1}, conn=caller)
+        assert await ctx.cursor(conn=caller) == {"page": 1}
+    assert await c.summary(wf_conn) == ([], 2, 2, {"page": 1}, True)
+
+
+async def test_admission_lock_outlives_the_page_savepoint_until_the_outer_commit(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, wf_sql: WorkflowSql
+) -> None:
+    """The run's admission lock is the OUTER transaction's, not the page's.
+
+    A caller-owned page runs under a savepoint that it releases when it
+    finishes; the run's admission arbitration lock is transaction-scoped, so it
+    must still be held after that release and only drop at the outer
+    commit/rollback. A savepoint-scoped lock would let a second page of the
+    same run interleave between the first page's release and its commit.
+    """
+    c = await _claim(wf_conn, wf_pool, wf_schema, wf_sql)
+    ctx = c.ctx()
+    async with wf_pool.acquire() as caller:
+        assert await _locks(caller) == 0
+        async with caller.transaction():
+            await c.emit([0], {"page": 0}, conn=caller)
+            assert await _locks(caller) == 1, "the page's savepoint released the run's lock"
+        assert await _locks(caller) == 0
+        async with caller.transaction():
+            assert await ctx.cursor(conn=caller) == {"page": 0}
+        assert await _locks(caller) == 0
+
+    with pytest.raises(RuntimeError, match="abort"):
+        async with wf_pool.acquire() as caller, caller.transaction():
+            await c.emit([1], {"page": 1}, conn=caller)
+            assert await _locks(caller) == 1
+            raise RuntimeError("abort")
+    assert await c.summary(wf_conn) == ([], 1, 1, {"page": 0}, True)
+
+
+async def test_packaged_run_refuses_caller_emit_and_keeps_the_cursor_read(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """``workflows.run()`` carries no claim lease: conn= emit refuses, cursor reads.
+
+    The packaged dev driver builds no lease, and the caller-owned cursor
+    checkpoint re-stamps one — so the emit is refused before any write while
+    the read-only cursor access on the same connection stays available.
+    """
+    name, app = f"packaged_run_lease_{new_uuid().hex[:8]}", wf.WorkflowApp()
+    chain = _leaf_chain("packaged")
+    observed: list[object] = []
+
+    async def _source(ctx: wf.StepContext) -> None:
+        async with wf_pool.acquire() as conn, conn.transaction():
+            observed.append(await ctx.cursor(conn=conn))
+            child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"t-{ctx.flow_id}")
+            try:
+                await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)
+            except wf.EmitTransactionError as exc:
+                observed.append(str(exc))
+
+    @app.workflow(name)
+    def _wf() -> wf.Promise[object]:
+        return wf.build(wf.chain_source(chain, _source, key="src"))
+
+    result = await wf.run(app.get(name), wf_pool, wf_schema)
+
+    assert len(observed) == 2, observed
+    assert observed[0] == {}
+    assert "no claim lease" in str(observed[1])
+    assert result.flow_id is not None
 
 
 async def test_hold_mark_stripped_by_shutdown_drain_and_retry_rearm(

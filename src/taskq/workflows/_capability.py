@@ -242,13 +242,19 @@ _TRIGGER_WHEN_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 
+_PG_CATALOG_OP_RE: Final[re.Pattern[str]] = re.compile(
+    r"OPERATOR\(pg_catalog\.([^()]+)\)", re.IGNORECASE
+)
+
+
 def _normalize_sql_expr(expr: str) -> str:
     """Normalize a ``pg_get_expr`` fragment outside single-quoted string literals.
 
-    Strips PostgreSQL type casts (``::text``, ``::"schema".job_status``,
-    ``::integer``, ``::bigint``, ``::jsonb``, ``::uuid``), identifier double
-    quotes, and grouping parentheses outside string literals, lowercases SQL
-    tokens outside string literals, and collapses whitespace.
+    Unwraps ``OPERATOR(pg_catalog.<op>)`` deparses, strips PostgreSQL type casts
+    (``::text``, ``::"schema".job_status``, ``::integer``, ``::bigint``,
+    ``::jsonb``, ``::uuid``), identifier double quotes, and grouping parentheses
+    outside string literals, lowercases SQL tokens outside string literals, and
+    collapses whitespace.
     """
     parts: list[str] = []
     pos = 0
@@ -264,7 +270,8 @@ def _normalize_sql_expr(expr: str) -> str:
 
 
 def _normalize_sql_non_literal(chunk: str) -> str:
-    cleaned = _SQL_TYPE_CAST_RE.sub("", chunk)
+    cleaned = _PG_CATALOG_OP_RE.sub(r"\1", chunk)
+    cleaned = _SQL_TYPE_CAST_RE.sub("", cleaned)
     cleaned = cleaned.replace('"', "").replace("(", " ").replace(")", " ")
     return cleaned.lower()
 

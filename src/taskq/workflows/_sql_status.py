@@ -497,15 +497,22 @@ SELECT j.id, j.step_key, j.map_index, j.status, j.deps_pending, j.parent_id,
        j.metadata->>'cancelled_parent' AS cancelled_parent,
        j.metadata->>'cancelled_step' AS cancelled_step,
        -- THE BARRIER FACE: whether this row sits behind (or is) a chain
-       -- barrier. The create stamps 'wf_post_barrier' on every downstream
-       -- node and 'wf_barrier_source' on the barrier; the CLI's flow_dead
-       -- remedy reads the pair to tell a retry-recoverable post-barrier row
-       -- from an ordinary join whose root died.
+       -- barrier, which barriers a downstream row waits on, and — on the
+       -- barrier row itself — the source and chain it drains. The create
+       -- stamps 'wf_post_barrier' downstream, 'wf_barrier_source' +
+       -- 'wf_barrier_steps' on the barrier; the CLI's flow_dead remedy reads
+       -- them to decide which shipped retry can actually re-arm the barrier,
+       -- so it never offers an unrelated sibling and never claims a remedy
+       -- for a source retry cannot re-open.
        (j.metadata ? 'wf_post_barrier' OR j.metadata ? 'wf_barrier_source')
            AS post_barrier,
        CASE WHEN jsonb_typeof(j.metadata->'wf_post_barrier') = 'array'
             THEN ARRAY(SELECT jsonb_array_elements_text(j.metadata->'wf_post_barrier'))
             ELSE '{}'::text[] END AS post_barrier_keys,
+       j.metadata->>'wf_barrier_source' AS barrier_source,
+       CASE WHEN jsonb_typeof(j.metadata->'wf_barrier_steps') = 'array'
+            THEN ARRAY(SELECT jsonb_array_elements_text(j.metadata->'wf_barrier_steps'))
+            ELSE '{}'::text[] END AS barrier_step_keys,
        j.lock_expires_at, j.last_heartbeat_at,
        j.code_version,
        """
@@ -965,12 +972,13 @@ fenced_candidates AS (
 ),
 fenced_waiters AS (
     UPDATE {schema}.jobs j
-    SET metadata = j.metadata || jsonb_build_object(
+    SET metadata = (j.metadata - 'failed_parent' - 'failed_step')
+        || jsonb_strip_nulls(jsonb_build_object(
             'blocking_reason',
             CASE WHEN fp.parent_id IS NOT NULL THEN 'failed_parent' ELSE 'flow_dead' END,
             'failed_parent', fp.parent_id,
             'failed_step', fp.step_key
-        )
+        ))
     FROM fenced_candidates fc
     LEFT JOIN LATERAL (
         SELECT p.id AS parent_id, p.step_key

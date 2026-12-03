@@ -518,27 +518,145 @@ def deferral_metric_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricRea
 
 
 async def _seed_deferral_row(
-    conn: object, schema: str, *, actor: str, expired_s: float = 10.0
+    conn: object,
+    schema: str,
+    *,
+    actor: str,
+    expired_s: float = 10.0,
+    heartbeat_timeout_s: float | None = None,
+    heartbeat_elapsed_s: float = 120.0,
+    mark: bool = True,
 ) -> UUID:
-    """Seed one expired-lease candidate carrying ``wf_caller_emit_hold``."""
+    """Seed one expired-lease (or elapsed-heartbeat-deadline) candidate.
+
+    ``expired_s`` is how long ago the lease expired (negative keeps it live, the
+    heartbeat-deadline shape); ``heartbeat_timeout_s`` declares the per-job
+    deadline and ``heartbeat_elapsed_s`` how long ago the last beat landed.
+    """
     job_id = new_uuid()
-    metadata = '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f", "wf_caller_emit_hold": true}'
+    metadata = (
+        '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f", "wf_caller_emit_hold": true}'
+        if mark
+        else '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f"}'
+    )
     await conn.execute(  # type: ignore[attr-defined]  # Why: the helper takes the fixture's asyncpg connection.
         f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier, rendered only after apply_pending created it.
         "(id, actor, queue, payload, status, max_attempts, retry_kind, attempt, "
         " scheduled_at, locked_by_worker, lock_expires_at, started_at, step_key, "
-        " deps_pending, metadata, fairness_key) "
+        " deps_pending, metadata, fairness_key, heartbeat_timeout, last_heartbeat_at) "
         "VALUES ($1, $2, 'default', '{}'::jsonb, 'running', 3, 'transient', 1, "
         " clock_timestamp(), NULL, "
         " clock_timestamp() - make_interval(secs => $4::double precision), "
-        " clock_timestamp() - interval '30 seconds', 'source', 0, $3::jsonb, $5)",
+        " clock_timestamp() - interval '30 seconds', 'source', 0, $3::jsonb, $5, "
+        " CASE WHEN $6::double precision IS NULL THEN interval '0'"
+        "      ELSE make_interval(secs => $6::double precision) END, "
+        " clock_timestamp() - make_interval(secs => $7::double precision))",
         job_id,
         actor,
         metadata,
         expired_s,
         "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f",
+        heartbeat_timeout_s,
+        heartbeat_elapsed_s,
     )
     return job_id
+
+
+@pytest.mark.integration
+async def test_heartbeat_deadline_deferral_spends_the_mark_and_grants_the_lease(
+    deferral_metric_reader: InMemoryMetricReader,
+    pg_dsn: str,
+) -> None:
+    """A marked row whose per-job heartbeat deadline has passed is deferred.
+
+    With a live ``lock_expires_at`` and an elapsed ``heartbeat_timeout``, the
+    sweep's heartbeat-deadline arm reclaims an unmarked row (the control below)
+    while deferring a row carrying ``wf_caller_emit_hold``: spending the mark,
+    refreshing ``last_heartbeat_at``, and granting the configured lease.
+    """
+    import asyncpg
+
+    from taskq.backend._sweeps import sweep_expired_locks
+    from taskq.migrate import apply_pending
+
+    schema = f"torc_hbdef_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await apply_pending(conn, schema=schema)
+        grant = timedelta(seconds=45)
+        marked = await _seed_deferral_row(
+            conn,
+            schema,
+            actor="heartbeat_builder",
+            expired_s=-600.0,
+            heartbeat_timeout_s=30.0,
+            heartbeat_elapsed_s=120.0,
+        )
+        reclaimed_control = await _seed_deferral_row(
+            conn,
+            schema,
+            actor="control_builder",
+            expired_s=-600.0,
+            heartbeat_timeout_s=30.0,
+            heartbeat_elapsed_s=120.0,
+            mark=False,
+        )
+
+        swept = await sweep_expired_locks(
+            conn,  # type: ignore[arg-type]  # Why: asyncpg.Connection satisfies ConnLike.
+            _GRACE,
+            _GRACE,
+            schema=schema,
+            claim_lease=grant,
+        )
+        assert swept == 1, (
+            f"the unmarked heartbeat-deadline control was not reclaimed; got {swept!r}"
+        )
+
+        marked_row = await conn.fetchrow(
+            f"SELECT status::text AS status, metadata, "  # noqa: S608
+            "EXTRACT(epoch FROM (lock_expires_at - clock_timestamp())) AS remaining_s, "
+            "EXTRACT(epoch FROM (clock_timestamp() - last_heartbeat_at)) AS heartbeat_age_s "
+            f'FROM "{schema}".jobs WHERE id = $1',
+            marked,
+        )
+        assert marked_row is not None
+        assert marked_row["status"] == "running"
+        assert (
+            await conn.fetchval(
+                f"SELECT metadata ? 'wf_caller_emit_hold' FROM \"{schema}\".jobs WHERE id = $1",  # noqa: S608
+                marked,
+            )
+            is False
+        ), "the heartbeat-deadline deferral must spend the hold mark"
+        assert (
+            grant.total_seconds() - 5.0
+            < float(marked_row["remaining_s"])
+            <= (grant.total_seconds() + 1.0)
+        ), marked_row
+        assert float(marked_row["heartbeat_age_s"]) < 5.0, (
+            f"deferral must refresh last_heartbeat_at; age={marked_row['heartbeat_age_s']}"
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1',  # noqa: S608
+                marked,
+            )
+            == 0
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # noqa: S608
+                reclaimed_control,
+            )
+            == "pending"
+        )
+        points = counter_data_points(deferral_metric_reader, "taskq.jobs.caller_page_deferrals")
+        assert [(p.value, dict(p.attributes or {})) for p in points] == [
+            (1, {"actor": "heartbeat_builder"})
+        ], points
+    finally:
+        await conn.close()
 
 
 @pytest.mark.integration

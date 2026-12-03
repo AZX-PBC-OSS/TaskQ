@@ -19,6 +19,7 @@ from taskq.constants import (
 
 __all__ = [
     "CANCEL_ESCALATION_SQL",
+    "CANCEL_ESCALATION_WAIT_SQL",
     "CANCEL_RECORD_ALIASES",
     "CANCEL_RECORD_FIELDS",
     "INSERT_EVENT_SQL",
@@ -178,21 +179,31 @@ WHERE id = $1
 # through the same column expressions, so the record it stamps on the live
 # context is the record the poll would have stamped.
 
-CANCEL_ESCALATION_SQL = """\
+
+# The two callers of the escalation write have OPPOSITE locking needs, so
+# the statement is defined once and rendered with each caller's own row lock:
+#
+# * the heartbeat's CancelController runs inside the SHARED heartbeat
+#   transaction, so it must not wait: a caller-owned emit transaction holds
+#   this row's write lock from inside its own page, and blocking would spend
+#   the beat past its command timeout and roll back every sibling lease
+#   renewal written beside it. A skipped row is simply not escalated this
+#   tick; the controller retries on the next beat (CANCEL_ESCALATION_SQL).
+# * the shutdown's forcing probe owns its connection and transaction and runs
+#   concurrently under the phase's force budget, so it WAITS for the transient
+#   caller lock and then durably writes the phase-2 mark. Skipping there
+#   dropped the mark while the probe reported "no live request": the operator's
+#   forced escalation was lost, and the entry's terminal write then labelled
+#   that cancel cooperative (CANCEL_ESCALATION_WAIT_SQL).
+def _cancel_escalation_sql(row_lock: str) -> str:
+    """One escalation statement, rendered with the caller's own row lock."""
+    return """\
 WITH target AS MATERIALIZED (
     SELECT id
     FROM "{schema}".jobs
     WHERE id = $1 AND status = 'running' AND locked_by_worker = $2
       AND (cancel_phase = 1 OR __legacy_workflow_cancel__)
-    -- SKIP LOCKED, not a plain row lock: a caller-owned emit transaction
-    -- holds this row's write lock from inside its own page, and this
-    -- statement runs inside the HEARTBEAT transaction. Waiting would
-    -- block the whole beat past its command timeout, rolling back every
-    -- sibling lease renewal already written beside it. A skipped row is
-    -- simply not escalated this tick; both callers treat UPDATE 0 as
-    -- "retry on the next beat" (the cancel controller continues, the
-    -- shutdown's forcing write falls back to the cancel-flag poll).
-    FOR NO KEY UPDATE SKIP LOCKED
+    __row_lock__
 )
 UPDATE "{schema}".jobs AS j
 SET cancel_phase = 2,
@@ -200,11 +211,15 @@ SET cancel_phase = 2,
     -- forced write lands, so later polls and recovery reads see one record.
     cancel_requested_at = COALESCE(j.cancel_requested_at, clock_timestamp())
 FROM target
-WHERE j.id = target.id""".replace("__legacy_workflow_cancel__", _LEGACY_WORKFLOW_CANCEL_SQL)
-# Shared between PostgresBackend and the cancel-poll hook factory
-# (taskq.worker.cancel), the hook uses a bare conn.execute on the heartbeat
-# connection that already holds an open transaction.  Keeping the SQL in a
-# single module-level constant prevents drift between the two call sites (dry).
+WHERE j.id = target.id""".replace(
+        "__legacy_workflow_cancel__", _LEGACY_WORKFLOW_CANCEL_SQL
+    ).replace("__row_lock__", row_lock)
+
+
+#: The heartbeat caller's render: never waits (see above).
+CANCEL_ESCALATION_SQL: Final[str] = _cancel_escalation_sql("FOR NO KEY UPDATE SKIP LOCKED")
+#: The shutdown's own-transaction render: waits out a transient caller lock.
+CANCEL_ESCALATION_WAIT_SQL: Final[str] = _cancel_escalation_sql("FOR NO KEY UPDATE")
 
 
 # The one worker-registration column list, shared by the boot registration

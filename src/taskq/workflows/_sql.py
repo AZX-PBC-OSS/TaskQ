@@ -51,7 +51,7 @@ from taskq.constants import (
 from taskq.workflows._sql_barrier import (
     BLOCKING_REASON_CHAIN_BARRIER,
     CHAIN_BARRIER_LOCK_CANDIDATES_SQL,
-    CHAIN_BARRIER_RELEASE_PROBE_SQL,
+    CHAIN_BARRIER_SETTLE_PROBE_SQL,
     CHAIN_BARRIER_SETTLE_SQL,
     CHAIN_BARRIER_SUMMARY_SQL,
     CHAIN_BARRIER_SWEEP_CANDIDATES_SQL,
@@ -287,11 +287,12 @@ class WorkflowSql:
     emit_marker_sweep: str
     emit_marker_flow_bound: str
     wf_not_draining_fence: str
-    #: The chain barrier's six statements: the reactive release gate, the
+    #: The chain barrier's six statements: the reactive settle gate, the
     #: crash healer's cursor walk, the candidate lock every settle takes
-    #: first, the settle (release | fail-closed fence), the body's
-    #: conservation summary, and the failed terminal's stamp.
-    chain_barrier_release_probe: str
+    #: first, the settle (release | fail-closed fence | cancelled-source
+    #: terminal), the body's conservation summary, and the failed terminal's
+    #: stamp.
+    chain_barrier_settle_probe: str
     chain_barrier_sweep_candidates: str
     chain_barrier_lock_candidates: str
     chain_barrier_settle: str
@@ -477,7 +478,7 @@ class WorkflowSql:
             emit_marker_sweep=render(WF_EMIT_MARKER_SWEEP_SQL),
             emit_marker_flow_bound=render(WF_EMIT_MARKER_FLOW_BOUND_SQL),
             wf_not_draining_fence=render(WF_NOT_DRAINING_FENCE_SQL),
-            chain_barrier_release_probe=render(CHAIN_BARRIER_RELEASE_PROBE_SQL),
+            chain_barrier_settle_probe=render(CHAIN_BARRIER_SETTLE_PROBE_SQL),
             chain_barrier_sweep_candidates=render(CHAIN_BARRIER_SWEEP_CANDIDATES_SQL),
             chain_barrier_lock_candidates=render(CHAIN_BARRIER_LOCK_CANDIDATES_SQL),
             chain_barrier_settle=render(CHAIN_BARRIER_SETTLE_SQL),

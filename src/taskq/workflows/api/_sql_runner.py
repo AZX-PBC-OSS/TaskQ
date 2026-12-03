@@ -784,17 +784,22 @@ RETURNING j.id, ("""
 #: reopen the root to ``running`` while leaving the barrier fenced ``flow_dead``
 #: forever: every settle seat and the root-maintenance pass keys on the armed
 #: marker, so nothing would ever release it again and the run would wedge on a
-#: pending row that no seat owns. The second leg re-arms exactly those barriers,
-#: and only those: a ``failed_parent`` fence outside ``$2`` is a real chain
-#: failure that this retry does not reopen.
+#: pending row that no seat owns.
+#:
+#: ``$3`` is that barrier's own transitive closure, walked from the dead-flowed
+#: barriers themselves (RETRY_DESCENDANTS_SQL). Its rows reopen only from
+#: ``flow_dead``: a ``failed_parent`` fence inside it belongs to a real chain
+#: failure this retry does not reopen, and one outside both closures is
+#: untouched.
 RETRY_REOPEN_CLOSURE_SQL_TEMPLATE = (
     """
 UPDATE {schema}.jobs j
-SET metadata = j.metadata || jsonb_build_object(
+SET metadata = (j.metadata - 'failed_parent' - 'failed_step')
+    || jsonb_build_object(
         'blocking_reason',
         CASE WHEN j.metadata ? '"""
     + WF_BARRIER_SOURCE_KEY
-    + """' THEN $3::text ELSE 'join' END
+    + """' THEN $4::text ELSE 'join' END
     )
 WHERE (j.metadata->>'flow_id')::uuid = $1
   -- Both legs are index provability, never a narrower write set: the partial
@@ -809,22 +814,22 @@ WHERE (j.metadata->>'flow_id')::uuid = $1
           j.metadata->>'blocking_reason' IN ('failed_parent', 'flow_dead')
           AND j.step_key = ANY($2)
         )
-        -- The flow-scoped leg of the barrier arm: a dead-flowed barrier of this
-        -- run is re-armed alongside the retried branch, whether or not the
-        -- closure reaches it.
+        -- The re-armed barrier and every consumer its dead-flow fence caught:
+        -- both return from the episode the retry just reopened.
         OR (
-          j.metadata ? '"""
-    + WF_BARRIER_SOURCE_KEY
-    + """'
-          AND j.metadata->>'blocking_reason' = 'flow_dead'
+          j.metadata->>'blocking_reason' = 'flow_dead'
+          AND j.step_key = ANY($3)
         )
       )
 """
 )
 
-#: The retried node's transitive closure. Ordinary wf_edge links are augmented
-#: with the barrier's source/step-key wait relation, which deliberately has no
-#: source-to-barrier edge. UNION deduplicates descendants and stops at cycles.
+#: The retried node's transitive closure plus the re-armed barriers' own.
+#: Ordinary wf_edge links are augmented with the barrier's source/step-key wait
+#: relation, which deliberately has no source-to-barrier edge. UNION deduplicates
+#: descendants and stops at cycles. Two key sets come back: the retried node's
+#: closure (where both failure and dead-flow stamps reopen) and the dead-flowed
+#: barriers' closure (where only dead-flow stamps reopen).
 #:
 #: The link relation is MATERIALIZED, not inlined: a recursive union
 #: re-evaluates its arms at every level, so inlining re-walks the run's whole
@@ -888,8 +893,29 @@ WITH RECURSIVE links(parent_key, child_key) AS MATERIALIZED (
     SELECT l.child_key
     FROM links l
     JOIN closure d ON l.parent_key = d.step_key
+), rearmed_barriers(step_key) AS (
+    -- The run's dead-flowed barriers are outside any branch's edge closure
+    -- (their wait is by key), so they seed their own walk.
+    SELECT b.step_key
+    FROM {schema}.jobs b
+    WHERE (b.metadata->>'flow_id')::uuid = $1
+      AND b.metadata ? 'flow_id'
+      AND b.step_key IS NOT NULL
+      AND b.metadata ? '"""
+    + WF_BARRIER_SOURCE_KEY
+    + """'
+      AND b.metadata->>'blocking_reason' = 'flow_dead'
+), barrier_closure(step_key) AS (
+    SELECT step_key FROM rearmed_barriers
+    UNION
+    SELECT l.child_key
+    FROM links l
+    JOIN barrier_closure d ON l.parent_key = d.step_key
 )
-SELECT DISTINCT step_key FROM closure
+SELECT COALESCE((SELECT array_agg(DISTINCT step_key) FROM closure), '{}'::text[])
+           AS closure_keys,
+       COALESCE((SELECT array_agg(DISTINCT step_key) FROM barrier_closure), '{}'::text[])
+           AS barrier_closure_keys
 """
 )
 

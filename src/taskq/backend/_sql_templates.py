@@ -24,7 +24,7 @@ from taskq.backend._pg_capabilities import (
     conn_supports_on_conflict_do_select,
 )
 from taskq.backend._sql import (
-    CANCEL_ESCALATION_SQL,
+    CANCEL_ESCALATION_WAIT_SQL,
     INSERT_EVENT_SQL,
     POLL_CANCEL_FLAGS_SQL,
     WAKE_NOTIFY_SQL,
@@ -1998,7 +1998,10 @@ events AS (
 SELECT p.prev_status, p.is_workflow_excluded, p.step_key, p.flow_ref,
        u.prev_status AS applied_status, u.locked_by_worker
 FROM prev p LEFT JOIN upd u ON TRUE""",
-            cancel_escalation=CANCEL_ESCALATION_SQL.format(schema=s),
+            cancel_escalation=CANCEL_ESCALATION_WAIT_SQL.format(schema=s),
+            # The heartbeat's non-blocking render stays with
+            # taskq.worker.cancel's CancelController (it shares the beat's
+            # transaction and must never wait on a caller-held row lock).
             # ── Enqueue SQL templates ──────────────────────────────────
             enqueue=_enqueue_insert_sql(s, enqueue_conflict_floor),
             enqueue_do_select=_enqueue_insert_sql(s, enqueue_conflict_do_select),

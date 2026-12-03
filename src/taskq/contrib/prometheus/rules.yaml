@@ -39,7 +39,7 @@ groups:
 
       - alert: TaskQLeaseRenewalSkipsAtRisk
         expr: rate(taskq_heartbeat_lease_renewal_skipped_total{at_risk="true"}[5m]) > 0
-        for: 15m
+        for: 2m
         labels:
           severity: warning
         annotations:
@@ -48,16 +48,23 @@ groups:
             A heartbeat beat stepped over due job locks whose earliest
             reclaim deadline (the lock lease, or an active per-job
             heartbeat_timeout when that is sooner) will pass before the next
-            beat can renew them, sustained for 15 minutes. The usual cause
+            beat can renew them, sustained for two minutes. The usual cause
             is a caller-owned emit transaction (ctx.emit_batch(conn=...))
             holding its source row past the claim lease: the beat's renewal
             is SKIP LOCKED, so it cannot renew that row. While that
             transaction stays open the reclaim sweep likewise steps over the
             row; once the page commits with the lease still expired the sweep
             grants it one lease instead of reclaiming it
-            (taskq_jobs_caller_page_deferrals_total rises only then). Left
-            alone this is the leading edge of TaskQRunningLeaseExpired, which
-            pages 5 minutes after a lease actually expires. Runbook:
+            (taskq_jobs_caller_page_deferrals_total rises only then). The two
+            minute window is the point: this alert is the leading edge of
+            TaskQRunningLeaseExpired, which pages five minutes after a lease
+            actually expires, so it fires before that later critical even
+            though the lease may already have lapsed.
+            When a job's own heartbeat_timeout is shorter than the lease, the
+            lease stays live (so TaskQRunningLeaseExpired does not fire) and
+            skipped beats still commit (so TaskQHeartbeatMisses does not fire);
+            this series is then the primary warning while the reclaim sweep
+            acts on that shorter deadline. Runbook:
             docs/guides/runbooks.md#taskqleaserenewalskipsatrisk.
 
       - alert: TaskQFailedJobRateHigh

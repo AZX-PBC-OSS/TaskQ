@@ -308,9 +308,13 @@ the pool's own cluster yourself.
   (such as `transaction_timeout`) on `conn`, as it would leak past
   `RELEASE SAVEPOINT` into your outer transaction.
 - **Capacity control still applies.** If the page does not fit,
-  `EmitBackpressure` is raised with nothing written; your transaction remains
-  usable and the runner parks and resumes the source from the last committed
-  checkpoint.
+  `EmitBackpressure` is raised with nothing written, and your transaction
+  remains usable. **Let it escape the caller body.** The park — and the resume
+  from the last committed checkpoint — happens only because that control
+  signal reaches the runner. Catching and swallowing it returns your body
+  normally, the source then finalizes `succeeded` with its previous cursor,
+  and the refused page is silently omitted from the run: nothing raises, and
+  nothing retries it.
 
 **Keep transactions short.** Heartbeats renew other jobs with `SKIP LOCKED`,
 so holding the source row does not stall sibling renewals on the worker, but

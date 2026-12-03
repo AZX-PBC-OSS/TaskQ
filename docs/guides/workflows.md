@@ -2776,7 +2776,9 @@ the same `system_identifier`, so this check cannot tell it from the primary.
   recheck rolls back the savepoint and releases the lock immediately, while an
   admitted page holds it until your commit or rollback. Capacity bounds still
   apply: a page that does not fit raises `EmitBackpressure` with nothing
-  written and leaves your transaction usable.
+  written and leaves your transaction usable — and it must ESCAPE your body,
+  because that signal is what parks and resumes the source from the last
+  committed checkpoint.
 - **Codecs, `search_path`, and GUCs.** JSONB parameters are bound text-first
   (`::text::jsonb`) and emit statements are `pg_catalog`-qualified; keep
   `pg_catalog` reachable and unshadowed on your session `search_path` so the
@@ -4064,8 +4066,10 @@ control signal, deliberately not an error and never a `RuntimeError`:
 
 - it escapes BEFORE any child, edge, cursor, or application row is written
   (the whole page is written or none of it is);
-- catch it only to add context and re-raise; swallowing it loses the page
-  because no page was started. It is deliberately outside `Snooze` and
+- catch it only to add context and re-raise. It MUST escape the caller body:
+  swallowing it returns the body normally, the source finalizes `succeeded`
+  with its previous cursor, and the refused page is silently omitted from the
+  run — no park, no retry, no error. It is deliberately outside `Snooze` and
   `RetryAfter` and never enters the failure ladder;
 - `backpressure_timeout_s` at the emit boundary is diagnostic-only input —
   raw wait time, park counts, and non-consuming counts never fail healthy

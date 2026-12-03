@@ -170,6 +170,12 @@ class SweepResult:
     #: The armed chain barriers this pass fenced because the chain failed or the
     #: run died under them — the barrier-level half of ``flow_fenced``.
     barriers_fenced: int = 0
+    #: The armed chain barriers this pass terminalized because their chain
+    #: source was cancelled and no chain row can settle them. Real work for the
+    #: leader's drain: the cancelled-parent cascade over their consumers runs on
+    #: the following pass, so reporting zero here would leave the run resting
+    #: until the next sweep interval.
+    barriers_cancelled_source: int = 0
 
 
 async def sweep_join_rederive(
@@ -347,6 +353,7 @@ async def sweep_join_rederive(
         barrier_settle = await sweep_chain_barriers(conn, wsql, batch_size=batch_size)
         barriers_released = barrier_settle.released
         barriers_fenced = barrier_settle.fenced
+        barriers_cancelled_source = barrier_settle.cancelled_source
         # Log and count durable non-drainage refusals fenced by the
         # maintenance statement's not_draining CTE above.
         if maintain is not None and int(maintain["not_draining_fenced"] or 0):
@@ -382,6 +389,7 @@ async def sweep_join_rederive(
         roots_updated=roots_updated,
         barriers_released=barriers_released,
         barriers_fenced=barriers_fenced,
+        barriers_cancelled_source=barriers_cancelled_source,
     )
 
 

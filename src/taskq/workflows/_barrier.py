@@ -21,8 +21,8 @@ __all__ = [
     "BarrierSettle",
     "chain_barrier_body",
     "record_chain_barrier_settlements",
-    "release_ready_chain_barriers",
     "settle_chain_barriers",
+    "settle_flow_chain_barriers",
     "stamp_failed_chain_barrier",
     "sweep_chain_barriers",
 ]
@@ -39,18 +39,23 @@ class BarrierSettle:
 
     ``failed_parent`` and ``flow_dead`` are tracked separately so telemetry can
     distinguish a failed chain from a terminated run; :attr:`fenced` is their sum.
+    :attr:`cancelled_source` is a terminal, not a fence: the barrier the chain
+    can never drain was cancelled under the sweepable cancelled-parent contract.
     """
 
     released: int
     fenced_failed_parent: int
     fenced_flow_dead: int
     seat: str
+    cancelled_source: int = 0
     released_ids: tuple[JobId, ...] = ()
     released_flow_ids: tuple[JobId, ...] = ()
     failed_parent_ids: tuple[JobId, ...] = ()
     failed_parent_flow_ids: tuple[JobId, ...] = ()
     flow_dead_ids: tuple[JobId, ...] = ()
     flow_dead_flow_ids: tuple[JobId, ...] = ()
+    cancelled_source_ids: tuple[JobId, ...] = ()
+    cancelled_source_flow_ids: tuple[JobId, ...] = ()
 
     @property
     def fenced(self) -> int:
@@ -84,12 +89,17 @@ async def settle_chain_barriers(
         fenced_failed_parent=int(row["fenced_failed_parent"]),
         fenced_flow_dead=int(row["fenced_flow_dead"]),
         seat=seat,
+        cancelled_source=int(row["cancelled_source"]),
         released_ids=tuple(JobId(value) for value in row["released_ids"] or ()),
         released_flow_ids=tuple(JobId(value) for value in row["released_flow_ids"] or ()),
         failed_parent_ids=tuple(JobId(value) for value in row["failed_parent_ids"] or ()),
         failed_parent_flow_ids=tuple(JobId(value) for value in row["failed_parent_flow_ids"] or ()),
         flow_dead_ids=tuple(JobId(value) for value in row["flow_dead_ids"] or ()),
         flow_dead_flow_ids=tuple(JobId(value) for value in row["flow_dead_flow_ids"] or ()),
+        cancelled_source_ids=tuple(JobId(value) for value in row["cancelled_source_ids"] or ()),
+        cancelled_source_flow_ids=tuple(
+            JobId(value) for value in row["cancelled_source_flow_ids"] or ()
+        ),
     )
     queues = [str(queue) for queue in row["released_queues"] or ()]
     if queues:
@@ -108,6 +118,12 @@ def record_chain_barrier_settlements(settled: BarrierSettle, *, schema: str) -> 
             settled.failed_parent_flow_ids,
         ),
         ("flow_dead", settled.fenced_flow_dead, settled.flow_dead_ids, settled.flow_dead_flow_ids),
+        (
+            "cancelled_source",
+            settled.cancelled_source,
+            settled.cancelled_source_ids,
+            settled.cancelled_source_flow_ids,
+        ),
     ):
         if not count:
             continue
@@ -123,11 +139,11 @@ def record_chain_barrier_settlements(settled: BarrierSettle, *, schema: str) -> 
         )
 
 
-async def release_ready_chain_barriers(
+async def settle_flow_chain_barriers(
     conn: ConnLike, wsql: WorkflowSql, *, flow_id: JobId
 ) -> BarrierSettle:
-    """Reactive settle: release armed barriers for *flow_id* whose source succeeded."""
-    rows = await conn.fetch(wsql.chain_barrier_release_probe, flow_id)
+    """Reactive settle: settle armed barriers for *flow_id* whose source decided."""
+    rows = await conn.fetch(wsql.chain_barrier_settle_probe, flow_id)
     return await settle_chain_barriers(
         conn, wsql, [JobId(row["id"]) for row in rows], seat="reactive"
     )

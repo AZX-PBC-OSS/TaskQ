@@ -607,11 +607,14 @@ _chain_barrier_settled = get_meter().create_counter(
         "them. outcome=released is the healthy reactive release; "
         "outcome=failed_parent is a chain that failed (the barrier's record "
         "names the row); outcome=flow_dead is a run that terminalized with "
-        "its barrier still armed. seat=reactive is a finalize's own tx2, "
+        "its barrier still armed; outcome=cancelled_source is a barrier whose "
+        "chain source was cancelled, so the run it belongs to can never drain "
+        "it (the record names the cancelled source). seat=reactive is a "
+        "finalize's own tx2, "
         "seat=healer is the bounded sweep arm catching the crash window "
         "between the two finalize transactions. A healer-only rate means the "
-        "reactive seat is missing; a failed_parent/flow_dead rate means runs "
-        "are dying before their chains drain."
+        "reactive seat is missing; a failed_parent/flow_dead/cancelled_source "
+        "rate means runs are dying before their chains drain."
     ),
     unit="1",
 )
@@ -623,7 +626,7 @@ def record_chain_barrier_settled(count: int, *, outcome: str, seat: str) -> None
     Unconditional (not gated by ``_otel_enabled``): a fenced barrier is a run
     that can never reach its downstream work, the same class of durable-state
     signal as :func:`record_reclaimed_jobs`. Both labels are closed sets
-    (``released``/``failed_parent``/``flow_dead`` and
+    (``released``/``failed_parent``/``flow_dead``/``cancelled_source`` and
     ``reactive``/``healer``).
     """
     try:

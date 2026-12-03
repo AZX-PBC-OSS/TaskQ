@@ -362,16 +362,16 @@ preflight refuses with a remedy naming this file.
 
 ## Chain-barrier indexes build under a write-blocking lock (`01.00.45`)
 
-`01.00.45_01_pre_wf_chain_barrier_indexes.sql` builds four partial indexes on
+`01.00.45_01` through `01.00.45_04` (pre) build four partial indexes on
 `jobs`: `jobs_wf_chain_barrier_idx`, `jobs_wf_chain_barrier_walk_idx`,
-`jobs_wf_active_step_idx` and `jobs_wf_static_step_idx`. Like every other
-`jobs` index migration in this repository it is a plain transactional
-`CREATE INDEX`, so the four builds run inside one migration transaction and
-hold a `SHARE` lock on `jobs` — blocking every `INSERT`/`UPDATE`/`DELETE` (the
-whole worker fleet) for the sum of the four table scans.
+`jobs_wf_active_step_idx` and `jobs_wf_static_step_idx`. Each file holds
+nothing but its own build, so exactly one `CREATE INDEX` runs per migration
+transaction and holds a `SHARE` lock on `jobs` — blocking every
+`INSERT`/`UPDATE`/`DELETE` (the whole worker fleet) for that one table scan,
+never for the sum of four.
 
-On a large `jobs` table, pre-build them concurrently and let the migration
-find them already present:
+On a large `jobs` table, pre-build them concurrently so the migration finds
+them already present:
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_chain_barrier_idx
@@ -396,21 +396,35 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_static_step_idx
       AND metadata ? 'flow_id';
 ```
 
-Use the exact definitions from the migration file (they are the source of
-truth; a differing definition keeps the migration's own `CREATE INDEX` from
-matching it). An interrupted build leaves an `INVALID` index with the right
-name, which `CREATE INDEX IF NOT EXISTS` would silently accept — verify before
-running `taskq migrate up --phase pre`:
+`CREATE INDEX IF NOT EXISTS` matches by NAME only. A pre-built index whose
+definition differs (a different expression, a different partial predicate) is
+kept silently, and the migration then believes it has built the index the
+engine needs. Compare the definitions before running
+`taskq migrate up --phase pre`, using the migration files as the source of
+truth:
 
 ```sql
-SELECT c.relname
-FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-WHERE NOT i.indisvalid;
+SELECT c.relname, pg_get_indexdef(i.indexrelid) AS definition,
+       i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+WHERE c.relname IN (
+    'jobs_wf_chain_barrier_idx',
+    'jobs_wf_chain_barrier_walk_idx',
+    'jobs_wf_active_step_idx',
+    'jobs_wf_static_step_idx'
+);
 ```
 
-Drop any invalid index (`DROP INDEX CONCURRENTLY`) and rebuild it before the
-migration runs; `taskq migrate up` also lists INVALID indexes in its failure
-report.
+An interrupted `CREATE INDEX CONCURRENTLY` also leaves an `INVALID` index with
+the right name, which `IF NOT EXISTS` accepts the same way. Build any missing
+index, and drop (`DROP INDEX CONCURRENTLY`) and rebuild any `indisvalid = false`
+or definitionally different index before the migration runs. `taskq migrate up`
+reports `INVALID` indexes in its failure report only for a failed
+non-transactional migration — a file that failed inside its own transaction
+rolls back entirely and leaves nothing to report — so this inventory read, not
+the migrate output, is what proves the estate is ready on a fleet that
+pre-built its indexes by hand.
 
 ## `BackendSettings.lock_lease` (embedder settings stand-ins)
 

@@ -38,7 +38,12 @@ from taskq.workflows import (
     step,
 )
 from taskq.workflows import engine as engine_module
-from taskq.workflows._barrier import settle_chain_barriers, sweep_chain_barriers
+from taskq.workflows._barrier import (
+    BarrierSettle,
+    settle_chain_barriers,
+    stamp_failed_chain_barrier,
+    sweep_chain_barriers,
+)
 from taskq.workflows._emit import observe_emit_capacity
 from taskq.workflows.chain import DONE
 from taskq.workflows.engine import render_workflow_sql
@@ -63,14 +68,24 @@ async def _commit(ctx: StepContext, summary: ChainBarrierSummary) -> dict[str, o
     return summary.model_dump()
 
 
+async def _commit_pair(
+    ctx: StepContext, left: ChainBarrierSummary, right: ChainBarrierSummary
+) -> dict[str, object]:
+    return {"left": left.emitted_records, "right": right.emitted_records}
+
+
 def _chain(
-    name: str, body: Callable[..., Awaitable[Any]] = _ok_leaf, policy: ExecutionPolicy | None = None
+    name: str,
+    body: Callable[..., Awaitable[Any]] = _ok_leaf,
+    policy: ExecutionPolicy | None = None,
+    *,
+    start: str = "leaf",
 ) -> Chain:
     return Chain(
         name=name,
-        start="leaf",
+        start=start,
         steps={
-            "leaf": Step(
+            start: Step(
                 body=body,
                 outcomes=_Outcome,
                 route=Route({_Outcome.OK: DONE, _Outcome.SPARSE: DONE}),
@@ -91,6 +106,37 @@ def _source(chain: Chain, records: Sequence[dict[str, object]], page: int = 0) -
     return body
 
 
+async def _crash_between_tx1_and_tx2(
+    runner: FlowRunner,
+    flow_id: JobId,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    step_key: str = "leaf",
+) -> None:
+    """Run one claimable row whose tx2 dies, leaving its barrier armed.
+
+    The crash window the healer exists for: tx1 commits the chain row's terminal
+    and the settling tx2 never does, so the barrier is still armed with a
+    drained chain. monkeypatch restores the runner afterwards.
+    """
+    orig_tx2 = engine_module._run_tx2  # pyright: ignore[reportPrivateUsage]
+
+    async def dead_tx2(*args: object, **kwargs: object) -> Any:
+        raise RuntimeError("crash between tx1 and tx2")
+
+    monkeypatch.setattr(engine_module, "_run_tx2", dead_tx2)
+    try:
+        row = next(
+            claimable
+            for claimable in await runner._claimable(flow_id)  # pyright: ignore[reportPrivateUsage]  # Why: the claimable read IS the driver's own entry point under test.
+            if claimable["step_key"] == step_key
+        )
+        with pytest.raises(RuntimeError, match="crash between tx1 and tx2"):
+            await runner._run_node(flow_id, row, run_priority=None)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        monkeypatch.setattr(engine_module, "_run_tx2", orig_tx2)
+
+
 def _runner(name: str, chain: Chain, src_body: Any, pool: asyncpg.Pool, schema: str) -> FlowRunner:
     app = WorkflowApp()
 
@@ -105,7 +151,7 @@ def _runner(name: str, chain: Chain, src_body: Any, pool: asyncpg.Pool, schema: 
 
 async def _rows(conn: asyncpg.Connection, schema: str, flow_id: Any) -> list[dict[str, Any]]:
     raw = await conn.fetch(
-        f"SELECT id, step_key, map_index, status, deps_pending, metadata, result, error_class "
+        f"SELECT id, step_key, map_index, status, actor, queue, deps_pending, metadata, result, error_class "
         f"FROM \"{schema}\".jobs WHERE (metadata->>'flow_id')::uuid = $1 ORDER BY id",
         flow_id,
     )
@@ -241,6 +287,37 @@ async def test_branching_chain_arms_and_settles_barrier_exactly_once(
     assert _by(lost_rows, "__flow__")[0]["status"] == "failed"
     lost_commit = _by(lost_rows, _COMMIT)[0]
     assert (lost_commit["status"], lost_commit["result"]) == ("pending", None)
+
+
+async def test_barrier_persists_and_executes_with_the_sources_nondefault_placement(
+    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+) -> None:
+    """The inherited actor/queue reach the durable barrier and its real execution."""
+    chain = _chain("barrier-placement")
+    app = WorkflowApp()
+
+    @app.workflow("barrier_placement")
+    def flow() -> Promise[dict[str, object]]:
+        src = chain_source(
+            chain,
+            _source(chain, [{"index": 0}]),
+            key="src",
+            actor="import-runner",
+            queue="import-q",
+        )
+        return build(step(_commit, chain_barrier(src), key=_COMMIT))
+
+    runner = FlowRunner(app.get("barrier_placement"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+
+    assert await runner.drive(flow_id, tick=0.0, max_ticks=100) == "terminal"
+    rows = await _rows(wf_conn, wf_schema, flow_id)
+    for key in ("src", _BARRIER):
+        row = _by(rows, key)[0]
+        assert (row["actor"], row["queue"]) == ("import-runner", "import-q"), row
+    barrier = _by(rows, _BARRIER)[0]
+    assert barrier["status"] == "succeeded", barrier
+    assert _summary(_by(rows, _COMMIT)[0])["emitted_records"] == 1
 
 
 async def test_concurrent_leaves_and_epq_fence_race_settle_once(
@@ -424,16 +501,7 @@ async def test_healer_sweep_settles_eligible_barrier_after_missed_inline_settle(
     flow_id = (await runner.create_flow()).flow_id
     await _tick_nodes(runner, flow_id, 1, wf_conn, wf_schema)
 
-    orig_tx2 = engine_module._run_tx2  # pyright: ignore[reportPrivateUsage]
-
-    async def dead_tx2(*args: object, **kwargs: object) -> Any:
-        raise RuntimeError("crash between tx1 and tx2")
-
-    monkeypatch.setattr(engine_module, "_run_tx2", dead_tx2)
-    leaf = next(r for r in await runner._claimable(flow_id) if r["step_key"] == "leaf")  # pyright: ignore[reportPrivateUsage]
-    with pytest.raises(RuntimeError, match="crash between tx1 and tx2"):
-        await runner._run_node(flow_id, leaf, run_priority=None)  # pyright: ignore[reportPrivateUsage]
-    monkeypatch.setattr(engine_module, "_run_tx2", orig_tx2)
+    await _crash_between_tx1_and_tx2(runner, flow_id, monkeypatch)
 
     before = await _rows(wf_conn, wf_schema, flow_id)
     assert _by(before, "leaf")[0]["status"] == "succeeded"
@@ -559,3 +627,601 @@ def test_the_conservation_refusal_is_public_and_lands_deterministically() -> Non
     from taskq.workflows.api._runner_ladder import _deterministic_classes  # pyright: ignore[reportPrivateUsage]  # Why: the registration IS the contract under test.
 
     assert ChainBarrierConservationError in _deterministic_classes()
+
+
+async def test_barrier_episode_change_clears_stale_failed_attribution(
+    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+) -> None:
+    """Reopening a ``failed_parent`` barrier and later fencing it ``flow_dead``
+    must not retain stale ``failed_parent`` / ``failed_step`` keys from the prior
+    episode."""
+    poisoned = {"index": 1}
+
+    async def boom(ctx: StepContext, item: object) -> _Outcome:
+        if isinstance(item, dict) and item == poisoned:
+            raise RuntimeError("poison record")
+        return _Outcome.OK
+
+    async def unrelated(ctx: StepContext) -> None:
+        return None
+
+    chain = _chain("barrier-episode-clear", body=boom, policy=_ONE_SHOT)
+    app = WorkflowApp()
+
+    @app.workflow("barrier_episode_clear")
+    def flow() -> Promise[dict[str, object]]:
+        return build(
+            step(
+                _commit,
+                chain_barrier(
+                    chain_source(chain, _source(chain, [{"index": 0}, poisoned]), key="src")
+                ),
+                key=_COMMIT,
+            ),
+            step(unrelated, key="unrelated", max_attempts=1),
+        )
+
+    runner = FlowRunner(app.get("barrier_episode_clear"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, tick=0.0, max_ticks=200) == "terminal"
+
+    ep1 = _by(await _rows(wf_conn, wf_schema, flow_id), _BARRIER)[0]
+    assert ep1["metadata"]["blocking_reason"] == "failed_parent"
+    assert ep1["metadata"]["failed_step"] == "leaf"
+    assert ep1["metadata"].get("failed_parent") is not None
+
+    poisoned.clear()
+    assert (
+        await retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="leaf") == 1
+    )
+    reopened = _by(await _rows(wf_conn, wf_schema, flow_id), _BARRIER)[0]
+    assert reopened["metadata"]["blocking_reason"] == "chain_barrier"
+    assert "failed_parent" not in reopened["metadata"], reopened["metadata"]
+    assert "failed_step" not in reopened["metadata"], reopened["metadata"]
+
+    # Episode 2: an unrelated branch kills the run while the chain has no failure.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 WHERE id = $1', flow_id, "failed"
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'unrelated'",
+        flow_id,
+        "failed",
+    )
+    wsql = render_workflow_sql(wf_schema)
+    async with wf_pool.acquire() as settle_conn, settle_conn.transaction():
+        settled = await settle_chain_barriers(
+            settle_conn, wsql, [JobId(reopened["id"])], seat="reactive"
+        )
+    assert (settled.released, settled.fenced_flow_dead) == (0, 1), settled
+
+    ep2 = _by(await _rows(wf_conn, wf_schema, flow_id), _BARRIER)[0]
+    assert ep2["metadata"]["blocking_reason"] == "flow_dead"
+    assert "failed_parent" not in ep2["metadata"], ep2["metadata"]
+    assert "failed_step" not in ep2["metadata"], ep2["metadata"]
+
+
+async def test_cancelled_source_dead_fence_does_not_wedge_run_after_unrelated_retry(
+    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+) -> None:
+    """Retrying an unrelated failed branch when a ``flow_dead`` barrier's source
+    is ``cancelled`` must never leave the root ``running`` with an unsettable
+    armed barrier.
+
+    The barrier takes the sweep's established cancelled-parent disposition
+    instead: cancelled, attributed to the source that stopped it, with its
+    consumers cancelled through the edge cascade and the run deriving a
+    truthful verdict. The healer pass that does it must also report work, so
+    the leader drains the cascade on the next pass instead of waiting out a
+    sweep interval.
+    """
+    from taskq.backend.statemachine import TERMINAL_STATUSES
+    from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED
+    from taskq.workflows._sweep import sweep_join_rederive
+
+    async def unrelated(ctx: StepContext) -> None:
+        return None
+
+    chain = _chain("barrier-cancelled-source")
+    app = WorkflowApp()
+
+    @app.workflow("barrier_cancelled_source")
+    def flow() -> Promise[dict[str, object]]:
+        return build(
+            step(
+                _commit,
+                chain_barrier(
+                    chain_source(chain, _source(chain, [{"index": 0}, {"index": 1}]), key="src")
+                ),
+                key=_COMMIT,
+            ),
+            step(unrelated, key="unrelated", max_attempts=1),
+        )
+
+    runner = FlowRunner(app.get("barrier_cancelled_source"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    await _tick_nodes(runner, flow_id, 2, wf_conn, wf_schema)
+    # The chain's own work finished before the source was stopped (the
+    # peer-failure cascade's shape): no chain row is live when the barrier is
+    # asked to settle, so the cancelled source is the only remaining fact.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'leaf'",
+        flow_id,
+        "succeeded",
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 WHERE id = $1', flow_id, "failed"
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'unrelated'",
+        flow_id,
+        "failed",
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src' AND map_index IS NULL",
+        flow_id,
+        "cancelled",
+    )
+    wsql = render_workflow_sql(wf_schema)
+    await sweep_join_rederive(wf_pool, wsql)
+    fenced_rows = await _rows(wf_conn, wf_schema, flow_id)
+    assert _by(fenced_rows, _BARRIER)[0]["metadata"]["blocking_reason"] == "flow_dead"
+    assert _by(fenced_rows, _COMMIT)[0]["metadata"]["blocking_reason"] == "flow_dead"
+
+    assert (
+        await retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="unrelated")
+        == 1
+    )
+    reopened = await _rows(wf_conn, wf_schema, flow_id)
+    assert _by(reopened, _BARRIER)[0]["metadata"]["blocking_reason"] == "chain_barrier"
+    assert _by(reopened, _COMMIT)[0]["metadata"]["blocking_reason"] == "join"
+    # The retry re-arms the barrier into a wait only the settle can resolve.
+    settle_pass = await sweep_join_rederive(wf_pool, wsql)
+    assert settle_pass.barriers_cancelled_source == 1, settle_pass
+    # That terminal is real work for the drain: the very next pass cancels the
+    # consumer through the edge cascade instead of waiting out a sweep interval.
+    cascade_pass = await sweep_join_rederive(wf_pool, wsql)
+    assert cascade_pass.cancelled_parent == 1, cascade_pass
+
+    outcome = await runner.drive(flow_id, tick=0.0, max_ticks=100)
+    final = await _rows(wf_conn, wf_schema, flow_id)
+    barrier = _by(final, _BARRIER)[0]
+    consumer = _by(final, _COMMIT)[0]
+    root = _by(final, "__flow__")[0]
+    source = next(r for r in _by(final, "src") if r["map_index"] is None)
+    assert outcome == "terminal", (outcome, root["status"], barrier)
+    assert (barrier["status"], barrier["error_class"]) == (
+        "cancelled",
+        CANCEL_ORIGIN_PARENT_CANCELLED,
+    ), barrier
+    assert barrier["metadata"]["cancelled_parent"] == str(source["id"]), barrier["metadata"]
+    assert barrier["metadata"]["cancelled_step"] == "src", barrier["metadata"]
+    # No armed marker survives: the row is terminal, not a wait no seat owns.
+    assert "blocking_reason" not in barrier["metadata"], barrier["metadata"]
+    # The edge cascade reaches the consumer, and the run carries the same cause.
+    assert (consumer["status"], consumer["error_class"]) == (
+        "cancelled",
+        CANCEL_ORIGIN_PARENT_CANCELLED,
+    ), consumer
+    assert consumer["metadata"]["cancelled_step"] == _BARRIER, consumer["metadata"]
+    assert root["status"] in TERMINAL_STATUSES, root
+    assert root["status"] == "cancelled", root
+    assert root["error_class"] == CANCEL_ORIGIN_PARENT_CANCELLED, root
+
+
+async def test_unrelated_retry_reopens_only_the_dead_flowed_barriers_closure(
+    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+) -> None:
+    """An unrelated retry must reopen one barrier's dead-flow closure only.
+
+    Two independent chains: one drained under a dead root, so its barrier and
+    consumer carry the dead-flow fence; one whose own chain record genuinely
+    failed, so its barrier carries the ``failed_parent`` attribution. The
+    retry that reopens the root settles the first back into its waits — the
+    second's failure episode belongs to a retry the operator has not run, and
+    reopening it would erase the attribution that names what actually failed.
+    """
+    from taskq.workflows._sweep import sweep_join_rederive
+
+    async def poison(ctx: StepContext, item: object) -> _Outcome:
+        if isinstance(item, dict) and int(item["index"]) == 1:
+            raise RuntimeError("poison record")
+        return _Outcome.OK
+
+    async def unrelated(ctx: StepContext) -> None:
+        return None
+
+    drained = _chain("scope-drained", start="a_leaf")
+    failed_chain = _chain("scope-failed", body=poison, policy=_ONE_SHOT, start="b_leaf")
+    app = WorkflowApp()
+
+    @app.workflow("barrier_scope_control")
+    def flow() -> Promise[dict[str, object]]:
+        return build(
+            step(
+                _commit,
+                chain_barrier(
+                    chain_source(
+                        drained, _source(drained, [{"index": 0}, {"index": 1}]), key="src_a"
+                    )
+                ),
+                key="a_commit",
+            ),
+            step(
+                _commit,
+                chain_barrier(
+                    chain_source(
+                        failed_chain,
+                        _source(failed_chain, [{"index": 0}, {"index": 1}]),
+                        key="src_b",
+                    )
+                ),
+                key="b_commit",
+            ),
+            step(unrelated, key="unrelated", max_attempts=1),
+        )
+
+    runner = FlowRunner(app.get("barrier_scope_control"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    await _tick_nodes(runner, flow_id, 2, wf_conn, wf_schema, key="a_leaf")
+    await _tick_nodes(runner, flow_id, 2, wf_conn, wf_schema, key="b_leaf")
+
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 WHERE id = $1', flow_id, "failed"
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'unrelated'",
+        flow_id,
+        "failed",
+    )
+    # The failed chain's record terminalizes first and its barrier's own stamp
+    # owns that episode (the engine's reactive write, called directly: no
+    # claim/finalize cycle can run under an already-dead root).
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'b_leaf' AND map_index = 1",
+        flow_id,
+        "failed",
+    )
+    wsql = render_workflow_sql(wf_schema)
+    failed_row = next(
+        row
+        for row in _by(await _rows(wf_conn, wf_schema, flow_id), "b_leaf")
+        if row["map_index"] == 1
+    )
+    async with wf_pool.acquire() as stamp_conn, stamp_conn.transaction():
+        stamped = await stamp_failed_chain_barrier(
+            stamp_conn,
+            wsql,
+            flow_id=flow_id,
+            step_key="b_leaf",
+            failed_node_id=JobId(failed_row["id"]),
+        )
+    assert stamped.fenced_failed_parent == 1, stamped
+    # The other chain's source succeeds under the dead root, so its own
+    # barrier is fenced dead-flow rather than released.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src_a' AND map_index IS NULL",
+        flow_id,
+        "succeeded",
+    )
+    await sweep_join_rederive(wf_pool, wsql)
+
+    before = await _rows(wf_conn, wf_schema, flow_id)
+    assert _by(before, "src_a.barrier")[0]["metadata"]["blocking_reason"] == "flow_dead"
+    assert _by(before, "a_commit")[0]["metadata"]["blocking_reason"] == "flow_dead"
+    failed_barrier = _by(before, "src_b.barrier")[0]["metadata"]
+    assert failed_barrier["blocking_reason"] == "failed_parent", failed_barrier
+    assert failed_barrier["failed_step"] == "b_leaf", failed_barrier
+
+    assert (
+        await retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="unrelated")
+        == 1
+    )
+    after = await _rows(wf_conn, wf_schema, flow_id)
+    assert _by(after, "src_a.barrier")[0]["metadata"]["blocking_reason"] == "chain_barrier"
+    assert _by(after, "a_commit")[0]["metadata"]["blocking_reason"] == "join"
+    # The failed chain's episode is untouched: same reason, same attribution,
+    # and its consumer keeps the dead-flow fence the dead root stamped on it.
+    assert _by(after, "src_b.barrier")[0]["metadata"] == failed_barrier
+    assert _by(after, "b_commit")[0]["metadata"]["blocking_reason"] == "flow_dead"
+
+
+async def test_healer_cursor_walks_every_armed_barrier_across_bounded_passes(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The healer's persisted ceiling/cursor reaches every armed barrier.
+
+    One pass settles at most its batch, so a second barrier can only be healed
+    by a LATER pass reading the persisted cursor. If the cursor were not
+    advanced (or not reset at the ceiling), the walk would either re-settle the
+    same row forever or skip every row past the first batch — the crash-window
+    backstop would silently stop backing anything up.
+    """
+    runners: list[tuple[FlowRunner, JobId]] = []
+    for tag in ("one", "two"):
+        chain = _chain(f"barrier-healer-{tag}")
+        runner = _runner(
+            f"barrier_healer_{tag}", chain, _source(chain, [{"index": 0}]), wf_pool, wf_schema
+        )
+        flow_id = (await runner.create_flow()).flow_id
+        await _tick_nodes(runner, flow_id, 1, wf_conn, wf_schema)
+        runners.append((runner, flow_id))
+
+    # Kill each flow's inline settle the way a crash between tx1 and tx2 would.
+    for runner_, flow_id_ in runners:
+        await _crash_between_tx1_and_tx2(runner_, flow_id_, monkeypatch)
+
+    wsql = render_workflow_sql(wf_schema)
+    cursor_row = f'SELECT arm, cursor_a, cursor_b FROM "{wf_schema}".wf_rootless_sweep_state'
+
+    first = await sweep_chain_barriers(wf_conn, wsql, batch_size=1)
+    assert first.released == 1, first
+    mid_cycle = await wf_conn.fetchrow(f"{cursor_row} WHERE arm = 'wf_chain_barrier'")
+    assert mid_cycle is not None and mid_cycle["cursor_a"] is not None, (
+        "the healer did not persist its cursor, so the next pass restarts the cycle"
+    )
+
+    later = await sweep_chain_barriers(wf_conn, wsql, batch_size=1)
+    assert later.released == 1, later
+    assert await sweep_chain_barriers(wf_conn, wsql, batch_size=1) == BarrierSettle(
+        released=0, fenced_failed_parent=0, fenced_flow_dead=0, seat="healer"
+    )
+    closed = await wf_conn.fetchrow(f"{cursor_row} WHERE arm = 'wf_chain_barrier'")
+    assert closed is not None
+    assert (closed["cursor_a"], closed["cursor_b"]) == (None, None), (
+        "the cycle never closed, so the next walk would keep skipping the healed rows"
+    )
+
+
+async def test_settle_and_retry_serialize_on_the_failed_chain_row(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The settle's failed-row probe and a manual retry cannot interleave.
+
+    The settle takes ``FOR SHARE`` on the first failed chain row and the retry
+    takes ``FOR NO KEY UPDATE`` on it. Either order must yield one coherent
+    verdict: a retry that commits first leaves the barrier armed with no fence,
+    and a settle that commits first fences the barrier that the later retry then
+    reopens.
+    """
+    chain = _chain("barrier-serialization")
+    runner = _runner(
+        "barrier_serialization", chain, _source(chain, [{"index": 0}]), wf_pool, wf_schema
+    )
+    flow_id = (await runner.create_flow()).flow_id
+    await _tick_nodes(runner, flow_id, 1, wf_conn, wf_schema)
+
+    # Kill the inline settle so the barrier stays armed: the failed chain row is
+    # then the settle's own input, not an already-settled wait.
+    await _crash_between_tx1_and_tx2(runner, flow_id, monkeypatch)
+    barrier_id = JobId(_by(await _rows(wf_conn, wf_schema, flow_id), _BARRIER)[0]["id"])
+    wsql = render_workflow_sql(wf_schema)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 WHERE id = $1', flow_id, "failed"
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'leaf'",
+        flow_id,
+        "failed",
+    )
+
+    # ORDER A: the settle commits first (holding the failed row's SHARE lock),
+    # so the concurrent retry waits and then reopens what the settle fenced.
+    async with wf_pool.acquire() as settle_conn, settle_conn.transaction():
+        settled = await settle_chain_barriers(settle_conn, wsql, [barrier_id], seat="reactive")
+        assert settled.fenced_failed_parent == 1, settled
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="leaf"),
+                timeout=0.3,
+            )
+    assert (
+        await retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="leaf") == 1
+    )
+    assert (
+        _by(await _rows(wf_conn, wf_schema, flow_id), _BARRIER)[0]["metadata"]["blocking_reason"]
+        == "chain_barrier"
+    )
+
+    # ORDER B: a manual retry holds its canonical root FOR UPDATE lock plus
+    # FOR NO KEY UPDATE on the failed row while a concurrent settle arrives;
+    # the settle skips the locked root, blocks on the failed row's lock until
+    # retry commits, then EvalPlanQual re-proves the row is no longer failed
+    # and leaves the re-armed barrier armed (never fenced or prematurely released).
+    from taskq.workflows.api._sql_runner import RETRY_NODE_CAS_SQL_TEMPLATE, render_sql
+
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'leaf'",
+        flow_id,
+        "failed",
+    )
+    settle_task: asyncio.Task[BarrierSettle] | None = None
+
+    async def _concurrent_settle() -> BarrierSettle:
+        async with wf_pool.acquire() as settle_conn, settle_conn.transaction():
+            return await settle_chain_barriers(settle_conn, wsql, [barrier_id], seat="healer")
+
+    async with wf_pool.acquire() as retry_conn, retry_conn.transaction():
+        await retry_conn.fetchval(
+            f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1 FOR UPDATE',
+            flow_id,
+        )
+        cas_rows = await retry_conn.fetch(
+            render_sql(RETRY_NODE_CAS_SQL_TEMPLATE, wf_schema), flow_id, "leaf"
+        )
+        assert len(cas_rows) == 1
+        settle_task = asyncio.create_task(_concurrent_settle())
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(settle_task), timeout=0.3)
+    assert settle_task is not None
+    replayed = await settle_task
+    assert (replayed.released, replayed.fenced) == (0, 0), replayed
+    assert (
+        _by(await _rows(wf_conn, wf_schema, flow_id), _BARRIER)[0]["metadata"]["blocking_reason"]
+        == "chain_barrier"
+    )
+
+
+async def test_settlement_telemetry_publishes_only_after_the_commit(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A settlement's metrics ride the commit that wrote it — never a rollback.
+
+    The settle writes inside the terminal's transaction, which can still roll
+    back (the deadlock retry is the common case). Publishing from inside it
+    would count a release that rolled back, or double-count on retry.
+    """
+    import structlog
+
+    from taskq.workflows import _barrier as barrier_mod
+
+    published: list[tuple[int, str, str]] = []
+
+    def _record(count: int, *, outcome: str, seat: str) -> None:
+        published.append((count, outcome, seat))
+
+    monkeypatch.setattr(barrier_mod, "record_chain_barrier_settled", _record)
+
+    chain = _chain("barrier-telemetry")
+    runner = _runner(
+        "barrier_telemetry",
+        chain,
+        _source(chain, [{"index": 0}, {"index": 1}]),
+        wf_pool,
+        wf_schema,
+    )
+    flow_id = (await runner.create_flow()).flow_id
+    await _tick_nodes(runner, flow_id, 2, wf_conn, wf_schema)
+
+    leaves = sorted(
+        (
+            row
+            for row in await runner._claimable(flow_id)  # pyright: ignore[reportPrivateUsage]
+            if row["step_key"] == "leaf"
+        ),
+        key=lambda row: row["id"],
+    )
+    assert len(leaves) == 2, leaves
+    # Finish the first leaf cleanly so the second leaf is the draining terminal
+    # whose tx2 actually releases the barrier.
+    await runner._run_node(flow_id, leaves[0], run_priority=None)  # pyright: ignore[reportPrivateUsage]
+    assert published == [], published
+
+    # Inject a one-shot deadlock inside tx2 AFTER settle_chain_barriers writes
+    # released=1: tx2 genuinely rolls back in PostgreSQL and _deadlock_retry
+    # runs a clean second attempt. If telemetry published pre-commit, attempt 1
+    # would leak a count (or double-count across the retry).
+    orig_settle_flow = barrier_mod.settle_flow_chain_barriers
+    attempts = 0
+
+    async def _deadlock_once_after_release(
+        conn: Any, wsql: Any, *, flow_id: JobId
+    ) -> BarrierSettle:
+        nonlocal attempts
+        attempts += 1
+        settled = await orig_settle_flow(conn, wsql, flow_id=flow_id)
+        assert settled.released == 1, settled
+        if attempts == 1:
+            assert published == [], "a settlement published before its tx committed"
+            raise asyncpg.exceptions.DeadlockDetectedError("simulated tx2 deadlock after release")
+        return settled
+
+    monkeypatch.setattr(barrier_mod, "settle_flow_chain_barriers", _deadlock_once_after_release)
+    try:
+        with structlog.testing.capture_logs() as committed_logs:
+            await runner._run_node(flow_id, leaves[1], run_priority=None)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        monkeypatch.setattr(barrier_mod, "settle_flow_chain_barriers", orig_settle_flow)
+    assert attempts == 2, "deadlock retry did not re-run the rolled-back tx2"
+    assert published == [(1, "released", "reactive")], published
+    settled_logs = [
+        entry for entry in committed_logs if entry.get("event") == "wf.chain_barrier_settled"
+    ]
+    assert len(settled_logs) == 1, settled_logs
+    assert (settled_logs[0]["outcome"], settled_logs[0]["seat"]) == ("released", "reactive")
+    assert await runner.drive(flow_id, tick=0.0, max_ticks=100) == "terminal"
+
+
+async def test_shared_fan_in_consumer_stays_exempt_while_one_barrier_is_armed(
+    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+) -> None:
+    """A consumer behind two barriers charges only once neither is armed.
+
+    The exemption is the still-armed barrier's own downstream wait: at a tight
+    bound, charging a row whose wait no barrier owns any more (or dropping the
+    exemption while a sibling barrier is still armed) either strands the source
+    or over-charges the run.
+    """
+    from taskq.workflows._sql_finalize import WF_POST_BARRIER_KEY
+
+    left = _chain("shared-fanin-left", start="left_leaf")
+    right = _chain("shared-fanin-right", start="right_leaf")
+    app = WorkflowApp()
+
+    @app.workflow("barrier_shared_fanin", max_in_flight=2)
+    def flow() -> Promise[dict[str, object]]:
+        return build(
+            step(
+                _commit_pair,
+                chain_barrier(chain_source(left, _source(left, [{"index": 0}]), key="left")),
+                chain_barrier(chain_source(right, _source(right, [{"index": 0}]), key="right")),
+                key="commit",
+            )
+        )
+
+    runner = FlowRunner(app.get("barrier_shared_fanin"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+
+    async def live_rows() -> int:
+        return (await observe_emit_capacity(wf_conn, runner.wsql, flow_id=flow_id)).live_rows
+
+    assert (
+        await live_rows() == 2
+    )  # the two sources; both barriers and the shared consumer are exempt
+
+    # Drain the LEFT chain only: its source emits, then its record finishes, so
+    # the left barrier settles while the right chain has not even emitted.
+    for step_key in ("left", "left_leaf"):
+        node = next(
+            row
+            for row in await runner._claimable(flow_id)  # pyright: ignore[reportPrivateUsage]
+            if row["step_key"] == step_key
+        )
+        await runner._run_node(flow_id, node, run_priority=None)  # pyright: ignore[reportPrivateUsage]
+
+    # One sibling released, the other still armed: the shared consumer is still
+    # the armed sibling's downstream wait, so it must not charge yet.
+    rows = await _rows(wf_conn, wf_schema, flow_id)
+    still_armed = [
+        key
+        for key in ("left.barrier", "right.barrier")
+        if _by(rows, key)[0]["metadata"].get("blocking_reason") == "chain_barrier"
+    ]
+    assert still_armed == ["right.barrier"], rows
+    assert _by(rows, "left.barrier")[0]["deps_pending"] == 0
+    assert _by(rows, "commit")[0]["metadata"][WF_POST_BARRIER_KEY] == [
+        "left.barrier",
+        "right.barrier",
+    ]
+    assert await live_rows() == 2, "the shared consumer charged while a sibling barrier was armed"
+
+    assert await runner.drive(flow_id, tick=0.0, max_ticks=200) == "terminal"
+    assert _by(await _rows(wf_conn, wf_schema, flow_id), "__flow__")[0]["status"] == "succeeded"

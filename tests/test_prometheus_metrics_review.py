@@ -867,7 +867,9 @@ def _build_promtool_cases(live: Exposition) -> list[dict[str, Any]]:
                     "0+1x60",
                 ),
             ],
-            "22m",
+            # Eight minutes in: past the rule's own pending window, well before
+            # the lease-expiry critical it leads (5m after the expiry itself).
+            "8m",
         )
     )
 

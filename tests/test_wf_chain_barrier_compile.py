@@ -223,6 +223,26 @@ def test_validation_rejects_cross_graph_incompatible_consumer_and_cycle() -> Non
     assert [d.rule for d in _run_rules(cyclic)] == ["E1-acyclicity"]
 
 
+def test_acyclicity_includes_the_barriers_wait_on_its_source() -> None:
+    """The barrier's key-based wait is a dependency for the cycle check.
+
+    A barrier has no ``wf_edge`` from its source, so its wait is declared in
+    metadata. If the cycle walk read only ``parents``, a source that depends on
+    the barrier's own downstream — or on the barrier — would compile into rows
+    that can never release one another.
+    """
+    compiled = _single_barrier_flow("barrier_source_cycle")
+    compiled.nodes["src"].parents = ("commit",)
+    assert [d.rule for d in _run_rules(compiled)] == ["E1-acyclicity"]
+
+    self_waiting = _single_barrier_flow("barrier_self_wait")
+    self_waiting.nodes["src.barrier"].parents = (
+        *self_waiting.nodes["src.barrier"].parents,
+        "src.barrier",
+    )
+    assert [d.rule for d in _run_rules(self_waiting)] == ["E1-acyclicity"]
+
+
 def test_mermaid_renders_barrier_node_and_edges() -> None:
     diagram = _single_barrier_flow("barrier_mermaid").mermaid()
     assert '    src.barrier{"src.barrier ⏸ waits on src"}' in diagram

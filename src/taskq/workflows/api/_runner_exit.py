@@ -484,20 +484,25 @@ async def retry_workflow_node(
         # reports the verdict per re-armed row.
         ordinary_rearmed = any(bool(row["is_ordinary"]) for row in rows)
         if ordinary_rearmed:
-            descendants = await conn.fetch(
+            closure = await conn.fetchrow(
                 render_sql(RETRY_DESCENDANTS_SQL, schema), flow_id, [node_key]
             )
             # The retried node itself rides the reopen set with its transitive
             # descendants. The closure's links include the barrier's key-based
             # wait relation, so a chain retry reaches the barrier and every
             # downstream consumer even though no source-to-barrier wf_edge exists.
-            # The third bind is the barrier's armed reason: a reopened barrier
-            # returns to its reserved-dependency wait, not to join-wait.
-            keys = [node_key, *(r["step_key"] for r in descendants)]
+            # The dead-flowed barriers and their own closures ride the second
+            # set: an unrelated branch's failure fenced them, so only this
+            # retry's flow-scoped re-arm can settle them again. The last bind is
+            # the barrier's armed reason: a reopened barrier returns to its
+            # reserved-dependency wait, not to join-wait.
+            assert closure is not None  # the statement always returns its summary row
+            keys = [node_key, *(closure["closure_keys"] or ())]
             await conn.execute(
                 render_sql(RETRY_REOPEN_CLOSURE_SQL_TEMPLATE, schema),
                 flow_id,
                 keys,
+                list(closure["barrier_closure_keys"] or ()),
                 BLOCKING_REASON_CHAIN_BARRIER,
             )
             # the run's exit-skipped rows (the typed early-exit's downstream mark —

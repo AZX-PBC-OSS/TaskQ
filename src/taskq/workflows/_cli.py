@@ -43,6 +43,7 @@ __all__ = [
     "FlowListRow",
     "FlowNodeRow",
     "FlowRunHoldRow",
+    "barrier_recovery_steps",
     "code_version_drift_lines",
     "derive_flow_status",
     "format_flow_list",
@@ -85,6 +86,10 @@ class FlowNodeRow:
     # constructor keeps its shape.
     job_id: str | None = None
     started_at: datetime | None = None
+    #: The row's map slot: ``None`` on a step's own row, set on the items a chain
+    #: fan-out emits. The barrier's static source is the barrier source key's
+    #: ``map_index IS NULL`` row.
+    map_index: int | None = None
     failed_parent: str | None = None
     failed_step: str | None = None
     #: The sweep-cancelled join's attribution (metadata.cancelled_parent /
@@ -104,6 +109,12 @@ class FlowNodeRow:
     post_barrier: bool = False
     #: Barrier step keys this downstream row waits on (metadata.wf_post_barrier).
     post_barrier_keys: tuple[str, ...] = ()
+    #: On a chain barrier's own row: the source step key it drains
+    #: (metadata.wf_barrier_source). ``None`` on every other row.
+    barrier_source: str | None = None
+    #: On a chain barrier's own row: the chain's step keys
+    #: (metadata.wf_barrier_steps), the rows whose failures fence it.
+    barrier_step_keys: tuple[str, ...] = ()
 
     def view(self) -> NodeView:
         """The derivation's input — the one CONVERSION (no second
@@ -170,9 +181,12 @@ def stuck_lines(
     state. ``None`` keeps the terminal-root reading (the stamp's own meaning
     when the caller cannot see the root).
 
-    *retryable_steps* are the ``status = 'failed'`` step keys that own this
-    row's barrier. Retrying one re-arms that barrier and returns its downstream
-    ``flow_dead`` row to join wait; an unrelated failed sibling cannot do so.
+    *retryable_steps* are the step keys whose retry re-arms this row's
+    barrier(s) — the barrier's own stamped ``failed_step``, or a ``flow_dead``
+    barrier's failed source/chain set. Retrying one re-arms the barrier and
+    returns its downstream ``flow_dead`` row to join wait; an unrelated failed
+    sibling cannot, and an empty sequence means no shipped retry recovers the
+    barrier at all.
 
     the BLOCKED-before-JOIN-WAIT ORDER (the false-remedy defect's
     the remedy's own fix): a row whose parent ALREADY finalized as a failure
@@ -271,20 +285,33 @@ def stuck_lines(
                     return [
                         f"  {node.step_key}: BLOCKED — flow_dead "
                         "(source: the row's metadata.blocking_reason stamp): this "
-                        "row waits on a chain barrier, but no node on this run has "
-                        "status='failed' (a 'crashed'/'abandoned' upstream is not "
-                        "re-armable by retry)",
+                        "row waits on a chain barrier whose source/chain holds a "
+                        "disposition no shipped retry re-opens ('failed' is the "
+                        "only re-armable one; cancelled/crashed/abandoned — and a "
+                        "source that is gone — are not)",
                         "       remedy: none for this retained row — re-run the "
                         "required work under a new run_key",
                     ]
                 # The failed side of the barrier is a chain step, not this join's
                 # direct parent: retrying a status='failed' chain step re-arms the
                 # barrier and returns this row to its ordinary join wait.
-                steps_note = (
-                    f"; status='failed' step(s) on this run: {', '.join(retryable_steps)}"
-                    if retryable_steps
-                    else ""
-                )
+                steps_note = ""
+                if retryable_steps:
+                    steps_note = (
+                        f"; status='failed' step(s) on this run: {', '.join(retryable_steps)}"
+                    )
+                    if len(retryable_steps) > 1:
+                        # Every one of the barrier's failed owners has to be
+                        # retried: one re-armed owner does not clear another's
+                        # failure.
+                        steps_note += (
+                            " — retry each of them, since one alone leaves the "
+                            "other's failure in place"
+                        )
+                    steps_note += (
+                        " (retry re-opens status='failed' rows only, so a "
+                        "'crashed'/'abandoned' upstream is not re-armable)"
+                    )
                 return [
                     f"  {node.step_key}: BLOCKED — flow_dead "
                     "(source: the row's metadata.blocking_reason stamp): this "
@@ -293,9 +320,7 @@ def stuck_lines(
                     "failed side",
                     f"       remedy: taskq flows retry {run_id} <step> re-opens a "
                     "failed chain step, re-arms the barrier and restores this row "
-                    f"to its join wait{steps_note} (a 'crashed'/'abandoned' "
-                    "upstream is not re-armable — retry re-opens 'failed' rows "
-                    "only, so re-run that work under a new run_key instead)",
+                    f"to its join wait{steps_note}",
                 ]
             return [
                 f"  {node.step_key}: BLOCKED — flow_dead "
@@ -673,6 +698,146 @@ def run_reservation_lines(
     return lines
 
 
+#: The terminals retry cannot re-arm: ``RETRY_NODE_CAS_SQL_TEMPLATE`` matches
+#: ``status = 'failed'`` only.
+_UNREOPENABLE_TERMINALS: Final[frozenset[str]] = frozenset({"crashed", "abandoned"})
+#: Statuses in which a barrier's source can still complete, so an unrelated
+#: failed branch's retry (which reopens the root and the flow-scoped barrier)
+#: is a real remedy.
+_RECOVERABLE_SOURCE_STATUSES: Final[frozenset[str]] = frozenset(
+    {"succeeded", "pending", "scheduled", "running"}
+)
+
+
+def _static_row(
+    rows_by_key: dict[str, list[FlowNodeRow]], step_key: str | None
+) -> FlowNodeRow | None:
+    """Return the static (``map_index IS NULL``) row for *step_key*, if present."""
+    if not step_key:
+        return None
+    return next((row for row in rows_by_key.get(step_key, ()) if row.map_index is None), None)
+
+
+def _barrier_chain_rows(
+    barrier: FlowNodeRow, rows_by_key: dict[str, list[FlowNodeRow]]
+) -> list[FlowNodeRow]:
+    return [row for key in barrier.barrier_step_keys for row in rows_by_key.get(key, ())]
+
+
+def barrier_recovery_steps(nodes: Sequence[FlowNodeRow]) -> dict[str, tuple[str, ...]]:
+    """Per barrier step key, the step keys whose retry actually re-arms it.
+
+    The mapping is the *retry write set's* own facts, not a run-wide guess:
+
+    * a ``failed`` barrier is re-armed by retrying itself (the CAS matches the
+      barrier row and the closure reopens its consumers);
+    * a ``failed_parent`` barrier is re-armed only through the ``failed_step``
+      stamped on the episode, and only while that row is still ``failed`` and
+      no known source/chain disposition already forecloses release — an
+      unrelated failed sibling cannot reopen it;
+    * a ``flow_dead`` barrier (an *unrelated* branch terminalised the root) is
+      re-armed when the retry reopens the root, so the remedy is the failed
+      step keys inside its own recovery unit: the static source row and every
+      row of its chain. A source or chain row retry cannot re-open
+      (``cancelled``/``crashed``/``abandoned``, or absent) leaves no shipped
+      remedy at all; only a source that already succeeded or is still live
+      lets an ordinary failed branch stand in for the remedy.
+
+    An empty tuple means "no shipped retry recovers this barrier"; it never
+    falls open to the run's other failed rows, because retrying one of those
+    would leave the barrier armed with nothing able to settle it.
+    """
+    failed_steps = {n.step_key for n in nodes if n.status == "failed"}
+    rows_by_key: dict[str, list[FlowNodeRow]] = {}
+    for node in nodes:
+        rows_by_key.setdefault(node.step_key, []).append(node)
+    referenced = {key for node in nodes for key in node.post_barrier_keys}
+    recovery: dict[str, tuple[str, ...]] = {}
+    for barrier in nodes:
+        if barrier.barrier_source is None and barrier.step_key not in referenced:
+            continue
+        if barrier.status == "failed":
+            recovery[barrier.step_key] = (
+                (barrier.step_key,) if barrier.step_key in failed_steps else ()
+            )
+        elif barrier.blocking_reason == "failed_parent":
+            owner = barrier.failed_step
+            source = _static_row(rows_by_key, barrier.barrier_source)
+            chain_rows = _barrier_chain_rows(barrier, rows_by_key)
+            source_foreclosed = (
+                source is not None
+                and source.status not in _RECOVERABLE_SOURCE_STATUSES | {"failed"}
+            )
+            chain_foreclosed = any(row.status in _UNREOPENABLE_TERMINALS for row in chain_rows)
+            recovery[barrier.step_key] = (
+                (owner,)
+                if owner is not None
+                and owner in failed_steps
+                and not source_foreclosed
+                and not chain_foreclosed
+                else ()
+            )
+        elif barrier.blocking_reason == "flow_dead" and barrier.barrier_source is not None:
+            recovery[barrier.step_key] = _flow_dead_recovery_steps(
+                barrier, rows_by_key, failed_steps
+            )
+        else:
+            # An armed barrier waits on real work, and a row whose episode has
+            # already been cleared has nothing to re-arm.
+            recovery[barrier.step_key] = ()
+    return recovery
+
+
+def _flow_dead_recovery_steps(
+    barrier: FlowNodeRow,
+    rows_by_key: dict[str, list[FlowNodeRow]],
+    failed_steps: set[str],
+) -> tuple[str, ...]:
+    """The retry set for a ``flow_dead`` barrier: its own source + chain rows."""
+    source = _static_row(rows_by_key, barrier.barrier_source)
+    if source is None or source.status not in _RECOVERABLE_SOURCE_STATUSES | {"failed"}:
+        return ()
+    chain_rows = _barrier_chain_rows(barrier, rows_by_key)
+    # A crashed/abandoned chain row can never be re-opened, so the barrier can
+    # never settle: prescribing a retry would send the operator to a command
+    # that cannot restore the run.
+    if any(row.status in _UNREOPENABLE_TERMINALS for row in chain_rows):
+        return ()
+    required = {row.step_key for row in (source, *chain_rows) if row.status == "failed"}
+    if required:
+        return tuple(sorted(required))
+    if source.status in _RECOVERABLE_SOURCE_STATUSES:
+        # The source still completes (or already has), so retrying an ordinary
+        # failed branch reopens the root and lets the settle re-arm the barrier.
+        return tuple(sorted(failed_steps))
+    return ()
+
+
+def _barrier_can_progress_without_retry(
+    owner: FlowNodeRow, rows_by_key: dict[str, list[FlowNodeRow]]
+) -> bool:
+    """Whether a referenced barrier can finish on its own without a retry.
+
+    A barrier that already succeeded or is claimable/running with no fence
+    satisfies its consumer; an armed ``chain_barrier`` counts only when its
+    static source can still complete and no chain row has reached a failure or
+    unreopenable terminal that will fence it on the next settle.
+    """
+    if owner.status not in _RECOVERABLE_SOURCE_STATUSES:
+        return False
+    if owner.blocking_reason is None:
+        return True
+    if owner.blocking_reason != BLOCKING_REASON_CHAIN_BARRIER:
+        return False
+    source = _static_row(rows_by_key, owner.barrier_source)
+    if source is None or source.status not in _RECOVERABLE_SOURCE_STATUSES:
+        return False
+    chain_rows = _barrier_chain_rows(owner, rows_by_key)
+    return not any(
+        row.status in _UNREOPENABLE_TERMINALS or row.status == "failed" for row in chain_rows
+    )
+
+
 def format_flow_status(
     *,
     run_id: str,
@@ -761,25 +926,35 @@ def format_flow_status(
     # 500-child stuck map would otherwise flood the operator's terminal —
     # the remainder is counted, never silently dropped.
     # Only the failed_step stamped on a row's fenced barrier can reopen its
-    # failed_parent fence; a run-wide failed sibling is not a remedy.
-    failed_steps = {n.step_key for n in nodes if n.status == "failed"}
-    retryable_steps = sorted(failed_steps)
-    referenced_barriers = {key for n in nodes for key in n.post_barrier_keys}
-    barrier_owners = {
-        n.step_key: n.failed_step
-        for n in nodes
-        if n.step_key in referenced_barriers
-        and n.failed_step is not None
-        and n.failed_step in failed_steps
-    }
+    # failed_parent fence, and a flow_dead barrier re-arms only through its own
+    # source/chain set: a run-wide failed sibling is never a remedy for a
+    # barrier outside the retry's write set.
+    retryable_steps = sorted({n.step_key for n in nodes if n.status == "failed"})
+    recovery = barrier_recovery_steps(nodes)
+    rows_by_key: dict[str, list[FlowNodeRow]] = {}
+    for node in nodes:
+        rows_by_key.setdefault(node.step_key, []).append(node)
     stuck: list[str] = []
     for n in nodes:
         node_retryable = retryable_steps
-        if n.post_barrier and referenced_barriers:
+        if n.post_barrier:
             owner_keys = n.post_barrier_keys or (n.step_key,)
-            node_retryable = sorted(
-                {barrier_owners[key] for key in owner_keys if key in barrier_owners}
-            )
+            owners = [_static_row(rows_by_key, key) for key in owner_keys]
+            if any(
+                owner is None
+                or (
+                    not recovery.get(key)
+                    and not _barrier_can_progress_without_retry(owner, rows_by_key)
+                )
+                for key, owner in zip(owner_keys, owners, strict=True)
+            ):
+                # A fan-in consumer needs EVERY referenced barrier to release.
+                # One unrecoverable required barrier vetoes the partial remedy.
+                node_retryable = []
+            else:
+                node_retryable = sorted(
+                    {key for owner in owner_keys for key in recovery.get(owner, ())}
+                )
         stuck.extend(
             stuck_lines(n, run_id, root_status=root_status, retryable_steps=node_retryable)
         )

@@ -121,9 +121,10 @@ _MVCC_SEVERITIES = {
 #: outage family.
 _LEASE_RENEWAL_ALERTS = ("TaskQLeaseRenewalSkipsAtRisk",)
 
-#: Alerts that shipped before the drift pins were derived and were never
-#: enrolled. Named rather than silently tolerated so the exemption cannot grow.
-_PRE_EXISTING_UNBOUND_RUNBOOK_ALERTS = frozenset({"TaskQWorkflowBlockedStuck"})
+#: The workflow blocked-node family: a run whose blocked-node count stays
+#: pinned past the bound (the typed node view's own alert, shipped with its
+#: gauge). A warning-class degradation signal like its siblings.
+_WORKFLOW_BLOCKED_ALERTS = ("TaskQWorkflowBlockedStuck",)
 
 #: Every runbook-carrying alert, for the checks that apply to both
 #: generations alike.
@@ -137,6 +138,7 @@ _ALL_RUNBOOKED_ALERTS = (
     + _CRON_SKIP_ALERTS
     + _MVCC_ALERTS
     + _LEASE_RENEWAL_ALERTS
+    + _WORKFLOW_BLOCKED_ALERTS
 )
 
 
@@ -820,7 +822,7 @@ def test_every_alert_citing_a_runbook_is_enrolled_in_drift_pins() -> None:
                 " ".join(str(value) for value in rule.get("annotations", {}).values()),
             )
         }
-        unbound = citing - set(_ALL_RUNBOOKED_ALERTS) - _PRE_EXISTING_UNBOUND_RUNBOOK_ALERTS
+        unbound = citing - set(_ALL_RUNBOOKED_ALERTS)
         assert not unbound, (
             f"{rules_path.name} ships alerts that cite a runbook but are not "
             f"enrolled in _ALL_RUNBOOKED_ALERTS: {sorted(unbound)}"

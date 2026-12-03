@@ -649,6 +649,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             + summary.roots_updated
             + summary.barriers_released
             + summary.barriers_fenced
+            + summary.barriers_cancelled_source
             + len(summary.fired)
         )
 
