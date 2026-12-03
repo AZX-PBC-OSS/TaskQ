@@ -67,7 +67,6 @@ from taskq.workflows._sql_finalize import (
     FORK_CHILDREN_SQL,
     FORK_CONSUMER_EDGES_SQL,
     FORK_EDGES_SQL,
-    FORK_JOIN_CONSUMERS_SQL,
     FORK_JOIN_NODE_SQL,
     NODE_DEFER_SQL,
     NODE_EDGE_SQL,
@@ -272,7 +271,6 @@ class WorkflowSql:
     emit_marker_flow_bound: str
     wf_not_draining_fence: str
     fork_join_node: str
-    fork_join_consumers: str
     fork_consumer_edges: str
     rederive_sweep: str
     sweep_fire: str
@@ -451,7 +449,6 @@ class WorkflowSql:
             emit_marker_flow_bound=render(WF_EMIT_MARKER_FLOW_BOUND_SQL),
             wf_not_draining_fence=render(WF_NOT_DRAINING_FENCE_SQL),
             fork_join_node=render(FORK_JOIN_NODE_SQL),
-            fork_join_consumers=render(FORK_JOIN_CONSUMERS_SQL),
             fork_consumer_edges=render(FORK_CONSUMER_EDGES_SQL),
             rederive_sweep=render(REDERIVE_SWEEP_SQL),
             sweep_fire=render(SWEEP_FIRE_SQL),

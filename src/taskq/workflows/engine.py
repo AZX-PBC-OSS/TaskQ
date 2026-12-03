@@ -1128,7 +1128,7 @@ async def finalize_node(
         notify_targets[:] = attempt_targets
         return result
 
-    hits, fired = await _deadlock_retry(_tx2)
+    _, fired = await _deadlock_retry(_tx2)
     if notify_targets:
         # STRICTLY POST-COMMIT: the peers the cascade marked cooperatively are
         # still running, and this is the wake-up that tells their workers the
@@ -1145,7 +1145,6 @@ async def finalize_node(
         attempt=attempt,
         outcome=committed_outcome,
         error_class=tx1.error_class,
-        decremented=hits,
         fired=fired,
         intent_created=tx1.intent_created,
     )

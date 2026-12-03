@@ -1010,6 +1010,39 @@ exclude_lines = [
     "@abstractmethod",
 ]
 
+[tool.vulture]
+# The dead-code gate (make dead-code).
+#
+# src only: every test module is collected by pytest and every fixture is
+# consumed by a decorator or a test signature, so including tests/ would only
+# produce whitelist entries for consumers vulture cannot see.
+#
+# The floor is vulture 2.16's own confidence scale, measured against this tree:
+#   90  unused imports (ruff's F401 already covers these)
+#   100 unreachable code, and unused function ARGUMENTS — the reason for
+#       ignore_names below
+#   60  unused functions, methods, classes, attributes, properties, module
+#       variables: the dead-symbol class this gate exists for, but at that
+#       confidence every consumer vulture cannot see reports as dead —
+#       Pydantic/dataclass fields, the public workflow API called from outside
+#       this repo, Typer commands, Protocol signatures. Gating at 60 needs a
+#       several-hundred-name whitelist, which is worse than no gate.
+# 80 keeps the 90/100 classes and drops the 60 soup. The 60-class triage is a
+# human pass (`uv run --no-sync vulture --min-confidence 60` + `git grep`),
+# which is how the dead symbols this floor cannot see get found and deleted.
+paths = ["src/taskq"]
+min_confidence = 80
+# Structural-protocol parameters. A Protocol method's signature IS its
+# contract: the names must match the external callable's keyword surface
+# (Azure's TokenCredential.get_token, docker-py's with_tmpfs_mount, Starlette's
+# add_exception_handler), and the stub body that would "use" them does not
+# exist. Three entries, each a signature vulture cannot see a consumer for.
+ignore_names = [
+    "tenant_id",
+    "container_path",
+    "exc_class_or_status_code",
+]
+
 [dependency-groups]
 dev = [
     "anyio>=4.14.2",
@@ -1022,13 +1055,6 @@ dev = [
     "hypothesis>=6.157.1",
     "itsdangerous>=2.2.0",
     "jsonschema>=4.26.0",
-    # The stranded-reason vocabulary invariant's markdown units are driven
-    # by markdown-it-py's block token/line map (the tests import it
-    # directly, so it is declared here rather than ridden transitively);
-    # the floor matches the locked version the scanner's spans are
-    # derived from. The docs BUILD's parser stays Python-Markdown via
-    # mkdocs below — that parser exposes no line map to drive spans from.
-    "markdown-it-py>=4.2.0",
     "mkdocs>=1.6.1",
     "mkdocs-material>=9.7.7",
     "mkdocstrings[python]>=1.0.6",
@@ -1054,6 +1080,8 @@ dev = [
     "respx>=0.23.1",
     "ruff>=0.16.5",
     "testcontainers[postgres,redis]>=4.14.2",
+    # The dead-code gate's toolchain; the gate's policy is [tool.vulture] above.
+    "vulture>=2.16",
 ]
 # The negative type-probe corpus's checkers, pinned EXACTLY: the probes'
 # MUST_ERROR markers are asserted against specific checker releases (a

@@ -980,13 +980,6 @@ VALUES ($1, $2, $3, $4::jsonb, 0, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13,
 """
 
 
-FORK_JOIN_CONSUMERS_SQL = """\
-UPDATE {schema}.jobs
-SET metadata = jsonb_set(metadata, '{consumers}', $2::jsonb, true)
-WHERE id = $1
-"""
-
-
 #: the join's downstream consumers are wired like any node — the consumer's dep
 #: was reserved at create (the runner's static insert counts the fork-spawned
 #: join's edge before the join's id exists), so this edge row is the ledger's

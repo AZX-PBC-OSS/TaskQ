@@ -3,7 +3,7 @@ description: >
   Installs uv, pins the interpreter for every uv call in the calling job, and
   performs the single locked sync that the job's `uv run --no-sync` steps rely
   on. This action is the only place in the repository that CI is allowed to
-  build an environment; tests/test_ci_workflow.py enforces that.
+  build an environment.
 
 inputs:
   python-version:

@@ -686,7 +686,6 @@ class WorkflowApp:
 
         def decorate(build_fn: Callable[[], Promise[R]]) -> Callable[[], Promise[R]]:
             self._workflows[name] = build_fn
-            build_fn.__wf_name__ = name  # type: ignore[attr-defined]  # Why: the declaration rides the function; the app is the registry.
             build_fn.__wf_capture__ = resolved_capture  # type: ignore[attr-defined]  # Why: the definition's capture policy rides the build fn as data — the function-attribute face is this decorator's own contract.
             build_fn.__wf_redact__ = redact  # type: ignore[attr-defined]
             build_fn.__wf_max_in_flight__ = max_in_flight  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.

@@ -30,13 +30,14 @@ Thank you for your interest in contributing to TaskQ! We appreciate your time an
 
 **IMPORTANT: Prefer the make targets, and never use a bare `uv run`.**
 
-The Makefile routes every command through `uv run --no-sync` (`UVRUN` in the Makefile), mirroring the policy CI enforces. A bare `uv run` re-resolves the interpreter and implicitly re-syncs on every invocation — and when it decides the venv is on the wrong interpreter it *removes* that venv and rebuilds it from the default dependency set, silently dropping every extra and non-default group. Something as innocent as `make lint` on a bare `uv run` can wipe the environment. CI and `tests/test_ci_workflow.py` enforce the same discipline, so local runs that bypass it can pass while CI fails.
+The Makefile routes every command through `uv run --no-sync` (`UVRUN` in the Makefile), the same discipline CI runs under. A bare `uv run` re-resolves the interpreter and implicitly re-syncs on every invocation — and when it decides the venv is on the wrong interpreter it *removes* that venv and rebuilds it from the default dependency set, silently dropping every extra and non-default group. Something as innocent as `make lint` on a bare `uv run` can wipe the environment. CI runs the same discipline (every project job uses `uv run --no-sync`), so a local run that bypasses it can pass while CI fails.
 
 - `make install` — build the full environment (`uv sync --locked --all-extras --group dev --group e2e`).
 - `make test` — all tests, parallel (integration tests require Docker).
 - `make test-fast` — non-integration tests only, parallel (no Docker needed).
 - `make lint` — `ruff check .` plus `ruff format --check .`
 - `make type-check` — `pyright src/taskq tests`
+- `make dead-code` — `vulture` against `[tool.vulture]` in `pyproject.toml`
 
 Every command target above takes an `env` prerequisite that verifies the environment matches before running. If you call `uv` directly, use `uv run --no-sync <command>` — and change the environment only via `make install` (or the same `uv sync --locked ...` arguments), never an unlocked `uv sync`.
 
@@ -201,6 +202,7 @@ Before submitting a PR, run all quality checks:
 make test          # tests with the parallel runner
 make type-check    # pyright src/taskq tests
 make lint          # ruff check . + ruff format --check .
+make dead-code     # vulture dead-code gate
 ```
 
 ## Making Changes
@@ -241,6 +243,7 @@ make lint          # ruff check . + ruff format --check .
    make test-fast   # non-integration tests only
    make type-check  # pyright src/taskq tests
    make lint        # ruff check . + ruff format --check .
+   make dead-code   # vulture dead-code gate
    ```
 
 ## Authoring Database Migrations

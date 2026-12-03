@@ -1000,13 +1000,6 @@ class CtxSpawnOps(_SpawnHost):
 # ── the named statements (never an inline f-string — the schema is the
 # bundle's validated identifier; every value is $-bound) ─────────────────
 
-_CHILD_RECEIPTS_SQL_TEMPLATE = """
-SELECT DISTINCT jsonb_array_elements_text(metadata->'child_flows') AS child_id
-FROM {schema}.jobs
-WHERE (metadata->>'flow_id')::uuid = $1
-  AND metadata ? 'child_flows'
-"""
-
 _CHILD_RECEIPT_ENSURE_SQL = """
 UPDATE {schema}.jobs
 SET metadata = jsonb_set(
@@ -1135,11 +1128,6 @@ ORDER BY j.finished_at DESC NULLS LAST
 LIMIT 1
 """
 )
-
-#: The cancel cascade's collection (the receipts over the flow's rows —
-#: the reverse-edge walk's extension reads the parent's own receipt, the
-#: one direction that names the children).
-CHILD_RECEIPTS_SQL_TEMPLATE = _CHILD_RECEIPTS_SQL_TEMPLATE
 
 #: the children of one run read both directions — the crash-unsafe receipts
 #: (the parent's node rows' ``child_flows``) and the crash-safe

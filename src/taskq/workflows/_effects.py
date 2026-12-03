@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 
 TERMINAL_EFFECT_SUFFIX = ".__on_exhaustion"
 TERMINAL_EFFECT_METADATA = "wf_after_terminal_effect"
-TERMINAL_EFFECT_KEY = "wf_effect_key"
 
 
 @dataclass(frozen=True, slots=True)

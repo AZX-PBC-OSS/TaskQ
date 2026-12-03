@@ -1,4 +1,4 @@
-.PHONY: help install env test test-fast test-e2e test-system test-otel clean-e2e test-cov lint format type-check clean build css security docs docs-serve bench bench-save bench-check bench-profile bench-matrix bench-stall test-contended soak-contended
+.PHONY: help install env test test-fast test-e2e test-system test-otel clean-e2e test-cov lint format type-check dead-code clean build css security docs docs-serve bench bench-save bench-check bench-profile bench-matrix bench-stall test-contended soak-contended
 
 help:
 	@echo "Available commands:"
@@ -12,6 +12,7 @@ help:
 	@echo "  make lint         - Run ruff linter"
 	@echo "  make format       - Format code with ruff"
 	@echo "  make type-check   - Run pyright type checker"
+	@echo "  make dead-code    - Run vulture dead-code detection ([tool.vulture] in pyproject.toml)"
 	@echo "  make clean        - Clean build artifacts"
 	@echo "  make build        - Clean and build package"
 	@echo "  make css          - Rebuild admin UI CSS from Tailwind source"
@@ -29,7 +30,7 @@ help:
 
 # ---------------------------------------------------------------------------
 # Environment discipline. Mirrors the policy comment at the top of
-# .github/workflows/ci.yaml, and tests/test_ci_workflow.py enforces both.
+# .github/workflows/ci.yaml.
 #
 # Exactly one place in this file builds the environment (the `env` target).
 # Everything that runs out of it goes through $(UVRUN), which is
@@ -174,6 +175,12 @@ format: env
 
 type-check: env
 	$(UVRUN) pyright src/taskq tests
+
+# The dead-code gate: vulture's config (paths, confidence floor, the three
+# protocol-signature names) is [tool.vulture] in pyproject.toml, so the target
+# carries no arguments of its own.
+dead-code: env
+	$(UVRUN) vulture
 
 clean:
 	rm -rf build/

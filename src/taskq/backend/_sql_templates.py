@@ -279,7 +279,6 @@ class SqlTemplates:
     retry_job: str
 
     # ── COPY FROM column lists ─────────────────────────────────────
-    copy_from_columns: tuple[str, ...]
     copy_enqueue_columns: tuple[str, ...]
     supports_on_conflict_do_select: bool = False
 
@@ -2369,7 +2368,6 @@ reopened AS (
 )
 SELECT id, batch_id, EXISTS (SELECT 1 FROM reopened) AS reopened_batch FROM retried""",
             # ── COPY FROM column lists ─────────────────────────────────
-            copy_from_columns=COPY_FROM_COLUMNS,
             copy_enqueue_columns=COPY_ENQUEUE_COLUMNS,
             supports_on_conflict_do_select=False,
         )

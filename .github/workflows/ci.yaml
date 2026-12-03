@@ -23,9 +23,8 @@ env:
   TASKQ_TEST_TMPFS_SIZE: 4g
 
 # ---------------------------------------------------------------------------
-# uv discipline. Every job in this file obeys three rules, enforced by
-# tests/test_ci_workflow.py so a forgotten flag fails a PR instead of silently
-# changing what CI tested.
+# uv discipline. Every job in this file obeys three rules, so a forgotten
+# flag cannot silently change what CI tested.
 #
 # Rules 1 and 3 are not left to each job to remember: they live in the shared
 # composite action at .github/actions/setup-uv-env, which is the only place in
@@ -108,6 +107,12 @@ jobs:
 
       - name: Check formatting
         run: uv run --no-sync ruff format --check .
+
+      # The dead-code gate: vulture reads [tool.vulture] from pyproject.toml
+      # (paths, confidence floor, the protocol-signature names). `make
+      # dead-code` is the same run locally.
+      - name: Dead-code check with vulture
+        run: uv run --no-sync vulture
 
       # THE HEAD-STAMP LAW, IN CI (in seconds, at review time — not as a
       # pytest pin buried in a 13k-test fill lane): every live claim on
@@ -219,8 +224,8 @@ jobs:
           sync-args: --all-extras --group dev
 
       # The admin UI's page component (src/taskq/web/static/admin.js) is
-      # tested by driving it under Node; the workflow-level pin
-      # (tests/test_ci_workflow.py) requires Node on every pytest job.
+      # tested by driving it under Node, so a job whose pytest can reach
+      # tests/web_admin needs it; the lanes below install it unconditionally.
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -597,8 +602,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      # The workflow-level pin (test_ci_workflow.py) requires Node on every
-      # job whose pytest can reach tests/web_admin; keep it unconditional.
+      # Node is installed unconditionally: the admin JS tests need it, and a
+      # selection edit that starts reaching tests/web_admin must not also have
+      # to remember the install. (Same precedent in the lanes below.)
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -846,11 +852,9 @@ jobs:
 
       - uses: ./.github/actions/setup-uv-env
 
-      # The workflow-level pin (test_ci_workflow.py) requires Node on every
-      # job whose pytest invocation can reach tests/web_admin; this job's
-      # marker selection does not, but the pin's substring scan cannot tell,
-      # so Node is installed unconditionally (same precedent as the
-      # load-sensitive lane).
+      # Node is installed unconditionally: this job's marker selection does not
+      # reach tests/web_admin today, but the next selection edit may, and the
+      # install costs seconds (the load-sensitive lane's precedent).
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -1054,10 +1058,9 @@ jobs:
 
       - uses: ./.github/actions/setup-uv-env
 
-      # The workflow-level pin (test_ci_workflow.py) requires Node on every
-      # job whose pytest invocation can reach tests/web_admin; this job's
-      # selection does not, but the pin's substring scan cannot tell, so
-      # Node is installed unconditionally (the system-e2e lane's precedent).
+      # Node is installed unconditionally: this job's selection does not reach
+      # tests/web_admin today, but the next selection edit may, and the install
+      # costs seconds (the system-e2e lane's precedent).
       - uses: actions/setup-node@v7
         with:
           node-version: "22"

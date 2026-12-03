@@ -106,10 +106,6 @@ HOLD_EXPIRED_CHANNEL = "taskq_wf_hold_expired"
 #: with the law in the message — instead of PG's opaque server error after it.
 NOTIFY_PAYLOAD_MAX_BYTES = 8000
 
-#: The hold row's status vocabulary (the statemachine's totality for the
-#: signal rows).
-SignalStatus = Literal["held", "delivered", "cancelled", "abandoned"]
-
 #: a ``wait_until`` hold is an ordinary hold row whose ``signal_name`` carries
 #: this prefix — the row is the truth (the same three-row held representation,
 #: the same cancel cascade, the same answer queue), and the prefix is the only

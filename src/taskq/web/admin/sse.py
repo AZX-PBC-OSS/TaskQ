@@ -261,7 +261,6 @@ async def _holds_generator(
                     return
                 await asyncio.sleep(_KEEPALIVE_INTERVAL)
                 yield ": keepalive\n\n"
-            return
         listener = HitlListener(pool, schema=schema, keepalive_interval=_KEEPALIVE_INTERVAL)
         frames = listener.frames()
         try:

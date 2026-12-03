@@ -72,7 +72,7 @@ shipped helpers directly, so a regression in their wiring reds here.
 #     inventory over the web package; it guards endpoints not yet written.
 #   - test_max_concurrent_docs_contract.py, and the readme/deployment-guide
 #     checks in test_migrate_on_start_worker.py - documentation contracts,
-#     reading docs rather than source. Same shape as test_ci_workflow.py.
+#     reading docs rather than source.
 #   - this file - greps the test tree for anti-patterns, which is its job
 #     (its runtime pins under "Guard wiring" and "stage-2 residue reap"
 #     exercise shipped helpers instead, and are not scans).

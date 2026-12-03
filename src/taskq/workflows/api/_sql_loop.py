@@ -759,17 +759,6 @@ FROM {schema}.jobs
 WHERE id = $1
 """
 
-#: The iteration's carried state update is handled by the advance statement;
-#: this read returns the memoized iteration timeline (iteration index plus
-#: Done/Refine kind per iteration).
-LOOP_TIMELINE_SQL = """\
-SELECT step_key, map_index, attempt, status, result
-FROM {schema}.wf_step_ledger
-WHERE flow_id = $1
-  AND step_key LIKE $2 || '.iter%'
-ORDER BY id
-"""
-
 #: The index-driven plan's assert target (the ≤ 5 ms-class band — the
 #: gate class): the arm's plan must walk the budget predicate from an
 #: index, never a seq scan of the jobs table (the EXPLAIN pin's subject).

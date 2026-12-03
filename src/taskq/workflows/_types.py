@@ -692,7 +692,6 @@ class FiredJoin:
 class FinalizeResult:
     applied: bool
     attempt: int | None
-    decremented: tuple[DecrementHit, ...] = ()
     fired: tuple[FiredJoin, ...] = ()
     #: True only when this terminal transition crossed the emit-capacity
     #: threshold and created a durable promotion intent (the direct route's
