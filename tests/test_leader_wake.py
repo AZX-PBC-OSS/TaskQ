@@ -297,11 +297,15 @@ class TestFollowerPark:
         assert not callable(getattr(_backend, "subscribe_leader_wake", None))
         leader._deps.settings.heartbeat_interval = 0.05
         loop = asyncio.get_running_loop()
+        before = set(asyncio.all_tasks())
         start = loop.time()
         await leader._follower_park()
         elapsed = loop.time() - start
         assert elapsed >= 0.05, "the park must sleep the full tick when no wake exists"
         assert elapsed < 1.0, f"the park must not invent its own long backoff: {elapsed:.3f}s"
+        leaked = set(asyncio.all_tasks()) - before
+        leaked.discard(asyncio.current_task())
+        assert leaked == set(), f"an ordinary tick left waiter tasks behind: {leaked}"
 
     async def test_wake_arriving_before_the_park_is_not_lost(self) -> None:
         """A wake that lands while the loop is mid-cycle stays set and wakes
@@ -362,6 +366,46 @@ class TestFollowerPark:
         # The wake is still consumed: a stale wake must not outlive the
         # tick it interrupted.
         assert not wake.is_set(), "the wake must be consumed even when the stop refuses it"
+
+    async def test_follower_park_interrupts_jitter_on_shutdown_start(
+        self, monkeypatch: Any
+    ) -> None:
+        """The orchestrator's early stop must cut short an active jitter wait.
+
+        The stop-race pin above lands before damping starts; this is the later
+        interleave, where a bare jitter sleep would otherwise park the election
+        loop for the full configured delay.
+        """
+        leader, deps, _backend, _conn, _pool, _shutdown = await _unit_leader()
+        leader._deps.settings.leader_wake_jitter = 30.0
+        jitter_entered = asyncio.Event()
+
+        def _fixed_jitter(_a: float, _b: float) -> float:
+            jitter_entered.set()
+            return 30.0
+
+        monkeypatch.setattr("taskq.worker.leader.random.uniform", _fixed_jitter)
+        wake = asyncio.Event()
+        wake.set()
+        leader._wake_event = wake
+        before = set(asyncio.all_tasks())
+        task = asyncio.create_task(leader._follower_park())
+        try:
+            await asyncio.wait_for(jitter_entered.wait(), timeout=0.5)
+            await asyncio.sleep(0)  # let the coroutine enter its bounded wait
+            deps.shutdown_start_event.set()
+            await asyncio.wait_for(task, timeout=0.5)
+        finally:
+            deps.shutdown_start_event.set()
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+        assert not wake.is_set(), "the interrupted wake must not leak into a later park"
+        leaked = set(asyncio.all_tasks()) - before
+        leaked.discard(asyncio.current_task())
+        assert leaked == set(), f"the interrupted jitter left waiter tasks behind: {leaked}"
 
 
 async def _unit_leader() -> tuple[

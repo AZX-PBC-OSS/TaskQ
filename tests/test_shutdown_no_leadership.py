@@ -11,9 +11,10 @@ Four behaviours are pinned here at unit level against the REAL
 ``tests/test_leader.py``; no PG required, no wall-clock dependencies
 beyond generous event-driven waits):
 
-* the park: once the stop signal (``deps.shutdown_start_event``) is
-  observed, the elect attempt count stays frozen across would-be ticks
-  and across broadcast wakes;
+* the park: once a stop signal (``deps.shutdown_start_event``, or the
+  worker-wide ``shutdown`` event a non-orchestrator path fires without
+  it) is observed, the elect attempt count stays frozen across
+  would-be ticks and across broadcast wakes;
 * the race: an elect statement in flight when the stop lands that wins
   anyway is handed straight back (fenced resign over the conn the elect
   just used), the assume path never starts, is_leader is never set;

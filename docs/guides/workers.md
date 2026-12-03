@@ -546,10 +546,11 @@ Two more lease relationships surface as startup WARNINGS rather than validations
 
 If `heartbeat_pool.acquire()` times out, raises a connection error, `run_in_tx` raises an `OSError`, or the tick fails with any other unexpected (non-transient) error, `heartbeat_failures` is incremented. The transient and unexpected arms share one ledger: the same counter, the same `heartbeat_consecutive_failures` gauge, the same miss record, the same halfway early warning, and the same threshold. Only a fully successful tick resets the count. This is deliberate: a persistent non-transient fault (a revoked `UPDATE` grant, a driver contract violation) fails every tick exactly as a dead Postgres does, and an unexpected error that only logged while the counter stayed at zero would tick forever on a worker that looks healthy (green `/ready`, gauge pinned at 0) while its locks expire underneath every running job. The heartbeat loop deliberately does not use `UnexpectedLoopErrorGuard`, the leader loops' backstop: the guard's contract is deliberately fatal (re-raise into the TaskGroup, recover by lease expiry), while `isolate_self` proactively transitions the running rows before signalling shutdown, and the lease arithmetic (`lock_lease >= max(heartbeat_interval, heartbeat_command_timeout) + (max_heartbeat_failures + 1) * (heartbeat_interval + heartbeat_command_timeout)`) is sized against this one threshold. When `heartbeat_failures > max_heartbeat_failures` (default `3`), `isolate_self` is called:
 
-1. Opens a fresh direct connection (bypassing `heartbeat_pool`, which may be exhausted).
-2. In a transaction, reads all `running` jobs owned by this worker.
-3. For each job: transitions retryable jobs to `pending` (scheduled on the row's deterministic reclaim backoff, ≈5s at defaults) and non-retryable jobs to `crashed`. Writes an attempt record with `error_class=HeartbeatLost`.
-4. Always sets `shutdown_event` so the process exits.
+1. On entry, stops the producer and arms the leader runtime's stop signal (`shutdown_start_event`), so the election loop parks immediately - no election attempts, renewals, or `workers`-row re-inserts while the isolation runs, and a held lease is handed over (the fenced resign) rather than carried through the unwind. The shutdown timestamps the orchestrator owns stay unset.
+2. Opens a fresh direct connection (bypassing `heartbeat_pool`, which may be exhausted).
+3. In a transaction, reads all `running` jobs owned by this worker.
+4. For each job: transitions retryable jobs to `pending` (scheduled on the row's deterministic reclaim backoff, ≈5s at defaults) and non-retryable jobs to `crashed`. Writes an attempt record with `error_class=HeartbeatLost`.
+5. Always sets `shutdown_event` so the process exits.
 
 The isolate path writes the same reclaim event the leader's sweep writes (`reason='lock_expired'`, `cause='isolate_self'`), so heartbeat-loss reclaims reach the `Backend.poll_reclaim_events()` / `TaskQ.watch_reclaims()` feed exactly like sweep reclaims.
 
