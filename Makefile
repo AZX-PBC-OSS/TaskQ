@@ -103,7 +103,6 @@ test-cov: env
 test-wf-cov: env
 	$(UVRUN) pytest \
 		$(shell ls tests/test_wf_*.py 2>/dev/null) \
-		tests/test_fv_redlog_guard.py \
 		tests/test_worker_execution_seam.py tests/probes_validator_rules.py \
 		tests/probes_coverage_closers.py \
 		-m "not slow and not load_sensitive" \

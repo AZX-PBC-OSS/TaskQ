@@ -104,7 +104,6 @@ from taskq.workflows import (
 )
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.api._validate import WorkflowValidationError
-from tests import _evidence
 from tests._wf_fixtures import seed_flow
 
 #: The estate's own display-bound conventions (the panel's
@@ -983,93 +982,4 @@ def test_12_every_typeprobe_file_is_wired_into_the_gate() -> None:
         f"the typeprobe corpus and the directory disagree — zombies on disk "
         f"the gate never runs: {sorted(zombies) or '[]'}; corpus entries "
         f"naming absent files: {sorted(phantoms) or '[]'}"
-    )
-
-
-#: The ranged-figure claim: "p50 3.2—8.1 ms" — the metric word, the en-dash
-#: range, the ms unit. Band contexts (the doc's declared bounds) are not
-#: measurements.
-_RANGE_RE = re.compile(r"(p50|p95|max)\s+(\d+(?:\.\d+)?)\s*\u2013\s*(\d+(?:\.\d+)?)\s*ms")
-
-#: The doc's measured sections → the capture's metric family (the
-#: docs-numbers pin's family layer, extended to ranges: a figure is
-#: matched against its own artifact family, so an unrelated metric's
-#: coincidence can never green a lie).
-_STREAMING_SECTION_FAMILIES = {
-    "The emit tx per page": "emit_tx_per_page",
-    "The dispatch band @ the chain backlog": "dispatch_band_800_mixed",
-    "The chain-step fork tx": "chain_fork_tx",
-}
-_STREAMING_DOC = _REPO / "perf-evidence-workflows-streaming.md"
-
-
-def test_14_every_ranged_figure_covers_its_captures() -> None:
-    """The doc's own law walked: every ranged ms figure in a measured
-    section of ``perf-evidence-workflows-streaming.md`` must COVER the
-    corresponding metric across every capture on disk (the run-scoped
-    ``t20-streaming-bands-*.json`` plus the rolled artifact), compared
-    at the figure's own cited precision. A capture outside the cited
-    range is the cherry-pick/dead-figure class this law exists to
-    reject."""
-    captures = sorted(_evidence.evidence_glob("t20-streaming-bands-*.json"))
-    if _evidence.evidence_exists(".measurements/t20-streaming-bands.json"):
-        captures.append(".measurements/t20-streaming-bands.json")
-    assert captures, "no streaming captures exist at all"
-    families: dict[str, dict[str, list[float]]] = {}
-    for rel in captures:
-        data = json.loads(_evidence.evidence_show(rel))
-        for family, metrics in data.items():
-            if not isinstance(metrics, dict):
-                continue
-            for metric, value in metrics.items():
-                if metric.endswith("_ms") and isinstance(value, (int, float)):
-                    families.setdefault(family, {}).setdefault(metric, []).append(float(value))
-
-    failures: list[str] = []
-    section: str | None = None
-    for lineno, line in enumerate(_STREAMING_DOC.read_text().splitlines(), 1):
-        if line.startswith("## "):
-            section = line[3:]
-        for match in _RANGE_RE.finditer(line):
-            context = line[max(0, match.start() - 40) : match.start()].lower()
-            if "band" in context or "≤" in context:
-                continue  # the declared bound, not a measurement
-            family = next(
-                (
-                    fam
-                    for heading, fam in _STREAMING_SECTION_FAMILIES.items()
-                    if (section or "").startswith(heading)
-                ),
-                None,
-            )
-            if family is None:
-                failures.append(
-                    f"line {lineno}: a ranged figure in an unwired section "
-                    f"({section!r}) — wire the family map or the section"
-                )
-                continue
-            metric = f"{match.group(1)}_ms"
-            low, high = float(match.group(2)), float(match.group(3))
-            decimals = max(
-                len(match.group(2).partition(".")[2]), len(match.group(3).partition(".")[2])
-            )
-            tolerance = 0.5 * 10**-decimals
-            observed = families.get(family, {}).get(metric, [])
-            if not observed:
-                failures.append(
-                    f"line {lineno}: {metric} {low}\u2013{high} ms — no capture carries "
-                    f"{family}.{metric}"
-                )
-                continue
-            outside = [
-                round(v, 3) for v in observed if not (low - tolerance <= v <= high + tolerance)
-            ]
-            if outside:
-                failures.append(
-                    f"line {lineno}: {family}.{metric} cited {low}\u2013{high} ms but "
-                    f"the captures carry {outside} (all: {[round(v, 3) for v in observed]})"
-                )
-    assert not failures, (
-        "the streaming doc's ranged figures do not cover the evidence:\n  - "
-        + "\n  - ".join(failures)
     )

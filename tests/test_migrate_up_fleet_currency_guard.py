@@ -79,12 +79,6 @@ from taskq._ids import new_uuid
 from taskq.cli import app
 from taskq.settings import TaskQSettings
 from tests._pg_capability_stub import server_version_metadata
-from tests.test_deployment_manifest_docs_contract import (
-    test_manifest_init_container_applies_only_the_pre_phase as _docs_manifest_pre_pin,
-)
-from tests.test_deployment_manifest_docs_contract import (
-    test_post_phase_is_documented_as_a_human_gated_step as _docs_human_gated_post_pin,
-)
 
 pytestmark = pytest.mark.integration
 
@@ -130,18 +124,6 @@ class TestOverlapWindowClosesOnlyByOperatorDecision:
     would have to write to reach the broken state - applies the post phase
     with no refusal, which is why the manifest pin above is critical.
     """
-
-    def test_docs_contract_manifest_applies_only_the_pre_phase(self) -> None:
-        """Delegate to the docs-contract source of truth.
-
-        Importing and invoking the docs pins (aliased to non-`test_` names so
-        pytest does not collect them twice) keeps a single definition of the
-        manifest contract: if the shipped Kubernetes manifest regresses to a
-        bare `migrate up`, or the post close-out stops being human-gated,
-        THIS test fails through the same assertions that own the contract.
-        """
-        _docs_manifest_pre_pin()
-        _docs_human_gated_post_pin()
 
     def test_migrate_up_accepts_phase_post_as_the_explicit_operator_action(
         self, monkeypatch: pytest.MonkeyPatch

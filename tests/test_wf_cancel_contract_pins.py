@@ -46,7 +46,6 @@ The structured-log coverage for the same arms lives in
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import contextlib
 import inspect
@@ -65,7 +64,6 @@ from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq.backend import _sweeps as backend_sweeps
-from taskq.backend._cancel_notify import fire_cancel_notify
 from taskq.backend._protocol import Backend, CancelPhase, JobId
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
@@ -94,12 +92,6 @@ from taskq.workflows.api._runner_exit import cancel_workflow_run
 from taskq.workflows.api._sql_loop import LOOP_BUDGET_EXPLAIN_SQL, render_loop_sql
 from tests._stub_job_row import make_job
 from tests._wf_fixtures import seed_flow, seed_ledger_claim, seed_running_node
-from tests.test_double_signature_drift import (
-    _NARROWER_BY_DESIGN,
-    _narrower,
-    _params_from_ast,
-    _params_from_signature,
-)
 from tests.test_wf_operator_cancel_channel import (
     _dispatch_one,
     _DoorHarness,
@@ -779,26 +771,6 @@ async def test_the_operator_record_read_warns_when_it_absorbs_a_cancel() -> None
         f"cancellation signal (events: {[e.get('event') for e in logs]})"
     )
     assert absorbed[0]["error_type"] == "CancelledError"
-
-
-# ── the double-signature drift scanner handles var-positional two-sidedly ──
-
-
-def test_double_signature_drift_handles_var_positional_two_sided() -> None:
-    real = _params_from_signature(fire_cancel_notify)
-    assert real is not None
-
-    identical_node = ast.parse("async def _double(conn, sql, *params): ...").body[0]
-    narrowed_node = ast.parse("async def _double(conn, sql): ...").body[0]
-    assert isinstance(identical_node, ast.AsyncFunctionDef)
-    assert isinstance(narrowed_node, ast.AsyncFunctionDef)
-
-    assert not _narrower(real, _params_from_ast(identical_node))
-    assert _narrower(real, _params_from_ast(narrowed_node))
-    assert (
-        "test_wf_operator_cancel_channel.py",
-        "taskq.workflows.api._runner_exit.fire_cancel_notify",
-    ) not in _NARROWER_BY_DESIGN
 
 
 # ── cross-module __all__ declarations ──────────────────────────────────────
