@@ -28,9 +28,9 @@ never REPLACES it — the pipeline is CHAIN → HOOK, unconditionally:
   row REGARDLESS of the hook's return.
 
 The capture runs on the worker's event loop inside tx1, so every call in the
-pipeline must be GIL-free or short-input by construction (tors is GIL-free;
-the chain's two retained bearer regexes run behind the scheme-word prefilter
-on already-scrubbed text — the measured house shape).
+pipeline must be GIL-free or short-input by construction (the chain's
+credential scans all run in GIL-free tors code on already-scrubbed text — the
+measured house shape).
 """
 
 from __future__ import annotations

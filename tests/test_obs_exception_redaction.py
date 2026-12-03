@@ -782,39 +782,7 @@ def test_scrub_preserves_non_detail_escaped_newlines() -> None:
     assert "DETAIL" not in safe
 
 
-# ── substring prefilter on _scrub_text (perf: error-storm hot path) ────
-#
-# The two retained Python patterns require a case-insensitive scheme word
-# ("bearer", "token", "basic") in the subject; every other grammar runs in
-# Rust and owns its own scan. The prefilter must therefore be a
-# necessary-condition guard: skipping when the word is absent never changes
-# output, only cost. These tests pin both the skip and the byte-identical
-# outputs.
-
-
-def test_scrub_text_skips_all_regexes_when_no_trigger_substrings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Text without any trigger substring must not run a single regex sub."""
-    import taskq.obs._redact_exc as redact_mod
-
-    class _Boom:
-        def __init__(self, name: str) -> None:
-            self._name = name
-
-        def sub(self, *args: object, **kwargs: object) -> str:
-            raise AssertionError(
-                f"{self._name}.sub must not run for text without its trigger substring"
-            )
-
-    for pattern_name in (
-        "_BEARER_TOKEN_RE",
-        "_BEARER_SCHEME_RE",
-    ):
-        monkeypatch.setattr(redact_mod, pattern_name, _Boom(pattern_name))
-
-    clean = "plain failure: connection refused after 3 attempts"
-    assert redact_mod._scrub_text(clean) == clean
+# ── exact outputs from the tors rule pipeline ───────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -876,7 +844,7 @@ def test_scrub_text_skips_all_regexes_when_no_trigger_substrings(
     ],
 )
 def test_scrub_text_outputs_byte_identical(label: str, raw: str, expected: str) -> None:
-    """Exact scrub outputs - the prefilter must not change a single byte."""
+    """Exact scrub outputs for each selected rule and the clean-text paths."""
     from taskq.obs._redact_exc import _scrub_text
 
     assert _scrub_text(raw) == expected, label
@@ -1473,14 +1441,12 @@ def test_no_nested_quantifier_regexes_in_taskq_obs() -> None:
     # lands), read from the module attributes -- the module-level-constant
     # convention this package keeps its scrub regexes under.
     pkg_dir = Path(obs_pkg.__file__).resolve().parent
-    checked = 0
     for path in sorted(pkg_dir.glob("*.py")):
         mod_name = "taskq.obs" if path.stem == "__init__" else f"taskq.obs.{path.stem}"
         module: ModuleType = importlib.import_module(mod_name)
         for attr_name, attr in vars(module).items():
             if not isinstance(attr, re.Pattern) or attr_name.startswith("__"):
                 continue
-            checked += 1
             audited_attrs.add((mod_name, attr_name))
             offenders = _pattern_offenders(attr)
             assert offenders == [], (
@@ -1488,10 +1454,6 @@ def test_no_nested_quantifier_regexes_in_taskq_obs() -> None:
                 f"nested-quantifier shape that made exception redaction "
                 f"exponential on hostile input: {offenders}"
             )
-    assert checked >= 2, (
-        "the audit found fewer compiled regexes than the obs package is known "
-        "to carry -- the walker is probably reading the wrong modules"
-    )
 
     # Pass two, the visibility hole the attribute walk cannot close: a
     # future function-local re.compile never becomes a module attribute.
@@ -1521,7 +1483,6 @@ def test_no_nested_quantifier_regexes_in_taskq_obs() -> None:
             sites.extend(_compile_sites(child, in_top_assign_value))
         return sites
 
-    compile_calls = 0
     for path in sorted(pkg_dir.glob("*.py")):
         mod_name = "taskq.obs" if path.stem == "__init__" else f"taskq.obs.{path.stem}"
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -1534,7 +1495,6 @@ def test_no_nested_quantifier_regexes_in_taskq_obs() -> None:
                 sites = _compile_sites(stmt, in_top_assign_value=False)
                 assign_names = []
             for call, in_top_assign in sites:
-                compile_calls += 1
                 pattern_arg = call.args[0]
                 if not (
                     isinstance(pattern_arg, ast.Constant) and isinstance(pattern_arg.value, str)
@@ -1579,10 +1539,6 @@ def test_no_nested_quantifier_regexes_in_taskq_obs() -> None:
                     f"shape that made exception redaction exponential on "
                     f"hostile input: {offenders}"
                 )
-    assert compile_calls >= 2, (
-        "the AST pass found fewer re.compile call sites than the obs package "
-        "is known to carry -- it is probably scanning the wrong files"
-    )
 
 
 # ── the repr channel: repr()-flattened DETAIL lines ──
@@ -1847,9 +1803,8 @@ def test_bearer_authorization_header_token_is_masked(header: str) -> None:
 
 
 def test_opaque_bearer_token_is_masked_even_when_not_jwt_shaped() -> None:
-    """An opaque bearer token (no dot structure) must be caught by the
-    BEARER mask specifically: the JWT mask cannot see it, so removing the
-    bearer pattern turns this red on its own (mutation sharpness)."""
+    """An opaque bearer token (no dot structure) must be caught by tors's
+    ``auth_headers`` rule specifically: the JWT rule cannot see it."""
     from taskq.obs._redact_exc import _scrub_text
 
     opaque = "smQ7_wJ8mP2xLk9ZhR4tNvBc3dF6gH1jY0pQ5sV2eT8o"
@@ -1951,10 +1906,10 @@ def test_bare_scheme_digitless_long_value_rides_documented() -> None:
 
 
 def test_bare_scheme_scan_stays_bounded_on_long_digitless_runs() -> None:
-    """The bare-scheme pass's ``{16,}`` repeat on a long digitless value
-    (the prose side of the digit requirement) must stay linear in the
-    text: a poison subject with a huge digitless run after "token" runs
-    synchronously on the event loop at audit-record time."""
+    """The ``auth_headers`` rule's scan of a long digitless value (the prose
+    side of the digit requirement) must stay linear in the text: a poison
+    subject with a huge digitless run after "token" runs synchronously on
+    the event loop at audit-record time."""
     import time
 
     from taskq.obs._redact_exc import mask_credentials
@@ -2412,43 +2367,6 @@ def test_three_long_label_hostname_survives_untouched() -> None:
     assert _scrub_text(f"connection refused: {host}") == f"connection refused: {host}"
 
 
-def test_clean_error_line_runs_no_regex(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every regex pass in :func:`_scrub_text` sits behind a substring
-    prefilter stating a NECESSARY condition for the pattern to match. This
-    pin makes that claim executable in the strict direction: on error text
-    that carries none of the triggers, no compiled pattern in the module may
-    run ``sub`` at all -- a dropped or typo'd prefilter (the cheap path
-    silently running the retained bearer regexes on every record) turns this
-    red, even though the masking output would be byte-identical.
-
-    The pattern list is read off the module's attributes, so a pass added
-    tomorrow is guarded without editing this test; the module convention
-    that scrub regexes are module-level constants is pinned by the
-    no-nested-quantifier guard's attribute walk.
-    """
-    import taskq.obs._redact_exc as redact_mod
-
-    class _ExplodingPattern:
-        def sub(self, *_args: object, **_kw: object) -> str:
-            raise AssertionError("a scrub regex ran .sub() on a clean line")
-
-    pattern_names = [
-        name for name, value in vars(redact_mod).items() if isinstance(value, re.Pattern)
-    ]
-    assert pattern_names, "no compiled patterns found: the pin guards an empty set"
-    for name in pattern_names:
-        monkeypatch.setattr(redact_mod, name, _ExplodingPattern())
-
-    clean_lines = [
-        "connection refused after 3 attempts",
-        "queue drained in 42ms",
-        "heartbeat missed on shard 7",
-        "worker 8f3a2b1c (pid 4417) stopped",
-    ]
-    for line in clean_lines:
-        assert redact_mod._scrub_text(line) == line
-
-
 def test_jwt_scan_stays_linear_on_long_word_runs() -> None:
     """The JWT grammar's scans stay linear on a long word-run whose segments
     all NEAR-MISS (a 4000-char base64 blob plus two dots, a run followed by
@@ -2540,8 +2458,8 @@ def test_scrub_exception_field_escapes_even_a_treated_value() -> None:
 # ── the tors secret rule set, and the clean-text fast path ───────────────
 #
 # ``_scrub_text`` delegates vendor secret material to ``tors.scrub_secrets``
-# and every other credential grammar to ``tors.scrub_log_text``; the two
-# bearer regexes are the module's whole Python regex surface. The pins below
+# and every other credential grammar to ``tors.scrub_log_text``; the module
+# compiles no Python credential regexes. The pins below
 # hold the rule-set contract: each family the selected rules claim must
 # actually redact (a family that stops matching would otherwise ship secrets
 # silently), the correlation token must stay readable for triage, bare 40-hex
@@ -2680,16 +2598,14 @@ def test_clean_ascii_text_returns_the_original_string_object() -> None:
 
 
 def test_clean_embedded_digitless_scheme_prose_returns_the_original_object() -> None:
-    """A no-op bare-scheme regex match inside a larger clean message must not
+    """A no-op bare-scheme rule match inside a larger clean message must not
     allocate either: the identity contract covers embedded honest prose, not
-    only the whole-string shape where CPython's substitution happens to reuse
-    the input object."""
-    import taskq.obs._redact_exc as redact_mod
+    only whole-string clean input."""
+    from taskq.obs._redact_exc import _scrub_text, mask_credentials
 
     clean = "error: token rate-limiting-algorithm"
-    assert redact_mod._BEARER_SCHEME_RE.search(clean) is not None
-    assert redact_mod._scrub_text(clean) is clean
-    assert redact_mod.mask_credentials(clean) is clean
+    assert _scrub_text(clean) is clean
+    assert mask_credentials(clean) is clean
 
 
 def test_credential_str_subclass_cannot_vote_its_raw_text_back_in() -> None:
@@ -2746,22 +2662,22 @@ def test_str_subclass_overriding_encode_cannot_crash_or_bypass_surrogate_escape(
     assert out == "boom \\ud800 boom"
 
 
-def test_str_subclass_overriding_lower_cannot_disable_bearer_masks() -> None:
-    """The bearer prefilter must use base ``str.lower`` so a ``str`` subclass
-    returning ``""`` from ``lower()`` cannot skip bearer masking."""
+def test_str_subclass_overriding_lower_cannot_disable_extra_secret_masks() -> None:
+    """The additional-secret-field prefilter must use base ``str.lower`` so a
+    ``str`` subclass returning ``""`` from ``lower()`` cannot skip masking."""
     from taskq.obs._redact_exc import _scrub_text
 
     class _LyingLower(str):
         def lower(self) -> str:
             return ""
 
-    text = f"Authorization: Bearer {_OPAQUE}"
-    assert _scrub_text(text) == "Authorization: Bearer ***"
+    text = f"client_secret={_OPAQUE}"
+    assert _scrub_text(text) == "client_secret=***"
 
     out = _scrub_text(_LyingLower(text))
 
     assert _OPAQUE not in out
-    assert out == "Authorization: Bearer ***"
+    assert out == "client_secret=***"
 
 
 def test_str_subclass_overriding_strip_cannot_crash_safe_exception_message() -> None:
@@ -2799,12 +2715,9 @@ def test_str_subclass_overriding_contains_cannot_skip_the_escaped_oauth_backstop
     ``str`` containment.
 
     ``tors``'s passes return their argument object when no rule fires, so an
-    all-escaped unquoted OAuth value can reach that gate as the caller's own
-    ``str`` subclass. Today the bearer prefilter's ``re.sub`` normalizes the
-    text to a plain ``str`` first (every OAuth field name contains ``token``),
-    so this pins the gate's own contract rather than a live bypass: an
-    overridden ``__contains__`` reporting no backslash must not be able to
-    skip the only lane that masks the value."""
+    all-escaped unquoted OAuth value reaches that gate as the caller's own
+    ``str`` subclass. An overridden ``__contains__`` reporting no backslash
+    must not be able to skip the only lane that masks the value."""
     from taskq.obs._redact_exc import _scrub_text
 
     class _LyingContains(str):
@@ -2853,23 +2766,20 @@ def test_clean_non_ascii_text_returns_the_original_string_object() -> None:
     assert mask_credentials(clean) is clean
 
 
-def test_redact_exc_compiles_only_the_two_bearer_regexes() -> None:
-    """The module's Python regex surface is exactly the two bounded bearer
-    patterns. Every other credential grammar belongs to ``tors``; a third
-    compiled pattern here is a re-implementation, not a hardening."""
+def test_redact_exc_compiles_no_credential_regexes() -> None:
+    """Every credential grammar belongs to ``tors``: a compiled Python pattern
+    here is a re-implementation, not a hardening."""
     import taskq.obs._redact_exc as redact_mod
 
     patterns = {name for name, value in vars(redact_mod).items() if isinstance(value, re.Pattern)}
-    assert patterns == {"_BEARER_TOKEN_RE", "_BEARER_SCHEME_RE"}
+    assert patterns == set()
 
 
 #: The ``tors.LOG_RULES_ALL`` names ``_TORS_LOG_RULES_WITH_DETAIL`` leaves out.
 #: The tuple's comment records why each one is out; this set is the review
 #: trigger -- a ``tors`` upgrade that adds a log rule must fail the pin below
 #: so the new rule is adopted (or omitted) deliberately, never silently.
-_OMITTED_LOG_RULES = frozenset(
-    {"auth_headers", "secret_tokens", "uri_query_creds", "pem_key_truncated"}
-)
+_OMITTED_LOG_RULES = frozenset({"secret_tokens", "uri_query_creds", "pem_key_truncated"})
 
 
 def test_log_rules_cover_the_tors_log_catalogue() -> None:
