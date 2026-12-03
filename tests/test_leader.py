@@ -1719,8 +1719,7 @@ class _FakeConnForPrune(FakeConn):
         # delete counts; the fake answers it from the batch the preceding
         # candidate fetch selected, asserting the bound ids are exactly
         # the ids that fetch returned - the caller discipline that keeps
-        # the write set bounded by the LIMIT-ed window (the same contract
-        # test_sweepaudit_bounded_writes.py pins structurally).
+        # the write set bounded by the LIMIT-ed window.
         if "locked AS MATERIALIZED" in sql:
             pending = self._pending_write
             self._pending_write = None

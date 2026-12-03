@@ -275,21 +275,17 @@ def test_the_shipped_default_reset_is_the_documented_constant() -> None:
     )
 
 
-def test_the_settings_default_is_the_opt_in_posture() -> None:
+def test_the_settings_default_is_the_opt_in_posture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """DEFAULTS row: the cursor is OPT-IN (TASKQ_CLAIM_CURSOR_RESET_SECONDS
     defaults 0 = disabled). The predictor (the degradation-ratio gauges)
     is default-on; the fix waits for evidence on the adopting fleet."""
-    import os
-
     from taskq.settings import WorkerSettings
 
-    saved = {k: v for k, v in os.environ.items() if k.startswith("TASKQ_")}
-    try:
-        os.environ.pop("TASKQ_CLAIM_CURSOR_RESET_SECONDS", None)
-        settings = WorkerSettings.load(read_dotfiles=False)
-        default = settings.claim_cursor_reset_seconds
-    finally:
-        os.environ.update(saved)
+    monkeypatch.delenv("TASKQ_CLAIM_CURSOR_RESET_SECONDS", raising=False)
+    settings = WorkerSettings.load(read_dotfiles=False)
+    default = settings.claim_cursor_reset_seconds
     assert default == 0.0, (
         "the settings default must be the opt-in posture (0 = disabled): "
         "the A/B harness measured the cursor's full-path win as "

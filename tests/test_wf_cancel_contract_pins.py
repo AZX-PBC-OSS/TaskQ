@@ -27,12 +27,6 @@ where it was found:
   (``progress-flush-lost``); a second ``aclose`` is a no-op.
 * ``hydrate_operator_record`` reports the first ``CancelledError`` it absorbs
   before succeeding on retry.
-* ``tests/test_double_signature_drift.py`` handles ``*args`` two-sidedly and
-  carries no stale ``fire_cancel_notify`` allow-list entry.
-* Every wall-clock observation-bound test carries
-  ``@pytest.mark.load_sensitive`` — pinned filesystem-wide by
-  ``tests/test_timing_bounds_are_in_the_serial_lane.py`` — and the mutation
-  surfaces name the guard modules and their killer suites.
 * The loop budget sweep's plan walks its budget predicate from an index,
   audited on the shipped statement (the EXPLAIN constant is derived from it).
 * ``__all__`` exports match the cross-module contracts in ``_ctx_cancel.py``,

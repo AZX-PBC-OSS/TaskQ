@@ -122,8 +122,7 @@ OFF_BY_ONE_NARROW_EXCLUSIONS: tuple[str, ...] = (
 #: readme/license/metadata class: paths that cannot alter what a plain stem's
 #: claim verifies). This is the in-suite mirror of the verifier's own
 #: ``_NONBEHAVIORAL_EXCLUSIONS`` (``scripts/verify_evidence_heads.py``) — one
-#: law, two faces; the sync pin
-#: (``tests/test_evidence_docs_exemption_pins.py``) holds them in step.
+#: law, two faces; keep them in step.
 #: Pathspec shapes (git's anchoring, verified against git 2.56): a directory
 #: pathspec covers its subtree from the root; ``readme*`` and the
 #: ``glob``-magic ``*.md`` match at the root only (glob magic: ``*`` does not
@@ -569,8 +568,8 @@ class RedLog:
     entry cites a RECEIPT CHAIN — (a) its scenario's run-id, (b) the
     scenario's captured output FILE PATH, (c) a sha256 of that file. The
     capture is written at RECORD time (the scenario's own observation,
-    machine-written, in the run's own capture directory); the guard
-    (:mod:`tests.test_fv_redlog_guard`) re-verifies the chain at guard
+    machine-written, in the run's own capture directory);
+    ``scripts/verify_evidence_heads.py`` re-verifies the chain at guard
     time — a cited capture that is missing or mismatching FAILS the
     guard. The law REPLACES the syntactic shape rule (the AST
     literal-only scan): that guard was defeatable twice over (a

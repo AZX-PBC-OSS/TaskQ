@@ -74,8 +74,11 @@ def _orjson_fallback(obj: Any) -> Any:
     raise TypeError(f"Type is not JSON serializable: {mod}.{name}")
 
 
-def dumps(value: Any, /) -> bytes:
+def dumps(value: Any, /, *, sort_keys: bool = False) -> bytes:
     """Serialize to bytes. Uses orjson defaults (UTC datetimes, UUID, etc.).
+
+    Set ``sort_keys`` for canonical comparisons that require recursive
+    lexicographic object-key ordering.
 
     Requires ``str`` dict keys: ``OPT_NON_STR_KEYS`` is deliberately not
     set, so a dict with ``int`` (or other non-``str``) keys raises
@@ -110,7 +113,9 @@ def dumps(value: Any, /) -> bytes:
         return orjson.dumps(
             value,
             default=_orjson_fallback,
-            option=orjson.OPT_NAIVE_UTC | orjson.OPT_UTC_Z,
+            option=(
+                orjson.OPT_NAIVE_UTC | orjson.OPT_UTC_Z | (orjson.OPT_SORT_KEYS if sort_keys else 0)
+            ),
         )
     except TypeError as exc:
         raise UnencodableValue(str(exc)) from exc
@@ -128,10 +133,10 @@ def embed_encoded(data: bytes, /) -> orjson.Fragment:
     return orjson.Fragment(data)
 
 
-def dumps_str(value: Any, /) -> str:
+def dumps_str(value: Any, /, *, sort_keys: bool = False) -> str:
     """Serialize to ``str``. Use only when the consumer demands text (e.g.,
     asyncpg jsonb codec). Prefer :func:`dumps` for everything else."""
-    return dumps(value).decode("utf-8")
+    return dumps(value, sort_keys=sort_keys).decode("utf-8")
 
 
 # The escape-parity byte scan, spelled by tors: contains_unescaped runs in

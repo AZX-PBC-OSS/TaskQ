@@ -70,9 +70,8 @@ shipped helpers directly, so a regression in their wiring reds here.
 #   - test_scheduled_writers_audit.py - inventory of `mark_*` methods.
 #   - test_sse_connection_caps.py::test_no_uncapped_sse_endpoint_remains -
 #     inventory over the web package; it guards endpoints not yet written.
-#   - test_max_concurrent_docs_contract.py, and the readme/deployment-guide
-#     checks in test_migrate_on_start_worker.py - documentation contracts,
-#     reading docs rather than source.
+#   - the readme/deployment-guide checks in test_migrate_on_start_worker.py -
+#     documentation contracts, reading docs rather than source.
 #   - this file - greps the test tree for anti-patterns, which is its job
 #     (its runtime pins under "Guard wiring" and "stage-2 residue reap"
 #     exercise shipped helpers instead, and are not scans).
@@ -476,11 +475,11 @@ def _os_environ_direct_writes(tree: ast.Module) -> list[str]:
             sites.append(f"line {node.lineno}: os.environ assignment")
             continue
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            full = _dotted_name(node.func)
-            if full == "os.environ" and node.func.attr in _ENV_MUTATING_METHODS:
+            receiver = _dotted_name(node.func.value)
+            if receiver == "os.environ" and node.func.attr in _ENV_MUTATING_METHODS:
                 sites.append(f"line {node.lineno}: os.environ.{node.func.attr}()")
-            elif full in {"os.putenv", "os.unsetenv"}:
-                sites.append(f"line {node.lineno}: {full}()")
+            elif receiver == "os" and node.func.attr in {"putenv", "unsetenv"}:
+                sites.append(f"line {node.lineno}: os.{node.func.attr}()")
     return sites
 
 

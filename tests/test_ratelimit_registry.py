@@ -542,11 +542,3 @@ def test_rate_limit_config_diff_reports_real_sliding_window_fields_and_type_mism
 # (test_startup_sync_publishes_pg_backed_kinds_only): the assertion counts
 # the rows the upserts wrote on real PG and the log-style window's absence,
 # not the recorded calls.
-
-
-# NOTE (the mock-subtraction cure): the upsert-recording fake arm
-# (which kinds sync, the keyed=False mark) converted to the real fixture in
-# tests/test_keyed_row_fleet_reclaim.py
-# (test_startup_sync_publishes_pg_backed_kinds_only): the assertion counts
-# the rows the upserts wrote on real PG and the log-style window's absence,
-# not the recorded calls.

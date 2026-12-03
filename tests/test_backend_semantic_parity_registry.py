@@ -33,10 +33,9 @@ rows. The testing mirror's own contract is to be "observably equivalent
 read as though they implement all of it. This file guards the remaining
 half: SEMANTICS.
 
-Precedent: ``tests/test_sweepaudit_bounded_writes.py`` and
-``tests/test_web_router_factories_fail_closed.py`` - per-site behavioural
-pins guard each known site, a registry over the walked surface catches the
-next one.
+Precedent: ``tests/test_web_router_factories_fail_closed.py`` - per-site
+behavioural pins guard each known site, a registry over the walked surface
+catches the next one.
 
 What to do when the completeness check fails on a seam you added:
 

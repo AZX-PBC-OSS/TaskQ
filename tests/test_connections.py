@@ -176,9 +176,7 @@ async def test_dsn_built_pool_resolves_statement_cache_from_settings_env(
     the pair through ``statement_cache_kwargs(settings)``, so an operator's
     ``TASKQ_STATEMENT_CACHE_SIZE`` / ``TASKQ_MAX_CACHED_STATEMENT_LIFETIME``
     reach the real ``create_pool`` call without a code change.
-    (read_dotfiles=False keeps the test hermetic against a developer's .env;
-    the test connections.py double is declared in
-    test_double_signature_drift._NARROWER_BY_DESIGN.)
+    (read_dotfiles=False keeps the test hermetic against a developer's .env.)
     """
     monkeypatch.setenv("TASKQ_STATEMENT_CACHE_SIZE", "1024")
     monkeypatch.setenv("TASKQ_MAX_CACHED_STATEMENT_LIFETIME", "7200")

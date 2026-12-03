@@ -951,13 +951,37 @@ def test_11_the_bad_source_declaration_still_refuses_loudly() -> None:
 # ── no zombie typeprobe corpus ────────────────────────────────
 
 
+def test_positive_ctx_probe_errors_fail_the_type_gate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The green-door probe is part of the gate's verdict, not an orphan file."""
+    from tests.typeprobe import _gate
+
+    monkeypatch.setattr(_gate, "_CORPUS", ("wf_api_negative_types.py",))
+    monkeypatch.setattr(
+        _gate,
+        "_must_error_lines",
+        lambda _source: [(frozenset({"rule"}), frozenset({1}))],
+    )
+
+    def checker_errors(probe: Path) -> dict[int, set[str]]:
+        if probe.name == "_positive_ctx_probe.py":
+            return {1: {"reportGeneralTypeIssues"}}
+        return {1: {"rule"}}
+
+    monkeypatch.setattr(_gate, "_pyright_errors", checker_errors)
+    monkeypatch.setattr(_gate, "_ty_errors", lambda _probe: {1: {"rule"}})
+
+    assert _gate.main() == 1
+    assert "_positive_ctx_probe.py" in capsys.readouterr().out
+
+
 def test_12_every_typeprobe_file_is_wired_into_the_gate() -> None:
     """The gate's own law ("wire-or-delete, no zombie corpus"): every
     NON-underscore ``*.py`` probe in the directory (the corpus's shape —
     the underscore files are the directory's helpers: ``_gate.py``
-    itself and ``_positive_ctx_probe.py``, the green-door probe whose
-    own header names its wiring in ``tests/test_wf_ctx_annotation_
-    pins.py``) IS in ``_CORPUS``, and every ``_CORPUS`` entry exists on
+    itself and ``_positive_ctx_probe.py``, the green-door probe the gate
+    checks directly) IS in ``_CORPUS``, and every ``_CORPUS`` entry exists on
     disk — a probe the gate never runs is a marker lying fallow (its
     claimed red can rot to a wrong-rule or a green); a corpus entry
     naming an absent file is the mirror rot."""

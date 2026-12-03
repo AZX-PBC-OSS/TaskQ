@@ -82,8 +82,7 @@ kills. The door judges the claims that GREEN the estate at this head
 CITED-IMPORT claim is already judged by its own law, and history's
 content is history's.
 
-The content door's five edges (each pinned
-``tests/test_evidence_door_contract_pins.py``):
+The content door's five edges:
 
 * **the SCAN WINDOW IS VERDICT-SHAPED, never LINE-COUNTED.** Reading
   only the first 3 + last 12 lines greens a red verdict pushed MID-FILE
@@ -374,7 +373,7 @@ _DOCS_SENSITIVE_STEM_PREFIXES = ("mkdocs-strict", "docs-examples", "docs-lane")
 #: their batteries read the docs estate — so for them the exemption set is the
 #: narrow one and a docs-only merge stalifies (``_source_changes_since`` picks
 #: the set per stem). Pathspec shapes (git's anchoring, verified against git
-#: 2.56 and pinned by ``tests/test_evidence_docs_exemption_pins.py``): a
+#: 2.56): a
 #: directory pathspec covers its subtree from the root; ``readme*`` and the
 #: ``glob``-magic ``*.md`` match at the root only (glob magic: ``*`` does not
 #: cross ``/``) — a nested ``tests/*.md`` capture or a ``src/readme`` still
@@ -979,9 +978,9 @@ def main() -> int:
     staging: Path | None = None
     staging_lock: IO[str] | None = None
     try:
-        # the explicit --runs-dir wins always (the pins' synthetic estates':
-        # test_evidence_content_door_pins builds a tmp estate and passes it —
-        # the default face below must never override an explicit argument;
+        # the explicit --runs-dir wins always (a caller's synthetic estate
+        # builds a tmp estate and passes it — the default face below must
+        # never override an explicit argument;
         # the override was the bug that verified the evidence branch's real
         # estate against a synthetic run and returned rc=0 for it).
         if args.runs_dir is not None:

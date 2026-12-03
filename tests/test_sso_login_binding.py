@@ -148,10 +148,9 @@ def test_oidc_callback_passes_the_nonce_into_id_token_validation(
     original_init = CodeIDToken.__init__
 
     # Signature mirrors authlib's CodeIDToken.__init__ exactly rather than
-    # collapsing the tail into **kwargs: tests/test_double_signature_drift.py
-    # guards against doubles narrower than what they replace, because a
-    # narrow double keeps passing after the real signature changes - and the
-    # whole point of this spy is to observe the `params` argument.
+    # collapsing the tail into **kwargs: a narrow double keeps passing after
+    # the real signature changes - and the whole point of this spy is to
+    # observe the `params` argument.
     def spy_init(
         self: Any,
         claims: Any,

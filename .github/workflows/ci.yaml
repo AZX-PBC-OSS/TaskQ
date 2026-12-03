@@ -68,10 +68,7 @@ jobs:
     # while this file stayed as-built ships dead styles with no failing
     # test anywhere. This job recompiles from src/taskq/web/static/
     # tailwind.css and refuses a dirty tree - the same compile → diff
-    # contract a lockfile check uses. The in-suite scanner
-    # (tests/web_admin/test_admin_css_drift.py) is the belt to these
-    # braces: it reds locally without Node, and its known-token floor
-    # would catch this job being silently dropped.
+    # contract a lockfile check uses.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -594,10 +591,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      # fetch-depth 0: the evidence-estate read face (tests/_evidence.py) —
-      # same reason as the slow-suite lane above: the docs-honesty pins'
-      # collection resolves origin/evidence/taskqflow, which a shallow
-      # checkout never provides (run 38346989984, exit 2 in collection).
+      # fetch-depth 0: full git history for lanes that inspect repo refs.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0

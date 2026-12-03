@@ -186,3 +186,31 @@ async def test_repair_path_survives_a_hook_exception_with_a_hostile_str() -> Non
 
     assert physical.terminated is True
     assert "<exception str() failed>" in str(exc_info.value)
+
+
+async def test_repair_path_handles_non_weakrefable_connection_without_crashing() -> None:
+    """When unwrap_physical_conn returns a non-weak-referenceable object
+    (for example a __slots__-sealed proxy whose _con is None, or a raw
+    __slots__ wrapper without __weakref__), the repair path must still run
+    the init hook cleanly instead of crashing on WeakSet.add."""
+
+    class _UnweakrefableProxy:
+        __slots__ = ("_con",)
+
+        def __init__(self) -> None:
+            self._con = None
+
+    applied_to: list[object] = []
+    registry, _hook = _registry_with_hook(applied_to)
+    proxy = _UnweakrefableProxy()
+    deps = _Deps()
+
+    await _ensure_registered_init_on_slot_conn(
+        proxy,  # type: ignore[arg-type]
+        deps=deps,  # type: ignore[arg-type]
+        registry=registry,
+        acquire_timeout=5.0,
+        job_id=new_uuid(),
+    )
+
+    assert applied_to == [proxy]

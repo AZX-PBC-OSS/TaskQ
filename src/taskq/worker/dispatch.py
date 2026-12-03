@@ -16,7 +16,7 @@ import asyncio
 import time
 import weakref
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final, cast
 from uuid import UUID
@@ -419,14 +419,8 @@ async def _ensure_registered_init_on_slot_conn(
     # and reacquired proxy re-keys to the same physical connection, a
     # fresh one starts unmarked.
     physical = unwrap_physical_conn(conn)
-    try:
-        already_applied = physical in _SLOT_CONN_INIT_APPLIED
-    except TypeError:
-        trackable = False
-    else:
-        if already_applied:
-            return
-        trackable = True
+    if physical in _SLOT_CONN_INIT_APPLIED:
+        return
     target = cast(asyncpg.Connection, conn)
     try:
         await asyncio.wait_for(hook(target), timeout=acquire_timeout)
@@ -452,7 +446,10 @@ async def _ensure_registered_init_on_slot_conn(
                 f"{safe_str(exc)})"
             ),
         ) from exc
-    if trackable:
+    # WeakSet.__contains__ returns False for non-weak-referenceable objects
+    # while WeakSet.add raises TypeError; an untrackable wrapper runs the
+    # hook cleanly and skips memoization.
+    with suppress(TypeError):
         # Why the cast: the set is keyed by the physical connection behind
         # the slot connection, whatever shape ConnLike handed over, the
         # same runtime alias the target cast above already bridges.

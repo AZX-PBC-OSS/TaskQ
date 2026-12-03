@@ -8,8 +8,8 @@ Model (from ``backend/_sweeps.py`` sweep 1, ``backend/_reads.py``
 * FILL: one ``reclaim_expired_locks`` call writes at most
   ``event_writer_batch_size`` (default 100) ``lock_expired`` events in
   one short transaction - the bounded-writes class already pinned by
-  ``test_sweepaudit_bounded_writes`` / ``test_sweep_expired_locks_bounded``
-  (not re-pinned here; this file measures the RATIO side).
+  ``test_sweep_expired_locks_bounded`` (not re-pinned here; this file
+  measures the RATIO side).
 * DRAIN: ``poll_reclaim_events`` returns at most ``limit`` rows per call
   (default 100, ``DEFAULT_RECLAIM_POLL_LIMIT``; ``watch_reclaims`` uses
   ``_WATCH_RECLAIMS_BATCH_LIMIT`` = 100), and the consumer re-polls

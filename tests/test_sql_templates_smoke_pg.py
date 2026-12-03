@@ -32,7 +32,7 @@ Scope, stated directly:
 * Every module-level string constant under ``taskq.backend``,
   ``taskq.worker`` and ``taskq.ratelimit`` whose text carries a SQL
   statement keyword - walked, not listed, so a new statement fails here
-  on arrival (the ``tests/test_sweepaudit_bounded_writes.py`` doctrine).
+  on arrival.
   Constants that are not self-contained statements are never skipped
   silently: interpolation fragments and the ``__TOKEN__`` dispatch
   template are registered in ``_COVERED_BY`` with the rendered product
@@ -138,8 +138,7 @@ def _discover_sql_constants() -> dict[str, str]:
     Re-exports resolve to the same str object and are deduplicated by
     identity. Modules whose optional dependencies are missing are skipped
     rather than failing the walk - the known-guarded shapes (the extras'
-    documented ImportErrors) only; anything else re-raises. Same walk
-    discipline as ``tests/test_sweepaudit_bounded_writes.py``.
+    documented ImportErrors) only; anything else re-raises.
     """
     found: dict[str, str] = {}
     seen_ids: set[int] = set()

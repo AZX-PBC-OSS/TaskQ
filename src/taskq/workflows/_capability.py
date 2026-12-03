@@ -10,7 +10,6 @@ operator override.
 
 from __future__ import annotations
 
-import json
 import re
 import weakref
 from collections.abc import Callable
@@ -19,6 +18,7 @@ from typing import TYPE_CHECKING, Final
 
 import asyncpg
 
+from taskq import _json
 from taskq.backend._protocol import JobId
 from taskq.connections import unwrap_physical_conn
 from taskq.constants import SMALLINT_MAX
@@ -305,10 +305,10 @@ def _canonical_park_clause(raw_clause: str) -> str:
     if m is not None:
         raw_json = m.group(1).replace("''", "'")
         try:
-            parsed: object = json.loads(raw_json)
+            parsed: object = _json.loads(raw_json)
         except ValueError:
             return norm
-        return "metadata @> " + json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        return "metadata @> " + _json.dumps_str(parsed, sort_keys=True)
     return norm
 
 

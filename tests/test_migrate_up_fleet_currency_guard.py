@@ -28,9 +28,8 @@ runs the new release. That assignment is itself pinned green in
 `tests/test_idempotency_scope_migrations.py` ("Who is allowed to close the
 overlap window": the automatic migrate-on-start path must not apply the post
 phase; the phase-ordering guard refuses a post before its same-version pre; a
-plain `migrate up` applies pre then post in one run), and the adoption path is
-pinned at the docs layer by `tests/test_deployment_manifest_docs_contract.py`
-(the Kubernetes manifest's initContainer runs `migrate up --phase pre`, never
+plain `migrate up` applies pre then post in one run), and the documented adoption
+path has the Kubernetes manifest's initContainer run `migrate up --phase pre`, never
 a bare `migrate up`, and the `--phase post` close-out is documented as a
 human-gated step). Nothing in the runner can strengthen this further: a guard
 needs a signal that distinguishes releases, and none exists.

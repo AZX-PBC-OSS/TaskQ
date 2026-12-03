@@ -1,6 +1,7 @@
 """The D4 capability-preflight negative controls: the catalog preflight
-compares EXACT definitions (``pg_get_indexdef``, normalized, full
-equality) — never substrings.
+validates exact index and constraint shapes structurally via ``pg_catalog``
+(``pg_index``, ``pg_class``, ``pg_am``, ``pg_attribute``, ``pg_constraint``,
+``pg_namespace``) and cast-/quote-agnostic expression checks — never substrings.
 
 The defect this control pins: the preflight's arbiter check was a
 five-NAME substring scan and the park-index check a three-token
@@ -10,7 +11,7 @@ wrong-column park index whose probe then plans a Seq Scan on jobs —
 was accepted by the preflight and failed only later, at feature use,
 in the claim's or the probe's own path. A same-name wrong object is
 exactly the shape ``CREATE INDEX IF NOT EXISTS`` cannot detect; the
-preflight's exact-definition equality is the enforcement point.
+preflight's structured catalog verification is the enforcement point.
 
 The constraint class (the final whole-diff review's finding, KF-2):
 the capacity table's CHECK check was a bare COUNT of ``contype='c'``
@@ -19,11 +20,11 @@ executed exploit on real PostgreSQL 18.7: drop both shipped CHECKs and
 recreate them under their ORIGINAL names as ``CHECK (true)`` — the
 preflight accepted, and PostgreSQL then accepted ``bound = 0`` and
 ``wake_generation = 0, handled_generation = 1``. The preflight now
-validates each required constraint by NAME, contype, and EXACT
-normalized body (``pg_get_constraintdef``, whitespace/quote/paren
-normalised), and the rotation singleton's whole shape the same way;
-a missing, renamed, wrong-contype, unparseable, or same-name
-wrong-body constraint is a refusal, never a pass.
+validates each required constraint by NAME, contype, validated state,
+constrained columns, and normalized body expression, and the rotation
+singleton's whole shape the same way; a missing, renamed, wrong-contype,
+unvalidated, unparseable, or same-name wrong-body constraint is a refusal,
+never a pass.
 
 Each control: apply the real folded migration to a fresh schema,
 replace one object with a plausible wrong definition, reset the
@@ -31,9 +32,8 @@ capability cache (the connection-scoped verdict is a cached fact about
 the catalog's SHAPE — a replaced object must re-verify), and
 assert the REAL ``verify_emit_capacity_objects`` refuses with the
 typed capability error. The positive arm re-asserts the migrated
-schema's own definitions pass, so the constants cannot drift away from
-PostgreSQL's real ``pg_get_indexdef``/``pg_get_constraintdef`` output
-format without a red.
+schema's own definitions pass, so the structured checks cannot drift away
+from PostgreSQL's real catalog representation without a red.
 
 The cache's own law is pinned here too: a schema verified at the
 irreversible terminal ``bigint`` width serves every later preflight with
@@ -82,8 +82,8 @@ async def test_preflight_accepts_the_real_migrated_definitions_exactly(
     pg_dsn: str,
 ) -> None:
     """The positive arm: the real migration's own object set satisfies the
-    exact-definition preflight — the constants track PostgreSQL's real
-    ``pg_get_indexdef`` output format (a format drift reds here)."""
+    structured catalog preflight — any drift against PostgreSQL's real
+    catalog representation reds here."""
     schema = "cap4_positive_probe"
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -448,6 +448,74 @@ async def test_preflight_refuses_a_missing_park_index_with_the_typed_error(
         with pytest.raises(WorkflowWorkerCapabilityError, match="jobs_wf_emit_park_idx"):
             await verify_emit_capacity_objects(conn, schema)
         reset_emit_capability_cache(schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_preflight_refuses_a_not_valid_capacity_check(pg_dsn: str) -> None:
+    """A correctly spelled but unvalidated CHECK does not prove existing rows."""
+    schema = "cap4_not_valid_check"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        await conn.execute(
+            f'ALTER TABLE "{schema}".wf_emit_capacity '
+            "DROP CONSTRAINT wf_emit_capacity_bound_positive"
+        )
+        await conn.execute(
+            f'ALTER TABLE "{schema}".wf_emit_capacity '
+            "ADD CONSTRAINT wf_emit_capacity_bound_positive CHECK (bound > 0) NOT VALID"
+        )
+        reset_emit_capability_cache(schema)
+        with pytest.raises(WorkflowWorkerCapabilityError, match="not validated"):
+            await verify_emit_capacity_objects(conn, schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_preflight_refuses_a_primary_key_with_an_extra_column(pg_dsn: str) -> None:
+    """The capacity identity is exactly flow_id, not a wider composite key."""
+    schema = "cap4_wrong_primary_key"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        await conn.execute(
+            f'ALTER TABLE "{schema}".wf_emit_capacity DROP CONSTRAINT wf_emit_capacity_pkey'
+        )
+        await conn.execute(
+            f'ALTER TABLE "{schema}".wf_emit_capacity '
+            "ADD CONSTRAINT wf_emit_capacity_pkey PRIMARY KEY (flow_id, bound)"
+        )
+        reset_emit_capability_cache(schema)
+        with pytest.raises(WorkflowWorkerCapabilityError, match="PRIMARY KEY"):
+            await verify_emit_capacity_objects(conn, schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_preflight_refuses_a_same_key_park_index_with_a_broader_predicate(
+    pg_dsn: str,
+) -> None:
+    """The right keys do not make an over-broad partial index the exact-park index."""
+    schema = "cap4_broad_park_predicate"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        await conn.execute(f'DROP INDEX "{schema}".jobs_wf_emit_park_idx')
+        await conn.execute(
+            f'CREATE INDEX jobs_wf_emit_park_idx ON "{schema}".jobs '
+            "USING btree (((metadata->>'flow_id')::uuid), created_at, id) "
+            f"WHERE status = 'scheduled'::\"{schema}\".job_status"
+        )
+        reset_emit_capability_cache(schema)
+        with pytest.raises(WorkflowWorkerCapabilityError, match="jobs_wf_emit_park_idx"):
+            await verify_emit_capacity_objects(conn, schema)
     finally:
         reset_emit_capability_cache(schema)
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

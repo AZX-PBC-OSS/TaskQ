@@ -29,6 +29,9 @@ pyproject's ``tests`` executionEnvironment sets ``reportArgumentType =
 false``, which would mute exactly the violations the probes assert (the
 claim-door hole this config exists to fix).
 
+The positive ``StepContext`` probe also runs under Pyright: its documented
+calls must produce zero errors, complementing the negative corpus.
+
 Run: ``uv run --no-sync python tests/typeprobe/_gate.py`` (the CI
 ``type-probes`` job's single step).
 """
@@ -268,6 +271,13 @@ def _ty_errors(probe_rel: str) -> dict[int, set[str]]:
 def main() -> int:
     total_musts = 0
     failures: list[str] = []
+    positive = Path(__file__).parent / "_positive_ctx_probe.py"
+    positive_errors = _pyright_errors(positive)
+    if positive_errors:
+        failures.append(
+            "_positive_ctx_probe.py: the documented StepContext calls must pyright clean; "
+            f"got errors on lines {sorted(positive_errors)}"
+        )
     for corpus_name in _CORPUS:
         probe = Path(__file__).parent / corpus_name
         markers = _must_error_lines(probe.read_text())
@@ -323,7 +333,7 @@ def main() -> int:
     print(
         f"the type gate holds: every MUST_ERROR marker ({total_musts}) reds on "
         f"pyright {PYRIGHT_VERSION} AND ty {TY_VERSION} with its DECLARED rule-ids, "
-        "and no error falls outside the markers"
+        "and no error falls outside the markers; the positive StepContext probe is clean"
     )
     return 0
 

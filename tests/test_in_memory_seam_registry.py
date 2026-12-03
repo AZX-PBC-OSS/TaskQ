@@ -13,8 +13,8 @@ stored state can escape. Those tests guard their seam. This file guards the
 method - the next ``get_events``, the next batch-read seam - fails the
 completeness check on arrival, before anyone has to remember the invariant.
 
-Precedent: ``tests/test_sweepaudit_bounded_writes.py`` - dynamic tests pin
-each known site, a registry over the walked surface catches the next one.
+The registry pairs behavioural pins for known sites with a walked surface
+that catches the next one.
 
 What to do when the completeness check fails on a method you added:
 
