@@ -355,7 +355,15 @@ async def test_hold_id_reply_handle_and_context_contract(
             (Approval, Escalate),
             timeout_s=120.0,
             tool="redact",
-            args={"doc": "d1", "canary_secret": "sk-canary-never-leak"},
+            args={
+                "doc": "d1",
+                "canary_secret": "sk-canary-never-leak",
+                "dot_canary": "rk.dot-canary-123456",
+                # A token-shaped OBJECT KEY: the wait context's keys are the
+                # author's free-form ``dict[str, object]``, so a key is as
+                # attacker-controlled as a value and must mask the same way.
+                "sk-canary-key-123456": "keyed value",
+            },
             reason="irreversible redaction",
         )
 
@@ -382,6 +390,24 @@ async def test_hold_id_reply_handle_and_context_contract(
     )  # the tuple form's joined spelling — the canonical row name
     assert hold.node_key == "review"
     assert hold.status == "held"
+    for canary in ("sk-canary-never-leak", "rk.dot-canary-123456", "sk-canary-key-123456"):
+        assert canary not in str(hold.payload), (
+            "the default client's production chain leaked the wait context"
+        )
+    stored_payload = await wf_conn.fetchval(
+        f'SELECT payload FROM "{wf_schema}".wf_signals WHERE workflow_id = $1',
+        flow_id,
+    )
+    stored_text = stored_payload if isinstance(stored_payload, str) else json.dumps(stored_payload)
+    assert "sk-canary-never-leak" not in stored_text
+    assert "rk.dot-canary-123456" not in stored_text
+    assert "sk-canary-key-123456" not in stored_text, (
+        f"a token-shaped wait-context KEY was persisted raw: {stored_text}"
+    )
+    assert "***" in stored_text, "the persisted row carries the masked hold tokens"
+    # the built-in key mask does not rename the structural envelope keys, so the
+    # contract's reason field still reads on the served context.
+    assert hold.reason == "irreversible redaction", hold.reason
     # pin 11. the canary secret in the wait context must not reach the
     # enumeration surface — the client's redact hook (the chain-then-hook
     # composition) scrubs it.

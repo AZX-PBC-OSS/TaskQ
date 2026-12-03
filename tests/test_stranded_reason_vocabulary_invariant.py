@@ -3409,9 +3409,9 @@ def test_span_digest_is_total_on_lone_surrogates() -> None:
     """Round-8 D8-5: a lone surrogate is a legal Python string constant
     (a source escape such as ``\\ud800`` survives `ast.parse` into the
     constant's value — the shipped `tests/test_obs_exception_redaction.py`
-    carries two), and the digest was a bare UTF-8 encode of the unit's
-    text, so digesting such a unit raised UnicodeEncodeError. The digest
-    is now total ("surrogatepass"): the real file's surrogate units
+    carries such constants), and the digest was a bare UTF-8 encode of the
+    unit's text, so digesting such a unit raised UnicodeEncodeError. The
+    digest is now total ("surrogatepass"): the real file's surrogate units
     digest, and a surrogate span can be allowlisted and verified live
     through the anti-rot law end to end (pre-fix, deriving the entry's
     digest crashed; the defeat's red is preserved in the round-8 logs)."""
@@ -3423,9 +3423,10 @@ def test_span_digest_is_total_on_lone_surrogates() -> None:
         for unit in _python_units(surrogate_file, raw, tree)
         if any(0xD800 <= ord(char) <= 0xDFFF for char in unit.text)
     ]
-    assert len(surrogate_units) == 2, (
-        "the shipped surrogate-bearing string constants must still be units"
-    )
+    # Non-vacuity, not a fixture count: the property under test is that the
+    # digest is TOTAL on surrogate-bearing text, and that holds for however
+    # many such constants that module happens to carry.
+    assert surrogate_units, "the shipped surrogate-bearing string constants must still be units"
     digests = [unit.span_digest for unit in surrogate_units]  # must not raise
     assert all(len(digest) == 64 and int(digest, 16) >= 0 for digest in digests)
     # End to end through the anti-rot law: an entry derived from the

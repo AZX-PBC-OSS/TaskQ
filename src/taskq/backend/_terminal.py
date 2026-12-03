@@ -396,12 +396,10 @@ async def _mark_succeeded_on_conn(
         # tors.utf8_byte_len, not str.encode: the byte cap below needs a
         # number, and the encode pays a full copy of the serialized result
         # to learn it - O(n) copy for an O(1) measurement on every
-        # successful job with a dict result (the measured adopt in
-        # docs/design/tors-adoption-map.md: ~12x p50 single-thread,
-        # ~6-9.5x contended at the real 64 KiB cap). Parity is pinned
-        # byte-exact in tests/test_tors_byte_len_parity.py: same count, and the
-        # same UnicodeEncodeError on lone surrogates - which this str can
-        # never carry: it is orjson's own decode output.
+        # successful job with a dict result. utf8_byte_len returns the same
+        # count str.encode would and raises the same UnicodeEncodeError on
+        # lone surrogates - which this str can never carry: it is orjson's
+        # own decode output.
         result_size: int | None = (
             utf8_byte_len(serialized_result) if serialized_result is not None else None
         )

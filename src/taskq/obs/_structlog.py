@@ -599,10 +599,13 @@ def _render_exc_info_safe(
 
     Mirrors structlog's ``format_exc_info`` key semantics, pop ``exc_info``,
     render only when it resolves to a real exception, but renders through the
-    ``_redact_exc`` helpers so Postgres DETAIL row values and URI credentials
-    never reach the JSON log line. Without this, ``log.exception()`` shipped a
-    leftover ``"exc_info": true`` bool and foreign stdlib records with real
-    ``exc_info`` tuples died in the orjson fallback (whole line dropped).
+    ``_redact_exc`` helpers so Postgres DETAIL row values and every credential
+    family (URI userinfo and query parameters, libpq connection parameters,
+    auth headers, OAuth and JWT tokens, presigned-URL signatures, vendor
+    secrets) never reach the JSON log line. Without this, ``log.exception()``
+    shipped a leftover ``"exc_info": true`` bool and foreign stdlib records
+    with real ``exc_info`` tuples died in the orjson fallback (whole line
+    dropped).
     """
     exc_info = event_dict.pop("exc_info", None)
     parts = safe_exception_parts(exc_info)

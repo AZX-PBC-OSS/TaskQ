@@ -6,18 +6,13 @@ workflow claim path. It is a RECORD, not a cache (K3's ``cache_key`` /
 content-addressed machinery stays dead).
 
 the HASH COMPUTES VIA the TORS CONTENT HASH — the golden-tested canonical
-serializer. ``docs/design/tors-adoption-map.md`` recorded ``content_hash`` as
-SKIP because "no canonical-hash call site exists"; the ``code_version``
-column CREATES that call site, voiding the skip verdict's premise (the
-adoption map's row updates at the maintenance tail; the rev's disposition
-is ADOPT on the landing).
-
-Why tors and not a hand-rolled ``hashlib`` walk: the cores are GIL-free —
-the claim path runs on the worker's event loop, and a GIL-holding hash over
-module source is exactly the ``kind=gil_held``/``blocking_call`` stall the
-watchdog exists to attribute. Honest API note (verified on 0.16.0):
-``content_hash`` has no ``tors.aio`` twin — it is sync-but-GIL-free, so the
-call stays short-input and loop-safe by construction.
+serializer, chosen over a hand-rolled ``hashlib`` walk because the tors
+cores are GIL-free: the claim path runs on the worker's event loop, and a
+GIL-holding hash over module source is exactly the
+``kind=gil_held``/``blocking_call`` stall the
+watchdog exists to attribute. ``content_hash`` has no ``tors.aio`` twin
+— it is sync-but-GIL-free, so the call stays short-input and loop-safe
+by construction.
 
 §12.7-5's hash-instability lesson applies even to a record: a
 dict-ordering/float-repr mutation must not change the hash (a false

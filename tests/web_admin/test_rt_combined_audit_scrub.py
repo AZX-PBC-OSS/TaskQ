@@ -33,7 +33,8 @@ pytestmark = [pytest.mark.fastapi]
 # header value, a JWT, and an aws presigned-URL signature (the #413 aws
 # pass masks the signature parameter -- the credential; an AccessKeyId is
 # an identifier, deliberately out of scope, so the aws canary carries a
-# signature value, per the contract _AWS_SIG_RE documents).
+# signature value, per the contract the ``presigned_url_sigs`` rule
+# documents).
 _BEARER = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef1234567890"
 _JWT = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJvcGVuc3ViamVjdCI6MTIzfQ.SflKxwRJSMeKKF2QT4fwpMeJ"
 _AWS = (

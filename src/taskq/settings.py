@@ -2435,10 +2435,13 @@ class WorkerSettings(TaskQSettings):
         "(idempotency_key, identity_key, fairness_key routinely hold tenant or "
         "subject identifiers). Set to False for advanced debugging to ship the "
         "raw text, including those row values, to every configured telemetry "
-        "backend; the worker logs a startup WARNING while it is off. URI "
-        "credential masking (scheme://user:***@host) is NOT affected by this "
-        "setting and is always applied - no debugging case justifies sending a "
-        "password to a telemetry vendor.",
+        "backend; the worker logs a startup WARNING while it is off. "
+        "Credential and secret masking (scheme://user:***@host, bearer and "
+        "Basic/Token header values, OAuth token fields, JWTs, presigned-URL "
+        "signatures, libpq connection parameters, and the vendor secret "
+        "families) is NOT affected by this setting and is always applied - no "
+        "debugging case justifies sending a password or token to a telemetry "
+        "vendor.",
     )
     worker_group: str = Field(
         default="default",

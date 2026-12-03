@@ -31,8 +31,8 @@ What was proposed, attacked with evidence, and REFUSED:
    maintainer's re-ruling.** The original deferral's premise ("no
    canonical-hash call site") is VOID: the `code_version` column
    (the per-attempt record, `taskq/workflows/_version.py`) CREATED the
-   call site via tors' canonical `content_hash` — the adoption map's row
-   is now ADOPT. What remains is ARCHITECTURAL SEQUENCING (the rerun
+   call site via tors' canonical `content_hash`. What remains is
+   ARCHITECTURAL SEQUENCING (the rerun
    machinery touches the fork path, the ledger, the emit cursor — the
    newest surfaces sequence first). `cache_key` stays dead: the
    `code_version` is a RECORD, never a cache.

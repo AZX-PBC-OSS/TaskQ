@@ -66,36 +66,58 @@ noise to budget. The gate is retired; the behavioral contract it protected (a
 credential-free traceback survives the scrub verbatim) is pinned as
 `test_scrubbing_a_realistic_traceback_preserves_the_diagnostics`, and the
 scan's linearity on the dotted shapes a traceback reaches the scrub with stays
-pinned structurally by `test_jwt_scan_stays_linear_on_long_word_runs`.
+guarded by the wall-clock budget in
+`test_jwt_scan_stays_linear_on_long_word_runs` (a real, deliberately generous
+time bound — not a structural proof; see the headroom figures below).
 
 ### Method
 
 - The realistic field shape: `"Traceback (most recent call last):\n"` plus 27
   `'  File "taskq/worker.py", line 1, in run\n'` frames plus
   `"RuntimeError: deadline exceeded"` (dots from the `.py` paths, so the JWT
-  prefilter fires — the trigger-present case, not a free pass).
+  grammar scans every frame — the dotted-input case, not a free pass).
 - Single timed call after import warm-up, `time.perf_counter` around the bare
   call; for the scale linearity check, the same shape at 40× the frames
-  (1080), one timed call.
-- Engine: CPython 3.13, Linux x86_64 container, otherwise idle. Treat the
-  numbers as a class (tens of µs per traceback, linear in frames), not a bound.
+  (1080), one timed call. The `tors` figures are medians of 5 repetitions of
+  200 timed calls (50 for the 1080-frame shape) on the same shapes.
+- Engine: CPython 3.13. The historical table is a Linux x86_64 container; the
+  `tors` table is macOS arm64, otherwise idle. Treat the numbers as a class
+  (single-digit µs per realistic traceback, linear in frames), not a bound.
 
 ### Results
 
-| shape | frames | text size | time |
+The first table is the historical record from the Python-regex implementation
+that `tors>=0.19.0` replaced. The second is the same shapes measured on the
+current implementation (the Rust passes do the scanning; the two bounded bearer
+regexes only run when a scheme word is present).
+
+| shape | frames | text size | time (pre-`tors`, Python regexes) |
 |---|---|---|---|
 | realistic traceback | 27 | ~1.4 KB | ~20–25 µs |
 | 40× traceback | 1080 | ~57 KB | ~0.86 ms |
 
-Scaling 40× the frames moved the cost ~36× — linear (the per-frame scan is
-O(text)), no super-linear term at traceback magnitudes. A quadratic term would
-have shown ~1600×.
+| shape | frames | text size | median time (`tors>=0.19.0`) |
+|---|---|---|---|
+| realistic traceback | 27 | ~1.2 KB | 8.9 µs |
+| 40× traceback | 1080 | ~44 KB | 291 µs |
+
+Scaling 40× the frames moved the pre-`tors` cost ~36× and the `tors` cost
+~33× — linear either way (the per-frame scan is O(text)), no super-linear term
+at traceback magnitudes. A quadratic term would have shown ~1600×.
 
 ### Verdict
 
 - The scrub of a rendered traceback is microsecond-scale at realistic frame
   counts and linear in frames. Nothing to regress silently: a change that made
-  it super-linear would show up in the structural JWT-linearity pin first
-  (that pin's shapes are the scan's worst case), and a change that made it
-  I/O-bound or copying-bound would move the absolute cost by orders of
-  magnitude, visible in any benchmark run rather than a PR lottery.
+  it super-linear would blow the JWT-linearity budget first (that pin's shapes
+  are the scan's worst case), and a change that made it I/O-bound or
+  copying-bound would move the absolute cost by orders of magnitude, visible in
+  any benchmark run rather than a PR lottery.
+- Two wall-clock budgets remain in the suite as blowup guards, measured on
+  `tors>=0.19.0` (median per scrub):
+  `test_jwt_scan_stays_linear_on_long_word_runs` allows 0.05 s against
+  22–102 µs (~490×–2,300× headroom), and
+  `test_detail_scrub_stays_under_a_time_bound_on_marker_runs` allows 0.25 s
+  against 366–684 µs at the 100k-marker legs (~370×–680× headroom). Read them
+  as "no super-linear matcher can meet this", which is what they catch — not as
+  complexity proofs or capacity claims about the scrub's absolute cost.

@@ -683,56 +683,29 @@ _WF_PAYLOAD_INPUT_KEYS: Final[frozenset[str]] = frozenset({"wf_input", "wf_args"
 
 
 def _redact_io_doc(doc: object) -> object:
-    """The I/O doc's display redaction (the same symmetry the capture
-    chain runs): the full
-    chain the input face runs — ``mask_credentials`` (the vetted chain,
-    the tors pre-pass included) → the hold-context's token-head pass —
-    over every string the doc carries: values and key names both (a
-    ``{"sk-…": …}`` key masks like the value it held). Deep nesting and
-    list elements walk. Over-redaction is the safe failure: the row
-    keeps the truth, the panel shows the masked form.
+    """The I/O doc's display redaction: the engine's own walk.
 
-    The masked-key collision law: two keys
-    that mask to the same ``***`` must not overwrite each other (a
-    dict keyed on the masked name keeps only the last) — colliding
-    masked keys are disambiguated ``***[2]``, ``***[3]``, … until
-    unique: every masked entry survives, no raw key byte rides, and
-    the ordinal keeps the count on the record.
+    The panel renders jsonb documents the engine wrote, so it runs the
+    capture pipeline's shared walker (:func:`taskq.workflows._capture.redact_json_doc`:
+    ``mask_credentials`` — the vetted chain, the tors pre-pass included —
+    then the hold-context's token-head pass) over every string the doc
+    carries: values and key names both (a ``{"sk-…": …}`` key masks like the
+    value it held), deep nesting and list elements included, with colliding
+    masked keys disambiguated ``***[2]``, ``***[3]``, … until unique.
+    Over-redaction is the safe failure: the row keeps the truth, the panel
+    shows the masked form. No ``redact=`` hook: the workflow's own hook is
+    not resolvable from the rows alone, and the hold context is the surface
+    that carries it.
 
-    The private passes are imported for the same reason the capture
-    pipeline composes them (a copy could drift from the masks the
-    composition pin holds): this is the chain, not a re-derivation."""
-    from taskq.obs._redact_exc import mask_credentials  # pyright: ignore[reportPrivateUsage]
-    from taskq.workflows._capture import _mask_hold_token  # pyright: ignore[reportPrivateUsage]
+    Delegation, not a second walk: two walkers is how the panel came to mask
+    key names the hold write left raw, and one shared walker keeps the two
+    surfaces' masks identical."""
+    # Deferred like this module's other ``taskq.workflows`` imports: the admin
+    # package is a display layer over the workflows package, not an import-time
+    # dependency of it.
+    from taskq.workflows._capture import redact_json_doc  # pyright: ignore[reportPrivateUsage]
 
-    def _mask_str(text: str) -> str:
-        return _mask_hold_token(mask_credentials(text))
-
-    def _walk(value: object) -> object:
-        if isinstance(value, str):
-            return _mask_str(value)
-        if isinstance(value, dict):
-            # The cast is the jsonb boundary's declared contract (RFC
-            # 8259: the wire's object keys are strings) — the decode's
-            # shape, never an inferred Unknown.
-            walked: dict[object, object] = {}
-            for k, v in cast("dict[str, object]", value).items():
-                masked_key = _mask_str(k)
-                # The collision (5b): the second key masking to the same
-                # form gets the ordinal suffix — no entry is silently
-                # dropped, no raw key is exposed by the disambiguation.
-                unique = masked_key
-                ordinal = 2
-                while unique in walked:
-                    unique = f"{masked_key}[{ordinal}]"
-                    ordinal += 1
-                walked[unique] = _walk(v)
-            return walked
-        if isinstance(value, list):
-            return [_walk(v) for v in cast("list[object]", value)]
-        return value
-
-    return _walk(doc)
+    return redact_json_doc(doc)
 
 
 def _node_io_view(

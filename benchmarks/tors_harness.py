@@ -1,13 +1,14 @@
-"""Shared A/B harness for the tors adoption measurements.
+"""Shared A/B harness for the benchmarks in this directory.
 
 Methodology follows the ``bench_hotspots.py`` house rules: interleaved A/B
 batches (cancelling thermal/frequency drift), a correctness assertion that
 the variant's output is identical to the baseline's before any timing is
-trusted, and honest variants (both sides do the same semantic work).  This
-harness adds the round-statistics reporting the tors adoption map requires:
-per-round op-times across the interleaved batches, reported as p50 and p99.
+trusted, and honest variants (both sides do the same semantic work).  The
+harness adds the round statistics the benchmark reports need: per-round
+op-times across the interleaved batches, reported as p50 and p99.
 
-Run: .venv/bin/python benchmarks/tors_ab_adoptables.py
+Import: ``from tors_harness import ab, print_rows, ...`` (the benchmarks'
+sys.path bootstrap puts this directory on the import path).
 """
 
 from __future__ import annotations
@@ -131,7 +132,7 @@ def dump_results(rows: list[ABRow], out_name: str, meta: dict[str, str]) -> None
 
 
 def stats_summary(rows: list[ABRow]) -> dict[str, object]:
-    """The JSON summary the contended bench also embeds (percentiles + min)."""
+    """JSON-serializable per-row summary (p50, p99, min, and round count)."""
     return {
         r.name: {
             "correct": r.correct,
