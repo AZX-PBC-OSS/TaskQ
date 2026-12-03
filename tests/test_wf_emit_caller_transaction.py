@@ -673,12 +673,18 @@ async def test_cold_single_connection_pool_refuses_direct_emit_and_primes_runner
     wf_sql: WorkflowSql,
     module_pg_schema: Any,
 ) -> None:
-    """A cold direct page refuses; the real runner primes the same tiny pool."""
+    """A cold direct page times out on the saturated pool; the runner primes the same tiny pool.
+
+    The 1s bounded checkout keeps a ``max_size=1`` self-deadlock from hanging
+    and reports it as a TRANSIENT ``TimeoutError`` (the runner's retry ladder
+    owns pool saturation), never as the deterministic
+    ``EmitTransactionError`` that contract refusals raise.
+    """
     tiny = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
     emit_mod._POOL_TARGETS.clear()
     try:
         c = await _claim(wf_conn, tiny, wf_schema, wf_sql)
-        with pytest.raises(wf.EmitTransactionError):
+        with pytest.raises(TimeoutError):
             async with tiny.acquire() as caller, caller.transaction():
                 await asyncio.wait_for(c.emit([0], {"page": 0}, conn=caller), timeout=5.0)
         assert await c.summary(wf_conn) == ([], 0, 0, None, False)
@@ -836,3 +842,158 @@ async def test_prime_failure_only_refuses_the_conn_owned_page(
     else:
         assert ran == ["source"]
         assert row["status"] == "succeeded", row
+
+
+class _FaultInjectingPoolProxy:
+    """Minimal delegating pool proxy that faults bounded target-probe acquires."""
+
+    def __init__(self, inner: asyncpg.Pool, faults: list[Exception]) -> None:
+        self._inner = inner
+        self._faults = list(faults)
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        if timeout is not None and self._faults:
+            exc = self._faults.pop(0)
+
+            class _FailingAcquire:
+                async def __aenter__(self) -> Any:
+                    raise exc
+
+                async def __aexit__(self, *args: object) -> None:
+                    return None
+
+            return _FailingAcquire()
+        return self._inner.acquire(timeout=timeout)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+async def test_transient_pool_target_timeout_retries_instead_of_terminal_failing(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+) -> None:
+    """Transient pool saturation during target verification must retry, not terminal-fail.
+
+    If best-effort priming misses under pool saturation and the first
+    caller-owned page also hits the bounded pool-acquisition timeout, the source
+    must spend its normal retry budget and succeed once pool pressure clears
+    instead of terminal-failing on attempt 1 as a deterministic authoring error.
+    """
+    from taskq.retry import RetryPolicy
+
+    emit_mod._POOL_TARGETS.clear()
+    try:
+        chain = _leaf_chain("retry_after_timeout")
+        # Fault 1: prime_pool_target misses under saturation;
+        # Fault 2: attempt 1's _pool_target hits the 1s acquisition timeout;
+        # Subsequent acquires (attempt 2 prime + emit) succeed normally.
+        proxy_pool = _FaultInjectingPoolProxy(wf_pool, [TimeoutError(), TimeoutError()])
+        attempts_seen: list[int] = []
+
+        async def _source(ctx: wf.StepContext) -> None:
+            attempts_seen.append(ctx.attempt)
+            child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"retry-{ctx.flow_id}")
+            async with wf_pool.acquire() as conn, conn.transaction():
+                await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)
+
+        name, app = f"transient_target_timeout_{new_uuid().hex[:8]}", wf.WorkflowApp()
+        retry_policy = wf.ExecutionPolicy(
+            retry=wf.RetrySpec(
+                policy=RetryPolicy(
+                    max_attempts=3,
+                    base=timedelta(milliseconds=10),
+                    cap=timedelta(milliseconds=10),
+                    jitter=0.0,
+                )
+            )
+        )
+
+        @app.workflow(name)
+        def _wf() -> wf.Promise[object]:
+            return wf.build(wf.chain_source(chain, _source, key="src", policy=retry_policy))
+
+        runner = wf.FlowRunner(
+            app.get(name),
+            proxy_pool,  # type: ignore[arg-type]  # Why: test proxy delegates asyncpg.Pool surface while injecting bounded-acquire faults.
+            wf_schema,
+            lock_lease=_LEASE,
+        )
+        try:
+            flow_id = (await runner.create_flow()).flow_id
+            assert await runner.drive(flow_id, tick=0.01, max_ticks=200) == "terminal"
+        finally:
+            await runner.aclose()
+
+        row = await wf_conn.fetchrow(
+            "SELECT status::text AS status, attempt, error_class, metadata "
+            f'FROM "{wf_schema}".jobs '
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src'",
+            flow_id,
+        )
+        assert row is not None
+        assert row["status"] == "succeeded", dict(row)
+        assert attempts_seen == [1, 2], attempts_seen
+        metadata = row["metadata"]
+        decoded = json.loads(metadata) if isinstance(metadata, str) else metadata
+        assert decoded.get(emit_mod.EMIT_CURSOR_KEY) == {"page": 0}
+    finally:
+        emit_mod._POOL_TARGETS.clear()
+
+
+async def test_prime_pool_target_swallows_closing_pool_interface_error_at_runner_seam(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    module_pg_schema: Any,
+) -> None:
+    """Pool teardown (``asyncpg.InterfaceError``) during best-effort priming must not escape.
+
+    ``prime_pool_target`` runs ahead of the body boundary and promises never to
+    turn a priming miss into a body-entry failure. A closing asyncpg pool raises
+    ``asyncpg.InterfaceError('pool is closing')``, which must be contained both
+    on a direct prime call and at the runner's ``chain_source`` entry seam.
+    """
+    emit_mod._POOL_TARGETS.clear()
+    closing_pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=0, max_size=1)
+    try:
+        await closing_pool.close()
+        await emit_mod.prime_pool_target(closing_pool)
+
+        chain = _leaf_chain("prime_closing_pool")
+        proxy_pool = _FaultInjectingPoolProxy(wf_pool, [asyncpg.InterfaceError("pool is closing")])
+        ran: list[str] = []
+
+        async def _source(ctx: wf.StepContext) -> None:
+            child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"close-{ctx.flow_id}")
+            await ctx.emit_batch([child], cursor={"page": 0})
+            ran.append("source")
+
+        name, app = f"prime_interface_err_{new_uuid().hex[:8]}", wf.WorkflowApp()
+
+        @app.workflow(name)
+        def _wf() -> wf.Promise[object]:
+            return wf.build(wf.chain_source(chain, _source, key="src"))
+
+        runner = wf.FlowRunner(
+            app.get(name),
+            proxy_pool,  # type: ignore[arg-type]  # Why: test proxy delegates asyncpg.Pool surface while injecting one-shot prime InterfaceError.
+            wf_schema,
+            lock_lease=_LEASE,
+        )
+        try:
+            flow_id = (await runner.create_flow()).flow_id
+            assert await runner.drive(flow_id, tick=0.0, max_ticks=60) == "terminal"
+        finally:
+            await runner.aclose()
+
+        assert ran == ["source"]
+        status = await wf_conn.fetchval(
+            f'SELECT status::text FROM "{wf_schema}".jobs '
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src'",
+            flow_id,
+        )
+        assert status == "succeeded"
+    finally:
+        emit_mod._POOL_TARGETS.clear()

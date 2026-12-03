@@ -705,6 +705,83 @@ def test_post_barrier_flow_dead_advice_matches_whether_retry_can_apply() -> None
     assert "new run_key" in commit_section, commit_section
 
 
+def test_live_root_post_barrier_flow_dead_prescribes_retry_not_hand_update() -> None:
+    """A live-root post-barrier ``flow_dead`` row is recoverable by retry.
+
+    A ``failed_parent`` barrier and its consumer stay fenced after an unrelated
+    retry reopens the root, and ``retry_workflow_node`` accepts a live root and
+    re-arms them — so the CLI must say retry, never a hand UPDATE.
+    """
+    recoverable_nodes = [
+        FlowNodeRow(step_key="src", status="succeeded"),
+        FlowNodeRow(step_key="leaf", status="failed", map_index=1),
+        FlowNodeRow(step_key="unrelated", status="running"),
+        FlowNodeRow(
+            step_key="src.barrier",
+            status="pending",
+            blocking_reason="failed_parent",
+            failed_step="leaf",
+            post_barrier=True,
+            post_barrier_keys=("src.barrier",),
+            barrier_source="src",
+            barrier_step_keys=("leaf",),
+        ),
+        FlowNodeRow(
+            step_key="commit",
+            status="pending",
+            blocking_reason="flow_dead",
+            post_barrier=True,
+            post_barrier_keys=("src.barrier",),
+        ),
+    ]
+
+    lines = format_flow_status(
+        run_id="r-live",
+        workflow="import_flow",
+        root_status="running",
+        nodes=recoverable_nodes,
+    )
+    commit_idx = next(i for i, line in enumerate(lines) if "commit: BLOCKED" in line)
+    commit_section = "\n".join(lines[commit_idx : commit_idx + 3])
+
+    assert "taskq flows retry r-live" in commit_section, commit_section
+    assert "leaf" in commit_section, commit_section
+    assert "hand UPDATE" not in commit_section, commit_section
+    assert "STALE dead-flow fence" not in commit_section, commit_section
+
+    armed_nodes = [
+        FlowNodeRow(step_key="src", status="running"),
+        FlowNodeRow(
+            step_key="src.barrier",
+            status="pending",
+            blocking_reason="chain_barrier",
+            post_barrier=True,
+            post_barrier_keys=("src.barrier",),
+            barrier_source="src",
+            barrier_step_keys=("leaf",),
+        ),
+        FlowNodeRow(
+            step_key="commit",
+            status="pending",
+            blocking_reason="flow_dead",
+            post_barrier=True,
+            post_barrier_keys=("src.barrier",),
+        ),
+    ]
+
+    armed_lines = format_flow_status(
+        run_id="r-live-armed",
+        workflow="import_flow",
+        root_status="running",
+        nodes=armed_nodes,
+    )
+    armed_commit_idx = next(i for i, line in enumerate(armed_lines) if "commit: BLOCKED" in line)
+    armed_commit_section = "\n".join(armed_lines[armed_commit_idx : armed_commit_idx + 3])
+
+    assert "STALE dead-flow fence" in armed_commit_section, armed_commit_section
+    assert "taskq flows retry" not in armed_commit_section, armed_commit_section
+
+
 def test_barrier_recovery_steps_name_only_a_retry_that_can_rearm_the_barrier() -> None:
     """A ``flow_dead`` barrier's remedy is its own source/chain retry set.
 
@@ -1586,3 +1663,57 @@ async def test_flows_status_prescribes_retry_for_succeeded_source_flow_dead_barr
     )
     assert final["commit"]["status"] == "succeeded", json.dumps(final["commit"], default=str)
     assert final["__flow__"]["status"] == "succeeded", json.dumps(final["__flow__"], default=str)
+
+
+@pytest.mark.integration
+async def test_flows_status_prescribes_retry_for_a_live_roots_post_barrier_flow_dead_row(
+    cli_settings: Any,
+    wf_pool: Any,
+    wf_schema: str,
+    wf_conn: Any,
+) -> None:
+    """The same shape on a real flow row: status prescribes the retry."""
+    _, flow_runner, flow_id = await _two_record_barrier_flow(
+        wf_pool,
+        wf_schema,
+        name="cli_live_root_post_barrier_flow_dead",
+        leaf=_chain_record_second_poison,
+        branch=_branch_fails,
+        leaf_attempts=1,
+    )
+    assert await flow_runner.drive(flow_id, tick=0.0, max_ticks=300) == "terminal"
+
+    before = await _rows_by_step_key(wf_conn, wf_schema, flow_id)
+    assert before["src.barrier"]["metadata"]["blocking_reason"] == "failed_parent"
+    assert before["unrelated"]["status"] == "failed"
+    assert before["commit"]["metadata"]["blocking_reason"] == "flow_dead"
+
+    # The operator's natural first move: retry the branch that carries the
+    # plain remedy. The root reopens; the barrier and its consumer stay fenced.
+    assert (
+        await retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="unrelated")
+        == 1
+    )
+    live = await _rows_by_step_key(wf_conn, wf_schema, flow_id)
+    assert live["__flow__"]["status"] == "running"
+    assert live["commit"]["metadata"]["blocking_reason"] == "flow_dead"
+
+    cli_result = await to_thread(runner.invoke, app, ["flows", "status", str(flow_id)])
+    assert cli_result.exit_code == 0, cli_result.output
+    output = plain_cli_output(cli_result.output)
+    commit_idx = output.find("commit: BLOCKED — flow_dead")
+    assert commit_idx != -1, output
+    barrier_idx = output.find("src.barrier:", commit_idx)
+    commit_section = output[commit_idx:barrier_idx] if barrier_idx != -1 else output[commit_idx:]
+    assert f"taskq flows retry {flow_id}" in commit_section, commit_section
+    assert "leaf" in commit_section, commit_section
+    assert "hand UPDATE" not in commit_section, commit_section
+    assert "STALE dead-flow fence" not in commit_section, commit_section
+
+    # ... and the prescribed retry does clear it on the live root.
+    assert (
+        await retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="leaf") == 1
+    )
+    healed = await _rows_by_step_key(wf_conn, wf_schema, flow_id)
+    assert healed["src.barrier"]["metadata"]["blocking_reason"] == "chain_barrier"
+    assert healed["commit"]["metadata"]["blocking_reason"] == "join"

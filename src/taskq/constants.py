@@ -431,14 +431,12 @@ registry fallback cannot drift apart.
 """
 
 DEFAULT_CLAIM_LEASE: Final[timedelta] = timedelta(seconds=60)
-"""Default claim lease: how long a claimed row's stuck generation stays valid.
+"""Default lifetime of a claimed row's lease before recovery may reclaim it.
 
-The effective value is ``WorkerSettings.lock_lease``; this constant is that
-setting's default and the fallback the reclaim sweep grants a row marked by a
-caller-owned emit whose page committed after its emit-time lease lapsed (see
-``backend/_sweeps.py``'s ``_SWEEP_1_DEFERRAL_SQL``). The leader always threads
-the configured value; the fallback exists for callers constructed without
-settings.
+This is ``WorkerSettings.lock_lease``'s default and the fallback lease the
+reclaim sweep grants a row marked by a caller-owned emit whose page committed
+after its emit-time lease lapsed. The leader threads the configured value;
+the fallback serves callers constructed without settings.
 """
 
 DEFAULT_DISPATCHER_COMMAND_TIMEOUT: Final[float] = 5.0

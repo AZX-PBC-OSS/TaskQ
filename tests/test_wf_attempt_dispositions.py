@@ -784,3 +784,85 @@ async def test_fenced_awaited_ledger_has_no_running_terminal_residue(
         claim.ledger_id,
     )
     assert status == "fenced"
+
+
+# ── the caller-held-page mark's episode exits ─────────────────────────
+
+
+async def _stamp_caller_page_mark(conn: asyncpg.Connection, schema: str, job_id: JobId) -> None:
+    """Stamp ``wf_caller_emit_hold`` as the caller-owned checkpoint writes it."""
+    await conn.execute(
+        f'UPDATE "{schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = $1',
+        job_id,
+        json.dumps({"wf_caller_emit_hold": True}),
+    )
+
+
+@pytest.mark.integration
+async def test_attempt_repend_spends_the_caller_page_mark(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_sql: WorkflowSql
+) -> None:
+    """The ladder's re-pend ends the mark's claim, so it spends it."""
+    _, node_id, claim = await _claimed(wf_conn, wf_schema, wf_sql)
+    await _stamp_caller_page_mark(wf_conn, wf_schema, node_id)
+
+    async with wf_conn.transaction():
+        outcome = await repend_attempt(
+            wf_conn,
+            wf_sql,
+            claim=claim,
+            error_class="SimulatedBodyError",
+            error_message="first body failure",
+            failures_before=0,
+            max_attempts=3,
+            retry_kind="transient",
+            backoff_s=0.05,
+        )
+
+    assert outcome == "repended"
+    row, _ledger = await _row_and_ledger(wf_conn, wf_schema, claim)
+    assert row["status"] == "scheduled", row
+    assert "wf_caller_emit_hold" not in _metadata(row), _metadata(row)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("disposition", ["snooze", "emit_backpressure"])
+async def test_deferral_spends_the_caller_page_mark(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+    module_pg_pool: asyncpg.Pool,
+    disposition: str,
+) -> None:
+    """Both deferral arms (the signal snooze and the emit-backpressure park)
+    close the claim's episode, so each spends the caller-held-page mark."""
+    from taskq.constants import MIN_DEFERRAL_INTERVAL
+    from taskq.workflows._emit import EmitBackpressure
+    from taskq.workflows.api._runner_defer import defer_row_law
+
+    _, node_id, claim = await _claimed(wf_conn, wf_schema, wf_sql)
+    await _stamp_caller_page_mark(wf_conn, wf_schema, node_id)
+    park = disposition == "emit_backpressure"
+
+    outcome = await defer_row_law(
+        module_pg_pool,
+        wf_sql,
+        job_id=node_id,
+        worker_id=claim.worker_id,
+        attempt=claim.attempt,
+        claim_epoch=claim.claim_epoch,
+        disposition=disposition,  # type: ignore[arg-type]  # Why: the parametrized table's literal members.
+        delay=timedelta(0) if park else MIN_DEFERRAL_INTERVAL,
+        signal_name="EmitBackpressure" if park else "Snooze",
+        ledger_id=claim.ledger_id,
+        ledger_claimed_at=claim.ledger_claimed_at,
+        backpressure=EmitBackpressure(page_width=1, bound=2, outstanding=1) if park else None,
+        source_logical_attempt=1 if park else None,
+        flow_id=claim.flow_id,
+    )
+
+    assert outcome.verdict == "deferred", outcome
+    row, ledger = await _row_and_ledger(wf_conn, wf_schema, claim)
+    assert row["status"] == "scheduled", row
+    assert ledger["status"] == "awaited", ledger
+    assert "wf_caller_emit_hold" not in _metadata(row), _metadata(row)

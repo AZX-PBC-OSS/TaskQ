@@ -139,12 +139,7 @@ class ExitOps(_ExitHost):
             # A chain barrier's reserved wait is downstream of its source even
             # though it deliberately has no wf_edge; an early exit must skip
             # that barrier and its ordinary consumers with the rest of the graph.
-            parents = (
-                node.parents
-                if node.barrier_source is None
-                else (*node.parents, node.barrier_source)
-            )
-            for parent in parents:
+            for parent in node.waits_on:
                 children.setdefault(parent, []).append(key)
         seen: set[str] = set()
         frontier = [node_key]

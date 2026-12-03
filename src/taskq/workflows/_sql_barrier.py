@@ -95,16 +95,21 @@ def _step_keys_of(barrier: str) -> str:
     )
 
 
-def _probe_joins(flow: str, source_key: str, step_keys: str) -> str:
-    """Indexed LATERAL disposition probes for a candidate barrier."""
+def _probe_joins(flow: str, source_key: str, step_keys: str, *, lock_rows: bool = True) -> str:
+    """Indexed LATERAL disposition probes for a candidate barrier.
+
+    ``lock_rows`` is the only difference between the two readers: the settle
+    re-evaluates under ``FOR SHARE``, while the reactive probe decides which
+    barriers are worth locking and must take none — a probe that locked the
+    root would serialize every chain-leaf terminal in a draining chain.
+    """
+    root_lock = "    FOR SHARE SKIP LOCKED\n" if lock_rows else ""
+    failed_lock = "    FOR SHARE\n" if lock_rows else ""
     return (
-        "-- Lock root FOR SHARE SKIP LOCKED so reopens serialize without deadlocking.\n"  # noqa: S608  # Why: fixed module constants only; values are $N-bound.
-        "LEFT JOIN LATERAL (\n"
+        "LEFT JOIN LATERAL (\n"  # noqa: S608  # Why: fixed module constants only; values are $N-bound.
         "    SELECT r.status\n"
         "    FROM {schema}.jobs r\n"
-        "    WHERE r.id = " + flow + "\n"
-        "    FOR SHARE SKIP LOCKED\n"
-        ") root ON true\n"
+        "    WHERE r.id = " + flow + "\n" + root_lock + ") root ON true\n"
         "-- Static source row (map_index IS NULL matches jobs_wf_static_step_idx).\n"
         "LEFT JOIN LATERAL (\n"
         "    SELECT s.id AS source_id, s.status\n"
@@ -117,7 +122,7 @@ def _probe_joins(flow: str, source_key: str, step_keys: str) -> str:
         "    ORDER BY s.id DESC\n"
         "    LIMIT 1\n"
         ") src ON true\n"
-        "-- First failed row in source or chain steps; FOR SHARE serializes with retries.\n"
+        "-- First failed row in source or chain steps.\n"
         "LEFT JOIN LATERAL (\n"
         "    SELECT f.id AS failed_id, f.step_key AS failed_step\n"
         "    FROM {schema}.jobs f\n"
@@ -127,9 +132,7 @@ def _probe_joins(flow: str, source_key: str, step_keys: str) -> str:
         "      AND f.status IN " + _FAILED_TERMINAL_SQL + "\n"
         "      AND (f.step_key = " + source_key + " OR f.step_key = ANY(" + step_keys + "))\n"
         "    ORDER BY f.id\n"
-        "    LIMIT 1\n"
-        "    FOR SHARE\n"
-        ") failed ON true\n"
+        "    LIMIT 1\n" + failed_lock + ") failed ON true\n"
         "-- Backward seek per step key on jobs_wf_active_step_idx (projected, not EXISTS).\n"
         "LEFT JOIN LATERAL (\n"
         "    SELECT newest_live.id\n"
@@ -150,28 +153,31 @@ def _probe_joins(flow: str, source_key: str, step_keys: str) -> str:
     )
 
 
-#: Reactive probe ($1 = flow_id): armed barriers whose source reached a
-#: settlement-deciding terminal (succeeded -> release, cancelled -> the
-#: cancelled-source terminal).
+#: Reactive probe ($1 = flow_id): armed barriers that are DECIDABLE right
+#: now — source settled AND (root terminal OR a row failed OR no live chain
+#: row). A draining chain matches nothing, so its leaf terminals never queue
+#: on the barrier's ``FOR UPDATE``; the settle re-checks every fact anyway.
 CHAIN_BARRIER_SETTLE_PROBE_SQL = (
     """\
 SELECT j.id
 FROM {schema}.jobs j
-JOIN {schema}.jobs src
-  ON (src.metadata->>'flow_id')::uuid = $1::uuid
- AND src.metadata ? 'flow_id'
- AND src.step_key IS NOT NULL
- AND src.map_index IS NULL
- AND src.step_key = j.metadata->>'"""
-    + WF_BARRIER_SOURCE_KEY
-    + """'
-WHERE """
+"""
+    + _probe_joins(_flow_of("j"), _source_key_of("j"), _step_keys_of("j"), lock_rows=False)
+    + """
+WHERE """  # Why: the fragments below are fixed module constants; values are $N-bound.
     + _flow_row("j")
     + """
   AND """
     + _armed("j")
     + """
   AND src.status IN ('succeeded', 'cancelled')
+  AND (
+      root.status IN """
+    + _TERMINAL_SQL
+    + """
+      OR failed.failed_id IS NOT NULL
+      OR live.id IS NULL
+  )
 """
 )
 

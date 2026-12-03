@@ -1225,3 +1225,72 @@ async def test_shared_fan_in_consumer_stays_exempt_while_one_barrier_is_armed(
 
     assert await runner.drive(flow_id, tick=0.0, max_ticks=200) == "terminal"
     assert _by(await _rows(wf_conn, wf_schema, flow_id), "__flow__")[0]["status"] == "succeeded"
+
+
+async def test_reactive_barrier_settle_skips_barrier_lock_while_healthy_chain_drains(
+    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+) -> None:
+    """A draining chain's terminals must not block on the armed barrier row.
+
+    Reactive settlement locks the barrier only when it is decidable (root
+    terminal, a failed row, or no live chain row), so a sibling holding
+    ``FOR UPDATE`` on it cannot stall ``settle_flow_chain_barriers`` here.
+    """
+    from taskq.workflows._barrier import settle_flow_chain_barriers
+
+    chain = _chain("reactive-drain-no-lock")
+    app = WorkflowApp()
+
+    @app.workflow("barrier_reactive_no_lock")
+    def flow() -> Promise[dict[str, object]]:
+        src = chain_source(chain, _source(chain, [{"index": 0}, {"index": 1}]), key="src")
+        return build(step(_commit, chain_barrier(src), key=_COMMIT))
+
+    runner = FlowRunner(app.get("barrier_reactive_no_lock"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    wsql = render_workflow_sql(wf_schema)
+
+    # Run only the source so it emits both records and reaches 'succeeded' while
+    # both emitted 'leaf' rows remain live ('pending').
+    src_row = next(
+        row
+        for row in await runner._claimable(flow_id)  # pyright: ignore[reportPrivateUsage]
+        if row["step_key"] == "src"
+    )
+    await runner._run_node(flow_id, src_row, run_priority=None)  # pyright: ignore[reportPrivateUsage]
+
+    rows = await _rows(wf_conn, wf_schema, flow_id)
+    assert _by(rows, "src")[0]["status"] == "succeeded"
+    leaves = _by(rows, "leaf")
+    assert len(leaves) == 2
+    barrier_id = JobId(_by(rows, _BARRIER)[0]["id"])
+
+    # Complete one leaf while the sibling leaf stays live ('pending').
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'succeeded' WHERE id = $1",
+        leaves[0]["id"],
+    )
+
+    # Lock the barrier row on one connection; reactive settle on a second
+    # connection must skip the undecided barrier without contending on that lock.
+    async with wf_pool.acquire() as holder, holder.transaction():
+        await holder.fetchval(
+            f'SELECT id FROM "{wf_schema}".jobs WHERE id = $1 FOR UPDATE',
+            barrier_id,
+        )
+        async with wf_pool.acquire() as settler, settler.transaction():
+            await settler.execute("SET LOCAL lock_timeout = '250ms'")
+            settled = await settle_flow_chain_barriers(settler, wsql, flow_id=flow_id)
+        assert settled == BarrierSettle(
+            released=0, fenced_failed_parent=0, fenced_flow_dead=0, seat="reactive"
+        )
+
+    # Once the final live leaf completes, the barrier becomes decidable and releases.
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'succeeded' WHERE id = $1",
+        leaves[1]["id"],
+    )
+    async with wf_pool.acquire() as settler, settler.transaction():
+        released = await settle_flow_chain_barriers(settler, wsql, flow_id=flow_id)
+    assert released.released == 1
+    assert released.released_ids == (barrier_id,)

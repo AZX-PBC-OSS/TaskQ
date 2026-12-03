@@ -251,13 +251,15 @@ def stuck_lines(
             # the terminal root without touching a node row, and there is no
             # failed upstream node to retry. Say what is true — the root is
             # already terminal and no shipped verb clears the retained row.
-            if root_status is not None and root_status not in TERMINAL_STATUSES:
+            live_root = root_status is not None and root_status not in TERMINAL_STATUSES
+            if live_root and not (node.post_barrier and retryable_steps):
                 # A ``flow_dead`` stamp only means "the run is over" when the
                 # root really is terminal; on a live root it is a stale fence.
                 # The fence is STALE: a manual retry reopened the root to
                 # 'running', but this row is outside that retry's re-arm set
-                # (an unrelated branch's join, not a chain barrier). Telling
-                # the operator the run is over would be false.
+                # (an unrelated branch's join, an armed barrier with no failed
+                # owner) — nothing shipped clears it. Telling the operator the
+                # run is over would be false.
                 return [
                     f"  {node.step_key}: BLOCKED — flow_dead "
                     "(source: the row's metadata.blocking_reason stamp): a "
@@ -272,7 +274,9 @@ def stuck_lines(
                     "or leave it — it keeps the run's alert open either way",
                 ]
             if node.post_barrier:
-                if root_status is not None and root_status != "failed":
+                # A live root is reachable here, and `retry_workflow_node`
+                # accepts one, so the retry below is a real remedy.
+                if not live_root and root_status is not None and root_status != "failed":
                     return [
                         f"  {node.step_key}: BLOCKED — flow_dead "
                         "(source: the row's metadata.blocking_reason stamp): this "

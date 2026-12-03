@@ -198,8 +198,8 @@ async def sweep_join_rederive(
     resolves a cancelled edge, so the row would otherwise hold its run live
     and its batch slot forever)
     → report counts), then the set-based fire arm for the firable set
-    (the flow-status leg rides inside the fire statement — a post-cancel
-    re-derive refuses; the unfenced variant is pin 5's red, kept forever),
+    (the flow-status leg rides inside the fire statement, so a post-cancel
+    re-derive cannot fire a join whose run has ended),
     then the chain barrier's bounded healer arm (an armed barrier whose chain
     drained — or whose run died — while its releasing transaction never ran).
 

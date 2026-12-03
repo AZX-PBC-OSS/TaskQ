@@ -273,6 +273,75 @@ async def test_10k_fan_out_renders_one_hexagon_never_10k_lines(
     assert len(state["nodes"]) == 1, "the frame carries ONE hexagon node, not 10k entries"
 
 
+def test_run_view_includes_chain_barrier_source_wait_in_parents_and_mermaid() -> None:
+    """The admin view gets a barrier's wait from ``barrier_source``, not an edge."""
+    from taskq._ids import new_uuid
+    from taskq.web.admin._wf_rows import _run_view_from_rows, rows_mermaid
+
+    run_id = new_uuid()
+    root = {
+        "id": run_id,
+        "actor": "wf",
+        "status": "running",
+        "created_at": None,
+        "finished_at": None,
+        "cancel_requested_at": None,
+        "error_class": None,
+        "error_message": None,
+        "workflow": "import_flow",
+    }
+    base_row: dict[str, Any] = {
+        "parent_id": None,
+        "absorbed": False,
+        "error_class": None,
+        "error_message": None,
+        "attempt": 0,
+        "scheduled_at": None,
+        "snooze_count": 0,
+        "deferral": None,
+    }
+    node_rows: list[dict[str, Any]] = [
+        {
+            **base_row,
+            "id": new_uuid(),
+            "step_key": "src",
+            "status": "succeeded",
+            "deps_pending": 0,
+            "blocking_reason": None,
+            "barrier_source": None,
+        },
+        {
+            **base_row,
+            "id": new_uuid(),
+            "step_key": "src.barrier",
+            "status": "pending",
+            "deps_pending": 1,
+            "blocking_reason": "chain_barrier",
+            "barrier_source": "src",
+        },
+        {
+            **base_row,
+            "id": new_uuid(),
+            "step_key": "commit",
+            "status": "pending",
+            "deps_pending": 1,
+            "blocking_reason": "join",
+            "barrier_source": None,
+        },
+    ]
+    edge_rows = [{"parent_key": "src.barrier", "child_key": "commit"}]
+
+    view = _run_view_from_rows(root, node_rows, edge_rows, [], {})
+    by_key = {node.key: node for node in view.nodes}
+
+    assert "src" in by_key["src.barrier"].parents, by_key["src.barrier"].parents
+    mermaid = rows_mermaid(view)
+    assert any(
+        "src" in line and "src.barrier" in line and "->" in line for line in mermaid.splitlines()
+    ), mermaid
+    assert "src.barrier --> commit" in mermaid, mermaid
+
+
 async def test_the_collapse_never_hides_a_failure_from_the_derivation(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,

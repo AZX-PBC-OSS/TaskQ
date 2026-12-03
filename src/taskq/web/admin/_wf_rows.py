@@ -483,6 +483,7 @@ def _run_view_from_rows(
     collapse into their source's counter — the RENDER collapses, the
     derivation reads every row)."""
     node_ids = {r["id"] for r in node_rows}
+    node_keys = {r["step_key"] for r in node_rows}
 
     # a row parented at another node of this run is the fan-out's child — the
     # source node carries the hexagon (map_done/map_children from the
@@ -510,6 +511,15 @@ def _run_view_from_rows(
             # the hexagon speaks for it.
             continue
         parents_of.setdefault(child_key, []).append(parent_key)
+    # A chain barrier has no ``wf_edge`` from its ``chain_source`` (the wait is
+    # its reserved dependency); ``WORKFLOW_NODES_SQL`` projects the source.
+    for r in node_rows:
+        barrier_source = r.get("barrier_source")
+        if not barrier_source or r["step_key"] in collapsed_keys:
+            continue
+        if barrier_source not in node_keys or barrier_source == r["step_key"]:
+            continue
+        parents_of.setdefault(r["step_key"], []).append(barrier_source)
     holds = [_normalize_hold(h) for h in hold_rows]
     held_by_node = {h["node_key"]: h for h in holds if h["status"] == "held"}
     nodes: list[RunNode] = []

@@ -2176,3 +2176,45 @@ async def test_deliver_and_abandon_take_one_lock_order_no_deadlock(
     assert verdicts == ["delivered", "refused"], (
         f"the raced pair's verdicts: {deliver_result!r} / {abandon_result!r}"
     )
+
+
+async def test_hold_park_spends_the_caller_page_mark_of_the_claim_it_ends(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """The hold park ends the claim that carried the mark, so it spends it."""
+    from taskq.workflows.api._hitl import register_hold
+    from tests._wf_fixtures import seed_flow, seed_running_claim
+
+    flow_id = await seed_flow(wf_conn, wf_schema, status="running", workflow="hold_mark_flow")
+    node_id = await seed_running_claim(wf_conn, wf_schema, flow_id, step_key="review")
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = $1',
+        node_id,
+        json.dumps({"wf_caller_emit_hold": True}),
+    )
+
+    await register_hold(
+        wf_conn,
+        schema=wf_schema,
+        workflow_id=flow_id,
+        node_id=node_id,
+        node_key="review",
+        signal_name="Approval",
+        hold_epoch=1,
+        call_id="call:the-park-spends-the-mark",
+        payload_schema={"Approval": {"type": "object", "properties": {}}},
+        timeout_s=120.0,
+        claim_epoch=1,
+    )
+
+    row = await wf_conn.fetchrow(
+        f'SELECT status, metadata FROM "{wf_schema}".jobs WHERE id = $1', node_id
+    )
+    assert row is not None
+    assert row["status"] == "pending", dict(row)
+    metadata = row["metadata"]
+    decoded = json.loads(metadata) if isinstance(metadata, str) else metadata
+    assert "wf_caller_emit_hold" not in decoded, decoded
+    assert decoded.get("hold"), decoded

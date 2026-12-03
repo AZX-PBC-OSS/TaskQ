@@ -2753,9 +2753,12 @@ and PostgreSQL cluster (`system_identifier`). Any mismatch — including raw-SQL
 `taskq.workflows.EmitTransactionError` (never retried or parked). The pool's
 identity is cached per pool and primed before a `chain_source` body runs, so a
 page acquires nothing from the pool it is holding; if the pool cannot be read,
-the prime is a logged best-effort miss and only a page that actually passes
-`conn=` is refused. A writable physical clone (`pg_basebackup` / PITR) carries
-the same `system_identifier`, so this check cannot tell it from the primary.
+the prime is a logged best-effort miss. A page that then passes `conn=` sees
+the prime's cause: a restricted `pg_control_system` role is refused
+deterministically, while a saturated pool raises the builtin `TimeoutError`
+after the bounded (1 s) checkout and is retried by the runner's ladder. A
+writable physical clone (`pg_basebackup` / PITR) carries the same
+`system_identifier`, so this check cannot tell it from the primary.
 
 **What to design for:**
 

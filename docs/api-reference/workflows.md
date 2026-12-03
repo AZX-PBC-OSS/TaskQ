@@ -255,11 +255,14 @@ aborted-transaction errors propagate as-is.
 Cluster identity is `(current_database(), system_identifier)`, resolved once
 per pool and cached. It is primed ahead of a `chain_source` body, so the page's
 own `conn=` call resolves it from the cache and performs **no** pool acquire. If
-the pool cannot be read (a restricted `pg_control_system` role, or a saturated
-pool whose only connections the caller is holding), the prime is a logged
-best-effort miss and never fails the body; a page that then passes `conn=` is
-refused with `EmitTransactionError` rather than emitting against an
-unverifiable target, while a page that does not pass `conn=` is unaffected. A
+the pool cannot be read, the prime is a logged best-effort miss and never fails
+the body. What a page that then passes `conn=` sees depends on why the prime
+missed: a restricted `pg_control_system` role is an authoring/config error and
+is refused deterministically with `EmitTransactionError`, while a **saturated
+pool** is transient and raises the builtin `TimeoutError` after the 1-second
+bounded checkout — the runner's retry ladder retries it once the pool frees a
+connection, so pool pressure never terminal-fails a source on its first
+attempt. A page that does not pass `conn=` is unaffected either way. A
 writable physical clone (`pg_basebackup` / PITR) preserves `system_identifier`,
 so this check cannot distinguish one from the primary cluster: point `conn` at
 the pool's own cluster yourself.
@@ -547,9 +550,9 @@ refuses two different declarations for one actor name.
 Runs in pytest, CI, and at worker boot; RETURNS the diagnostics — the
 one-pass report as a tuple of validation errors, EMPTY when clean (the
 zero-warning budget a doc example claims is assertable against the
-return); the ERROR-class diagnostics also raise. The TWENTY-NINE rules
+return); the ERROR-class diagnostics also raise. The THIRTY rules
 shipped (read
-from `taskq/workflows/api/_validate.py`'s `_run_rules` — E1–E20, E22, E23, W1, the
+from `taskq/workflows/api/_validate.py`'s `_run_rules` — E1–E20, E22–E24, W1, the
 two W2 faces, W3, W4, W5, and W6), each classified —
 **the zero-false-positive doctrine: over-refusing valid graphs is the
 compile's version of over-rejection.**
@@ -578,6 +581,7 @@ compile's version of over-rejection.**
 | `E20-cache-unverifiable-source` | error | `cache=True` on a body whose own source is not verifiable (a builtin, a partial, an exec'd fragment) — the address requires the code-version canon and the pre-refusal shape was the SILENTLY uncached step: the wiring accepted `cache=True`, every run re-executed the body, the only trace a log line. The refusal is deterministic (the claim path's hash reads the same source through the same seam) |
 | `E22-skip-fan-out-source` | error | `skip=` on a fan-out SOURCE (a node carrying `map_item`/`map_arms`, or the parent of the derived `map_join` the fork writes) — the first time the predicate returns true the dispatch-time skip finalizes the source `succeeded` WITHOUT spawning its fork, so the derived `<source>.join` row never exists: a downstream consumer reserved on that join waits forever (the root stands `running` with no error row anywhere), and a terminal map reads `succeeded` over a `result()` of `None`. Refused at the `map_source` / `route` attachment; the runner's graph-aware guard terminal-fails a graph mutated after construction. Return `[]` from the source body instead (the empty join fires immediately with the honest `[]`) |
 | `E23-run-reservation-overlap` | error | a workflow's `run_reservations` bucket that overlaps one its own nodes, route arms, chain steps or terminal effects acquire — the run holds its run-level buckets for as long as it lives, so the node waits on a bucket its own run holds: a self-deadlock no retry, sweep or operator action can break. Checked as an exact bucket-name collision, as a keyed base name against a concrete bucket under it (`tenant` covers `tenant:foo`, in either direction), and over a finite cohort's own declared keys |
+| `E24-chain-barrier-source` | error | `kind == 'chain_barrier'` exactly when `barrier_source` names a `chain_source` node in this graph. A step carrying a `barrier_source` would consume the source's promise without arming a wait; a barrier with no source (or one naming a non-`chain_source`) would arm a wait nothing resolves. The wiring verbs build both fields together; this rule re-proves them on the compiled graph, which stays publicly mutable |
 | `W6-actor-queue-cohort` | warning | THE DERIVED JOIN'S COHORT LAW (the docshelf adoption team's F3): a ROUTE attachment whose derived join (the verb's `queue=`, default `default`) differs from the SOURCE NODE's own queue under the SAME actor splits one actor name over two queues — `actor_config` is keyed by actor (one queue per actor), so a FLEET deployment's boot projection will refuse the graph (or strand its rows) at 3am. This rule reports the conflict AT THE WIRING instead (the W2 precedent's severity: probably wrong, never a refusal — the boot projection's one-queue law stays the refusal door). The remedy for a fleet deployment: DISTINCT actor names per queue (the arm's `RouteArm(actor=..., queue=...)`), or wire the route's `queue=` to the source's own. The plain map's explicit `queue=` (the doc-ingest guide's Shape-4 knob) is an explicit author placement, not the ambush — it stays silent here |
 | `W1-eternal-wait` | warning | a gate with no declared timeout — "a workflow that waits forever on a human is a support ticket" |
 | `W2-unknown-queue` | warning | a node projected onto a queue this app cannot see (the actor-not-found parking shape, named at validate) |

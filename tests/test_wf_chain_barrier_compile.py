@@ -243,6 +243,42 @@ def test_acyclicity_includes_the_barriers_wait_on_its_source() -> None:
     assert [d.rule for d in _run_rules(self_waiting)] == ["E1-acyclicity"]
 
 
+def test_validation_rejects_mismatched_chain_barrier_kind_and_barrier_source() -> None:
+    """``validate_compiled`` rejects both mutable-field broken shapes:
+    a non-barrier carrying a ``barrier_source``, and a barrier without one.
+    """
+    from taskq.workflows import sink
+    from taskq.workflows.api._validate import validate_compiled
+
+    non_barrier_with_source = _single_barrier_flow("barrier_mutated_kind")
+    non_barrier_with_source.nodes["src.barrier"].kind = "step"
+    with pytest.raises(WorkflowValidationError):
+        validate_compiled(non_barrier_with_source)
+
+    app = WorkflowApp()
+
+    @app.workflow("barrier_mutated_missing_source")
+    def build_flow() -> Promise[dict[str, object]]:
+        src = chain_source(_chain("mutated_missing_src"), _source_body, key="src")
+        sink(src)
+        return build(step(_commit_body, chain_barrier(src), key="commit"))
+
+    missing_source_barrier = app.get("barrier_mutated_missing_source")
+    missing_source_barrier.nodes["src.barrier"].barrier_source = None
+    with pytest.raises(WorkflowValidationError):
+        validate_compiled(missing_source_barrier)
+
+
+def test_validation_rejects_barrier_whose_source_is_no_longer_chain_source() -> None:
+    from taskq.workflows.api._validate import validate_compiled
+
+    compiled = _single_barrier_flow("barrier_mutated_source_kind")
+    compiled.nodes["src"].kind = "step"
+
+    with pytest.raises(WorkflowValidationError, match="E24-chain-barrier-source"):
+        validate_compiled(compiled)
+
+
 def test_mermaid_renders_barrier_node_and_edges() -> None:
     diagram = _single_barrier_flow("barrier_mermaid").mermaid()
     assert '    src.barrier{"src.barrier ⏸ waits on src"}' in diagram

@@ -18,6 +18,7 @@ from taskq.backend._sql_fragments import (
     emit_park_predicate,
     emit_park_predicate_qualified,
 )
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.workflows._sql_claim import current_claim_join
 from taskq.workflows._sql_status import (
     CLAIMABLE_MARKERS_SQL,
@@ -653,6 +654,41 @@ SELECT * FROM ROWS FROM (
 # caller's encoder re-serialises the already-serialised document and the
 # row stores a jsonb STRING where the payload object belongs.
 
+
+def _emit_cursor_fence(*, caller_safe: bool = False) -> str:
+    """THE zombie-claim fence both cursor checkpoints share (its ``WHERE``).
+
+    ``caller_safe`` renders every operator ``pg_catalog``-qualified, because the
+    caller's connection resolves them through its own ``search_path`` (so the
+    terminal statuses become an ``OR``-disjunction, never ``IN``). The
+    vocabulary comes from ``statemachine.TERMINAL_STATUSES`` so a new terminal
+    reaches this fence instead of failing open.
+    """
+    statuses = tuple(sorted(TERMINAL_STATUSES))
+    o = _CALLER_SAFE_OPERATORS if caller_safe else _PLAIN_OPERATORS
+    eq = o["eq"]
+    if caller_safe:
+        first, *rest = statuses
+        or_terms = "\n".join(f"             OR root.status {eq} '{status}'" for status in rest)
+        root_status = f"(root.status {eq} '{first}'\n{or_terms}\n        )"
+    else:
+        root_status = "root.status IN (" + ",".join(f"'{status}'" for status in statuses) + ")"
+    return (
+        f"WHERE id {eq} $1\n"
+        f"  AND status {eq} 'running'\n"
+        f"  AND locked_by_worker {eq} $3\n"
+        f"  AND attempt {eq} $4\n"
+        f"  AND claim_epoch {eq} $5\n"
+        f"  AND cancel_phase {eq} 0\n"
+        f"  AND NOT metadata {o['q']} 'cancel_phase'\n"
+        "  AND NOT EXISTS (\n"
+        "      SELECT 1 FROM {schema}.jobs AS root\n"
+        f"      WHERE root.id {eq} ({{schema}}.jobs.metadata{o['arrs']}'flow_id'){o['uuid']}\n"
+        f"        AND {root_status}\n"
+        "  )"
+    )
+
+
 # the cursor checkpoint — the fence carrier. A zombie source (its claim
 # superseded by the reclaim + re-claim) updates NOTHING → the emit
 # refuses (EmitFencedError) → the children above roll back with the tx.
@@ -660,30 +696,19 @@ SELECT * FROM ROWS FROM (
 # converts the reservation into live child rows (derived charge changes by
 # W' - W; unreserved emits carry no key and are unchanged).
 #
-# The root condition is deliberately the NEGATIVE form: this fences an
-# in-flight COMMIT, never a claim. Root absent → NOT EXISTS holds → the
-# checkpoint succeeds (a vanished root must not freeze an already-admitted
-# source). Flipping it to a positive root test would also need an error
-# route: _emit.py reads a LEFT JOIN and would misdiagnose the vanished root
-# as EmitStaleClaimError, sending corruption to the ladder instead of the
-# root-missing vocabulary.
-EMIT_CURSOR_SQL = """\
+# The root test is deliberately the NEGATIVE form (see ``_emit_cursor_fence``):
+# root absent → NOT EXISTS holds → the checkpoint succeeds, so a vanished root
+# cannot freeze an already-admitted source.
+EMIT_CURSOR_SQL = (
+    """\
 UPDATE {schema}.jobs
 SET metadata = (metadata - 'wf_emit_reservation') || $2::text::jsonb
-WHERE id = $1
-  AND status = 'running'
-  AND locked_by_worker = $3
-  AND attempt = $4
-  AND claim_epoch = $5
-  AND cancel_phase = 0
-  AND NOT metadata ? 'cancel_phase'
-  AND NOT EXISTS (
-      SELECT 1 FROM {schema}.jobs AS root
-      WHERE root.id = ({schema}.jobs.metadata->>'flow_id')::uuid
-        AND root.status IN ('succeeded','failed','cancelled','crashed','abandoned')
-  )
+"""
+    + _emit_cursor_fence()
+    + """
 RETURNING id
 """
+)
 
 #: The same checkpoint for a CALLER-OWNED transaction (``conn=``). Two
 #: differences, both from one fact: this row write is a WRITE LOCK held until
@@ -703,36 +728,25 @@ RETURNING id
 #:    (:data:`taskq.backend._sweeps._SWEEP_1_DEFERRAL_SQL`). It rides this
 #:    statement, so a refused page and a rolled-back transaction leave no mark behind.
 #:
-#: Every operator AND cast type name is ``pg_catalog``-qualified: PostgreSQL
-#: resolves both through the caller-controlled ``search_path``, so a decoy
-#: ``||(jsonb, jsonb)`` could rewrite the merged checkpoint and a decoy
+#: The fence is :func:`_emit_cursor_fence` with ``caller_safe=True``, and every
+#: operator and cast type name in the ``SET`` is ``pg_catalog``-qualified too:
+#: PostgreSQL resolves both through the caller-controlled ``search_path``, so a
+#: decoy ``||(jsonb, jsonb)`` could rewrite the merged checkpoint and a decoy
 #: ``?(jsonb, text)`` could hide a cooperative-cancel mark from the fence.
-EMIT_CURSOR_CALLER_TX_SQL = """\
+EMIT_CURSOR_CALLER_TX_SQL = (
+    """\
 UPDATE {schema}.jobs
 SET metadata = (metadata OPERATOR(pg_catalog.-) 'wf_emit_reservation')
                    OPERATOR(pg_catalog.||) $2::pg_catalog.text::pg_catalog.jsonb
                    OPERATOR(pg_catalog.||) pg_catalog.jsonb_build_object('wf_caller_emit_hold', true),
     last_heartbeat_at = pg_catalog.clock_timestamp(),
     lock_expires_at = pg_catalog.clock_timestamp() OPERATOR(pg_catalog.+) $6::pg_catalog.interval
-WHERE id OPERATOR(pg_catalog.=) $1
-  AND status OPERATOR(pg_catalog.=) 'running'
-  AND locked_by_worker OPERATOR(pg_catalog.=) $3
-  AND attempt OPERATOR(pg_catalog.=) $4
-  AND claim_epoch OPERATOR(pg_catalog.=) $5
-  AND cancel_phase OPERATOR(pg_catalog.=) 0
-  AND NOT metadata OPERATOR(pg_catalog.?) 'cancel_phase'
-  AND NOT EXISTS (
-      SELECT 1 FROM {schema}.jobs AS root
-      WHERE root.id OPERATOR(pg_catalog.=)
-                ({schema}.jobs.metadata OPERATOR(pg_catalog.->>) 'flow_id')::pg_catalog.uuid
-        AND (root.status OPERATOR(pg_catalog.=) 'succeeded'
-             OR root.status OPERATOR(pg_catalog.=) 'failed'
-             OR root.status OPERATOR(pg_catalog.=) 'cancelled'
-             OR root.status OPERATOR(pg_catalog.=) 'crashed'
-             OR root.status OPERATOR(pg_catalog.=) 'abandoned')
-  )
+"""
+    + _emit_cursor_fence(caller_safe=True)
+    + """
 RETURNING id
 """
+)
 
 
 #: The metadata key the create stamps on a chain barrier and every static node

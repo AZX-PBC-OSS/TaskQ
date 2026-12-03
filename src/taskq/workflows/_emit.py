@@ -684,11 +684,11 @@ FROM pg_catalog.pg_control_system()
 
 type _PoolTarget = tuple[str, int]
 
-#: Bound on the pool checkout that resolves a pool's cluster identity. The
-#: caller already holds a connection from the same pool, so on a saturated
-#: (or ``max_size=1``) pool the only releaser is the caller itself: an
-#: unbounded wait deadlocks the page against its own transaction. A short
-#: bound turns that into the deterministic refusal the contract promises.
+#: Bound on the pool checkout that resolves a pool's cluster identity: the
+#: caller already holds a connection from the same pool, so an unbounded wait
+#: deadlocks the page against its own transaction. Expiry is transient pool
+#: saturation, so it raises ``TimeoutError`` (retryable) instead of the
+#: deterministic ``EmitTransactionError`` (terminal).
 POOL_TARGET_ACQUIRE_TIMEOUT_S: Final[float] = 1.0
 _POOL_TARGET_MAX_ENTRIES: Final[int] = 128
 _POOL_TARGETS: dict[int, tuple[object, _PoolTarget]] = {}
@@ -731,10 +731,10 @@ def _prune_closed_pool_targets() -> None:
 async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTarget:
     """Return ``(current_database, system_identifier)`` for *pool*, cached per pool.
 
-    The checkout is bounded (:data:`POOL_TARGET_ACQUIRE_TIMEOUT_S`) and every
-    failure is the fail-closed refusal: a caller-owned page must never wait on
-    a connection only its own open transaction can release, and it must never
-    emit against an unverifiable target.
+    The checkout is bounded (:data:`POOL_TARGET_ACQUIRE_TIMEOUT_S`); expiring
+    that budget is transient pool saturation, so it raises the builtin
+    ``TimeoutError`` for the retry ladder. Every genuine contract refusal
+    below stays ``EmitTransactionError``.
     """
     import asyncpg
 
@@ -753,11 +753,11 @@ async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTar
                 )
             row = await pooled.fetchrow(POOL_TARGET_SQL)
     except TimeoutError as exc:
-        raise _refuse_caller_transaction(
+        raise TimeoutError(
             "no connection was available on the workflow pool to verify the target "
             f"(waited {POOL_TARGET_ACQUIRE_TIMEOUT_S:g}s); the caller holds the pool's "
             "connections itself, so cold-cache conn= on a saturated pool cannot be "
-            "verified. Prime it ahead of the transaction, or omit conn=."
+            "verified until it frees one. Prime it ahead of the transaction, or omit conn=."
         ) from exc
     except asyncpg.InsufficientPrivilegeError as exc:
         raise _refuse_caller_transaction(
@@ -858,13 +858,11 @@ async def prime_pool_target(pool: asyncpg.Pool) -> None:
     """Warm *pool*'s cached cluster identity ahead of a streaming source body.
 
     A caller-owned page performs zero pool acquires, so the pool's target must
-    already be cached when the body opens its transaction: resolving it then
-    would need a connection the caller itself is holding. This runs on the
+    already be cached when the body opens its transaction. This runs on the
     runner's own time and is strictly best-effort — a restricted
-    ``pg_control_system()`` role or a saturated pool must never turn into a
-    body-entry failure. The page's own ``conn=`` call then refuses
-    deterministically instead (see :func:`_pool_target`), and a body that never
-    passes ``conn=`` is untouched.
+    ``pg_control_system()`` role, a saturated pool, or a closing pool
+    (``InterfaceError``, which is neither a ``PostgresError`` nor an
+    ``OSError``) must never become a body-entry failure.
     """
     import asyncpg
 
@@ -876,7 +874,7 @@ async def prime_pool_target(pool: asyncpg.Pool) -> None:
         raise
     except EmitTransactionError as exc:
         logger.debug("wf.emit.pool_target_unprimed", reason=str(exc))
-    except (asyncpg.PostgresError, OSError) as exc:
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError) as exc:
         logger.warning("wf.emit.pool_target_prime_failed", error=str(exc))
 
 
@@ -1273,8 +1271,8 @@ async def emit_batch(
     capacity into failure.
 
     A reserved replay (the row was promoted with a page-width reservation)
-    is governed by its grant instead of the shared bound: a smaller or equal
-    page commits and converts the reservation; a wider page raises
+    must fit both its grant and the shared bound: a smaller or equal page
+    commits and converts the reservation; a wider page raises
     :class:`EmitReservationExceededError` — the excess was never granted.
     Both bounded paths — the reserved replay and the unreserved admission —
     run the five-carrier capability preflight before any write; the explicit

@@ -1041,10 +1041,10 @@ update_wf_progress_cache(
     {
         ("probe_wf", "blocked"): 3,
         ("probe_wf", "running"): 7,
-        # A completed-node bucket: the rule's progress gate (`unless on(workflow)
-        # changes(...{state="complete"}[5m]) > 0`) reads it, so the harness's
-        # fed label value has to be one this gauge really serves — a terminal
-        # node classifies `complete` (`WORKFLOW_PROGRESS_SQL`).
+        # A completed-node bucket: WORKFLOW_PROGRESS_SQL classifies a terminal
+        # node `complete`, and the promtool cases feed it (bound to this served
+        # label value) to prove a sibling run's completions do not mute the
+        # blocked-stuck alert.
         ("probe_wf", "complete"): 12,
         ("_other_", "pending"): 11,
     }

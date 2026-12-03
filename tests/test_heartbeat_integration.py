@@ -54,6 +54,7 @@ from taskq.workflows._capability import WORKER_BOOT_WORKFLOW_SCHEMA
 pytestmark = pytest.mark.integration
 
 _HEARTBEAT_INTERVAL = 0.5
+_FLOW_ID = "01900000-0000-7000-8000-00000000beef"
 _AT_RISK_GAP_S = _HEARTBEAT_INTERVAL + 0.1  # interval + command budget ($5)
 # 3.0 >= the cascade floor 2.8 at the factory defaults (h=0.5, c=0.1);
 # the renewal threshold (2.8) then sits just under the lease, so a crafted
@@ -1861,3 +1862,71 @@ async def test_cancel_escalation_skips_caller_held_row_lock(
         await heartbeat.close()
         await caller.close()
         await conn.close()
+
+
+async def test_renewal_spends_the_caller_page_mark_only_on_workflow_nodes(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The lock renewal is the holder spending the mark it owns.
+
+    A vanilla job's metadata belongs to the application: a coincidentally-named
+    key must survive untouched.
+    """
+    from taskq._ids import new_uuid
+    from taskq.backend.clock import SystemClock
+    from taskq.backend.postgres import PostgresBackend
+
+    stack, deps, schema, obs_conn = await _setup_fast(module_pg_schema)
+    try:
+        backend = PostgresBackend(
+            deps,
+            clock=SystemClock(),
+            cancellation_grace_period=timedelta(0),
+            cleanup_grace_period=timedelta(0),
+        )
+        worker_id = new_uuid()
+        await create_worker(obs_conn, schema, worker_id)
+        expires = datetime.now(UTC) + timedelta(seconds=120.0)
+        node_id = await create_running_job(
+            obs_conn, schema, worker_id, lock_expires_at=expires, with_events=False
+        )
+        vanilla_id = await create_running_job(
+            obs_conn, schema, worker_id, lock_expires_at=expires, with_events=False
+        )
+        await obs_conn.execute(
+            f'UPDATE "{schema}".jobs SET metadata = $2::jsonb, step_key = $4, '
+            "fairness_key = $3 WHERE id = $1",
+            node_id,
+            json.dumps(
+                {
+                    "flow_id": _FLOW_ID,
+                    "step_key": "source",
+                    "wf_caller_emit_hold": True,
+                }
+            ),
+            _FLOW_ID,
+            "source",
+        )
+        await obs_conn.execute(
+            f'UPDATE "{schema}".jobs SET metadata = $2::jsonb WHERE id = $1',
+            vanilla_id,
+            json.dumps({"app_key": "kept", "wf_caller_emit_hold": True}),
+        )
+
+        assert await backend.heartbeat_jobs(worker_id, timedelta(seconds=120.0)) == 2
+
+        row = await obs_conn.fetchrow(
+            f'SELECT (SELECT metadata FROM "{schema}".jobs WHERE id = $1) AS node, '
+            f'(SELECT metadata FROM "{schema}".jobs WHERE id = $2) AS vanilla',
+            node_id,
+            vanilla_id,
+        )
+        assert row is not None
+        node_meta, vanilla_meta = row["node"], row["vanilla"]
+        node_doc = json.loads(node_meta) if isinstance(node_meta, str) else node_meta
+        vanilla_doc = json.loads(vanilla_meta) if isinstance(vanilla_meta, str) else vanilla_meta
+        assert "wf_caller_emit_hold" not in node_doc, node_doc
+        assert node_doc["step_key"] == "source", node_doc
+        assert vanilla_doc == {"app_key": "kept", "wf_caller_emit_hold": True}, vanilla_doc
+    finally:
+        await stack.aclose()

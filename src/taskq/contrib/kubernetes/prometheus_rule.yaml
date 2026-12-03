@@ -499,9 +499,7 @@ spec:
               only signal. Runbook: docs/guides/runbooks.md#taskqstrandedjobs.
 
         - alert: TaskQWorkflowBlockedStuck
-          expr: >-
-            taskq_wf_progress_nodes_total{state="blocked"} > 0
-            unless on(workflow) (changes(taskq_wf_progress_nodes_total{state="complete"}[5m]) > 0)
+          expr: taskq_wf_progress_nodes_total{state="blocked"} > 0
           for: 30m
           labels:
             severity: warning
@@ -539,17 +537,34 @@ spec:
               makes it 'failed'. A fired 'join' or 'body_unavailable' row
               derives state="pending" unless the same row is also held
               (metadata ? 'hold'), which is a block in its own right and
-              makes the row unclaimable. A completion anywhere in the same
-              workflow inside 5m holds this rule silent
-              (`unless on(workflow) changes(...{state="complete"}[5m]) > 0`),
-              so a healthy multi-hour barrier whose chain keeps completing
-              never pages; a genuinely stalled run still fires once
-              completions pause past the window. Armed-barrier triage:
-              taskq.workflows.chain_barriers_armed and
-              taskq.workflows.oldest_armed_barrier_age_seconds. Operators
-              should override the threshold in their own rule
-              configuration. Runbook:
+              makes the row unclaimable. The gauge aggregates by DECLARED
+              WORKFLOW, so no expression can tell a sibling run's completion
+              from the stuck run's progress: this rule carries no progress
+              gate, and a deliberately long run pages at the 30m mark. Raise
+              `for:` in your rule copy for those. The fleet-level backstop is
+              TaskQWorkflowChainBarrierStalled. Runbook:
               docs/guides/runbooks.md#taskqworkflowblockedstuck.
+
+        - alert: TaskQWorkflowChainBarrierStalled
+          expr: >-
+            taskq_workflows_oldest_armed_barrier_age_seconds > 3600
+            and taskq_workflows_chain_barriers_armed > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "The oldest armed chain barrier has stayed armed for over an hour"
+            description: >-
+              A chain barrier has stayed ARMED past an hour: its chain source
+              has not finished emitting, or an emitted record's branch has not
+              reached a terminal state. The armed count and the OLDEST armed
+              barrier's age are sampled on every worker (O(1) series), so a busy
+              workflow's completions cannot mask one stalled
+              barrier. Age alone cannot separate a stall from a healthy long
+              chain: read the barrier row's wf_barrier_source / wf_barrier_steps
+              to see whether records are still landing. Raise the threshold in
+              your rule copy for deliberately long chains. Runbook:
+              docs/guides/runbooks.md#taskqworkflowchainbarrierstalled.
 
         - alert: TaskQRunningLeaseExpired
           expr: taskq_jobs_running_lease_expired > 0

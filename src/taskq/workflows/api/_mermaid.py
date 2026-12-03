@@ -109,14 +109,15 @@ def render_mermaid(compiled: CompiledWorkflow) -> str:
     edges: list[str] = []
     for key in sorted(compiled.nodes):
         node = compiled.nodes[key]
-        if node.barrier_source is not None and node.barrier_source in compiled.nodes:
-            # The barrier's wait is NOT a wf_edge (the source to barrier
-            # relation is the barrier's own reserved dependency), so the
-            # emission spells it as the dashed wait it is.
-            edges.append(f"    {node.barrier_source} -.->|all emitted| {key}")
-        for parent in node.parents:
+        for parent in node.waits_on:
             if parent not in compiled.nodes:
                 continue  # the E3 refusal's subject, not the render's lie
+            if parent == node.barrier_source:
+                # The barrier's wait is NOT a wf_edge (the source to barrier
+                # relation is the barrier's own reserved dependency), so the
+                # emission spells it as the dashed wait it is.
+                edges.append(f"    {parent} -.->|all emitted| {key}")
+                continue
             parent_node = compiled.nodes[parent]
             if parent_node.kind == "chain_barrier":
                 label = _label_of(ChainBarrierSummary)

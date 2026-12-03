@@ -783,9 +783,8 @@ class NodeDecl:
     #: (``None`` for every other kind). The barrier is NOT wired as a child
     #: edge of the source: its reservation is the barrier's own metadata, so
     #: the source promise is consumed here in the dataflow's sense only. The
-    #: field is the graph's one record of which chain the barrier drains
-    #: (the emit-capacity exemption's descendant walk and the Mermaid wait
-    #: edge read it).
+    #: field is the graph's one record of which chain the barrier drains;
+    #: validation, exit descent and the Mermaid wait edge read it.
     barrier_source: str | None = None
     #: The fully resolved source policy. Chain steps use Chain.resolved_policy.
     execution_policy: ResolvedExecutionPolicy | None = None
@@ -796,6 +795,17 @@ class NodeDecl:
     # wiring face refuses a TTL without the opt-in and a non-positive TTL.
     cache: bool = False
     cache_ttl: float | None = None
+
+    @property
+    def waits_on(self) -> tuple[str, ...]:
+        """Every declaration-level node this node waits on: its parents plus,
+        for a ``chain_barrier``, the ``chain_source`` its reservation drains
+        (which deliberately has no ``wf_edge``). Row-derived readers keep
+        ``CompiledWorkflow.parents_of``, which is edge-only by contract.
+        """
+        if self.barrier_source is None:
+            return self.parents
+        return (*self.parents, self.barrier_source)
 
     @property
     def is_fork_spawned_join(self) -> bool:

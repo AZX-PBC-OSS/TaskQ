@@ -6,6 +6,7 @@ job_attempts, job_events,
 WorkerOwnershipMismatch, and PayloadValidationError write surface.
 """
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -24,7 +25,7 @@ from taskq.testing.assertions import (
 from taskq.testing.fixtures import JobsApp
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import enqueue_and_dispatch_memory, enqueue_and_dispatch_pg
-from taskq.testing.pg import create_worker, setup_running_job
+from taskq.testing.pg import create_running_job, create_worker, setup_running_job
 
 if TYPE_CHECKING:
     from asyncpg.pool import PoolConnectionProxy
@@ -1665,3 +1666,117 @@ class TestMarkSucceededResultExpiryFallback:
             # but the deadline check used clock_timestamp() + delay.
             # The scheduled_at must be after txn_start + sleep + delay - 1s tolerance.
             assert scheduled_at > txn_start + timedelta(seconds=10)
+
+
+# ── the caller-held-page mark's episode exits ──────────────────────────
+
+_WORKFLOW_FLOW_ID = "01900000-0000-7000-8000-00000000cafe"
+
+
+async def _seed_running_pair(conn: "_Conn", schema: str) -> tuple[object, object, object]:
+    """A workflow-node row and a vanilla row, both claimed by one worker."""
+    worker_id = new_uuid()
+    await create_worker(conn, schema, worker_id)
+    node_id = await create_running_job(conn, schema, worker_id, with_events=False)
+    vanilla_id = await create_running_job(conn, schema, worker_id, with_events=False)
+    return worker_id, node_id, vanilla_id
+
+
+async def _seed_mark(
+    conn: "_Conn",
+    schema: str,
+    job_id: object,
+    *,
+    workflow_node: bool,
+) -> None:
+    """Stamp ``wf_caller_emit_hold`` on *job_id*, as the canonical workflow
+    node shape when *workflow_node* (the gate every spender reads)."""
+    if workflow_node:
+        await conn.execute(
+            f'UPDATE "{schema}".jobs SET step_key = $2, fairness_key = $3, '
+            "metadata = metadata || $4::jsonb WHERE id = $1",
+            job_id,
+            "source",
+            _WORKFLOW_FLOW_ID,
+            f'{{"flow_id": "{_WORKFLOW_FLOW_ID}", "step_key": "source", '
+            '"wf_caller_emit_hold": true}',
+        )
+    else:
+        await conn.execute(
+            f'UPDATE "{schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = $1',
+            job_id,
+            '{"app_key": "kept", "wf_caller_emit_hold": true}',
+        )
+
+
+async def _metadata_of(conn: "_Conn", schema: str, job_id: object) -> dict[str, object]:
+    raw = await conn.fetchval(f'SELECT metadata FROM "{schema}".jobs WHERE id = $1', job_id)
+    return json.loads(raw) if isinstance(raw, str) else dict(raw)
+
+
+class TestCallerPageMarkEpisodeExits:
+    """The caller-held-page mark is spent by each transition that ends the
+    claim's episode it belonged to — and never on a vanilla job row, whose
+    metadata belongs to the application."""
+
+    async def test_mark_interrupted_spends_the_mark_on_a_workflow_node_only(
+        self, clean_jobs_app: JobsApp
+    ) -> None:
+        deps = clean_jobs_app.deps
+        backend = clean_jobs_app.backend
+        schema = deps.settings.schema_name
+
+        async with deps.worker_pool.acquire() as conn:
+            worker_id, node_id, vanilla_id = await _seed_running_pair(conn, schema)
+            await _seed_mark(conn, schema, node_id, workflow_node=True)
+            await _seed_mark(conn, schema, vanilla_id, workflow_node=False)
+
+            assert (
+                await backend.mark_interrupted(
+                    node_id, worker_id, attempt=1, hold=timedelta(0), claim_epoch=1
+                )
+                == "pending"
+            )
+            assert (
+                await backend.mark_interrupted(
+                    vanilla_id, worker_id, attempt=1, hold=timedelta(0), claim_epoch=1
+                )
+                == "pending"
+            )
+
+            node_meta = await _metadata_of(conn, schema, node_id)
+            vanilla_meta = await _metadata_of(conn, schema, vanilla_id)
+
+        assert "wf_caller_emit_hold" not in node_meta, node_meta
+        assert node_meta["step_key"] == "source", node_meta
+        assert vanilla_meta == {"app_key": "kept", "wf_caller_emit_hold": True}, vanilla_meta
+
+    async def test_retry_job_spends_the_mark_on_a_workflow_node_only(
+        self, clean_jobs_app: JobsApp
+    ) -> None:
+        deps = clean_jobs_app.deps
+        backend = clean_jobs_app.backend
+        schema = deps.settings.schema_name
+
+        async with deps.worker_pool.acquire() as conn:
+            _, node_id, vanilla_id = await _seed_running_pair(conn, schema)
+            await _seed_mark(conn, schema, node_id, workflow_node=True)
+            await _seed_mark(conn, schema, vanilla_id, workflow_node=False)
+            # An operator re-runs a row that came to rest in a terminal state;
+            # the mark's strip rides that re-pend.
+            await conn.execute(
+                f'UPDATE "{schema}".jobs SET status = $2 WHERE id = ANY($1::uuid[])',
+                [node_id, vanilla_id],
+                "failed",
+            )
+
+        assert await backend.retry_job(node_id) is True
+        assert await backend.retry_job(vanilla_id) is True
+
+        async with deps.worker_pool.acquire() as conn:
+            node_meta = await _metadata_of(conn, schema, node_id)
+            vanilla_meta = await _metadata_of(conn, schema, vanilla_id)
+
+        assert "wf_caller_emit_hold" not in node_meta, node_meta
+        assert node_meta["step_key"] == "source", node_meta
+        assert vanilla_meta == {"app_key": "kept", "wf_caller_emit_hold": True}, vanilla_meta

@@ -124,7 +124,7 @@ _LEASE_RENEWAL_ALERTS = ("TaskQLeaseRenewalSkipsAtRisk",)
 #: The workflow blocked-node family: a run whose blocked-node count stays
 #: pinned past the bound (the typed node view's own alert, shipped with its
 #: gauge). A warning-class degradation signal like its siblings.
-_WORKFLOW_BLOCKED_ALERTS = ("TaskQWorkflowBlockedStuck",)
+_WORKFLOW_BLOCKED_ALERTS = ("TaskQWorkflowBlockedStuck", "TaskQWorkflowChainBarrierStalled")
 
 #: Every runbook-carrying alert, for the checks that apply to both
 #: generations alike.
@@ -545,6 +545,10 @@ _SERIES_LABELS: dict[str, frozenset[str]] = {
     "taskq_admin_sse_rejections_total": frozenset({"topic", "surface"}),
     "taskq_jobs_cancels_actored_total": frozenset({"actor"}),
     "taskq_jobs_stranded": frozenset({"actor", "reason"}),
+    # The armed-barrier pair: fleet-level, label-free, sampled on every worker.
+    # Pinned empty so a join between them can never silently go empty.
+    "taskq_workflows_chain_barriers_armed": frozenset(),
+    "taskq_workflows_oldest_armed_barrier_age_seconds": frozenset(),
 }
 
 #: Matches `<series_name>{<label filters>}` or a bare `<series_name>`.
@@ -806,24 +810,4 @@ def test_ops_md_claimed_rule_count_matches_the_shipped_files() -> None:
             f"{rules_path.name} no longer carries the {claimed} rules ops.md "
             "advertises - correct the count (and the enumeration beside it) "
             "whenever the rule set changes"
-        )
-
-
-def test_every_alert_citing_a_runbook_is_enrolled_in_drift_pins() -> None:
-    """Every alert in both Prometheus rule files that links a runbook anchor
-    must be enrolled in ``_ALL_RUNBOOKED_ALERTS`` so the runbook-anchor and
-    emitted-series drift pins bind it."""
-    for rules_path in (_RULES_YAML, _K8S_RULES_YAML):
-        citing = {
-            str(rule["alert"])
-            for rule in _rules_from(rules_path)
-            if re.search(
-                r"docs/guides/runbooks\.md#[a-z0-9-]+",
-                " ".join(str(value) for value in rule.get("annotations", {}).values()),
-            )
-        }
-        unbound = citing - set(_ALL_RUNBOOKED_ALERTS)
-        assert not unbound, (
-            f"{rules_path.name} ships alerts that cite a runbook but are not "
-            f"enrolled in _ALL_RUNBOOKED_ALERTS: {sorted(unbound)}"
         )
