@@ -479,7 +479,9 @@ groups:
             signal. Runbook: docs/guides/runbooks.md#taskqstrandedjobs.
 
       - alert: TaskQWorkflowBlockedStuck
-        expr: taskq_wf_progress_nodes_total{state="blocked"} > 0
+        expr: >-
+          taskq_wf_progress_nodes_total{state="blocked"} > 0
+          unless on(workflow) (changes(taskq_wf_progress_nodes_total{state="complete"}[5m]) > 0)
         for: 30m
         labels:
           severity: warning
@@ -517,8 +519,16 @@ groups:
             makes it 'failed'. A fired 'join' or 'body_unavailable' row
             derives state="pending" unless the same row is also held
             (metadata ? 'hold'), which is a block in its own right and
-            makes the row unclaimable. Operators should override the
-            threshold in their own rule configuration. Runbook:
+            makes the row unclaimable. A completion anywhere in the same
+            workflow inside 5m holds this rule silent
+            (`unless on(workflow) changes(...{state="complete"}[5m]) > 0`),
+            so a healthy multi-hour barrier whose chain keeps completing
+            never pages; a genuinely stalled run still fires once
+            completions pause past the window. Armed-barrier triage:
+            taskq.workflows.chain_barriers_armed and
+            taskq.workflows.oldest_armed_barrier_age_seconds. Operators
+            should override the threshold in their own rule configuration.
+            Runbook:
             docs/guides/runbooks.md#taskqworkflowblockedstuck.
 
       - alert: TaskQRunningLeaseExpired

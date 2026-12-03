@@ -141,7 +141,21 @@ _UNQUALIFIED_OPERATOR_TOKENS = (
     " ~ ",
     " !~ ",
     " IN (",
+    # CASTS resolve through search_path exactly like operators: a schema's own
+    # ``text``/``jsonb``/``uuid``/``int4``/``int8`` type name shadows the
+    # catalog one for an unqualified ``::type``.
+    "::text",
+    "::jsonb",
+    "::uuid",
+    "::int4",
+    "::int8",
 )
+
+#: A SET clause's assignment targets, stripped before the token scan so the
+#: ``=`` that names a column is not mistaken for an unqualified comparison.
+#: The first column rides the ``SET`` keyword; every later one starts a line.
+_SET_FIRST_ASSIGNMENT_RE = re.compile(r"(SET [a-z_]+) = ")
+_SET_CONTINUATION_ASSIGNMENT_RE = re.compile(r"(?m)^(\s*)([a-z_][a-z0-9_]*) = (?!=)")
 
 
 def _undouble(text: str) -> str:
@@ -341,23 +355,41 @@ class TestCallerSafeRendering:
         assert _canon(unqualified) == _canon(emit_park_predicate("j")), unqualified
 
     def test_caller_path_statements_qualify_every_operator(self) -> None:
-        """Caller-run emit admission statements resolve no unqualified operators."""
+        """Caller-run emit statements resolve no unqualified operators or casts.
+
+        The three WRITE statements are included as well as the five admission
+        reads: a caller-owned page runs them all on the caller's own
+        connection, where a shadowing schema resolves an unqualified operator,
+        function or CAST type name before the catalog one. The admission reads
+        must keep the explicit ``OPERATOR(pg_catalog.…)`` form; ``emit_edges``
+        is pure casts (no operator expression at all), so for the write
+        statements the requirement is that qualification is present at all.
+        """
         from taskq.workflows._sql import WorkflowSql
 
         wsql = WorkflowSql.build("parity_schema_probe")
-        for name in (
+        admission_reads = (
             "emit_capacity_observation",
             "emit_park_exists",
             "emit_intent_bound",
             "emit_intent_lock",
             "emit_intent_generation",
+        )
+        for name in (
+            *admission_reads,
+            "emit_children",
+            "emit_edges",
+            "emit_cursor_caller_tx",
         ):
             rendered = getattr(wsql, name)
             outside = re.sub(r"'[^']*'", "''", rendered)
-            outside = re.sub(r"(SET [a-z_]+) = ", r"\1 __ASSIGN__ ", outside)
+            outside = _SET_FIRST_ASSIGNMENT_RE.sub(r"\1 __ASSIGN__ ", outside)
+            outside = _SET_CONTINUATION_ASSIGNMENT_RE.sub(r"\1\2 __ASSIGN__ ", outside)
             for token in _UNQUALIFIED_OPERATOR_TOKENS:
                 assert token not in outside, (name, token, rendered)
-            assert "OPERATOR(pg_catalog." in rendered, name
+            assert "pg_catalog." in rendered, name
+            if name in admission_reads:
+                assert "OPERATOR(pg_catalog." in rendered, name
 
 
 class TestMarkerCarryingPendingRowUnclaimable:

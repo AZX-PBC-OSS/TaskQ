@@ -922,9 +922,42 @@ WHERE id = $1
 #: key) matched and had its result deleted — the display's false-skip lie, and
 #: a foreign writer's data destroyed. Containment matches the true envelope
 #: only: a false/"no" envelope survives untouched.
-RETRY_SKIP_REARM_SQL_TEMPLATE = (
-    """
-UPDATE {schema}.jobs
+RETRY_SKIP_REARM_SQL_TEMPLATE = """
+-- THE OWED COUNTER IS RE-DERIVED, NOT INHERITED. A re-armed row's
+-- dependency debt is whatever it owes to parents that are live once this
+-- statement commits: an already-non-terminal parent, or one this same
+-- statement is re-arming out of its own exit skip. The pre-fix shape copied
+-- the stale pre-skip counter, restoring blocking_reason='join' on rows whose
+-- parents were all terminal and wedging the resumed branch until a
+-- join-rederive sweep. Computed once in the CTE (never twice, never from the
+-- pre-update column) because BOTH the counter and the blocking_reason label
+-- have to agree with it, and a chain barrier keeps its reserved wait.
+WITH live AS MATERIALIZED (
+    SELECT j.id,
+           CASE
+               WHEN j.metadata ? '__barrier_source_key__' THEN j.deps_pending
+               ELSE (
+                   SELECT count(*)::integer
+                   FROM {schema}.wf_edge e
+                   JOIN {schema}.jobs p ON p.id = e.parent_id
+                   WHERE e.child_id = j.id
+                     AND (
+                         p.status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
+                         OR (p.status = 'succeeded'
+                             AND p.result @> '{"skipped": true}'::jsonb
+                             AND p.step_key <> '__flow__')
+                     )
+               )
+           END AS owed
+    FROM {schema}.jobs j
+    WHERE (j.metadata->>'flow_id')::uuid = $1
+      -- Index provability, never a narrower write set (RETRY_DESCENDANTS_SQL's note).
+      AND j.metadata ? 'flow_id'
+      AND j.status = 'succeeded'
+      AND result @> '{"skipped": true}'::jsonb
+      AND j.step_key <> '__flow__'
+)
+UPDATE {schema}.jobs j
 SET status = 'pending',
     result = NULL,
     finished_at = NULL,
@@ -936,32 +969,33 @@ SET status = 'pending',
     -- into the re-armed attempt.
     cancel_phase = 0,
     cancel_requested_at = NULL,
-    -- Clear stale episode keys; re-derive blocking_reason below when
-    -- deps_pending > 0 so an exit-skipped barrier preserves its wait marker.
+    deps_pending = live.owed,
+    -- Clear stale episode keys; re-derive blocking_reason below from live.owed
+    -- (preserving chain_barrier on an exit-skipped barrier and join on owed parents).
     metadata = (
-        metadata - 'wf_emit_reservation'
+        j.metadata - 'wf_emit_reservation'
         - 'wf_caller_emit_hold'
         - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
         - 'wf_not_draining'
         - 'cancel_phase' - 'peer_cancel'
     ) || CASE
-            WHEN deps_pending > 0 THEN jsonb_build_object(
+            WHEN live.owed > 0 THEN jsonb_build_object(
                 'blocking_reason',
-                CASE WHEN metadata ? '"""
-    + WF_BARRIER_SOURCE_KEY
-    + """' THEN 'chain_barrier' ELSE 'join' END
+                CASE WHEN j.metadata ? '__barrier_source_key__'
+                     THEN 'chain_barrier' ELSE 'join' END
             )
             ELSE '{}'::jsonb
         END
-WHERE (metadata->>'flow_id')::uuid = $1
-  -- Index provability, never a narrower write set (RETRY_DESCENDANTS_SQL's note).
-  AND metadata ? 'flow_id'
-  AND status = 'succeeded'
+FROM live
+WHERE j.id = live.id
+  -- The re-check, not a restatement: READ COMMITTED re-evaluates the WHERE
+  -- against the row version the lock hands the UPDATE, so a row another
+  -- writer un-skipped between the CTE's snapshot and this write is left
+  -- alone (the CTE alone would re-arm it on stale evidence).
+  AND j.status = 'succeeded'
   AND result @> '{"skipped": true}'::jsonb
-  AND step_key <> '__flow__'
-RETURNING id
-"""
-)
+RETURNING j.id
+""".replace("__barrier_source_key__", WF_BARRIER_SOURCE_KEY)
 
 
 async def wf_conn_fetchval(pool: asyncpg.Pool, schema: str, query: str, *args: object) -> Any:

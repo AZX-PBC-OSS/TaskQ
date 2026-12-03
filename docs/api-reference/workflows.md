@@ -241,39 +241,46 @@ connection/pool.
 **One-round-trip preflight.** Before taking any lock or writing, `emit_batch`
 and `ctx.cursor(conn=...)` inspect `conn` using `pg_catalog`-qualified reads
 (immune to a caller-modified `search_path`): `transaction_isolation`,
-`transaction_read_only`, `current_database()`, `transaction_timestamp()`,
-`(pg_control_system()).system_identifier`, and `pg_postmaster_start_time()`,
-along with asyncpg's connection and outer transaction state. Anything other
-than an asyncpg-owned, open, `READ COMMITTED`, read-write transaction on the
-pool's own database and PostgreSQL cluster raises `EmitTransactionError` (a
-deterministic `WorkflowRunError` subclass — never retried, never parked).
+`transaction_read_only`, `current_database()`, and
+`(pg_control_system()).system_identifier`, together with asyncpg's
+`is_closed()` and `is_in_transaction()`. Anything other than an asyncpg-owned,
+open, `READ COMMITTED`, read-write transaction on the pool's own database and
+PostgreSQL cluster raises `EmitTransactionError` (a deterministic
+`WorkflowRunError` subclass — never retried, never parked). Raw-SQL `BEGIN` (a
+transaction asyncpg did not open) is refused by the managed savepoint just
+below, which converts asyncpg's `InterfaceError`; roles without
+`pg_control_system` access are refused fail-closed too. Transport or
+aborted-transaction errors propagate as-is.
 
-Cluster identity is proven by `(system_identifier, pg_postmaster_start_time())`
-against a fresh direct dial using the pool's connect arguments (never
-`pool.acquire()`), so neither a matching database name nor a writable
-`pg_basebackup` clone can masquerade as the pool's cluster. On a mismatch,
-TaskQ re-proves the pool once from a live dial so a legitimate primary restart
-refreshes the cached pair. Raw-SQL `BEGIN` (not opened by asyncpg), custom-connector
-pools, and roles without `pg_control_system` access are refused fail-closed.
-Transport or aborted-transaction errors propagate as-is.
+Cluster identity is `(current_database(), system_identifier)`, resolved once
+per pool and cached. It is primed ahead of a `chain_source` body, so the page's
+own `conn=` call resolves it from the cache and performs **no** pool acquire. If
+the pool cannot be read (a restricted `pg_control_system` role, or a saturated
+pool whose only connections the caller is holding), the prime is a logged
+best-effort miss and never fails the body; a page that then passes `conn=` is
+refused with `EmitTransactionError` rather than emitting against an
+unverifiable target, while a page that does not pass `conn=` is unaffected. A
+writable physical clone (`pg_basebackup` / PITR) preserves `system_identifier`,
+so this check cannot distinguish one from the primary cluster: point `conn` at
+the pool's own cluster yourself.
 
 **Guarantees and caller responsibilities:**
 
 - **Single-task connection ownership.** `asyncpg` maintains one top-level
   transaction per connection; a concurrent `async with conn.transaction()`
   silently becomes a nested savepoint whose commit only runs `RELEASE SAVEPOINT`.
-  TaskQ guards against overlapping in-flight `conn=` calls on the same
-  connection and binds each open caller transaction (keyed on asyncpg's outer
-  transaction object and `transaction_timestamp()`) to the first `asyncio.Task`
-  that uses it, refusing any second task with `EmitTransactionError`. Parallel
-  pages need one connection each.
+  TaskQ refuses an overlapping in-flight `conn=` call on the same connection
+  (keyed on the connection object), so one connection serves one unit of work
+  at a time. Parallel pages need one connection each.
 - **Savepoint isolation.** Each `conn=` page executes inside
   `async with conn.transaction()` (a `SAVEPOINT` within your open transaction).
   If `EmitFencedError`, `PageDivergedError`, or `MapIndexExhaustedError` is
   raised and caught, the savepoint rolls back and committing your outer
   transaction leaves no leaked children, edges, or cursor mutations.
-- **No TaskQ pool acquires.** Every emit and cursor statement runs on `conn`;
-  TaskQ reads only the pool's configured database name locally to seed preflight.
+- **No TaskQ pool acquires.** Every emit and cursor statement runs on `conn`.
+  The pool's own `(database, cluster)` identity is the one thing read from the
+  pool, and it is cached per pool and primed before a `chain_source` body runs;
+  a page never acquires a connection from the pool whose connection it holds.
 - **Whole-page poison refusal.** Under `conn=`, any `map_index` past the
   schema's ceiling raises `MapIndexExhaustedError` before any write, so a
   partial page is never committed.

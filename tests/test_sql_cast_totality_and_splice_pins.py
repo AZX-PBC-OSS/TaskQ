@@ -48,7 +48,7 @@ import pytest
 from taskq._ids import new_uuid
 from taskq.backend._sql import CANCEL_ESCALATION_SQL, POLL_CANCEL_FLAGS_SQL, READ_CANCEL_RECORD_SQL
 from taskq.backend._sql_templates import render as render_templates
-from taskq.backend._sweeps import _SWEEP_1_SQL
+from taskq.backend._sweeps import _SWEEP_1_DEFERRAL_SQL, _SWEEP_1_SQL
 from taskq.worker._leader_sweeps import _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE
 from taskq.worker.heartbeat import (
     _RECONCILE_LOST_CLAIMS_SQL_TEMPLATE,
@@ -227,6 +227,7 @@ async def test_every_spliced_maintenance_statement_prepares(
     templates = render_templates(wf_schema)
     statements: dict[str, str] = {
         "sweep_1": _SWEEP_1_SQL.format(schema=wf_schema),
+        "sweep_1_deferral": _SWEEP_1_DEFERRAL_SQL.format(schema=wf_schema),
         "reconcile_lost_claims": _RECONCILE_LOST_CLAIMS_SQL_TEMPLATE.format(schema=wf_schema),
         "select_running_jobs": _SELECT_RUNNING_JOBS_SQL_TEMPLATE.format(schema=wf_schema),
         "running_lease_expired": _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE.format(schema=wf_schema),

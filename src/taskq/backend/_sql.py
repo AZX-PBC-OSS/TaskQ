@@ -179,15 +179,28 @@ WHERE id = $1
 # context is the record the poll would have stamped.
 
 CANCEL_ESCALATION_SQL = """\
-UPDATE "{schema}".jobs
+WITH target AS MATERIALIZED (
+    SELECT id
+    FROM "{schema}".jobs
+    WHERE id = $1 AND status = 'running' AND locked_by_worker = $2
+      AND (cancel_phase = 1 OR __legacy_workflow_cancel__)
+    -- SKIP LOCKED, not a plain row lock: a caller-owned emit transaction
+    -- holds this row's write lock from inside its own page, and this
+    -- statement runs inside the HEARTBEAT transaction. Waiting would
+    -- block the whole beat past its command timeout, rolling back every
+    -- sibling lease renewal already written beside it. A skipped row is
+    -- simply not escalated this tick; both callers treat UPDATE 0 as
+    -- "retry on the next beat" (the cancel controller continues, the
+    -- shutdown's forcing write falls back to the cancel-flag poll).
+    FOR NO KEY UPDATE SKIP LOCKED
+)
+UPDATE "{schema}".jobs AS j
 SET cancel_phase = 2,
     -- Adopt the pre-column carrier into the current request shape when the
     -- forced write lands, so later polls and recovery reads see one record.
-    cancel_requested_at = COALESCE(cancel_requested_at, clock_timestamp())
-WHERE id = $1 AND status = 'running' AND locked_by_worker = $2
-  AND (cancel_phase = 1 OR __legacy_workflow_cancel__)""".replace(
-    "__legacy_workflow_cancel__", _LEGACY_WORKFLOW_CANCEL_SQL
-)
+    cancel_requested_at = COALESCE(j.cancel_requested_at, clock_timestamp())
+FROM target
+WHERE j.id = target.id""".replace("__legacy_workflow_cancel__", _LEGACY_WORKFLOW_CANCEL_SQL)
 # Shared between PostgresBackend and the cancel-poll hook factory
 # (taskq.worker.cancel), the hook uses a bare conn.execute on the heartbeat
 # connection that already holds an open transaction.  Keeping the SQL in a

@@ -22,23 +22,31 @@ Each pin states the fix's law; the red evidence is the pin's own failure on the 
 
 from __future__ import annotations
 
+import enum
 import json
 from typing import Any
 
 import asyncpg
+import pytest
 from pydantic import BaseModel
 
 from taskq.backend._protocol import JobId
 from taskq.workflows import (
+    Chain,
+    ChainBarrierSummary,
     Done,
     Exit,
     FlowRunner,
     GateDecl,
     Promise,
     Refine,
+    Route,
+    Step,
     StepContext,
     WorkflowApp,
     build,
+    chain_barrier,
+    chain_source,
     loop,
     map_source,
     step,
@@ -46,6 +54,7 @@ from taskq.workflows import (
 from taskq.workflows.api._hitl import HitlClient
 from taskq.workflows.api._loop import default_escalation_body
 from taskq.workflows.api._validate import _run_rules
+from taskq.workflows.chain import DONE
 
 
 class Ingest(BaseModel):
@@ -969,4 +978,439 @@ def test_default_escalation_body_is_registered_once_per_workflow() -> None:
     assert definition3.bodies[ESCALATION_STEP_KEY] is default_escalation_body
 
 
+async def test_exit_skipped_descendant_clears_owed_dependency_counter(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """An ordinary descendant skipped by an early Exit must owe zero dependencies."""
+
+    async def head(ctx: StepContext, params: Ingest) -> Report:
+        return Report(n=1)
+
+    async def early_exit(ctx: StepContext, report: Report) -> Exit[Report]:
+        return Exit(Report(n=42))
+
+    async def tail(ctx: StepContext, carried: object) -> Report:
+        return Report(n=7)
+
+    app = WorkflowApp()
+
+    @app.workflow("exit_skipped_deps_zero")
+    def _flow() -> Promise[object]:
+        a = step(head, Ingest(doc_id="d1"), key="a")
+        b = step(early_exit, a, key="b")
+        return build(step(tail, b, key="tail"))
+
+    runner = FlowRunner(app.get("exit_skipped_deps_zero"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    skipped = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, deps_pending, metadata FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'tail' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert skipped is not None and skipped["status"] == "succeeded"
+    assert skipped["deps_pending"] == 0, (
+        f"exit-skipped descendant retained deps_pending={skipped['deps_pending']} "
+        f"(metadata={skipped['metadata']!r})"
+    )
+
+
+async def test_resumed_exit_skipped_branch_runs_without_join_rederive_sweep(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retrying a sibling branch must re-arm an exit-skipped branch into a claimable row
+    even when `sweep_join_rederive` does not run."""
+    import taskq.workflows._sweep as sweep_mod
+    from taskq.workflows import sink
+
+    ran: list[str] = []
+    attempts: list[int] = []
+
+    async def head(ctx: StepContext, params: Ingest) -> Report:
+        return Report(n=1)
+
+    async def early_exit(ctx: StepContext, report: Report) -> Exit[Report]:
+        return Exit(Report(n=42))
+
+    async def tail(ctx: StepContext, carried: object) -> Report:
+        ran.append("tail")
+        return Report(n=7)
+
+    async def fails_once(ctx: StepContext, report: Report) -> Report:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("transient branch failure")
+        return Report(n=2)
+
+    app = WorkflowApp()
+
+    @app.workflow("exit_skipped_resume_no_sweep")
+    def _flow() -> Promise[object]:
+        a = step(head, Ingest(doc_id="d1"), key="a")
+        b = step(early_exit, a, key="b")
+        t = step(tail, b, key="tail")
+        sink(step(fails_once, a, key="doomed", max_attempts=1))
+        return build(t)
+
+    runner = FlowRunner(app.get("exit_skipped_resume_no_sweep"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+    assert ran == []
+
+    assert await runner.retry_node(flow_id, "doomed", principal="op-1", reason="resume") is True
+
+    async def _no_sweep(*args: Any, **kwargs: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(sweep_mod, "sweep_join_rederive", _no_sweep)
+    await runner.drive(flow_id, max_ticks=40)
+
+    after = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, deps_pending, metadata FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'tail' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert ran == ["tail"], (
+        f"re-armed exit-skipped branch wedged without join-rederive sweep: {dict(after) if after else None}"
+    )
+
+
+async def test_multi_parent_join_still_owes_the_retried_sibling_after_exit_skip(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A skipped join over two parents must keep owing the sibling that is retried.
+
+    ``b(Exit) + doomed(failed) -> tail``: the exit skip resolves ``tail`` to a
+    terminal state, but retrying ``doomed`` must re-arm it owing exactly one
+    dependency - zeroing the counter at skip time would let it fire before
+    ``doomed`` completes, which is the premature-fire defect the recompute
+    exists to avoid.
+    """
+    import taskq.workflows._sweep as sweep_mod
+    from taskq.workflows import sink
+
+    ran: list[str] = []
+    doomed_attempts: list[int] = []
+
+    async def head(ctx: StepContext, params: Ingest) -> Report:
+        return Report(n=1)
+
+    async def early_exit(ctx: StepContext, report: Report) -> Exit[Report]:
+        return Exit(Report(n=42))
+
+    async def doomed(ctx: StepContext, report: Report) -> Report:
+        doomed_attempts.append(1)
+        if len(doomed_attempts) == 1:
+            raise RuntimeError("sibling branch failure")
+        return Report(n=2)
+
+    async def tail(ctx: StepContext, from_b: object, from_doomed: Report) -> Report:
+        ran.append("tail")
+        return Report(n=7)
+
+    app = WorkflowApp()
+
+    @app.workflow("exit_skip_multi_parent_join")
+    def _flow() -> Promise[object]:
+        a = step(head, Ingest(doc_id="d1"), key="a")
+        b = step(early_exit, a, key="b")
+        d = step(doomed, a, key="doomed", max_attempts=1)
+        sink(d)
+        return build(step(tail, b, d, key="tail"))
+
+    runner = FlowRunner(app.get("exit_skip_multi_parent_join"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+    assert ran == []
+
+    async def _row() -> dict[str, Any]:
+        row = await wf_conn.fetchrow(
+            f'SELECT status::text AS status, deps_pending, metadata FROM "{wf_schema}".jobs '
+            "WHERE step_key = 'tail' AND (metadata->>'flow_id')::uuid = $1",
+            flow_id,
+        )
+        assert row is not None
+        metadata = row["metadata"]
+        return {
+            "status": row["status"],
+            "deps_pending": row["deps_pending"],
+            "metadata": json.loads(metadata) if isinstance(metadata, str) else metadata,
+        }
+
+    at_rest = await _row()
+    assert at_rest["status"] == "succeeded", at_rest
+
+    assert await runner.retry_node(flow_id, "doomed", principal="op-1", reason="resume") is True
+    rearmed = await _row()
+    assert rearmed["status"] == "pending", rearmed
+    assert rearmed["deps_pending"] == 1, rearmed
+    assert rearmed["metadata"].get("blocking_reason") == "join", rearmed
+
+    async def _no_sweep(*args: Any, **kwargs: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(sweep_mod, "sweep_join_rederive", _no_sweep)
+    await runner.drive(flow_id, max_ticks=40)
+    assert ran == ["tail"], ran
+
+
+async def test_transitive_skipped_chain_rearms_in_dependency_order(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``b(Exit) -> c -> d``: the skip owes nothing, and the re-arm owes only ``c``.
+
+    Both descendants rest at zero after the exit skip. Retrying a sibling then
+    re-arms both in the one statement: ``c`` (its only parent ``b`` is
+    terminal) owes nothing and runs, ``d`` owes ``c`` and must wait for it.
+    """
+    import taskq.workflows._sweep as sweep_mod
+    from taskq.workflows import sink
+
+    ran: list[str] = []
+    doomed_attempts: list[int] = []
+
+    async def head(ctx: StepContext, params: Ingest) -> Report:
+        return Report(n=1)
+
+    async def early_exit(ctx: StepContext, report: Report) -> Exit[Report]:
+        return Exit(Report(n=42))
+
+    async def middle(ctx: StepContext, carried: object) -> Report:
+        ran.append("c")
+        return Report(n=3)
+
+    async def last(ctx: StepContext, carried: Report) -> Report:
+        ran.append("d")
+        return Report(n=4)
+
+    async def doomed(ctx: StepContext, report: Report) -> Report:
+        doomed_attempts.append(1)
+        if len(doomed_attempts) == 1:
+            raise RuntimeError("sibling branch failure")
+        return Report(n=2)
+
+    app = WorkflowApp()
+
+    @app.workflow("exit_skip_transitive_chain")
+    def _flow() -> Promise[object]:
+        a = step(head, Ingest(doc_id="d1"), key="a")
+        b = step(early_exit, a, key="b")
+        c = step(middle, b, key="c")
+        d = step(last, c, key="d")
+        sink(step(doomed, a, key="doomed", max_attempts=1))
+        return build(d)
+
+    runner = FlowRunner(app.get("exit_skip_transitive_chain"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+    assert ran == []
+
+    async def _rows() -> dict[str, dict[str, Any]]:
+        rows = await wf_conn.fetch(
+            f"SELECT step_key, status::text AS status, deps_pending, metadata "
+            f"FROM \"{wf_schema}\".jobs WHERE (metadata->>'flow_id')::uuid = $1",
+            flow_id,
+        )
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            metadata = row["metadata"]
+            out[str(row["step_key"])] = {
+                "status": row["status"],
+                "deps_pending": row["deps_pending"],
+                "metadata": json.loads(metadata) if isinstance(metadata, str) else metadata,
+            }
+        return out
+
+    at_rest = await _rows()
+    for key in ("c", "d"):
+        assert at_rest[key]["status"] == "succeeded", at_rest
+        assert at_rest[key]["deps_pending"] == 0, at_rest
+
+    assert await runner.retry_node(flow_id, "doomed", principal="op-1", reason="resume") is True
+    rearmed = await _rows()
+    assert rearmed["c"]["status"] == "pending", rearmed
+    assert rearmed["c"]["deps_pending"] == 0, rearmed
+    assert "blocking_reason" not in rearmed["c"]["metadata"], rearmed
+    assert rearmed["d"]["status"] == "pending", rearmed
+    assert rearmed["d"]["deps_pending"] == 1, rearmed
+    assert rearmed["d"]["metadata"].get("blocking_reason") == "join", rearmed
+
+    async def _no_sweep(*args: Any, **kwargs: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(sweep_mod, "sweep_join_rederive", _no_sweep)
+    await runner.drive(flow_id, max_ticks=40)
+    assert ran == ["c", "d"], ran
+
+
 _ = asyncpg  # the pins drive through the runner (the pool fixtures carry the import's shape)
+
+
+# ── the exit's skip closure: the barrier link, and one-transaction atomicity ──
+
+
+async def _exit_seed(ctx: StepContext) -> None:
+    return None
+
+
+async def _exit_stop(ctx: StepContext, _seed_result: object) -> Exit[None]:
+    return Exit(None)
+
+
+async def _exit_source(ctx: StepContext, _stop_result: object) -> None:
+    raise AssertionError("the chain source runs under an exit upstream of it")
+
+
+async def _exit_commit(ctx: StepContext, summary: ChainBarrierSummary) -> dict[str, object]:
+    return summary.model_dump()
+
+
+async def _exit_leaf(ctx: StepContext, item: object) -> _ExitOutcome:
+    return _ExitOutcome.OK
+
+
+class _ExitOutcome(enum.Enum):
+    OK = "ok"
+
+
+def _exit_chain() -> Chain:
+    return Chain(
+        name="exit-barrier-chain",
+        start="leaf",
+        steps={
+            "leaf": Step(
+                body=_exit_leaf, outcomes=_ExitOutcome, route=Route({_ExitOutcome.OK: DONE})
+            )
+        },
+    )
+
+
+def _exit_above_barrier_compiled() -> Any:
+    app = WorkflowApp()
+
+    @app.workflow("exit_above_chain_barrier")
+    def flow() -> Promise[dict[str, object]]:
+        seed = step(_exit_seed, key="seed")
+        stop_here = step(_exit_stop, seed, key="stop")
+        barrier = chain_barrier(chain_source(_exit_chain(), _exit_source, stop_here, key="src"))
+        return build(step(_exit_commit, barrier, key="commit"))
+
+    return app.get("exit_above_chain_barrier")
+
+
+async def test_an_early_exit_skips_the_barrier_it_armed(
+    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+) -> None:
+    """A barrier's reserved dependency is NOT a ``wf_edge`` row, so the exit's
+    closure has to walk ``NodeDecl.barrier_source`` explicitly: a settle seat that
+    released an armed barrier whose source was skipped would hand downstream a
+    zero-record statement over a chain that never ran."""
+    runner = FlowRunner(_exit_above_barrier_compiled(), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+
+    armed = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, deps_pending FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src.barrier'",
+        flow_id,
+    )
+    assert armed is not None and (armed["status"], armed["deps_pending"]) == ("pending", 1)
+
+    verdict = await runner.drive(flow_id, tick=0.0, max_ticks=200)
+    rows = await wf_conn.fetch(
+        f'SELECT id, step_key, status::text AS status, result FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 ORDER BY step_key",
+        flow_id,
+    )
+    detail = {str(row["step_key"]): dict(row) for row in rows}
+    assert verdict == "terminal", f"verdict={verdict!r} rows={detail}"
+    assert detail["stop"]["status"] == "succeeded", detail["stop"]
+    for skipped in ("src.barrier", "src", "commit"):
+        assert detail[skipped]["status"] == "succeeded", detail[skipped]
+        result = detail[skipped]["result"]
+        record = json.loads(result) if isinstance(result, str) else result
+        assert record == {"skipped": True, "exit_from": "stop"}, (skipped, record)
+    assert detail["__flow__"]["status"] == "succeeded", detail["__flow__"]
+    # The barrier never ran: no settlement ledger row, no join fire.
+    assert (
+        await wf_conn.fetchval(
+            f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger '
+            "WHERE flow_id = $1 AND step_key = 'src.barrier'",
+            flow_id,
+        )
+        == 0
+    )
+    assert (
+        await wf_conn.fetchval(
+            f'SELECT count(*) FROM "{wf_schema}".wf_join_fire WHERE join_job_id = $1',
+            detail["src.barrier"]["id"],
+        )
+        == 0
+    )
+
+
+async def _exit_tail(ctx: StepContext, _stopped: object) -> None:
+    raise AssertionError("the tail runs under an exit upstream of it")
+
+
+def _plain_exit_compiled() -> Any:
+    app = WorkflowApp()
+
+    @app.workflow("exit_skip_atomicity")
+    def flow() -> Promise[None]:
+        seed = step(_exit_seed, key="seed")
+        stop_here = step(_exit_stop, seed, key="stop")
+        return build(step(_exit_tail, stop_here, key="tail"))
+
+    return app.get("exit_skip_atomicity")
+
+
+async def test_a_skip_that_cannot_be_written_rolls_the_exit_terminal_back(
+    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+) -> None:
+    """The exit's terminal and its descendants' skips are ONE tx1: a skip that
+    cannot be written must take the terminal down with it, never leave the
+    descendants claimable beside a committed exit."""
+    import dataclasses
+
+    runner = FlowRunner(_plain_exit_compiled(), wf_pool, wf_schema)
+    runner.wsql = dataclasses.replace(
+        runner.wsql,
+        exit_skip=(
+            "SELECT 1 / (pg_catalog.array_length($3::pg_catalog.text[], 1)"
+            " - pg_catalog.array_length($3::pg_catalog.text[], 1)),"
+            " $1::pg_catalog.uuid, $2::pg_catalog.jsonb"
+        ),
+    )
+    flow_id = (await runner.create_flow()).flow_id
+
+    with pytest.raises(asyncpg.DivisionByZeroError):
+        await runner.drive(flow_id, max_ticks=10)
+
+    exited_status = await wf_conn.fetchval(
+        f'SELECT status::text FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'stop'",
+        flow_id,
+    )
+    tail_status = await wf_conn.fetchval(
+        f'SELECT status::text FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'tail'",
+        flow_id,
+    )
+    assert exited_status is not None and exited_status != "succeeded", (
+        "the exit's terminal committed although its descendant skip failed — "
+        f"the skip is not in the terminal's transaction: exited={exited_status}, "
+        f"tail={tail_status}"
+    )
+    assert tail_status == "pending", (
+        f"the descendant left its pre-exit state although the skip failed: {tail_status}"
+    )

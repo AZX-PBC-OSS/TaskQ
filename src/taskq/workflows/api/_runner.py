@@ -71,7 +71,7 @@ from taskq.workflows._capability import (
     postgres_capability_error,
     validate_required_worker_schema,
 )
-from taskq.workflows._emit import EmitBackpressure, run_pays_emit_capacity
+from taskq.workflows._emit import EmitBackpressure, prime_pool_target, run_pays_emit_capacity
 from taskq.workflows._obs import (
     finish_step_span,
     record_step_deferred,
@@ -2179,6 +2179,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # The durable carrier is the only public source attempt authority;
             # the actual claim's physical attempt stays private to fencing.
             logical_attempt = resolve_source_logical_attempt(row["metadata"], attempt)
+            # Warm the pool's identity BEFORE the body can open its caller-owned
+            # transaction: a caller-owned page performs zero pool acquires, and
+            # a cold cache would otherwise have to acquire a connection from the
+            # very pool the body is holding.
+            await prime_pool_target(self.pool)
         try:
             step_input = (
                 await self._flow_input(flow_id) if flow_input is FLOW_INPUT_UNREAD else flow_input

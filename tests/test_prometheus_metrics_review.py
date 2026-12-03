@@ -1229,6 +1229,48 @@ def _build_promtool_cases(live: Exposition) -> list[dict[str, Any]]:
             "32m",
         )
     )
+    # The progress gate: blocked nodes pinned, but the same workflow keeps
+    # COMPLETING nodes - a healthy multi-hour streaming import whose chain
+    # branches land inside the window must not page.
+    cases.append(
+        _silent_case(
+            "TaskQWorkflowBlockedStuck",
+            [
+                (
+                    "taskq_wf_progress_nodes_total",
+                    {"workflow": "probe_wf", "state": "blocked"},
+                    "3+0x35",
+                ),
+                (
+                    "taskq_wf_progress_nodes_total",
+                    {"workflow": "probe_wf", "state": "complete"},
+                    "0+1x35",
+                ),
+            ],
+            "32m",
+        )
+    )
+
+    # Progress is only a stay of execution, never permanent immunity: once the
+    # last completion falls outside the lookback, a still-blocked run must fire.
+    cases.append(
+        _firing_case(
+            "TaskQWorkflowBlockedStuck",
+            [
+                (
+                    "taskq_wf_progress_nodes_total",
+                    {"workflow": "probe_wf", "state": "blocked"},
+                    "3+0x36",
+                ),
+                (
+                    "taskq_wf_progress_nodes_total",
+                    {"workflow": "probe_wf", "state": "complete"},
+                    "0" + " 1" * 36,
+                ),
+            ],
+            "36m",
+        )
+    )
 
     return cases
 
@@ -1473,7 +1515,7 @@ def test_harness_series_are_bound_to_the_served_exposition(
     """A rule-test harness that hand-types series can drift from the
     emitted truth while every case still passes (a wrong-but-consistent
     name evaluates an empty vector and the SILENT guards still pass). The
-    binding pin: every input series name the 37 cases feed must be a name
+    binding pin: every input series name the 40 cases feed must be a name
     a real scrape actually served - the worker probes for everything a
     live worker carries, the emitter probe for the four families whose
     pathology cannot be staged live (the sweep-abort pair, the
@@ -1481,16 +1523,16 @@ def test_harness_series_are_bound_to_the_served_exposition(
     catch-up window swallows the probes' staged backlog, and the
     wf-progress gauge whose observable emission is the maintenance
     leader's admin-surface sample, never a worker scrape) - and the case
-    counts must be the honest 26 firing + 12 healthy guards covering
-    every shipped rule (the consolidation's 25-rule estate: the
+    counts must be the honest 27 firing + 13 healthy guards covering
+    every shipped rule (the consolidation's 26-rule estate: the
     claim-latency degradation and the workflow blocked-stuck both
     landed)."""
     emitted = live.names() | follower.names() | hostile_mid.names() | emitter.names()
     cases = _build_promtool_cases(live)
     firing = [c for c in cases if c["alert_rule_test"][0]["exp_alerts"]]
     guards = [c for c in cases if not c["alert_rule_test"][0]["exp_alerts"]]
-    assert (len(firing), len(guards)) == (26, 12), (
-        f"the harness must stay 26 firing + 12 guards, got {len(firing)} + {len(guards)}"
+    assert (len(firing), len(guards)) == (27, 13), (
+        f"the harness must stay 27 firing + 13 guards, got {len(firing)} + {len(guards)}"
     )
     for case in cases:
         for input_entry in case["input_series"]:

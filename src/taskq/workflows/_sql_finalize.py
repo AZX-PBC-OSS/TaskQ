@@ -458,7 +458,31 @@ SET status = 'succeeded',
     result = $2::jsonb,
     finished_at = clock_timestamp(),
     -- No held page-width reservation survives a terminal row for re-arm.
-    metadata = metadata - 'wf_emit_reservation'
+    metadata = metadata - 'wf_emit_reservation',
+    -- THE OWED COUNTER IS CLEARED WITH THE SKIP. A skipped row is terminal, so
+    -- tx2's DECREMENT_SQL (which requires status = 'pending') can never reach
+    -- it: leaving the counter alone leaves every exit-skipped row owing a
+    -- dependency that will never report again, and the retry re-arm then
+    -- restores that stale debt as blocking_reason='join' on a row whose
+    -- parents are all terminal, permanently unclaimable without a
+    -- join-rederive sweep. Recompute from the live edge ledger rather than
+    -- zeroing blindly: a multi-parent join must keep owing the sibling that is
+    -- NOT being skipped, and a chain barrier keeps its reserved wait (it has
+    -- no wf_edge from its source, so the count would wrongly read 0).
+    deps_pending = CASE
+        WHEN {schema}.jobs.metadata ? 'wf_barrier_source'
+            THEN {schema}.jobs.deps_pending
+        ELSE (
+            SELECT count(*)::integer
+            FROM {schema}.wf_edge e
+            JOIN {schema}.jobs p ON p.id = e.parent_id
+            WHERE e.child_id = {schema}.jobs.id
+              -- A parent being skipped by this same statement still reads
+              -- pre-update here, so its key excludes it explicitly.
+              AND p.status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
+              AND NOT (p.step_key = ANY($3))
+        )
+    END
 WHERE (metadata->>'flow_id')::uuid = $1
   -- Index provability, never a narrower write set: jobs_wf_flow_nodes_idx is
   -- partial on the key's existence, so without this leg the exit's downstream
@@ -675,9 +699,9 @@ RETURNING id
 #:    hook exists that the caller cannot force — so a caller that keeps working
 #:    past the lease leaves a durable page beside a lapsed lease. The mark says
 #:    so to the one owner that can act on it: the reclaim sweep, which grants
-#:    the row one ordinary lease instead of re-pending it (``_SWEEP_1_BODY``'s
-#:    ``held_page`` CTE). It rides this statement, so a refused page and a
-#:    rolled-back transaction leave no mark behind.
+#:    the row one ordinary lease instead of re-pending it
+#:    (:data:`taskq.backend._sweeps._SWEEP_1_DEFERRAL_SQL`). It rides this
+#:    statement, so a refused page and a rolled-back transaction leave no mark behind.
 #:
 #: Every operator AND cast type name is ``pg_catalog``-qualified: PostgreSQL
 #: resolves both through the caller-controlled ``search_path``, so a decoy

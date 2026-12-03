@@ -32,6 +32,7 @@ from typing import Any, Final, cast
 from pydantic import BaseModel, ValidationError
 
 from taskq._json import loads as _json_loads
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED, CANCEL_ORIGIN_PEER_FAILURE
 from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER
 from taskq.workflows._status import NodeView, WorkflowStatus, derive_workflow_status
@@ -57,13 +58,6 @@ __all__ = [
 #: The flow root row's step_key — the run's linearization point, never
 #: counted among the nodes (the rollup's own clause spells it).
 FLOW_ROOT_STEP_KEY: Final[str] = "__flow__"
-
-#: The statuses a ``flow_dead`` fence can truthfully describe. Outside this set
-#: the root is live, so the stamp is a leftover from a fence a later retry
-#: outlived, and the CLI must say so instead of claiming the run is over.
-_TERMINAL_ROOT_STATUSES: Final[frozenset[str]] = frozenset(
-    {"succeeded", "failed", "cancelled", "crashed", "abandoned"}
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +95,13 @@ class FlowNodeRow:
     cancelled_step: str | None = None
     lock_expires_at: datetime | None = None
     last_heartbeat_at: datetime | None = None
+    #: Whether this node sits behind (or is) a chain barrier: the create
+    #: stamps ``metadata.wf_post_barrier`` on every downstream node and
+    #: ``metadata.wf_barrier_source`` on the barrier itself. It is what tells
+    #: a ``flow_dead`` row whose recovery the shipped retry verb owns (the
+    #: failed side is the barrier's chain step, re-openable) apart from an
+    #: ordinary join whose root died.
+    post_barrier: bool = False
 
     def view(self) -> NodeView:
         """The derivation's input — the one CONVERSION (no second
@@ -149,7 +150,13 @@ def _bounded_line(text: object, limit: int = 120) -> str:
     return cleaned[: limit - len(suffix)] + suffix
 
 
-def stuck_lines(node: FlowNodeRow, run_id: str, *, root_status: str | None = None) -> list[str]:
+def stuck_lines(
+    node: FlowNodeRow,
+    run_id: str,
+    *,
+    root_status: str | None = None,
+    retryable_steps: Sequence[str] | None = None,
+) -> list[str]:
     """What this node is waiting
     on and the one command that answers it. A live (non-stuck) node
     yields an empty list — a running row is not a finding.
@@ -160,6 +167,12 @@ def stuck_lines(node: FlowNodeRow, run_id: str, *, root_status: str | None = Non
     root is ALREADY TERMINAL would send them to a remedy for a different
     state. ``None`` keeps the terminal-root reading (the stamp's own meaning
     when the caller cannot see the root).
+
+    *retryable_steps* are the run's ``status = 'failed'`` step keys — the rows
+    ``taskq flows retry`` can actually re-open. They let a post-barrier
+    ``flow_dead`` row name the command that recovers it instead of prescribing
+    a hand ``UPDATE``: retrying the failed chain step re-arms the barrier and
+    returns this row to its ordinary join wait.
 
     the BLOCKED-before-JOIN-WAIT ORDER (the false-remedy defect's
     the remedy's own fix): a row whose parent ALREADY finalized as a failure
@@ -224,7 +237,9 @@ def stuck_lines(node: FlowNodeRow, run_id: str, *, root_status: str | None = Non
             # the terminal root without touching a node row, and there is no
             # failed upstream node to retry. Say what is true — the root is
             # already terminal and no shipped verb clears the retained row.
-            if root_status is not None and root_status not in _TERMINAL_ROOT_STATUSES:
+            if root_status is not None and root_status not in TERMINAL_STATUSES:
+                # A ``flow_dead`` stamp only means "the run is over" when the
+                # root really is terminal; on a live root it is a stale fence.
                 # The fence is STALE: a manual retry reopened the root to
                 # 'running', but this row is outside that retry's re-arm set
                 # (an unrelated branch's join, not a chain barrier). Telling
@@ -241,6 +256,46 @@ def stuck_lines(node: FlowNodeRow, run_id: str, *, root_status: str | None = Non
                     "upstream work is not still running, repair the row "
                     "directly (a hand UPDATE restoring its blocking_reason), "
                     "or leave it — it keeps the run's alert open either way",
+                ]
+            if node.post_barrier:
+                if root_status is not None and root_status != "failed":
+                    return [
+                        f"  {node.step_key}: BLOCKED — flow_dead "
+                        "(source: the row's metadata.blocking_reason stamp): this "
+                        "row waits on a chain barrier, but the run's root is "
+                        f"{root_status!r}, not 'failed', so retry cannot re-open the run",
+                        "       remedy: none for this retained row — re-run the "
+                        "required work under a new run_key",
+                    ]
+                if retryable_steps is not None and not retryable_steps:
+                    return [
+                        f"  {node.step_key}: BLOCKED — flow_dead "
+                        "(source: the row's metadata.blocking_reason stamp): this "
+                        "row waits on a chain barrier, but no node on this run has "
+                        "status='failed' (a 'crashed'/'abandoned' upstream is not "
+                        "re-armable by retry)",
+                        "       remedy: none for this retained row — re-run the "
+                        "required work under a new run_key",
+                    ]
+                # The failed side of the barrier is a chain step, not this join's
+                # direct parent: retrying a status='failed' chain step re-arms the
+                # barrier and returns this row to its ordinary join wait.
+                steps_note = (
+                    f"; status='failed' step(s) on this run: {', '.join(retryable_steps)}"
+                    if retryable_steps
+                    else ""
+                )
+                return [
+                    f"  {node.step_key}: BLOCKED — flow_dead "
+                    "(source: the row's metadata.blocking_reason stamp): this "
+                    "row waits on a chain barrier, so the dead-flow fence "
+                    "stamped it while the barrier — not this row — was the "
+                    "failed side",
+                    f"       remedy: taskq flows retry {run_id} <step> re-opens a "
+                    "failed chain step, re-arms the barrier and restores this row "
+                    f"to its join wait{steps_note} (a 'crashed'/'abandoned' "
+                    "upstream is not re-armable — retry re-opens 'failed' rows "
+                    "only, so re-run that work under a new run_key instead)",
                 ]
             return [
                 f"  {node.step_key}: BLOCKED — flow_dead "
@@ -705,7 +760,14 @@ def format_flow_status(
     # convention): a 1000-child map's 3 failures name themselves; a
     # 500-child stuck map would otherwise flood the operator's terminal —
     # the remainder is counted, never silently dropped.
-    stuck = [line for n in nodes for line in stuck_lines(n, run_id, root_status=root_status)]
+    # The verb re-opens status='failed' rows only, so those are the ones a
+    # remedy may name.
+    retryable_steps = sorted({n.step_key for n in nodes if n.status == "failed"})
+    stuck = [
+        line
+        for n in nodes
+        for line in stuck_lines(n, run_id, root_status=root_status, retryable_steps=retryable_steps)
+    ]
     stuck_cap = 12
     lines.extend(stuck[:stuck_cap])
     if len(stuck) > stuck_cap:

@@ -496,6 +496,13 @@ SELECT j.id, j.step_key, j.map_index, j.status, j.deps_pending, j.parent_id,
        -- operator stands — never a hand-walk of wf_edge.
        j.metadata->>'cancelled_parent' AS cancelled_parent,
        j.metadata->>'cancelled_step' AS cancelled_step,
+       -- THE BARRIER FACE: whether this row sits behind (or is) a chain
+       -- barrier. The create stamps 'wf_post_barrier' on every downstream
+       -- node and 'wf_barrier_source' on the barrier; the CLI's flow_dead
+       -- remedy reads the pair to tell a retry-recoverable post-barrier row
+       -- from an ordinary join whose root died.
+       (j.metadata ? 'wf_post_barrier' OR j.metadata ? 'wf_barrier_source')
+           AS post_barrier,
        j.lock_expires_at, j.last_heartbeat_at,
        j.code_version,
        """

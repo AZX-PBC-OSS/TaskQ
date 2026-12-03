@@ -57,6 +57,7 @@ from taskq.actor_config_ops import (
 )
 from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL
 from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: pinning the exact production statements is the point of these tests; redefining them here would let the pins drift from the SQL that actually runs.
+    _SWEEP_1_DEFERRAL_SQL,
     _SWEEP_1_SQL,
     _SWEEP_2_SQL,
     _SWEEP_3_SQL,
@@ -195,6 +196,52 @@ def _assert_index_cond(plan: str, index: str, cond_substring: str) -> None:
         f"expected an Index Cond containing {cond_substring!r} on {index}; a "
         f"bound that only appears as a Filter is not index-served:\n{plan}"
     )
+
+
+def _assert_index_scan_with_cond(plan: str, index: str, cond_substring: str) -> None:
+    """*index* must be scanned, and *cond_substring* must ride THAT scan's own
+    Index Cond line.
+
+    A plan-wide ``index in plan`` plus ``any Index Cond contains the bound``
+    accepts a bound belonging to a sibling arm's scan - which is exactly the
+    ambiguity a multi-armed statement (sweep 1's two arms, the deferral grant's
+    two windows) introduces: one arm's bound can vouch for the other arm's
+    index. The text plan indents a node's Cond lines under it, so pairing the
+    index with the cond inside one node block proves the bound is index-served
+    by that scan."""
+    lines = plan.splitlines()
+    for position, line in enumerate(lines):
+        if f"Index Scan using {index}" not in line and f"Bitmap Index Scan on {index}" not in line:
+            continue
+        indent = len(line) - len(line.lstrip())
+        for follow in lines[position + 1 :]:
+            if not follow.strip():
+                continue
+            if len(follow) - len(follow.lstrip()) <= indent:
+                break
+            if follow.strip().startswith("Index Cond:") and cond_substring in follow:
+                return
+    raise AssertionError(
+        f"expected an Index Cond containing {cond_substring!r} on the scan of "
+        f"{index} itself; a bound that only appears as a Filter (or under a "
+        f"sibling scan) is not index-served by this index:\n{plan}"
+    )
+
+
+def test_index_condition_assertion_rejects_a_sibling_scans_condition() -> None:
+    """A condition under an equal-indent sibling must not satisfy the named scan."""
+    plan = """
+->  Index Scan using jobs_running_lock_expires_idx
+        Index Cond: (other_column < statement_timestamp())
+->  Index Scan using jobs_running_heartbeat_deadline_idx
+        Index Cond: (lock_expires_at < statement_timestamp())
+"""
+    with pytest.raises(AssertionError, match="sibling scan"):
+        _assert_index_scan_with_cond(
+            plan,
+            "jobs_running_lock_expires_idx",
+            "(lock_expires_at < statement_timestamp())",
+        )
 
 
 # ── 1. migration pins ─────────────────────────────────────────────────
@@ -640,13 +687,13 @@ async def test_sweep_1_snap_is_index_bounded(audit_schema: Any, pg_dsn: str) -> 
             timedelta(seconds=10),
             100,
             DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
-            DEFAULT_CLAIM_LEASE.total_seconds(),
         )
-        _assert_index_cond(
+        _assert_index_scan_with_cond(
             plan,
             "jobs_running_lock_expires_idx",
             "(lock_expires_at < statement_timestamp())",
         )
+        assert "Seq Scan on jobs" not in plan, plan
     finally:
         await conn.close()
 
@@ -677,13 +724,44 @@ async def test_sweep_1_heartbeat_arm_is_index_bounded(audit_schema: Any, pg_dsn:
             timedelta(seconds=10),
             100,
             DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
-            DEFAULT_CLAIM_LEASE.total_seconds(),
         )
-        _assert_index_cond(
+        _assert_index_scan_with_cond(
             plan,
             "jobs_running_heartbeat_deadline_idx",
             "(last_heartbeat_at < statement_timestamp())",
         )
+        assert "Seq Scan on jobs" not in plan, plan
+    finally:
+        await conn.close()
+
+
+async def test_sweep_1_deferral_grant_is_index_bounded(audit_schema: Any, pg_dsn: str) -> None:
+    """The caller-held deferral grant has its own bounded candidate windows:
+    each arm rides its own partial index and neither scans ``jobs``.
+
+    The grant is a separate statement precisely so a wave of marked rows can
+    never fill the reclaim arms' window; that only helps if each arm is its own
+    index-ordered window, which these two pins assert per scan node."""
+    schema, _ = audit_schema
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain(
+            conn,
+            _SWEEP_1_DEFERRAL_SQL.format(schema=schema),
+            100,
+            DEFAULT_CLAIM_LEASE.total_seconds(),
+        )
+        _assert_index_scan_with_cond(
+            plan,
+            "jobs_running_lock_expires_idx",
+            "(lock_expires_at < statement_timestamp())",
+        )
+        _assert_index_scan_with_cond(
+            plan,
+            "jobs_running_heartbeat_deadline_idx",
+            "(last_heartbeat_at < statement_timestamp())",
+        )
+        assert "Seq Scan on jobs" not in plan, plan
     finally:
         await conn.close()
 

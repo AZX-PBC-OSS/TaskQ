@@ -128,6 +128,7 @@ __all__ = [
     "MapIndexExhaustedError",
     "PageDivergedError",
     "emit_batch",
+    "prime_pool_target",
     "run_pays_emit_capacity",
     "wake_emit_backpressure",
 ]
@@ -682,6 +683,13 @@ FROM pg_catalog.pg_control_system()
 """
 
 type _PoolTarget = tuple[str, int]
+
+#: Bound on the pool checkout that resolves a pool's cluster identity. The
+#: caller already holds a connection from the same pool, so on a saturated
+#: (or ``max_size=1``) pool the only releaser is the caller itself: an
+#: unbounded wait deadlocks the page against its own transaction. A short
+#: bound turns that into the deterministic refusal the contract promises.
+POOL_TARGET_ACQUIRE_TIMEOUT_S: Final[float] = 1.0
 _POOL_TARGET_MAX_ENTRIES: Final[int] = 128
 _POOL_TARGETS: dict[int, tuple[object, _PoolTarget]] = {}
 _ACTIVE_CALLER_CONNS: set[int] = set()
@@ -720,11 +728,13 @@ def _prune_closed_pool_targets() -> None:
         _POOL_TARGETS.pop(pool_id, None)
 
 
-async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTarget | None:
+async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTarget:
     """Return ``(current_database, system_identifier)`` for *pool*, cached per pool.
 
-    Returns ``None`` on stub/non-PostgreSQL pools that do not answer
-    :data:`POOL_TARGET_SQL`.
+    The checkout is bounded (:data:`POOL_TARGET_ACQUIRE_TIMEOUT_S`) and every
+    failure is the fail-closed refusal: a caller-owned page must never wait on
+    a connection only its own open transaction can release, and it must never
+    emit against an unverifiable target.
     """
     import asyncpg
 
@@ -735,23 +745,30 @@ async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTar
         if cached is not None and cached[0] is pool:
             return cached[1]
     try:
-        async with pool.acquire() as pooled:
+        async with pool.acquire(timeout=POOL_TARGET_ACQUIRE_TIMEOUT_S) as pooled:
+            if not isinstance(pooled, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a duck-typed pool must be refused, not admitted, so the runtime shape check is the guard.
+                raise _refuse_caller_transaction(
+                    "the workflow pool handed out a connection that is not asyncpg's; "
+                    "cluster identity cannot be verified, so conn= is refused."
+                )
             row = await pooled.fetchrow(POOL_TARGET_SQL)
-            is_pg = isinstance(pooled, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy))  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: unit tests may inject stub pools returning non-asyncpg connections.
+    except TimeoutError as exc:
+        raise _refuse_caller_transaction(
+            "no connection was available on the workflow pool to verify the target "
+            f"(waited {POOL_TARGET_ACQUIRE_TIMEOUT_S:g}s); the caller holds the pool's "
+            "connections itself, so cold-cache conn= on a saturated pool cannot be "
+            "verified. Prime it ahead of the transaction, or omit conn=."
+        ) from exc
     except asyncpg.InsufficientPrivilegeError as exc:
         raise _refuse_caller_transaction(
             "workflow pool cannot read pg_control_system() to verify cluster identity; "
             "grant access or omit conn=."
         ) from exc
     if row is None:
-        if not is_pg:
-            return None
         raise _refuse_caller_transaction("workflow pool returned no database/cluster identity row.")
     database = row["database"]
     cluster_id = row["cluster_id"]
     if database is None or cluster_id is None:
-        if not is_pg:
-            return None
         raise _refuse_caller_transaction(
             "workflow pool returned incomplete database/cluster identity."
         )
@@ -766,26 +783,15 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
     """Verify *conn* is an open, writable, read-committed transaction on *pool*'s DB."""
     import asyncpg
 
-    is_asyncpg = isinstance(conn, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy))  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against wrappers (e.g. SQLAlchemy) passed behind ConnLike.
-    if not is_asyncpg:
-        has_tx_api = (
-            callable(getattr(conn, "is_in_transaction", None))
-            and callable(getattr(conn, "transaction", None))
-            and callable(getattr(conn, "fetchrow", None))
+    if not isinstance(conn, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against wrappers (e.g. SQLAlchemy) passed behind ConnLike; a duck-typed stand-in cannot answer the pg_catalog preflight truthfully.
+        raise _refuse_caller_transaction(
+            f"conn= accepts an asyncpg connection or pool connection proxy; got "
+            f"{type(conn).__name__}. Unwrap any wrapper (such as SQLAlchemy "
+            "AsyncConnection) to its underlying asyncpg connection first."
         )
-        if not has_tx_api:
-            raise _refuse_caller_transaction(
-                f"conn= accepts an asyncpg connection or pool connection proxy; got "
-                f"{type(conn).__name__}. Unwrap any wrapper (such as SQLAlchemy "
-                "AsyncConnection) to its underlying asyncpg connection first."
-            )
 
     try:
-        if is_asyncpg:
-            closed = conn.is_closed()
-        else:
-            is_closed_fn = getattr(conn, "is_closed", None)
-            closed = bool(is_closed_fn()) if callable(is_closed_fn) else False
+        closed = conn.is_closed()
         in_transaction = bool(conn.is_in_transaction())
     except asyncpg.InterfaceError as exc:
         raise _refuse_caller_transaction(
@@ -812,8 +818,6 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
         ) from exc
 
     if row is None:
-        if not is_asyncpg:
-            return
         raise _refuse_caller_transaction("conn= returned no transaction preflight row.")
 
     isolation = row["isolation"]
@@ -830,18 +834,14 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
             "conn= is in a read-only transaction; emitting requires a writable transaction."
         )
     if database is None or cluster_id is None:
-        if not is_asyncpg:
-            return
         raise _refuse_caller_transaction("conn= returned incomplete database/cluster identity.")
 
     caller_target: _PoolTarget = (str(database), int(cluster_id))
     pool_target = await _pool_target(pool)
-    if pool_target is None:
-        return
     if caller_target != pool_target:
         # Refresh once in case the pool reconnected to a different target/cluster.
         pool_target = await _pool_target(pool, refresh=True)
-    if pool_target is not None and caller_target != pool_target:
+    if caller_target != pool_target:
         pool_db, pool_cluster = pool_target
         if caller_target[0] != pool_db:
             raise _refuse_caller_transaction(
@@ -852,6 +852,32 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
             f"conn= is connected to database {caller_target[0]!r} on PostgreSQL "
             f"cluster {caller_target[1]}, but this workflow's pool targets cluster {pool_cluster}."
         )
+
+
+async def prime_pool_target(pool: asyncpg.Pool) -> None:
+    """Warm *pool*'s cached cluster identity ahead of a streaming source body.
+
+    A caller-owned page performs zero pool acquires, so the pool's target must
+    already be cached when the body opens its transaction: resolving it then
+    would need a connection the caller itself is holding. This runs on the
+    runner's own time and is strictly best-effort — a restricted
+    ``pg_control_system()`` role or a saturated pool must never turn into a
+    body-entry failure. The page's own ``conn=`` call then refuses
+    deterministically instead (see :func:`_pool_target`), and a body that never
+    passes ``conn=`` is untouched.
+    """
+    import asyncpg
+
+    from taskq.workflows.api._runner_errors import EmitTransactionError
+
+    try:
+        await _pool_target(pool)
+    except asyncio.CancelledError:
+        raise
+    except EmitTransactionError as exc:
+        logger.debug("wf.emit.pool_target_unprimed", reason=str(exc))
+    except (asyncpg.PostgresError, OSError) as exc:
+        logger.warning("wf.emit.pool_target_prime_failed", error=str(exc))
 
 
 def _metadata_document(raw: object) -> dict[str, object]:

@@ -2747,20 +2747,23 @@ async def import_pages(ctx: StepContext) -> None:
 In one `pg_catalog`-qualified round trip, both `emit_batch` and `ctx.cursor`
 verify that `conn` holds an asyncpg-owned, open, `READ COMMITTED`, read-write
 transaction (never `read_only`) on the pool's own database (`current_database()`)
-and PostgreSQL cluster (`system_identifier` paired with
-`pg_postmaster_start_time()`, re-proven once on mismatch so a primary restart
-refreshes cleanly while writable clones fail closed). Any mismatch — including
-raw-SQL `BEGIN`, custom-connector pools, or restricted `pg_control_system` —
-raises deterministic `taskq.workflows.EmitTransactionError` (never retried or
-parked).
+and PostgreSQL cluster (`system_identifier`). Any mismatch — including raw-SQL
+`BEGIN` (refused by the managed savepoint), or a restricted
+`pg_control_system` role — raises deterministic
+`taskq.workflows.EmitTransactionError` (never retried or parked). The pool's
+identity is cached per pool and primed before a `chain_source` body runs, so a
+page acquires nothing from the pool it is holding; if the pool cannot be read,
+the prime is a logged best-effort miss and only a page that actually passes
+`conn=` is refused. A writable physical clone (`pg_basebackup` / PITR) carries
+the same `system_identifier`, so this check cannot tell it from the primary.
 
 **What to design for:**
 
 - **One task per connection.** Never share a caller connection across concurrent
   tasks: `asyncpg` has one top-level transaction per connection, so a nested
-  `conn.transaction()` silently turns into a savepoint. TaskQ rejects
-  overlapping calls and binds each open caller transaction to the first task
-  that uses it (`EmitTransactionError` on any second task).
+  `conn.transaction()` silently turns into a savepoint. TaskQ refuses an
+  overlapping in-flight `conn=` call on the same connection
+  (`EmitTransactionError`).
 - **Savepoint-scoped writes.** Each `conn=` page runs inside a `SAVEPOINT` in
   your open transaction. Catching `EmitFencedError`, `PageDivergedError`, or
   `MapIndexExhaustedError` rolls back the savepoint cleanly so committing your
@@ -2768,12 +2771,12 @@ parked).
   poisoned page (`map_index` past ceiling) raises `MapIndexExhaustedError`
   whole before any write.
 - **Admission lock and capacity.** Every statement runs on `conn` (zero
-  TaskQ-pool acquires). Once a page fits, TaskQ takes the flow's transaction-scoped
-  advisory lock before updating the source row; a rejected recheck rolls back
-  the savepoint and releases the lock immediately, while an admitted page holds
-  it until your commit or rollback. Capacity bounds still apply: a page that
-  does not fit raises `EmitBackpressure` with nothing written and leaves your
-  transaction usable.
+  TaskQ-pool acquires during the page). Once a page fits, TaskQ takes the flow's
+  transaction-scoped advisory lock before updating the source row; a rejected
+  recheck rolls back the savepoint and releases the lock immediately, while an
+  admitted page holds it until your commit or rollback. Capacity bounds still
+  apply: a page that does not fit raises `EmitBackpressure` with nothing
+  written and leaves your transaction usable.
 - **Codecs, `search_path`, and GUCs.** JSONB parameters are bound text-first
   (`::text::jsonb`) and emit statements are `pg_catalog`-qualified; keep
   `pg_catalog` reachable and unshadowed on your session `search_path` so the

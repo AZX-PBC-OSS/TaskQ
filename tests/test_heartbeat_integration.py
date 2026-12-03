@@ -28,7 +28,6 @@ import structlog
 
 from taskq.backend.postgres import _SWEEP_1_SQL
 from taskq.constants import (
-    DEFAULT_CLAIM_LEASE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_MAX_RETRY_BACKOFF,
 )
@@ -418,17 +417,16 @@ async def test_sweep1_consistency(module_pg_schema: ModulePgSchema) -> None:
 
             # Third argument is the sweep's batch cap (LIMIT $3), added when
             # the sweep was bounded; the fourth is the reclaim delay's
-            # effective-cap ceiling ($4, max_retry_backoff in seconds); the
-            # fifth is the claim lease granted to a caller-held page instead
-            # of re-pending it ($5). The production defaults are used so this
-            # direct-SQL drive mirrors what the sweep loop executes.
+            # effective-cap ceiling ($4, max_retry_backoff in seconds). A
+            # caller-held page is the deferral statement's cohort, not this
+            # one's. The production defaults are used so this direct-SQL drive
+            # mirrors what the sweep loop executes.
             await conn.execute(
                 _SWEEP_1_SQL.format(schema=schema),
                 timedelta(seconds=30),
                 timedelta(seconds=30),
                 DEFAULT_EVENT_WRITER_BATCH_SIZE,
                 DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
-                DEFAULT_CLAIM_LEASE.total_seconds(),
             )
 
             row = await conn.fetchrow(
@@ -1840,4 +1838,58 @@ async def test_skipped_rows_at_risk_classification_uses_earliest_reclaim_deadlin
         assert float(renewal["skipped_min_remaining_s"]) <= next_gap
     finally:
         await blocker.close()
+        await conn.close()
+
+
+async def test_cancel_escalation_skips_caller_held_row_lock(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Phase-2 cancel escalation must skip a caller-held row instead of blocking the beat."""
+    import json
+
+    from taskq._ids import new_uuid
+    from taskq.backend._sql import CANCEL_ESCALATION_SQL, parse_rowcount
+
+    schema = module_pg_schema.schema_name
+    escalation = CANCEL_ESCALATION_SQL.format(schema=schema)
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    caller = await asyncpg.connect(module_pg_schema.pg_dsn)
+    heartbeat = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        worker_id = new_uuid()
+        await create_worker(conn, schema, worker_id)
+
+        async def _seed_cooperative_node() -> UUID:
+            job_id = await create_running_job(conn, schema, worker_id, with_events=False)
+            flow_id = new_uuid()
+            await conn.execute(
+                f'UPDATE "{schema}".jobs SET step_key = $2, fairness_key = $3, '
+                "cancel_phase = 1, metadata = $4::jsonb WHERE id = $1",
+                job_id,
+                "source",
+                str(flow_id),
+                json.dumps({"flow_id": str(flow_id)}),
+            )
+            return job_id
+
+        free_id = await _seed_cooperative_node()
+        assert parse_rowcount(await conn.execute(escalation, free_id, worker_id)) == 1
+
+        held_id = await _seed_cooperative_node()
+        async with caller.transaction():
+            await caller.execute(
+                f'UPDATE "{schema}".jobs SET metadata = '
+                "metadata || '{\"wf_caller_emit_hold\": true}'::jsonb WHERE id = $1",
+                held_id,
+            )
+            tag = await asyncio.wait_for(
+                heartbeat.execute(escalation, held_id, worker_id),
+                timeout=1.0,
+            )
+            assert parse_rowcount(tag) == 0, (
+                "cancel escalation waited on the caller-held row lock instead of skipping it"
+            )
+    finally:
+        await heartbeat.close()
+        await caller.close()
         await conn.close()

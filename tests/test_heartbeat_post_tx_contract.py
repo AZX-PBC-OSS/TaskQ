@@ -362,3 +362,81 @@ async def test_rolled_back_heartbeat_tick_publishes_no_lease_renewal_skip_teleme
     assert skip_logs == [], (
         f"a rolled-back heartbeat tick logged heartbeat-lease-renewal-skipped: {skip_logs}"
     )
+
+
+async def test_a_committed_beat_counts_the_row_it_skipped_as_at_risk(
+    unbudgeted_heartbeat_pool: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The committed-beat half of the same contract: the skip is COUNTED, once
+    per row, under the ``at_risk`` label when its deadline lapses before the
+    next beat can renew it.
+    """
+    from datetime import timedelta
+
+    import structlog.testing
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    import taskq.obs._otel as otel_mod
+    from taskq.testing.otel import counter_data_points
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    meter = provider.get_meter("heartbeat-committed-skip")
+    monkeypatch.setattr(
+        otel_mod,
+        "_lease_renewal_skipped",
+        meter.create_counter("taskq.heartbeat.lease_renewal_skipped", unit="{row}"),
+    )
+
+    deps = unbudgeted_heartbeat_pool.deps
+    schema = module_pg_schema.schema_name
+    deps.settings.heartbeat_interval = 0.05
+    deps.settings.lock_lease = 2.0
+    deps.settings.heartbeat_command_timeout = 1.0
+    deps.settings.max_heartbeat_failures = 1
+
+    async with deps.worker_pool.acquire() as setup_conn:
+        worker_id, job_id = await create_workered_running_job(
+            setup_conn,
+            schema,
+            lock_expires_at=datetime.now(UTC) + timedelta(seconds=0.1),
+        )
+
+    blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+    tx = blocker.transaction()
+    await tx.start()
+    try:
+        # Hold the row's write lock so the renewal's SKIP LOCKED steps over it.
+        await blocker.execute(
+            f'UPDATE "{schema}".jobs SET metadata = metadata WHERE id = $1',  # noqa: S608
+            job_id,
+        )
+        shutdown = asyncio.Event()
+
+        class _SingleTickController:
+            async def run_in_tx(self, conn: asyncpg.Connection) -> None:
+                del conn
+
+            async def run_post_tx(self) -> None:
+                shutdown.set()
+
+        with structlog.testing.capture_logs() as logs:
+            hb_task = asyncio.create_task(
+                heartbeat_loop(deps, worker_id, shutdown, cancel_controller=_SingleTickController())
+            )
+            await asyncio.wait_for(hb_task, timeout=10.0)
+    finally:
+        await tx.rollback()
+        await blocker.close()
+
+    points = counter_data_points(reader, "taskq.heartbeat.lease_renewal_skipped")
+    assert points, "a committed beat that skipped a held row recorded no skip at all"
+    attributed = [dict(p.attributes or {}) for p in points]
+    assert all(attrs.get("at_risk") == "true" for attrs in attributed), attributed
+    assert sum(p.value for p in points) == 1.0, points
+    skip_logs = [entry for entry in logs if entry.get("event") == "heartbeat-lease-renewal-skipped"]
+    assert skip_logs, "the committed skip was counted but never logged"
+    assert skip_logs[0]["skipped_at_risk"] == 1

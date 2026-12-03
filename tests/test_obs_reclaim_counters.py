@@ -377,6 +377,9 @@ class _FabricatedReturningConn:
                 }
             ]
         if "RETURNING" in sql:
+            if "- 'wf_caller_emit_hold'" in sql:
+                # The deferral grant: this harness fabricates reclaim rows only.
+                return []
             # The claim statement: the sweep's row loop reads these.
             return self._rows
         raise AssertionError(f"unmatched statement: {sql}")
@@ -607,4 +610,90 @@ async def test_a_deferral_only_pass_counts_and_logs_and_writes_nothing(
     finally:
         if listener is not None:
             await listener.close()
+        await conn.close()
+
+
+@pytest.mark.integration
+async def test_deferral_only_pass_does_not_report_zero_over_reclaimable_backlog(
+    pg_dsn: str,
+) -> None:
+    """A deferral-filled batch window must not return 0 while leaving an expired row running."""
+    import json
+
+    import asyncpg
+
+    from taskq.backend._sweeps import sweep_expired_locks
+    from taskq.constants import DEFAULT_CLAIM_LEASE
+    from taskq.migrate import apply_pending
+
+    schema = f"torc_defwin_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await apply_pending(conn, schema=schema)
+
+        async def _seed_expired(*, expired_s: float, marked: bool) -> UUID:
+            job_id = new_uuid()
+            flow_id = new_uuid()
+            metadata = (
+                json.dumps({"flow_id": str(flow_id), "wf_caller_emit_hold": True})
+                if marked
+                else "{}"
+            )
+            await conn.execute(
+                f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: fixture schema identifier created above.
+                "(id, actor, queue, payload, status, max_attempts, retry_kind, attempt, "
+                " scheduled_at, locked_by_worker, lock_expires_at, started_at, step_key, "
+                " deps_pending, metadata, fairness_key) "
+                "VALUES ($1, 'builder', 'default', '{}'::jsonb, 'running', 3, 'transient', 1, "
+                " clock_timestamp(), NULL, "
+                " clock_timestamp() - make_interval(secs => $4::double precision), "
+                " clock_timestamp() - interval '30 seconds', $5, 0, $2::jsonb, $3)",
+                job_id,
+                metadata,
+                str(flow_id) if marked else None,
+                expired_s,
+                "source" if marked else None,
+            )
+            return job_id
+
+        marked_id = await _seed_expired(expired_s=100.0, marked=True)
+        expired_id = await _seed_expired(expired_s=10.0, marked=False)
+
+        swept = await sweep_expired_locks(
+            conn,  # type: ignore[arg-type]  # Why: asyncpg.Connection satisfies ConnLike.
+            _GRACE,
+            _GRACE,
+            schema=schema,
+            batch_size=1,
+        )
+
+        marked_row = await conn.fetchrow(
+            f"SELECT status::text AS status, metadata, "  # noqa: S608  # Why: fixture schema identifier created above.
+            "EXTRACT(epoch FROM (lock_expires_at - clock_timestamp())) AS remaining_s "
+            f'FROM "{schema}".jobs WHERE id = $1',
+            marked_id,
+        )
+        assert marked_row is not None
+        decoded = (
+            json.loads(marked_row["metadata"])
+            if isinstance(marked_row["metadata"], str)
+            else marked_row["metadata"]
+        )
+        assert "wf_caller_emit_hold" not in decoded
+        assert marked_row["status"] == "running"
+        assert (
+            DEFAULT_CLAIM_LEASE.total_seconds() - 5.0
+            < float(marked_row["remaining_s"])
+            <= DEFAULT_CLAIM_LEASE.total_seconds() + 1.0
+        )
+
+        behind_status = await conn.fetchval(
+            f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture schema identifier created above.
+            expired_id,
+        )
+        assert swept != 0 or behind_status != "running", (
+            "deferral-only pass returned 0 while leaving an expired unmarked row running"
+        )
+    finally:
         await conn.close()

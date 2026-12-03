@@ -1286,7 +1286,18 @@ class PostgresBackend:
                     # deferred lease a caller-held page is granted instead
                     # of being re-pended (see sweep_expired_locks), read
                     # from the same settings object as the ceiling above.
-                    claim_lease=timedelta(seconds=self._deps.settings.lock_lease),
+                    # ``lock_lease`` postdates several embedders' structural
+                    # BackendSettings stand-ins, so the read falls back to the
+                    # module default exactly as ``_enqueue_lock_budgets``
+                    # does: an undeclared settings object behaves as it did
+                    # before the knob existed.
+                    claim_lease=timedelta(
+                        seconds=getattr(
+                            self._deps.settings,
+                            "lock_lease",
+                            DEFAULT_CLAIM_LEASE.total_seconds(),
+                        )
+                    ),
                 ),
             )
 

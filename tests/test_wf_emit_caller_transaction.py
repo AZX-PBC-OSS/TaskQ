@@ -490,3 +490,228 @@ async def test_hold_mark_stripped_by_shutdown_drain_and_retry_rearm(
         )
         assert await _status_holds(conn, schema, c.source_id) == ("pending", False)
         assert await _status_holds(conn, schema, skip_id) == ("pending", False)
+
+
+async def test_caller_owned_emit_does_not_deadlock_on_single_connection_pool(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+    module_pg_schema: Any,
+) -> None:
+    """Holding the sole connection of a max_size=1 pool must never hang in preflight."""
+    tiny = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+    try:
+        c = await _claim(wf_conn, tiny, wf_schema, wf_sql)
+        try:
+            async with tiny.acquire() as caller, caller.transaction():
+                ids = await asyncio.wait_for(
+                    c.emit([0], {"page": 0}, conn=caller),
+                    timeout=5.0,
+                )
+        except wf.EmitTransactionError:
+            assert await c.summary(wf_conn) == ([], 0, 0, None, False)
+            return
+        assert len(ids) == 1
+    finally:
+        await tiny.close()
+    assert await c.summary(wf_conn) == ([], 1, 1, {"page": 0}, True)
+
+
+class _DuckTypedConnection:
+    """Wrapper exposing asyncpg's transaction surface that returns no preflight row."""
+
+    def __init__(self, inner: asyncpg.Connection) -> None:
+        self._inner = inner
+
+    def is_closed(self) -> bool:
+        return bool(self._inner.is_closed())
+
+    def is_in_transaction(self) -> bool:
+        return bool(self._inner.is_in_transaction())
+
+    def transaction(self) -> Any:
+        return self._inner.transaction()
+
+    async def fetchrow(self, query: str, *args: object) -> None:
+        del query, args
+        return None
+
+
+async def test_foreign_cluster_with_the_same_database_name_is_refused(
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+) -> None:
+    """Cluster identity, not merely the database name, fences a caller connection.
+
+    The foreign cluster deliberately carries a database with the workflow's
+    name: a database-only check would admit it. The matching-target control
+    after the refusal also exercises the cache's refresh-on-mismatch path.
+    """
+    from testcontainers.community.postgres import PostgresContainer
+
+    from taskq.testing._shared_containers import (  # pyright: ignore[reportPrivateUsage]  # Why: the second cluster must run the suite's pinned PostgreSQL image.
+        _PG_IMAGE,
+        with_ephemeral_data,
+    )
+
+    primary = urlsplit(module_pg_schema.pg_dsn)
+    database = primary.path.removeprefix("/")
+    container = with_ephemeral_data(
+        PostgresContainer(image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq")
+    )
+    with container:
+        foreign_base = urlsplit(container.get_connection_url())
+        admin_dsn = urlunsplit(("postgresql", foreign_base.netloc, "/taskq", "", ""))
+        admin = await asyncpg.connect(admin_dsn)
+        foreign: asyncpg.Connection | None = None
+        try:
+            if database != "taskq":
+                await admin.execute(f'CREATE DATABASE "{database}"')
+            foreign_dsn = urlunsplit(("postgresql", foreign_base.netloc, f"/{database}", "", ""))
+            foreign = await asyncpg.connect(foreign_dsn)
+            async with foreign.transaction():
+                with pytest.raises(wf.EmitTransactionError, match="cluster"):
+                    await emit_mod.verify_caller_transaction(foreign, wf_pool)
+        finally:
+            if foreign is not None:
+                await foreign.close()
+            await admin.close()
+
+    async with wf_pool.acquire() as matching, matching.transaction():
+        await emit_mod.verify_caller_transaction(matching, wf_pool)
+
+
+async def test_non_asyncpg_duck_typed_connection_is_refused(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """Preflight must refuse duck-typed non-asyncpg wrappers fail-closed."""
+    async with wf_conn.transaction():
+        with pytest.raises(wf.EmitTransactionError):
+            await emit_mod.verify_caller_transaction(_DuckTypedConnection(wf_conn), wf_pool)
+
+
+async def test_cold_single_connection_pool_runner_commits_its_caller_owned_page(
+    wf_conn: asyncpg.Connection, wf_schema: str, module_pg_schema: Any
+) -> None:
+    """A real FlowRunner on a cold ``max_size=1`` pool commits its ``conn=`` page.
+
+    The body holds the pool's ONLY connection for the whole page, so the pool's
+    cluster identity has to be cached before the body opens its transaction:
+    resolving it there would need a connection the caller itself is holding.
+    The runner-door prime is what makes a caller-owned page genuinely
+    zero-acquire in steady state, and this is the case that proves it (without
+    the prime the emit refuses instead of committing).
+    """
+    tiny = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+    emit_mod._POOL_TARGETS.clear()
+    name, app = f"cold_pool_prime_{new_uuid().hex[:8]}", wf.WorkflowApp()
+    chain = _leaf_chain("cold")
+    committed: list[int] = []
+
+    async def _source(ctx: wf.StepContext) -> None:
+        async with tiny.acquire() as conn, conn.transaction():
+            child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"t-{ctx.flow_id}")
+            committed.append(len(await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)))
+
+    @app.workflow(name)
+    def _wf() -> wf.Promise[object]:
+        return wf.build(wf.chain_source(chain, _source, key="src"))
+
+    try:
+        runner = wf.FlowRunner(app.get(name), tiny, wf_schema, lock_lease=_LEASE)
+        try:
+            flow_id = (await runner.create_flow()).flow_id
+            assert await runner.drive(flow_id, max_ticks=60) == "terminal"
+        finally:
+            await runner.aclose()
+
+        assert committed == [1]
+        source = await wf_conn.fetchrow(
+            f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs '
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src'",
+            flow_id,
+        )
+        assert source is not None and source["status"] == "succeeded", source
+        metadata = source["metadata"]
+        decoded = json.loads(metadata) if isinstance(metadata, str) else metadata
+        assert decoded.get(emit_mod.EMIT_CURSOR_KEY) == {"page": 0}
+    finally:
+        emit_mod._POOL_TARGETS.clear()
+        await tiny.close()
+
+
+async def test_prime_failure_only_refuses_the_conn_owned_page(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unprimable pool never fails body entry; only a ``conn=`` page refuses.
+
+    A restricted ``pg_control_system()`` role or a saturated pool makes the
+    prime fail. That must cost a streaming source nothing unless it actually
+    hands TaskQ its own transaction: without ``conn=`` the body runs normally,
+    and with ``conn=`` the preflight refuses deterministically rather than
+    emitting against an unverifiable target.
+    """
+    from taskq.workflows.api._runner_errors import EmitTransactionError
+
+    async def _refuse(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise EmitTransactionError("the workflow pool cannot verify its target")
+
+    monkeypatch.setattr(emit_mod, "_pool_target", _refuse)
+
+    ran: list[str] = []
+    chain = _leaf_chain("prime")
+
+    async def _plain(ctx: wf.StepContext) -> None:
+        child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"p-{ctx.flow_id}")
+        await ctx.emit_batch([child], cursor={"page": 0})
+        ran.append("plain")
+
+    async def _caller_owned(ctx: wf.StepContext) -> None:
+        async with wf_pool.acquire() as conn, conn.transaction():
+            child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"c-{ctx.flow_id}")
+            await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)
+
+    name, app = f"prime_{new_uuid().hex[:8]}", wf.WorkflowApp()
+
+    @app.workflow(name)
+    def _wf() -> wf.Promise[object]:
+        return wf.build(wf.chain_source(chain, _plain, key="plain"))
+
+    name_conn, app_conn = f"prime_conn_{new_uuid().hex[:8]}", wf.WorkflowApp()
+
+    @app_conn.workflow(name_conn)
+    def _wf_conn() -> wf.Promise[object]:
+        return wf.build(wf.chain_source(chain, _caller_owned, key="caller"))
+
+    flow_ids: list[JobId] = []
+    for compiled in (app.get(name), app_conn.get(name_conn)):
+        runner = wf.FlowRunner(compiled, wf_pool, wf_schema, lock_lease=_LEASE)
+        try:
+            flow_id = (await runner.create_flow()).flow_id
+            assert await runner.drive(flow_id, max_ticks=60) == "terminal"
+            flow_ids.append(flow_id)
+        finally:
+            await runner.aclose()
+
+    plain_id, caller_id = flow_ids
+    assert ran == ["plain"]
+    plain = await wf_conn.fetchrow(
+        f'SELECT status::text AS status FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'plain'",
+        plain_id,
+    )
+    assert plain is not None and plain["status"] == "succeeded", plain
+    refused = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_class FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'caller'",
+        caller_id,
+    )
+    assert refused is not None and (
+        refused["status"],
+        refused["error_class"],
+    ) == ("failed", "EmitTransactionError"), refused

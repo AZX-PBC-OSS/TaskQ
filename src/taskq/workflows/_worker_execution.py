@@ -1830,13 +1830,13 @@ async def execute_flow_job(
     reports whether the claimed row is a workflow node. ``prefer_sql`` declares
     whether *pool* sits behind a transaction-mode pooler. ``lock_lease`` is the
     worker's claim lease (``lock_lease`` in :class:`~taskq.settings.WorkerSettings`):
-    it rides every EMIT-CAPABLE (:class:`~taskq.workflows.api._ctx.StepContext`
-    built for a ``chain_source``) context, so a body's caller-owned emit can
-    re-stamp the source's lease when the caller's own transaction commits a
-    page. A loop-iteration context
-    (:mod:`taskq.workflows.api._runner_loop`) carries none — its body cannot
-    emit, and ``StepContext.emit_batch`` refuses a non-``chain_source``
-    context before any lease stamp could be read.
+    it rides every :class:`~taskq.workflows.api._ctx.StepContext` the runner
+    builds for a claimed tail, so a body's caller-owned emit can re-stamp the
+    source's lease when the caller's own transaction commits a page. The
+    emit-capable door is still the ``chain_source`` shape —
+    ``StepContext.emit_batch`` refuses a non-``chain_source`` context before any
+    lease stamp could be read — while a loop-iteration context
+    (:mod:`taskq.workflows.api._runner_loop`) carries no lease at all.
 
     ``header`` is the attempt's :class:`ClaimedFlowHeader` when the caller
     already read it (the fleet admission gate does, on the same claimed row):

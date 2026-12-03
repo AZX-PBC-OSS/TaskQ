@@ -594,6 +594,78 @@ def test_stuck_lines_name_the_remedy_and_the_source() -> None:
     assert stuck_lines(FlowNodeRow(step_key="ok", status="running"), "r-1") == []
 
 
+def test_post_barrier_flow_dead_advice_matches_whether_retry_can_apply() -> None:
+    """A post-barrier fence names retry only when the root permits a resume.
+
+    Retrying a failed chain step re-arms the barrier and restores this row's
+    join wait on a failed root (or when the caller cannot see the root). A
+    cancelled root refuses the verb outright, and the other terminal root
+    states do not re-open, so prescribing it there sends the operator to a
+    command that cannot apply.
+    """
+    row = FlowNodeRow(
+        step_key="commit", status="pending", blocking_reason="flow_dead", post_barrier=True
+    )
+    for root_status in (None, "failed"):
+        text = "\n".join(
+            stuck_lines(
+                row,
+                "r-9",
+                root_status=root_status,
+                retryable_steps=["leaf"],
+            )
+        )
+        assert "taskq flows retry r-9" in text, text
+        assert "hand UPDATE" not in text, text
+
+    for root_status in ("cancelled", "abandoned"):
+        text = "\n".join(
+            stuck_lines(
+                row,
+                "r-9",
+                root_status=root_status,
+                retryable_steps=["leaf"],
+            )
+        )
+        assert "taskq flows retry" not in text, text
+        assert "new run_key" in text, text
+
+    # A failed root whose upstream crashed/abandoned has zero status='failed'
+    # steps: when format_flow_status passes an explicit empty retryable list,
+    # prescribing `taskq flows retry` sends the operator to a command that
+    # matches no row.
+    no_failed = "\n".join(stuck_lines(row, "r-9", root_status="failed", retryable_steps=()))
+    assert "taskq flows retry" not in no_failed, no_failed
+    assert "new run_key" in no_failed, no_failed
+
+    # The discriminating control: an ordinary join (no barrier) on a terminal
+    # root still carries the honest "no shipped verb" wording.
+    plain = "\n".join(
+        stuck_lines(
+            FlowNodeRow(step_key="join", status="pending", blocking_reason="flow_dead"), "r-9"
+        )
+    )
+    assert "taskq flows retry" not in plain, plain
+
+
+def test_flow_status_deduplicates_retryable_step_keys() -> None:
+    """Failed map/chain rows share a step key; the remedy names that key once."""
+    nodes = [
+        FlowNodeRow(step_key="leaf", status="failed"),
+        FlowNodeRow(step_key="leaf", status="failed"),
+        FlowNodeRow(
+            step_key="commit", status="pending", blocking_reason="flow_dead", post_barrier=True
+        ),
+    ]
+
+    lines = format_flow_status(run_id="r-9", workflow="import", root_status="failed", nodes=nodes)
+    remedy = next(
+        line for line in lines if "remedy: taskq flows retry" in line and "<step>" in line
+    )
+    assert "run: leaf (" in remedy, remedy
+    assert "leaf, leaf" not in remedy, remedy
+
+
 def test_stuck_lines_name_the_undeadlined_hold() -> None:
     """The W1 subject: a hold with no deadline says so (a workflow that
     waits forever on a human is a support ticket — the operator SEES it)."""
@@ -879,3 +951,117 @@ def test_the_docs_anchor_link_check() -> None:
             if frag and frag not in anchors[rel]:
                 bad.append(f"{path} → {target}#{frag}")
     assert not bad, f"the docs' broken anchors: {bad}"
+
+
+@pytest.mark.integration
+async def test_flows_status_prescribes_retry_for_recoverable_post_barrier_flow_dead_row(
+    cli_settings: Any,
+    wf_pool: Any,
+    wf_schema: str,
+    wf_conn: Any,
+) -> None:
+    """`flows status` must prescribe `taskq flows retry`, not a hand UPDATE, for a
+    post-barrier `flow_dead` row that retry recovers."""
+    import enum
+    import json
+
+    from taskq.retry import RetryPolicy
+    from taskq.workflows import (
+        DONE,
+        Chain,
+        ChainBarrierSummary,
+        ExecutionPolicy,
+        RetrySpec,
+        Route,
+        Step,
+        StepContext,
+        chain_barrier,
+        chain_source,
+        chain_start,
+        retry_workflow_node,
+    )
+
+    class _Outcome(enum.Enum):
+        OK = "ok"
+
+    async def _poisonable(ctx: StepContext, item: object) -> _Outcome:
+        if isinstance(item, dict) and int(item["index"]) == 1:
+            raise RuntimeError("poison record")
+        return _Outcome.OK
+
+    async def _commit(ctx: StepContext, summary: ChainBarrierSummary) -> dict[str, object]:
+        return summary.model_dump()
+
+    chain = Chain(
+        name="cli-post-barrier-flow-dead",
+        start="leaf",
+        steps={
+            "leaf": Step(
+                body=_poisonable,
+                outcomes=_Outcome,
+                route=Route({_Outcome.OK: DONE}),
+                policy=ExecutionPolicy(retry=RetrySpec(policy=RetryPolicy(max_attempts=1))),
+            )
+        },
+    )
+
+    async def _src(ctx: StepContext) -> None:
+        await ctx.emit_batch(
+            [
+                chain_start(chain, {"index": 0}, map_index=0, trace_id="r-0"),
+                chain_start(chain, {"index": 1}, map_index=1, trace_id="r-1"),
+            ],
+            cursor={"page": 0},
+        )
+
+    app_obj = WorkflowApp()
+
+    @app_obj.workflow("cli_post_barrier_flow_dead")
+    def _flow() -> Promise[dict[str, object]]:
+        src = chain_source(chain, _src, key="src")
+        return build(step(_commit, chain_barrier(src), key="commit"))
+
+    flow_runner = FlowRunner(app_obj.get("cli_post_barrier_flow_dead"), wf_pool, wf_schema)
+    flow_id = (await flow_runner.create_flow()).flow_id
+    assert await flow_runner.drive(flow_id, tick=0.0, max_ticks=300) == "terminal"
+
+    async def _rows_by_key() -> dict[str, dict[str, Any]]:
+        raw = await wf_conn.fetch(
+            f'SELECT id, step_key, status, deps_pending, metadata FROM "{wf_schema}".jobs '
+            "WHERE (metadata->>'flow_id')::uuid = $1 ORDER BY id",
+            flow_id,
+        )
+        return {
+            str(r["step_key"]): {
+                **dict(r),
+                "metadata": json.loads(r["metadata"])
+                if isinstance(r["metadata"], str)
+                else r["metadata"],
+            }
+            for r in raw
+        }
+
+    before = await _rows_by_key()
+    assert before["__flow__"]["status"] == "failed"
+    assert before["src.barrier"]["metadata"]["blocking_reason"] == "failed_parent"
+    assert before["commit"]["metadata"]["blocking_reason"] == "flow_dead"
+
+    cli_result = await to_thread(runner.invoke, app, ["flows", "status", str(flow_id)])
+    assert cli_result.exit_code == 0, cli_result.output
+    output = plain_cli_output(cli_result.output)
+
+    # Establish the premise by running the shipped retry verb on the failed chain step.
+    assert (
+        await retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="leaf") == 1
+    )
+    after = await _rows_by_key()
+    assert after["__flow__"]["status"] == "running"
+    assert after["src.barrier"]["metadata"]["blocking_reason"] == "chain_barrier"
+    assert after["commit"]["metadata"]["blocking_reason"] == "join"
+
+    commit_idx = output.find("commit: BLOCKED — flow_dead")
+    assert commit_idx != -1, output
+    barrier_idx = output.find("src.barrier:", commit_idx)
+    commit_section = output[commit_idx:barrier_idx] if barrier_idx != -1 else output[commit_idx:]
+    assert "taskq flows retry" in commit_section, commit_section
+    assert "hand UPDATE" not in commit_section, commit_section

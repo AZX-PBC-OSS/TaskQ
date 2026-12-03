@@ -1800,13 +1800,11 @@ async def test_isolate_self_sweep1_row_state_identical(
             )
             # Third argument is the sweep's batch cap (LIMIT $3), added when
             # the sweep was bounded; the fourth is the reclaim delay's
-            # effective-cap ceiling ($4, max_retry_backoff in seconds); the
-            # fifth is the claim lease a caller-held page is granted instead
-            # of being re-pended ($5, ``claim_lease``). The production
-            # defaults are used so this direct-SQL drive mirrors what the
-            # sweep loop executes.
+            # effective-cap ceiling ($4, max_retry_backoff in seconds). A
+            # caller-held page is the deferral statement's cohort, not this
+            # one's. The production defaults are used so this direct-SQL drive
+            # mirrors what the sweep loop executes.
             from taskq.constants import (
-                DEFAULT_CLAIM_LEASE,
                 DEFAULT_EVENT_WRITER_BATCH_SIZE,
                 DEFAULT_MAX_RETRY_BACKOFF,
             )
@@ -1817,7 +1815,6 @@ async def test_isolate_self_sweep1_row_state_identical(
                 timedelta(seconds=30),
                 DEFAULT_EVENT_WRITER_BATCH_SIZE,
                 DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
-                DEFAULT_CLAIM_LEASE.total_seconds(),
             )
 
             columns = "status, locked_by_worker, lock_expires_at, scheduled_at, finished_at"
