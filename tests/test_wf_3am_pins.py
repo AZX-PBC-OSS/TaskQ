@@ -78,7 +78,12 @@ def test_a_crashed_terminal_node_renders_its_story() -> None:
     remedy), because the derivation folds it into the failed class and
     the run reads '1 crashed' with no explanation otherwise. The
     rejected variant: the crashed row produced no line — the operator
-    saw the count and nothing else."""
+    saw the count and nothing else.
+
+    The REMEDY is the row's own truth: ``taskq flows retry`` re-arms
+    ``status = 'failed'`` rows only, so a crashed row's line must not
+    prescribe it — it states the terminal is not re-armable and names the
+    re-run instead."""
     row = FlowNodeRow(
         step_key="hang",
         status="crashed",
@@ -91,7 +96,8 @@ def test_a_crashed_terminal_node_renders_its_story() -> None:
     lines = stuck_lines(row, "run-1")
     joined = "\n".join(lines)
     assert "WorkerCrashed" in joined
-    assert "taskq flows retry run-1 hang" in joined
+    assert "remedy: taskq flows retry" not in joined
+    assert "re-run the work under a new run_key" in joined
 
 
 def test_failed_parent_line_names_the_dead_parent() -> None:
@@ -130,6 +136,42 @@ def test_flow_dead_names_the_terminal_root_and_the_missing_remedy() -> None:
     assert "idempotent no-op" in joined
     assert "flows cancel" not in joined
     assert "retry the failed upstream node" not in joined
+
+
+def test_a_swept_cancelled_join_is_named_not_promised_a_fire() -> None:
+    """The unreachable join the sweep terminalized: a cancelled row whose
+    record names a cancelled parent reads as a CANCELLED graph state — never as
+    the healthy join-wait's "the join fires when its parents finalize", and
+    never with a retry remedy the cancelled parent cannot satisfy.
+
+    The rejected variants: the row fell through every arm and rendered nothing
+    (the operator saw a `cancelled` count with no story), or it read as
+    JOIN-WAIT because it still carries ``blocking_reason='join'`` — the
+    joined-row family marker, not a wait."""
+    parent_id = "01a130ef-813b-7f50-86b2-14d8c01a61e5"
+    row = FlowNodeRow(
+        step_key="collect",
+        status="cancelled",
+        deps_pending=1,
+        blocking_reason="join",
+        error_class="CancelledByCancelledParent",
+        cancelled_parent=parent_id,
+        cancelled_step="extract",
+    )
+    joined = "\n".join(stuck_lines(row, "run-1"))
+    assert "CANCELLED" in joined
+    assert "CancelledByCancelledParent" in joined
+    assert parent_id in joined
+    assert "extract" in joined
+    assert "JOIN-WAIT" not in joined
+    assert "the join fires when its parents finalize" not in joined
+    assert "taskq flows retry" not in joined
+    assert "new run_key" in joined
+
+    # An ordinary operator-cancelled node is not a stuck finding: it carries
+    # neither the sweep's class nor a cancelled parent, so no line is rendered.
+    operator = FlowNodeRow(step_key="collect", status="cancelled", error_class="WorkflowCancelled")
+    assert stuck_lines(operator, "run-1") == []
 
 
 # ── 3. the running face: stuck vs slow, at a glance ────────────────────

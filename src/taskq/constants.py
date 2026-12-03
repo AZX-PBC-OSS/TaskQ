@@ -19,6 +19,7 @@ __all__ = [
     "CANCEL_ORIGIN_ABANDONED",
     "CANCEL_ORIGIN_COOPERATIVE",
     "CANCEL_ORIGIN_FORCED",
+    "CANCEL_ORIGIN_PARENT_CANCELLED",
     "CANCEL_ORIGIN_PEER_FAILURE",
     "CANCEL_ORIGIN_PENDING",
     "CANCEL_ORIGIN_UNREQUESTED",
@@ -285,6 +286,29 @@ for. The structured record rides the row's ``metadata.peer_cancel``
 error_class marker is the `by` leg, so the admin's cancel-origin reads
 and the cancelled-jobs dashboards read the peer-cancel the same way they
 read every other cancel origin (the same-outcome-same-record doctrine).
+"""
+
+CANCEL_ORIGIN_PARENT_CANCELLED: Final[str] = "CancelledByCancelledParent"
+"""``error_class`` the workflow sweep stamps on a join no parent can resolve.
+
+A pending join-wait row whose fan-in can never land because one of its
+parents terminalized ``cancelled`` — a cancel resolves nothing on every
+edge policy, so the join can neither fire nor reconcile. The sweep
+terminalizes the row instead of leaving it (and its run) live forever,
+and names the graph origin here rather than reusing
+``WORKFLOW_CANCELLED_CLASS``, whose meaning is "the operator's workflow
+cancel moved this row": a live run nobody cancelled must not read as
+an operator cancel on the cancel-origin dashboards. The structured
+record rides ``metadata.cancelled_parent`` / ``metadata.cancelled_step``
+(the same-outcome-same-record doctrine of
+:data:`CANCEL_ORIGIN_PEER_FAILURE`).
+
+Root maintenance stamps the same marker on the converged ``__flow__``
+root row when the run becomes ``cancelled`` because of such a join, so the
+run's verdict names the graph origin instead of reading as a reasonless
+cancel. Root maintenance only ever finalizes a ``running`` root, and an
+operator cancel stamps the root terminal itself, so an operator's marker
+and reason are never touched by it.
 """
 
 ERROR_CLASS_DEADLINE_EXCEEDED: Final[str] = "DeadlineExceeded"

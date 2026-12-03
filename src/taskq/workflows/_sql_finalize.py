@@ -17,6 +17,7 @@ from taskq.backend._sql_fragments import double_braces, emit_park_predicate
 from taskq.workflows._sql_claim import current_claim_join
 from taskq.workflows._sql_status import (
     CLAIMABLE_MARKERS_SQL,
+    join_parent_unresolved_predicate,
     ordinary_member_predicate,
     released_run_slots_cte,
 )
@@ -261,9 +262,12 @@ FROM upd
 # REDERIVE_SWEEP_SQL reconciles deps_pending from the edge ledger in that
 # window). When deps_pending > 1 the decrement remains O(1) with no edge
 # scan; only the final 1 -> 0 transition verifies that no parent edge is
-# missing, still non-terminal, or failed on a fail_closed edge, and that
-# no recorded fork-join reservation is still unwritten.
-_DECREMENT_ZERO_GUARD_SQL = """\
+# missing or UNRESOLVED (non-terminal, cancelled, or a failure terminal on
+# a non-absorbing edge — _sql_status.join_parent_unresolved_predicate, the
+# spelling both sweep statements share), and that no recorded fork-join
+# reservation is still unwritten.
+_DECREMENT_ZERO_GUARD_SQL = (
+    """\
   AND (
       j.deps_pending > 1
       OR (
@@ -275,18 +279,15 @@ _DECREMENT_ZERO_GUARD_SQL = """\
                 AND e2.parent_id <> $1
                 AND (
                     p2.id IS NULL
-                    OR p2.status NOT IN {terminal}
-                    -- A cancelled sibling resolves nothing (engine._run_tx2's
-                    -- cancelled arm skips the decrement), so it must never
-                    -- count toward the final 1 -> 0 transition.
-                    OR p2.status = 'cancelled'
-                    -- Failure terminals ('failed', 'crashed', 'abandoned')
-                    -- are absorbed only on collect/maybe edges; fail_closed
-                    -- (or any non-absorbing policy) must never fire over them.
-                    OR (
-                        p2.status <> 'succeeded'
-                        AND e2.failure_policy NOT IN ('collect', 'maybe')
-                    )
+                    -- The sibling-edge resolution contract, one spelling
+                    -- shared with both sweep statements (_sql_status.py):
+                    -- a cancelled sibling resolves nothing (engine._run_tx2's
+                    -- cancelled arm skips the decrement), and a failure
+                    -- terminal on a non-absorbing edge must never count
+                    -- toward the final 1 -> 0 transition.
+                    OR """
+    + join_parent_unresolved_predicate("p2", "e2")
+    + """
                 )
           )
           AND NOT EXISTS (
@@ -308,6 +309,7 @@ _DECREMENT_ZERO_GUARD_SQL = """\
           )
       )
   )"""
+)
 
 # tx2's guarded decrement: one atomic statement, the decrement owned
 # exclusively by this statement (derived values are written only by the

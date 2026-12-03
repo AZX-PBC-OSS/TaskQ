@@ -33,6 +33,7 @@ from typing import Any, Final, cast
 from pydantic import BaseModel, ValidationError
 
 from taskq._json import loads as _json_loads
+from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED, CANCEL_ORIGIN_PEER_FAILURE
 from taskq.workflows._status import NodeView, WorkflowStatus, derive_workflow_status
 from taskq.workflows.api._hitl import TIMER_SIGNAL_PREFIX, HoldContext, starts_with_timer
 
@@ -76,14 +77,21 @@ class FlowNodeRow:
     attempt: int = 0
     # The 3am fields (the engine query selects them at
     # the source, one read): the node row's own id + started_at (the
-    # running face's age source) + the failed_parent stamp
-    # (metadata.failed_parent — the dead parent named on the record) +
-    # the lease face's columns (the reclaim-requires-a-leader marker's
-    # derivation input). Optional with None defaults: every existing
+    # running face's age source) + the failed_parent / failed_step stamp
+    # (metadata.failed_parent / metadata.failed_step — the dead parent named
+    # on the record) + the lease face's columns (the reclaim-requires-a-leader
+    # marker's derivation input). Optional with None defaults: every existing
     # constructor keeps its shape.
     job_id: str | None = None
     started_at: datetime | None = None
     failed_parent: str | None = None
+    failed_step: str | None = None
+    #: The sweep-cancelled join's attribution (metadata.cancelled_parent /
+    #: cancelled_step, stamped beside error_class
+    #: ``CancelledByCancelledParent``): the parent the sweep found cancelled
+    #: when it terminalized the unreachable join.
+    cancelled_parent: str | None = None
+    cancelled_step: str | None = None
     lock_expires_at: datetime | None = None
     last_heartbeat_at: datetime | None = None
 
@@ -217,24 +225,31 @@ def stuck_lines(node: FlowNodeRow, run_id: str) -> list[str]:
             lines = [
                 f"  {node.step_key}: BLOCKED — failed_parent "
                 "(source: the row's metadata.blocking_reason stamp): a "
-                "fail_closed parent finalized as a FAILURE — the join can "
-                "never fire and this node can never run",
-                f"       remedy: retry the failed upstream node — "
-                f"taskq flows status {run_id} names it "
-                "(while the root is still non-terminal; once the cascade has "
-                "terminalised it as 'failed', taskq flows retry is the verb "
-                "that re-opens it — cancel is an idempotent no-op there)",
+                "parent reached a FAILURE terminal ('failed'/'crashed'/'abandoned') "
+                "— the join can never fire and this node can never run",
+                f"       remedy: taskq flows status {run_id} names the parent. "
+                "When that parent is status='failed' and the run root is live or "
+                f"'failed', taskq flows retry {run_id} <node> re-opens it — but "
+                "a retry cannot fire this join on its own when the fail-closed "
+                f"cascade also cancelled a co-parent ({CANCEL_ORIGIN_PEER_FAILURE}): "
+                "a cancelled co-parent resolves no edge, so the next sweep "
+                "terminalizes the join and the run cancelled. A cancelled root "
+                "refuses retry, and a 'crashed'/'abandoned' parent is NOT "
+                "re-armable (the verb re-opens status='failed' rows only): re-run "
+                "the work under a new run_key instead",
             ]
             if node.failed_parent:
                 # the dead parent, named on the record (the 3am operator-truth
                 # gap: the cascade stamps metadata.failed_parent with the
                 # parent's id — the line must print it, never send the
                 # operator hunting through the run's other nodes).
-                lines.insert(
-                    1,
-                    f"       the failed parent, NAMED on the record "
-                    f"(metadata.failed_parent): {node.failed_parent}",
+                named = (
+                    "       the failed parent, NAMED on the record "
+                    f"(metadata.failed_parent): {node.failed_parent}"
                 )
+                if node.failed_step:
+                    named += f" (step {node.failed_step})"
+                lines.insert(1, named)
             return lines
         else:
             lines = [
@@ -250,24 +265,67 @@ def stuck_lines(node: FlowNodeRow, run_id: str) -> list[str]:
             "result(s) (source: the row's deps_pending counter, jobs.deps_pending)",
             "       remedy: none — the join fires when its parents finalize",
         ]
+    if node.status == "cancelled" and (
+        node.cancelled_parent is not None or node.error_class == CANCEL_ORIGIN_PARENT_CANCELLED
+    ):
+        # the UNREACHABLE JOIN (the swept cancelled-parent class): a cancel
+        # resolves nothing on any edge policy, so this join could never fire
+        # — the sweep terminalized it instead of leaving the run live. The
+        # row is terminal, not a finding waiting on a remedy. The run's own
+        # verdict still derives from every node; the honest next step is a re-run.
+        lines = [
+            f"  {node.step_key}: CANCELLED — "
+            f"{_bounded_line(node.error_class or CANCEL_ORIGIN_PARENT_CANCELLED, 60)} "
+            "(source: the jobs row's status + error_class): a parent of this join "
+            "terminalized CANCELLED and a cancel resolves no edge on any failure "
+            "policy, so the join can never fire — the sweep terminalized the row "
+            "rather than leave the run live forever",
+        ]
+        if node.cancelled_parent:
+            # the cancelled parent, NAMED on the record (the failed_parent
+            # line's own doctrine: never send the operator hunting through the
+            # run's other nodes).
+            named = f"       the cancelled parent, NAMED on the record (metadata.cancelled_parent): {node.cancelled_parent}"
+            if node.cancelled_step:
+                named += f" (step {node.cancelled_step})"
+            lines.insert(1, named)
+        lines.append(
+            "       remedy: none for this terminal row — the run's verdict still "
+            "derives from every node (an unabsorbed failure takes precedence); "
+            "if the work is still needed, re-run under a new run_key"
+        )
+        return lines
     if node.status in ("failed", "crashed", "abandoned"):
         # the derivation folds crashed/abandoned into the failed class (the
         # row-0), and the why-stuck face must fold with it — a '1 crashed'
         # count with no line left the row's story (the WorkerCrashed class, the
-        # reclaim's death record) invisible.
+        # reclaim's death record) invisible. The REMEDY does not fold with it:
+        # ``taskq flows retry`` re-arms ``status = 'failed'`` rows only, so
+        # prescribing it for a crashed/abandoned row is a command that can only
+        # refuse.
         headroom = node.max_attempts - node.attempt
         headroom_note = (
             f" · ladder headroom {headroom} attempt(s) left"
             if headroom > 0
             else " · the ladder is EXHAUSTED (attempt = max_attempts)"
         )
-        return [
+        lines = [
             f"  {node.step_key}: FAILED — {_bounded_line(node.error_class or 'UnknownError', 60)}: "
             f"{_bounded_line(node.error_message)}{headroom_note} "
             "(source: the jobs row's error columns + attempt counters)",
-            f"       remedy: taskq flows retry {run_id} {node.step_key}"
-            "  (re-pends the node and re-opens its blocked closure)",
         ]
+        if node.status == "failed":
+            lines.append(
+                f"       remedy: taskq flows retry {run_id} {node.step_key}"
+                "  (re-pends the node and re-opens its blocked closure)"
+            )
+        else:
+            lines.append(
+                f"       remedy: none for this row — the {node.status} terminal is "
+                "not re-armable (taskq flows retry re-opens status='failed' rows "
+                "only); re-run the work under a new run_key"
+            )
+        return lines
     return []
 
 

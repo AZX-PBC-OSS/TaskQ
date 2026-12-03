@@ -9,10 +9,12 @@ inertness invariant: a row whose ``scheduled_at`` is in the future (the
 signal deadline, the only live timer on it) is invisible to every arm.
 
 The sweep is a lock-first re-derive: ``FOR UPDATE SKIP LOCKED`` the
-join-wait children first, then count un-terminal parents from the edge
-ledger inside the same transaction. In-flight decrements are skipped this
-pass (the healthy worker wins); committed decrements are visible to the
-count. Stale writes impossible by construction — there is no
+join-wait children first, then count the unresolved parent-edges from the
+edge ledger inside the same transaction (an edge resolves only on a
+succeeded parent or a failure terminal its policy absorbs — a cancelled
+parent resolves nothing). In-flight decrements are skipped this pass (the
+healthy worker wins); committed decrements are visible to the count.
+Stale writes impossible by construction — there is no
 snapshot-derived counter write. One batched statement, never one round
 trip per join: the per-join variant measures 14.9 ms @ 200 joins vs the
 unscoped seq-scan 83.7 ms @ 75k
@@ -134,9 +136,16 @@ class SweepResult:
     blocked: int
     reconciled: int
     firable: int
-    #: The heal: fail_closed joins whose parent terminal-failed while
-    #: their own tx2 never ran — blocked-with-reason by this pass.
+    #: The heal: joins whose parent terminal-failed on a non-absorbing edge
+    #: while their own tx2 never ran — blocked-with-reason by this pass. Covers
+    #: the whole failure class (``failed`` / ``crashed`` / ``abandoned``), not
+    #: only a ``fail_closed`` parent's ``failed`` terminal.
     blocked_required: int = 0
+    #: The unreachable join: pending join-wait rows a ``cancelled`` parent left
+    #: with no resolution (a cancel resolves nothing on any policy) —
+    #: terminalized cancelled by this pass with
+    #: ``CancelledByCancelledParent`` and the parent named on the record.
+    cancelled_parent: int = 0
     #: The flow-fenced fix: never-fired join rows whose resolution the flow's own
     #: death fenced (the fire's flow-status leg refuses a terminal flow) —
     #: stamped blocked-with-reason by this pass, never a hanging claimable
@@ -166,13 +175,16 @@ async def sweep_join_rederive(
     flow_dead_blocking_reason: str = BLOCKING_REASON_FLOW_DEAD,
 ) -> SweepResult:
     """The lock-first re-derive arm: one batched statement (lock the
-    join-wait children SKIP LOCKED → count un-terminal parents from the
-    edge ledger → reconcile the cache → block the orphan-parent rows →
-    block the fail-closed joins whose parent terminal-failed (the heal)
-    → stamp the flow-fenced joins (the flow-fenced join fix: a never-fired join row on
-    a TERMINAL flow can never fire again — the fence is not absorption,
-    the arm resolves it blocked-with-reason) → report counts), then the
-    set-based fire arm for the firable set
+    join-wait children SKIP LOCKED → count the unresolved parent-edges
+    from the edge ledger → reconcile the cache → block the orphan-parent
+    rows → block the joins whose parent terminal-failed on a non-absorbing
+    edge (the heal) → stamp the flow-fenced joins (the flow-fenced join
+    fix: a never-fired join row on a TERMINAL flow can never fire again —
+    the fence is not absorption, the arm resolves it blocked-with-reason)
+    → cancel the joins a ``cancelled`` parent left unreachable (no policy
+    resolves a cancelled edge, so the row would otherwise hold its run live
+    and its batch slot forever)
+    → report counts), then the set-based fire arm for the firable set
     (the flow-status leg rides inside the fire statement — a post-cancel
     re-derive refuses; the unfenced variant is pin 5's red, kept forever).
 
@@ -349,6 +361,7 @@ async def sweep_join_rederive(
     return SweepResult(
         blocked=summary["blocked"],
         blocked_required=summary["blocked_required"],
+        cancelled_parent=summary["cancelled_parent"],
         flow_fenced=flow_fenced,
         reconciled=summary["reconciled"],
         firable=firable,

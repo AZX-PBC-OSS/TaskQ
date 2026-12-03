@@ -266,7 +266,7 @@ def test_retries_guide_states_the_workflow_step_budgets() -> None:
             "the stuck-run remedy's manual retry (the manual-retry pin)",
         ),
         (
-            "is live (not terminal-failed), unknown to run",
+            "nothing re-opened: node … is not a re-armable terminal",
             "the kill runbook must quote the retry verb's real refusal",
         ),
     ):

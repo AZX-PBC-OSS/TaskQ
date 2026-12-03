@@ -175,9 +175,13 @@ TERMINAL_SQL_SET: Final[str] = "('succeeded','failed','cancelled','crashed','aba
 #: carried on the row's metadata jsonb, never a new ENUM).
 BLOCKING_REASON_JOIN: Final[str] = "join"
 BLOCKING_REASON_ORPHAN_PARENT: Final[str] = "orphan_parent"
-#: The fail-closed block: a join whose parent terminal-failed — the
-#: joined node's side of the counter is resolved by this stamp (the
-#: rederive locks 'join' rows only); metadata.failed_parent names it.
+#: The failed-parent record: the fail-closed cascade/heal writes it for a
+#: FAILURE terminal (``failed`` / ``crashed`` / ``abandoned``) on a
+#: non-absorbing edge, and the terminal-flow fence also uses it to name a
+#: failure-terminal parent on an absorbing edge. The rederive locks only
+#: 'join' rows; metadata.failed_parent / metadata.failed_step name the parent.
+#: A cancelled parent never stamps it: a cancel resolves nothing, it does not
+#: fail the parent.
 BLOCKING_REASON_FAILED_PARENT: Final[str] = "failed_parent"
 #: The loudness stamp: a fired join whose reducer body resolved
 #: nowhere — the consumers' delivery continues (the delivery contract),

@@ -234,6 +234,7 @@ class ScriptConn:
             return {
                 "blocked": 0,
                 "blocked_required": 0,
+                "cancelled_parent": 0,
                 "flow_fenced": 0,
                 "reconciled": 0,
                 "firable": 0,

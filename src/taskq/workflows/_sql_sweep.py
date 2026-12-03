@@ -9,14 +9,24 @@ from __future__ import annotations
 
 from taskq._sql_render import render as shared_render
 from taskq.backend._sql_fragments import RECLAIM_CANCEL_LADDER_SQL, WORKFLOW_NODE_ROW_SQL
-from taskq.workflows._sql_status import released_run_slots_cte
+from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED
+from taskq.workflows._sql_status import (
+    FAILURE_TERMINAL_STATUSES_SQL,
+    join_parent_failed_required_predicate,
+    join_parent_unresolved_predicate,
+    released_run_slots_cte,
+)
 
 # The sweep's lock-first re-derive — one batched statement. The fanout
 # shape beats the per-join round-trip variant on measure: 14.9 ms @ 200
 # joins vs the unscoped seq-scan 83.7 ms @ 75k
 # (``.measurements/runs/sweep-cost-scale-curve-*.json``). Lock first (for
-# UPDATE skip locked the join-wait children), then count un-terminal
-# parents from the edge ledger inside the same transaction. In-flight
+# UPDATE skip locked the join-wait children), then count the UNRESOLVED
+# parent-edges from the edge ledger inside the same transaction — an edge
+# resolves only on a succeeded parent, or a failure terminal the edge's
+# policy absorbs (``_sql_status.join_parent_unresolved_predicate``: a
+# cancelled parent resolves nothing on every policy, and a failure terminal
+# on a non-absorbing edge never counts toward the fire). In-flight
 # decrements are skipped this pass (the healthy worker wins); committed
 # decrements are visible to the count. Stale writes impossible by
 # construction: there is no snapshot-derived counter write — the
@@ -33,7 +43,8 @@ from taskq.workflows._sql_status import released_run_slots_cte
 # and an edge-less live row defers while another live row can still
 # write its edge (a static consumer of a fork-spawned join is born that
 # way — the nested fork's edge is the only thing that releases it).
-REDERIVE_SWEEP_SQL = """\
+REDERIVE_SWEEP_SQL = (
+    """\
 WITH locked AS (
     SELECT c.id, c.step_key, c.metadata->>'flow_id' AS flow_id, c.deps_pending,
            c.metadata->'reserved_parents' AS reserved_parents
@@ -57,24 +68,42 @@ counts AS (
            l.flow_id AS flow_id,
            count(*) FILTER (WHERE e.child_id IS NOT NULL) AS edge_count,
            count(*) FILTER (WHERE e.child_id IS NOT NULL AND p.id IS NULL) AS missing_parents,
+           -- the shared unresolved-parent-edge predicate (_sql_status.py):
+           -- only a succeeded parent on any policy, or a failure terminal
+           -- on an absorbing edge, counts as resolved — a cancelled parent
+           -- resolves nothing on every policy, and a failure terminal on a
+           -- non-absorbing edge stays unresolved (the direct path's
+           -- zero-guard, one spelling for both sweep statements).
            count(*) FILTER (
                WHERE e.child_id IS NOT NULL
                  AND p.id IS NOT NULL
-                 AND p.status NOT IN {terminal}
+                 AND __unresolved_parent_edge__
            ) AS unterminal,
-           -- the propagation's compose: a FAILED parent on a FAIL_CLOSED edge never
-           -- fires the join — the heal resolves it the way the direct
-           -- path's cascade would have (the crash window ate the child's
-           -- tx2): the blocked_required arm stamps it, the firable arm
-           -- excludes it. A collect join's failed parent is RESOLVED
-           -- (terminal — the fan-in landed at its finalize); the count
-           -- above is all it reads.
+           -- the failed-required companion: a failure terminal on a
+           -- non-absorbing edge never fires the join — the heal resolves
+           -- it the way the direct path's cascade would have (the crash
+           -- window ate the child's tx2): the blocked_required arm stamps
+           -- it, the firable arm excludes it. A collect/maybe join's
+           -- failure-terminal parent is RESOLVED whichever writer settled
+           -- the parent (the policy absorbs it); the count above is all it
+           -- reads. 'cancelled' is NOT failed-required — a cancelled parent
+           -- resolves nothing, it does not fail the parent — so the arm
+           -- below owns that row instead.
            count(*) FILTER (
                WHERE e.child_id IS NOT NULL
                  AND p.id IS NOT NULL
-                 AND p.status = 'failed'
-                 AND e.failure_policy = 'fail_closed'
-           ) AS failed_required
+                 AND __failed_required_parent_edge__
+           ) AS failed_required,
+           -- the third cell of the contract: a cancelled parent resolves
+           -- nothing on ANY policy, so an edge naming one can never deliver
+           -- this join's fan-in. The cancelled_parent arm below terminalizes
+           -- such a row; this count is its trigger, so every other arm can
+           -- stand down for it.
+           count(*) FILTER (
+               WHERE e.child_id IS NOT NULL
+                 AND p.id IS NOT NULL
+                 AND p.status = 'cancelled'
+           ) AS cancelled_parents
     FROM locked l
     -- LEFT-JOIN, not INNER: a join-wait row with NO edge rows (a public
     -- path that never wrote its edges) must be ENUMERATED — the inner
@@ -164,19 +193,31 @@ blocked AS (
       AND NOT j.metadata @> '{{"blocking_reason": "orphan_parent"}}'::jsonb
     RETURNING j.id
 ),
--- the heal: the fail_closed join whose parent TERMINAL-FAILED while
--- this join's own tx2 never ran (the crash window) — the same
+-- the heal: the join whose parent TERMINAL-FAILED on a non-absorbing edge
+-- while this join's own tx2 never ran (the crash window) — the same
 -- blocked-with-reason resolution the direct path's cascade stamps, so
--- the record never shows a hanging join whatever process healed.
+-- the record never shows a hanging join whatever process healed. The
+-- parent that caused it is NAMED beside the reason ('failed_parent' alone
+-- sends the responder hunting through the run's other nodes), which is the
+-- same attribution the flow-fenced arm below carries.
 blocked_required AS (
     UPDATE {schema}.jobs j
-    SET metadata = jsonb_set(
-            j.metadata,
-            '{{blocking_reason}}',
-            to_jsonb($3::text),
-            true
-        )
+    SET metadata = j.metadata
+        || jsonb_build_object(
+               'blocking_reason', $3::text,
+               'failed_parent', cp.parent_id,
+               'failed_step', cp.step_key
+           )
     FROM counts c
+    LEFT JOIN LATERAL (
+        SELECT p.id AS parent_id, p.step_key
+        FROM {schema}.wf_edge e
+        JOIN {schema}.jobs p ON p.id = e.parent_id
+        WHERE e.child_id = c.child_id
+          AND __failed_required_parent_edge__
+        ORDER BY p.id
+        LIMIT 1
+    ) cp ON true
     WHERE j.id = c.child_id
       AND c.failed_required > 0
       AND c.missing_parents = 0
@@ -184,16 +225,99 @@ blocked_required AS (
       AND NOT j.metadata @> '{{"blocking_reason": "failed_parent"}}'::jsonb
     RETURNING j.id
 ),
+-- THE UNREACHABLE JOIN: a pending join-wait row whose parent terminalized
+-- 'cancelled'. A cancel resolves nothing on any policy (the shared
+-- unresolved-edge predicate above), so no other arm can progress the row:
+-- without this one the row rests pending with its counter reserved for the
+-- life of the run — it holds the root 'live' forever (root maintenance's
+-- has_live), reconstructs as 'blocked' instead of the cancel the rows
+-- report, and, because uuidv7 ids are time-ordered, sits permanently at the
+-- head of jobs_wf_join_fire_probe_idx until a whole batch of them starves
+-- every newer join fleet-wide.
+--
+-- The resolution is the row's OWN terminal, not a new blocked stamp: a
+-- pending row with any stamp is still live to every liveness read (root
+-- maintenance, NodeView.is_blocked_row, the prune root-guard), so the run
+-- could never finish. Terminalizing uses machinery every reader already
+-- has — the row leaves the join-wait index at once, nests (a downstream
+-- join's parent is now cancelled, so the next pass cancels it too), and the
+-- deferred sibling tx2 cannot resurrect it (DECREMENT_SQL / FIRE_SQL both
+-- guard ``status = 'pending'``).
+--
+-- Live flows only: a flow that is ALREADY terminal is the flow_fenced arm's
+-- (below), whose 'flow_dead'/'failed_parent' resolution is the truthful one.
+-- ``deps_pending`` records the write-time edge ledger (``c.unterminal``)
+-- under this row's own lock, the reconciled arm's own rule — never a
+-- snapshot-derived hand-zero. ``blocking_reason`` stays 'join' as the
+-- joined-row family discriminator every fired/terminal join row carries (the
+-- map-progress readers exclude the family by it); every block classification
+-- gates that marker on ``status = 'pending'``, so a cancelled row is never
+-- classified as waiting. ``wf_emit_reservation`` is dropped: no emit of this
+-- join can ever commit, and holding the reservation would pin capacity for a
+-- run that is ending.
+cancelled_parent AS (
+    UPDATE {schema}.jobs j
+    SET status = 'cancelled'::"{schema}".job_status,
+        finished_at = clock_timestamp(),
+        deps_pending = c.unterminal::smallint,
+        error_class = '__cancelled_parent_class__',
+        metadata = (j.metadata - 'wf_emit_reservation')
+            || jsonb_build_object(
+                   'cancelled_parent', cp.parent_id,
+                   'cancelled_step', cp.step_key
+               )
+    FROM counts c
+    LEFT JOIN LATERAL (
+        SELECT p.id AS parent_id, p.step_key
+        FROM {schema}.wf_edge e
+        JOIN {schema}.jobs p ON p.id = e.parent_id
+        WHERE e.child_id = c.child_id
+          AND p.status = 'cancelled'
+        ORDER BY p.id
+        LIMIT 1
+    ) cp ON true
+    WHERE j.id = c.child_id
+      AND c.cancelled_parents > 0
+      AND c.failed_required = 0
+      AND c.missing_parents = 0
+      AND c.edge_count > 0
+      AND j.deps_pending > 0
+      AND NOT EXISTS (
+          SELECT 1 FROM {schema}.wf_join_fire fire WHERE fire.join_job_id = j.id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM {schema}.jobs f
+          WHERE f.id = (c.flow_id)::uuid
+            AND f.step_key = '__flow__'
+            AND f.status IN {terminal}
+      )
+    RETURNING j.id, j.error_class, j.metadata
+),
+-- The transition's audit row rides the same statement (a terminal write an
+-- events reader cannot see never happened — the reap arm's own rule).
+cancelled_parent_events AS (
+    INSERT INTO {schema}.job_events (job_id, occurred_at, kind, detail)
+    SELECT cp.id, clock_timestamp(), 'state_change',
+           jsonb_build_object(
+               'from_state', 'pending',
+               'to_state', 'cancelled',
+               'error_class', cp.error_class,
+               'cancelled_parent', cp.metadata->>'cancelled_parent',
+               'cancelled_step', cp.metadata->>'cancelled_step'
+           )
+    FROM cancelled_parent cp
+),
 -- A never-fired
 -- join row whose resolution the flow's own death fenced — the fire's
 -- flow-status leg refuses a terminal flow, so this row can never fire
 -- again; without the stamp the sweep's recount would RECONCILE
 -- its counter to 0, leaving a claimable never-fired join row on a failed
 -- flow. The fence is not absorption: the resolution the direct path's
--- cascade stamps is stamped HERE — 'failed_parent' naming the failed
--- parent when one exists (a fenced collect's failed parent IS the
--- cause), 'flow_dead' when the parents terminalized fine and the fire
--- the flow's death fenced was the join's last resort. The reconciled and
+-- cascade stamps is stamped HERE — 'failed_parent' naming any parent that
+-- reached a failure terminal (including a fenced collect/maybe parent),
+-- 'flow_dead' when the parents terminalized without a failure and the fire
+-- the flow's death fenced was the
+-- join's last resort. The reconciled and
 -- firable arms exclude the stamped rows (a stamped row is resolved: the
 -- dead-run rescan ends here).
 --
@@ -243,7 +367,7 @@ flow_fenced AS (
             FROM {schema}.wf_edge e
             JOIN {schema}.jobs p ON p.id = e.parent_id
             WHERE e.child_id = jj.id
-              AND p.status = 'failed'
+              AND p.status IN __failure_terminal_statuses__
             ORDER BY p.id
             LIMIT 1
         ) fp ON true
@@ -262,6 +386,7 @@ flow_fenced AS (
           -- blocked_required exclusion is the load-bearing one.
           AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.id = jj.id)
           AND NOT EXISTS (SELECT 1 FROM blocked_required br WHERE br.id = jj.id)
+          AND NOT EXISTS (SELECT 1 FROM cancelled_parent cp WHERE cp.id = jj.id)
         ORDER BY jj.id
         FOR UPDATE OF jj SKIP LOCKED
     ) cand
@@ -282,6 +407,7 @@ reconciled AS (
       AND NOT r.unwritten
       AND j.deps_pending <= c.edge_count
       AND NOT EXISTS (SELECT 1 FROM flow_fenced ff WHERE ff.id = j.id)
+      AND NOT EXISTS (SELECT 1 FROM cancelled_parent cp WHERE cp.id = j.id)
       AND j.deps_pending <> c.unterminal::smallint
     RETURNING j.id
 ),
@@ -293,8 +419,11 @@ firable AS (
     WHERE c.edge_count > 0
       AND c.missing_parents = 0
       AND c.unterminal = 0
-      -- A fail_closed join with a failed parent is never firable:
-      -- the blocked_required arm owns its resolution.
+      -- A join no parent can resolve is the cancelled_parent arm's: it is
+      -- already terminal, never firable.
+      AND c.cancelled_parents = 0
+      -- A join whose parent terminal-failed on a non-absorbing edge is never
+      -- firable: the blocked_required arm owns its resolution.
       AND c.failed_required = 0
       -- Nor is a row still holding a dep the ledger has not seen.
       AND NOT r.unwritten
@@ -306,10 +435,15 @@ firable AS (
 SELECT
     (SELECT count(*) FROM blocked) AS blocked,
     (SELECT count(*) FROM blocked_required) AS blocked_required,
+    (SELECT count(*) FROM cancelled_parent) AS cancelled_parent,
     (SELECT count(*) FROM flow_fenced) AS flow_fenced,
     (SELECT count(*) FROM reconciled) AS reconciled,
     (SELECT count(*) FROM firable) AS firable
-"""
+""".replace("__unresolved_parent_edge__", join_parent_unresolved_predicate("p", "e"))
+    .replace("__failed_required_parent_edge__", join_parent_failed_required_predicate("p", "e"))
+    .replace("__failure_terminal_statuses__", FAILURE_TERMINAL_STATUSES_SQL)
+    .replace("__cancelled_parent_class__", CANCEL_ORIGIN_PARENT_CANCELLED)
+)
 
 
 # The sweep's fire arm: set-based (never one round trip per join — the
@@ -353,20 +487,26 @@ counts AS (
     SELECT l.id AS child_id,
            count(*) FILTER (WHERE e.child_id IS NOT NULL) AS edge_count,
            count(*) FILTER (WHERE e.child_id IS NOT NULL AND p.id IS NULL) AS missing_parents,
+           -- the shared unresolved-parent-edge predicate (the rederive's
+           -- counts CTE, one spelling): a cancelled parent resolves
+           -- nothing and a failure terminal on a non-absorbing edge stays
+           -- unresolved, so neither can ever make this row firable.
            count(*) FILTER (
                WHERE e.child_id IS NOT NULL
                  AND p.id IS NOT NULL
-                 AND p.status NOT IN {terminal}
+                 AND __unresolved_parent_edge__
            ) AS unterminal,
-           -- The propagation: a failed parent on a fail_closed edge never fires (the
-           -- rederive's blocked_required arm owns that row's resolution;
-           -- the fire arm excludes it from the firable set — the same
-           -- guard, stated twice because both statements re-derive).
+           -- The propagation: a failure terminal on a non-absorbing edge
+           -- never fires (the rederive's blocked_required arm owns that
+           -- row's resolution; the fire arm excludes it from the firable
+           -- set — the same guard, stated twice because both statements
+           -- re-derive). 'cancelled' is not failed-required and never
+           -- reconciles: the rederive terminalizes such a row, so it is out
+           -- of this statement's pending window entirely.
            count(*) FILTER (
                WHERE e.child_id IS NOT NULL
                  AND p.id IS NOT NULL
-                 AND p.status = 'failed'
-                 AND e.failure_policy = 'fail_closed'
+                 AND __failed_required_parent_edge__
            ) AS failed_required
     FROM locked l
     -- LEFT-JOIN, not INNER (the rederive arm's hardened shape): an
@@ -439,7 +579,9 @@ SELECT w.join_job_id, w.step_key, w.flow_id, w.fire_id, j.trace_id,
 FROM wins w
 JOIN {schema}.jobs j ON j.id = w.join_job_id
 JOIN {schema}.jobs root ON root.id = w.flow_id
-"""
+""".replace("__unresolved_parent_edge__", join_parent_unresolved_predicate("p", "e")).replace(
+    "__failed_required_parent_edge__", join_parent_failed_required_predicate("p", "e")
+)
 
 
 OUTBOX_FETCH_UNDELIVERED_SQL = """\

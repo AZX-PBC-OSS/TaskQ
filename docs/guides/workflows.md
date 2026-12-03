@@ -274,6 +274,42 @@ cache is a cache; the ledger is the truth — a >32767-unterminal recount
 needs the counter's own widening before it can reconcile), so a genuinely
 huge fan-in is a schema conversation, not a knob.
 
+## The unreachable join: a cancelled parent
+
+A parent that terminalizes `cancelled` resolves NO edge: a cancel is not a
+result, so neither the fire nor the counter's reconciliation may treat it as
+one, on any failure policy. That leaves a pending join-wait row nothing can
+progress — so the sweep resolves it explicitly. The `cancelled_parent` arm
+in `REDERIVE_SWEEP_SQL` terminalizes the join row:
+
+* `status='cancelled'`, `finished_at` set, `deps_pending` recording the
+  write-time unresolved-edge count;
+* `error_class='CancelledByCancelledParent'` — the graph origin, never the
+  operator's `WorkflowCancelled` (see
+  [cancellation.md](cancellation.md#why-it-stopped-the-cancel-origin-marker));
+* `metadata.cancelled_parent` / `metadata.cancelled_step` naming the
+  cancelled parent, and a `state_change` event on the row's timeline;
+* `blocking_reason` KEPT as `'join'` — the joined-row family marker every
+  fired and terminal join row carries (the map-progress readers exclude the
+  family by it). It denotes an ACTIVE join-wait only while `status` is
+  `pending`; every block classification in the derivation and the SQL gates
+  on that status, so a cancelled join is never counted as blocked.
+
+The run then converges once its other live work finishes: with no live row
+left, the maintenance derivation derives the root `cancelled` unless an
+unabsorbed node failure takes precedence and derives `failed` — matching what
+the rows say. Nested joins follow on later passes (the upstream join is now
+the cancelled parent of the next one), and the row leaves
+`jobs_wf_join_fire_probe_idx` immediately, so a batch of unreachable joins
+cannot starve newer ones. Terminalizing rather than leaving a stamped
+`pending` row is what makes that possible: a pending row is live to every
+liveness read (root maintenance, `NodeView.is_blocked_row`, the retention
+root-guard), so a stamp alone could never let the run finish.
+
+**The remedy is a re-run, not a retry.** The cancelled parent is not
+re-armable, so `taskq flows retry` cannot reopen the path; if the work is
+still needed, start a new run under a new `run_key`.
+
 ## The failed-parent propagation
 
 A parent's TERMINAL failure — the retry ladder EXHAUSTED, or a
@@ -299,8 +335,11 @@ transition set, ONE statement in the failing child's tx2:
 
 The sweep composes: a child whose tx1 committed the terminal failure but
 whose tx2 never ran (the crash window) is healed by the rederive arm's
-`failed_required` count — the fail_closed join is blocked-with-reason by
-the HEAL, never fired over the failed parent.
+`failed_required` count — a join whose parent reached ANY failure terminal
+(`failed`, `crashed`, `abandoned`) on a non-absorbing edge is
+blocked-with-reason by the HEAL, never fired over that parent, and the
+parent's id and step key are stamped beside the reason
+(`metadata.failed_parent` / `metadata.failed_step`).
 
 **The terminal-failure trigger:** the peer-cascade fires only on TERMINAL failure — a
 child mid-ladder does not trigger it (a ladder retry emits no terminal, P3
@@ -827,9 +866,10 @@ backend that implements only the legacy maintenance surface keeps the
 arms off):
 
 * `wf_join_rederive` — the lock-first re-derive (`FOR UPDATE SKIP LOCKED`
-  the join-wait children, count un-terminal parents from the edge ledger,
-  reconcile the cache, stamp orphans, fire the firable) + the set-based
-  fire;
+  the join-wait children, count the unresolved parent-edges from the edge
+  ledger — an edge resolves only on a succeeded parent, or on a failure
+  terminal its declared policy absorbs — reconcile the cache, stamp
+  orphans, fire the firable) + the set-based fire;
 * `wf_signal_sweep` — the held rows' clock: the expiry arm (an overdue
   `timeout_s` hold → the defined `abandoned` state, one batch of 100 per
   tick) and the timer arm (`__timer__` holds due now → resolved
@@ -3792,7 +3832,7 @@ A workflow is stuck. The order of questions:
 1. **What is the run's state?** `taskq flows status <run_id>` — the derivation over the node rows; every stuck node names its waiting-on state + its remedy. The root row's own status is a CACHE (the rows are the truth — the page says so beside the derived status).
 2. **Is it waiting on a human?** `taskq flows holds <run_id>` — the pending holds with their deadlines. A hold with NO deadline is the W1 warning's subject (a workflow that waits forever on a human is a support ticket — the deadline is `timeout_s=`, explicit). The operator's reply: `taskq flows resolve <hold_id> '<json>' --app myapp.workflows:app` (the payload validates through the hold's declared models before anything moves; a wrong shape is refused and the hold survives).
 3. **Is a node failed?** The status names it + its claim headroom (`attempt` vs `max_attempts`; the CLI labels it "ladder headroom", but on a workflow step it is the crash reclaim's budget, and the body-failure ladder counts `failed` ledger rows: [retries.md §12](retries.md#12-crash-vs-shutdown-what-happens-to-the-attempt-count)). The manual resume: `taskq flows retry <run_id> <node>` — the ledger is KEPT (the spent attempts stay recorded), neither count resets (a transient node whose ladder ran out gets one more body attempt, and its first crash is terminal), the blocked closure re-opens.
-4. **Is it a join that can never fire?** The status renders the join-wait rows with the deps counter. A join blocked `failed_parent` re-opens when the failed parent's retry lands; a join blocked `orphan_parent`/`flow_dead` is the fence's record — see the failure-propagation section.
+4. **Is it a join that can never fire?** The status renders the join-wait rows with the deps counter. A join blocked `failed_parent` re-opens when the failed parent's retry lands (a parent that ended `crashed`/`abandoned` is not re-armable — re-run instead); a join blocked `orphan_parent`/`flow_dead` is the fence's record — see the failure-propagation section. A join over a CANCELLED parent is not left waiting at all: the sweep terminalizes it `cancelled` with `error_class='CancelledByCancelledParent'`, so the run converges and `taskq flows status` names the cancelled parent.
 5. **Still stuck?** The admin's run page renders the SAME derivation + the node panel's attempt ledger + the audit trail. The rows-alone law: if the CLI and the page disagree, the ROWS decide — file it as a defect with both outputs.
 6. **Is the work slow or is the holder dead? (the stuck-vs-slow triage.)** A body that hangs inside its own code (a long wait, a dead dependency) is never a stuck finding — its row is `running`, which no why-stuck arm names. `flows status` gives running rows their own face: each running row older than a minute prints its running AGE (since `started_at`) and the lease check. The lease check is the verdict:
    - `taskq job show <job_id>` on a `running` row prints the lease face (`locked_by_worker`, `last_heartbeat_at`, `lock_expires_at`). A FRESH lease is work in progress — slow is slow. A LAPSED lease is a dead holder — the row says so (`lease: LAPSED ... the holder is presumed DEAD`).
@@ -3829,7 +3869,7 @@ Every workflow fact is a row in the same database; the CLI and the explorer are 
 
 - A node row's `status` is the vanilla jobs vocabulary: `pending`, `scheduled`, `running`, `succeeded`, `failed`, `cancelled`, `crashed`, `abandoned`. Two derived pending SHAPES exist — join-wait (`pending` + `deps_pending > 0`) and held (`pending` + the unresolved `wf_signals` row). `crashed`/`abandoned` are TERMINALS (zero outbound transitions; the derivation folds them into the failed class).
 - The run status is DERIVED from the node rows: `running` (any node live or a cancel in flight) → `failed` (any unabsorbed failure) → `blocked` (any hold, join-wait, or blocked row) → `complete` → `cancelled` → `pending`. The root row's own `status` is a CACHE of this derivation.
-- `metadata.blocking_reason` (why a pending row cannot be claimed): `join` — a HEALTHY join-wait (fires when its parents finalize); `failed_parent` — a fail_closed parent finalized as FAILURE (the parent's id is stamped beside it in `metadata.failed_parent`); `orphan_parent` — the rederive arm found join-wait rows with no edges (the belt-and-suspenders stamp); `flow_dead` — the fence's record: the flow died and the join can never fire; `body_unavailable` — a fired join whose body never resolved in any worker's process (the delivery CONTINUED; the warning is the record).
+- `metadata.blocking_reason` (why a pending row cannot be claimed): `join` — a HEALTHY join-wait (fires when its parents finalize); `failed_parent` — a parent reached a failure terminal (`failed`, `crashed`, `abandoned`), either on a non-absorbing (fail-closed) edge or as the terminal-flow fence's attribution on an absorbing edge (the parent's id and step key are stamped beside it in `metadata.failed_parent` / `metadata.failed_step`); `orphan_parent` — the rederive arm found join-wait rows with no edges (the belt-and-suspenders stamp); `flow_dead` — the fence's record: the flow died and the join can never fire; `body_unavailable` — a fired join whose body never resolved in any worker's process (the delivery CONTINUED; the warning is the record). The markers describe a `pending` row's reason; a join that reached a terminal status keeps `'join'` as the joined-row family marker (a swept unreachable join is `cancelled` + `error_class='CancelledByCancelledParent'`).
 
 ## §7.2 — the audit recipe: "what did this run actually do?"
 

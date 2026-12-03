@@ -4743,6 +4743,9 @@ async def _flows_status(
             job_id=str(row["id"]),
             started_at=row["started_at"],
             failed_parent=row["failed_parent"],
+            failed_step=row["failed_step"],
+            cancelled_parent=row["cancelled_parent"],
+            cancelled_step=row["cancelled_step"],
             lock_expires_at=row["lock_expires_at"],
             last_heartbeat_at=row["last_heartbeat_at"],
             hold=(
@@ -5316,8 +5319,11 @@ def flows_retry(
             )
         else:
             typer.echo(
-                f"nothing re-opened: node {node!r} is live (not terminal-failed), "
-                f"unknown to run {parsed}, or is the run's own root — the root key "
+                f"nothing re-opened: node {node!r} is not a re-armable "
+                f"terminal ('failed' is the only status this verb re-opens — a "
+                "succeeded/cancelled/crashed/abandoned or still-live row is "
+                f"left as it is), unknown to run {parsed}, or is the run's own "
+                "root — the root key "
                 "'__flow__' is refused; re-run the flow instead of the root node",
                 err=True,
             )

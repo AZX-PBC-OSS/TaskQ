@@ -969,17 +969,25 @@ paths = [
     #    block/peers/flow
     #    arms + the absorbed decrement's policy filter + the fan-in cap's
     #    three arms (_sql_finalize), the rederive's blocked_required +
-    #    flow-fenced arms (_sql_sweep), the absorbed predicate +
-    #    maintenance leg (_sql_status), the expiry arm's guard + the
+    #    flow-fenced + cancelled_parent (+ cancelled_parent_events /
+    #    cancelled_parents) arms and the shared join parent-edge predicates
+    #    (_sql_sweep), the absorbed predicate + the child-unfenced predicate
+    #    (_child_unfenced_predicate) + the maintenance leg's root-cancel
+    #    origin stamping (_sql_status), the expiry arm's guard + the
     #    rolling-deploy tolerance (backend/_sweeps), the candidate
     #    predicate's guard (worker/_leader_shared). Reproducible run (the
-    #    killers are the propagation/status/sweeper/pruner pin families):
+    #    killers are the propagation/status/sweeper/pruner pin families plus
+    #    the join-edge and swept-cancelled behavioural pins):
     #
     #   uv run pytest --gremlins --gremlin-executor=subprocess \
     #       tests/test_wf_propagation_pins.py tests/test_wf_status_pins.py \
     #       tests/test_wf_sweep_pins.py tests/test_wf_pruner_pins.py \
     #       tests/test_wf_pre_workflow_tolerance_pins.py \
     #       tests/test_wf_cancel_contract_pins.py \
+    #       tests/test_wf_join_edge_contract_pins.py \
+    #       tests/test_wf_sweep_terminal_accounting.py \
+    #       tests/test_wf_sweep_cancelled_parent_and_attribution.py \
+    #       tests/test_wf_sweep_terminal_race_probe.py \
     #       --gremlin-report=console,json
     "src/taskq/workflows/_sql_finalize.py",
     "src/taskq/workflows/_sql_sweep.py",

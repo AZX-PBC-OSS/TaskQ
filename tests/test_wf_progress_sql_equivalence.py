@@ -39,6 +39,7 @@ import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
+from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED
 from taskq.workflows._sql import (
     BLOCKING_REASON_BODY_UNAVAILABLE,
     BLOCKING_REASON_FAILED_PARENT,
@@ -100,13 +101,17 @@ VALUES ($1, 'wf', 'default', '{{}}'::jsonb, 0, 3, 'transient',
 #: The absorption variants each shape is exercised under. ``None`` means no
 #: edge leaves the node; a reason seeds a ``pending`` child fenced with that
 #: terminal stamp (the fan-in can never be delivered); ``absorbing`` seeds a
-#: real succeeded child. Every fenced reason the writers stamp is covered.
+#: real succeeded child. Every fenced reason the writers stamp is covered,
+#: including the sweep's own cancel origin (a child the sweep terminalized
+#: ``cancelled`` with ``CancelledByCancelledParent`` — the predicate's second
+#: leg, which no ``blocking_reason`` stamp represents).
 _ABSORPTION_VARIANTS: tuple[tuple[str, str | None], ...] = (
     ("none", None),
     ("absorbing", None),
     ("fenced_failed_parent", "failed_parent"),
     ("fenced_orphan_parent", "orphan_parent"),
     ("fenced_flow_dead", "flow_dead"),
+    ("fenced_swept_cancelled", "join"),
 )
 
 
@@ -144,6 +149,7 @@ async def test_sampler_state_classification_matches_the_derivation(
 
     ordinal = 0
     cancel_phase_rows: list[uuid.UUID] = []
+    swept_cancelled_rows: list[uuid.UUID] = []
     for status in _STATUSES:
         for deps in (0, 1):
             for reason in _REASONS:
@@ -170,6 +176,19 @@ async def test_sampler_state_classification_matches_the_derivation(
                                 if fence_reason is None:
                                     _add(child_id, "succeeded", f"{step}_child", {})
                                     helper_states.append("complete")
+                                elif absorption == "fenced_swept_cancelled":
+                                    # The sweep's cancel origin: a cancelled join
+                                    # row (error_class set below), never a
+                                    # pending stamp — the predicate's second
+                                    # leg.
+                                    _add(
+                                        child_id,
+                                        "cancelled",
+                                        f"{step}_child",
+                                        {"blocking_reason": fence_reason},
+                                    )
+                                    swept_cancelled_rows.append(child_id)
+                                    helper_states.append("cancelled")
                                 else:
                                     # The fence's record: a child waiting on a
                                     # terminal reason never delivers the fan-in.
@@ -201,6 +220,11 @@ async def test_sampler_state_classification_matches_the_derivation(
     await wf_conn.execute(
         f'UPDATE "{wf_schema}".jobs SET cancel_phase = 1 WHERE id = ANY($1::uuid[])',  # noqa: S608  # Why: the schema is the module fixture's validated identifier; the id list is a bind parameter.
         cancel_phase_rows,
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET error_class = $2 WHERE id = ANY($1::uuid[])',  # noqa: S608  # Why: the schema is the module fixture's validated identifier; every value is a bind parameter.
+        swept_cancelled_rows,
+        CANCEL_ORIGIN_PARENT_CANCELLED,
     )
 
     # ── the oracle: the reference derivation's own per-row projection ──

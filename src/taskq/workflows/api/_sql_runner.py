@@ -784,10 +784,17 @@ WHERE (metadata->>'flow_id')::uuid = $1
 """
 
 #: a terminal-failed root returns to running (the manual resume's own
-#: linearization; a cancelled root stays closed).
+#: linearization; a cancelled root stays closed). The failure episode's marker
+#: and message are cleared with it — a reopened root is a live run again, so a
+#: stale ``UnabsorbedNodeFailure`` / ``CancelledByPeerFailure`` must not survive
+#: onto the next terminal verdict (the same fresh-episode reset the node CAS
+#: above applies). The ``WHERE`` matches ``status = 'failed'`` only, so an
+#: operator cancel's marker can never be cleared here.
 RETRY_FLOW_REOPEN_SQL_TEMPLATE = """
 UPDATE {schema}.jobs
 SET status = 'running', finished_at = NULL,
+    error_class = NULL,
+    error_message = NULL,
     run_epoch = COALESCE(run_epoch, 0) + 1
 WHERE id = $1
   AND status = 'failed'

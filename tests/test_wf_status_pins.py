@@ -219,8 +219,10 @@ async def test_reconstruction_two_sources_rows_only(
     )
 
     # no cache anywhere — the reconstruction is a pure read. The sweep's pass
-    # runs first (the rederive resolves the join: both parents terminal — the
-    # fired join is claimable, never blocked).
+    # runs first: it resolves the join (both parents terminal, one of them
+    # cancelled — no policy resolves a cancelled edge, so the sweep cancels
+    # the unreachable join row rather than leaving it pending and the run
+    # live).
     await sweep_join_rederive(module_pg_pool, wf_sql)
     reconstructed = await reconstruct_workflow_status(wf_conn, wf_sql, flow_id)
     propagation_redlog.red(
