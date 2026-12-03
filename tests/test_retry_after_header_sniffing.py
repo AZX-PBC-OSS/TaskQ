@@ -517,10 +517,8 @@ def test_allocation_pin_has_teeth() -> None:
     appended to per exception, never released) is run through the pin's
     own harness — the scenario asserts the pin's statistic EXCEEDS its
     budget, i.e. the pin reds on this hardware, without depending on
-    absolute speed. (A transient per-call allocation is freed by
-    refcount before tracemalloc's current-size can see it — that class
-    belongs to the perf gate in tests/perf/, whose relative budget
-    trips on the cost-class change.)"""
+    absolute speed. The assertion covers allocations retained through the
+    trace snapshot."""
     leaked: list[dict[str, int]] = []
 
     def leaky_miss_path(exc: BaseException, attempt: int) -> RetryOverride | None:

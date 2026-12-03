@@ -217,8 +217,7 @@ def test_queues_reset_independently() -> None:
 
 def test_reset_seconds_zero_disables_the_cursor() -> None:
     """``reset_seconds=0`` is the documented off switch: the cursor neither
-    stores nor bounds, the claim path runs the naive shape. The A/B
-    harness and opting-out operators both ride this."""
+    stores nor bounds, and the claim path runs the naive shape."""
     clock = _ManualClock()
     cursor = ClaimCursor(reset_seconds=0.0, clock=clock, jitter=lambda: 1.0)
 
@@ -258,13 +257,8 @@ def test_the_effective_window_is_the_knob_times_the_jitter_factor(
 
 
 def test_the_shipped_default_reset_is_the_documented_constant() -> None:
-    """The MECHANISM's cadence is the documented 60s constant (the class
-    default; the stranding bound the runbook quotes is this number). The
-    SETTINGS default is 0 - the opt-in posture: the A/B harness measured
-    the cursor's full-path win as plan-dependent on this codebase's
-    multi-surface claim CTE, so the bounded-stranding trade ships off
-    (see the settings field's description); the mechanism stays at
-    brandur's cadence for the fleets that opt in."""
+    """The mechanism defaults to a 60s reset cadence. The settings default
+    is 0 because the cursor is opt-in; enabling it uses this cadence."""
     assert CLAIM_CURSOR_RESET_SECONDS == 60.0
     clock = _ManualClock()
     cursor = ClaimCursor(clock=clock, jitter=lambda: 1.0)
@@ -288,9 +282,8 @@ def test_the_settings_default_is_the_opt_in_posture(
     default = settings.claim_cursor_reset_seconds
     assert default == 0.0, (
         "the settings default must be the opt-in posture (0 = disabled): "
-        "the A/B harness measured the cursor's full-path win as "
-        "plan-dependent, and a default-on selection predicate that buys "
-        "no robust end-to-end win is a pure stranding risk"
+        "the cursor's full-path benefit is plan-dependent, and enabling "
+        "the selection predicate unconditionally adds stranding risk"
     )
     assert default != CLAIM_CURSOR_RESET_SECONDS, (
         "the SETTINGS default (off) and the MECHANISM cadence (60s) are "

@@ -1653,8 +1653,7 @@ __WF_FENCE__
 # exists for (the guard's own registration of this constant keeps the
 # resolution honest - if the plain render and this fragment drift apart,
 # that registration reds). The cursor render resolves the same hole with
-# the bound instead; only the perf harness substitutes per-variant, and
-# it does so from the raw template fragment above.
+# the bound instead.
 _STRICT_FIFO_CANDIDATES_LATERAL_PLAIN: str = _STRICT_FIFO_CANDIDATES_LATERAL.replace(
     "__CLAIM_CURSOR_BOUND_J2__", ""
 )

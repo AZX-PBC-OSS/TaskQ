@@ -162,9 +162,8 @@ async def test_claim_cursor_bounds_selection_identically_on_both_backends(
     answer: a below-cursor row strands on both (the bounded-stranding
     state), and the round-robin exemption un-strands on both.
 
-    This is the parity pin the cursor's default-on posture rides: the
-    twin must mirror the bound exactly, or the differential tests would
-    see one backend reach a row the other defers to a jitter reset.
+    The twin must mirror the opt-in bound exactly, or one backend would
+    reach a row the other defers to a jitter reset.
     """
     import uuid_utils
 

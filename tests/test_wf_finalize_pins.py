@@ -605,11 +605,8 @@ async def test_pin_13_attempt_fence(
     assert await fire_count(wf_conn, wf_schema, join2) == 1, "exactly one fire"
 
 
-# ── the F4 pin: the fan-in envelope within the estate's result cap ──────
-# (the fan-in envelope's contract, from tests/perf/test_wf_overhead_ledger.py
-# into the finalize-family pack: the bypassed write is this family's
-# TERMINAL_MARK face. The model + the bodies live at module level so the
-# body-hints walk resolves them.)
+# ── the fan-in envelope within the estate's result cap ──────────────────
+# The model and bodies live at module level so the body-hints walk resolves them.
 
 
 class _F4ItemsIn(BaseModel):
