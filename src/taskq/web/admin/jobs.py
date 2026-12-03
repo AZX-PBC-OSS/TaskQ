@@ -114,7 +114,7 @@ _LIVE_COLS = (
     "  ELSE NULL END AS running_for_ms, "
     # retry_kind travels with max_attempts so the Attempt cell can mark the
     # ceiling inert on an indefinite-kind row instead of advertising a
-    # budget the job is not enforcing (retries.md §2).
+    # budget the job is not enforcing (see docs/guides/retries.md).
     "attempt, max_attempts, retry_kind, priority, identity_key, fairness_key, "
     # The lease columns: lock_expires_at for display, and lease_expired
     # computed server-side against the database clock, the lease is

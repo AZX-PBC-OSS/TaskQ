@@ -183,10 +183,9 @@ class WorkflowActor:
 
 
 class TypedGate[G: BaseModel]:
-    """The BOUND-DOOR form (Package B, finding 1): the payload type is
-    bound once at the gate; the wrong model is not assignable at the
-    deliver call site. One door, two addresses: by ``(run, node, gate)``
-    for the wire form, by hold id for the reply form (the client's forms)."""
+    """Typed signal gate: the payload type is bound once at the gate so an
+    incompatible model is rejected at the deliver call site. Supports delivery
+    either by ``(run, node, gate)`` or by hold id."""
 
     def __init__(self, channel: SignalChannel, *payload_models: type[BaseModel]) -> None:
         self._channel = channel
@@ -255,9 +254,8 @@ class CompiledWorkflow:
     #: validate's W2 reads it; ``None`` = no universe declared, nothing
     #: to reject.
     known_queues: frozenset[str] | None = None
-    # the declared policies (§10.3 — the capture writer + the redact
-    # chain read them FROM the compile; the runner never hardcodes the
-    # default past this point — the declaration is the only source).
+    # Declared capture/redaction policies — read from the compiled workflow
+    # rather than hardcoded in the runner.
     capture: Literal["none", "errors-only", "all"] = "errors-only"
     redact: Callable[[dict[str, object]], dict[str, object]] | None = None
     #: the escalation consumer rows' address (D1) and the loop node's fallback

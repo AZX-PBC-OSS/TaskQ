@@ -1,10 +1,8 @@
-"""the DEFERRAL DISPOSITION (the body's control-flow signals' wf face —
-the split of ``api/_runner`` §7b's concerns-separate law): the machinery
-that translates the vanilla surface's typed control-flow signals —
-:class:`~taskq.exceptions.Snooze` (reschedule, does not consume retry
-budget) and :class:`~taskq.exceptions.RetryAfter(delay, consume_budget=)`
-(reschedule, consumes by default) — into one bounded finalize
-disposition on the claimed node row.
+"""Workflow deferral disposition for typed control-flow signals —
+:class:`~taskq.exceptions.Snooze` (reschedule without consuming retry budget)
+and :class:`~taskq.exceptions.RetryAfter` (reschedule, consuming budget by
+default) — translated into a bounded finalize disposition on the claimed node
+row.
 
 The signals are
 ``TaskQError`` subclasses, so a body raising one fell into the runner's
@@ -158,8 +156,8 @@ class _DeferHost(Protocol):
     # ladder's own field, read the same way).
     compiled: Any
     _worker_id: JobId
-    # The bounded-run gate (the §4.1 event rule's host-side fact) and the
-    # terminal route's own post-COMMIT drain trigger.
+    # Host-side gate for bounded-run emit-capacity probes and post-COMMIT
+    # drain triggering.
     _emit_capacity: bool
 
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None: ...
@@ -192,10 +190,9 @@ class _DeferHost(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class _DeferOutcome:
-    """The shared deferral row-law's verdict plus its one-bit §4.1 result
-    (True only when the park's own event crossed the threshold and created
-    the durable promotion intent — the caller's acknowledged post-COMMIT
-    drain trigger)."""
+    """Deferral verdict plus ``intent_created`` (True only when the park
+    crossed the emit-capacity threshold and created a durable promotion intent
+    for the caller's post-COMMIT drain trigger)."""
 
     verdict: str
     intent_created: bool = False
@@ -284,27 +281,18 @@ async def defer_row_law(
                 raise ValueError("emit-backpressure admission facts must be non-negative ints")
             if backpressure.bound < 1:
                 raise ValueError("emit-backpressure bound must be positive")
-            # THE CANONICAL PARK ORDER (R2/A9.2): the flow root's row lock
-            # first (the drain and the root-failure seats hold this same
-            # row — the park can never interleave a peer-row lock ahead of
-            # it), then the intent record's adoption + lock, THEN the park
-            # UPDATE. The observation/generation decision runs only after
-            # the write and includes the newly parked row (the split's own
-            # phases: one adoption, one write, one observation, one census
-            # bump — one disposition owner).
+            # Canonical park lock order: acquire the flow root row lock first
+            # (matching drain and root-failure transactions), then adopt and
+            # lock the intent record, then execute the park UPDATE. The
+            # observation/generation decision runs after the write so it
+            # includes the newly parked row.
             from taskq.workflows._emit import adopt_and_lock_emit_intent
 
-            # THE MISSING ROOT FAILS CLOSED (round-4 NEW-7): the root row
-            # is this transaction's FIRST lock (the canonical order above)
-            # — and its absence is the same durable run-root corruption
-            # the failed-parent seat and the drain both raise at: a park
-            # committed without it would be a `scheduled` row that is
-            # unclaimable AND unpromotable forever (every promotion CAS
-            # and the marker sweep require the run's own root). The raise
-            # aborts THIS transaction before the intent adoption and the
-            # park write — nothing durable lands — and propagates as the
-            # exact typed corruption class (never a body-ladder retry,
-            # never an infra fault).
+            # Fail closed on missing root: the root row is this transaction's
+            # first lock under the canonical lock order, and committing a park
+            # without it would leave a scheduled row permanently unpromotable.
+            # Raising here aborts the transaction before intent adoption or
+            # the park write.
             park_root_id = await conn.fetchval(wsql.emit_root_lock, flow_id)
             if park_root_id is None:
                 from taskq.workflows.api._runner_errors import WorkflowRootMissingError
@@ -327,13 +315,12 @@ async def defer_row_law(
                 ledger_claimed_at,
             )
             if verdict is not None and verdict["verdict"] == "parked":
-                # THE PARK'S OWN EVENT (§4.1 rule 4) — in this same
-                # transaction, AFTER the park write: no preceding existence
-                # probe (the committed exact park already proves the
-                # marker-positive case), and exactly one shared observation
-                # INCLUDING the park's own row, because removing the
-                # source's live row can make an older waiter fit. The
-                # intent row is already locked (the adopt/lock phase).
+                # Park emit-capacity event in this same transaction after the
+                # park write: skip the existence probe (the committed park
+                # already proves a marker exists) and observe once including
+                # the newly parked row, since removing the source's live charge
+                # can allow an older waiter to fit. The intent row is already
+                # locked by adopt_and_lock_emit_intent above.
                 from taskq.workflows._emit import emit_capacity_event_locked
 
                 park_intent_created = await emit_capacity_event_locked(
@@ -667,11 +654,9 @@ class DeferOps(_DeferHost):
 
         if verdict_text == "deferred":
             if isinstance(exc, EmitBackpressure):
-                # The park transaction committed (its own §4.1 event ran
-                # inside it); the park's terminal route drains the intent it
-                # may have created — exactly one acknowledged post-COMMIT
-                # promotion pass. A drain error propagates after the
-                # committed park remains intact.
+                # The park transaction committed (including its emit-capacity
+                # observation); drain any intent it created once post-COMMIT.
+                # A drain error propagates while leaving the committed park intact.
                 await self._drain_created_intent(flow_id, outcome.intent_created)
                 logger.info(
                     "wf.emit_backpressured",

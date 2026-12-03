@@ -163,8 +163,8 @@ async def insert_node(conn: ConnLike, wsql: WorkflowSql, spec: NodeSpec) -> JobI
     A JOINED node (``deps_pending > 0``) is born in join-wait: metadata
     carries ``blocking_reason='join'`` (+ the declared consumers). Vanilla
     enqueues never set ``deps_pending`` (DEFAULT 0 — a semantic no-op for
-    them). The parent COLUMN is the only parent truth (never derived from a
-    node-id string); ``trace_id`` is stamped on the same insert (§18.2).
+    them). The parent column is the only parent truth (never derived from a
+    node-id string); ``trace_id`` is stamped on the same insert.
     """
     if spec.deps_pending < 0:
         raise ValueError(f"deps_pending must be >= 0, got {spec.deps_pending}")
@@ -569,13 +569,11 @@ async def _run_tx1(
                 reason=terminal_reason,
                 effect=terminal_effect,
             )
-        # THE §4.1 TERMINAL EVENT RULE — in this same transaction, after the
-        # winning terminal write, under the canonical root (already held) ->
-        # intent -> winning-nodes order. A bounded flow pays one indexed
-        # exact-marker existence probe; only a marker-positive probe derives
-        # capacity once. A non-crossing terminal's zero-row probe performs no
-        # count, no width query, no candidate scan, no notification, and no
-        # promotion; an unbounded flow pays nothing here at all.
+        # Emit-capacity terminal event rule in this same transaction, after
+        # the winning terminal write under canonical root -> intent ->
+        # winning-nodes lock order. Bounded flows run one indexed exact-marker
+        # existence probe and derive capacity only when a marker is present;
+        # unbounded flows skip it completely.
         intent_created = False
         if emit_capacity:
             from taskq.workflows._emit import emit_capacity_event
@@ -789,16 +787,11 @@ async def _resolve_failed_parent(
     own writer records the terminal — the wake-up only saves it a poll
     interval, and the heartbeat cancel poll is the durable backstop).
     """
-    # THE CANONICAL ROOT-FIRST ORDER (R2/A9.2): the exact flow root row is
-    # this transaction's FIRST row lock — before the cascade's blocked
-    # stamp, before the peer cancellation, before any node or fan-in
-    # write. The drain holds this same root while it walks root → intent
-    # → candidate CAS; a peer/park update acquired ahead of the root is
-    # the demonstrated 40P01 cycle (the drain holds the root and waits on
-    # the park row while the cascade holds the park row and waits on the
-    # root). A missing root is loud corruption: the raise aborts this tx2
-    # before ANY write (the committed tx1 child terminal stands), the
-    # error is never a body-ladder retry and never an infra fault.
+    # Canonical root-first lock order: lock the flow root row before any
+    # cascade block stamps, peer cancellations, or node/fan-in writes so
+    # drain transactions (root -> intent -> candidate CAS) and failure
+    # cascades never deadlock. Missing root aborts tx2 fail-closed before any
+    # write (leaving the committed tx1 child terminal intact).
     root_id = await conn.fetchval(wsql.emit_root_lock, flow_id)
     if root_id is None:
         from taskq.workflows.api._runner_errors import WorkflowRootMissingError
@@ -843,22 +836,14 @@ async def _resolve_failed_parent(
         )
 
         notify_targets = _notify_targets_from(cascade_row.get("notify_targets"))
-    # THE UNRESOLVED-LIVE GATE (N1 — the maintenance seat's own law, applied
-    # at the cascade seat too): `flow_failed` inside the statement fails the
-    # root ONLY when NO unresolved live node remains (a promoted pending
-    # source counts as unresolved live work — the state machine's own
-    # precedence row 1 outranks the failure). When the gate held the root's
-    # failure back (the drain just promoted the source in a concurrent
-    # transaction), the §5.4 fence MUST NOT fire: its own proof ("the root
-    # terminal 'failed' has just committed") is false here, and fencing the
-    # parked source under a live run would strand the run's own continuation.
-    # THE ROOT'S OWN LOCK IS THIS TRANSACTION'S ENTRY LOCK (R2/A9.2) — the
-    # gated failure stays its OWN statement after the grant, so its fresh
-    # READ COMMITTED snapshot decides from the rows as they stand NOW (a
-    # promotion the drain committed while this transaction waited on the
-    # root is visible; deciding from the wait's own stale snapshot is the
-    # strand's own mechanism). No second lock-acquisition CTE exists: the
-    # entry lock is the one root-lock owner here.
+    # Unresolved-live gate: `flow_failed` fails the root only when no
+    # unresolved live node remains (a promoted pending source counts as
+    # unresolved live work). When the gate withholds root failure (because
+    # a concurrent drain just promoted a source), do not run the non-drainage
+    # fence — fencing a parked source under a live run would strand it.
+    # Because the caller already holds the root lock, running `flow_failed_gated`
+    # as its own statement takes a fresh READ COMMITTED snapshot that sees
+    # any promotion committed while waiting on the root lock.
     flow_actually_failed = False
     if cascade_row is not None and int(cascade_row["blocked"]) >= 1:
         failed_row = await conn.fetchrow(
@@ -867,14 +852,11 @@ async def _resolve_failed_parent(
             CANCEL_ORIGIN_PEER_FAILURE,
         )
         flow_actually_failed = failed_row is not None and int(failed_row["flow_failed"]) == 1
-    # THE §5.4 NON-DRAINAGE REFUSAL — in this same failure-cascade
-    # transaction, ONLY when this statement's own root finalize actually
-    # committed: the root terminal `failed` behind this child's exhausted
-    # failure. An exact parked source still holding un-emitted work —
-    # INCLUDING the first page when no cursor has committed — is the one
-    # durable proof that the run is provably not draining; the fence ends
-    # it (no logical attempt spent, no ladder retry, the child's genuine
-    # error untouched).
+    # Durable non-drainage refusal: run in this same failure-cascade
+    # transaction only when the root terminal `failed` actually committed.
+    # Any exact parked source still holding un-emitted work (including a
+    # first-page park with no committed cursor) is fenced without spending a
+    # logical attempt or overwriting the child's error.
     if flow_actually_failed:
         from taskq.workflows._emit import fence_not_draining_parked_sources
 
@@ -1040,7 +1022,7 @@ async def finalize_node(
     former arbiter-tuple fallback keyings keyed with *map_index* were
     deleted with the by-id keying's adoption.)
 
-    *emit_capacity* gates the bounded run's §4.1 terminal event rule inside
+    *emit_capacity* gates the bounded run's emit-capacity terminal probe inside
     tx1 (one indexed exact-marker probe; only a marker-positive probe
     derives capacity and may create the durable promotion intent). It is a
     declaration fact of the run, never a wake seat: no promotion executes
@@ -1072,12 +1054,10 @@ async def finalize_node(
     if reducers:
         register_flow_reducers(flow_id, reducers)
 
-    # The failure IO-capture rides tx1 (a row already being updated); the
-    # success path writes NOTHING extra (the G1 ruling — every capture
-    # policy's success path is inert; "all" is reserved by the same rule).
-    # Captured fields pass the redact chain first, then the user hook, then
-    # truncate (chain → hook → truncate; masks are irreversible, so the
-    # persisted row never carries a canary — pin 11).
+    # Failure IO-capture rides tx1 (a row already being updated); the success
+    # path writes nothing extra ("all" is reserved and does not capture on
+    # success). Captured fields pass through redaction, then the user hook,
+    # then truncation so masked secrets are never persisted.
     capture: dict[str, object] | None = None
     if outcome == "failed":
         capture = build_capture(

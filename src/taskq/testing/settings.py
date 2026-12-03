@@ -28,12 +28,11 @@ _DEFAULTS: dict[str, str] = {
     "TASKQ_LOCK_LEASE": "3.0",
     # Keeps the lag-lease invariant satisfied for these fast defaults
     # (1.2 + 0.5 < 3.0): a stalled loop dies before its 3s lease expires,
-    # without the detector tripping on its own sampling cadence. The
-    # lag lattice (the LedgerWatch F6 fix included) pins all three
-    # gaps: the check interval 0.25 < the warn budget 0.6 (a warn at or
-    # below the sampling cadence warns + dumps every healthy poll — the
-    # warning storm) < the terminal budget 1.2 (a warn at or above it
-    # silently disables tier 1).
+    # without the detector tripping on its own sampling cadence. All three
+    # thresholds stay strictly ordered: check interval 0.25 < warn budget 0.6
+    # (a warn budget at or below the sampling cadence warns on every healthy
+    # poll) < terminal budget 1.2 (a warn budget at or above it silently
+    # disables tier-1 warnings).
     "TASKQ_WATCHDOG_CHECK_INTERVAL": "0.25",
     "TASKQ_WATCHDOG_LOOP_LAG_BUDGET": "1.2",
     "TASKQ_WATCHDOG_LOOP_LAG_WARN_BUDGET": "0.6",

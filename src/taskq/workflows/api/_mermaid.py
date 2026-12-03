@@ -1,5 +1,5 @@
-"""The compile-time Mermaid emission (§10.1) — a PURE function of the
-wiring: same module → same Mermaid, byte-stable, golden-testable.
+"""Compile-time Mermaid emission — a pure function of the wiring:
+same module -> same Mermaid, byte-stable and deterministic.
 
 * edge labels = the promise types (the data that flows, spelled on the
   edge);
@@ -41,7 +41,7 @@ def _body_name(body: object) -> str:
 
 
 def _shape(node_kind: str, gated: bool) -> tuple[str, str]:
-    """(open, close) delimiters per node kind — the §10.1 vocabulary."""
+    """Return ``(open, close)`` Mermaid node delimiters per node kind."""
     if gated:
         return ("([(", ")])")  # the hold node — the hitl interrupt point
     if node_kind in ("map_source", "route_source"):

@@ -9,9 +9,9 @@ runs its body twice (the arbiter has nothing to say — different runs),
 and the CAS (``ON CONFLICT``, the store's insert) yields one winner
 whose payload every subsequent lookup reads.
 
-ADDRESS is the Nix-style recursive hash: the body's §22.1
-code-version canon (``compute_code_version`` — module + qualname + the
-body's own source) RECURSED with the decoded input's canonical jsonb
+ADDRESS is a Nix-style recursive hash combining the body's
+code-version hash (``compute_code_version`` — module + qualname + the
+body's own source) with the decoded input's canonical jsonb
 (the runner's resolved args, jsonb-safe, in signature order). A body's
 code change IS a new address — the stale-code face is dead by
 construction; the same body over the same input at any position in any

@@ -6,11 +6,10 @@ asyncpg fetchers and the ``typer.echo`` rendering live in ``taskq.cli``
 (the ``flows`` sub-app), which is this module's only importer. This is the
 seam :mod:`taskq.doctor` draws for ``taskq doctor``, mirrored.
 
-The run status reported here is the §17.5
-derivation (:func:`taskq.workflows._status.derive_workflow_status`) — the
-CLI never re-derives, it converts the fetched rows into the derivation's
-``NodeView`` inputs and reads the shared output. One engine, many
-surfaces (backend, SSE, CLI — no mapping drift, PROPOSAL §13.4).
+The run status reported here uses the canonical node-row derivation
+(:func:`taskq.workflows._status.derive_workflow_status`) — the CLI never
+re-derives, it converts the fetched rows into ``NodeView`` inputs and reads
+the shared output so backend, SSE, and CLI stay consistent.
 
 :func:`stuck_lines` is the shared analysis a
 future ``taskq explain <job_id>`` calls for the per-node why-stuck arm —
@@ -363,8 +362,8 @@ def stranded_lines(
     state the zombie law and the mid-map mixing read (a redeploy
     mid-map provably mixes v1+v2 results in one run — the
     registry-is-truth contract; the per-node ``jobs.code_version``
-    stamps name which side each attempt ran), and give the remedy (the
-    cancel-then-restart path §6 teaches).
+    stamps name which side each attempt ran), and give the cancel-then-restart
+    remedy.
 
     Every line names its evidence source (the run's
     node rows vs the --app module's compiled graph); the healthy zero is
@@ -382,7 +381,7 @@ def stranded_lines(
         "(source: the run's node rows vs the --app module's compiled graph)",
         "  a node the current registry does not declare can never claim a body "
         "again — an in-flight run stuck at it is a ZOMBIE: never terminal, "
-        "nothing fails it (the rename/remove redeploy wedge — the guide's §6)",
+        "nothing fails it (the rename/remove redeploy wedge)",
         "  a mid-map redeploy also MIXES code versions in one run (the "
         "registry-is-truth contract): the per-node stamps (jobs.code_version) "
         "name which side of the drift each attempt ran",
@@ -593,21 +592,19 @@ def format_flow_status(
     the counts (with their source), the running face (each long-running
     row's age + the lease-check remedy — the stuck-vs-slow seam), the
     stuck nodes' why-stuck lines (the explain seam), the one coherent
-    versioning-drift section — the stranded-node surface (only when
-    *registry_node_keys* is given: the ``--app`` door) + the §22.1
-    stamps' drift face (when the run's rows carry >1 distinct
-    ``code_version`` — the stamps are the data, no ``--app`` needed) —
-    then the remedy footer. A run that adopted ``run_reservations`` carries its
-    strict-exclusion section (what it declared, what it currently holds) right
-    after the counts; every other run's report is byte-identical to before. The
-    root row's own status is reported as the cache it is (G7's law: the rows are
-    the truth, the root row is a cache)."""
+    versioning-drift section — stranded nodes (only when
+    *registry_node_keys* is given via ``--app``) plus ``code_version``
+    stamp drift (when the run's rows carry >1 distinct ``code_version`` —
+    the stamps are the data, no ``--app`` needed) — then the remedy footer.
+    A run that adopted ``run_reservations`` carries its strict-exclusion
+    section (what it declared, what it currently holds) right after the
+    counts; every other run's report is byte-identical to before. The root
+    row's own status is reported as a cache of the derived node state."""
     derived = derive_flow_status(nodes) if nodes else "pending"
     lines = [
         f"run {run_id}",
         f"workflow: {workflow or '(unrecorded)'}",
-        f"status: {derived}  (derived from the node rows — §17.5; "
-        f"the root row caches {root_status!r})",
+        f"status: {derived}  (derived from the node rows; the root row caches {root_status!r})",
     ]
     if registry_node_keys is not None and nodes:
         lines.extend(

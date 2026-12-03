@@ -1076,13 +1076,13 @@ async def enqueue_batch_atomic(
     ``metadata.batch_id``.  Optionally insert a batch row and enqueue a
     finalizer job as the last statements.
 
-    The finalizer is not stamped with ``batch_id`` metadata (deadlock
-    prevention, see spec §5.4).
+    The finalizer is not stamped with ``batch_id`` metadata to prevent
+    deadlocks.
 
     Consumes the iterable lazily in chunks of *chunk_size*, never
     materializes the full list.  On any exception (including generator
     failure mid-stream) the transaction is rolled back and the exception
-    re-raised (MEDIUM-4).
+    re-raised.
 
     Why *queue* is unused here: this implementation takes each job's queue
     from ``args.queue`` and the batch row's from *batch_row*, so the

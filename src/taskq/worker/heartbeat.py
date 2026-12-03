@@ -1267,11 +1267,10 @@ SET status = CASE
     END,
     locked_by_worker = NULL,
     lock_expires_at = NULL,
-    -- THE §2.4 KEY FATE AT THE WALK-AWAY (mirroring _SWEEP_1_SQL): the
-    -- re-pend arm (a nonterminal hand-back) RETAINS the page-width
-    -- reservation; the terminal cancelled/crashed arms remove it — no key
-    -- survives a terminal row for re-arm, or it would keep charging its
-    -- width against the run's derived capacity forever.
+    -- Reservation key fate on heartbeat walk-away (mirroring _SWEEP_1_SQL):
+    -- the nonterminal re-pend arm retains the page-width reservation, while
+    -- terminal cancelled/crashed arms remove it so no key survives on a
+    -- terminal row and charges capacity indefinitely.
     metadata = CASE
         WHEN j.cancel_phase = 0 AND ({has_budget})
             THEN j.metadata

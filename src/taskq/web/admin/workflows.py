@@ -70,13 +70,13 @@ _RUNS_PAGE_SIZE = 200
 
 
 def _park_predicate() -> str:
-    """The shared ``P(j)`` predicate (the workflows package's own scalar
-    renderer, the §7 law's one authoritative spelling), imported lazily —
-    the admin module must not couple every page load to the workflows
-    package (the module-scope import the law's pin had caught). The
-    renderer's output carries the doubled-brace .format convention; as a
-    ``format`` VALUE (not part of the template) the braces collapse here —
-    the same collapse the bundle's render pass applies."""
+    """Return the shared ``P(j)`` park predicate from the workflows package.
+
+    Imported lazily so admin page loads do not couple unconditionally to the
+    workflows package. The renderer emits doubled braces for ``.format``
+    templates; collapse them here since the returned string is substituted
+    as a format value.
+    """
     from taskq.workflows._sql_finalize import park_predicate as _pp
 
     _wf_emit_park_predicate = _pp
@@ -93,26 +93,17 @@ _RUNS_SQL = (
     # page's label law, guarded in SQL so a hostile non-numeric stamp degrades
     # to NULL — never a cast death), the earliest next fire, and the deferral
     # depth (the max snooze count among the sitting rows). one bounded lateral
-    # per root row (the run's own node scan, the workflow-rows partial index's
-    # shape) — the list's read budget unchanged. the cast's bound (the
-    # re-review's 500): the discriminator's regex admits at most nine digits —
-    # int4's own domain tops at 2147483647 (10 digits) and the attempt
-    # ordinal's estate ceiling is 32767 (5), so a 10+-digit stamp (an 11-digit
-    # overflow-shaped write 500'd the whole list on the ::int cast) is a
-    # hostile stamp, refused the badge: the case degrades it to NULL, NULL
-    # never equals the row's attempt, the row drops out of the sitting count
-    # (the badge's law keeps its discriminator; the page renders). The doubled
-    # braces are the .format convention (the JSONB-landmine rule's own face).
+    # per root row (using the workflow-rows partial index). The discriminator
+    # regex admits at most nine digits (int4 max is 2147483647, 10 digits,
+    # and attempt ordinals fit in 5 digits) so an overflow-sized stamp
+    # degrades to NULL instead of raising a cast error. Doubled braces escape
+    # JSONB operators for ``.format``.
     "d.deferring, d.next_fire, d.parked, d.snooze_count "
     'FROM "{schema}".jobs r '
     "LEFT JOIN LATERAL ("
-    # THE PARK EXCLUSION IS THE SHARED P(j) PREDICATE (§7 rule 4, D8): a
-    # row the exact-park law owns is excluded from the generic
-    # deferring/next-fire aggregates (park time displays separately as
-    # `parked`), keyed on the MARKER — never on the wf_emit_backpressure
-    # blob's presence, which a non-park reserved row (a re-pended
-    # reserved source) also carries and whose live deferral must render
-    # honestly.
+    # Exclude exact-park rows via the shared P(j) predicate so park time
+    # renders separately under `parked`, keyed on the park marker rather than
+    # `wf_emit_backpressure` (which a re-pended reserved source also carries).
     "    SELECT count(*) FILTER (WHERE NOT ({park_predicate})) AS deferring, "
     "           min(j.scheduled_at) FILTER (WHERE NOT ({park_predicate})) AS next_fire, "
     "           count(*) FILTER (WHERE ({park_predicate})) AS parked, "

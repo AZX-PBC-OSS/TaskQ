@@ -4143,14 +4143,11 @@ _FLOWS_LIST_LIMIT: Final[int] = 20
 
 
 def _cli_principal() -> str:
-    """The CLI's audit subject: the KERNEL'S WORD (F-CLI-3's fix) —
-    ``os.getuid()`` through ``pwd``, never the environment. ``getpass.
-    getuser()`` reads ``LOGNAME``/``USER`` first, so
-    ``LOGNAME=postgres taskq flows resolve …`` wrote the mutation as
-    ``cli:postgres`` — the audit row's principal was spoofable by any
-    env var the calling shell already controls. The uid is the one
-    fact the kernel attests; an unresolvable uid (a container without
-    the passwd entry) names the NUMBER, never a borrowed name."""
+    """Resolve the CLI audit principal from ``os.getuid()`` via ``pwd``,
+    never from environment variables. ``getpass.getuser()`` reads
+    ``LOGNAME``/``USER`` first, which lets the calling shell spoof the
+    audit principal. The uid is attested by the kernel; if the uid has no
+    passwd entry (e.g. inside a container), fall back to ``uid<N>``."""
     import os
 
     try:
@@ -4757,10 +4754,9 @@ async def _flows_status(
         for row in node_rows
     ]
     # with --app, the run's node inventory is checked against the current
-    # registry's compiled graph — a node the current code no longer declares is
-    # a zombie's home, and the status names it (the drift the docs' §6 wedge
-    # paragraph teaches). Without --app, no drift check runs (the honest
-    # absence: nothing to compare against).
+    # registry's compiled graph — a node the current code no longer declares
+    # cannot make progress, and the status output flags the drift. Without
+    # --app, no drift check runs (nothing to compare against).
     registry_node_keys: list[str] | None = None
     if app_ref is not None and root["workflow"]:
         app_obj = _load_flows_app(app_ref)
@@ -5214,10 +5210,8 @@ def flows_cancel(
 
     async def run() -> None:
         async with _flows_pool(settings) as pool:
-            # F-CLI-2: the ghost distinguished from the terminal — a run id
-            # that exists in no table is the honest rc=1 refusal (the same
-            # answer `flows status` gives), never a silent "no-op" with
-            # rc=0 over an id that names nothing.
+            # Distinguish a nonexistent run id from an already-terminal run:
+            # return rc=1 (matching `flows status`) instead of a silent rc=0 no-op.
             exists = await pool.fetchval(
                 f'SELECT 1 FROM "{settings.schema_name}".jobs '  # noqa: S608  # Why: schema identifier-validated above.
                 "WHERE id = $1 AND step_key = '__flow__'",

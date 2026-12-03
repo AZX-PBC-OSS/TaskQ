@@ -22,21 +22,19 @@ The runner is the API's test/demo driver and the reference worker shape —
 a fleet worker replaces only the claim loop's concurrency, never the
 semantics.
 
-§7b's CONCERNS-SEPARATE MAP (the split of the former god-module — the
-seams are the engine's own sweeps/fences/dispatch shape):
+Module map:
 
-* ``_sql_runner`` — the runner's named statements (never inline SQL);
-* ``_runner_codec`` — the row-codec seam (the jsonb envelope's boundary);
-* ``_runner_errors`` — :class:`WorkflowRunError` (the loud refusal);
-* ``_ctx`` / ``_ctx_wait`` / ``_ctx_cancel`` — the body's runtime
-  context, the HITL wait/deliver machinery, and the live cancellation
-  state it observes;
-* ``_runner_loop`` — the loop driver (the machinery + the reclaim);
-* ``_runner_chain`` — the chain step's routed finalize;
-* ``_runner_ladder`` — the retry ladder + the failure-class classifier;
-* ``_runner_exit`` — §17.1's typed early-exit + §17.2's manual resume;
-* ``_runner`` (this module) — the driving loop: create, dispatch,
-  finalize-success, the args/codec resolution, the cancel, the reads.
+* ``_sql_runner`` — named SQL statements;
+* ``_runner_codec`` — JSONB envelope serialization boundary;
+* ``_runner_errors`` — :class:`WorkflowRunError`;
+* ``_ctx`` / ``_ctx_wait`` / ``_ctx_cancel`` — step runtime context, HITL
+  wait/deliver machinery, and live cancellation state;
+* ``_runner_loop`` — loop driver and reclaim handling;
+* ``_runner_chain`` — chain step routed finalize;
+* ``_runner_ladder`` — retry ladder and failure-class classifier;
+* ``_runner_exit`` — typed early-exit and manual resume;
+* ``_runner`` (this module) — driving loop: create, dispatch,
+  finalize-success, args/codec resolution, cancel, and reads.
 
 The public surface is UNCHANGED (a pure structural refactor): the same
 ``FlowRunner``/``StepContext``/``WorkflowRunError`` importable from here,
@@ -400,9 +398,9 @@ def _read_code_version(target: object) -> _BodyCodeVersion:
 class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
     """The API's runner: create, drive, read. One engine, many surfaces —
     every durable workflow fact is a row; the runner owns its local deps
-    resolution and child-runner lifecycle. The concern modules (the loop
-    driver, the ladder, the exit, the chain finalize, the deferral) compose
-    in as mixins — each seam's machinery lives in its own module (§7b)."""
+    resolution and child-runner lifecycle. Concern modules (loop driver,
+    retry ladder, early exit, chain finalize, deferral) compose in as
+    mixins."""
 
     def __init__(
         self,
@@ -523,14 +521,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # the child flow's runner resolved once per drive (the root's stamped
         # workflow name → the compile registry).
         self._child_runners: dict[str, FlowRunner] = {}
-        # Existing compiled declarations gate the bounded run's §4.1
-        # terminal/park event rule (the shared predicate — the worker seam
-        # that terminalises a cancelled claim out of band asks the same
-        # question of the same compiled graph). A source-free or explicitly
-        # unbounded workflow performs no per-terminal probe SQL and pays no
-        # feature tax; the durable exact-marker sweep remains the
-        # completeness authority for any flow a missed seat could ever
-        # strand.
+        # Compiled declarations gate bounded-run emit-capacity tracking
+        # (shared with the worker out-of-band cancel terminalizer). Source-free
+        # or unbounded workflows skip per-terminal probe SQL completely; the
+        # durable exact-marker sweep handles recovery.
         self._emit_capacity = run_pays_emit_capacity(compiled)
         # the worker settings' value the fleet door threads
         # (``_worker_execution.execute_flow_job`` ←
@@ -819,10 +813,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 if self._emit_capacity and claim.created:
                     from taskq.workflows._emit import ensure_emit_capacity
 
-                    # The bounded run's immutable bound record is stamped in
-                    # the create's own transaction (§2.1: the run's compiled
-                    # declaration stamps it at create; unbounded runs have
-                    # neither stamp nor intent row and pay no feature tax).
+                    # Stamp the bounded run's immutable capacity record in the
+                    # create transaction (unbounded runs have neither stamp nor
+                    # intent row).
                     await ensure_emit_capacity(
                         conn,
                         self.wsql,
@@ -1102,10 +1095,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         worker-hosted door). The in-process body execution — the
         dev-loop driver — is the ``execute=True`` default, unchanged.
 
-        Each new runner drive performs ONE initial flow backfill (§5.3's
-        ``B`` term): the same promotion primitive, once, before the first
-        tick — a crashed predecessor's committed but undrained intent is
-        observed from real rows, never from elapsed time.
+        Each new runner drive performs one initial flow backfill before the
+        first tick so a crashed predecessor's committed but undrained intent
+        is reconciled from live rows rather than elapsed time.
 
         The poll interval is adaptive: an iteration that ran a node costs no
         wait at all and resets the next wait to ``tick``; each consecutive
@@ -1138,14 +1130,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 wake_emit_backpressure,
             )
 
-            # THE ADOPTION (§2.1): an existing active run from an older
-            # binary may lack its capacity record; this drive's initial
-            # backfill is the first new-binary bounded claim's doorway —
-            # stamp the record once from the validated compiled bound,
-            # under the live root's own lock, and read the stored bound
-            # back (a mismatch is corruption, never an update). A record
-            # the run already has is untouched (the stamp is a no-op
-            # probe); the drain below then finds its intent row.
+            # One-time adoption for an existing active run created by an older
+            # binary: stamp the immutable capacity record under the live root
+            # lock and verify the stored bound matches the compiled bound
+            # (a mismatch fails closed as corruption). Already-stamped runs
+            # pass through as a no-op before the drain below runs.
             async with self.pool.acquire() as conn, conn.transaction():
                 root_id = await conn.fetchval(self.wsql.emit_root_lock, flow_id)
                 if root_id is None:
@@ -1258,11 +1247,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         return ran
 
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None:
-        """The terminal route's own post-COMMIT drain trigger (§5.3): the
-        one-bit ``intent_created`` result calls the same promotion primitive
-        once, after the producing transaction's acknowledged commit. A drain
-        error propagates — the already committed terminal remains intact,
-        and re-entering :meth:`drive` reconciles."""
+        """Post-COMMIT drain trigger for a terminal route: when
+        ``intent_created`` is True, invoke the promotion primitive once after
+        the producing transaction has committed. A drain error propagates while
+        leaving the committed terminal intact; re-entering :meth:`drive`
+        reconciles."""
         if not intent_created:
             return
         from taskq.workflows._emit import wake_emit_backpressure
@@ -1834,10 +1823,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         if self._emit_capacity and getattr(node, "kind", None) == "chain_source":
             from taskq.workflows._emit import bump_emit_census
 
-            # The source body's claim entry (the §4.2 claim family's unit:
-            # P + K + S + J + C — every genuine claim of the chain source's
-            # row, including the post-park resumption and the genuine
-            # failure's J/C re-claims).
+            # Count each claimed execution of a bounded chain_source body
+            # (including post-park resumptions and failure re-claims).
             bump_emit_census("source_body_claims")
         with safe_start_span(
             step_span_name(row["step_key"]),
@@ -2169,11 +2156,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 node, body, parents_by_key, payload_doc, node_key=row["step_key"]
             )
 
-            # the cross-run cache's claim-path seam . Opt-in per step
-            # (``cache=``), the plain step face only: the address is the
-            # Nix-style recursive hash — the body's §22.1 code-version canon +
-            # the resolved input's canonical jsonb — computed here, on the
-            # rows. A hit (the row's freshness leg, the DB clock) delivers the
+            # Cross-run step cache claim-path lookup (opt-in via ``cache=`` on
+            # plain steps): address is a recursive hash of the body's
+            # code-version hash plus the resolved input's canonical JSONB. A hit (the row's freshness leg, the DB clock) delivers the
             # cached envelope through the ordinary fenced finalize — the body
             # never runs, the node row carries the receipt. A miss runs the
             # body; the store happens on terminal-succeeded only (the

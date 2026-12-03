@@ -722,12 +722,10 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             batch_size=ctx.deps.settings.event_writer_batch_size,
         )
 
-    # The bounded recovery arms (§5.3): the pending-intent selection (the
-    # §6 global rotation over `wf_emit_capacity`) and the bounded
-    # exact-marker sweep (the completeness authority for an omitted
-    # terminal seat). Both cease work when their index result is empty;
-    # neither is a parked-estate seq scan, a source re-claim, or a due-time
-    # wake.
+    # Bounded emit recovery arms: pending-intent selection (global rotation
+    # over `wf_emit_capacity`) and the bounded exact-marker sweep (for missed
+    # terminal notifications). Both stop immediately when their index query
+    # returns empty; neither performs a full scan of parked jobs.
     async def wf_emit_intent_drain_call() -> int:
         from taskq.workflows._emit import drain_pending_emit_intents
         from taskq.workflows.engine import render_workflow_sql
@@ -1300,10 +1298,10 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             dbg_tick=_dbg_tick("wf_hold_stamp_reconcile_tick"),
         ),
         _SweepSpec(
-            # The pending-intent selection (§5.3/§6): one indexed 100-flow
-            # read under the persistent rotation, then each selected flow's
-            # own bounded drain transaction. NOTIFY loss and queue overflow
-            # heal here; an empty index costs one short read.
+            # Pending-intent selection: one indexed 100-flow read using the
+            # persistent rotation cursor, then each selected flow's bounded
+            # drain transaction. Heals NOTIFY loss and queue overflow; an
+            # empty index costs one short read.
             name="wf_emit_intent_drain",
             call=wf_emit_intent_drain_call,
             warn_event="sweep-wf-emit-intent-drain-failed",
@@ -1313,10 +1311,9 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             dbg_tick=_dbg_tick("wf_emit_intent_drain_tick"),
         ),
         _SweepSpec(
-            # The bounded exact-marker sweep (§5.3): visits only the
-            # jobs_wf_emit_park_idx partial index and creates the missing
-            # required intent for a marked bounded flow (the completeness
-            # authority for an omitted terminal seat).
+            # Bounded exact-marker sweep: visits only the
+            # jobs_wf_emit_park_idx partial index and creates any missing
+            # drain intent for a marked bounded flow.
             name="wf_emit_marker_sweep",
             call=wf_emit_marker_sweep_call,
             warn_event="sweep-wf-emit-marker-sweep-failed",

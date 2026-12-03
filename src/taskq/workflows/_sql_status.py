@@ -707,18 +707,12 @@ GROUP BY p.id, p.step_key
 """
 
 
-# the rederive arm maintains each flow root's status from the rows, per the
-# table's terminal rows — a non-absorbed failed node → the root 'failed'
-# (§17.2's cascade's crash-window heal); all nodes terminal-succeeded/absorbed
-# → the root 'succeeded' (the run completed; an absorbed failure derives
-# through its parent — B2's clause). The cancel flip and the direct cascade own
-# their own legs (the linearization points); this heals the windows. Bounded:
-# the roots batch (FOR UPDATE SKIP LOCKED, LIMIT $2) — THE LOCK-ORDER
-# EXEMPTION (A9.2's named list, the real reason): SKIP LOCKED never queues
-# behind a root a drain/cascade transaction already holds (contended roots
-# are deferred to a later pass), so this seat cannot form a root/drain
-# cycle and takes no separate admission serialization — and the per-root
-# node scan rides jobs_wf_flow_nodes_idx (01.00.26_02) — never a seq scan.
+# Re-derive each flow root's terminal status from its node rows: a
+# non-absorbed failed node marks the root 'failed' (healing crash windows
+# in the failure cascade); all nodes terminal-succeeded/absorbed marks the
+# root 'succeeded'. Bounded via FOR UPDATE SKIP LOCKED (LIMIT $2): SKIP LOCKED
+# defers contended roots held by drain/cascade transactions rather than
+# forming a lock cycle, and the per-root node scan uses jobs_wf_flow_nodes_idx.
 # The rows
 # are truth, the root row is a cache: the maintenance leg derives the root's
 # terminal state from the node rows — the same reconstruction the debug view
@@ -797,8 +791,8 @@ per_flow AS (
            -- ordered (the freshest finish, then the id) — never the latest
            -- failed LEDGER attempt (an old failed attempt whose job later
            -- succeeded, or a crashed/abandoned terminal with no failed
-           -- ledger row, named the wrong child). The §5.4 fence's causal
-           -- record is the node rows' own truth.
+           -- ledger row, named the wrong child). The non-drainage fence's
+           -- causal record comes directly from the node rows.
            (array_agg(n.id ORDER BY n.finished_at DESC NULLS LAST, n.id DESC)
                FILTER (WHERE n.status IN __failure_terminal_statuses__
                        AND NOT """
@@ -996,14 +990,9 @@ evt AS (
            )
     FROM maintained m
 ),
--- THE §5.4 NON-DRAINAGE FENCE (the derivation's failure arm's second
--- seat): a root this maintenance leg just terminal-failed, while an exact
--- parked source still holds un-emitted work (including the first page
--- when no cursor has committed — the absent key means zero pages have
--- committed, not that the park is empty), is the proven non-drainage
--- shape — the same transaction fences every such parked source (the
--- refusal's causal proof is the root's own failed terminal behind the
--- exhausted child failure the derivation saw).
+-- Non-drainage fence: when maintenance terminal-fails a root while an exact
+-- parked source still holds un-emitted work (including a first-page park with
+-- no committed cursor), fence every such parked source in the same transaction.
 not_draining AS (
     SELECT {schema}.fence_not_draining_parked(maintained.id, maintained.failure_cause_id) AS fenced
     FROM maintained

@@ -1,8 +1,8 @@
-"""The ONE current-claim association core (the ruling's N-8a renderer).
+"""The single current-claim association core.
 
-Every current-claim lookup — the operator cancel, the fail-closed peer
-cancel, and the §5.4 non-drainage fence — resolves a job's CURRENT
-ledger claim through this exact association, never a second spelling:
+Every current-claim lookup — operator cancel, fail-closed peer cancel,
+and the durable non-drainage fence — resolves a job's current ledger
+claim through this exact association, never a second spelling:
 
     ledger.job_id = job.id
     AND ledger.claim_epoch = job.claim_epoch
@@ -33,21 +33,14 @@ which no node key can equal, so the exclusion holds by construction —
 #743). No ``COALESCE`` sentinel and no job-wide or
 flow-wide match is permitted.
 
-THE STRICT SINGLE-ROW ASSOCIATION (round-4 NEW-6) — the single-row
-property is a property of THIS SQL, never a caller protocol: the
-ledger's own unique arbiter ``(flow_id, step_key, COALESCE(map_index,
--1), attempt, claim_epoch)`` makes same-job/same-epoch/same-step/
-same-map rows with DIFFERENT attempts physically distinct rows, so the
-four association legs alone can admit two of them and one job winner
-would write two fences and two events. The maximality probe admits
-exactly one row per job: the tie-break is deterministic and total — the
-HIGHEST attempt, then the LATEST ``updated_at``, then the HIGHEST ``id``
-(the claim's own generation order, ending in the primary key so no tie
-survives). The probe is scoped to the caller's status domain, so a
-higher-attempt TERMINAL row outside the domain can never veto the live
-row inside it (terminal history must not unfence a current claim).
-Because ``id`` is the primary key the comparison is a strict total
-order, so exactly one associated row survives per job in every estate.
+Strict single-row association — guaranteed by this SQL rather than
+caller convention: the ledger's unique arbiter ``(flow_id, step_key,
+COALESCE(map_index, -1), attempt, claim_epoch)`` makes same-job/same-epoch/
+same-step/same-map rows with different attempts physically distinct, so the
+four association legs alone can admit multiple rows. The maximality probe
+admits exactly one row per job using a deterministic total tie-break: highest
+attempt, latest ``updated_at``, highest ``id``. Scoped to the caller's status
+domain so terminal history outside the domain never vetoes a live row.
 
 The catalog cannot call Python (the migration's SQL function inlines
 this core), so a parity control proves the function's inline spelling
@@ -70,7 +63,7 @@ win. That is what this renderer emits: the caller terminalises first,
 then runs this statement with the won ids, in the same transaction.
 Every current-claim fence on the CLIENT side goes through it: the node
 cancel (``api/_sql_runner.cancel_run_nodes``), the fail-closed peer
-cascade (``engine._resolve_failed_parent``), and the §5.4
+cascade (``engine._resolve_failed_parent``), and the durable
 non-drainage refusal (``_emit.fence_not_draining_parked_sources``). The
 in-statement association above remains the shape for reads (the
 operator's audit detail) and for each disposition's FIRST fence — the

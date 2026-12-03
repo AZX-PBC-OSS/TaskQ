@@ -240,11 +240,9 @@ WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
 async def reconstruct_workflow_status(
     conn: ConnLike, wsql: WorkflowSql, flow_id: JobId
 ) -> WorkflowStatus:
-    """The rows-only reconstruction (G7's always-on assertion's read): the
-    reported workflow status must equal THIS — derived from the committed
-    node rows alone, no cache consulted, and NO ledger read: current jobs
-    rows are the current-node record, and the ledger is claim/attempt
-    history and replay data, never a competing current-status source. A
+    """Rows-only status reconstruction: derive workflow status from committed
+    node rows alone, without consulting cached root status or the step ledger
+    (which holds attempt history and replay data, never current node state). A
     live row (pending/scheduled/running — a retry, a hold, an inner
     claim) is never relabelled by any ledger terminal."""
     node_rows = await conn.fetch(wsql.workflow_nodes, flow_id)

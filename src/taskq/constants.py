@@ -333,7 +333,7 @@ with its lease held (lock expiry, heartbeat timeout), where the worker
 cannot describe its own death."""
 
 WORKFLOW_NOT_DRAINING_CLASS: Final[str] = "WorkflowNotDrainingError"
-"""``error_class`` the durable non-drainage refusal stamps (§5.4): a
+"""``error_class`` stamped by the durable non-drainage refusal: a
 genuine child failure exhausted its declared retry policy AND the root
 terminal ``failed`` committed, while an exact parked source still
 represents un-emitted work — INCLUDING the first page when no cursor has

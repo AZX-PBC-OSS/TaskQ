@@ -51,8 +51,8 @@ loaded (the base install) this module's own body is the writer. The
 resolution is a dictionary read, never an import: a base install never
 touches the fastapi extra.
 
-Two defenses, both exercised live by the teeth pins in
-``tests/test_wf_attack_cancel.py``: the frozen canonical identity
+Two defenses protect against infinite recursion and duplicate writes:
+the frozen canonical identity
 (``_CANONICAL_RECORD`` — a module-attr rebind of this module's own
 ``record_admin_action`` cannot make the body route back to itself) and
 the re-entrancy guard (the ``_routing`` contextvar — a delegating chain
@@ -539,8 +539,7 @@ async def record_admin_action(
     current module attribute — a rebinding there (a test double, a
     host's instrumentation) bites every writer in the process.
 
-    Two defenses, both rejected live by the teeth pins in
-    ``test_wf_attack_cancel.py``:
+    Two defenses prevent recursion and duplicate rows:
 
     * The frozen identity (``_CANONICAL_RECORD``, bound once after this
       def): the fall-through guard compares the shim's attr against the

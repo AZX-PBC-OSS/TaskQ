@@ -1,7 +1,5 @@
-"""The LADDER + the failure-class routing (the split of ``api/_runner`` —
-§7b's concerns-separate law): the retry ladder's count-and-repend shape
-and the LADDER-ROUTES-BY-FAILURE-CLASS classifier (the classifier's semantics
-decision, stated once).
+"""Retry ladder and failure-class routing: count-and-repend retry handling
+and the single failure-class classifier shared across workflow execution.
 
 Module homes: the loop machinery's reclaim arm (the classifier's other
 consumer) lives in ``_runner_loop``; the engine's propagation (the
@@ -97,11 +95,9 @@ def is_infra_fault(exc: BaseException) -> bool:
 
 
 def _deterministic_classes() -> tuple[type[BaseException], ...]:
-    """The DETERMINISTIC authoring-failure classes (§2.1/§2.5's own
-    fail-closed refusals): each is raised by the engine's own gates for a
-    defect that re-running cannot fix — the one tuple both the routing
-    predicate and the terminal's own record-class helper consume (one
-    truth, never a second spelling to drift).
+    """Deterministic authoring-failure classes (fail-closed engine refusals):
+    each is raised by an engine gate for a defect that retrying cannot fix.
+    Shared by both the routing predicate and the terminal record-class helper.
 
     The route's membership is the ENGINE-PRIVATE raiser
     (:class:`taskq.workflows.chain._EngineRouterNotTotal`), never the public
@@ -270,8 +266,8 @@ class _LadderHost(Protocol):
     schema: str
     compiled: Any  # the compiled workflow (the declared capture's source)
     _worker_id: JobId
-    # The bounded-run gate (the §4.1 event rule's host-side fact) and the
-    # terminal route's own post-COMMIT drain trigger.
+    # Host-side gate for bounded-run emit-capacity probes and post-COMMIT
+    # drain triggering.
     _emit_capacity: bool
 
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None: ...

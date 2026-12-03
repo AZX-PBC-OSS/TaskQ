@@ -24,9 +24,8 @@ The re-derive reconciles the cache (``jobs.deps_pending``) from the edge
 ledger's truth, never from child-row presence (nested joins' children do
 not exist yet at count time).
 
-Missing parents (a MISNAMED-CHILD edge) never fire silently: the blocked
-arm stamps ``metadata.blocking_reason='orphan_parent'`` (the
-blocked-with-reason state, §17.2's chains render from it) and the firable
+Missing parents (a misnamed-child edge) never fire silently: the blocked
+arm stamps ``metadata.blocking_reason='orphan_parent'`` and the firable
 arm excludes them.
 """
 
@@ -192,16 +191,11 @@ async def sweep_join_rederive(
     locks are held until the fire arm + outbox rows commit, so the fire's
     re-derivation of the firable set is deterministic.
 
-    THE LOCK-ORDER EXEMPTION (A9.2's named list, the real reason): this
-    seat acquires its join rows with ``FOR UPDATE SKIP LOCKED`` — it
-    NEVER waits on a contended row, so it cannot form a root/drain cycle
-    through its own lock acquisition, and it therefore needs no root
-    lock ahead of them. The nested root-maintenance call in this same
-    transaction also selects its roots ``FOR UPDATE SKIP LOCKED`` (a
-    root already held by a drain/cascade transaction is skipped, never
-    queued behind). Contended nodes/roots defer to a later bounded pass;
-    reducer bodies remain inside this transaction with no new root
-    serialization.
+    Lock-order note: this sweep acquires join rows with
+    ``FOR UPDATE SKIP LOCKED`` so it never blocks on contended rows and
+    cannot form a root/drain lock cycle. The nested root-maintenance call
+    likewise selects roots with ``FOR UPDATE SKIP LOCKED``, deferring
+    contended nodes/roots to a later pass.
 
     The fired join's reducer body resolves durably — from the registered
     definition of the workflow stamped on the flow root's
@@ -296,9 +290,8 @@ async def sweep_join_rederive(
                     w["flow_id"],
                     c.step_key,
                     c.map_index,
-                    # trace rides the outbox: the join's own trace when
-                    # it has one, else the fire's id — the consumers of one
-                    # fire share one trace chain (§18.2).
+                    # Trace rides the outbox: use the join's trace_id when
+                    # present, else the fire's id so consumers share a trace chain.
                     _jsonb(
                         {
                             "actor": c.actor,
@@ -336,18 +329,13 @@ async def sweep_join_rederive(
         if maintain is not None and "flow_fenced" in maintain:
             flow_fenced += int(maintain["flow_fenced"] or 0)
             roots_updated = int(maintain["roots_updated"] or 0)
-        # THE §5.4 REFUSAL'S LOG FACE (the fence itself rode the maintain
-        # statement's own not_draining CTE — same transaction, the proof
-        # conditions named there): the operator's alert reads the metric
-        # counter and this bounded diagnostic, never a raw saturation
-        # count.
+        # Log and count durable non-drainage refusals fenced by the
+        # maintenance statement's not_draining CTE above.
         if maintain is not None and int(maintain["not_draining_fenced"] or 0):
             from taskq.workflows._emit import NOT_DRAINING_COUNTER
 
-            # THE ONE DECLARATION, ONE ATTRIBUTE CONTRACT (M-3): the
-            # cascade seat's own counter instrument, imported — never a
-            # second creation — with the SAME attribute set (the
-            # error_class-filtered alert sees every seat's refusals).
+            # Reuse the shared counter instrument with identical attributes so
+            # alerts filtering on error_class see refusals from every seat.
             NOT_DRAINING_COUNTER.add(
                 int(maintain["not_draining_fenced"]),
                 {"error_class": WORKFLOW_NOT_DRAINING_CLASS},
@@ -624,10 +612,10 @@ async def sweep_progress_ring_prune(
     pruned to the bound in one pass).
 
     Set-based and bounded twice: the over-bound owner set is LIMITed by
-    the batch, and each owner's trim is the append-trim's rank shape —
-    a leak drains over passes, never unbounded in one. §22.6's
-    exclusivity: the arm never touches reclaim-owned rows (the ring is
-    not a jobs row). Returns the pruned row count."""
+    the batch, and each owner's trim uses rank ordering so leaks drain
+    across passes rather than unboundedly in one. Never touches
+    reclaim-owned rows (the ring is not a jobs table). Returns the pruned
+    row count."""
     async with pool.acquire() as conn:
         pruned: int | None = await conn.fetchval(wsql.progress_ring_prune, ring_bound, batch_size)
     return int(pruned or 0)
@@ -1259,8 +1247,8 @@ async def sweep_loop_budget(
     (a wedged ``running`` flow that ticks forever is the shape this
     refuses). The escalation outbox row
     (``on_exhausted="escalate"``) rides the same tx — no second delivery
-    mechanism. §22.6's exclusivity: the arm never touches a reclaim-owned
-    row; the clock comparison is PG's own.
+    mechanism. Never touches a reclaim-owned row; clock comparisons use
+    PostgreSQL's clock.
 
     The pass is SET-BASED (the sweep_join_rederive fire arm's shape): the
     driving statement selects the batch WITH its wall columns and the flow
@@ -1428,13 +1416,10 @@ async def sweep_loop_budget(
             await conn.executemany(
                 render_loop_sql(LOOP_ESCALATION_OUTBOX_SQL, wsql.schema), outbox_rows
             )
-        # THE §4.1 EVENT RULE — in this same transaction, per affected
-        # bounded flow: the winning loop terminals are this statement's
-        # terminal event. The gate is the run's own bounded declaration; the
-        # derived charge counts this transaction's own committed exhaust
-        # rows. The promotion itself stays the drain's (the notification is
-        # only the accelerator); the leader's capacity listener (or the
-        # maintenance-interval fallback) observes the created intent.
+        # Emit-capacity terminal event rule in this same transaction, per
+        # affected bounded flow: check whether these exhausted loop terminals
+        # free enough capacity to create a durable drain intent. Promotions
+        # stay with the drain path (NOTIFY is only an accelerator).
         if exhausted:
             from taskq.workflows._emit import emit_capacity_event
 

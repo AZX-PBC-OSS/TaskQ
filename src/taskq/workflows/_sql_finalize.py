@@ -31,23 +31,17 @@ FANIN_FAILURES_BYTE_CAP: Final[int] = 64 * 1024
 
 
 def park_predicate(alias: str) -> str:
-    """THE SHARED ``P(a)`` PREDICATE (§7's one authoritative spelling) — the
-    public seam for the product's own read surfaces (the admin's runs list)
-    that must key their park exclusions on the SAME predicate the engine
-    uses, never a re-spelled copy (the drift the red team named). The
-    private alias remains the bundle renderers' own name."""
+    """Shared ``P(a)`` exact-park predicate used by read surfaces (such as the
+    admin runs list) so park exclusions always match the engine's predicate
+    without drifting copies."""
     return _wf_emit_park_predicate(alias)
 
 
 def validated_reservation_width(alias: str) -> str:
-    """THE SHARED VALIDATED OLD-WIDTH RENDERER (§2.4's capture semantics)
-    — the public seam beside :func:`park_predicate` for the statement
-    templates that capture a winner's old reservation width (the cancel
-    seats' additive ``released_emit_reservation_width`` event detail):
-    NULL when the key is absent, the validated positive-or-zero width
-    otherwise, and the row-dependent fail-closed arm on a malformed key —
-    the same expression the terminal mark captures, never a re-spelled
-    copy."""
+    """Shared validated old-width SQL expression for statement templates that
+    capture a winner's released reservation width (``released_emit_reservation_width``
+    event detail): NULL when absent, validated non-negative width otherwise,
+    fail-closed on malformed metadata."""
     return _wf_emit_validated_reservation_width(alias)
 
 
@@ -137,18 +131,10 @@ WHERE id = $1
 
 TERMINAL_MARK_SQL = (
     """\
--- THE RESERVATION CAPTURE (§2.4): the winning row's OLD reservation fact is
--- captured by the terminal UPDATE's own RETURNING, from the row version the
--- write's row lock actually handed it (PG 18 ``RETURNING OLD``) — the
--- VALIDATED old width (the shared validated_reservation_width scalar: NULL
--- when absent, fail-closed on a malformed key), never a raw unvalidated
--- blob. ``OLD`` is post-EPQ by definition: a metadata write that commits
--- while this statement waits for the row lock is the version reported, and
--- the capture must read it because the write below strips the key from the
--- NEW row. An unlocked pre-read CTE could only report the statement's
--- snapshot, so a concurrent reservation rewrite would be charged at its
--- stale width. The diagnostics count only captured winners, never an
--- already-converted row and never a Python pre-read.
+-- Reservation capture: capture the winning row's validated OLD reservation
+-- width from the terminal UPDATE's RETURNING (PG 18 ``RETURNING OLD`` is
+-- post-EPQ, so concurrent reservation updates committed while waiting for
+-- the row lock are observed accurately before the write strips the key).
 WITH upd AS (
     UPDATE {schema}.jobs
     SET status = $2::"{schema}".job_status,
@@ -166,8 +152,8 @@ WITH upd AS (
         -- age out before the row is even readable as finished.
         locked_by_worker = NULL,
         lock_expires_at = NULL,
-        -- THE TERMINAL REMOVES THE RESERVATION KEY (§2.4): no key survives
-        -- a terminal row for re-arm; a row without one is unchanged.
+        -- Terminal transition clears wf_emit_reservation so no reservation key
+        -- survives for re-arm; rows without one are unchanged.
         metadata = metadata - 'wf_emit_reservation',
         -- THE RESULT'S EXPIRY (the vanilla mark_succeeded's
         -- lateral equivalent): the SUCCEEDED terminal stamps
@@ -513,10 +499,9 @@ SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[])
 # the cursor checkpoint — the fence carrier. A zombie source (its claim
 # superseded by the reclaim + re-claim) updates NOTHING → the emit
 # refuses (EmitFencedError) → the children above roll back with the tx.
-# The commit also removes the page-width RESERVATION key (§2.4's reserved-
-# replay disposition: a committed page converts the reservation — the next
-# derived charge changes by W' - W; unreserved emits carry no key and are
-# unchanged).
+# The commit also removes the page-width reservation key so a committed page
+# converts the reservation into live child rows (derived charge changes by
+# W' - W; unreserved emits carry no key and are unchanged).
 #
 # The root condition is deliberately the NEGATIVE form: this fences an
 # in-flight COMMIT, never a claim. Root absent → NOT EXISTS holds → the
@@ -819,18 +804,12 @@ EMIT_ADMISSION_LOCK_SQL = """\
 SELECT pg_advisory_xact_lock(hashtext($1::text))
 """
 
-#: THE LIVE ROOT LOCK (§3.1's canonical order, D1): every drain chunk's
-#: transaction locks the run's LIVE root row — ``step_key='__flow__'``
-#: — before the intent row and any candidate CAS. The root-failure and
-#: maintenance seats (the failure cascade's ``flow_failed`` update and
-#: ``WORKFLOW_ROOT_MAINTAIN_SQL``'s ``FOR UPDATE`` roots scan) hold this
-#: same row lock, so the drain and the root-failure fence can no longer
-#: interleave: a maintenance pass either runs before the drain (the
-#: §5.4 fence fences the still-parked source) or after it (the promoted
-#: source is unresolved live work and the root legitimately does not
-#: finalize). Without this lock the fence's park re-evaluation could
-#: lose the race to the promotion CAS and strand a pending reserved
-#: source under a terminal root forever.
+#: Canonical live root lock: every drain chunk locks the run's live root row
+#: (``step_key='__flow__'``) before the intent row and any candidate CAS.
+#: Root-failure and maintenance transactions take this same row lock, so drain
+#: and non-drainage fencing cannot interleave: maintenance runs either before
+#: the drain (fencing the still-parked source) or after it (where the promoted
+#: source is unresolved live work and root finalization legitimately waits).
 EMIT_ROOT_LOCK_SQL = """\
 SELECT id FROM {schema}.jobs
 WHERE id = $1::uuid AND step_key = '__flow__'
@@ -1078,14 +1057,13 @@ SELECT id, status FROM {schema}.jobs WHERE id = $1
 #     stale/already-terminal non-winners, older epochs, sibling ctx.substep
 #     rows, map siblings, and terminal history are untouched. Running peers
 #     are deliberately outside this terminal/event/fence set.
-#   * the workflow → failed: the SEPARATE gated statement
-#     (`WF_FLOW_FAILED_GATED_SQL`, N1's fresh-snapshot gate) — this
-#     statement's blocked stamp and peer cancellation are NOT conditional
-#     on the root flip, and the §5.4 fence is.
+#   * the workflow -> failed: the separate gated statement
+#     (`WF_FLOW_FAILED_GATED_SQL`) — this statement's blocked stamp and peer
+#     cancellation are not conditional on the root flip, while the non-drainage
+#     fence is.
 #
-# The root row lock is the CALLER's entry lock (R2/A9.2) — this
-# statement's own acquisitions (the blocked join rows, then the peer
-# rows) follow it, never precede it.
+# The caller holds the root row lock first so this statement's locks (blocked
+# join rows, then peer rows) always follow the canonical lock order.
 #
 # Every write is guarded: the block only join-wait rows not already
 # stamped; the cancel only pending/scheduled/running rows. A re-run of
@@ -1281,11 +1259,10 @@ SELECT (SELECT count(*) FROM blocked) AS blocked,
 #: maintenance seat's own law, applied at the cascade seat: a live
 #: unresolved node (a promoted pending source, a running node) withholds
 #: the root's failure; the maintenance's later pass owns the finalize once
-#: the live work rests. The root ROW LOCK itself is the caller's ENTRY
-#: lock (R2/A9.2 — `_resolve_failed_parent` takes `emit_root_lock` before
-#: the cascade; the maintenance seat's roots scan holds it per row): this
-#: statement deliberately carries NO second lock-acquisition CTE — one
-#: root-lock owner per transaction, never two.
+#: the live work rests. The caller takes the root row lock first
+#: (`_resolve_failed_parent` takes `emit_root_lock` before the cascade;
+#: maintenance holds it per row), so this statement deliberately carries no
+#: second lock-acquisition CTE — one root-lock owner per transaction.
 WF_FLOW_FAILED_GATED_SQL = (
     (
         """\

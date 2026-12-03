@@ -68,10 +68,10 @@ and returns the CLOSED UNION member:
 * ``ChildCancelled`` — the child was cancelled (the cascade: the
   parent's cancel walks the receipts and cancels each child —
   ``cancel_workflow_run``'s extension);
-* ``Expired`` — the JOIN's own patience expired (the hold's deadline,
-  armed by ``wait(timeout_s=…)``; the face fires once per abandoned row
-  per EXECUTION — the hold→expire→re-hold→∞ dragon's kill site, the
-  amendment verbatim). The replay slot is one per node row and attempt,
+* ``Expired`` — the join's patience expired (the hold deadline armed by
+  ``wait(timeout_s=…)``; fires once per abandoned row per execution so an
+  expired wait never loops into re-holding indefinitely). The replay slot is
+  one per node row and attempt,
   not one per child: when one execution observes two expired children, a
   deliberate re-wait on the FIRST replays ``Expired`` again instead of
   minting a new hold.

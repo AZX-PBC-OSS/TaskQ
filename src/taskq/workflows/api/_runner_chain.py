@@ -1,6 +1,5 @@
-"""The chain step's ROUTER SURFACE (the split of ``api/_runner`` — §7b's
-concerns-separate law): the chain step's finalize — the body's typed
-outcome IS the router's decision, at most one forked child, no fan-in.
+"""Chain-step router finalize: the body's typed outcome selects at most one
+forked child, with no fan-in.
 
 Module homes: the chain's declaration verbs live in
 ``taskq.workflows.chain`` (``chain_start``/``chain_source``/``Route``);
@@ -32,8 +31,8 @@ class _ChainHost(Protocol):
     pool: asyncpg.Pool
     wsql: WorkflowSql
     _worker_id: JobId
-    #: The bounded-run gate (the §4.1 event rule's host-side fact) and the
-    #: terminal route's own post-COMMIT drain trigger.
+    #: Host-side gate for bounded-run emit-capacity probes and post-COMMIT
+    #: drain triggering.
     _emit_capacity: bool
 
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None: ...

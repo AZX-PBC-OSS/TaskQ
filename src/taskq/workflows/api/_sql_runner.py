@@ -1,7 +1,5 @@
-"""The flow RUNNER's named statements (the split of ``api/_runner`` —
-§7b's concerns-separate law): every SQL template the runner drives, named
-once and rendered through :func:`render_sql` (never inline SQL, never an
-f-string — the S608 rule; the schema renders via the estate's validator).
+"""Named SQL templates for the workflow runner, rendered through
+:func:`render_sql` with schema identifier validation.
 
 Module homes: the driving loop lives in ``_runner``; the loop machinery
 in ``_runner_loop``; the ladder in ``_runner_ladder``; the exit in
@@ -565,8 +563,8 @@ WITH flipped AS (
         cancel_requested_at = CASE WHEN status = 'running'
                                    THEN COALESCE(cancel_requested_at, clock_timestamp())
                                    ELSE cancel_requested_at END,
-        -- THE §2.4 KEY FATE: the COOPERATIVE row (still running) retains
-        -- its key; a row this statement actually TERMINALIZES removes it.
+        -- Reservation key fate: running cooperative rows retain their key;
+        -- rows terminalized by this statement remove it.
         -- $2 is the operator's bounded, redacted record ($3's shape on
         -- the root): every targeted row carries "who cancelled this and
         -- why", so a running body and the eventual terminal hook read the
@@ -712,24 +710,18 @@ UPDATE {schema}.jobs
 SET status = 'succeeded',
     result = $2::jsonb,
     finished_at = clock_timestamp(),
-    -- THE TERMINAL REMOVES THE RESERVATION KEY (§2.4): the early Exit's
-    -- skip-terminal removes any held page-width reservation in the same
-    -- winning statement — no key survives a terminal row for re-arm.
+    -- Terminal skip clears wf_emit_reservation in the same statement so no
+    -- reservation key survives on a terminal row.
     metadata = metadata - 'wf_emit_reservation'
 WHERE (metadata->>'flow_id')::uuid = $1
   AND status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
   AND step_key = ANY($3)
 """
 
-#: terminal-failed → pending — one statement, the only grant; the attempt
-#: ordinal untouched (continues — the ladder's own count is the budget). the
-#: root's guard (H-C1): ``and step_key <> '__flow__'`` — the run's own root row
-#: is not a node, and a "retry" that matched it flipped the root failed→pending
-#: with the propagation verdict erased (the maintenance rollup never saw the
-#: run again — the run bricked, live- proven). The verb-level guard is the one
-#: seat: the admin route, the CLI's ``flows retry``, and the compiled face all
-#: ride this statement, and the root key's re-run is the run-rerun's own
-#: concern (a fresh run, or the run-rerun's census — never the per-node CAS).
+#: Re-arm a terminal-failed node to pending without resetting its attempt
+#: ordinal. ``AND step_key <> '__flow__'`` protects the workflow root row
+#: from being re-armed by per-node retry (used by admin, CLI ``flows retry``,
+#: and programmatic retry).
 RETRY_NODE_CAS_SQL_TEMPLATE = (
     """
 UPDATE {schema}.jobs j
@@ -746,13 +738,9 @@ SET status = 'pending',
     -- recovery adopts it).
     cancel_phase = 0,
     cancel_requested_at = NULL,
-    -- THE MANUAL RE-ARM'S DEFENSIVE STRIP (§2.4, N4): a manually
-    -- re-armed terminal row carries no old episode's keys into its new
-    -- one — the reservation key (a future promotion re-grants it; a
-    -- stale key would charge the derived capacity and force the
-    -- re-armed row's own honest next page through the deterministic
-    -- grant-violation route), the park marker family, the
-    -- cooperative-cancel stamp, and any terminal-fence stamp.
+    -- Manual re-arm defensive strip: clear stale keys from the prior episode
+    -- (reservation key, park marker family, cooperative-cancel stamp, and
+    -- terminal-fence stamp) so the re-armed row starts cleanly.
     metadata = metadata - 'wf_emit_reservation'
         - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
         - 'wf_not_draining'
@@ -825,8 +813,8 @@ SET status = 'pending',
     -- into the re-armed attempt.
     cancel_phase = 0,
     cancel_requested_at = NULL,
-    -- THE MANUAL RE-ARM'S DEFENSIVE STRIP (§2.4, N4): the same keys the
-    -- node-retry re-arm strips — a re-armed row is an ordinary live row.
+    -- Manual re-arm defensive strip: clear the same stale episode keys as
+    -- RETRY_NODE_CAS_SQL_TEMPLATE so the re-armed row is an ordinary live row.
     metadata = metadata - 'wf_emit_reservation'
         - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
         - 'wf_not_draining'

@@ -1518,12 +1518,10 @@ class SignalTimeoutError(TaskQError):
     one-prefix rule). The named state's ledger record: the hold row's
     ``abandoned`` + the node's typed failure — never a silent orphan.
 
-    the MACHINERY never RAISES THIS (the amendment — the expiry is a
-    VALUE): the wait site RETURNS the closed union's ``Expired`` member
-    and the body MATCHES the fail-close arm; a body that WANTS the
-    failure raises THIS exception ITSELF off the member (the escalation
-    ladder's own use — the raised error is a body exception exactly
-    like any other).
+    The workflow machinery never raises this exception automatically: expiry
+    is returned as an ``Expired`` value in the wait union, and bodies that
+    want a failure raise ``SignalTimeoutError`` explicitly when matching
+    ``Expired``.
 
     See also :class:`SignalAbandonedError` (the operator-abandon shape —
     the same defined state, a different door)."""

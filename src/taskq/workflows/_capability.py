@@ -223,8 +223,8 @@ def note_emit_carrier_width(schema: str, width: str) -> None:
 #: output reds the preflight's positive arm rather than silently accepting a
 #: wrong object under the same name.
 #:
-#: The folded arbiter's EXACT definition (the §2.1 catalog fingerprint the
-#: preflight's ``pg_get_indexdef`` comparison requires): the five-expression
+#: Exact definition of the folded arbiter index (checked via
+#: ``pg_get_indexdef`` during catalog preflight): the five-expression
 #: claim arbiter over a ``smallint`` identity, written in PostgreSQL's own
 #: ``pg_get_indexdef`` output format (measured on PostgreSQL 18.6) with only
 #: the schema token substituted. The comparison normalizes whitespace and
@@ -389,8 +389,8 @@ def _expected_park_indexdef(schema: str, *, status_type_visible: bool) -> str:
 
 
 async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
-    """The §2.1 whole-object-set catalog preflight (fail-closed; the object-set
-    checks are cached per connection scope and schema).
+    """Whole-object-set catalog preflight for bounded emit capacity (fail-closed;
+    object-set checks are cached per connection scope and schema).
 
     New bounded-emit code refuses before a body, child, cursor, or park
     write when the schema lacks ANY part of the post-fold ``01.00.42_01``
@@ -519,8 +519,8 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
     checks = _missing_check_constraint(capacity_constraints, _CAPACITY_CHECKS, "wf_emit_capacity")
     if checks is not None:
         raise _fail(checks)
-    # The capacity row's own identity invariant: the flow_id PRIMARY KEY
-    # is the §2.1 at-most-one-intent-per-flow law's enforcement.
+    # The capacity row's identity invariant: the flow_id PRIMARY KEY
+    # enforces at most one drain intent per flow.
     pk = _missing_primary_key(capacity_constraints, ("flow_id",), "wf_emit_capacity")
     if pk is not None:
         raise _fail(pk)

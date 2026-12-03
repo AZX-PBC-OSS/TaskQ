@@ -139,17 +139,15 @@ The geometry below pins each stage to the round's own constants:
   folds to a literal in custom plans, where a subquery bound never folds.  The bounds that must hold even under a generic plan do
   not rely on estimates at all: they are structural (correlated
   laterals, ORDER BY + LIMIT probes, the one-shot id array), which is
-  why this CTE family must never return to subquery LIMITs, the v1
-  experiment in docs/design/sql-hotpath-followups.md §1 under-dispatched
+  why this CTE family must never return to subquery LIMITs: the v1
+  experiment in docs/design/sql-hotpath-followups.md under-dispatched
   (2 rows instead of 50) under ``plan_cache_mode = force_generic_plan``
   with them.
 
-The depth contract, every plan node's row work is independent of
-backlog depth, at 1k and at 30k due rows, is pinned by
-tests/test_dispatch_backlog_depth_bound.py; the per-probe bound is
-``residual * oversample`` candidates per (actor, queue) cohort probe
-plus ``limit_n`` locked/eligible rows, exactly what that pin's oracle
-asserts.  Deep backlogs still drain: each round takes each cohort's
+The depth contract — every plan node's row work is independent of
+backlog depth — holds a per-probe bound of ``residual * oversample``
+candidates per (actor, queue) cohort probe plus ``limit_n`` locked/eligible
+rows.  Deep backlogs still drain: each round takes each cohort's
 top-``residual * oversample`` rows, so depth only delays a cohort's
 tail across rounds, it never removes any row from consideration.
 Under peer lock contention the window also bounds the slide: a round
