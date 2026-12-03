@@ -603,12 +603,12 @@ Serves static assets (CSS, JS, images) from the bundled static directory. Path t
 |---|---|---|
 | `GET /jobs/health/live` | JSON `{"status": "ok"}` (200) or `{"status": "unresponsive"}` (503) | Liveness probe (event-loop responsiveness check). |
 | `GET /jobs/health/ready` | JSON readiness report (200 or 503) | Readiness probe including Postgres ping. |
-| `GET /jobs/health/metrics` | Prometheus text format (200) | Prometheus metrics (requires `taskq[prometheus]`). |
+| `GET /jobs/health/metrics` | Prometheus text format (200) | Prometheus metrics (requires `taskq-py[prometheus]`). |
 
 These endpoints use a lightweight PG pool ping for readiness (not the full
 `WorkerDeps` health report that the worker process serves on its Unix socket).
 The Prometheus metrics endpoint is mounted automatically when
-`taskq[prometheus]` is installed. The route mounting is the automatic part;
+`taskq-py[prometheus]` is installed. The route mounting is the automatic part;
 the `taskq_*` series it serves are populated by the shipped `taskq ui serve`
 and worker startup wiring, which configure the metrics reader for you;
 [observability.md](observability.md) for the series inventory and alerting

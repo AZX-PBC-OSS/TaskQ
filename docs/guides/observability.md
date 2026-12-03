@@ -1354,7 +1354,7 @@ a custom alerting webhook, or an external audit log), TaskQ defines an
 
 ```python
 from typing import Protocol
-from taskq.backend._protocol import JobRow
+from taskq import JobRow
 
 
 class ErrorReporter(Protocol):
@@ -1386,9 +1386,9 @@ Implement the Protocol and register it as a DI provider. The worker resolves
 it from the `ProviderRegistry` at dispatch time:
 
 ```python
+from taskq import JobRow
 from taskq.di import ProviderRegistry, Scope
 from taskq.obs.error_reporter import ErrorReporter
-from taskq.backend._protocol import JobRow
 
 
 class SentryErrorReporter:

@@ -1,9 +1,9 @@
 # The production checklist
 
-One page for the deploy day: the landmines that only fire under a fleet,
-the fences you must respect at wiring, the tuning contract the batteries
-measured, and the migration law — each rule cross-linked to the page that
-teaches it. Nothing here is new law; this page COLLECTS.
+One page for deploy day: the landmines that only fire under a fleet,
+the fences you must respect at wiring, the tuning contract, and the
+migration rules — each rule cross-linked to the page that teaches it.
+Nothing here is new law; this page collects the operational invariants.
 
 ## Connections: the DSN split and the PgBouncer wall
 
@@ -54,7 +54,7 @@ teaches it. Nothing here is new law; this page COLLECTS.
       strand (the strict-queue worker never claims them). A boot that
       strands silently is a defect — report it, don't provision around
       it.
-      → [docshelf.md — F2](docshelf.md)
+      → [docshelf.md](docshelf.md)
 - [ ] **`TASKQ_QUEUES_STRICT` fail-fast** — a worker projected onto a
       queue its app cannot see refuses to boot loudly. Keep it on in
       production — declare it in code on the app
@@ -68,24 +68,24 @@ teaches it. Nothing here is new law; this page COLLECTS.
       `flows status --app` compares the run's node inventory against
       the CURRENT registry and NAMES the stranded nodes. Read the stamp
       before you deploy; never rename a live node's key.
-      → [workflows.md §6 — the versioning contract](workflows.md), [upgrading.md](upgrading.md)
+      → [workflows.md — the versioning contract](workflows.md#the-in-flight-versioning-contract), [upgrading.md](upgrading.md)
 
-## The tuning contract (the batteries' measured numbers)
+## Tuning contract
 
-- [ ] **Postgres** (the load batteries' own profile):
-      `max_connections=1000` (the fleet arithmetic above),
-      `fsync=off` + `synchronous_commit=off` + `full_page_writes=off`
-      are load-test-only settings — in production leave WAL durability
-      ON and instead size `max_wal_size` (the batteries' 4GB keeps the
-      checkpoint cadence off the latency bands at the measured fan-out)
-      and `checkpoint_timeout` (3600s in the batteries). The contract:
-      the durably-queued job must survive a crash — the queue's
+- [ ] **Postgres:**
+      size `max_connections` from the fleet arithmetic above (for example,
+      `max_connections=1000` on large fleets). Never use `fsync=off`,
+      `synchronous_commit=off`, or `full_page_writes=off` in production —
+      leave WAL durability on and instead size `max_wal_size` (e.g., `4GB`
+      to keep checkpoint cadence off the latency path under high fan-out)
+      and `checkpoint_timeout` (e.g., `3600s`). The contract:
+      every durably queued job must survive a crash — the queue's
       at-least-once delivery is only as durable as the WAL.
       → [scaling.md](scaling.md), [ops.md — Sizing](ops.md#4-sizing-workers-and-postgres-connections)
 - [ ] **The lease and the reclaims:** a lapsed lease is reclaimed at
       ~90 s worst case; the reclaim runs the body again (at-least-once —
       the terminal write's CAS fences the lapped attempt's terminal).
-      Tune `TASKQ_LEASE_SECONDS`/heartbeat above your bodies' worst
+      Tune `TASKQ_LOCK_LEASE` and heartbeat settings above your bodies' worst
       real runtime, not above your hopes.
       → [ops.md — the stuck-job row](ops.md), [workers.md — heartbeat and liveness](workers.md#heartbeat-and-liveness)
 - [ ] **Workflow fan-in bound: 1000 parents per join.** A map past it
@@ -93,13 +93,13 @@ teaches it. Nothing here is new law; this page COLLECTS.
       `child_driven=True` escape (the join counts its terminal children
       from the edge ledger). A chunk-level fan of ~2300 into one join is
       refused at build — `FanInBoundExceededError` is the wall's name.
-      → [workflows.md — the fan-in bound](workflows.md), [docshelf.md — F6](docshelf.md)
+      → [workflows.md — the fan-in bound](workflows.md), [docshelf.md](docshelf.md)
 - [ ] **The sweep cadence:** the leader's sweeps (the signal expiry, the
       timer due-drain, the join re-derive) run on one cadence — the
       timer's due-drain DRAINS until empty per tick (batch-bounded per
       iteration), so a 10K-timer backlog costs one tick, not
       `N × 30s`. Keep the cadence at its default unless the bands move.
-      → [workflows.md §4b — the timers](workflows.md), [maintenance-sweeps.md](maintenance-sweeps.md)
+      → [workflows.md — the durable timer](workflows.md#the-durable-timer-the-clock-is-a-resolver), [maintenance-sweeps.md](maintenance-sweeps.md)
 
 ## The migration law
 
@@ -139,4 +139,4 @@ teaches it. Nothing here is new law; this page COLLECTS.
   flows. The hold identity is
   `(workflow, node_key, signal, COALESCE(map_index, -1), epoch)` —
   per-item holds in a map are distinct rows.
-  → [workflows.md §4 — holds and timers](workflows.md), [docshelf.md — F5](docshelf.md)
+  → [workflows.md — HITL holds](workflows.md#hitl-humans-are-rows), [docshelf.md](docshelf.md)

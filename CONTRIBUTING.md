@@ -123,7 +123,7 @@ Two rules follow from it:
 
 #### The worked example: httpx and httpx2
 
-`taskq[oidc]` ships **httpx2** as its HTTP client — nothing under `src/taskq` imports `httpx` — and the dev group keeps `httpx` installed too, so the test environment has both stacks. They cannot see each other's mocks:
+`taskq-py[oidc]` ships **httpx2** as its HTTP client — nothing under `src/taskq` imports `httpx` — and the dev group keeps `httpx` installed too, so the test environment has both stacks. They cannot see each other's mocks:
 
 - `src/taskq/web/admin/auth/oidc.py` does `import httpx2 as httpx` for the discovery and JWKS fetches.
 - authlib's `AsyncOAuth2Client` (pinned `>=1.8.0`, which prefers `httpx2` whenever it is importable) performs the token exchange.
@@ -416,13 +416,6 @@ Fixes <issue number>
 ## Code Review
 
 ### What to Expect
-
-The full process a change passes through — failing-test-first proofs,
-adversarial review, the flake rule for CI failures, the migration
-immutability law —
-is documented in the [landing doctrine](docs/design/landing-doctrine.md).
-Reviewers check those rules by name; reading the page first saves a
-round trip.
 
 - All changes must pass automated tests and type checking
 - Code reviewers will check for:

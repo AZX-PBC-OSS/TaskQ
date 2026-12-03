@@ -31,9 +31,9 @@ implementations available as extras:
 
 | Extra | Module | Providers |
 | --- | --- | --- |
-| `taskq[aad]` | `taskq.aad` | Microsoft Entra ID (Azure AD): PG + Redis |
-| `taskq[aws]` | `taskq.aws` | AWS IAM RDS: PG |
-| `taskq[vault]` | `taskq.vault` | HashiCorp Vault database secrets engine: PG |
+| `taskq-py[aad]` | `taskq.aad` | Microsoft Entra ID (Azure AD): PG + Redis |
+| `taskq-py[aws]` | `taskq.aws` | AWS IAM RDS: PG |
+| `taskq-py[vault]` | `taskq.vault` | HashiCorp Vault database secrets engine: PG |
 | _(none needed)_ | `taskq.auth` | Base interfaces + factory builders: implement your own provider |
 
 ---
@@ -500,7 +500,7 @@ await reload_credentials(deps, drain_timeout=10.0, factory_timeout=30.0)
 
 ## Provider extras
 
-### Azure Entra ID (AAD): `taskq[aad]`
+### Azure Entra ID (AAD): `taskq-py[aad]`
 
 ```bash
 pip install 'taskq-py[aad]'
@@ -565,7 +565,7 @@ and Azure Cache for Redis; grant the managed identity the appropriate
 roles. The factories add `sslmode=require` when the DSN has no explicit
 sslmode (see *sslmode* under Factory builders); Azure requires TLS.
 
-### AWS IAM RDS: `taskq[aws]`
+### AWS IAM RDS: `taskq-py[aws]`
 
 ```bash
 pip install 'taskq-py[aws]'
@@ -603,7 +603,7 @@ create an IAM-mapped DB user (`GRANT rds_iam TO myuser`); grant
 `rds-db:connect` to the IAM principal. The DSN's `user` must be the
 IAM-mapped DB user.
 
-### HashiCorp Vault: `taskq[vault]`
+### HashiCorp Vault: `taskq-py[vault]`
 
 ```bash
 pip install 'taskq-py[vault]'

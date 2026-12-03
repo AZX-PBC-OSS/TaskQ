@@ -53,8 +53,4 @@ the SIGKILL crash drills (the restart resumes; the hold survives the
 death), the duplicate-feed drill (zero double-effects), the timer drill
 (fires no-earlier-than-scheduled; survives a worker death), the faces
 (the pushed progress stream, the admin run explorer), and a 5-iteration
-chaos suite. Every invariant runs UNCONDITIONALLY — a red is a finding,
-reported, never a knob. The receipts land in
-`.measurements/ledgerwatch/` (the local captures' home, gitignored by
-the repo's convention); the friction list is
-`examples/ledgerwatch/FINDINGS.md` — committed, with file:line.
+chaos suite. Every invariant runs unconditionally so regressions fail loudly.

@@ -374,20 +374,7 @@ mid-hold costs nothing: the hold is a Postgres row and the sweep's
 expiry arm is the only live timer. The scenarios prove both faces: fired
 no-earlier-than-scheduled, and the hold survives a SIGKILL.
 
-## The friction list
-
-The adoption's FINDINGS — every misleading doc, every capability gap,
-every API that fought, each with file:line and the evidence — are
-committed at `examples/ledgerwatch/FINDINGS.md` (F1–F10, severities
-named). The headline: F2, concurrent HITL holds from map siblings wedge
-a run silently — the framework fix owed is the hold identity's map
-index (or the loud doc); the shipped product shields itself with the
-per-transaction review run. **The fixes have since LANDED**: the
-map-index identity (F2), the ladder-inheritance
-(F3), the connection-hold (F4) and the watchdog's warn-budget refusal
-(F6) — each annotated CURED-BY in FINDINGS.md with its green pin.
-
-## The evidence
+## Verification & scenarios
 
 The scenarios' evidence is recorded with the adoption's runs: the
 1000-transaction flake scenario's journal (every external call, its

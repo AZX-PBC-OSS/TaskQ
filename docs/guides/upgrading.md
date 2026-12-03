@@ -1563,8 +1563,7 @@ raises, so nothing points you at the call site; audit for them explicitly.
   `@>`, not `?`), so on a HITL-heavy queue with deep standing untimed holds
   both dispatch statements' row work grows linearly with the held rows ahead
   of the first routable one, on every round, for as long as those holds
-  stand — measured in `perf-evidence-dispatch.md` (repo root)
-  and pinned by `tests/test_dispatch_fence_hold_backlog_depth.py`. The old
+  stand (pinned by `tests/test_dispatch_fence_hold_backlog_depth.py`). The old
   depth-flat contract still holds for vanilla and routable rows.
   **The trade-off:** a queue whose pending population is mostly parked on
   human holds now pays a proportional read at the dispatch poll cadence.
@@ -2987,16 +2986,16 @@ nothing was lost, the move is documented here).
   the `pg_credential_provider=` field on `WorkerSpec`) is forwarded to that
   worker's child command line as `--pg-credential-provider`, so two workers
   in one workgroup can use different providers.
-- **`taskq[aad]` extra**: `taskq.aad` module with Microsoft Entra ID
+- **`taskq-py[aad]` extra**: `taskq.aad` module with Microsoft Entra ID
   providers (`EntraIdProvider`, `EntraIdPgProvider`, `EntraIdRedisProvider`)
   backed by `azure.identity.aio` (the extra includes `aiohttp`, required by
   the async credentials). Providers constructed with `credential=None`
   lazily create one `DefaultAzureCredential` and reuse it; sync
   `azure.identity` credentials are supported and offloaded to a thread. See
   [managed-identities.md](managed-identities.md).
-- **`taskq[aws]` extra**: `taskq.aws` module with `RdsIamProvider` for AWS
+- **`taskq-py[aws]` extra**: `taskq.aws` module with `RdsIamProvider` for AWS
   IAM RDS Postgres authentication, backed by `boto3`.
-- **`taskq[vault]` extra**: `taskq.vault` module with `VaultDynamicDbProvider` for HashiCorp Vault database secrets engine
+- **`taskq-py[vault]` extra**: `taskq.vault` module with `VaultDynamicDbProvider` for HashiCorp Vault database secrets engine
   dynamic credentials, backed by `hvac`.
 - **`TaskQ` stream hooks**: `pg_conn_factory` and `listen_conn` parameters
   for the LISTEN/NOTIFY transport in `TaskQ.stream()`, so pool-only / AAD
@@ -3146,13 +3145,13 @@ nothing was lost, the move is documented here).
   header. CSRF is no defence against UI redress: the framed page is the
   real, authenticated, same-origin page, so a tricked click carries a valid
   token.
-- **SSO / SAML auth for admin UI**: OIDC backend (`taskq[oidc]`), PKCE
+- **SSO / SAML auth for admin UI**: OIDC backend (`taskq-py[oidc]`), PKCE
   flow, JWKS validation, signed-cookie sessions; SAML backend
-  (`taskq[saml]`): python3-saml, SP metadata, attribute extraction; shared
+  (`taskq-py[saml]`): python3-saml, SP metadata, attribute extraction; shared
   `AuthBundle`/`IdentityClaims` abstraction (both backends use the same
   session handling and group/role allowlist); `token_auth()` helper for
   machine-to-machine bearer-token auth; `TASKQ_SSO_BACKEND=none/oidc/saml`
-  CLI integration for standalone `taskq ui serve`. The `taskq[oidc]` extra
+  CLI integration for standalone `taskq ui serve`. The `taskq-py[oidc]` extra
   no longer installs `httpx`; its `authlib` floor is now `>=1.8.0` (authlib
   1.8.0's `httpx_client` integration is httpx2-first, the direct OIDC calls
   use `httpx2`, and nothing under `src/taskq` imports `httpx`).
@@ -3666,144 +3665,6 @@ and keep that flag in its deploy pipeline — every run logs the drift as a
 warning, which is the honest state: that database's ledger refers to SQL
 that no longer exists anywhere.
 
-## The PG 18 baseline round (01.00.44) — storage, redundancy, compression, and server-minted ids
-
-Twelve forward files, none rewriting job data, but with different lock classes
-to plan for on a running fleet. Two rules shaped the split, and both matter
-when you schedule the upgrade:
-
-- **No file ever holds `ACCESS EXCLUSIVE` on a child/workflow table while it
-  queues for `ACCESS EXCLUSIVE` on `jobs`.** Every live transaction locks
-  `jobs` first and a child table second, so a file doing both would invert the
-  order and can deadlock (`40P01`) against a working finalize. That is why the
-  queue's DDL is isolated into single-table files of its own.
-- **A TimescaleDB chunk walk gets its own file.** A hypertable's reloptions and
-  column compression propagate to every chunk, locking each one; keeping those
-  walks out of the live tables' files keeps each lock window its own.
-
-The files, in order:
-
-1. `_01_pre_pg18_storage_tuning` — per-table storage and autovacuum reloptions
-   on the five high-churn in-place tables (`jobs`, `rate_limit_buckets`,
-   `reservation_slots`, `wf_step_ledger`, `wf_signals`): fillfactors that leave
-   room for HOT updates, and autovacuum thresholds bounded by PG 18's
-   `autovacuum_vacuum_max_threshold`. Catalog-only, `SHARE UPDATE EXCLUSIVE`.
-2. `_02_pre_drop_redundant_indexes` — drops `jobs_actor_pending_idx` with
-   `DROP INDEX CONCURRENTLY` (the file opts out of the transaction wrapper, so
-   it must be re-runnable and leaves an `INVALID` entry on interruption;
-   `taskq migrate up` reports it). Its readers are served by
-   `jobs_actor_active_id_idx`.
-3. `_03_pre_pg18_uuidv7_defaults` — `DEFAULT uuidv7()` on six child/workflow
-   tables' plain-`uuid` id columns. `jobs` is **not** in this file (see the
-   first rule): its default is file `_12`, alone, so its `ACCESS EXCLUSIVE` is
-   acquired with nothing else locked. The child tables follow the runtime's
-   own order too: ledger/signals before join-fire/outbox, so a finalize that
-   writes its ledger and then an outbox intent cannot invert against the DDL.
-4. `_04_pre_pg18_event_storage_tuning` — the append-only `job_events` table's
-   autovacuum reloptions, isolated because `job_events` may be a hypertable.
-5. `_05_pre_pg18_remaining_storage_tuning` — the same reloption vocabulary for
-   the remaining hot tables (`wf_node_progress`, `wf_emit_capacity`,
-   `wf_outbox`, `wf_edge`, `wf_join_fire`, `wf_node_stream`, `wf_step_cache`,
-   `job_attempts`, `rate_limit_window_entries`), plus PG 18's
-   `vacuum_max_eager_freeze_failure_rate = 0` on the three ultra-churn row sets.
-   `SHARE UPDATE EXCLUSIVE` only — no `ACCESS EXCLUSIVE` DDL shares the file.
-6. `_06_pre_pg18_archive_storage_tuning` — the same for `jobs_archive` and
-   `job_attempts_archive`, hypertable-isolated, and guarded: a compressed
-   TimescaleDB chunk that refuses reloption propagation is skipped with a
-   notice instead of failing the migration.
-7. `_07_pre_pg18_lz4_toast_compression` — `SET COMPRESSION lz4` on the
-   child/workflow tables' large columns (`wf_step_ledger`, `wf_signals`,
-   `wf_outbox`, `wf_node_stream`, `wf_step_cache`, `job_attempts`). Each
-   statement takes `ACCESS EXCLUSIVE` on its table; `jobs` is not in the file.
-   `job_attempts` is altered first, matching terminal's attempt → ledger →
-   outbox write order rather than inverting it.
-8. `_08_pre_pg18_jobs_lz4_toast` — the queue's five large columns, alone.
-9. `_09_pre_pg18_hypertable_lz4_toast` — `job_events.detail` and both archive
-   tables' large columns, hypertable-isolated and guarded per column, in the
-   archive writer's `jobs_archive` → `job_attempts_archive` → `job_events`
-   lock order.
-10. `_10_pre_drop_redundant_pk_subset_indexes` — `DROP INDEX CONCURRENTLY` on
-    the three indexes whose keys are prefixes of their primary keys
-    (`rate_limit_window_entries_lookup`, `wf_signals_id_status_idx`,
-    `reservation_slots_free_idx`), so the request-path tables keep no
-    `ACCESS EXCLUSIVE` lock. Re-runnable, like `_02`.
-11. `_11_pre_drop_archive_redundant_index` — the same for
-    `job_attempts_archive_job_id_idx`, as a plain transactional drop (a
-    TimescaleDB hypertable refuses the concurrent form).
-12. `_12_pre_pg18_jobs_uuidv7_default` — the queue's `DEFAULT uuidv7()`, alone.
-
-The id defaults are additive: every path that binds an id keeps binding it,
-`jobs.id` keeps its application-side mint, and `admin_audit.id` (a
-`bigserial`, so a `bigint` sequence default rather than a `uuid`) is
-deliberately unchanged. LZ4 applies to rows written from now on — existing
-large values are re-compressed by the next `UPDATE` of their row, and no table
-is rewritten. On a server built without LZ4 the compression files apply
-nothing and say so.
-
-The round requires the server floor above: the `uuidv7()` default is a PG 18
-function, and the rest of the round's SQL is written for PG 18 semantics.
-See [Operations](ops.md#database-performance-knobs) for the tuning rationale
-and the values' derivation.
-
-## The workflow round's leader-sweep arms, on by default
-
-Two leader-sweep arms switch ON with this upgrade and start acting at
-the first post-upgrade sweep — no flag, no migration step:
-
-- the **workflow outbox arm** (the fired joins' consumer deliveries):
-  delivered outbox rows past the retention period prune, one bounded
-  batch per pass — the period defaults to 24h;
-- the **step-cache sweep**: the cross-run cache's expired results prune
-  on the leader's cadence — the sweep period defaults to 1h.
-
-The other five flow-history retention arms stay OFF until an operator
-sets their retention period (the zero-means-off setting: nothing is
-armed until a period is declared). The two on-by-default arms delete
-only EXPIRED or DELIVERED data — never a run's history.
-
-## The workflow round (01.00.24) — the DAG engine's schema
-
-Migrations `01.00.24_01/_02/_03` ship the workflow engine's DDL: the five
-workflow columns on `jobs` (`parent_id`, `map_index`, `step_key`,
-`deps_pending`, `code_version`), the four ledger tables (`wf_edge`,
-`wf_join_fire`, `wf_outbox`, `wf_step_ledger`), and the workflow indexes —
-each file one lock class (columns / tables / indexes), applied in that
-order. See [Workflows](workflows.md) for the engine's contract.
-
-**The reducer-resolution semantics (the crash window's cross-process
-contract).** `insert_flow_run` stamps the flow root's metadata with the
-workflow's registered name (`metadata.workflow`); the sweep's fire arm
-resolves a healed join's reducer body FROM THE REGISTERED DEFINITION via
-that name — the definition registry every worker process carries. THE
-REGISTRY IS THE TRUTH; the process-local reducer memo is a cache only
-(warmed at finalize, never shadowing the definition), and the phantom
-reaper drops terminal flows' cache entries. A flow whose root predates
-the stamp resolves only in its finalizer's process; a flow whose
-definition is not registered in the healer's process delivers its
-declared consumers off an un-reduced join — keep the definitions
-imported in every worker.
-
-**The migration header says "no `post_` phase ever ships for v1 (a
-forever rule)" — the header is checksum-frozen and can no longer be
-edited, and the statement it makes is now out of date: the workflow
-round's own `01.00.37_01_post_wf_fairness_cohort_check` IS a `post_`
-phase. The exception in full: the no-post rule protects the row shape a
-pre-workflow worker reads; the fairness cohort's post phase writes ONLY
-the `fairness_key` column's values (the stamp the pre-upgrade rows read
-as NULL) and a CHECK constraint — no column added, no row shape
-changed — so the rule's guarantee (old workers read the row unchanged)
-holds while the post phase lands. The header's own deployment sequence
-(pre → the code roll → the post phase) is the sequence this guide's
-steps above spell.
-
-Two indexes the sweep arms lean on: `wf_step_ledger_running_idx` (the
-phantom reaper's `status='running'` partial) and
-`jobs_wf_join_fire_probe_idx` (the fire arm's join-wait probe — its
-predicate deliberately carries NO `deps_pending > 0`: the firable row's
-counter cache was just reconciled to 0 by the rederive in the same
-transaction, and a counter-carrying predicate would hide exactly the rows
-the arm exists to fire).
-
 ### Published variants: the one exception to immutability
 
 Restoring a byte-exact file fixes the guard going forward, but databases
@@ -3827,22 +3688,21 @@ adding one is a PR, never a runtime knob. Never add a variant for a file
 that has not actually shipped amended bytes: a variant legitimises a
 checksum forever.
 
-## The flow-history retention round (01.00.35) — the sweep arms' indexes
+## Default-on workflow leader sweeps
 
-Migration `01.00.35_01` builds the `flow_id` indexes the flow-history
-retention arms' delete legs lean on (`wf_edge`, `wf_join_fire` — the
-file's own checked-against-the-existing-set analysis explains why the
-other three ledger tables need none). See [Workflows](workflows.md) for
-the arms' contract.
+Two leader-sweep arms switch ON with this upgrade and start acting at
+the first post-upgrade sweep — no flag, no migration step:
 
-**The migration's bytes are frozen.** Once a migration file exists on any
-branch a database could have applied, its bytes are checksum-frozen — tag or
-no tag. The ledger's checksum covers every byte, comments included, so a
-comment-only edit (a name scrub included) is checksum drift for every
-database that applied the original bytes: the drift warning fires on that
-database's next `migrate` and never stops. A documentation scrub that cannot
-preserve bytes does not touch migrations; prose fixes ride the next
-migration that touches the same tables, or not at all.
+- the **workflow outbox arm** (the fired joins' consumer deliveries):
+  delivered outbox rows past the retention period prune, one bounded
+  batch per pass — the period defaults to 24h;
+- the **step-cache sweep**: the cross-run cache's expired results prune
+  on the leader's cadence — the sweep period defaults to 1h.
+
+The other five flow-history retention arms stay OFF until an operator
+sets their retention period (the zero-means-off setting: nothing is
+armed until a period is declared). The two on-by-default arms delete
+only EXPIRED or DELIVERED data — never a run's history.
 
 ## The adoption checklist
 

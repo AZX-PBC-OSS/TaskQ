@@ -1468,11 +1468,10 @@ page = await client.list(JobFilter(status=["pending", "running"], limit=50))
 
 ### `JobSortField`
 
-Enum controlling the sort order of `list()` results. Import from
-`taskq.backend._protocol`:
+Enum controlling the sort order of `list()` results. Import from `taskq`:
 
 ```python
-from taskq.backend._protocol import JobSortField
+from taskq import JobSortField
 ```
 
 | Member | Sort order | Use case |
@@ -1502,7 +1501,7 @@ Combine `identity_key` filtering with `FINISHED_AT_DESC` to find the most
 recent completed run of a logical entity:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-from taskq.backend._protocol import JobFilter, JobSortField
+from taskq import JobFilter, JobSortField
 
 page = await client.list(
     JobFilter(

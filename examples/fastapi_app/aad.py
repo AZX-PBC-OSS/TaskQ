@@ -2,7 +2,7 @@
 
 This example shows the complete wiring for a web app + worker that
 authenticates to Azure Database for PostgreSQL and Azure Cache for Redis
-using Microsoft Entra ID managed identities via the ``taskq[aad]`` extra.
+using Microsoft Entra ID managed identities via the ``taskq-py[aad]`` extra.
 
 Prerequisites
 -------------

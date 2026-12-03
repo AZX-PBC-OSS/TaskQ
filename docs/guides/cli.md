@@ -1464,3 +1464,43 @@ The face states the age and hands you the check; it renders no verdict — a slo
 
 This is the 3am question's row-visible answer: a lapsed lease with a dead fleet waits forever — the reclaim sweep runs only under a leader, so with no leader up nothing ever stamps the row and the row keeps saying `running` to the end of time. The marker is derived from the row's own lease column at read time (never a stamp the absent sweep would have to write), so the surfaces say "reclaimable, awaiting a leader" for exactly the rows a returning leader will repend.
 
+---
+
+## `taskq wf cache`
+
+Inspect and evict entries in the workflow engine's cross-run step cache (`wf_step_cache`). Running `taskq wf` or `taskq wf cache` without a subcommand prints help.
+
+### `taskq wf cache list`
+
+Lists cached step results from `wf_step_cache` (showing `content_address`, `fresh`/`EXPIRED` status, `produced_by`, `stored_at`, and `expires_at`) together with recent `wf_cache_hit` receipts recorded on job rows in `jobs.metadata`.
+
+```bash
+taskq wf cache list [--address-prefix PREFIX] [--limit N]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--address-prefix TEXT` | `""` | Filter both cache rows and hit receipts to addresses starting with `PREFIX`. |
+| `--limit INTEGER` | `50` | Maximum number of cache rows and hit receipts to show (must be `>= 1`). |
+
+Read-only. Exits `0` on success (printing `(no cache rows, no hit receipts)` when empty), or `1` if `--limit < 1`, the schema name is invalid, or the workflow tables have not been migrated yet.
+
+### `taskq wf cache evict`
+
+Evicts rows from `wf_step_cache` before their TTL expires (for example, to purge a poisoned or stale cached step result). **Dry-run by default**: without `--yes`, the command prints every matching row and exits `0` without deleting anything.
+
+```bash
+taskq wf cache evict [--address-prefix PREFIX] [--flow RUN_ID] [--step STEP_KEY] [--all] [--yes]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--address-prefix TEXT` | `""` | Match cache rows whose `content_address` starts with `PREFIX`. |
+| `--flow TEXT` | `None` | Match cache rows produced by the given run UUID (`run_id`). |
+| `--step TEXT` | `None` | Match cache addresses referenced by `wf_cache_hit` receipts for `STEP_KEY`. |
+| `--all` | `false` | Match every row in `wf_step_cache` (both fresh and expired). |
+| `--yes` | `false` | Execute the `DELETE`. Without `--yes`, runs as a dry run only. |
+
+At least one selector (`--address-prefix`, `--flow`, `--step`, or `--all`) is required; invoking `taskq wf cache evict` with no selector exits `1` rather than deleting the table. Combining multiple non-`--all` selectors intersects them (`AND`). Exits `1` if `--flow` is not a valid UUID, if `--step` matches no `wf_cache_hit` receipts, or if the workflow tables have not been migrated yet.
+
+

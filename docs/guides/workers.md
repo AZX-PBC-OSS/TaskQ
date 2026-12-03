@@ -1059,7 +1059,7 @@ All variables use the `TASKQ_` prefix. `WorkerSettings` extends `TaskQSettings`;
 | `TASKQ_HEALTH_HOST` | `str` | `0.0.0.0` | Bind host for both TCP listeners; pod-network default |
 | `TASKQ_HEALTH_TASKS_ENABLED` | `bool` | `False` | Expose the privileged `/tasks` stack dump on the Unix socket (mode `0600`); TCP answers `404` |
 | `TASKQ_HEALTH_REQUEST_TIMEOUT` | `float` | `2.0` | Seconds a probe gets to send its request line and headers before the connection is dropped |
-| `TASKQ_METRICS_PORT` | `int \| None` | `None` | Optional Prometheus scrape listener; off unless set, needs `taskq[prometheus]` |
+| `TASKQ_METRICS_PORT` | `int \| None` | `None` | Optional Prometheus scrape listener; off unless set, needs `taskq-py[prometheus]` |
 | `TASKQ_METRICS_HOST` | `str \| None` | `None` | Bind host override for the scrape listener alone; falls back to `TASKQ_HEALTH_HOST` |
 | `TASKQ_HEALTH_PG_PING_TIMEOUT` | `float` | `0.2` | Seconds to wait for the readiness PG ping |
 | `TASKQ_POLL_INTERVAL` | `float` | `1.0` | Fallback producer polling cadence (seconds) when NOTIFY is disabled |

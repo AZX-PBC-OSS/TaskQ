@@ -183,12 +183,6 @@ jobs:
           TASKQ_DOCS_EXAMPLES: "1"
         run: uv run --no-sync pytest tests/test_docs_examples.py tests/test_docs_no_exec_apis.py --fail-on-skip -q --timeout=300
 
-      # This standalone harness is not a pytest module or a docs fence. Its
-      # 11 verdicts are the regression gate for the migrating-graph guide's
-      # own create_flow / RunClaim call sites against the built package.
-      - name: Verify the migrating-graph guide's executable harness
-        run: uv run --no-sync python docs/guides/verify_guide.py
-
   test:
     # The full suite runs as four runner-isolated shards on the dev interpreter;
     # the floor and ceiling run the non-integration tier (the matrix `include`

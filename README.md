@@ -17,7 +17,7 @@ Async-native, Postgres-backed background job library for Python 3.12+.
 > `RuntimeError` at startup if no `auth_dependency` is configured and
 > `TASKQ_ENVIRONMENT` is not `dev`. Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` to
 > opt out (e.g. when relying on a reverse proxy), or configure SSO via the
-> `taskq[oidc]` or `taskq[saml]` extras. See [guides/admin-ui.md](docs/guides/admin-ui.md#security).
+> `taskq-py[oidc]` or `taskq-py[saml]` extras. See [guides/admin-ui.md](docs/guides/admin-ui.md#security).
 
 ## Features
 
@@ -30,10 +30,7 @@ Async-native, Postgres-backed background job library for Python 3.12+.
   typed sub-flows; `step(..., cache=True)` dedups unchanged work across
   runs; a redeploy's in-flight runs are named by the versioning
   contract. See [Workflows](docs/guides/workflows.md) and the
-  [production checklist](docs/guides/production-checklist.md). The
-  measurement estate (the evidence corpus — the claims registry, the
-  capture files, the runs) lives on the `evidence/taskqflow` branch,
-  not in this tree.
+  [production checklist](docs/guides/production-checklist.md).
 - **Actors**: decorate plain `async def` (or sync) functions with `@actor`;
   payloads are validated with Pydantic models and dispatched as typed
   `ActorRef` handles.
@@ -204,7 +201,7 @@ registry = [send_email]
 
 ### Enqueue a job
 
-```python no-exec — not executed: continues the user-local module the guide is building
+```py
 import asyncio
 
 from taskq import TaskQ
@@ -256,6 +253,7 @@ prerequisites for it**. See `examples/fleet_demo/README.md`.
 src/taskq/
   __init__.py          - public API surface (re-exports, __version__)
   actor.py             - @actor decorator, ActorRef, ActorHandler
+  workflows/           - durable DAG workflow engine (steps, maps, routes, loops, HITL, chains, step cache)
   backend/             - PostgreSQL backend (postgres.py), protocol, dispatch SQL, records,
                          sweeps, schedules, notify, SQL templates, state machine, clock
   client/              - TaskQ facade, JobsClient, JobHandle, sub-job enqueuer
@@ -266,6 +264,7 @@ src/taskq/
   web/                 - admin UI (FastAPI + htmx), progress router, health, static/templates
   obs/                 - OpenTelemetry helpers, structlog configuration
   progress/            - progress events, buffering, flush, publishing
+  doctor/              - operational diagnostics (`taskq doctor`)
   testing/             - in-memory backend, fixtures, assertions, chaos helpers
   contrib/             - Prometheus metrics, Kubernetes alerting rules
   migrations/          - bundled SQL migration files ({schema} placeholder templated)
@@ -278,8 +277,15 @@ src/taskq/
   scheduler.py         - register_cron registration helper
   context.py           - JobContext (cancellation, progress, sub-enqueue)
   migrate.py           - forward-only SQL migration runner
+  insights.py          - operational SQL insights (wait, balance, drain, cron)
+  timescale.py         - optional TimescaleDB hypertable helpers
+  auth.py              - credential provider protocols and token-refresh hooks
+  aad.py               - Microsoft Entra ID (Azure AD) credential providers (`taskq-py[aad]`)
+  aws.py               - AWS IAM RDS credential provider (`taskq-py[aws]`)
+  vault.py             - HashiCorp Vault dynamic DB credential provider (`taskq-py[vault]`)
+  connections.py       - BYO asyncpg/Redis connection & pool factory helpers
   _json.py             - orjson-backed dumps/loads (stdlib json never imported)
-examples/              - runnable FastAPI trigger app + worker entrypoint
+examples/              - runnable FastAPI trigger app, workflow demos, & worker entrypoints
 docker-compose.yml     - Postgres 18 + Redis 8 for local dev
 ```
 
@@ -337,12 +343,12 @@ uv run pytest                      # all tests
 uv run pytest -m "not integration" # skip the testcontainers tier
 ```
 
-A manual-only end-to-end tier (`tests/e2e/`) runs workers as real Docker
+A containerized end-to-end tier (`tests/e2e/`) runs workers as real Docker
 containers (built from the packaged wheel) against testcontainers Postgres
 and Dragonfly. It requires Docker and the `e2e` dependency group, is excluded
-from default test runs (collection is gated behind pytest's `--e2e` flag), and
-is not wired into CI yet. Run it serially with `make test-e2e` (or
-`uv run --group e2e pytest --e2e -m e2e tests/e2e`).
+from default local test runs (collection is gated behind pytest's `--e2e`
+flag), and runs in CI in the `e2e` job. Run it locally with `make test-e2e`
+(or `uv run --group e2e pytest --e2e -m e2e tests/e2e`).
 
 Type checking and linting:
 
