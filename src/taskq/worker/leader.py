@@ -1436,11 +1436,15 @@ class MaintenanceLeader:
                 else:
                     # The resign could not reach the database; retry it
                     # on the tick cadence, still fenced, still
-                    # attempt-free. A plain sleep: the stop-racing wait
-                    # would return instantly now the stop is set, and a
-                    # failed resign has no conn to wait on, so this is
-                    # the only thing pacing the retry.
-                    await asyncio.sleep(self._deps.settings.heartbeat_interval)
+                    # attempt-free. A plain sleep would not observe
+                    # final shutdown: ``shutdown_start_event`` is already
+                    # set here (it selected this branch), so the wait
+                    # must be woken by the worker-wide ``shutdown``
+                    # event - set by the orchestrator before it closes
+                    # the leader conn - so the loop can re-check its
+                    # condition and exit instead of sleeping out the
+                    # full interval mid-shutdown.
+                    await _sleep_interruptible(shutdown, self._deps.settings.heartbeat_interval)
                 continue
             self._deps.liveness.tick(
                 "leader.election", period=self._deps.settings.heartbeat_interval

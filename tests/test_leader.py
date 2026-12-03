@@ -5517,12 +5517,14 @@ class _FlakyResignConn(FakeConn):
         super().__init__(**kwargs)  # type: ignore[arg-type]
         self._resign_failures_left = resign_failures
         self.resign_attempts = 0
+        self.resign_failed = asyncio.Event()
 
     async def execute(self, sql: str, *args: object) -> str:
         if sql.lstrip().upper().startswith("DELETE FROM") and "maintenance_leader" in sql:
             self.resign_attempts += 1
             if self._resign_failures_left > 0:
                 self._resign_failures_left -= 1
+                self.resign_failed.set()
                 raise asyncpg.PostgresConnectionError("resign write lost")
         return await super().execute(sql, *args)
 
@@ -5586,6 +5588,38 @@ async def test_a_failed_resign_retries_fenced_until_it_lands(
         "each failed attempt must carry its own leader-resign-failed WARN"
     )
     assert not deps.is_leader.is_set()
+
+
+async def test_final_shutdown_interrupts_a_failed_resign_retry(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+) -> None:
+    """Final shutdown wakes the retry park without retrying or re-electing."""
+    conn = _FlakyResignConn(resign_failures=1)
+    leader, deps, _backend, _leader_conn, _, shutdown = await _make_leader(
+        leader_conn=conn,
+        monkeypatch=monkeypatch,
+    )
+    deps.settings.heartbeat_interval = 60.0
+    leader._resign_fence = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+    deps.shutdown_start_event.set()
+
+    task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await asyncio.wait_for(conn.resign_failed.wait(), timeout=1.0)
+        assert not shutdown.is_set()
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    assert conn.resign_attempts == 1
+    assert conn.fetchval_calls == []
 
 
 # ── the cron conn's dirty record dies with the connection it describes ────
