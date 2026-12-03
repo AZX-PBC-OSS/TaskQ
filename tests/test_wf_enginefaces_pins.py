@@ -224,6 +224,8 @@ def _node_row(**overrides: Any) -> dict[str, Any]:
         "failed_step": None,
         "cancelled_parent": None,
         "cancelled_step": None,
+        "post_barrier": False,
+        "post_barrier_keys": [],
         "lock_expires_at": real_now + timedelta(minutes=5),
         "last_heartbeat_at": started,
         # the node row's code_version rides the row; the stamps' read names a

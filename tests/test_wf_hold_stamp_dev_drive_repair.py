@@ -341,8 +341,9 @@ async def test_a_corrupt_flow_link_is_a_typed_refusal_not_a_cast_error(pg_dsn: s
     asyncpg cast error.
 
     This runs in its OWN throwaway schema. The schema's expression indexes
-    that carry the flow link (``jobs_wf_flow_nodes_idx`` and
-    ``jobs_wf_active_step_idx``) cast it on every write, so a malformed value
+    that carry the flow link (``jobs_wf_flow_nodes_idx``,
+    ``jobs_wf_active_step_idx``, and ``jobs_wf_static_step_idx``) cast it on
+    every applicable write, so a malformed value
     is normally UNREPRESENTABLE; dropping those indexes on the shared module
     schema and recreating them after the corrupt write is unsafe under
     parallel xdist — a peer worker's open transaction keeps an older
@@ -371,10 +372,13 @@ async def test_a_corrupt_flow_link_is_a_typed_refusal_not_a_cast_error(pg_dsn: s
         await blocker.fetchval("SELECT txid_current()")
 
         _flow_id, node_id, hold_id = await _stamped_running_node(control, pool, corrupt_schema)
-        # Both flow-link expression indexes would cast the corrupt value on
-        # this row's write (it is live, so the live-step index's predicate
-        # admits it): stage the legacy shape with neither one in place.
-        for index in ("jobs_wf_flow_nodes_idx", "jobs_wf_active_step_idx"):
+        # These flow-link expression indexes would cast the corrupt value on
+        # this static live row's write: stage the legacy shape without them.
+        for index in (
+            "jobs_wf_flow_nodes_idx",
+            "jobs_wf_active_step_idx",
+            "jobs_wf_static_step_idx",
+        ):
             await control.execute(f'DROP INDEX IF EXISTS "{corrupt_schema}".{index}')
         # The cohort check keeps `fairness_key` equal to `metadata.flow_id`:
         # the corruption moves both, exactly as a bad writer would.
