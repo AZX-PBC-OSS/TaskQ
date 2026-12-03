@@ -32,6 +32,7 @@ import asyncpg
 import pytest
 
 from taskq.backend._protocol import JobId
+from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED
 from taskq.workflows._reducers import forget_flow_reducers, register_flow_reducers
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._sweep import sweep_join_rederive
@@ -205,6 +206,62 @@ async def test_cancelled_parent_never_fires_across_sibling_tx2_window(
     assert second.firable == 0, second
     assert second.fired == (), second
     assert await fire_count(wf_conn, wf_schema, join_id) == 0
+
+
+async def test_overlapping_cancelled_parent_passes_terminalize_once(
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Two leaders racing the same unreachable join commit one terminal write.
+
+    The row lock must make the loser defer or observe the committed terminal;
+    the join's audit timeline and the root's graph-origin marker must agree
+    with that single resolution, and a later pass must report no more work.
+    This pins the concurrent-call outcome without claiming the scheduler
+    forced a particular interleaving: either loser path must be equivalent.
+    """
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    cancelled = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="cancelled")
+    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="join", deps=1)
+    await _seed_policy_edge(wf_conn, wf_schema, join_id, cancelled, flow_id, policy="fail_closed")
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled', "
+        "finished_at = clock_timestamp(), "
+        "locked_by_worker = NULL, lock_expires_at = NULL WHERE id = $1",
+        cancelled,
+    )
+
+    first, second = await asyncio.gather(
+        sweep_join_rederive(wf_pool, wf_sql),
+        sweep_join_rederive(wf_pool, wf_sql),
+    )
+
+    assert first.cancelled_parent + second.cancelled_parent == 1, (first, second)
+    state = await node_state(wf_conn, wf_schema, join_id)
+    assert state["status"] == "cancelled", state
+    assert state["metadata"].get("cancelled_parent") == str(cancelled), state
+    transitions = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".job_events '
+        "WHERE job_id = $1 AND kind = 'state_change' "
+        "AND detail->>'from_state' = 'pending' "
+        "AND detail->>'to_state' = 'cancelled'",
+        join_id,
+    )
+    assert transitions == 1
+    root = await wf_conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs WHERE id = $1',
+        flow_id,
+    )
+    assert root is not None
+    assert root["status"] == "cancelled", dict(root)
+    assert root["error_class"] == CANCEL_ORIGIN_PARENT_CANCELLED, dict(root)
+    assert CANCEL_ORIGIN_PARENT_CANCELLED in (root["error_message"] or ""), dict(root)
+
+    settled = await sweep_join_rederive(wf_pool, wf_sql)
+    assert settled.cancelled_parent == 0, settled
+    assert settled.roots_updated == 0, settled
 
 
 async def test_a_contended_join_defers_the_block_and_stamps_it_once(

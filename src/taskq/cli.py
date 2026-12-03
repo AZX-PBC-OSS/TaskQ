@@ -4743,6 +4743,7 @@ async def _flows_status(
             job_id=str(row["id"]),
             started_at=row["started_at"],
             failed_parent=row["failed_parent"],
+            failed_step=row["failed_step"],
             cancelled_parent=row["cancelled_parent"],
             cancelled_step=row["cancelled_step"],
             lock_expires_at=row["lock_expires_at"],

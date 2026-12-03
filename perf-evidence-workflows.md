@@ -48,24 +48,48 @@ one `wf_join_fire` row + the outbox rows), measured on the finalize call
 
 ## The sweep arm (the set-based re-derive)
 
-The shipped arm is ONE batched statement (lock the join-wait children
-`FOR UPDATE SKIP LOCKED` → count un-terminal parents from the edge ledger
-→ reconcile the cache → block the orphans) + the set-based fire arm. The
-convicted alternative — the per-join round-trip shape (the fanout proof's
-cut #4 crime) — has its MEASURED conviction in P1's evidence, `60.4k
-nodes / 30k edges`, the sweep-cost scale curve 200 → 14.9 ms, 1000 →
-23.8 ms, 5000 → 39.3 ms, and the unscoped monster 83.7 ms WITH SEQ SCANS
-at 75k rows (the CITED-IMPORT artifact:
-`.measurements/runs/sweep-cost-scale-curve-*.json` — the P1 spike's
-summary imported at the consolidation; the spike's session evidence
-directory is gone, and the artifact SAYS SO — the imported record is
-the provenance, never a re-claimed fresh measurement). An earlier
-revision of this file and of the sweep's source
-comments cited the per-join variant at a p50/p95 figure for which no
-capture with those numbers exists in any evidence tree
-the repo names; the dead figure is DELETED (provenance or silence). The scope
-pin convicts the seq-scan shape; the crash matrix + the storm +
-duplicate-finalize numbers are P1 FINAL's imported evidence.
+The shipped arm is a small set of batched statements, all set-based
+(never one round trip per join):
+
+- `REDERIVE_SWEEP_SQL` — lock the join-wait children `FOR UPDATE SKIP LOCKED`,
+  then resolve them from the edge ledger in one pass. Its arms: the missing-
+  parent block (`blocked` → `blocking_reason='orphan_parent'`), the
+  fail-closed resolution (`blocked_required` → `failed_parent` with the parent
+  and step named on the record), the sweep's own cancel origin
+  (`cancelled_parent` terminalizing a join no parent can resolve, plus
+  `cancelled_parent_events` writing its `state_change` row), the
+  already-terminal-flow fence (`flow_fenced` → `failed_parent` / `flow_dead`),
+  the cache-vs-ledger reconcile (`reconciled`), and the firable set. The
+  parent-edge predicates it shares with the finalize and the sampler
+  (`join_parent_unresolved_predicate`, `join_parent_failed_required_predicate`,
+  the absorbed / child-unfenced pair) live once in `_sql_status`.
+- `SWEEP_FIRE_SQL` — the set-based fire (plus its flow-status leg) for the rows
+  the re-derive left firable.
+- `WORKFLOW_ROOT_MAINTAIN_SQL` — one batched statement that terminalizes the
+  runs whose work is done, stamps the verdict's cause on the `__flow__` root
+  (including the graph origin when the sweep's own cancel is why the run
+  stopped), fences their terminal waiters, writes the audit event, and releases
+  their run slots.
+
+The convicted alternative — the per-join round-trip shape (the fanout
+proof's cut #4 crime) — has its MEASURED conviction in P1's evidence,
+`60.4k nodes / 30k edges`, the sweep-cost scale curve **200 → 14.9 ms,
+1000 → 23.8 ms, 5000 → 39.3 ms, and the unscoped monster 83.7 ms WITH SEQ
+SCANS at 75k rows**. Those four figures are HISTORICAL, PRE-CHANGE
+measurements of the re-derive shape as it stood when P1 captured them — they
+are not measurements of the arms listed above, and no figure here re-claims
+them as current. The artifact is the CITED-IMPORT record:
+`.measurements/runs/sweep-cost-scale-curve-*.json` (the P1 spike's summary
+imported at the consolidation; the spike's session evidence directory is
+gone, and the artifact SAYS SO — the imported record is the provenance, never
+a re-claimed fresh measurement). An earlier revision of this file and of the
+sweep's source comments cited the per-join variant at a p50/p95 figure for
+which no capture with those numbers exists in any evidence tree the repo
+names; the dead figure is DELETED (provenance or silence). The scope pin
+convicts the seq-scan shape; the crash matrix + the storm +
+duplicate-finalize numbers are P1 FINAL's imported evidence. Re-benchmarking
+the current arms is a separate measurement task; this file claims no figure
+it does not cite.
 
 ## CI minutes (DoD-4)
 

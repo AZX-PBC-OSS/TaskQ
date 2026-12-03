@@ -33,7 +33,7 @@ from typing import Any, Final, cast
 from pydantic import BaseModel, ValidationError
 
 from taskq._json import loads as _json_loads
-from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED
+from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED, CANCEL_ORIGIN_PEER_FAILURE
 from taskq.workflows._status import NodeView, WorkflowStatus, derive_workflow_status
 from taskq.workflows.api._hitl import TIMER_SIGNAL_PREFIX, HoldContext, starts_with_timer
 
@@ -77,14 +77,15 @@ class FlowNodeRow:
     attempt: int = 0
     # The 3am fields (the engine query selects them at
     # the source, one read): the node row's own id + started_at (the
-    # running face's age source) + the failed_parent stamp
-    # (metadata.failed_parent — the dead parent named on the record) +
-    # the lease face's columns (the reclaim-requires-a-leader marker's
-    # derivation input). Optional with None defaults: every existing
+    # running face's age source) + the failed_parent / failed_step stamp
+    # (metadata.failed_parent / metadata.failed_step — the dead parent named
+    # on the record) + the lease face's columns (the reclaim-requires-a-leader
+    # marker's derivation input). Optional with None defaults: every existing
     # constructor keeps its shape.
     job_id: str | None = None
     started_at: datetime | None = None
     failed_parent: str | None = None
+    failed_step: str | None = None
     #: The sweep-cancelled join's attribution (metadata.cancelled_parent /
     #: cancelled_step, stamped beside error_class
     #: ``CancelledByCancelledParent``): the parent the sweep found cancelled
@@ -228,21 +229,27 @@ def stuck_lines(node: FlowNodeRow, run_id: str) -> list[str]:
                 "— the join can never fire and this node can never run",
                 f"       remedy: taskq flows status {run_id} names the parent. "
                 "When that parent is status='failed' and the run root is live or "
-                f"'failed', taskq flows retry {run_id} <node> re-opens it. A "
-                "cancelled root refuses retry, and a 'crashed'/'abandoned' parent "
-                "is NOT re-armable (the verb re-opens status='failed' rows only): "
-                "re-run the work under a new run_key instead",
+                f"'failed', taskq flows retry {run_id} <node> re-opens it — but "
+                "a retry cannot fire this join on its own when the fail-closed "
+                f"cascade also cancelled a co-parent ({CANCEL_ORIGIN_PEER_FAILURE}): "
+                "a cancelled co-parent resolves no edge, so the next sweep "
+                "terminalizes the join and the run cancelled. A cancelled root "
+                "refuses retry, and a 'crashed'/'abandoned' parent is NOT "
+                "re-armable (the verb re-opens status='failed' rows only): re-run "
+                "the work under a new run_key instead",
             ]
             if node.failed_parent:
                 # the dead parent, named on the record (the 3am operator-truth
                 # gap: the cascade stamps metadata.failed_parent with the
                 # parent's id — the line must print it, never send the
                 # operator hunting through the run's other nodes).
-                lines.insert(
-                    1,
-                    f"       the failed parent, NAMED on the record "
-                    f"(metadata.failed_parent): {node.failed_parent}",
+                named = (
+                    "       the failed parent, NAMED on the record "
+                    f"(metadata.failed_parent): {node.failed_parent}"
                 )
+                if node.failed_step:
+                    named += f" (step {node.failed_step})"
+                lines.insert(1, named)
             return lines
         else:
             lines = [

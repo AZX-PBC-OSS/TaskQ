@@ -484,6 +484,10 @@ SELECT j.id, j.step_key, j.map_index, j.status, j.deps_pending, j.parent_id,
             THEN extract(epoch from (j.started_at + j.start_to_close) - clock_timestamp())
             ELSE NULL END AS deadline_remaining_s,
        j.metadata->>'failed_parent' AS failed_parent,
+       -- the dead parent's STEP KEY beside its id (the cancelled_parent /
+       -- cancelled_step pair's sibling): `taskq flows retry` takes a step
+       -- key, so the line names the one it can act on.
+       j.metadata->>'failed_step' AS failed_step,
        -- THE SWEEP-CANCELLED JOIN'S ATTRIBUTION (the same 3am column family as
        -- failed_parent): the parent the sweep found cancelled when it
        -- terminalized this join (metadata.cancelled_parent /
@@ -729,9 +733,8 @@ GROUP BY p.id, p.step_key
 # root wedged 'running' forever (unbounded retention — the pruner's liveness
 # guard holds every row — and the dead run re-scanned every sweep pass). The
 # finalize names its terminal state and the reason: error_class carries the
-# maintenance stamp when the root has no error of its own (the cascade's flip
-# stamps the peer-cancel origin; a root the sweep finalizes carries
-# 'UnabsorbedNodeFailure').
+# maintenance stamp — 'UnabsorbedNodeFailure' for a failure verdict, the
+# sweep's graph origin when a swept join is why the run stopped.
 _ROOT_MAINTAIN_ROOTS_BATCH: Final[str] = """\
 roots AS (
     SELECT f.id
@@ -833,6 +836,19 @@ per_flow AS (
                                     IN (__CLAIMABLE_MARKERS__)))))
                AS has_unresolved,
            bool_or(n.status = 'cancelled') AS has_cancelled,
+           -- THE SWEPT-CANCEL ORIGIN: whether this run holds a row the sweep
+           -- terminalized because a cancelled parent left its join
+           -- unreachable (the ``cancelled_parent`` arm's own error_class).
+           -- The root's verdict carries it below, so a graph-stopped run
+           -- never reads as a reasonless operator cancel. ``IS NOT DISTINCT
+           -- FROM`` is the NULL-safe spelling the child-unfenced predicate
+           -- uses for the same contract (a bare ``=`` would make a NULL
+           -- error_class clause NULL), and it keeps this bool strictly
+           -- two-valued — the stamp gates below compare it directly, so a
+           -- NULL (an all-NULL ``bool_or``) would silently never fire.
+           bool_or(n.status = 'cancelled'
+                   AND n.error_class IS NOT DISTINCT FROM '__cancelled_parent_class__')
+               AS has_swept_cancelled,
            -- EVERY non-terminal row is a live run: pending rows (join-wait,
            -- held, blocked-with-reason — the blocked representations
            -- derive 'blocked', a LIVE state) and scheduled rows derive
@@ -861,10 +877,26 @@ maintained AS (
             ELSE 'succeeded'
         END::"{schema}".job_status,
         finished_at = clock_timestamp(),
-        error_class = COALESCE(
-            f.error_class,
-            CASE WHEN pf.has_failed THEN 'UnabsorbedNodeFailure' END
-        )
+        -- THE VERDICT'S CAUSE, stamped with the verdict. This window is
+        -- running roots only, and every shipped writer that carries a marker
+        -- (the operator cancel, the gated failure flip) terminalizes the root
+        -- in the same statement — so there is no pre-existing marker to
+        -- preserve here, and a stale class left on a running root must not
+        -- survive into a mismatched verdict.
+        error_class = CASE
+            WHEN pf.has_failed THEN 'UnabsorbedNodeFailure'
+            WHEN pf.has_swept_cancelled THEN '__cancelled_parent_class__'
+        END,
+        -- the run's cause as the read face reports it
+        -- (``WorkflowRunCancelledError(reason)``, the admin run view): named
+        -- only for the sweep's cancel, the one cancelled verdict with a cause
+        -- to tell. A failure's own cause is the node's record.
+        error_message = CASE
+            WHEN NOT pf.has_failed AND pf.has_swept_cancelled
+            THEN 'the sweep terminalized this run cancelled: a parent terminalized '
+                 'cancelled, so one of its joins could never fire '
+                 '(__cancelled_parent_class__)'
+        END
     FROM per_flow pf
     WHERE f.id = pf.flow_id
       AND (
@@ -878,6 +910,7 @@ maintained AS (
           OR NOT COALESCE(pf.has_live, true)
       )
     RETURNING f.id, f.status::text AS to_state,
+          f.error_class,
           CASE WHEN pf.has_failed THEN 1 ELSE 0 END AS failed_root,
           pf.failure_cause_id
 ),
@@ -955,9 +988,12 @@ evt AS (
     INSERT INTO {schema}.job_events
     (job_id, occurred_at, kind, detail)
     SELECT m.id, clock_timestamp(), 'state_change',
-           jsonb_build_object('from_state', 'running',
-                              'to_state', m.to_state,
-                              'reason', 'workflow-maintained')
+           jsonb_strip_nulls(
+               jsonb_build_object('from_state', 'running',
+                                  'to_state', m.to_state,
+                                  'reason', 'workflow-maintained',
+                                  'error_class', m.error_class)
+           )
     FROM maintained m
 ),
 -- THE §5.4 NON-DRAINAGE FENCE (the derivation's failure arm's second
@@ -984,6 +1020,7 @@ __released_run_slots__SELECT (SELECT count(*)::int FROM maintained) AS roots_upd
         )
         .replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
         .replace("__failure_terminal_statuses__", FAILURE_TERMINAL_STATUSES_SQL)
+        .replace("__cancelled_parent_class__", CANCEL_ORIGIN_PARENT_CANCELLED)
     )
 
 

@@ -302,6 +302,13 @@ an operator cancel on the cancel-origin dashboards. The structured
 record rides ``metadata.cancelled_parent`` / ``metadata.cancelled_step``
 (the same-outcome-same-record doctrine of
 :data:`CANCEL_ORIGIN_PEER_FAILURE`).
+
+Root maintenance stamps the same marker on the converged ``__flow__``
+root row when the run becomes ``cancelled`` because of such a join, so the
+run's verdict names the graph origin instead of reading as a reasonless
+cancel. Root maintenance only ever finalizes a ``running`` root, and an
+operator cancel stamps the root terminal itself, so an operator's marker
+and reason are never touched by it.
 """
 
 ERROR_CLASS_DEADLINE_EXCEEDED: Final[str] = "DeadlineExceeded"

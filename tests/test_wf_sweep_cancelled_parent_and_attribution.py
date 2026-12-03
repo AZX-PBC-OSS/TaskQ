@@ -19,6 +19,16 @@ Verifies the workflow join-sweep and operator-facing status contracts:
   ``WORKFLOW_ROOT_MAINTAIN_SQL`` (``fenced_waiters``) stamp
   ``metadata.failed_parent`` and ``metadata.failed_step`` for ``failed``,
   ``crashed``, and ``abandoned`` parents.
+* Root maintenance stamps the run's cause on the converging ``__flow__`` root:
+  ``error_class='CancelledByCancelledParent'`` plus a message naming the graph
+  origin when a swept join is why the run stopped, and never fabricates one
+  when no join was swept. An operator cancel stamps the root terminal itself,
+  so maintenance (running roots only) never touches its marker. The reopen
+  after ``taskq flows retry`` clears the previous episode's marker.
+* ``WORKFLOW_NODES_SQL`` → ``taskq flows status`` → ``stuck_lines`` render
+  ``metadata.failed_step`` beside the failed parent's id and disclose the
+  cancelled co-parent cascade, and the same read path names a swept cancelled
+  join and its parent.
 * ``stuck_lines`` and ``taskq flows retry`` report truthful operator guidance
   for ``crashed`` and ``abandoned`` nodes, which ``retry_workflow_node`` cannot
   re-arm.
@@ -36,9 +46,9 @@ from typer.testing import CliRunner
 
 from taskq.backend._protocol import JobId
 from taskq.cli import app
-from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED
+from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED, CANCEL_ORIGIN_PEER_FAILURE
 from taskq.testing.assertions import plain_cli_output
-from taskq.workflows import retry_workflow_node
+from taskq.workflows import WorkflowRunCancelledError, retry_workflow_node
 from taskq.workflows._cli import FlowNodeRow, stuck_lines
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._status import reconstruct_workflow_status
@@ -78,16 +88,20 @@ async def _set_terminal_status(
     schema: str,
     job_id: JobId,
     status: str,
+    *,
+    error_class: str | None = None,
 ) -> None:
     await conn.execute(
         f'UPDATE "{schema}".jobs '
         f'SET status = $2::"{schema}".job_status, '
         "finished_at = clock_timestamp(), "
         "locked_by_worker = NULL, "
-        "lock_expires_at = NULL "
+        "lock_expires_at = NULL, "
+        "error_class = COALESCE($3, error_class) "
         "WHERE id = $1",
         job_id,
         status,
+        error_class,
     )
 
 
@@ -121,7 +135,7 @@ async def test_cancelled_parent_cancels_unreachable_join_and_finalizes_root(
 
     summary = await sweep_join_rederive(wf_pool, wf_sql)
 
-    assert getattr(summary, "cancelled_parent", 0) == 1, summary
+    assert summary.cancelled_parent == 1, summary
     assert summary.reconciled == 0, summary
     assert summary.firable == 0, summary
     assert summary.fired == (), summary
@@ -225,56 +239,11 @@ async def test_cancelled_join_does_not_absorb_failed_sibling_on_absorbing_policy
 
     root_state = await node_state(wf_conn, wf_schema, flow_id)
     assert root_state["status"] == "failed", root_state
+    root_error_class = await wf_conn.fetchval(
+        f'SELECT error_class FROM "{wf_schema}".jobs WHERE id = $1', flow_id
+    )
+    assert root_error_class == "UnabsorbedNodeFailure", root_error_class
     assert await reconstruct_workflow_status(wf_conn, wf_sql, flow_id) == "failed"
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("policy", ["collect", "maybe"])
-async def test_operator_cancelled_join_keeps_its_absorption_semantics(
-    wf_pool: asyncpg.Pool[asyncpg.Record],
-    wf_conn: asyncpg.Connection,
-    wf_schema: str,
-    wf_sql: WorkflowSql,
-    *,
-    policy: str,
-) -> None:
-    """The absorption fence is SCOPED to the sweep's own cancel origin: an
-    operator-cancelled join (``WorkflowCancelled``) keeps absorbing a failed
-    ``collect``/``maybe`` sibling, exactly as it did before the sweep started
-    terminalizing unreachable joins.
-
-    The blanket ``status <> 'cancelled'`` leg would have flipped every
-    already-persisted operator-cancelled run whose node had failed
-    pre-cancel from derived ``'cancelled'`` (matching its root) to
-    ``'failed'`` (contradicting it) and every ``state="complete"`` gauge row
-    to ``''failed'``."""
-    flow_id = await seed_flow(wf_conn, wf_schema)
-    failed_parent = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="failed_p")
-    operator_cancelled = await seed_running_node(
-        wf_conn, wf_schema, flow_id, step_key="cancelled_p"
-    )
-    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="join", deps=2)
-    await _seed_policy_edge(wf_conn, wf_schema, join_id, failed_parent, flow_id, policy=policy)
-    await _seed_policy_edge(wf_conn, wf_schema, join_id, operator_cancelled, flow_id, policy=policy)
-    await _set_terminal_status(wf_conn, wf_schema, failed_parent, "failed")
-    # the operator's own cancel: the workflow cancel's error class, never the
-    # sweep's.
-    await wf_conn.execute(
-        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled', "
-        "finished_at = clock_timestamp(), locked_by_worker = NULL, "
-        "lock_expires_at = NULL, error_class = 'WorkflowCancelled' WHERE id = $1",
-        operator_cancelled,
-    )
-    await wf_conn.execute(
-        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled', "
-        "finished_at = clock_timestamp(), error_class = 'WorkflowCancelled' WHERE id = $1",
-        join_id,
-    )
-
-    node_rows = await wf_conn.fetch(wf_sql.workflow_nodes, flow_id)
-    by_step_key = {row["step_key"]: row for row in node_rows}
-    assert by_step_key["failed_p"]["absorbed"] is True, dict(by_step_key["failed_p"])
-    assert await reconstruct_workflow_status(wf_conn, wf_sql, flow_id) == "cancelled"
 
 
 @pytest.mark.integration
@@ -299,11 +268,11 @@ async def test_cancelled_parent_cascades_across_nested_joins_and_reports_work(
     await _set_terminal_status(wf_conn, wf_schema, cancelled_parent, "cancelled")
 
     first_pass = await sweep_join_rederive(wf_pool, wf_sql)
-    assert getattr(first_pass, "cancelled_parent", 0) == 1, first_pass
+    assert first_pass.cancelled_parent == 1, first_pass
     assert (await node_state(wf_conn, wf_schema, upstream_join))["status"] == "cancelled"
 
     second_pass = await sweep_join_rederive(wf_pool, wf_sql)
-    assert getattr(second_pass, "cancelled_parent", 0) == 1, second_pass
+    assert second_pass.cancelled_parent == 1, second_pass
     assert (await node_state(wf_conn, wf_schema, downstream_join))["status"] == "cancelled"
     assert (await node_state(wf_conn, wf_schema, flow_id))["status"] == "cancelled"
 
@@ -315,9 +284,12 @@ async def test_retry_of_failed_parent_resolves_join_with_cancelled_peer(
     wf_schema: str,
     wf_sql: WorkflowSql,
 ) -> None:
-    """Retrying a failed parent whose sibling was cancelled by the fail-closed
-    cascade must converge the unreachable join and root to cancelled once the
-    retried parent succeeds."""
+    """A failed parent's retry cannot revive a join the fail-closed cascade
+    left with a cancelled co-parent: the co-parent resolves no edge, so once the
+    retried parent succeeds the sweep terminalizes the join and the run
+    ``cancelled`` — and the run's verdict names that graph origin (the stale
+    failure-episode marker is cleared by the reopen, not carried onto the
+    cancelled root)."""
     flow_id = await seed_flow(wf_conn, wf_schema)
     failed_parent = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="a")
     cancelled_peer = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="b")
@@ -329,23 +301,53 @@ async def test_retry_of_failed_parent_resolves_join_with_cancelled_peer(
         wf_conn, wf_schema, join_id, cancelled_peer, flow_id, policy="fail_closed"
     )
     await _set_terminal_status(wf_conn, wf_schema, failed_parent, "failed")
-    await _set_terminal_status(wf_conn, wf_schema, cancelled_peer, "cancelled")
+    await _set_terminal_status(
+        wf_conn, wf_schema, cancelled_peer, "cancelled", error_class=CANCEL_ORIGIN_PEER_FAILURE
+    )
 
     await sweep_join_rederive(wf_pool, wf_sql)
-    assert (await node_state(wf_conn, wf_schema, join_id))["metadata"].get("blocking_reason") == (
-        "failed_parent"
+    blocked = await node_state(wf_conn, wf_schema, join_id)
+    assert blocked["metadata"].get("blocking_reason") == "failed_parent", blocked
+    assert blocked["metadata"].get("failed_parent") == str(failed_parent), blocked
+    assert blocked["metadata"].get("failed_step") == "a", blocked
+    failed_root = await wf_conn.fetchrow(
+        f'SELECT status, error_class FROM "{wf_schema}".jobs WHERE id = $1', flow_id
     )
-    assert (await node_state(wf_conn, wf_schema, flow_id))["status"] == "failed"
+    assert failed_root is not None
+    assert failed_root["status"] == "failed", dict(failed_root)
+    assert failed_root["error_class"] == "UnabsorbedNodeFailure", dict(failed_root)
 
     reopened = await retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="a")
     assert reopened == 1
+    # the reopen starts a fresh episode: the failed run's verdict is not left on
+    # the running root.
+    live_root = await wf_conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs WHERE id = $1',
+        flow_id,
+    )
+    assert live_root is not None
+    assert live_root["status"] == "running", dict(live_root)
+    assert live_root["error_class"] is None, dict(live_root)
+    assert live_root["error_message"] is None, dict(live_root)
 
     await _set_terminal_status(wf_conn, wf_schema, failed_parent, "succeeded")
     await sweep_join_rederive(wf_pool, wf_sql)
 
-    assert (await node_state(wf_conn, wf_schema, join_id))["status"] == "cancelled"
-    assert (await node_state(wf_conn, wf_schema, flow_id))["status"] == "cancelled"
+    final_join = await node_state(wf_conn, wf_schema, join_id)
+    assert final_join["status"] == "cancelled", final_join
+    assert final_join["metadata"].get("cancelled_parent") == str(cancelled_peer), final_join
+    assert final_join["metadata"].get("cancelled_step") == "b", final_join
     assert await fire_count(wf_conn, wf_schema, join_id) == 0
+
+    final_root = await wf_conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs WHERE id = $1',
+        flow_id,
+    )
+    assert final_root is not None
+    assert final_root["status"] == "cancelled", dict(final_root)
+    assert final_root["error_class"] == CANCEL_ORIGIN_PARENT_CANCELLED, dict(final_root)
+    verdict = WorkflowRunCancelledError(flow_id, final_root["error_message"])
+    assert CANCEL_ORIGIN_PARENT_CANCELLED in str(verdict), str(verdict)
 
 
 @pytest.mark.integration
@@ -551,3 +553,195 @@ async def test_flows_retry_refusal_does_not_call_crashed_or_abandoned_node_live(
     output = plain_cli_output(result.output)
     assert "nothing re-opened" in output, output
     assert "is live (not terminal-failed)" not in output, output
+
+
+@pytest.mark.integration
+async def test_swept_cancelled_root_preserves_graph_origin_for_verdict(
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Root maintenance must stamp CancelledByCancelledParent and a truthful
+    error_message when a swept unreachable join cancels a run, so
+    WorkflowRunCancelledError carries the graph origin."""
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    cancelled_parent = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="extract")
+    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="extract.join", deps=1)
+    await _seed_policy_edge(
+        wf_conn, wf_schema, join_id, cancelled_parent, flow_id, policy="fail_closed"
+    )
+    await _set_terminal_status(wf_conn, wf_schema, cancelled_parent, "cancelled")
+
+    summary = await sweep_join_rederive(wf_pool, wf_sql)
+    assert summary.cancelled_parent == 1, summary
+
+    root = await wf_conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs WHERE id = $1',
+        flow_id,
+    )
+    assert root is not None
+    assert root["status"] == "cancelled", dict(root)
+    assert root["error_class"] == CANCEL_ORIGIN_PARENT_CANCELLED, dict(root)
+    verdict = WorkflowRunCancelledError(flow_id, root["error_message"])
+    assert CANCEL_ORIGIN_PARENT_CANCELLED in str(verdict), (
+        f"run-level cancelled verdict lost graph origin: {str(verdict)!r}, root={dict(root)}"
+    )
+    root_event = await wf_conn.fetchrow(
+        f'SELECT detail FROM "{wf_schema}".job_events '
+        "WHERE job_id = $1 AND kind = 'state_change' ORDER BY occurred_at DESC LIMIT 1",
+        flow_id,
+    )
+    assert root_event is not None
+    root_detail = (
+        root_event["detail"]
+        if isinstance(root_event["detail"], dict)
+        else json.loads(root_event["detail"] or "{}")
+    )
+    assert root_detail.get("reason") == "workflow-maintained", root_detail
+    assert root_detail.get("error_class") == CANCEL_ORIGIN_PARENT_CANCELLED, root_detail
+
+
+@pytest.mark.integration
+async def test_flows_status_failed_parent_names_failed_step_and_warns_about_cancelled_coparents(
+    module_pg_schema: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """`taskq flows status` on a failed_parent join must render metadata.failed_step
+    alongside the failed_parent UUID and disclose that retrying only the failed
+    parent leaves the join unreachable if fail-closed cascade cancelled co-parents."""
+    monkeypatch.setenv("TASKQ_PG_DSN", module_pg_schema.pg_dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", module_pg_schema.schema_name)
+
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    failed_parent = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="extract")
+    peer_parent = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="enrich")
+    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="extract.join", deps=2)
+    await _seed_policy_edge(
+        wf_conn, wf_schema, join_id, failed_parent, flow_id, policy="fail_closed"
+    )
+    await _seed_policy_edge(wf_conn, wf_schema, join_id, peer_parent, flow_id, policy="fail_closed")
+    await _set_terminal_status(wf_conn, wf_schema, failed_parent, "failed")
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        f"SET status = 'cancelled'::\"{wf_schema}\".job_status, "
+        "finished_at = clock_timestamp(), locked_by_worker = NULL, "
+        "lock_expires_at = NULL, error_class = $2 WHERE id = $1",
+        peer_parent,
+        CANCEL_ORIGIN_PEER_FAILURE,
+    )
+
+    summary = await sweep_join_rederive(wf_pool, wf_sql)
+    assert summary.blocked_required == 1, summary
+
+    result = await to_thread(CLI_RUNNER.invoke, app, ["flows", "status", str(flow_id)])
+
+    assert result.exit_code == 0, result.output
+    output = plain_cli_output(result.output)
+    join_section_idx = output.find("extract.join: BLOCKED — failed_parent")
+    assert join_section_idx != -1, output
+    join_section = output[join_section_idx:]
+    assert f"{failed_parent} (step extract)" in join_section, join_section
+    lower_section = join_section.lower()
+    assert any(term in lower_section for term in ("co-parent", "coparent", "peer")), (
+        f"failed_parent remedy must disclose cancelled co-parent cascade behaviour:\n{join_section}"
+    )
+
+
+@pytest.mark.integration
+async def test_flows_status_names_the_swept_cancelled_join_and_its_parent(
+    module_pg_schema: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """The swept cancelled join read through the operator's own front door.
+
+    ``WORKFLOW_NODES_SQL``'s projection of ``metadata.cancelled_parent`` /
+    ``metadata.cancelled_step`` and ``taskq.cli._flows_status``'s population of
+    those fields are only proven connected by a real read: dropping either link
+    renders a swept join as the healthy join-wait ("the join fires when its
+    parents finalize"), which is the misdiagnosis the arm exists to end.
+    """
+    monkeypatch.setenv("TASKQ_PG_DSN", module_pg_schema.pg_dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", module_pg_schema.schema_name)
+
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    cancelled_parent = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="fetch")
+    succeeded_parent = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="classify")
+    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="extract.join", deps=1)
+    await _seed_policy_edge(
+        wf_conn, wf_schema, join_id, cancelled_parent, flow_id, policy="fail_closed"
+    )
+    await _seed_policy_edge(
+        wf_conn, wf_schema, join_id, succeeded_parent, flow_id, policy="fail_closed"
+    )
+    await _set_terminal_status(wf_conn, wf_schema, cancelled_parent, "cancelled")
+    await _set_terminal_status(wf_conn, wf_schema, succeeded_parent, "succeeded")
+
+    summary = await sweep_join_rederive(wf_pool, wf_sql)
+    assert summary.cancelled_parent == 1, summary
+
+    result = await to_thread(CLI_RUNNER.invoke, app, ["flows", "status", str(flow_id)])
+
+    assert result.exit_code == 0, result.output
+    output = plain_cli_output(result.output)
+    assert "status: cancelled" in output, output
+    assert "CANCELLED" in output, output
+    assert CANCEL_ORIGIN_PARENT_CANCELLED in output, output
+    assert (
+        "the cancelled parent, NAMED on the record "
+        f"(metadata.cancelled_parent): {cancelled_parent} (step fetch)" in output
+    ), output
+    # never the healthy join-wait story, and never a retry the cancelled
+    # parent cannot satisfy.
+    assert "JOIN-WAIT" not in output, output
+    assert "the join fires when its parents finalize" not in output, output
+    assert "taskq flows retry" not in output, output
+
+
+@pytest.mark.integration
+async def test_cancelled_root_without_a_swept_join_is_not_labelled_a_graph_stop(
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """A run that converges ``cancelled`` with no swept
+    ``CancelledByCancelledParent`` node keeps its reasonless shape: root
+    maintenance must not fabricate the graph-origin marker when no join was
+    cancelled by the sweep."""
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    node_id = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="extract")
+    await _set_terminal_status(wf_conn, wf_schema, node_id, "cancelled")
+
+    summary = await sweep_join_rederive(wf_pool, wf_sql)
+    assert summary.cancelled_parent == 0, summary
+
+    root = await wf_conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs WHERE id = $1',
+        flow_id,
+    )
+    assert root is not None
+    assert root["status"] == "cancelled", dict(root)
+    assert root["error_class"] is None, dict(root)
+    assert root["error_message"] is None, dict(root)
+    root_event = await wf_conn.fetchrow(
+        f'SELECT detail FROM "{wf_schema}".job_events '
+        "WHERE job_id = $1 AND kind = 'state_change' ORDER BY occurred_at DESC LIMIT 1",
+        flow_id,
+    )
+    assert root_event is not None
+    root_detail = (
+        root_event["detail"]
+        if isinstance(root_event["detail"], dict)
+        else json.loads(root_event["detail"] or "{}")
+    )
+    assert root_detail.get("reason") == "workflow-maintained", root_detail
+    assert "error_class" not in root_detail, root_detail

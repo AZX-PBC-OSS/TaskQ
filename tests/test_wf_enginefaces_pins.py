@@ -218,6 +218,7 @@ def _node_row(**overrides: Any) -> dict[str, Any]:
         "error_message": None,
         "started_at": started,
         "failed_parent": None,
+        "failed_step": None,
         "cancelled_parent": None,
         "cancelled_step": None,
         "lock_expires_at": real_now + timedelta(minutes=5),
