@@ -42,10 +42,11 @@ Every command target above takes an `env` prerequisite that verifies the environ
 
 #### The `tors` dependency and the local `tors` checkout
 
-`tors` (`tors>=0.10.1`) is a core dependency, like `dotenvmodel` — it is
+`tors` (`tors>=0.19.0`) is a core dependency, like `dotenvmodel` — it is
 published by the same org (AZX PBC) as TaskQ. It accelerates the
-escape-parity NUL scan that guards `MAX_RESULT_BYTES`
-(`tests/test_tors_nul_parity.py` pins the scan against an independent
+escape-parity NUL scan that guards `MAX_RESULT_BYTES` and provides the
+Rust redaction primitives behind exception-text scrubbing
+(`tests/test_json_deserialization.py` pins the scan against an independent
 oracle). `make install` covers it: the requirement resolves `tors` from
 PyPI or your configured index. To test against the tors source tree
 instead of a released wheel, install it into the project venv from the
@@ -56,8 +57,12 @@ the requirement must keep referencing the published package):
 uv pip install --python .venv/bin/python ../tors   # or wherever your tors checkout lives
 ```
 
-`tests/test_tors_nul_perf.py` gates the measured win over the pure-Python
-baseline.
+Ownership split: `tors` owns its own Rust benchmarks and its complexity/scaling
+suite (`tors/benches/`, `test_scaling_pins.py`, `test_gil_release.py`); TaskQ
+owns behavioral and correctness parity — that the masks actually redact, that
+clean text survives verbatim, and that TaskQ's rule selection is right. Do not
+re-add timing-ratio tests or scaling microbenchmarks here for `tors`
+internals; express the TaskQ-side contract behaviorally.
 
 ### Test Commands
 

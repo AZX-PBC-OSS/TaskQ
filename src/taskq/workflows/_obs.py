@@ -18,7 +18,9 @@ metric exists in the vanilla to mirror):
   off → a non-recording span, the flow runs, nothing fails);
 * the same scrubbed-error recording (``render_exception`` /
   ``record_exception_text`` — EXCEPTION TEXT is scrubbed: the Postgres
-  DETAIL row values and the URI credentials never reach the exporter.
+  DETAIL row values and every credential family (URI userinfo, URI query
+  credentials, libpq parameters, auth headers, OAuth/JWT tokens,
+  presigned-URL signatures, vendor secrets) never reach the exporter.
   The posture is span-text-only, stated plainly: caller-supplied
   ATTRIBUTE values (``taskq.run_key``, the workflow and step names)
   ride as-declared, unredacted — the same posture as the vanilla's
@@ -288,7 +290,9 @@ def record_step_laddered(span: Span, exc: Exception, *, retried: bool) -> None:
     the REDACTION LAW (the vanilla consumer's own idiom,
     ``_consumer.py``'s attempt span): the exception is rendered through
     :func:`taskq.obs.render_exception` once — the pass that strips the
-    Postgres DETAIL row values and masks the URI credentials — and
+    Postgres DETAIL row values and masks every credential family (URI
+    userinfo and query credentials, libpq parameters, auth headers, OAuth/
+    JWT tokens, presigned-URL signatures, vendor secrets) — and
     ``record_exception_text`` sets the ERROR status described by the
     scrubbed message plus the ``exception`` event. The ``wf.laddered``
     event names the route the ladder took (``retried`` — the node

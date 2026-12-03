@@ -240,7 +240,12 @@ PostgreSQL.
 | `taskq.queues` | comma-separated list of queues |
 | `taskq.batch_size` | requested batch limit |
 
-Errors on the SQL call set `StatusCode.ERROR` and call `span.record_exception`.
+Errors on the SQL call set `StatusCode.ERROR` and record the scrubbed
+exception text via `record_exception_text(span, render_exception(exc))` —
+never `span.record_exception`, whose `exception.message` attribute is
+`str(exception)` with no hook to override it and would carry the
+unscrubbed text past the trust boundary. See [Exception
+redaction](#exception-redaction) for what the scrub drops and masks.
 
 ### Consumer span
 
@@ -1087,7 +1092,19 @@ ctx.log.info(
 
 Exception text reaches both spans and JSON logs, and from there whatever
 telemetry backend is configured. Before it does, TaskQ drops Postgres
-`DETAIL:` lines and masks credentials in URI-shaped text.
+`DETAIL:` lines and masks credentials in the text. The masks run in
+linear time over the message: URI userinfo and password-family query
+parameters, libpq keyword/value connection strings, OAuth token names,
+JWTs, presigned-URL signatures, `Bearer`/`Token`/`Basic` scheme values
+(the `Authorization:` header form and the bare header value alike -- a bare
+scheme value masks only at 16+ characters and when it carries a digit, so
+prose like `token rate-limiting-algorithm` survives), and
+the high-precision vendor secret families -- AWS keys, Slack and Stripe
+tokens, GitHub tokens, PEM key blocks, and the rest of the
+recognized families. A vendor secret writes as a short correlation token
+(`AKIA~d46f248e6407`) so log lines stay joinable across services without
+carrying the secret; a masked URI keeps its shape so an operator can
+still tell which credential moved (`postgresql://taskq:***@host`).
 
 Only `DETAIL` is dropped. It is the line that quotes caller-supplied row
 values: `Key (idempotency_key)=(tenant-4417) already exists.`, and TaskQ's
@@ -1116,11 +1133,15 @@ vendor, where it is retained under that vendor's policy rather than yours.
 The worker logs an `exception-redaction-disabled` WARNING on every startup
 while it is off, so an audit of startup logs will find it.
 
-URI credential masking (`postgresql://taskq:***@host`) is **not** covered by
-this toggle and is always applied. There is no debugging case for shipping a
-password to a telemetry backend. The mask also covers the empty-username form
+Credential and secret masking is **not** covered by this toggle and is always
+applied — URI credentials, libpq connection parameters, auth headers, OAuth
+and JWT tokens, presigned-URL signatures, and vendor secrets stay masked even
+when `DETAIL:` lines are re-enabled. There is no debugging case for shipping a
+password or token to a telemetry backend. For URIs, the mask covers the
+standard form (`postgresql://taskq:***@host`), the empty-username form
 (`postgresql://:***@host`, which is what a DSN renders when only a password is
-set) and password-family query parameters (`?password=***`).
+set), and credential-named query parameters (`?password=***`, `?token=***`,
+`?client_secret=***`).
 
 ### Logging inside an actor
 

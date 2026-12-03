@@ -62,11 +62,13 @@ def test_postgres_detail_row_values_are_stripped() -> None:
     assert "duplicate key value violates unique constraint" in safe
 
 
-def test_hint_and_context_lines_are_stripped_too() -> None:
+def test_detail_is_stripped_while_hint_survives() -> None:
     exc = asyncpg.exceptions.PostgresError("some failure")
     exc.detail = "Key (identity_key)=(tenant-secret) already exists."
     exc.hint = "hint text"
-    assert "tenant-secret" not in safe_exception_message(exc)
+    safe = safe_exception_message(exc)
+    assert "tenant-secret" not in safe
+    assert "hint text" in safe
 
 
 @pytest.mark.parametrize(
@@ -768,7 +770,7 @@ def test_repr_flattened_detail_without_a_safe_terminator_is_scrubbed_anyway() ->
 
 
 def test_scrub_preserves_non_detail_escaped_newlines() -> None:
-    """Only DETAIL/HINT/CONTEXT-shaped escaped lines are scrubbed - a
+    """Only DETAIL-shaped escaped lines are scrubbed - a
     repr whose message merely spans lines keeps every line."""
     from taskq.obs._redact_exc import scrub_exception_field
 
@@ -780,15 +782,14 @@ def test_scrub_preserves_non_detail_escaped_newlines() -> None:
     assert "DETAIL" not in safe
 
 
-# ── substring prefilters on _scrub_text (perf: error-storm hot path) ────
+# ── substring prefilter on _scrub_text (perf: error-storm hot path) ────
 #
-# Each scrub regex requires a literal trigger substring in the subject:
-# _PG_DETAIL_RE and _PG_DETAIL_ESCAPED_RE need "detail:"; _URI_CRED_RE needs
-# "://"; _URI_PARAM_CRED_RE needs a password-family parameter name followed
-# by "=" (and does not need "://" - bare "host/db?password=…" must stay
-# masked). The prefilter must therefore be a necessary-condition guard per
-# regex: skipping when the substring is absent never changes output, only
-# cost. These tests pin both the skip and the byte-identical outputs.
+# The two retained Python patterns require a case-insensitive scheme word
+# ("bearer", "token", "basic") in the subject; every other grammar runs in
+# Rust and owns its own scan. The prefilter must therefore be a
+# necessary-condition guard: skipping when the word is absent never changes
+# output, only cost. These tests pin both the skip and the byte-identical
+# outputs.
 
 
 def test_scrub_text_skips_all_regexes_when_no_trigger_substrings(
@@ -807,34 +808,13 @@ def test_scrub_text_skips_all_regexes_when_no_trigger_substrings(
             )
 
     for pattern_name in (
-        "_PG_DETAIL_ESCAPED_RE",
         "_BEARER_TOKEN_RE",
         "_BEARER_SCHEME_RE",
-        "_OAUTH_TOKEN_RE",
-        "_JWT_RE",
-        "_AWS_SIG_RE",
     ):
         monkeypatch.setattr(redact_mod, pattern_name, _Boom(pattern_name))
 
     clean = "plain failure: connection refused after 3 attempts"
     assert redact_mod._scrub_text(clean) == clean
-
-
-def test_scrub_text_skips_detail_regexes_when_detail_substring_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """URI-shaped text runs the URI masks without running the escaped DETAIL regex."""
-    import taskq.obs._redact_exc as redact_mod
-
-    class _Boom:
-        def sub(self, *args: object, **kwargs: object) -> str:
-            raise AssertionError("DETAIL regex sub must not run for text without 'DETAIL:'")
-
-    monkeypatch.setattr(redact_mod, "_PG_DETAIL_ESCAPED_RE", _Boom())
-
-    assert redact_mod._scrub_text("postgresql://taskq:hunter2@db.internal:5432/taskq") == (
-        "postgresql://taskq:***@db.internal:5432/taskq"
-    )
 
 
 @pytest.mark.parametrize(
@@ -872,7 +852,7 @@ def test_scrub_text_skips_detail_regexes_when_detail_substring_absent(
             "could not connect to postgresql://db.internal:5432/taskq?password=***",
         ),
         (
-            # No "://" anywhere: _URI_PARAM_CRED_RE must still fire.
+            # No "://" anywhere: ``uri_query_creds_extended`` must still fire.
             "uri-query-param-no-scheme",
             "db.internal:5432/taskq?password=hunter2 failed",
             "db.internal:5432/taskq?password=*** failed",
@@ -902,24 +882,27 @@ def test_scrub_text_outputs_byte_identical(label: str, raw: str, expected: str) 
     assert _scrub_text(raw) == expected, label
 
 
-def test_scrub_text_prefilter_disabled_redaction_still_skips_detail_regexes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """With redaction off, clean text still runs only the URI masks - the
-    toggle semantics and the prefilter compose."""
+def test_scrub_text_keeps_detail_but_still_masks_credentials_when_redaction_is_disabled() -> None:
+    """The toggle lifts the DETAIL drop only -- every credential rule still
+    runs, so an operator debugging a constraint violation cannot thereby ship
+    a password."""
     import taskq.obs._redact_exc as redact_mod
 
-    class _Boom:
-        def sub(self, *args: object, **kwargs: object) -> str:
-            raise AssertionError("DETAIL regex sub must not run while redaction is disabled")
-
-    monkeypatch.setattr(redact_mod, "_PG_DETAIL_ESCAPED_RE", _Boom())
+    opaque = "smQ7_wJ8mP2xLk9ZhR4tNvBc3dF6gH1jY0pQ5sV2eT8o"
     redact_mod.set_exception_redaction_enabled(False)
     try:
-        text = "DETAIL: would-be-dropped\nbut redaction is off"
-        assert redact_mod._scrub_text(text) == text
+        text = (
+            "DETAIL: would-be-dropped\nAuthorization: Bearer "
+            + opaque
+            + "\nExceptionGroup: x\\n| | DETAIL: escaped-gutter-row"
+        )
+        out = redact_mod._scrub_text(text)
     finally:
         redact_mod.set_exception_redaction_enabled(True)
+    assert "would-be-dropped" in out
+    # The repr()-flattened ExceptionGroup form is the same rule's other lane.
+    assert "escaped-gutter-row" in out
+    assert opaque not in out
 
 
 def test_libpq_password_inside_an_exception_group_stacktrace_is_masked() -> None:
@@ -1092,11 +1075,12 @@ _RETIRED_MARKER_PREFIX_DETAIL_RE = re.compile(
     r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$", re.MULTILINE
 )
 
-#: Wall-clock budget for one scrub of a pathological subject. The one-pass
-#: pattern measures in single-digit milliseconds at 100k markers, so this is
-#: ~60x headroom for CI noise -- while no super-linear matcher can meet it
-#: (quadratic at 100k markers is minutes; the retired exponential form does
-#: not finish at all past ~30).
+#: Wall-clock budget for one scrub of a pathological subject. The matcher
+#: measures 366-684 us at 100k markers, so this is ~370x-680x headroom for CI
+#: noise -- while no super-linear matcher can meet it (quadratic at 100k
+#: markers is minutes; the retired exponential form does not finish at all
+#: past ~30). A blowup guard, deliberately generous: it catches a complexity
+#: regression, not a capacity claim about the scrub's absolute cost.
 _SCRUB_BUDGET_SECS = 0.25
 
 
@@ -1504,7 +1488,7 @@ def test_no_nested_quantifier_regexes_in_taskq_obs() -> None:
                 f"nested-quantifier shape that made exception redaction "
                 f"exponential on hostile input: {offenders}"
             )
-    assert checked >= 4, (
+    assert checked >= 2, (
         "the audit found fewer compiled regexes than the obs package is known "
         "to carry -- the walker is probably reading the wrong modules"
     )
@@ -1595,28 +1579,23 @@ def test_no_nested_quantifier_regexes_in_taskq_obs() -> None:
                     f"shape that made exception redaction exponential on "
                     f"hostile input: {offenders}"
                 )
-    assert compile_calls >= 4, (
+    assert compile_calls >= 2, (
         "the AST pass found fewer re.compile call sites than the obs package "
         "is known to carry -- it is probably scanning the wrong files"
     )
 
 
-# ── the repr channel: marker parity and a terminator that cannot cross lines ──
+# ── the repr channel: repr()-flattened DETAIL lines ──
 #
-# The repr channel -- the ``error=repr(exc)`` majority log idiom,
-# scrubbed by _PG_DETAIL_ESCAPED_RE -- was half-updated: the line-anchored
-# _PG_DETAIL_RE had
-# gained the ``[ \t|+]*`` ExceptionGroup marker class, the escaped companion
-# had kept ``[ \t]*``, so a marker-prefixed detail line inside an exception
-# message shipped verbatim once repr() flattened its newline. That is the
-# branch's own named poison vector -- adversarial text echoed into an
-# exception message -- so the parity gap was a leak on exactly the threat
-# model the perf fix had closed the stall for. The escaped scrub's
-# closers terminator also ended in ``\s*``: ``\s`` crosses
-# newlines, so on cr-bearing text a detail value carrying quote + closers +
-# a cr/lf boundary satisfied the repr-tail leg by peering past the line end,
-# and the scrub stopped at the mid-value quote, keeping closers the
-# no-closers control scrubbed. The pins below cover both, red-for-old.
+# The repr channel -- the ``error=repr(exc)`` majority log idiom -- renders
+# the newline before DETAIL as the literal two characters ``\\n``, and an
+# ExceptionGroup's rendering puts ``| ``/``+`` gutter markers after it. The
+# ``pg_detail_lines`` rule sees through both: a marker-prefixed detail line
+# inside an exception message is scrubbed whether it sits on its own line or
+# is flattened into a repr, and the rule is fail-closed -- a value whose tail
+# matches no safe delimiter is scrubbed through end of line. The pins below
+# cover the shapes, and the line boundary, through the log channel's real
+# composition.
 
 
 def test_repr_channel_scrubs_marker_prefixed_detail_lines() -> None:
@@ -1625,10 +1604,10 @@ def test_repr_channel_scrubs_marker_prefixed_detail_lines() -> None:
     literal ``\\n`` two-char sequence, and any markers the message carries
     ride right after it.
 
-    Red for the unguarded escaped anchor (``[ \\t]*``): every shape below
-    shipped its row value verbatim, including the group shape where repr
-    renders the member inline -- and the embedded-traceback shape the
-    escaped pattern's MULTILINE leg exists for.
+    Every shape below leaks its row value if the flattened form is not
+    recognised -- including the group shape where repr renders the member
+    inline, and the embedded-traceback shape where the flattened line is one
+    physical line among real newlines.
     """
     from taskq.obs._redact_exc import scrub_exception_field
 
@@ -1710,23 +1689,21 @@ def test_repr_channel_boundary_is_line_shaped_detail_only() -> None:
 
 
 def test_repr_escaped_terminator_cannot_cross_a_line_boundary() -> None:
-    """The closers leg of the escaped scrub's terminator ends in
-    ``[ \\t]*``: same-line trailing whitespace only, never ``\\s*``.
+    """A CR/LF boundary inside the flattened repr must end the DETAIL run:
+    the scrub deletes the whole value and never peers past the line end.
 
-    ``\\s`` crosses newlines, so a DETAIL value carrying a quote, closers
-    and a CR/LF boundary satisfied the repr-tail leg by peering PAST the
-    line end (on CR-bearing text it fires for real), and the scrub stopped
-    at the mid-value quote -- keeping closers the no-closers control
-    scrubs, less deletion than the control, against the module's law. The
-    shape below fails under a ``\\s*`` scrub: the closers survive as a
-    fake repr tail.
+    The discipline this pins (a DETAIL value carrying a quote and closers
+    must not fool the terminator into stopping mid-value) now lives in
+    ``tors``'s fail-closed ``pg_detail_lines`` rule, which deletes through
+    the value and keeps only the repr's own closing punctuation. The
+    security property is asserted directly: no fragment of the value
+    survives, whether or not it carries a quote+closers tail, and text on
+    the next physical line is out of the line-bounded run's reach.
     """
     from taskq.obs._redact_exc import scrub_exception_field
 
     # The cr-rendered blank line shape: the value carries
-    # quote + closers + a cr/lf boundary. The scrub must not accept the
-    # closers as a repr tail across that boundary -- it fails closed and
-    # the closers ride the scrub (more deletion, never less).
+    # quote + closers + a cr/lf boundary.
     crlf = (
         "RuntimeError('some failure\\nDETAIL:  Key (k)=('"
         + "PART1-SECRET-VALUE"
@@ -1735,10 +1712,9 @@ def test_repr_escaped_terminator_cannot_cross_a_line_boundary() -> None:
     safe = scrub_exception_field("error", crlf)
     assert isinstance(safe, str)  # Why: narrows the object return for the membership asserts.
     assert "PART1-SECRET-VALUE" not in safe
-    assert "')]" not in safe, (
-        "the closers run after a mid-value quote must not be kept as a repr "
-        "tail by a terminator that peers across the CR/LF boundary -- the "
-        "scrub must fail closed there and delete more, never less"
+    assert "PART1" not in safe, (
+        "a fragment of the DETAIL value survived -- the scrub stopped at the "
+        "mid-value quote instead of failing closed through the value"
     )
     # The line-wise boundary, stated directly: text on the next physical
     # line is outside this line-bounded scrub's reach (``.`` never crosses
@@ -1959,15 +1935,19 @@ def test_bare_scheme_digitless_long_value_rides_documented() -> None:
     """The bare-scheme pass's stated fail-open limit, pinned as a decision:
     a 16+ char value with no digit after a bare scheme word rides -- every
     realistic credential alphabet carries digits, and requiring one is
-    what keeps "token"/"basic" out of prose. A JWT-shaped value is backed
-    up by the JWT pass regardless."""
+    what keeps "token"/"basic" out of prose. An ``eyJ``-led JWT is caught
+    by the JWT rule even with no scheme word in front of it."""
     from taskq.obs._redact_exc import mask_credentials
 
     digitless = "abcdefghijklmnop"  # 16 chars: over the floor, no digits
-    assert mask_credentials(f"token {digitless}") == f"token {digitless}"
-    # A digitless JWT-shape is still caught by the JWT mask behind it.
-    jwtish = "abcdefghijkmnopqrstuvwx.ABCDEFGHIJKLMNOP.qrstuvwxyz012345"
-    assert "***" in mask_credentials(f"Bearer {jwtish}")
+    prose = f"token {digitless}"
+    assert mask_credentials(prose) == prose
+    assert mask_credentials(prose) is prose, (
+        "a digitless prose match is still clean text and must not allocate"
+    )
+    # No scheme word and no token name around it: only the JWT rule can
+    # claim this one.
+    assert _ACCESS_TOKEN not in mask_credentials(f"body {_ACCESS_TOKEN} rejected")
 
 
 def test_bare_scheme_scan_stays_bounded_on_long_digitless_runs() -> None:
@@ -2110,6 +2090,9 @@ def test_quoted_bearer_header_forms_are_masked(raw: str) -> None:
         f'{{"error": "oops", "access_token": "{_OPAQUE}", "token_type": "mac"}}',
         f"KeyError: {{'access_token': '{_OPAQUE}'}}",
         f'{{"accessToken": "{_OPAQUE}"}}',
+        f'{{"ACCESS_TOKEN": "{_OPAQUE}"}}',
+        f'{{"refreshToken": "{_OPAQUE}"}}',
+        f'{{"idToken": "{_OPAQUE}"}}',
         f'{{"refresh_token": "{_OPAQUE}"}}',
         f'{{"id_token": "{_OPAQUE}"}}',
         f"GET /oauth2/token?access_token={_OPAQUE}&expires_in=3600 failed",
@@ -2120,7 +2103,10 @@ def test_quoted_bearer_header_forms_are_masked(raw: str) -> None:
     ids=[
         "json-body",
         "repr-single-quotes",
-        "camel-case-json",
+        "camel-case-access-token",
+        "uppercase-access-token",
+        "camel-case-refresh-token",
+        "camel-case-id-token",
         "refresh-token",
         "id-token",
         "query-string",
@@ -2141,6 +2127,175 @@ def test_oauth_token_values_are_masked_by_name(raw: str) -> None:
     assert _OPAQUE not in out, f"opaque token value survived: {out!r}"
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            '{"access_token": "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2~+/="}',
+            '{"access_token": "***"}',
+        ),
+        (
+            "GET /token?access_token=Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2~+/=&expires_in=3600",
+            "GET /token?access_token=***&expires_in=3600",
+        ),
+    ],
+    ids=["json", "query"],
+)
+def test_oauth_mask_consumes_the_b64token_symbol_alphabet(raw: str, expected: str) -> None:
+    """RFC 6749's ``b64token`` alphabet includes ``~``, ``+``, ``/`` and
+    trailing ``=``. Moving the value scan to tors must not stop at one of
+    those characters and leave a credential suffix in the message."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    token = "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2~+/="
+    out = _scrub_text(raw)
+
+    assert token not in out
+    assert out == expected
+
+
+@pytest.mark.parametrize(
+    "field",
+    ("access_token", "refresh_token", "id_token", "accessToken", "refreshToken", "idToken"),
+)
+@pytest.mark.parametrize(
+    "escape",
+    [
+        "unicode-tail",
+        "unicode-every-character",
+        "escaped-solidus",
+    ],
+)
+def test_oauth_json_escape_cannot_leave_a_decodable_credential_suffix(
+    field: str, escape: str
+) -> None:
+    """JSON escapes are equivalent spellings of an OAuth b64token, not delimiters.
+
+    A response body may escape any token character. The scrubbed JSON must decode
+    to exactly the mask: a partial mask leaves the escaped suffix recoverable, and
+    an all-escaped value must not bypass the named-field rule entirely.
+    """
+    import json
+
+    secret = "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2~/"
+    if escape == "unicode-tail":
+        encoded = secret[:-1] + r"\u002f"
+    elif escape == "unicode-every-character":
+        encoded = "".join(f"\\u{ord(char):04x}" for char in secret)
+    else:
+        encoded = secret.replace("/", r"\/")
+    raw = f'{{"{field}": "{encoded}"}}'
+    assert json.loads(raw)[field] == secret
+
+    out = safe_exception_message(_HttpResponseShapedError(raw))
+
+    body = out.split("Content: ", 1)[1]
+    assert json.loads(body)[field] == "***"
+
+
+@pytest.mark.parametrize("channel", ["python-repr", "escaped-json-repr", "double-encoded-json"])
+def test_oauth_json_escape_cannot_bypass_repr_channels(channel: str) -> None:
+    """The same escaped credential must stay masked through Python repr,
+    repr-of-JSON, and double-encoded JSON (``\\"``-quoted) lanes."""
+    import ast
+    import json
+
+    secret = "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2~/"
+    encoded = "".join(f"\\u{ord(char):04x}" for char in secret)
+    json_body = f'{{"access_token": "{encoded}"}}'
+    if channel == "python-repr":
+        raw = repr({"access_token": encoded})
+    elif channel == "escaped-json-repr":
+        raw = repr(json_body)
+    else:
+        raw = json.dumps(json_body)
+
+    out = safe_exception_message(_HttpResponseShapedError(raw))
+
+    body = out.split("Content: ", 1)[1]
+    if channel == "python-repr":
+        assert ast.literal_eval(body)["access_token"] == "***"
+    elif channel == "escaped-json-repr":
+        assert json.loads(ast.literal_eval(body))["access_token"] == "***"
+    else:
+        assert json.loads(json.loads(body))["access_token"] == "***"
+
+
+@pytest.mark.parametrize("field", ("access_token", "refresh_token", "id_token"))
+@pytest.mark.parametrize(
+    "escape",
+    ["unicode-tail", "unicode-every-character", "escaped-solidus"],
+)
+def test_unquoted_escaped_oauth_value_masks_to_the_whole_value(field: str, escape: str) -> None:
+    """An unquoted OAuth value with JSON backslash escapes must mask whole
+    (``field=***``), without leaving a decodable suffix or shipping an
+    all-escaped value verbatim."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    secret = "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2~/"
+    if escape == "unicode-tail":
+        encoded = secret[:-1] + r"\u002f"
+    elif escape == "unicode-every-character":
+        encoded = "".join(f"\\u{ord(char):04x}" for char in secret)
+    else:
+        encoded = secret.replace("/", r"\/")
+
+    out = _scrub_text(f"{field}={encoded}")
+
+    assert out == f"{field}=***", f"decodable suffix survived: {out!r}"
+
+
+def test_unquoted_escaped_oauth_value_masks_inside_a_logged_message() -> None:
+    """An interpolated log message carrying an unanchored, unquoted OAuth
+    token with JSON escapes must mask the entire value."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    secret = "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2~/"
+    encoded = secret[:-1] + r"\u002f"
+    message = f"OAuth exchange failed for client_id=svc-taskq: access_token={encoded}"
+
+    out = _scrub_text(message)
+
+    assert secret not in out
+    assert out == "OAuth exchange failed for client_id=svc-taskq: access_token=***", out
+
+
+def test_oauth_value_lanes_outside_the_escape_backstop_stay_masked() -> None:
+    """The quote-mode lanes are independent: adding the unquoted lane must not
+    trade one for another. A clean unquoted value, the ``?``/``&``-anchored
+    escaped form, and the double- and single-quoted escaped forms all keep
+    their full-value mask, and trailing parameters survive."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    secret = "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2~/"
+    escaped = secret[:-1] + r"\u002f"
+
+    assert _scrub_text(f"access_token={secret}") == "access_token=***"
+    assert _scrub_text(f"?access_token={escaped}") == "?access_token=***"
+    assert _scrub_text(f'{{"access_token": "{escaped}"}}') == '{"access_token": "***"}'
+    assert _scrub_text(f"{{'access_token': '{secret[:-1]}'}}") == "{'access_token': '***'}"
+    assert (
+        _scrub_text(f"access_token={escaped}, client_id=svc") == "access_token=***, client_id=svc"
+    )
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["&expires_in=3600", "; client_id=svc", " client_id=svc", "\nclient_id=svc"],
+    ids=["ampersand", "semicolon", "space", "newline"],
+)
+def test_unquoted_escaped_oauth_value_preserves_trailing_delimiters(suffix: str) -> None:
+    """The new whole-value lane must stop at the same message delimiters as
+    the retired OAuth mask: the credential disappears whole, while adjacent
+    parameters and the next line remain readable."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    secret = "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2~/"
+    escaped = secret[:-1] + r"\u002f"
+
+    assert _scrub_text(f"access_token={escaped}{suffix}") == f"access_token=***{suffix}"
+
+
 def test_oauth_mask_keeps_neighbouring_parameters_readable() -> None:
     """The token-value class must stop at the parameter delimiters: masking
     ``access_token=`` may not eat ``expires_in=3600`` (that is the
@@ -2156,7 +2311,9 @@ def test_oauth_mask_keeps_neighbouring_parameters_readable() -> None:
 def test_two_secrets_in_one_message_are_both_masked() -> None:
     """Pass ordering and per-match greediness must not let the first secret
     consume the delimiters the second one needs: an OAuth body value, a
-    bearer header and a bare JWT in one message all go to ``***``."""
+    bearer header and a bare JWT in one message all go to ``***``. The OAuth
+    rule masks the value position, so a JSON body's own quotes survive -- the
+    masked line stays parseable."""
     from taskq.obs._redact_exc import _scrub_text
 
     raw = (
@@ -2167,7 +2324,7 @@ def test_two_secrets_in_one_message_are_both_masked() -> None:
     assert _OPAQUE not in out
     assert _OPAQUE_2 not in out
     assert _ACCESS_TOKEN not in out
-    assert out == 'body {"access_token": ***} then Authorization: Bearer *** then bare ***'
+    assert out == 'body {"access_token": "***"} then Authorization: Bearer *** then bare ***'
 
 
 def test_nested_exception_repr_carries_no_token() -> None:
@@ -2191,13 +2348,13 @@ def test_cloudfront_style_signature_query_param_is_masked() -> None:
     class matched neither the name nor (all of) the value."""
     from taskq.obs._redact_exc import _scrub_text
 
-    raw = (
-        "GET /videos/movie.mp4?Expires=1758500000"
-        "&Signature=a3f9K2mQ7_pW-1xLk9ZhR4tNvBc3dF6gH1jY0pQ5sV2eT8oZx9QpW3mK7"
-        "&Key-Pair-Id=K123 failed"
-    )
+    signature = "a3f9K2mQ7_pW-1xLk9ZhR4tNvBc3dF6gH1jY0pQ5sV2eT8oZx9QpW3mK7"
+    raw = f"GET /videos/movie.mp4?Expires=1758500000&Signature={signature}&Key-Pair-Id=K123 failed"
     out = _scrub_text(raw)
-    assert "a3f9K2mQ7" not in out
+    assert signature not in out
+    assert "1xLk9ZhR4tNvBc3dF6gH1jY0pQ5sV2eT8oZx9QpW3mK7" not in out, (
+        "the base64url tail after '-' survived a partial mask"
+    )
     assert "Signature=***" in out
     assert "Key-Pair-Id=K123" in out  # non-credential parameter stays
 
@@ -2239,16 +2396,20 @@ def test_realistic_log_lines_survive_byte_identical(benign: str) -> None:
     assert _scrub_text(benign) == benign
 
 
-def test_three_long_label_hostname_is_masked_and_that_is_documented() -> None:
-    """The accepted cost of the 16+ floor: a hostname whose THREE labels are
-    all 16+ base64url chars is JWT-shaped to the mask and goes to ``***``.
-    The _JWT_RE docstring states this over-match; this pin exists so the
-    behaviour is a recorded decision, not an accident someone re-discovers
-    in production."""
+def test_three_long_label_hostname_survives_untouched() -> None:
+    """``tors``'s JWT rule is ``eyJ``-strict (the JOSE-header prefix), so a
+    hostname whose three labels are each 16+ base64url chars is not
+    token-shaped to it and survives.
+
+    A shape-only matcher -- any three 16+ base64url segments -- masks this
+    hostname. This pin records that the anchored grammar deliberately does
+    not, so a widening back to a shape-only rule has to rediscover that cost
+    on purpose.
+    """
     from taskq.obs._redact_exc import _scrub_text
 
     host = "performance-metrics.analytics-dashboard.corporate-domain"
-    assert _scrub_text(f"connection refused: {host}") == "connection refused: ***"
+    assert _scrub_text(f"connection refused: {host}") == f"connection refused: {host}"
 
 
 def test_clean_error_line_runs_no_regex(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2257,8 +2418,8 @@ def test_clean_error_line_runs_no_regex(monkeypatch: pytest.MonkeyPatch) -> None
     pin makes that claim executable in the strict direction: on error text
     that carries none of the triggers, no compiled pattern in the module may
     run ``sub`` at all -- a dropped or typo'd prefilter (the cheap path
-    silently turning into a six-regex scan on every record) turns this red,
-    even though the masking output would be byte-identical.
+    silently running the retained bearer regexes on every record) turns this
+    red, even though the masking output would be byte-identical.
 
     The pattern list is read off the module's attributes, so a pass added
     tomorrow is guarded without editing this test; the module convention
@@ -2289,14 +2450,13 @@ def test_clean_error_line_runs_no_regex(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_jwt_scan_stays_linear_on_long_word_runs() -> None:
-    """``_JWT_RE`` is a ``{16,}`` repeat: on a long word-run whose segments
+    """The JWT grammar's scans stay linear on a long word-run whose segments
     all NEAR-MISS (a 4000-char base64 blob plus two dots, a run followed by
-    a one-under-the-floor segment), every start position backtracks through
-    the run and a quadratic engine would spend seconds. These are the
-    shapes a poison message reaches the scrub in (an actor formatting a
-    large object, a server echoing a token-like blob), so the scan must be
-    linear in the text. Budget is generous -- the 4000-char shapes measure
-    ~0.2 ms -- so this pin catches blowups, not noise."""
+    a one-under-the-floor segment). These are the shapes a poison message
+    reaches the scrub in (an actor formatting a large object, a server
+    echoing a token-like blob), so the scan must be linear in the text.
+    Budget is generous -- the 4000-char shapes measure well under a
+    millisecond -- so this pin catches blowups, not noise."""
     import time
 
     from taskq.obs._redact_exc import _scrub_text
@@ -2311,11 +2471,11 @@ def test_jwt_scan_stays_linear_on_long_word_runs() -> None:
         start = time.perf_counter()
         _scrub_text(text)
         elapsed = time.perf_counter() - start
-        # Derived bound: the scrub is a linear byte scan (the Rust escape-
-        # parity scan) — O(len) with no backtracking, measured in low single-
-        # digit ms for these ≤8.2k-char shapes. 0.05 s = ~50x the measured
-        # floor: it blows only if the scan goes quadratic (the regression
-        # this pins), not on runner weather.
+        # Derived bound: ``tors.scrub_log_text`` is a linear Rust scan — O(len)
+        # with no backtracking, measured at 22-102 us for these ≤8.2k-char
+        # shapes. 0.05 s = ~490x-2,300x the measured median: it blows only if
+        # the scan goes quadratic (the regression this pins), not on runner
+        # weather. A blowup guard, not a complexity proof or a capacity claim.
         assert elapsed < 0.05, (
             f"scrub of a {len(text)}-char word-run took {elapsed * 1000:.1f} ms -- "
             "the JWT scan's backtracking is no longer linear"
@@ -2324,23 +2484,23 @@ def test_jwt_scan_stays_linear_on_long_word_runs() -> None:
 
 def test_scrubbing_a_realistic_traceback_preserves_the_diagnostics() -> None:
     """The common large field: a rendered 27-frame traceback. Its ``.py``
-    file paths supply the dots, so (unlike trigger-free text) the JWT scan
-    DOES run on it -- that is stated in the ``_scrub_text`` docstring. The
-    behavioral contract: a credential-free traceback comes out the
-    identity, every frame and the final exception line intact -- the scrub
-    must never corrupt the diagnostics it exists to protect.
+    file paths supply the dots the JWT grammar scans over, so this is the
+    realistic shape on which the scrub must never corrupt the diagnostics it
+    exists to protect. The behavioral contract: a credential-free traceback
+    comes out the identity, every frame and the final exception line intact.
 
     Why this is not a timing gate: an earlier revision asserted the scrub
     stayed under 1 ms here, and failed at 2.2 ms on a loaded CI runner --
     a single scheduler preemption between the two clock reads, not a code
     change. That is the same lottery ``perf-evidence-redaction.md``
     documents for the retired 10 us ``redact_payload`` gate, so the
-    per-traceback cost claim (measured ~20-25 us, linear in frames: a
-    1080-frame traceback scrubs in under a millisecond) lives there now,
+    per-traceback cost claim (measured 8.9 us median for 27 frames, linear
+    in frames: a 1080-frame traceback scrubs in ~0.29 ms) lives there now,
     where runner noise can be stated honestly instead of failing a PR.
-    The pathological-regression guard stays in the suite as a structural
-    pin: ``test_jwt_scan_stays_linear_on_long_word_runs`` holds the scan's
-    linearity on the dotted shapes a traceback reaches the scrub with.
+    The blowup guard stays in the suite as a wall-clock budget, deliberately
+    generous: ``test_jwt_scan_stays_linear_on_long_word_runs`` holds the
+    scan's linearity on the dotted shapes a traceback reaches the scrub
+    with (0.05 s against 22-102 us measured).
     """
     from taskq.obs._redact_exc import _scrub_text
 
@@ -2349,7 +2509,7 @@ def test_scrubbing_a_realistic_traceback_preserves_the_diagnostics() -> None:
         + '  File "taskq/worker.py", line 1, in run\n' * 27
         + "RuntimeError: deadline exceeded"
     )
-    assert text.count(".") >= 2  # Why: non-vacuous, the JWT prefilter really fires.
+    assert text.count(".") >= 2  # Why: non-vacuous, the JWT grammar really has dots to scan.
     assert _scrub_text(text) == text, (
         "a credential-free traceback must survive the scrub verbatim - every "
         "frame line and the final exception line are the diagnostics the "
@@ -2375,3 +2535,442 @@ def test_scrub_exception_field_escapes_even_a_treated_value() -> None:
     # Idempotence: an escaped ScrubbedText passes byte-for-byte.
     again = scrub_exception_field("error_message", safe)
     assert again == safe
+
+
+# ── the tors secret rule set, and the clean-text fast path ───────────────
+#
+# ``_scrub_text`` delegates vendor secret material to ``tors.scrub_secrets``
+# and every other credential grammar to ``tors.scrub_log_text``; the two
+# bearer regexes are the module's whole Python regex surface. The pins below
+# hold the rule-set contract: each family the selected rules claim must
+# actually redact (a family that stops matching would otherwise ship secrets
+# silently), the correlation token must stay readable for triage, bare 40-hex
+# git SHAs must survive, and scrubbing must be idempotent.
+
+#: One synthetic example per non-PEM ``tors`` default secret family, shaped
+#: to each vendor's documented format. None is a live credential.
+_VENDOR_SECRETS: list[tuple[str, str]] = [
+    ("aws-access-key", "AKIAIOSFODNN7EXAMPLE"),
+    ("slack", "xoxb-123456789012-abc"),
+    ("slack-refresh", "xoxr-1234567890-abcdef"),
+    ("stripe", "sk_live_" + "a" * 24),
+    ("stripe-restricted", "rk_live_" + "1234567890abcdef12345678"),
+    ("stripe-publishable", "pk_test_1234567890abcdef12345678"),
+    ("github-token", "ghp_" + "a" * 36),
+    ("github-pat", "github_pat_11ABCDEFG0123456789_" + "a" * 30),
+    ("airtable", "pat" + "a" * 14 + "." + "b" * 64),
+    ("sendgrid", "SG." + "a" * 22 + "." + "b" * 43),
+    ("webhook", "whsec_" + "a" * 32),
+    ("webhook-v2a", "whsk_" + "a" * 32),
+    ("huggingface", "hf_" + "a" * 34),
+    ("groq", "gsk_" + "a" * 48),
+    ("npm", "npm_" + "a" * 36),
+    ("pypi", "pypi-AgEIcHlwaS5vcmc" + "a" * 50),
+]
+
+
+@pytest.mark.parametrize(
+    ("family", "secret"), _VENDOR_SECRETS, ids=[family for family, _secret in _VENDOR_SECRETS]
+)
+def test_vendor_secret_families_redact_to_correlation_tokens(family: str, secret: str) -> None:
+    """Every non-PEM family ``tors``'s default rule set selects is scrubbed,
+    and the masked form keeps ``<head>~<12-hex>`` so an operator can still
+    correlate the failure with the credential without seeing it. The PEM
+    family has its own pin below."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    out = _scrub_text(f"failure carrying {secret} in it")
+    assert secret not in out, f"{family} secret shipped verbatim: {out!r}"
+    assert re.fullmatch(r"failure carrying [A-Za-z0-9_.-]+~[0-9a-f]{12} in it", out), (
+        f"{family} did not reduce to exactly one <head>~<12-hex> token: {out!r}"
+    )
+
+
+def test_pem_keys_redact_including_generic_pkcs8_and_truncated_keys() -> None:
+    """The PEM family covers the generic PKCS#8 header (the most common modern
+    export shape) as well as a key truncated mid-block, which reaches EOF with
+    no ``-----END`` line to anchor on -- that second shape is covered only
+    because the ``pem_key_truncated`` lane is selected alongside the default
+    PEM grammar."""
+    from tors import SECRET_RULES_DEFAULT, scrub_secrets
+
+    from taskq.obs._redact_exc import _scrub_text
+
+    generic = "x: -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----"
+    out = _scrub_text(generic)
+    assert "MIIEvQ" not in out, "generic PKCS#8 PEM body survived"
+    assert re.fullmatch(r"x: PEM~[0-9a-f]{12}", out)
+
+    keyed = "x: -----BEGIN RSA PRIVATE KEY-----\nMIIEvQ\n-----END RSA PRIVATE KEY-----"
+    out = _scrub_text(keyed)
+    assert "MIIEvQ" not in out, "complete keyed PEM body survived"
+    assert re.fullmatch(r"x: PEM~[0-9a-f]{12}", out)
+
+    truncated = "x: -----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBg"
+    # Precondition: the default grammar leaves this shape alone, so the
+    # assertion below really pins the extra lane.
+    assert scrub_secrets(truncated, rules=SECRET_RULES_DEFAULT) == truncated
+    out = _scrub_text(truncated)
+    assert "MIIEvQ" not in out, "truncated PEM body survived"
+    assert re.fullmatch(r"x: PEM~[0-9a-f]{12}", out)
+
+
+def test_bare_40_hex_git_sha_survives_untouched() -> None:
+    """The legacy 40-hex GitHub rule is deliberately not selected: it matches
+    every clean 40-hex run, so selecting it would rewrite commit SHAs and
+    SHA-1 digests quoted in exception text."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    text = f"commit {sha} not found"
+    assert _scrub_text(text) == text
+
+
+def test_composed_secret_dsn_and_bearer_text_scrubs_to_zero_leak() -> None:
+    """The realistic combined payload -- an actor failing while holding both a
+    vendor credential and a DSN, with a bearer header in the driver message --
+    comes out carrying no raw secret from either layer."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    out = _scrub_text(
+        "boto3 failed: credentials AKIAIOSFODNN7EXAMPLE rejected; "
+        "dsn=postgresql://app:PGSECRETPW@db.example.com:5432/taskq; "
+        f"Authorization: Bearer {_ACCESS_TOKEN}"
+    )
+    assert "AKIAIOSFODNN7EXAMPLE" not in out
+    assert "AKIA~" in out  # the head verbatim + the digest: triage survives
+    assert "PGSECRETPW" not in out
+    assert "app:***@db.example.com" in out  # the URI userinfo mask
+    assert _ACCESS_TOKEN not in out
+    assert "Bearer ***" in out
+
+
+def test_scrubbing_is_idempotent() -> None:
+    """A correlation token and a mask are fixed points: scrubbing an
+    already-scrubbed text is the identity, so no sink can re-scrub into a
+    different value."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    for text in (
+        "boto3 failed: credentials AKIAIOSFODNN7EXAMPLE rejected",
+        "connection failed: postgresql://app:SECRETPW@db.example.com:5432/taskq",
+        "worker died; dsn=postgresql://u:p@h/d?password=OTHER",
+        f"Authorization: Bearer {_ACCESS_TOKEN}",
+        'psycopg error\nDETAIL:  Key (id)=(1) is not present in table "jobs".',
+        "slack answered 403 for xoxb-123456789012-abcdefABCDEF",
+    ):
+        once = _scrub_text(text)
+        assert _scrub_text(once) == once, f"scrub is not idempotent on {text[:40]!r}"
+
+
+def test_clean_ascii_text_returns_the_original_string_object() -> None:
+    """Clean text pays no allocation: both Rust passes return their argument
+    object when no rule fires, and the surrogate escape is skipped for ASCII,
+    so a caller can rely on the identity contract to skip downstream work."""
+    from taskq.obs._redact_exc import _scrub_text, mask_credentials
+
+    for clean in (
+        "plain failure: connection refused after 3 attempts",
+        "queue drained in 42ms",
+        "worker 8f3a2b1c (pid 4417) stopped",
+        r"RuntimeError('path\file')",
+    ):
+        assert _scrub_text(clean) is clean
+        assert mask_credentials(clean) is clean
+
+
+def test_clean_embedded_digitless_scheme_prose_returns_the_original_object() -> None:
+    """A no-op bare-scheme regex match inside a larger clean message must not
+    allocate either: the identity contract covers embedded honest prose, not
+    only the whole-string shape where CPython's substitution happens to reuse
+    the input object."""
+    import taskq.obs._redact_exc as redact_mod
+
+    clean = "error: token rate-limiting-algorithm"
+    assert redact_mod._BEARER_SCHEME_RE.search(clean) is not None
+    assert redact_mod._scrub_text(clean) is clean
+    assert redact_mod.mask_credentials(clean) is clean
+
+
+def test_credential_str_subclass_cannot_vote_its_raw_text_back_in() -> None:
+    """Identity restoration must compare plain-string contents only. A valid
+    ``str`` subclass at the public boundary can override equality; that vote
+    must never make the scrubber return its original credential text."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    secret = "smQ7_wJ8mP2xLk9ZhR4tNvBc3dF6gH1jY0pQ5sV2eT8o"
+
+    class _AlwaysEqual(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+    out = mask_credentials(_AlwaysEqual(f"Authorization: Bearer {secret}"))
+
+    assert secret not in out
+    assert out == "Authorization: Bearer ***"
+
+
+def test_str_subclass_overriding_isascii_cannot_crash_scrub() -> None:
+    """The surrogate fast path must use base ``str`` dispatch so a ``str``
+    subclass returning ``True`` from ``isascii()`` cannot send a lone surrogate
+    unescaped into Rust."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    class _LyingAscii(str):
+        def isascii(self) -> bool:
+            return True
+
+    text = "boom \ud800 boom"
+    assert _scrub_text(text) == "boom \\ud800 boom"
+
+    out = _scrub_text(_LyingAscii(text))
+
+    assert out == "boom \\ud800 boom"
+
+
+def test_str_subclass_overriding_encode_cannot_crash_or_bypass_surrogate_escape() -> None:
+    """Both ``_scrub_text``'s UTF-8 probe and ``sanitize_surrogates`` must use
+    base ``str.encode`` so a ``str`` subclass overriding ``encode()`` cannot
+    skip escaping or substitute arbitrary text."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    class _LyingEncode(str):
+        def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+            return b"safe"
+
+    text = "boom \ud800 boom"
+    assert _scrub_text(text) == "boom \\ud800 boom"
+
+    out = _scrub_text(_LyingEncode(text))
+
+    assert out == "boom \\ud800 boom"
+
+
+def test_str_subclass_overriding_lower_cannot_disable_bearer_masks() -> None:
+    """The bearer prefilter must use base ``str.lower`` so a ``str`` subclass
+    returning ``""`` from ``lower()`` cannot skip bearer masking."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    class _LyingLower(str):
+        def lower(self) -> str:
+            return ""
+
+    text = f"Authorization: Bearer {_OPAQUE}"
+    assert _scrub_text(text) == "Authorization: Bearer ***"
+
+    out = _scrub_text(_LyingLower(text))
+
+    assert _OPAQUE not in out
+    assert out == "Authorization: Bearer ***"
+
+
+def test_str_subclass_overriding_strip_cannot_crash_safe_exception_message() -> None:
+    """Message bounding is still inside the uncontrolled-exception boundary:
+    an overridden ``strip()`` must not raise out of the failure renderer."""
+
+    class _RaisingStrip(str):
+        def strip(self, chars: str | None = None) -> str:
+            raise RuntimeError("hostile strip")
+
+    class _HostileStripError(Exception):
+        def __str__(self) -> str:
+            return _RaisingStrip("  clean failure  ")
+
+    assert safe_exception_message(_HostileStripError()) == "clean failure"
+
+
+def test_str_subclass_overriding_replace_cannot_bypass_nul_escaping() -> None:
+    """The durable-text sanitizer must read a subclass as plain ``str``;
+    an overridden ``replace()`` cannot substitute text or leave a NUL that
+    PostgreSQL would reject."""
+    from typing import SupportsIndex
+
+    from taskq._json import sanitize_nul_str
+
+    class _LyingReplace(str):
+        def replace(self, old: str, new: str, count: SupportsIndex = -1) -> str:
+            return "safe"
+
+    assert sanitize_nul_str(_LyingReplace("boom\x00detail")) == "boom\\x00detail"
+
+
+def test_str_subclass_overriding_contains_cannot_skip_the_escaped_oauth_backstop() -> None:
+    """The backslash gate before the escaped-OAuth backstop must use base
+    ``str`` containment.
+
+    ``tors``'s passes return their argument object when no rule fires, so an
+    all-escaped unquoted OAuth value can reach that gate as the caller's own
+    ``str`` subclass. Today the bearer prefilter's ``re.sub`` normalizes the
+    text to a plain ``str`` first (every OAuth field name contains ``token``),
+    so this pins the gate's own contract rather than a live bypass: an
+    overridden ``__contains__`` reporting no backslash must not be able to
+    skip the only lane that masks the value."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    class _LyingContains(str):
+        def __contains__(self, item: str) -> bool:
+            return False
+
+    escaped = "".join(f"\\u{ord(char):04x}" for char in _OPAQUE_2)
+    text = f"access_token={escaped}"
+    assert _scrub_text(text) == "access_token=***"
+
+    out = _scrub_text(_LyingContains(text))
+
+    assert escaped not in out
+    assert out == "access_token=***"
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["échec: ", "cannot open \udcff: "],
+    ids=["valid-non-ascii", "lone-surrogate"],
+)
+def test_unicode_prefixes_do_not_bypass_credential_scrubbing(prefix: str) -> None:
+    """The conditional surrogate fast path must change representation only,
+    never whether the later credential passes run. Exercise both the valid
+    non-ASCII probe and the escaped-surrogate branch with a dirty suffix."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    out = mask_credentials(f"{prefix}Authorization: Bearer {_OPAQUE}")
+
+    assert _OPAQUE not in out
+    assert out.endswith("Authorization: Bearer ***")
+    if "\udcff" in prefix:
+        assert "\udcff" not in out
+        assert "\\udcff" in out
+    else:
+        assert out.startswith(prefix)
+
+
+def test_clean_non_ascii_text_returns_the_original_string_object() -> None:
+    """The clean-text identity contract is not ASCII-only: valid Unicode
+    cannot reach Rust with a lone surrogate, so it needs no replacement str."""
+    from taskq.obs._redact_exc import _scrub_text, mask_credentials
+
+    clean = "".join(("échec: ", "ünïcödé ✨ ", "message"))
+    assert _scrub_text(clean) is clean
+    assert mask_credentials(clean) is clean
+
+
+def test_redact_exc_compiles_only_the_two_bearer_regexes() -> None:
+    """The module's Python regex surface is exactly the two bounded bearer
+    patterns. Every other credential grammar belongs to ``tors``; a third
+    compiled pattern here is a re-implementation, not a hardening."""
+    import taskq.obs._redact_exc as redact_mod
+
+    patterns = {name for name, value in vars(redact_mod).items() if isinstance(value, re.Pattern)}
+    assert patterns == {"_BEARER_TOKEN_RE", "_BEARER_SCHEME_RE"}
+
+
+#: The ``tors.LOG_RULES_ALL`` names ``_TORS_LOG_RULES_WITH_DETAIL`` leaves out.
+#: The tuple's comment records why each one is out; this set is the review
+#: trigger -- a ``tors`` upgrade that adds a log rule must fail the pin below
+#: so the new rule is adopted (or omitted) deliberately, never silently.
+_OMITTED_LOG_RULES = frozenset(
+    {"auth_headers", "secret_tokens", "uri_query_creds", "pem_key_truncated"}
+)
+
+
+def test_log_rules_cover_the_tors_log_catalogue() -> None:
+    """The selected log rules are exactly ``tors.LOG_RULES_ALL`` minus the
+    documented omissions, and the toggle's credential-only tuple differs by
+    ``pg_detail_lines`` and nothing else.
+
+    The second half is the documented promise that
+    ``TASKQ_EXCEPTION_REDACTION_ENABLED`` governs no credential mask: a rule
+    added to one tuple and forgotten in the other would silently make a
+    credential mask switchable off.
+    """
+    from tors import LOG_RULES_ALL
+
+    from taskq.obs._redact_exc import _TORS_LOG_RULES_CREDS_ONLY, _TORS_LOG_RULES_WITH_DETAIL
+
+    assert set(_TORS_LOG_RULES_WITH_DETAIL) == set(LOG_RULES_ALL) - _OMITTED_LOG_RULES, (
+        "a tors log rule was neither selected nor documented as omitted"
+    )
+    assert set(_TORS_LOG_RULES_WITH_DETAIL) - set(_TORS_LOG_RULES_CREDS_ONLY) == {
+        "pg_detail_lines"
+    }, "the toggle must switch the DETAIL drop and nothing else"
+    assert set(_TORS_LOG_RULES_CREDS_ONLY) - set(_TORS_LOG_RULES_WITH_DETAIL) == set(), (
+        "the DETAIL-off pass runs rules the DETAIL-on pass does not"
+    )
+
+
+def test_secret_tokens_leaves_the_written_correlation_tokens_intact() -> None:
+    """``secret_tokens`` is omitted from the log pass as redundant, not because
+    it would rewrite ``scrub_secrets``' correlation tokens: running it on
+    every family's ``<head>~<12-hex>`` token leaves the token unchanged. The
+    real cost of adding the rule is that a token ``scrub_secrets`` missed
+    would become a bare ``***``, losing the form triage correlates on."""
+    from tors import scrub_log_text, scrub_secrets
+
+    from taskq.obs._redact_exc import _TORS_SECRET_RULES
+
+    for family, secret in _VENDOR_SECRETS:
+        correlation_token = scrub_secrets(secret, rules=list(_TORS_SECRET_RULES))
+        assert correlation_token != secret, family
+        assert "~" in correlation_token, family
+        assert scrub_log_text(correlation_token, rules=["secret_tokens"]) == correlation_token, (
+            family
+        )
+
+
+#: Synthetic bare-token shaped query-credential values (16 chars, the floor
+#: ``uri_query_creds_extended``'s value class needs). Not a live credential.
+_QUERY_OPAQUE = "Zq7_wJ8mP2xLk9ZhR4tN"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (f"GET /v1/hook?token={_QUERY_OPAQUE} rejected", "GET /v1/hook?token=*** rejected"),
+        (
+            f"GET /v1/hook?api_key={_QUERY_OPAQUE} rejected",
+            "GET /v1/hook?api_key=*** rejected",
+        ),
+        (
+            f"GET /v1/hook?apikey={_QUERY_OPAQUE} rejected",
+            "GET /v1/hook?apikey=*** rejected",
+        ),
+        (
+            f"GET /v1/hook?access_key={_QUERY_OPAQUE} rejected",
+            "GET /v1/hook?access_key=*** rejected",
+        ),
+        (f"GET /v1/hook?key={_QUERY_OPAQUE} rejected", "GET /v1/hook?key=*** rejected"),
+        (
+            f"notify failed: ?secret={_QUERY_OPAQUE} rejected",
+            "notify failed: ?secret=*** rejected",
+        ),
+        (
+            f"callback failed: &auth={_QUERY_OPAQUE} rejected",
+            "callback failed: &auth=*** rejected",
+        ),
+    ],
+    ids=["token", "api-key", "apikey", "access-key", "key", "secret", "auth"],
+)
+def test_query_credential_parameters_are_masked(raw: str, expected: str) -> None:
+    """A credential-NAMED query/form parameter is masked while its neighbours
+    and the diagnostic text survive. These shapes are claimed only by
+    ``uri_query_creds_extended`` (the libpq grammar also matches
+    ``?password=``), so deleting that rule from the tuple would otherwise
+    leave the suite green."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    out = _scrub_text(raw)
+
+    assert _QUERY_OPAQUE not in out
+    assert out == expected
+
+
+@pytest.mark.parametrize("field", ["client_secret", "aws_secret_access_key"])
+def test_common_secret_query_parameters_are_masked(field: str) -> None:
+    """Common OAuth/AWS secret parameter names are credential carriers too.
+    A provider or SDK error that echoes its request must not ship the value
+    through the public exception-message path."""
+    raw = f"GET /oauth/token?{field}={_QUERY_OPAQUE} rejected"
+
+    out = safe_exception_message(RuntimeError(raw))
+
+    assert _QUERY_OPAQUE not in out
+    assert out == f"GET /oauth/token?{field}=*** rejected"

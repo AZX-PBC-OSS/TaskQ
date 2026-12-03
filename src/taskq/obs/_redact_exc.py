@@ -6,7 +6,7 @@ collector, a vendor SaaS), so exception text must be scrubbed before it goes
 there -- the same discipline :func:`taskq._dsn.dsn_host` already applies to
 logs, which the span path bypassed entirely.
 
-Two concrete leaks, both verified by execution rather than assumed:
+Three concrete leaks, all verified by execution rather than assumed:
 
 * **Postgres error DETAIL carries row values.** ``str()`` of an asyncpg
   ``PostgresError`` appends the server's ``DETAIL:`` and ``HINT:`` lines, and
@@ -31,20 +31,23 @@ Two concrete leaks, both verified by execution rather than assumed:
   (``access_token``/``refresh_token``/``id_token``, camelCase included),
   which is what catches an OPAQUE token the JWT shape cannot see. Presigned
   AWS query strings carry the same class of credential as
-  ``X-Amz-Signature=``/``Signature=``/``sig=`` values. All are masked
-  (verified by an end-to-end repro through the
-  pg-credential-refresh failure log site). Stated limits, so the next
-  reader knows they are decisions rather than gaps: a token whose header
-  name was corrupted by homoglyphs is not caught (the masks are literal,
-  and a corrupted name is not the header the credential was sent under);
-  an opaque credential appearing with NEITHER a scheme word nor a token
-  name around it is not caught (masking arbitrary long strings would
-  over-redact diagnostics); a bare scheme word whose value carries no
-  digit rides (the digit requirement is what keeps the common nouns
-  "token"/"basic" out of honest prose -- every realistic credential
-  alphabet carries digits); the JWT mask's conservative shape is its own
-  trade-off, see :data:`_JWT_RE` -- which over-masks a three-long-label
-  hostname, an accepted cost recorded there.
+  ``X-Amz-Signature=``/``Signature=``/``sig=`` values. OAuth names, JWTs and
+  presigned-URL signatures are ``tors.scrub_log_text`` rules; the framed and
+  bare scheme words are the two bounded regexes below (see
+  :func:`_scrub_text` for the split and why).
+
+  Stated limits, so the next reader knows they are decisions rather than
+  gaps: a token whose header name was corrupted by homoglyphs is not caught
+  (the masks are literal, and a corrupted name is not the header the
+  credential was sent under); an opaque credential appearing with NEITHER a
+  scheme word nor a token name around it is not caught (masking arbitrary
+  long strings would over-redact diagnostics); a bare scheme word whose
+  value carries no digit rides (the digit requirement is what keeps the
+  common nouns "token"/"basic" out of honest prose -- every realistic
+  credential alphabet carries digits). The JWT rule is ``eyJ``-strict (the
+  JOSE-header prefix), so it leaves dotted hostnames alone -- narrower than
+  the conservative three-segment Python shape it replaces, which masked a
+  hostname whose three labels were each 16+ base64url chars.
 
 Scope, deliberately narrow: only ``DETAIL`` is dropped. ``HINT`` is Postgres's
 suggested fix and ``CONTEXT`` is the PL/pgSQL call stack -- both structural,
@@ -53,15 +56,17 @@ sake. Dropping them leaves an operator with a constraint name and nothing else.
 
 The DETAIL drop is switchable off by :func:`set_exception_redaction_enabled`
 (``TASKQ_EXCEPTION_REDACTION_ENABLED=false``) for advanced debugging, and the
-worker warns loudly at startup when it is. The URI credential mask is not
-switchable: no debugging case justifies shipping a password to a telemetry
-vendor.
+worker warns loudly at startup when it is. The credential masks are not
+switchable: no debugging case justifies shipping a password or token to a
+telemetry vendor.
 
 Note ``opentelemetry``'s ``Span.record_exception`` always derives
 ``exception.message`` from ``str(exception)`` with no hook to override it,
 which is why this module emits its own ``exception`` event instead of calling
 it.
 """
+
+from __future__ import annotations
 
 import re
 import sys
@@ -71,12 +76,13 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Final
 
 from opentelemetry.trace import StatusCode
-from tors import scrub_log_text, scrub_secrets
+from tors import SECRET_RULES_DEFAULT, CompiledRedactor, Rule, scrub_log_text, scrub_secrets
 
 from taskq._json import sanitize_nul_str, sanitize_surrogates
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
+    from tors import LogRuleName, SecretRuleName
 
 __all__ = [
     "EXCEPTION_MESSAGE_FIELDS",
@@ -97,28 +103,121 @@ __all__ = [
     "set_exception_redaction_enabled",
 ]
 
-#: Companion for repr()-flattened ExceptionGroup DETAIL lines (``\n| | DETAIL:``)
-#: that tors 0.18.1's ``pg_detail_lines`` does not strip when gutter markers
-#: sit after a literal escaped newline.
-_PG_DETAIL_ESCAPED_RE = re.compile(
-    r"(?:\\r)?\\n[ \t|+]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*[ \t]*$|$)",
-    re.MULTILINE,
+#: Rules handed to ``tors.scrub_secrets``: the high-precision vendor families
+#: (AWS, Slack, Stripe, GitHub, PEM blocks, Airtable, SendGrid, webhook
+#: secrets, Hugging Face, Groq, npm, PyPI) plus truncated PEM blocks -- a key
+#: read only part-way through. ``github_legacy_token`` is deliberately not
+#: selected: it matches every bare 40-hex run, so it would rewrite git commit
+#: SHAs and SHA-1 digests that appear in exception text.
+_TORS_SECRET_RULES: Final[tuple[SecretRuleName, ...]] = (
+    *SECRET_RULES_DEFAULT,
+    "pem_key_truncated",
 )
 
 #: Rules handed to ``tors.scrub_log_text`` for Postgres DETAIL lines and
-#: URI/libpq credentials (one GIL-detached Rust pass).
-_TORS_LOG_RULES_WITH_DETAIL: Final[tuple[str, ...]] = (
+#: the credential grammars it owns (one GIL-detached Rust pass). Four of
+#: ``tors.LOG_RULES_ALL``'s names are deliberately left out, each for its own
+#: reason:
+#:
+#: * ``auth_headers`` -- the two bearer regexes below own the scheme framing.
+#:   tors's rule masks prose (``bearer bond custodian``) while missing bare
+#:   ``Token``/``Basic`` header values, and the audit subject is honest
+#:   attribution.
+#: * ``secret_tokens`` -- redundant: ``scrub_secrets`` already ran and wrote
+#:   its ``<head>~<12-hex>`` correlation tokens. (Running the rule does NOT
+#:   rewrite those tokens; the cost of adding it is that a token
+#:   ``scrub_secrets`` missed would become a bare ``***``, losing the
+#:   correlation form triage reads.)
+#: * ``uri_query_creds`` -- subsumed by ``uri_query_creds_extended``.
+#: * ``pem_key_truncated`` -- already selected by ``_TORS_SECRET_RULES`` for
+#:   ``scrub_secrets``.
+#:
+#: The tuple stays explicit rather than derived from ``LOG_RULES_ALL`` so a
+#: rule a future ``tors`` adds cannot silently widen over-redaction of
+#: exception diagnostics; ``test_log_rules_cover_the_tors_log_catalogue``
+#: pins the exact set difference, forcing a deliberate review.
+_TORS_LOG_RULES_WITH_DETAIL: Final[tuple[LogRuleName, ...]] = (
     "pg_detail_lines",
     "uri_userinfo",
+    "oauth_tokens",
+    "jwt_tokens",
+    "presigned_url_sigs",
     "uri_query_creds_extended",
     "libpq_conninfo_creds",
 )
-_TORS_LOG_RULES_CREDS_ONLY: Final[tuple[str, ...]] = (
-    "uri_userinfo",
-    "uri_query_creds_extended",
-    "libpq_conninfo_creds",
+#: The same pass with the DETAIL drop switched off -- the only rule the
+#: redaction toggle governs. Derived, so a credential rule added above cannot
+#: drift out of the toggle-off pass (which would make it switchable off).
+_TORS_LOG_RULES_CREDS_ONLY: Final[tuple[LogRuleName, ...]] = tuple(
+    rule for rule in _TORS_LOG_RULES_WITH_DETAIL if rule != "pg_detail_lines"
 )
-_GITHUB_FINE_GRAINED_PAT_RE = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")
+
+_OAUTH_FIELD_NAMES: Final[tuple[str, ...]] = (
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "accessToken",
+    "refreshToken",
+    "idToken",
+)
+#: Credential names the extended query rule does not cover. They share the
+#: OAuth lanes' quote-preserving masks, but their presence must arm that pass
+#: even when the value contains no backslash.
+_EXTRA_SECRET_FIELD_NAMES: Final[tuple[str, ...]] = (
+    "client_secret",
+    "aws_secret_access_key",
+)
+_KEYED_CREDENTIAL_FIELD_NAMES: Final[tuple[str, ...]] = (
+    *_OAUTH_FIELD_NAMES,
+    *_EXTRA_SECRET_FIELD_NAMES,
+)
+
+#: OAuth values can contain JSON backslash escapes. The general log grammar
+#: treats a backslash as a value delimiter, so an escaped value is masked only
+#: up to its first escape (leaving a decodable suffix) or skipped entirely (an
+#: all-escaped value), and this compiled backstop consumes the whole value.
+#: One lane per quote mode, because each quoted replacement restores that
+#: lane's quote framing to keep masked JSON valid, while the unquoted lane --
+#: a message interpolated as ``f"access_token={value}"``, with no ``?``/``&``
+#: anchor for ``uri_query_creds_extended`` and no quote for the other three --
+#: gets the bare mask. The quote modes are disjoint, so the lanes are
+#: independent of their order.
+_OAUTH_ESCAPED_VALUE_REDACTOR: Final[CompiledRedactor] = CompiledRedactor(
+    [
+        Rule.kv(
+            "oauth_double",
+            _KEYED_CREDENTIAL_FIELD_NAMES,
+            anchors=(),
+            allow_spaces=True,
+            quote_modes=("double",),
+            replace='"***"',
+        ),
+        Rule.kv(
+            "oauth_single",
+            _KEYED_CREDENTIAL_FIELD_NAMES,
+            anchors=(),
+            allow_spaces=True,
+            quote_modes=("single",),
+            replace="'***'",
+        ),
+        Rule.kv(
+            "oauth_json_escaped",
+            _KEYED_CREDENTIAL_FIELD_NAMES,
+            anchors=(),
+            allow_spaces=True,
+            quote_modes=("json_escaped",),
+            replace=r"\"***\"",
+        ),
+        Rule.kv(
+            "oauth_unquoted",
+            _KEYED_CREDENTIAL_FIELD_NAMES,
+            anchors=(),
+            allow_spaces=True,
+            quote_modes=("unquoted",),
+            replace="***",
+        ),
+    ]
+)
 
 #: ``Authorization: <scheme> <token>`` in any casing and loose around the colon
 #: and spaces, for the scheme words a credential header carries: ``bearer``,
@@ -144,9 +243,9 @@ _GITHUB_FINE_GRAINED_PAT_RE = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")
 #: closing quote of a quoted value must terminate the token, not ride with
 #: it.
 #:
-#: Matched before the JWT mask below: the header form is the more specific
-#: shape, so it claims the value first and the JWT mask finds nothing left of
-#: it to re-match.
+#: Matched before the JWT rule (which runs in the Rust pass below): the
+#: header form is the more specific shape, so it claims the value first and
+#: the JWT rule finds nothing left of it to re-match.
 _BEARER_TOKEN_RE = re.compile(
     r"(\bauthorization[\"'\\]*[ \t]*:[ \t]*[\"'\\]*[ \t]*"
     r"(?:bearer|token|basic)[ \t]+)[^\s,;\"'\\]+",
@@ -168,8 +267,8 @@ _BEARER_TOKEN_RE = re.compile(
 #: "basic authentication reviewer"), unlike the header-keyed pass, whose
 #: frame is unambiguous:
 #:
-#: * a length floor of 16 on the value, mirroring :data:`_JWT_RE`'s floor
-#:   and its rationale (``bearer bond``, ``token bucket`` ride);
+#: * a length floor of 16 on the value (``bearer bond``, ``token bucket``
+#:   ride);
 #: * the value must carry a digit. Every realistic credential alphabet --
 #:   hex, base64, base64url, JWT -- carries digits; English prose does not.
 #:   This is what lets the common-noun scheme words into the pattern at all
@@ -179,10 +278,11 @@ _BEARER_TOKEN_RE = re.compile(
 #:
 #: Runs after the header-keyed pass (which claims the framed value first;
 #: its ``***`` output is 3 chars and cannot re-match here) and before the
-#: oauth-name and JWT passes, so a bare scheme word claims its value before
-#: the shape-generic masks see it. Group 1 keeps the scheme verbatim so the
-#: masked form still reads ``Bearer ***`` -- the non-secret frame survives,
-#: which is what the audit subject's redact-and-log binding leans on.
+#: OAuth-token and JWT rules in the Rust pass below, so a bare scheme word
+#: claims its value before the shape-generic rules see it. Group 1 keeps the
+#: scheme verbatim so the masked form still reads ``Bearer ***`` -- the
+#: non-secret frame survives, which is what the audit subject's
+#: redact-and-log binding leans on.
 _BEARER_SCHEME_RE = re.compile(
     r"(\b(?:bearer|basic|token)[ \t]+)[^\s,;\"'\\]{16,}",
     re.IGNORECASE,
@@ -200,154 +300,6 @@ def _bare_scheme_repl(match: re.Match[str]) -> str:
         return f"{scheme}***"
     return match.group(0)
 
-
-#: oauth token parameter names whose value is credential material by
-#: RFC 6749, whatever the token's shape: an opaque access token (no dot
-#: structure) is invisible to the JWT mask below, and a response body or
-#: form body quoting one under its own name is the same disclosure as a
-#: JWT under ``Authorization: Bearer``. Both the RFC 6749 snake_case
-#: spellings and the camelCase ones caches and SDKs render are listed;
-#: ``ignorecase`` makes the casing itself irrelevant, both spellings exist
-#: because the separator differs (``_`` vs nothing).
-#:
-#: Kept to the token family: names like ``token`` or ``key`` alone are too
-#: generic to redact in non-credential text -- the same discipline the
-#: password-family list below applies.
-_OAUTH_TOKEN_NAMES = (
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "accessToken",
-    "refreshToken",
-    "idToken",
-)
-
-#: A quoted-value or assignment delimiter: JSON/repr quotes around the
-#: token (``"access_token": "..."``, ``{'access_token': '...'}``, the
-#: ``\"``-escaped form a repr()d JSON string renders), a bare-colon
-#: key/value dump (``access_token: ...``), or form/query encoding
-#: (``access_token=...``). A quote is matched as backslash-then-quote or a
-#: bare quote -- written as an alternation of quantifier-free arms and not
-#: ``\\?["']`` because a ``?`` whose body carries another repeat is the
-#: nested-quantifier shape
-#: ``test_no_nested_quantifier_regexes_in_taskq_obs`` bans; ``[ \t]``, not
-#: ``\s``: the delimiter must not be able to peer past a line boundary, for
-#: the same reason :data:`_BEARER_TOKEN_RE` documents.
-_OAUTH_TOKEN_QUOTE = r"(?:\\[\"']|[\"'])"  # noqa: S105  # Why: a regex quote-class snippet, not a secret; the bandit rule keys on the quote characters.
-
-#: The masked shape for an oauth token value. Group 1 keeps the name and
-#: its delimiter verbatim (as :data:`_URI_PARAM_CRED_RE` does), group 2 is
-#: the value: a quoted string consumed whole, or an unquoted token. The
-#: unquoted class stops at whitespace, ``&``/``;`` (the next form
-#: parameter) and ``,`` -- the delimiters a rendered query string or body
-#: can carry -- so masking ``access_token=`` never eats the neighbouring
-#: ``expires_in=3600``. ``ignorecase``: the casing is whatever the sender
-#: emitted.
-_OAUTH_TOKEN_RE = re.compile(
-    r"((?:[?&]|(?<![A-Za-z0-9_]))(?:"
-    + "|".join(_OAUTH_TOKEN_NAMES)
-    + r")(?:"
-    + _OAUTH_TOKEN_QUOTE
-    + r"?[ \t]*:[ \t]*|=))("
-    + _OAUTH_TOKEN_QUOTE
-    + r"[^\s\"']+"
-    + _OAUTH_TOKEN_QUOTE
-    + r"|[^\s&;,\"']+)",
-    re.IGNORECASE,
-)
-
-#: Lowercased trigger substrings for :data:`_OAUTH_TOKEN_RE`'s prefilter,
-#: derived from the same name tuple the pattern is built from -- a name
-#: added above is guarded here without a second edit, the same derivation
-#: :data:`_CRED_PARAM_TRIGGERS` uses.
-_OAUTH_TOKEN_TRIGGERS = tuple(name.lower() for name in _OAUTH_TOKEN_NAMES)
-
-#: A JWT-shaped token: three base64url segments separated by two dots. This is
-#: deliberately conservative, a stated trade-off rather than a parsed JWT:
-#:
-#: * each segment must be 16+ chars. Real Entra ID / access-token segments are
-#:   far longer (a jose header alone is ~36), while the dotted three-segment
-#:   strings that appear legitimately -- semvers, dotted ids, filenames -- are
-#:   short in at least one segment. The floor is what keeps ``abc.def.ghi``
-#:   and ``1.2.3`` intact; the cost is a hypothetical short JWT (an ``alg:
-#:   none`` token) shipping verbatim. Un-masking a token that short loses
-#:   nothing real; mangling a short id costs a diagnostic.
-#: * the charset is base64url only (``a-za-z0-9_-``), so ``:``, ``/``, ``@``,
-#:   ``?``, ``=`` -- the punctuation a URI or a path is built from -- can never
-#:   sit inside a match.
-#: * exactly two dots, all three segments, word-bounded: a plain base64 blob
-#:   with no dots is not token-shaped and is left alone.
-#: * known over-match, accepted and recorded: a string with three base64url
-#:   segments of 16+ each is masked whatever it means, and a hostname whose
-#:   three labels are all that long (``performance-metrics.
-#:   analytics-dashboard.corporate-domain``) is such a string -- it goes to
-#:   ``***`` in an error message. That is the cost side of the floor choice:
-#:   the mask is fail-closed (a shape this JWT-like is deleted, the
-#:   diagnostic loses a hostname rather than a vendor gaining a token), the
-#:   16+ floor cannot be raised without letting a real short-segment JWT
-#:   (an ``alg: HS256`` jose header is 20 chars) through, and no regex can
-#:   tell a JWT from such a hostname without decoding it.
-#:   ``test_three_long_label_hostname_is_masked_and_that_is_documented``
-#:   records the decision.
-#:
-#: Written flat -- three separate ``{16,}`` repeats, no quantifier inside a
-#: quantifier -- because :func:`test_no_nested_quantifier_regexes_in_taskq_obs`
-#: bans the nested shape a ``(?:\.{seg}){2,}`` spelling would compile to, and
-#: the flat form matches the same strings.
-_JWT_RE = re.compile(r"\b[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b")
-
-#: aws presigned-URL signature parameters: the ``x-amz-Signature`` query
-#: parameter of a SigV4 presigned URL, the ``Signature`` spelling CloudFront
-#: signed URLs use, and the shorter ``sig=``. The value -- hex for SigV4,
-#: base64url for CloudFront's rsa signature -- is credential material
-#: exactly like a password, and the password-family name list below
-#: deliberately does not carry ``sig``/``signature`` (too generic a name to
-#: redact in non-aws text), so this needs its own pattern. Group 1 keeps the
-#: parameter name verbatim, as :data:`_URI_PARAM_CRED_RE` does, so the
-#: masked form still names which parameter carried it.
-#:
-#: The value class is the URL-safe token alphabet plus ``%`` (lowercase hex
-#: per the SigV4 spec, but case-variant in the wild, and a value that was
-#: percent-encoded must not leave its ``%xx`` tail riding after the mask --
-#: a delimiter miss deletes more, never less). It stops at whitespace,
-#: ``&`` and ``,``/``;`` like the other parameter-value classes.
-#: ``ignorecase``: the parameter casing is whatever the signer emitted.
-_SECRET_HEAD_TRIGGERS: Final[tuple[str, ...]] = (
-    # Prefilter for tors.scrub_secrets: every anchored vendor secret family
-    # (AWS access keys, Slack/Stripe tokens, modern GitHub token prefixes, PEM
-    # headers) carries one of these literal heads, so clean text skips the Rust
-    # pass. Bare 40-hex legacy GitHub tokens are intentionally omitted here so
-    # git commit SHAs and SHA-1 digests in exception text are not rewritten to
-    # ``github~…``. Must track tors's anchored rule set: the differential pin
-    # in tests/test_tors_scrub_secrets_composition.py reds if a registered head
-    # stops arming the pass.
-    "AKIA",  # aws access key id
-    "ASIA",  # aws temporary/assumed-role key id
-    "xoxb",  # Slack bot token
-    "xoxa",  # Slack workspace/app token
-    "xoxp",  # Slack user token
-    "xoxr",  # Slack refresh token
-    "xoxo",  # Slack legacy OAuth token
-    "xoxs",  # Slack session token
-    "sk_live_",  # Stripe live secret key
-    "sk_test_",  # Stripe test secret key
-    "pk_live_",  # Stripe live publishable key
-    "pk_test_",  # Stripe test publishable key
-    "rk_live_",  # Stripe live restricted key
-    "rk_test_",  # Stripe test restricted key
-    "ghp_",  # GitHub personal access token
-    "gho_",  # GitHub oauth token
-    "ghu_",  # GitHub user-to-server token
-    "ghs_",  # GitHub server-to-server token
-    "ghr_",  # GitHub refresh token
-    "github_pat_",  # GitHub fine-grained pat
-    "-----BEGIN",  # pem private-key block
-)
-
-_AWS_SIG_RE = re.compile(
-    r"((?:[?&]|(?<![A-Za-z0-9_]))(?:x-amz-signature|signature|sig)=)[0-9a-z_%-]+",
-    re.IGNORECASE,
-)
 
 #: Default bound on scrubbed message text. 2000 to match
 #: ``web/admin/jobs.py``'s ``_TRACEBACK_DISPLAY_LIMIT``, one number for "how
@@ -376,54 +328,87 @@ def set_exception_redaction_enabled(enabled: bool) -> None:
 
     Passing ``False`` disables the DETAIL drop on both the span and the log
     channel -- they share :func:`_scrub_text`, so the toggle cannot be applied
-    to one and not the other. It does not disable the URI credential mask.
+    to one and not the other. It does not disable any credential mask.
     """
     global _redaction_enabled
     _redaction_enabled = enabled
 
 
 def _scrub_text(text: str) -> str:
-    """Drop Postgres DETAIL lines and mask secrets, bearer/OAuth/JWT tokens, and URI/libpq credentials.
+    """Drop Postgres DETAIL lines and mask every credential family in *text*.
 
-    Postgres DETAIL lines, URI userinfo, URI query password parameters, and
-    libpq conninfo passwords are handled in one GIL-detached Rust pass by
-    ``tors.scrub_log_text``; vendor secret-key families (AWS, GitHub, Slack,
-    Stripe, PEM blocks) by ``tors.scrub_secrets``; bearer/OAuth/JWT/presigned-URL
-    signatures by the narrow compiled regexes below.
+    Each stage is the identity on text it has nothing to do with, so clean
+    text comes back as the caller's own object:
+
+    1. Lone surrogates are escaped -- Rust's string borrow rejects them.
+       ASCII needs no check; other valid Unicode is probed with a strict
+       UTF-8 encode, so only text that really carries a surrogate pays for
+       an escaped replacement string.
+    2. ``tors.scrub_secrets`` rewrites vendor secret-key material (AWS,
+       Slack, Stripe, GitHub, PEM blocks and the other major-service
+       grammars, truncated PEM keys included) into ``<head>~<12-hex>``
+       correlation tokens.
+    3. ``tors.scrub_log_text`` drops Postgres DETAIL lines -- the
+       ``_redaction_enabled`` toggle's only effect -- and masks URI/libpq
+       credentials, OAuth token fields, ``eyJ``-led JWTs and presigned-URL
+       signatures.
+
+    The two bearer regexes sit between passes 2 and 3: tors's ``auth_headers``
+    rule masks prose (``bearer bond custodian``) while missing bare ``Token``/
+    ``Basic`` header values, so the scheme framing stays here where the digit
+    guard keeps honest attribution intact. A compiled ``kv`` backstop then
+    consumes OAuth values containing backslash escapes -- quoted and unquoted
+    alike, preserving each lane's quote framing. It runs when a backslash
+    remains after the log pass, or when one of the additional credential names
+    that ``uri_query_creds_extended`` does not cover is present.
+
+    Both Rust passes run on every call -- they are linear scans that return
+    their argument unchanged when nothing matches (~1 us on a clean line). A
+    Python trigger list used to gate the secret pass; it was deleted on
+    purpose, because a hand-maintained list of vendor prefixes silently blinds
+    the scrub to every family ``tors`` adds.
     """
-    text = sanitize_surrogates(text)
-    if _redaction_enabled and "DETAIL:" in text and "\\n" in text:
-        text = _PG_DETAIL_ESCAPED_RE.sub("", text)
-    if any(trigger in text for trigger in _SECRET_HEAD_TRIGGERS):
-        text = scrub_secrets(text)
-        if "github_pat_" in text:
-            text = _GITHUB_FINE_GRAINED_PAT_RE.sub("github_pat_***", text)
-    lowered = text.lower()
+    original = text
+    # Why base "str" dispatch on every gate below: a CPython ``__str__`` may
+    # return a ``str`` SUBCLASS, and an actor's exception class is the actor
+    # author's code, so an overridden ``isascii``/``encode``/``lower`` could
+    # skip the surrogate escape (raising out of the failure path) or the
+    # bearer masks (shipping the credential). The gates decide what the text
+    # IS, so they read it as a plain ``str``.
+    if not str.isascii(text):
+        try:
+            str.encode(text, "utf-8")
+        except UnicodeEncodeError:
+            text = sanitize_surrogates(text)
+    text = scrub_secrets(text, rules=_TORS_SECRET_RULES)
+    lowered = str.lower(text)
     if "bearer" in lowered or "token" in lowered or "basic" in lowered:
         text = _BEARER_TOKEN_RE.sub(r"\1***", text)
         text = _BEARER_SCHEME_RE.sub(_bare_scheme_repl, text)
-        lowered = text.lower()
-    if any(trigger in lowered for trigger in _OAUTH_TOKEN_TRIGGERS):
-        text = _OAUTH_TOKEN_RE.sub(r"\1***", text)
-        lowered = text.lower()
-    if text.count(".") >= 2:
-        text = _JWT_RE.sub("***", text)
-        lowered = text.lower()
-    if "sig=" in lowered or "signature=" in lowered:
-        text = _AWS_SIG_RE.sub(r"\1***", text)
-    return scrub_log_text(
+    scrubbed = scrub_log_text(
         text,
         rules=_TORS_LOG_RULES_WITH_DETAIL if _redaction_enabled else _TORS_LOG_RULES_CREDS_ONLY,
     )
+    if str.__contains__(scrubbed, "\\") or any(
+        name in lowered for name in _EXTRA_SECRET_FIELD_NAMES
+    ):
+        scrubbed = _OAUTH_ESCAPED_VALUE_REDACTOR.scrub(scrubbed)
+    # Why: re.sub allocates an equal string when _bare_scheme_repl leaves an
+    # embedded digitless prose match unchanged. Restore the caller's object on
+    # that no-op path; the common no-match path already arrives here identical.
+    # Base str equality is deliberate: a subclass's overridden __eq__ must not
+    # be able to vote changed (and possibly still secret-bearing) text back in.
+    return original if scrubbed is original or str.__eq__(scrubbed, original) is True else scrubbed
 
 
 def mask_credentials(text: str) -> str:
     """Apply :func:`_scrub_text` to a plain string crossing a trust boundary.
 
     Runs surrogate sanitization, vendor-secret scrubbing (``tors.scrub_secrets``),
-    bearer/OAuth/JWT/presigned-URL masks, and ``tors.scrub_log_text`` (URI
-    userinfo, extended URI query credentials, libpq conninfo passwords).
-    Note: lone UTF-16 surrogates are replaced with U+FFFD before crossing into
+    the bearer/scheme masks, and ``tors.scrub_log_text`` (URI userinfo, extended
+    URI query credentials, libpq conninfo passwords, OAuth token fields, JWTs,
+    presigned-URL signatures).
+    Note: lone UTF-16 surrogates are backslash-escaped before crossing into
     Rust, so callers checking ``masked != raw`` must treat that as "modified by
     sanitization or credential masking".
     """
@@ -447,7 +432,7 @@ def _bound_message(text: str) -> str:
     the admin UI, a bare "...[truncated]" hides how much is missing, so an
     operator cannot tell whether raising the bound would help.
     """
-    text = text.strip()
+    text = str.strip(text)
     if len(text) <= _max_message_chars:
         return text
     remaining = len(text) - _max_message_chars
@@ -467,7 +452,7 @@ class ScrubbedText(str):
 
     __slots__ = ()
 
-    def nul_escaped(self) -> "ScrubbedText":
+    def nul_escaped(self) -> ScrubbedText:
         """The same text with NUL codepoints rewritten to the visible ``\\x00``.
 
         Scrubbing must run before the escape, never after: the credential
@@ -480,7 +465,7 @@ class ScrubbedText(str):
         """
         return ScrubbedText(sanitize_nul_str(self))
 
-    def log_escaped(self) -> "ScrubbedText":
+    def log_escaped(self) -> ScrubbedText:
         """The same text made renderable by every log sink: NUL rewritten to
         the visible ``\\x00`` and lone surrogates to their backslash form.
 
@@ -507,9 +492,10 @@ class ExceptionText:
     A failed attempt is reported on the ``attempt.N`` span, on the
     ``job_exception`` and ``job-failed`` log lines and in the durable
     ``ErrorInfo``. Rendering the traceback and scrubbing it are the dominant
-    CPU cost of a failed job (a 27-frame traceback is ~0.8 ms to render and
-    ~0.4-0.8 ms to scrub, GIL-held), so :func:`render_exception` does each
-    once and the sinks are handed this value rather than the exception.
+    CPU cost of a failed job (a 27-frame traceback is ~0.8 ms to render in
+    Python, plus ~10 us GIL-free in Rust to scrub), so :func:`render_exception`
+    does each once and the sinks are handed this value rather than the
+    exception.
 
     ``raw_stacktrace`` is unscrubbed: the durable row lives inside the trust
     boundary and keeps the DETAIL row values the operator needs; only the
@@ -560,7 +546,7 @@ def render_exception(exc: BaseException) -> ExceptionText:
 
 
 def safe_exception_message(exc: BaseException) -> str:
-    """Exception text with the Postgres DETAIL dropped and URI creds masked.
+    """Exception text with Postgres DETAIL dropped and credentials masked.
 
     The primary Postgres message is kept: it is a static template naming the
     constraint or relation, which is the part that is actually diagnostic.
@@ -744,7 +730,7 @@ def safe_exception_parts(exc_info: _ExcInfoInput) -> dict[str, str] | None:
     }
 
 
-def add_exception_event(span: "Span", text: ExceptionText) -> None:
+def add_exception_event(span: Span, text: ExceptionText) -> None:
     """Attach *text* to *span* as the OTel semantic-convention ``exception`` event.
 
     The event shape is the one the conventions define, so backends that
@@ -766,7 +752,7 @@ def add_exception_event(span: "Span", text: ExceptionText) -> None:
     )
 
 
-def record_exception_text(span: "Span", text: ExceptionText) -> None:
+def record_exception_text(span: Span, text: ExceptionText) -> None:
     """Mark *span* failed by *text*: ERROR status described by the message, plus the event.
 
     The status description is surrogate-escaped like the event's
@@ -776,7 +762,7 @@ def record_exception_text(span: "Span", text: ExceptionText) -> None:
     add_exception_event(span, text)
 
 
-def record_exception_safe(span: "Span", exc: BaseException) -> None:
+def record_exception_safe(span: Span, exc: BaseException) -> None:
     """Record *exc* on *span* without leaking row values or credentials.
 
     The event-only form of :func:`record_exception_text`, for a call site that

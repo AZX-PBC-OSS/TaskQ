@@ -348,8 +348,8 @@ the ratio is a lottery even when the code is honest:
   work plus every co-tenant interruption during it. Taking one round
   per size means the ratio of two contaminations.
 
-A worked example: the NUL-scan pin timed a payload of LIVE escapes,
-which `_encoded_has_nul` answers at the first match (~0.2us regardless
+A worked example: a growth-ratio pin timed a workload of LIVE scan
+matches, which the scanner answers at the first match (~0.2us regardless
 of size): a constant-work sample whose 8x growth ratio was pure runner
 noise. It flaked at 1.61x per doubling on a loaded CI runner, and,
 worse, a genuinely quadratic scan would have PASSED it. The same shape
@@ -382,13 +382,15 @@ itself was unchanged and correct.
    (`-m "not load_sensitive"` in `.github/workflows/ci.yaml`) and runs
    it once, serially; the marker is declared in `pyproject.toml`.
 
-### The gate and its mutation proof
+### Prove a complexity gate can go red
 
-The probe (the shape of `tests/test_nul_scan_scaling.py`; run here
-against this tree): per input size, min-of-5
-rounds of 20 scans, worst-shape payload (every match escaped-literal,
-no early return), 1000 versus 8000 matches, gate the 8x-input ratio at
-12x:
+A complexity gate that has never seen a red run proves nothing: it may
+be unsatisfiable by construction. Before trusting one, inject an
+intentionally worse implementation of the same interface into the same
+harness and confirm the gate goes red. A worked example, from a scan
+complexity gate: per input size, min-of-5 rounds of 20 operations,
+worst-shape input (every match requires the full walk, no early
+return), 1000 versus 8000 matches, gate the 8x-input ratio at 12x:
 
 ```
 honest:   168.47 us -> 1405.28 us, ratio 8.34x for 8x input  [gate 12x: PASS]
@@ -401,9 +403,9 @@ goes red. The measured numbers: linear measures a stable 8.0 to
 8.4x; the quadratic sim measured 15.6x there and 16.73x on the red
 run. Gate the RAW ratio, not its per-doubling root: the cubic root
 compresses a 15.6x quadratic to 2.5x per doubling, under any sane
-per-doubling gate. And measure the scan's real worst shape: a payload
-the scan can answer early is a constant-work sample that cannot fail
-even under a true quadratic.
+per-doubling gate. And measure the workload's real worst shape: an
+input the code can answer early is a constant-work sample that cannot
+fail even under a true quadratic.
 
 ---
 

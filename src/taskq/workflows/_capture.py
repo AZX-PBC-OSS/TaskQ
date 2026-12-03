@@ -11,11 +11,10 @@ stall the watchdog attributes), and passed through the redact chain before
 persistence.
 
 The DEFAULT redactor is the
-vetted chain — the tors ``scrub_secrets`` pre-pass (behind the
-``_SECRET_HEAD_TRIGGERS`` prefilter) → TaskQ's fail-closed regex masks —
-exactly :func:`taskq.obs.mask_credentials`, the public wrapper of the
-exception-rendering paths' chain (its composition with the tors pre-pass is
-already pinned by ``tests/test_tors_scrub_secrets_composition.py``). The
+vetted chain — the tors ``scrub_secrets`` pre-pass → TaskQ's remaining
+credential masks — exactly :func:`taskq.obs._redact_exc.mask_credentials`, the public
+wrapper of the exception-rendering paths' chain (its composition with the
+tors pre-pass is pinned by ``tests/test_obs_exception_redaction.py``). The
 workflow's user ``redact=fn`` hook POST-COMPOSES on the chain's output and
 never REPLACES it — the pipeline is CHAIN → HOOK, unconditionally:
 
@@ -30,24 +29,23 @@ never REPLACES it — the pipeline is CHAIN → HOOK, unconditionally:
 
 The capture runs on the worker's event loop inside tx1, so every call in the
 pipeline must be GIL-free or short-input by construction (tors is GIL-free;
-the chain's regex passes are prefilters + short-substitution scans, the
-measured house shape).
+the chain's two retained bearer regexes run behind the scheme-word prefilter
+on already-scrubbed text — the measured house shape).
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
-from typing import Any, Final
+from typing import Any, Final, cast
 
-from tors import truncate_to_bounds, utf8_byte_len
+from tors import CompiledRedactor, Rule, truncate_to_bounds, utf8_byte_len
 
 # Why: private import -- ``mask_credentials`` (the vetted redact chain, tors
 # pre-pass included) is the public wrapper of the exception-rendering paths'
 # chain but is not re-exported through ``taskq.obs``; the capture pipeline
 # composes the same chain, not a copy (a copy could drift from the masks the
 # composition pin holds). Same package, behavior pinned by
-# tests/test_tors_scrub_secrets_composition.py.
+# tests/test_obs_exception_redaction.py.
 from taskq.obs._redact_exc import mask_credentials  # pyright: ignore[reportPrivateUsage]
 
 __all__ = ["build_capture", "redact_capture"]
@@ -170,23 +168,97 @@ def build_capture(
 #: deliberately do not model (the chain's own doctrine: broader name lists
 #: would redact non-credential parameters — but the hold context is the
 #: operator-facing surface where a canary key rode a field named ``account``).
-#: The pass keeps the same necessary-condition discipline: a token head
-#: (``sk-``/``sk_``/ ``PK-``/``pk_``/``rk-``/``rk_`` + the shape's length
-#: floor) is the anchor, so ordinary context values (``approve``, ``d1``,
-#: ``100``) cannot match. Over-redaction is the safe failure for this surface:
-#: the body's step ledger replays the true args; the operator reads the masked
-#: one.
-_HOLD_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![A-Za-z0-9])(?:sk|pk|rk)[-_.][A-Za-z0-9._-]{7,}"
+#: The pass keeps the same necessary-condition discipline: a bare token head
+#: (the nine ``sk``/``pk``/``rk`` ``-``/``_``/``.`` prefixes + the shape's
+#: length floor) is the anchor, left-bounded so alphanumeric-prefixed words
+#: (``desk-``, ``task_``, ``disk.``) cannot match, so ordinary context values
+#: (``approve``, ``d1``, ``100``) cannot match either. The chain's own
+#: ``sk_live_~<12-hex>`` correlation tokens survive: the ``~`` is outside
+#: ``token_dot``, so their tails never reach the length floor. Over-redaction
+#: is the safe failure for this surface: the body's step ledger replays the
+#: true args; the operator reads the masked one. One module-level
+#: ``CompiledRedactor`` (GIL-free Rust, zero-allocation identity return on
+#: clean text) shared with the Admin node-I/O display — a second instance
+#: could drift from the masks both surfaces are pinned to.
+_HOLD_TOKEN_REDACTOR: Final[CompiledRedactor] = CompiledRedactor(
+    [
+        Rule.prefix(
+            "hold_token",
+            ("sk-", "sk_", "sk.", "pk-", "pk_", "pk.", "rk-", "rk_", "rk."),
+            min_tail=7,
+            tail_charset="token_dot",
+            left_boundary={"exclude": "alnum"},
+            replace="***",
+        )
+    ]
 )
 
 
 def _mask_hold_token(text: str) -> str:
     """One string through the token-head pass (the chain's own mask
-    literal — ``***``)."""
-    if not any(head in text for head in ("sk-", "sk_", "pk-", "pk_", "rk-", "rk_")):
-        return text  # the prefilter: a string with no token head pays nothing
-    return _HOLD_TOKEN_RE.sub("***", text)
+    literal — ``***``). Clean text returns the identical object (the
+    compiled redactor's zero-allocation fast path)."""
+    return _HOLD_TOKEN_REDACTOR.scrub(text)
+
+
+def _mask_document_string(text: str) -> str:
+    """The document walk's one string mask: the chain, then the token-head
+    pass."""
+    return _mask_hold_token(mask_credentials(text))
+
+
+def redact_json_doc(
+    doc: object,
+    *,
+    redact: Callable[[str], str] | None = None,
+) -> object:
+    """Walk *doc*, masking every string value and string object key.
+
+    The ONE recursive walker for the redaction surfaces that read jsonb
+    documents: the hold row (:func:`redact_hold_context`, written by
+    ``register_hold`` and re-walked by ``HitlClient._context``) and the Admin
+    node-I/O panel. Two walkers is how their contracts drifted apart — the
+    hold write masked values only while the panel masked keys too — so both
+    delegate here. Dicts and list/tuple sequences recurse; tuples become the
+    lists their JSON encoding produces. Every other leaf (a scalar, a
+    non-string key) passes through unchanged.
+
+    The masked-key collision law: two keys that mask to the same ``***`` must
+    not overwrite each other (a dict keyed on the masked name keeps only the
+    last) — colliding masked keys are disambiguated ``***[2]``, ``***[3]``,
+    … until unique: every masked entry survives, no raw key byte rides, and
+    the ordinal keeps the count on the record. Non-string keys (not a JSON
+    object shape) are left as they are.
+
+    *redact* is the workflow author's hook and runs on string VALUES only,
+    after the built-in masks. Running it on keys would let a hook that formats
+    every string it sees rename the hold envelope's structural keys
+    (``reason``/``tool``/``args``) in persisted ``wf_signals.payload`` — the
+    document ``HitlClient._context`` reads ``payload.get("reason")`` from.
+    """
+
+    def _walk(value: object) -> object:
+        if isinstance(value, str):
+            masked = _mask_document_string(value)
+            return masked if redact is None else redact(masked)
+        if isinstance(value, dict):
+            # The cast is the jsonb boundary's declared contract (RFC 8259:
+            # the wire's object keys are strings) — the decode's shape.
+            walked: dict[object, object] = {}
+            for key, item in cast("dict[object, object]", value).items():
+                masked_key = _mask_document_string(key) if isinstance(key, str) else key
+                unique = masked_key
+                ordinal = 2
+                while unique in walked:
+                    unique = f"{masked_key}[{ordinal}]"
+                    ordinal += 1
+                walked[unique] = _walk(item)
+            return walked
+        if isinstance(value, list | tuple):
+            return [_walk(item) for item in cast("list[object] | tuple[object, ...]", value)]
+        return value
+
+    return _walk(doc)
 
 
 def redact_hold_context(
@@ -199,30 +271,10 @@ def redact_hold_context(
     (REDACT-before-PERSIST extended to the hold row — the smuggle
     fix): reason/tool/args never reach the ``wf_signals`` payload raw,
     so the default ``HitlClient`` surface cannot leak what the row never
-    carried. The composition is the capture pipeline's own verdict
-    (TORS-REV-0.16 §G1): the vetted chain runs first and always; the
+    carried. The composition is the capture pipeline's own verdict:
+    the vetted chain runs first and always; the
     token-head pass narrows it for the hold surface; the author's hook
-    receives already-masked text and can only redact more."""
-    masked: dict[str, Any] = {}
-
-    def _walk(value: Any) -> Any:
-        if isinstance(value, str):
-            scrubbed = _mask_hold_token(mask_credentials(value))
-            return scrubbed if redact is None else redact(scrubbed)
-        if isinstance(value, dict):
-            walked_map: dict[object, object] = {}  # the Any-contract walk's boundary
-            items: list[tuple[object, object]] = list(value.items())  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # Why: the Any-contract walk — the context's jsonb-decoded dict; the walk's recursion is the type resolution.
-            for k, v in items:
-                walked_map[k] = _walk(v)
-            return walked_map
-        if isinstance(value, list):
-            walked_list: list[object] = [
-                _walk(v)
-                for v in value  # pyright: ignore[reportUnknownVariableType]  # Why: the same walk.
-            ]
-            return walked_list
-        return value
-
-    for key, value in context.items():
-        masked[key] = _walk(value)
-    return masked
+    receives already-masked values and can only redact more. String object
+    keys take the two built-in passes too (a ``{"sk-…": …}`` key masks like
+    the value it held) but not the hook — see :func:`redact_json_doc`."""
+    return cast("dict[str, Any]", redact_json_doc(context, redact=redact))

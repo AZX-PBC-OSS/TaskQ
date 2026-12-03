@@ -25,8 +25,7 @@ every deployment partly controls, k8s ``value: ""`` included):
   operator actually mistyped.  Every bounded float must be finite.
 
 These pins sit beside ``tests/test_settings_hardening.py`` (the
-worker-identity boundary) and ``tests/test_nul_scan_scaling.py`` (the
-payload-content boundary): the same doctrine, junk in, typed error out,
+worker-identity boundary): the same doctrine, junk in, typed error out,
 executed proof only.
 """
 

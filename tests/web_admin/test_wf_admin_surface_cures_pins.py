@@ -799,6 +799,25 @@ def test_masked_key_collisions_keep_every_entry() -> None:
     assert "canary" not in dumped, f"the disambiguation leaks no raw key byte: {dumped}"
 
 
+def test_the_io_display_shares_the_compiled_hold_token_redactor() -> None:
+    """The I/O panel's token-head pass is the capture module's single
+    compiled redactor — the dot-delimited heads (``sk.``/``pk.``/``rk.``)
+    the retired Python prefilter missed mask here too, on VALUES and KEY
+    NAMES both. A second instance here could drift from the masks the
+    hold row and this panel are pinned to."""
+    from taskq.web.admin._wf_actions import _redact_io_doc
+
+    doc = {
+        "sk.canary-key-123456": "rk.canary-value-654321",
+        "plain": "kept",
+    }
+    out = _redact_io_doc(doc)
+    assert isinstance(out, dict)
+    assert out == {"***": "***", "plain": "kept"}
+    dumped = json.dumps(out)
+    assert "canary" not in dumped, f"a dot-prefix head rode the panel raw: {dumped}"
+
+
 async def test_the_csrf_mismatch_refusal_names_the_reload(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,

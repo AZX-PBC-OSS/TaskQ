@@ -1662,8 +1662,11 @@ def _emit_startup_warnings(settings: WorkerSettings) -> None:
                 "configured telemetry backend. That includes 'DETAIL:' lines, "
                 "which quote caller-supplied row values -- idempotency_key, "
                 "identity_key and fairness_key routinely hold tenant or "
-                "subject identifiers. URI credential masking is still applied "
-                "(a password in a DSN is never shipped), but nothing else is. "
+                "subject identifiers. Every credential mask is still applied "
+                "-- bearer and Basic/Token header values, OAuth token fields, "
+                "JWTs, presigned-URL signatures, URI and libpq credentials, and "
+                "the vendor secret families (a password in a DSN is never "
+                "shipped) -- but the DETAIL row values are not. "
                 "This is a debugging aid, not a supported production setting."
             ),
             remedy=(

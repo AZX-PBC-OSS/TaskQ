@@ -197,6 +197,108 @@ def test_uri_credentials_are_masked_even_when_redaction_is_disabled(
     assert "postgresql://taskq:***@" in exported
 
 
+@pytest.mark.parametrize(
+    ("label", "payload", "leaked"),
+    [
+        (
+            "bearer",
+            "Authorization: Bearer smQ7_wJ8mP2xLk9ZhR4tNvBc3dF6gH1jY0pQ5sV2eT8o",
+            "smQ7_wJ8mP2xLk9ZhR4tNvBc3dF6gH1jY0pQ5sV2eT8o",
+        ),
+        (
+            "jwt",
+            "body eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJ",
+            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJ",
+        ),
+        (
+            "oauth",
+            'body {"access_token": "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2"}',
+            "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2",
+        ),
+        (
+            "presigned",
+            "GET https://bucket.example/obj?X-Amz-Signature=0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef",
+        ),
+        (
+            "vendor",
+            "failure carrying AKIAIOSFODNN7EXAMPLE in it",
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
+        (
+            "query-token",
+            "GET /v1/hook?token=Zq7_wJ8mP2xLk9ZhR4tN rejected",
+            "Zq7_wJ8mP2xLk9ZhR4tN",
+        ),
+        (
+            "query-api-key",
+            "GET /v1/hook?api_key=Zq7_wJ8mP2xLk9ZhR4tN rejected",
+            "Zq7_wJ8mP2xLk9ZhR4tN",
+        ),
+        (
+            "query-client-secret",
+            "GET /oauth/token?client_secret=Zq7_wJ8mP2xLk9ZhR4tN rejected",
+            "Zq7_wJ8mP2xLk9ZhR4tN",
+        ),
+        (
+            "query-aws-secret",
+            "GET /credentials?aws_secret_access_key=Zq7_wJ8mP2xLk9ZhR4tN rejected",
+            "Zq7_wJ8mP2xLk9ZhR4tN",
+        ),
+    ],
+    ids=[
+        "bearer",
+        "jwt",
+        "oauth",
+        "presigned",
+        "vendor",
+        "query-token",
+        "query-api-key",
+        "query-client-secret",
+        "query-aws-secret",
+    ],
+)
+def test_credential_masks_survive_the_toggle(
+    label: str,
+    payload: str,
+    leaked: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disabling the DETAIL drop must not lift a single credential rule on
+    the real span-export path."""
+    redact_mod.set_exception_redaction_enabled(False)
+    exported = _export_exception(RuntimeError(f"{DIAGNOSTIC}: {payload}"), monkeypatch)
+    assert leaked not in exported, f"{label} credential reached the exporter:\n{exported}"
+    assert ("AKIA~" if label == "vendor" else "***") in exported
+
+
+def test_log_credential_masks_survive_the_toggle(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The real structlog/foreign-handler path keeps every credential mask
+    while the operator re-enables DETAIL row values for debugging."""
+    jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJ"
+    oauth = "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2"
+    signature = "0123456789abcdef0123456789abcdef"
+    bearer = "smQ7_wJ8mP2xLk9ZhR4tNvBc3dF6gH1jY0pQ5sV2eT8o"
+    vendor = "AKIAIOSFODNN7EXAMPLE"
+    payload = (
+        f"{DIAGNOSTIC}\nDETAIL: {CANARY}\n"
+        f"Authorization: Bearer {bearer}; body {jwt}; vendor {vendor}; "
+        f'{{"access_token": "{oauth}"}}; '
+        f"GET https://bucket.example/obj?X-Amz-Signature={signature}"
+    )
+    redact_mod.set_exception_redaction_enabled(False)
+
+    foreign, own = _log_exception(RuntimeError(payload), capsys)
+
+    assert CANARY in own, "the probe did not exercise the disabled DETAIL drop"
+    for secret in (bearer, jwt, oauth, signature, vendor):
+        assert secret not in own, f"credential reached TaskQ's JSON log: {secret[:16]}"
+        assert secret not in foreign, f"credential reached the foreign handler: {secret[:16]}"
+    assert "AKIA~" in own, "the vendor secret lost its correlation token"
+
+
 # ── the setting and its startup warning ──────────────────────────────────
 
 
