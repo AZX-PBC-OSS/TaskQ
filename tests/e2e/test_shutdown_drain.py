@@ -555,6 +555,16 @@ class _CountingConn:
         self._commands.append(sql)
         return result
 
+    async def fetchrow(self, sql: str, *args: object) -> asyncpg.Record | None:
+        result = await self._conn.fetchrow(sql, *args)
+        self._commands.append(sql)
+        return result
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        result = await self._conn.fetchval(sql, *args)
+        self._commands.append(sql)
+        return result
+
     def transaction(self) -> _CountingTransaction:
         return _CountingTransaction(self._conn.transaction(), self._commands)
 
@@ -754,6 +764,8 @@ async def test_heartbeat_tick_round_trip_budget(
             )
 
             async def _first_tick_committed() -> bool:
+                if task.done():
+                    task.result()
                 return "COMMIT" in counting.commands
 
             await poll_until(
