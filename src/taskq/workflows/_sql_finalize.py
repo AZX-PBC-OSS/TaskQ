@@ -131,7 +131,7 @@ WHERE id = $1
 
 TERMINAL_MARK_SQL = (
     """\
--- Reservation capture: capture the winning row's validated OLD reservation
+-- THE RESERVATION CAPTURE: capture the winning row's validated OLD reservation
 -- width from the terminal UPDATE's RETURNING (PG 18 ``RETURNING OLD`` is
 -- post-EPQ, so concurrent reservation updates committed while waiting for
 -- the row lock are observed accurately before the write strips the key).
