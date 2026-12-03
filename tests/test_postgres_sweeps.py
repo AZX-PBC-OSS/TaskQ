@@ -2707,6 +2707,83 @@ class TestReclaimExpiredLocksInstance:
         assert attempts[0]["outcome"] == "crashed"
         assert attempts[0]["error_class"] == "WorkerCrashed"
 
+    async def test_caller_hold_grant_uses_the_configured_claim_lease(
+        self, clean_jobs_app: JobsApp
+    ) -> None:
+        """The leader door, not only the SQL helper, supplies its real lease.
+
+        A marked workflow source is deferred for ``settings.lock_lease``.
+        Binding the helper's default here instead would look correct in the
+        caller-transaction tests while giving production a different grant.
+        """
+        deps = clean_jobs_app.deps
+        backend = clean_jobs_app.backend
+        schema = deps.settings.schema_name
+        deps.settings.lock_lease = 120.0
+        worker_id = new_uuid()
+        flow_id = new_uuid()
+
+        async with deps.worker_pool.acquire() as conn:
+            await create_worker(conn, schema, worker_id)
+            job_id = await create_running_job(
+                conn,
+                schema,
+                worker_id,
+                lock_expires_at=datetime.now(UTC) - timedelta(seconds=10),
+                with_events=False,
+            )
+            await conn.execute(
+                f"UPDATE \"{schema}\".jobs SET step_key = 'source', fairness_key = $3, "
+                "metadata = $2::jsonb WHERE id = $1",
+                job_id,
+                json.dumps(
+                    {
+                        "flow_id": str(flow_id),
+                        "wf_caller_emit_hold": True,
+                    }
+                ),
+                str(flow_id),
+            )
+
+        count = await backend.reclaim_expired_locks(_CANCEL_GRACE, _CLEANUP_GRACE)
+        assert count == 0
+
+        async with deps.worker_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"SELECT status::text AS status, metadata, "
+                "EXTRACT(epoch FROM (lock_expires_at - clock_timestamp())) AS remaining_s "
+                f'FROM "{schema}".jobs WHERE id = $1',
+                job_id,
+            )
+        assert row is not None and row["status"] == "running"
+        metadata = row["metadata"]
+        observed = json.loads(metadata) if isinstance(metadata, str) else metadata
+        assert "wf_caller_emit_hold" not in observed
+        remaining = float(row["remaining_s"])
+        assert 100.0 < remaining <= 121.0, (
+            f"the production reclaim door did not bind its configured 120s lease: {remaining}s"
+        )
+
+        # A pre-lock_lease settings object follows the same door with the default.
+        from dataclasses import replace
+
+        class _PreLockLeaseSettings:
+            def __init__(self, inner: Any) -> None:
+                object.__setattr__(self, "_inner", inner)
+
+            def __getattr__(self, name: str) -> Any:
+                if name == "lock_lease":
+                    raise AttributeError(name)
+                return getattr(self._inner, name)
+
+        legacy = PostgresBackend(
+            replace(deps, settings=_PreLockLeaseSettings(deps.settings)),
+            clock=SystemClock(),
+            cancellation_grace_period=_CANCEL_GRACE,
+            cleanup_grace_period=_CLEANUP_GRACE,
+        )
+        assert await legacy.reclaim_expired_locks(_CANCEL_GRACE, _CLEANUP_GRACE) == 0
+
     async def test_valid_lock_not_affected(self, clean_jobs_app: JobsApp) -> None:
         """Running job with lock_expires_at in the future is not affected."""
         deps = clean_jobs_app.deps

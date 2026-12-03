@@ -75,6 +75,7 @@ module → same compile, byte-stable).
 | `gather(promises, *, on_failure="fail_closed")` | `list[Promise[A]] → Promise[list[A]]` | the ALL-upstream join, the FLAT shape — the ELEMENT TYPE PRESERVED (a homogeneous join over `Promise[Report]`s is a `Promise[list[Report]]`; a heterogeneous join upcasts to `Promise[list[object]]` honestly). `gather([])` is refused at the verb (the stranded invisible join). |
 | `route(source, arms, *, queue="default", on_failure="fail_closed", max_attempts=3, aggregate=None, child_driven=False)` | `Promise[list[S]] × Mapping[type, RouteArm[R] \| Callable] → Promise[list[R]]` | the TYPED ROUTE: the source's body returns the elements' list (`list[Image \| Audio]`), and *arms* keys the union MEMBERS' types to the arm bodies — each element runs ITS type's arm as a FRESH job (`<source>.item:<module.qualname>`), the arm's placement stamps its children's queue/actor, and the derived `<source>.join` packs the arms' returns VERBATIM (the typed sum — an arm returning `list[X]` packs that list as ONE element; see the guide's nesting note). Totality is fenced at three doors: the verb refuses a non-total route (`RouterNotTotal` at runtime for a body that lied), `E15-route-totality` re-proves it from the compiled graph, and the runtime door raises. Takes a LIST source — a single-value `Promise[A\|B]` is refused at build ("the route is a MAP face"; the chain step's in-body `Route` is the single-value routing face). `aggregate=` is the user's DECLARED read-side fn over the children's decoded results (progress aggregation — evaluated AT READ TIME, writes nothing; `taskq.workflows.read_map_aggregate` evaluates it). `child_driven=True` is the fan-in bound's escape (the join counts its terminal children from the edge ledger). Per-arm placement/admission: `RouteArm(body=fn, actor=None, queue=None, rate_limits=(), max_concurrent=None, reservations=(), result_ttl=None, priority=None, start_to_close=None, capacity_owner="operator")` — `queue=None` inherits the route's `queue=`, `actor=None` the source's actor; a bare `Callable` arm normalizes to `RouteArm(body=fn)`; the capacity fields are the arm's OWN declaration (a capped handle wired under this arm's actor override has its terms re-declared here, and an override that would silently drop a capped handle's terms is refused at the wiring); `priority=None` = the arm does not override (the SOURCE node's resolution applies — the arm overrides DOWN from the source, graph-DIRECTION, not a value ceiling: the arm's value may raise or lower freely, and the JOIN keeps the source's resolution); `capacity_owner` is the arm's own owner declaration — an overriding arm whose body handle carries `capacity_owner="code"` must re-declare it HERE (per-arm: the other arms and the join never inherit it). |
 | `chain_source(chain, source_body, *args, key=None, actor="wf", queue="default", max_attempts=3, policy=None)` | `Chain × BodyFn → Promise[None]` | the streaming chain's source: *source_body* is the paged generator (each `ctx.emit_batch` yield = one page's emit tx); the chain's step rows exist only from the emit onward (never graph nodes — the runner routes them from the compiled chain). |
+| `chain_barrier(source, *, actor=None, queue=None)` | `Promise[ChainBarrierSummary]` | the ALL-EMITTED barrier over a `chain_source`: the derived `<source.key>.barrier` node arms at create with its dependency reserved (no edge from the source), and hands a `ChainBarrierSummary` (`source_key`, `emitted_records`, `succeeded_records`, `failed_records`, `cancelled_records`, `cursor`) downstream once the source has finished emitting and every emitted record's chain branch is terminal. Fail-closed only (no `on_failure` collection mode). `actor=None` / `queue=None` inherit the source's resolved placement; an explicit value overrides that field alone, and empty values are refused at build. The barrier and every static node downstream do not occupy the run's in-flight budget while their dependencies are pending, so a barrier behind a full-capacity page cannot deadlock its own chain. |
 | `map_source(source, body, *, queue="default", on_failure="fail_closed", max_attempts=3, aggregate=None, rate_limits=(), child_driven=False)` | `Promise[list[T]] × body → Promise[list[R]]` | the map: the source's finalize forks N children (fresh jobs, per-item ledger identity); the join collects. One map per source (a node finalizes once). The join key is DERIVED (`<source>.join`) — the engine's fork addresses the map join by the source's own key; a custom join key is refused, never silently ignored. `aggregate=` is the user's DECLARED read-side fn over the children's decoded results (progress aggregation — evaluated AT READ TIME, writes nothing; `taskq.workflows.read_map_aggregate` evaluates it). `rate_limits=` stamps the CHILDREN's admission terms (the buckets' names ride each child row's metadata — honored at the FLEET's dispatch claim, see the rate-limiting guide's doors note). `child_driven=True` is the fan-in bound's escape (the join counts its terminal children from the edge ledger). The DICT form (`{Type: arm}`) is the typed route — the same lowering as `route`. |
 | `sink(*promises)` | `→ None` | explicit fire-and-forget — RECORDED in the compiled metadata, never silent. |
 | `build(result, *residuals)` | `Promise[R] × Promise[Never] → Promise[R]` | the terminal completeness point: names the result and accounts for every residual. The residual slot is `Promise[Never]` — a produces-nothing body's handle (`-> NoReturn`); because `Promise` is covariant, every REAL data handle in the slot is the checker's error (the static half of `E2-produced-never-consumed`). |
@@ -199,6 +200,213 @@ compatibility and is diagnostic-age input only: no value of it turns healthy
 saturation into a failure. A page whose width alone can never fit under the
 declared bound raises the immediate `ValueError` (shrink the page or raise
 the bound).
+
+## The streaming source's caller-owned transaction (`conn=`, `EmitTransactionError`)
+
+`ctx.cursor(conn=conn)` and `ctx.emit_batch(children, cursor=..., conn=conn)`
+join a transaction the source body already owns: pass an open `asyncpg`
+connection with an active transaction, and your application writes, the page's
+chain-start children, their edges, and the cursor checkpoint commit or roll
+back together.
+
+```python no-exec — not executed: the importer's own pool, tables and staging helper
+from taskq.workflows import StepContext, chain_start
+
+
+async def import_page(ctx: StepContext) -> None:
+    async with app_pool.acquire() as conn:
+        async with conn.transaction():
+            seen = await ctx.cursor(conn=conn)  # committed checkpoint
+        raw_page = seen.get("page", -1)
+        start = raw_page + 1 if isinstance(raw_page, int) and not isinstance(raw_page, bool) else 0
+        for page in range(start, len(pages)):
+            async with conn.transaction():  # one commit per page
+                await stage_application_rows(conn, pages[page])
+                await ctx.emit_batch(
+                    [
+                        chain_start(CHAIN, record, map_index=index, trace_id=f"row-{index}")
+                        for index, record in pages[page]
+                    ],
+                    cursor={"page": page},
+                    conn=conn,
+                )
+```
+
+**`asyncpg`-only.** `conn` must be an `asyncpg.Connection` or
+`asyncpg.pool.PoolConnectionProxy`. Other wrappers (such as SQLAlchemy's
+`AsyncConnection`) are refused with `taskq.workflows.EmitTransactionError`;
+unwrap to `.driver_connection` or open the transaction on an `asyncpg`
+connection/pool.
+
+**One-round-trip preflight.** Before taking any lock or writing, `emit_batch`
+and `ctx.cursor(conn=...)` inspect `conn` using `pg_catalog`-qualified reads
+(immune to a caller-modified `search_path`): `transaction_isolation`,
+`transaction_read_only`, `current_database()`, and
+`(pg_control_system()).system_identifier`, together with asyncpg's
+`is_closed()` and `is_in_transaction()`. Anything other than an asyncpg-owned,
+open, `READ COMMITTED`, read-write transaction on the pool's own database and
+PostgreSQL cluster raises `EmitTransactionError` (a deterministic
+`WorkflowRunError` subclass — never retried, never parked). Raw-SQL `BEGIN` (a
+transaction asyncpg did not open) is refused by the managed savepoint just
+below, which converts asyncpg's `InterfaceError`; roles without
+`pg_control_system` access are refused fail-closed too. Transport or
+aborted-transaction errors propagate as-is.
+
+Cluster identity is `(current_database(), system_identifier)`, resolved once
+per pool and cached. It is primed ahead of a `chain_source` body, so the page's
+own `conn=` call resolves it from the cache and performs **no** pool acquire. If
+the pool cannot be read, the prime is a logged best-effort miss and never fails
+the body. What a page that then passes `conn=` sees depends on why the prime
+missed: a restricted `pg_control_system` role is an authoring/config error and
+is refused deterministically with `EmitTransactionError`, while a **saturated
+pool** is transient and raises the builtin `TimeoutError` after the 1-second
+bounded checkout — the runner's retry ladder retries it once the pool frees a
+connection, so pool pressure never terminal-fails a source on its first
+attempt. A page that does not pass `conn=` is unaffected either way. A
+writable physical clone (`pg_basebackup` / PITR) preserves `system_identifier`,
+so this check cannot distinguish one from the primary cluster: point `conn` at
+the pool's own cluster yourself.
+
+**Guarantees and caller responsibilities:**
+
+- **Single-task connection ownership.** `asyncpg` maintains one top-level
+  transaction per connection; a concurrent `async with conn.transaction()`
+  silently becomes a nested savepoint whose commit only runs `RELEASE SAVEPOINT`.
+  TaskQ refuses an overlapping in-flight `conn=` call on the same connection
+  (keyed on the connection object), so one connection serves one unit of work
+  at a time. Parallel pages need one connection each.
+- **Savepoint isolation.** Each `conn=` page executes inside
+  `async with conn.transaction()` (a `SAVEPOINT` within your open transaction).
+  If `EmitFencedError`, `PageDivergedError`, or `MapIndexExhaustedError` is
+  raised and caught, the savepoint rolls back and committing your outer
+  transaction leaves no leaked children, edges, or cursor mutations.
+- **No TaskQ pool acquires.** Every emit and cursor statement runs on `conn`.
+  The pool's own `(database, cluster)` identity is the one thing read from the
+  pool, and it is cached per pool and primed before a `chain_source` body runs;
+  a page never acquires a connection from the pool whose connection it holds.
+- **Whole-page poison refusal.** Under `conn=`, any `map_index` past the
+  schema's ceiling raises `MapIndexExhaustedError` before any write, so a
+  partial page is never committed.
+- **Admission lock ordering.** After confirming the page fits, a `conn=` page
+  acquires `pg_catalog.pg_advisory_xact_lock(hashtext(<flow_id>))` before
+  touching the source row on both reserved-replay and unreserved paths,
+  preventing lock-order inversion across multi-page transactions. If a locked
+  recheck rejects the page inside its savepoint, rolling back the savepoint
+  releases the lock immediately; an admitted page's `RELEASE SAVEPOINT` holds
+  the lock until your outer commit or rollback, serializing sibling emitters
+  and the promotion drain for that run.
+- **Codecs and `search_path` safety.** JSONB parameters are bound text-first
+  (`::text::jsonb`, `::text[]::jsonb[]`), so custom `jsonb` codecs on your pool
+  cannot corrupt payloads or cursors, and all emit statements are
+  `pg_catalog`-qualified. The `INSERT INTO jobs` also fires the invoker-rights
+  `notify_job_insert` trigger under your session's `search_path`: keep
+  `pg_catalog` reachable and unshadowed (a schema defining its own `text` or
+  `convert_to` ahead of `pg_catalog` breaks the trigger). That misconfiguration
+  is refused deterministically as `EmitTransactionError` and rolls the page
+  savepoint back whole.
+- **Lease refresh without session GUCs.** The cursor checkpoint refreshes
+  `last_heartbeat_at` and `lock_expires_at` from the claim's lease and leaves a
+  one-lease reclaim deferral on commit so a caller that commits slightly past
+  its emit-time lease is not reclaimed mid-page. TaskQ never issues `SET LOCAL`
+  (such as `transaction_timeout`) on `conn`, as it would leak past
+  `RELEASE SAVEPOINT` into your outer transaction.
+- **Capacity control still applies.** If the page does not fit,
+  `EmitBackpressure` is raised with nothing written, and your transaction
+  remains usable. **Let it escape the caller body.** The park — and the resume
+  from the last committed checkpoint — happens only because that control
+  signal reaches the runner. Catching and swallowing it returns your body
+  normally, the source then finalizes `succeeded` with its previous cursor,
+  and the refused page is silently omitted from the run: nothing raises, and
+  nothing retries it.
+
+**Keep transactions short.** Heartbeats renew other jobs with `SKIP LOCKED`,
+so holding the source row does not stall sibling renewals on the worker, but
+the source row's own lease cannot be renewed until your transaction commits.
+Long caller transactions also hold the run's admission lock and, past
+`lock_lease`, trigger `TaskQRunningLeaseExpired` (see the runbook).
+
+**Fleet-only.** Re-stamping the claim lease requires a real lease.
+`workflows.run()` constructs `FlowRunner` without `lock_lease=`, so `conn=`
+emits under it raise `EmitTransactionError`. Run under a fleet worker or an
+explicit `FlowRunner(..., lock_lease=...)`.
+
+## The all-emitted chain barrier (`chain_barrier`, `ChainBarrierSummary`)
+
+`chain_barrier(src)` wires a derived `<src.key>.barrier` node over a
+`chain_source`. It resolves once the source has succeeded and every emitted
+record's chain branch has reached a terminal state, passing a
+`ChainBarrierSummary` downstream.
+
+```python no-exec — not executed: the consumer body is the application's own
+from taskq.workflows import (
+    ChainBarrierSummary,
+    Promise,
+    StepContext,
+    build,
+    chain_barrier,
+    chain_source,
+    step,
+)
+
+
+async def commit_import(ctx: StepContext, summary: ChainBarrierSummary) -> dict[str, object]:
+    await write_import_manifest(summary.source_key, summary.emitted_records, summary.cursor)
+    return summary.model_dump()
+
+
+@app.workflow("durable_import", max_in_flight=2)
+def durable_import() -> Promise[dict[str, object]]:
+    src = chain_source(CHAIN, source_body, key="import", actor="import-runner", queue="import-q")
+    return build(step(commit_import, chain_barrier(src), key="commit_import"))
+```
+
+**Summary shape:**
+
+```text
+ChainBarrierSummary(
+    source_key: str,             # the source node's key
+    emitted_records: int,        # chain-start rows the source emitted
+    succeeded_records: int,
+    failed_records: int,
+    cancelled_records: int,
+    cursor: dict[str, object],   # the source's final committed checkpoint
+)
+```
+
+`emitted == succeeded + failed + cancelled` holds exactly (a record with both a
+failed and a succeeded hop counts once, in `failed_records`). The barrier body
+verifies conservation, zero live records, and one group per emitted record
+before returning, failing the barrier on any discrepancy.
+
+**Placement and capacity.** `actor=None` and `queue=None` inherit the source's
+resolved placement; explicit non-empty values override individually (empty or
+whitespace-only values fail at build). The barrier and all static nodes
+downstream of it are marked post-barrier at create and do not count against
+`max_in_flight` while pending, so a barrier behind a full page cannot deadlock
+its own chain.
+
+**Fail-closed only.** There is no `on_failure=` collection mode. If the source
+fails, crashes, or poisons a page, or any emitted record's chain step fails,
+in-flight siblings drain without a peer-cancel storm, the barrier is fenced
+`failed_parent`, the run fails with `UnabsorbedNodeFailure` on the root, and
+downstream steps do not run. For partial-success workflows, route degraded
+records to a fallback step inside the chain or query the chain rows directly.
+
+**Wait scope.** The barrier waits for every emitted record's chain steps to
+terminalize, including steps parked in `ctx.wait_signal(...)`,
+`ctx.wait_until(...)`, or an awaited `ctx.spawn_flow(...).wait()` child flow.
+It does not wait for detached fire-and-forget `spawn_flow` children or
+asynchronous terminal effects (`RetrySpec(on_exhaustion=...)`).
+
+**Runtime mechanics and build refusals.** The barrier is created armed
+(`deps_pending=1`, `metadata.blocking_reason='chain_barrier'`) with no
+`wf_edge` from the source. The engine releases it reactively in the finalizing
+transaction of the last branch (or the source itself when zero records were
+emitted) with one `wf_join_fire` row, and the workflow sweep heals any missed
+release. Operator retry re-arms a `failed_parent` or `flow_dead` barrier; run
+cancellation fences it like any waiting row. Build-time refusals: a
+non-`chain_source` parent, a second barrier on the same source, a cross-graph
+source, or a downstream consumer incompatible with `ChainBarrierSummary`.
 
 ## The loop (`wf.loop`, `Done`, `Refine`)
 
@@ -342,9 +550,9 @@ refuses two different declarations for one actor name.
 Runs in pytest, CI, and at worker boot; RETURNS the diagnostics — the
 one-pass report as a tuple of validation errors, EMPTY when clean (the
 zero-warning budget a doc example claims is assertable against the
-return); the ERROR-class diagnostics also raise. The TWENTY-NINE rules
+return); the ERROR-class diagnostics also raise. The THIRTY rules
 shipped (read
-from `taskq/workflows/api/_validate.py`'s `_run_rules` — E1–E20, E22, E23, W1, the
+from `taskq/workflows/api/_validate.py`'s `_run_rules` — E1–E20, E22–E24, W1, the
 two W2 faces, W3, W4, W5, and W6), each classified —
 **the zero-false-positive doctrine: over-refusing valid graphs is the
 compile's version of over-rejection.**
@@ -373,6 +581,7 @@ compile's version of over-rejection.**
 | `E20-cache-unverifiable-source` | error | `cache=True` on a body whose own source is not verifiable (a builtin, a partial, an exec'd fragment) — the address requires the code-version canon and the pre-refusal shape was the SILENTLY uncached step: the wiring accepted `cache=True`, every run re-executed the body, the only trace a log line. The refusal is deterministic (the claim path's hash reads the same source through the same seam) |
 | `E22-skip-fan-out-source` | error | `skip=` on a fan-out SOURCE (a node carrying `map_item`/`map_arms`, or the parent of the derived `map_join` the fork writes) — the first time the predicate returns true the dispatch-time skip finalizes the source `succeeded` WITHOUT spawning its fork, so the derived `<source>.join` row never exists: a downstream consumer reserved on that join waits forever (the root stands `running` with no error row anywhere), and a terminal map reads `succeeded` over a `result()` of `None`. Refused at the `map_source` / `route` attachment; the runner's graph-aware guard terminal-fails a graph mutated after construction. Return `[]` from the source body instead (the empty join fires immediately with the honest `[]`) |
 | `E23-run-reservation-overlap` | error | a workflow's `run_reservations` bucket that overlaps one its own nodes, route arms, chain steps or terminal effects acquire — the run holds its run-level buckets for as long as it lives, so the node waits on a bucket its own run holds: a self-deadlock no retry, sweep or operator action can break. Checked as an exact bucket-name collision, as a keyed base name against a concrete bucket under it (`tenant` covers `tenant:foo`, in either direction), and over a finite cohort's own declared keys |
+| `E24-chain-barrier-source` | error | `kind == 'chain_barrier'` exactly when `barrier_source` names a `chain_source` node in this graph. A step carrying a `barrier_source` would consume the source's promise without arming a wait; a barrier with no source (or one naming a non-`chain_source`) would arm a wait nothing resolves. The wiring verbs build both fields together; this rule re-proves them on the compiled graph, which stays publicly mutable |
 | `W6-actor-queue-cohort` | warning | THE DERIVED JOIN'S COHORT LAW (the docshelf adoption team's F3): a ROUTE attachment whose derived join (the verb's `queue=`, default `default`) differs from the SOURCE NODE's own queue under the SAME actor splits one actor name over two queues — `actor_config` is keyed by actor (one queue per actor), so a FLEET deployment's boot projection will refuse the graph (or strand its rows) at 3am. This rule reports the conflict AT THE WIRING instead (the W2 precedent's severity: probably wrong, never a refusal — the boot projection's one-queue law stays the refusal door). The remedy for a fleet deployment: DISTINCT actor names per queue (the arm's `RouteArm(actor=..., queue=...)`), or wire the route's `queue=` to the source's own. The plain map's explicit `queue=` (the doc-ingest guide's Shape-4 knob) is an explicit author placement, not the ambush — it stays silent here |
 | `W1-eternal-wait` | warning | a gate with no declared timeout — "a workflow that waits forever on a human is a support ticket" |
 | `W2-unknown-queue` | warning | a node projected onto a queue this app cannot see (the actor-not-found parking shape, named at validate) |

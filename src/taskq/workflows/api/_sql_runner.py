@@ -18,6 +18,7 @@ from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql_fragments import emit_park_marker_core
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
+from taskq.workflows._sql_barrier import WF_BARRIER_SOURCE_KEY, WF_BARRIER_STEPS_KEY
 from taskq.workflows._sql_claim import current_claim_join, fence_current_claim_sql
 from taskq.workflows._sql_finalize import validated_reservation_width
 from taskq.workflows._sql_status import absorbed_exists, ordinary_member_predicate
@@ -177,6 +178,14 @@ RETURNING attempt, claim_epoch
 """.replace("__WF_ROOT_FENCE__", _CLAIM_ROOT_FENCE)
 )
 
+#: The runner's configured-claim form. Keep the two-parameter template above
+#: for its direct-SQL compatibility callers; an explicit runner lease binds
+#: the same interval the caller-owned cursor checkpoint later re-stamps.
+NODE_CLAIM_WITH_LEASE_SQL_TEMPLATE = NODE_CLAIM_SQL_TEMPLATE.replace(
+    "lock_expires_at = now() + interval '90 seconds'",
+    "lock_expires_at = now() + $3::interval",
+)
+
 # The ordinary re-pend statement lives with its claim/ledger transaction
 # in ``api._attempt``; no weaker claimant-only statement remains here.
 
@@ -220,6 +229,9 @@ repended AS (
     UPDATE {schema}.jobs j
     SET status = 'scheduled',
         locked_by_worker = NULL,
+        -- The caller-held-page mark is an episode fact of the claim this
+        -- deadline is closing; it never survives into the next episode.
+        metadata = j.metadata - 'wf_caller_emit_hold',
         scheduled_at = now() + ((SELECT backoff_s FROM params) * interval '1 second')
     WHERE j.id = (SELECT job_id FROM params)
       AND j.status = 'running'
@@ -323,9 +335,12 @@ SELECT id FROM {schema}.jobs WHERE step_key = $1
 
 #: The streaming source's checkpointed cursor read: the key is the
 #: bound EMIT_CURSOR_KEY constant — never an f-string SQL (the S608 rule);
-#: the row is the source's own.
+#: the row is the source's own. Both operators are pinned to pg_catalog:
+#: this statement also runs on the caller-owned connection, whose search_path
+#: must not be able to substitute the checkpoint or the row identity.
 SOURCE_CURSOR_SQL_TEMPLATE = """
-SELECT metadata -> $2 FROM {schema}.jobs WHERE id = $1
+SELECT metadata OPERATOR(pg_catalog.->) $2 FROM {schema}.jobs
+WHERE id OPERATOR(pg_catalog.=) $1
 """
 
 EDGE_INSERT_SQL_TEMPLATE = """
@@ -702,22 +717,6 @@ LIMIT 1
 """
 )
 
-#: the compiled descendants the exit resolved — skipped with the record (the
-#: envelope never lies about the nodes that didn't get to run), zero ledger
-#: rows. Terminal rows and unspawned rows are untouched.
-EXIT_SKIP_SQL_TEMPLATE = """
-UPDATE {schema}.jobs
-SET status = 'succeeded',
-    result = $2::jsonb,
-    finished_at = clock_timestamp(),
-    -- Terminal skip clears wf_emit_reservation in the same statement so no
-    -- reservation key survives on a terminal row.
-    metadata = metadata - 'wf_emit_reservation'
-WHERE (metadata->>'flow_id')::uuid = $1
-  AND status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
-  AND step_key = ANY($3)
-"""
-
 #: Re-arm a terminal-failed node to pending without resetting its attempt
 #: ordinal. ``AND step_key <> '__flow__'`` protects the workflow root row
 #: from being re-armed by per-node retry (used by admin, CLI ``flows retry``,
@@ -739,14 +738,21 @@ SET status = 'pending',
     cancel_phase = 0,
     cancel_requested_at = NULL,
     -- Manual re-arm defensive strip: clear stale keys from the prior episode
-    -- (reservation key, park marker family, cooperative-cancel stamp, and
-    -- terminal-fence stamp) so the re-armed row starts cleanly.
+    -- (reservation key, caller-held-page mark, park marker family,
+    -- cooperative-cancel stamp, and terminal-fence stamp) so the re-armed row
+    -- starts cleanly.
     metadata = metadata - 'wf_emit_reservation'
+        - 'wf_caller_emit_hold'
         - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
         - 'wf_not_draining'
         - 'cancel_phase' - 'peer_cancel'
 WHERE j.step_key = $2
   AND (j.metadata->>'flow_id')::uuid = $1
+  -- The '?flow_id' leg is index provability, never a narrower write set:
+  -- jobs_wf_flow_nodes_idx is partial on the key's existence, and without the
+  -- leg this write rides the estate's status index (every failed row in every
+  -- run) instead of the run's own entries — see RETRY_DESCENDANTS_SQL's note.
+  AND j.metadata ? 'flow_id'
   AND j.status = 'failed'
   AND j.step_key <> '__flow__'
 -- THE ORDINARY-MEMBER VERDICT rides the re-armed rows: reopening the run's
@@ -762,14 +768,156 @@ RETURNING j.id, ("""
 #: the cascade's blocked rows return to join-wait — the sweep's re-derive
 #: re-derives them from the edge ledger (a stamp is the cache, never the
 #: truth).
-RETRY_REOPEN_CLOSURE_SQL_TEMPLATE = """
-UPDATE {schema}.jobs
-SET metadata = jsonb_set(metadata, '{blocking_reason}', '"join"'::jsonb, true)
-WHERE (metadata->>'flow_id')::uuid = $1
-  AND step_key = ANY($2)
-  AND metadata @> '{"blocking_reason": "failed_parent"}'::jsonb
-  AND status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
+#:
+#: A chain barrier is re-armed, not re-joined: its wait is a RESERVED
+#: dependency with no edge, so the retry reopening the failure must restore
+#: ``blocking_reason = 'chain_barrier'`` (the armed state the release probe
+#: keys on) rather than the join-wait sentinel. The caller's recursive closure
+#: includes the barrier's key-based wait relation and every ordinary descendant;
+#: both failure and dead-flow stamps belong to the episode being reopened.
+#:
+#: A run's armed chain barrier can also be fenced ``flow_dead`` by an UNRELATED
+#: branch: when some other branch terminalizes the root, the settle stamps every
+#: still-armed barrier dead because it sees a dead root. That barrier is outside
+#: the retried node's descendant closure — the barrier waits on its source by
+#: key, not by an edge of the failed branch — so a closure-only predicate would
+#: reopen the root to ``running`` while leaving the barrier fenced ``flow_dead``
+#: forever: every settle seat and the root-maintenance pass keys on the armed
+#: marker, so nothing would ever release it again and the run would wedge on a
+#: pending row that no seat owns.
+#:
+#: ``$3`` is that barrier's own transitive closure, walked from the dead-flowed
+#: barriers themselves (RETRY_DESCENDANTS_SQL). Its rows reopen only from
+#: ``flow_dead``: a ``failed_parent`` fence inside it belongs to a real chain
+#: failure this retry does not reopen, and one outside both closures is
+#: untouched.
+RETRY_REOPEN_CLOSURE_SQL_TEMPLATE = (
+    """
+UPDATE {schema}.jobs j
+SET metadata = (j.metadata - 'failed_parent' - 'failed_step')
+    || jsonb_build_object(
+        'blocking_reason',
+        CASE WHEN j.metadata ? '"""
+    + WF_BARRIER_SOURCE_KEY
+    + """' THEN $4::text ELSE 'join' END
+    )
+WHERE (j.metadata->>'flow_id')::uuid = $1
+  -- Both legs are index provability, never a narrower write set: the partial
+  -- jobs_wf_flow_nodes_idx needs the key's existence stated and a step_key
+  -- predicate it can prove non-null from, and a full-table scan is what the
+  -- planner does without them (RETRY_DESCENDANTS_SQL's note).
+  AND j.metadata ? 'flow_id'
+  AND j.step_key IS NOT NULL
+  AND j.status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
+  AND (
+        (
+          j.metadata->>'blocking_reason' IN ('failed_parent', 'flow_dead')
+          AND j.step_key = ANY($2)
+        )
+        -- The re-armed barrier and every consumer its dead-flow fence caught:
+        -- both return from the episode the retry just reopened.
+        OR (
+          j.metadata->>'blocking_reason' = 'flow_dead'
+          AND j.step_key = ANY($3)
+        )
+      )
 """
+)
+
+#: The retried node's transitive closure plus the re-armed barriers' own.
+#: Ordinary wf_edge links are augmented with the barrier's source/step-key wait
+#: relation, which deliberately has no source-to-barrier edge. UNION deduplicates
+#: descendants and stops at cycles. Two key sets come back: the retried node's
+#: closure (where both failure and dead-flow stamps reopen) and the dead-flowed
+#: barriers' closure (where only dead-flow stamps reopen).
+#:
+#: The link relation is MATERIALIZED, not inlined: a recursive union
+#: re-evaluates its arms at every level, so inlining re-walks the run's whole
+#: edge history once per level. Measured on a 20k-record chain (40k edges,
+#: depth 2) over a 240k-row estate: 130ms / 405k buffer hits inlined vs 52ms /
+#: 162k materialized, and only the inlined cost grows with the chain's depth.
+#:
+#: EVERY ``jobs`` reference here carries a ``step_key IS NOT NULL`` leg beside
+#: its ``metadata ? 'flow_id'`` leg (the house rule ``_sql_status`` states for
+#: ``ordinary_member_predicate``): without both the planner cannot prove
+#: ``jobs_wf_flow_nodes_idx`` and falls back to a sequential scan of the whole
+#: table, re-paid at every recursion level. The legs are index provability,
+#: never a narrower relation — an edge's child and a barrier row are both node
+#: rows, so ``step_key`` is non-null on every row these arms return.
+RETRY_DESCENDANTS_SQL = (
+    """
+WITH RECURSIVE links(parent_key, child_key) AS MATERIALIZED (
+    SELECT p.step_key, c.step_key
+    FROM {schema}.wf_edge e
+    JOIN {schema}.jobs p ON p.id = e.parent_id
+    JOIN {schema}.jobs c ON c.id = e.child_id
+    WHERE (p.metadata->>'flow_id')::uuid = $1
+      AND p.metadata ? 'flow_id'
+      AND p.step_key IS NOT NULL
+      AND (c.metadata->>'flow_id')::uuid = $1
+      AND c.metadata ? 'flow_id'
+      AND c.step_key IS NOT NULL
+    UNION ALL
+    SELECT b.metadata->>'"""  # noqa: S608  # Why: the schema identifier is validated at render and every value is $N-bound; the barrier-aware predicate is composed from the barrier module's own fixed metadata-key constants.
+    + WF_BARRIER_SOURCE_KEY
+    + """', b.step_key
+    FROM {schema}.jobs b
+    WHERE (b.metadata->>'flow_id')::uuid = $1
+      AND b.metadata ? 'flow_id'
+      AND b.step_key IS NOT NULL
+      AND b.metadata ? '"""
+    + WF_BARRIER_SOURCE_KEY
+    + """'
+    UNION ALL
+    SELECT steps.step_key, b.step_key
+    FROM {schema}.jobs b
+    CROSS JOIN LATERAL jsonb_array_elements_text(
+        CASE
+            WHEN jsonb_typeof(b.metadata->'"""
+    + WF_BARRIER_STEPS_KEY
+    + """') = 'array' THEN b.metadata->'"""
+    + WF_BARRIER_STEPS_KEY
+    + """'
+            ELSE '[]'::jsonb
+        END
+    ) AS steps(step_key)
+    WHERE (b.metadata->>'flow_id')::uuid = $1
+      AND b.metadata ? 'flow_id'
+      AND b.step_key IS NOT NULL
+      AND b.metadata ? '"""
+    + WF_BARRIER_SOURCE_KEY
+    + """'
+), closure(step_key) AS (
+    SELECT l.child_key FROM links l WHERE l.parent_key = ANY($2)
+    UNION
+    SELECT l.child_key
+    FROM links l
+    JOIN closure d ON l.parent_key = d.step_key
+), rearmed_barriers(step_key) AS (
+    -- The run's dead-flowed barriers are outside any branch's edge closure
+    -- (their wait is by key), so they seed their own walk.
+    SELECT b.step_key
+    FROM {schema}.jobs b
+    WHERE (b.metadata->>'flow_id')::uuid = $1
+      AND b.metadata ? 'flow_id'
+      AND b.step_key IS NOT NULL
+      AND b.metadata ? '"""
+    + WF_BARRIER_SOURCE_KEY
+    + """'
+      AND b.metadata->>'blocking_reason' = 'flow_dead'
+), barrier_closure(step_key) AS (
+    SELECT step_key FROM rearmed_barriers
+    UNION
+    SELECT l.child_key
+    FROM links l
+    JOIN barrier_closure d ON l.parent_key = d.step_key
+)
+SELECT COALESCE((SELECT array_agg(DISTINCT step_key) FROM closure), '{}'::text[])
+           AS closure_keys,
+       COALESCE((SELECT array_agg(DISTINCT step_key) FROM barrier_closure), '{}'::text[])
+           AS barrier_closure_keys
+"""
+)
 
 #: a terminal-failed root returns to running (the manual resume's own
 #: linearization; a cancelled root stays closed). The failure episode's marker
@@ -801,7 +949,41 @@ WHERE id = $1
 #: a foreign writer's data destroyed. Containment matches the true envelope
 #: only: a false/"no" envelope survives untouched.
 RETRY_SKIP_REARM_SQL_TEMPLATE = """
-UPDATE {schema}.jobs
+-- THE OWED COUNTER IS RE-DERIVED, NOT INHERITED. A re-armed row's
+-- dependency debt is whatever it owes to parents that are live once this
+-- statement commits: an already-non-terminal parent, or one this same
+-- statement is re-arming out of its own exit skip. The pre-fix shape copied
+-- the stale pre-skip counter, restoring blocking_reason='join' on rows whose
+-- parents were all terminal and wedging the resumed branch until a
+-- join-rederive sweep. Computed once in the CTE (never twice, never from the
+-- pre-update column) because BOTH the counter and the blocking_reason label
+-- have to agree with it, and a chain barrier keeps its reserved wait.
+WITH live AS MATERIALIZED (
+    SELECT j.id,
+           CASE
+               WHEN j.metadata ? '__barrier_source_key__' THEN j.deps_pending
+               ELSE (
+                   SELECT count(*)::integer
+                   FROM {schema}.wf_edge e
+                   JOIN {schema}.jobs p ON p.id = e.parent_id
+                   WHERE e.child_id = j.id
+                     AND (
+                         p.status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
+                         OR (p.status = 'succeeded'
+                             AND p.result @> '{"skipped": true}'::jsonb
+                             AND p.step_key <> '__flow__')
+                     )
+               )
+           END AS owed
+    FROM {schema}.jobs j
+    WHERE (j.metadata->>'flow_id')::uuid = $1
+      -- Index provability, never a narrower write set (RETRY_DESCENDANTS_SQL's note).
+      AND j.metadata ? 'flow_id'
+      AND j.status = 'succeeded'
+      AND result @> '{"skipped": true}'::jsonb
+      AND j.step_key <> '__flow__'
+)
+UPDATE {schema}.jobs j
 SET status = 'pending',
     result = NULL,
     finished_at = NULL,
@@ -813,18 +995,33 @@ SET status = 'pending',
     -- into the re-armed attempt.
     cancel_phase = 0,
     cancel_requested_at = NULL,
-    -- Manual re-arm defensive strip: clear the same stale episode keys as
-    -- RETRY_NODE_CAS_SQL_TEMPLATE so the re-armed row is an ordinary live row.
-    metadata = metadata - 'wf_emit_reservation'
+    deps_pending = live.owed,
+    -- Clear stale episode keys; re-derive blocking_reason below from live.owed
+    -- (preserving chain_barrier on an exit-skipped barrier and join on owed parents).
+    metadata = (
+        j.metadata - 'wf_emit_reservation'
+        - 'wf_caller_emit_hold'
         - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
         - 'wf_not_draining'
         - 'cancel_phase' - 'peer_cancel'
-WHERE (metadata->>'flow_id')::uuid = $1
-  AND status = 'succeeded'
+    ) || CASE
+            WHEN live.owed > 0 THEN jsonb_build_object(
+                'blocking_reason',
+                CASE WHEN j.metadata ? '__barrier_source_key__'
+                     THEN 'chain_barrier' ELSE 'join' END
+            )
+            ELSE '{}'::jsonb
+        END
+FROM live
+WHERE j.id = live.id
+  -- The re-check, not a restatement: READ COMMITTED re-evaluates the WHERE
+  -- against the row version the lock hands the UPDATE, so a row another
+  -- writer un-skipped between the CTE's snapshot and this write is left
+  -- alone (the CTE alone would re-arm it on stale evidence).
+  AND j.status = 'succeeded'
   AND result @> '{"skipped": true}'::jsonb
-  AND step_key <> '__flow__'
-RETURNING id
-"""
+RETURNING j.id
+""".replace("__barrier_source_key__", WF_BARRIER_SOURCE_KEY)
 
 
 async def wf_conn_fetchval(pool: asyncpg.Pool, schema: str, query: str, *args: object) -> Any:

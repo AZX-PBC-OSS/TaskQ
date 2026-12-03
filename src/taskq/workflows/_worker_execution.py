@@ -1247,8 +1247,9 @@ def collect_workflow_reservations(
 
 # ── the execution door ───────────────────────────────────────────────────
 
-type _RunnerKey = tuple[str, str, str, str, str, bool]
-"""``(schema, workflow name, worker id, worker default, checkout bound, prefer_sql)``."""
+type _RunnerKey = tuple[str, str, str, str, str, bool, str]
+"""``(schema, workflow name, worker id, worker default, checkout bound, prefer_sql,
+claim lease)``."""
 
 _RunnerEntry = tuple[Any, DepsResolution | None, Any]
 type _RunnerBucket = dict[_RunnerKey, _RunnerEntry]
@@ -1296,12 +1297,22 @@ def _runner_for(
     deps_resolution: DepsResolution | None = None,
     acquire_timeout: float | None = None,
     prefer_sql: bool = False,
+    lock_lease: timedelta | None = None,
 ) -> Any:
     from taskq.workflows.api._runner import FlowRunner
 
     default_key = "" if default_start_to_close is None else repr(default_start_to_close)
     timeout_key = "" if acquire_timeout is None else repr(acquire_timeout)
-    key: _RunnerKey = (schema, name, str(worker_id), default_key, timeout_key, prefer_sql)
+    lease_key = "" if lock_lease is None else repr(lock_lease)
+    key: _RunnerKey = (
+        schema,
+        name,
+        str(worker_id),
+        default_key,
+        timeout_key,
+        prefer_sql,
+        lease_key,
+    )
     bucket = _runner_bucket()
     cached = bucket.get(key)
     if cached is not None and cached[0] is pool and cached[1] is deps_resolution:
@@ -1334,6 +1345,11 @@ def _runner_for(
         default_start_to_close=default_start_to_close,
         acquire_timeout=acquire_timeout,
         prefer_sql=prefer_sql,
+        # The worker settings' claim lease: a body's caller-owned emit
+        # re-stamps the source's lease with it on commit (see
+        # StepContext._claim_lease). Process-stable like the default
+        # deadline, and part of the cache key for the same reason.
+        lock_lease=lock_lease,
     )
     bucket[key] = (pool, deps_resolution, runner)
     return runner
@@ -1788,6 +1804,7 @@ async def execute_flow_job(
     prefer_sql: bool = False,
     header: ClaimedFlowHeader | None = None,
     admission_refusal: Exception | None = None,
+    lock_lease: timedelta | None = None,
 ) -> FlowExecution:
     """Execute one claimed workflow row on THIS worker.
 
@@ -1811,7 +1828,15 @@ async def execute_flow_job(
     ``cancel_state`` is the attempt's live cancel carrier. ``acquire_timeout``
     bounds out-of-band operator-cancel terminal checkouts. ``on_node_classification``
     reports whether the claimed row is a workflow node. ``prefer_sql`` declares
-    whether *pool* sits behind a transaction-mode pooler.
+    whether *pool* sits behind a transaction-mode pooler. ``lock_lease`` is the
+    worker's claim lease (``lock_lease`` in :class:`~taskq.settings.WorkerSettings`):
+    it rides every :class:`~taskq.workflows.api._ctx.StepContext` the runner
+    builds for a claimed tail, so a body's caller-owned emit can re-stamp the
+    source's lease when the caller's own transaction commits a page. The
+    emit-capable door is still the ``chain_source`` shape —
+    ``StepContext.emit_batch`` refuses a non-``chain_source`` context before any
+    lease stamp could be read — while a loop-iteration context
+    (:mod:`taskq.workflows.api._runner_loop`) carries no lease at all.
 
     ``header`` is the attempt's :class:`ClaimedFlowHeader` when the caller
     already read it (the fleet admission gate does, on the same claimed row):
@@ -1937,6 +1962,7 @@ async def execute_flow_job(
         deps_resolution=deps_resolution,
         acquire_timeout=acquire_timeout,
         prefer_sql=prefer_sql,
+        lock_lease=lock_lease,
     )
     try:
         outcome = await runner.run_fleet_claimed_step(

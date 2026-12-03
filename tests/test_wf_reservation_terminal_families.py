@@ -136,7 +136,8 @@ async def test_early_exit_skip_terminal_removes_the_reservation_key(
 ) -> None:
     """The early-Exit family's skip-terminal removes the key in its own
     winning statement (the review's proof: the key survived with width 3)."""
-    from taskq.workflows.api._sql_runner import EXIT_SKIP_SQL_TEMPLATE, render_sql
+    from taskq.workflows._sql_finalize import EXIT_SKIP_SQL_TEMPLATE
+    from taskq.workflows.api._sql_runner import render_sql
 
     flow = JobId(new_uuid())
     job = await _seed_reserved(wf_conn, wf_schema, flow, "doomed_branch", "pending", width=3)

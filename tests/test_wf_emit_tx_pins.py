@@ -82,7 +82,11 @@ async def make_source(
 
 
 async def claim_source(
-    conn: asyncpg.Connection, schema: str, source_id: JobId
+    conn: asyncpg.Connection,
+    schema: str,
+    source_id: JobId,
+    *,
+    claim_lease: timedelta | None = None,
 ) -> tuple[JobId, int, int]:
     """Claim the source in the REAL dispatch-claim's fence shape (the
     spike's recorded fake: the shipped worker claims it like any job —
@@ -96,7 +100,7 @@ async def claim_source(
         "AND deps_pending = 0 RETURNING attempt, claim_epoch",
         source_id,
         worker,
-        _LEASE,
+        _LEASE if claim_lease is None else claim_lease,
     )
     assert rec is not None, "the source did not claim (not pending?)"
     return JobId(worker), int(rec["attempt"]), int(rec["claim_epoch"])

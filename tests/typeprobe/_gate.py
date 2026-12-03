@@ -105,6 +105,12 @@ _CORPUS: tuple[str, ...] = (
     # inference stays clean; the wrong-slot RetryPolicy and the unsupported
     # terminal-callback field red at the declaration site on both checkers.
     "wf_execution_policy_negative_types.py",
+    # the transaction-joining emit and the all-emitted barrier: the connection
+    # override, the barrier verb and the summary account are typed doors —
+    # a wrapper/DSN connection, a cursor-less page, a non-promise source, a
+    # non-string placement, a collection mode, and an incomplete summary
+    # red on both checkers while the documented usage stays clean.
+    "wf_emit_transaction_and_barrier_negative_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

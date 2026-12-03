@@ -2024,6 +2024,10 @@ async def _dispatch_flow_job(
                 prefer_sql=role_reaches_pooler(deps.settings, direct_role=False),
                 header=header,
                 admission_refusal=admission_refusal,
+                # The worker's claim lease: a body's caller-owned emit
+                # re-stamps the source's lease with it when the caller's own
+                # transaction commits a page.
+                lock_lease=timedelta(seconds=deps.settings.lock_lease),
             )
 
     from taskq.worker.cancel import apply_node_classification

@@ -753,6 +753,14 @@ async def _mark_abandoned(
 
 #: The metadata keys a manual re-arm strips (the PG ``retry_job`` statement's
 #: subtraction, mirrored so the two backends hand back the same row shape).
+#:
+#: ``wf_caller_emit_hold`` is deliberately NOT here. ``InMemoryBackend``'s
+#: ``JobRow`` carries no ``step_key``, so every row it can represent is a
+#: VANILLA row, and PG's ``retry_job`` only strips the mark behind
+#: ``CALLER_EMIT_HOLD_ROW_SQL`` (a canonical workflow node). Stripping it here
+#: would make this twin drop caller-owned metadata PG preserves — the same
+#: vanilla-estate asymmetry documented at ``_sweeps._reclaim_expired_locks``.
+#: Workflow-node stripping is exercised against ``PostgresBackend`` only.
 _RETRY_JOB_EPISODE_METADATA_KEYS: Final[frozenset[str]] = frozenset(
     {
         "wf_emit_reservation",
@@ -1451,6 +1459,12 @@ async def _mark_interrupted(
     # and interrupt_count carries the aggregate on the row. The release
     # is a re-pend, so the row routes by the actor's current assignment
     # from here on (mirrors the SQL released arm's assignment_routed).
+    #
+    # ``wf_caller_emit_hold`` is deliberately not stripped: ``JobRow`` carries
+    # no ``step_key``, so every row this twin can represent is vanilla, and the
+    # PG arm only strips the mark on a canonical workflow node
+    # (``CALLER_EMIT_HOLD_ROW_SQL``). Stripping it here would diverge from PG
+    # on vanilla caller-owned metadata.
     released_status: Literal["scheduled", "pending"] = (
         "scheduled" if effective_hold > timedelta(0) else "pending"
     )

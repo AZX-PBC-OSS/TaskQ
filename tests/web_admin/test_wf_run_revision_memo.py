@@ -87,6 +87,9 @@ class _CountingConn:
         self._revision = revision
 
     async def fetchrow(self, sql: str, *args: object) -> dict[str, str]:
+        assert "AS revision" in sql, (
+            f"_CountingConn models the run-revision poll only; got {sql[:120]!r}"
+        )
         self._polls.append(sql)
         await asyncio.sleep(0)
         if self._revision is not None:

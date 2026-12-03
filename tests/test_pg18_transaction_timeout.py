@@ -984,7 +984,13 @@ async def test_an_idle_sweep_timeout_degrades_the_breaker_and_records_the_metric
         )
         before = backend._sweep_sizer("expired_locks").effective_size()  # pyright: ignore[reportPrivateUsage]  # Why: the breaker's latch state is the behaviour under test.
 
-        with pytest.raises(asyncpg.ConnectionDoesNotExistError) as excinfo:
+        # On a min_size=1 pool, asyncpg's termination listener detaches the
+        # PoolConnectionProxy when PG drops the idle 25P04 socket, so a follow-up
+        # statement inside the batch raises InterfaceError whereas txn.commit()
+        # raises ConnectionDoesNotExistError. Both must carry the derived marker.
+        with pytest.raises(
+            (asyncpg.ConnectionDoesNotExistError, asyncpg.InterfaceError)
+        ) as excinfo:
             await backend.reclaim_expired_locks(timedelta(seconds=0), timedelta(seconds=0))
 
         assert is_transaction_timeout(excinfo.value), (

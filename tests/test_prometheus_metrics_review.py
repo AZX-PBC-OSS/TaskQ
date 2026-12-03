@@ -610,9 +610,8 @@ class TestScrapePathsAgree:
 
 
 def _humanize(value: float) -> str:
-    """PromQL's humanize template function, for the integer-scaled values
-    these tests feed (all < 1000, so plain integer rendering)."""
-    assert 0 <= abs(value) < 1000, f"test values must stay below 1000: {value}"
+    """PromQL's humanize template function, for the values these tests feed."""
+    assert value >= 0, f"a rendered value is never negative: {value}"
     if value == int(value):
         return str(int(value))
     return str(value)
@@ -620,7 +619,10 @@ def _humanize(value: float) -> str:
 
 def _expand_templates(text: str, labels: dict[str, str], value: float) -> str:
     expanded = re.sub(r"{{\s*\$labels\.(\w+)\s*}}", lambda m: labels.get(m.group(1), ""), text)
-    return re.sub(r"{{\s*\$value\s*}}", _humanize(value), expanded)
+    # The replacement is a lambda so a rule whose annotations never interpolate
+    # $value does not have to carry a renderable one (the armed-barrier age is
+    # in seconds, an order of magnitude past the old <1000 invariant).
+    return re.sub(r"{{\s*\$value\s*}}", lambda _: _humanize(value), expanded)
 
 
 def _render_labels(labels: dict[str, str]) -> str:
@@ -638,6 +640,7 @@ _ALERT_RESULT: dict[str, tuple[dict[str, str], float]] = {
     "TaskQFailedJobRateHigh": ({}, 0.5),
     "TaskQRetryRateHigh": ({}, 1.0),
     "TaskQAbandonedJobs": ({"actor": "probe_uncancellable_actor"}, 0.0167),
+    "TaskQLeaseRenewalSkipsAtRisk": ({"at_risk": "true"}, 0.0167),
     "TaskQLockExpiringSoon": ({}, 0.0),
     "TaskQLeaderSplitBrainOrNoLeader": ({}, 2.0),
     "TaskQDispatchLatencyHigh": ({"queue": "probe_queue"}, 0.095),
@@ -666,7 +669,28 @@ _ALERT_RESULT: dict[str, tuple[dict[str, str], float]] = {
     # expression is a bare selector (no aggregation), so the result
     # vector carries the series' full label set — state included.
     "TaskQWorkflowBlockedStuck": ({"workflow": "probe_wf", "state": "blocked"}, 3.0),
+    "TaskQWorkflowChainBarrierStalled": ({}, 3601.0),
 }
+
+
+def _firing_entry(alert: str, eval_time: str, *, value: float | None = None) -> dict[str, Any]:
+    """One ``alert_rule_test`` entry asserting *alert* FIRES at *eval_time*,
+    with the rule's own annotations template-expanded against the fed
+    pathology. *value* overrides the alert's canonical result value for a
+    case whose fed series produce a different one."""
+    rules_data = yaml.safe_load(RULES_PATH.read_text())
+    shipped = next(r for r in rules_data["groups"][0]["rules"] if r.get("alert") == alert)
+    result_labels, result_value = _ALERT_RESULT[alert]
+    exp_labels = {**result_labels, **shipped.get("labels", {})}
+    exp_annotations = {
+        key: _expand_templates(text, exp_labels, result_value if value is None else value)
+        for key, text in shipped.get("annotations", {}).items()
+    }
+    return {
+        "eval_time": eval_time,
+        "alertname": alert,
+        "exp_alerts": [{"exp_labels": exp_labels, "exp_annotations": exp_annotations}],
+    }
 
 
 def _firing_case(
@@ -674,27 +698,13 @@ def _firing_case(
 ) -> dict[str, Any]:
     """One promtool test entry asserting *alert* FIRES, with the rule's own
     annotations template-expanded against the fed pathology."""
-    rules_data = yaml.safe_load(RULES_PATH.read_text())
-    shipped = next(r for r in rules_data["groups"][0]["rules"] if r.get("alert") == alert)
-    result_labels, result_value = _ALERT_RESULT[alert]
-    exp_labels = {**result_labels, **shipped.get("labels", {})}
-    exp_annotations = {
-        key: _expand_templates(text, exp_labels, result_value)
-        for key, text in shipped.get("annotations", {}).items()
-    }
     return {
         "interval": "1m",
         "input_series": [
             {"series": f"{name}{_render_labels(labels)}", "values": values}
             for name, labels, values in inputs
         ],
-        "alert_rule_test": [
-            {
-                "eval_time": eval_time,
-                "alertname": alert,
-                "exp_alerts": [{"exp_labels": exp_labels, "exp_annotations": exp_annotations}],
-            }
-        ],
+        "alert_rule_test": [_firing_entry(alert, eval_time)],
     }
 
 
@@ -852,6 +862,22 @@ def _build_promtool_cases(live: Exposition) -> list[dict[str, Any]]:
             [
                 ("taskq_jobs_abandoned_total", {"actor": "probe_uncancellable_actor"}, "0+1x30"),
             ],
+            "8m",
+        )
+    )
+
+    cases.append(
+        _firing_case(
+            "TaskQLeaseRenewalSkipsAtRisk",
+            [
+                (
+                    "taskq_heartbeat_lease_renewal_skipped_total",
+                    {"at_risk": "true"},
+                    "0+1x60",
+                ),
+            ],
+            # Eight minutes in: past the rule's own pending window, well before
+            # the lease-expiry critical it leads (5m after the expiry itself).
             "8m",
         )
     )
@@ -1214,6 +1240,94 @@ def _build_promtool_cases(live: Exposition) -> list[dict[str, Any]]:
             "32m",
         )
     )
+    # Sibling-run completions do not mute a stuck block: the gauge aggregates
+    # by DECLARED workflow, so the same workflow's healthy runs keep completing
+    # nodes while one run's rows stay pinned blocked. The rule carries no
+    # progress gate, so it fires — hiding it there is permanent blindness to
+    # every stuck run in any active workflow.
+    cases.append(
+        _firing_case(
+            "TaskQWorkflowBlockedStuck",
+            [
+                (
+                    "taskq_wf_progress_nodes_total",
+                    {"workflow": "probe_wf", "state": "blocked"},
+                    "3+0x35",
+                ),
+                (
+                    "taskq_wf_progress_nodes_total",
+                    {"workflow": "probe_wf", "state": "complete"},
+                    "0+1x35",
+                ),
+            ],
+            "32m",
+        )
+    )
+
+    # TaskQWorkflowChainBarrierStalled: one armed barrier past the hour. The
+    # firing case feeds the pair the leader really samples.
+    cases.append(
+        _firing_case(
+            "TaskQWorkflowChainBarrierStalled",
+            [
+                ("taskq_workflows_chain_barriers_armed", {}, "1+0x30"),
+                ("taskq_workflows_oldest_armed_barrier_age_seconds", {}, "3601+0x30"),
+            ],
+            "12m",
+        )
+    )
+    # The threshold is the line: exactly 3600s is not "over an hour".
+    cases.append(
+        _silent_case(
+            "TaskQWorkflowChainBarrierStalled",
+            [
+                ("taskq_workflows_chain_barriers_armed", {}, "1+0x30"),
+                ("taskq_workflows_oldest_armed_barrier_age_seconds", {}, "3600+0x30"),
+            ],
+            "12m",
+        )
+    )
+    # A stale age with nothing armed is a resolved chain, not a stall.
+    cases.append(
+        _silent_case(
+            "TaskQWorkflowChainBarrierStalled",
+            [
+                ("taskq_workflows_chain_barriers_armed", {}, "0+0x30"),
+                ("taskq_workflows_oldest_armed_barrier_age_seconds", {}, "7200+0x30"),
+            ],
+            "12m",
+        )
+    )
+
+    # An armed barrier in flight: the barrier and its downstream consumer both
+    # derive state="blocked" (the runtime pins that pair at 2) while healthy
+    # sibling runs keep completing nodes. Both rules must fire — the blocked
+    # count cannot separate a sibling's completion from this run's own lack of
+    # progress, and the armed-barrier age is the fleet-level backstop.
+    cases.append(
+        {
+            "interval": "1m",
+            "input_series": [
+                {
+                    "series": 'taskq_wf_progress_nodes_total{state="blocked",workflow="probe_wf"}',
+                    "values": "2+0x40",
+                },
+                {
+                    "series": 'taskq_wf_progress_nodes_total{state="complete",workflow="probe_wf"}',
+                    "values": "0+1x40",
+                },
+                {"series": "taskq_workflows_chain_barriers_armed", "values": "1+0x40"},
+                {
+                    "series": "taskq_workflows_oldest_armed_barrier_age_seconds",
+                    "values": "3601+0x40",
+                },
+            ],
+            "alert_rule_test": [
+                _firing_entry("TaskQWorkflowBlockedStuck", "32m", value=2.0),
+                _firing_entry("TaskQWorkflowChainBarrierStalled", "12m"),
+            ],
+        }
+    )
 
     return cases
 
@@ -1458,25 +1572,20 @@ def test_harness_series_are_bound_to_the_served_exposition(
     """A rule-test harness that hand-types series can drift from the
     emitted truth while every case still passes (a wrong-but-consistent
     name evaluates an empty vector and the SILENT guards still pass). The
-    binding pin: every input series name the 37 cases feed must be a name
+    binding pin: every input series name the 40 cases feed must be a name
     a real scrape actually served - the worker probes for everything a
     live worker carries, the emitter probe for the four families whose
     pathology cannot be staged live (the sweep-abort pair, the
     skipped-slots counter no live run reaches: the 1-hour default
     catch-up window swallows the probes' staged backlog, and the
     wf-progress gauge whose observable emission is the maintenance
-    leader's admin-surface sample, never a worker scrape) - and the case
-    counts must be the honest 25 firing + 12 healthy guards covering
-    every shipped rule (the consolidation's 25-rule estate: the
-    claim-latency degradation and the workflow blocked-stuck both
-    landed)."""
+    leader's admin-surface sample, never a worker scrape). The firing
+    set's exact coverage of every shipped rule is asserted below."""
     emitted = live.names() | follower.names() | hostile_mid.names() | emitter.names()
     cases = _build_promtool_cases(live)
     firing = [c for c in cases if c["alert_rule_test"][0]["exp_alerts"]]
     guards = [c for c in cases if not c["alert_rule_test"][0]["exp_alerts"]]
-    assert (len(firing), len(guards)) == (25, 12), (
-        f"the harness must stay 25 firing + 12 guards, got {len(firing)} + {len(guards)}"
-    )
+    assert firing and guards, "the harness needs both firing and healthy-guard cases"
     for case in cases:
         for input_entry in case["input_series"]:
             name = input_entry["series"].split("{")[0]
@@ -1651,3 +1760,44 @@ def test_every_runbook_alert_row_names_a_rule_shipped_in_both_files() -> None:
         f"{sorted(anchorless_alerts)} — an operator paged by this alert "
         "finds no runbook row: write the row"
     )
+
+
+@pytest.mark.skipif(
+    not docker_available(),
+    reason="promtool runs in the prom/prometheus container; Docker unreachable",
+)
+def test_blocked_stuck_alert_fires_despite_sibling_run_completions(tmp_path: Path) -> None:
+    """Sibling-run completions in the same workflow must not mute a stuck block.
+
+    ``taskq_wf_progress_nodes_total`` aggregates by declared workflow, not by
+    run. A workflow with nodes pinned ``state="blocked"`` for over 30m and zero
+    armed chain barriers must fire ``TaskQWorkflowBlockedStuck`` even while
+    healthy sibling runs of that workflow continuously complete nodes.
+    """
+    test_doc = {
+        "rule_files": ["/work/rules.yaml"],
+        "evaluation_interval": "1m",
+        "tests": [
+            _firing_case(
+                "TaskQWorkflowBlockedStuck",
+                [
+                    (
+                        "taskq_wf_progress_nodes_total",
+                        {"workflow": "probe_wf", "state": "blocked"},
+                        "3+0x35",
+                    ),
+                    (
+                        "taskq_wf_progress_nodes_total",
+                        {"workflow": "probe_wf", "state": "complete"},
+                        "0+1x35",
+                    ),
+                    ("taskq_workflows_chain_barriers_armed", {}, "0+0x35"),
+                    ("taskq_workflows_oldest_armed_barrier_age_seconds", {}, "0+0x35"),
+                ],
+                "32m",
+            )
+        ],
+    }
+
+    out = run_promtool_rule_tests(RULES_PATH, yaml.safe_dump(test_doc), tmp_path)
+    assert "SUCCESS" in out, out

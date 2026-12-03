@@ -119,6 +119,7 @@ from taskq.backend._sql import (
     strip_sql_comments,
 )
 from taskq.backend._sql_fragments import (
+    CALLER_EMIT_HOLD_ROW_SQL,
     DEADLINE_EXCEEDED_MESSAGE,
     RECLAIM_CANCEL_LADDER_SQL,
     WORKFLOW_NODE_ROW_SQL,
@@ -127,6 +128,7 @@ from taskq.backend._sql_fragments import (
 )
 from taskq.backend._txn_gucs import bounded_batch_gucs, is_transaction_timeout
 from taskq.constants import (
+    DEFAULT_CLAIM_LEASE,
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
@@ -143,6 +145,7 @@ from taskq.constants import (
 from taskq.obs import (
     get_logger,
     log_state_change,
+    record_caller_page_deferrals,
     record_deadline_exceeded_swept,
     record_reclaimed_jobs,
     record_sweep_unexpected_error,
@@ -153,6 +156,7 @@ __all__ = [
     "WORKFLOW_NODE_ROW_SQL",
     "_RECLAIM_DISPOSITIONS",
     "_RECLAIM_UNKNOWN_DISPOSITION",
+    "_SWEEP_1_DEFERRAL_SQL",
     "_SWEEP_1_SQL",
     "_SWEEP_2_SQL",
     "_SWEEP_3_SQL",
@@ -663,6 +667,10 @@ WITH lease_arm AS MATERIALIZED (
     SELECT id, 'lock_expired'::text AS reason
     FROM "{schema}".jobs
     WHERE status = 'running'
+      -- A caller-held page is the deferral statement's cohort, never this
+      -- one's: its mark means the lease froze under an open caller
+      -- transaction, which is a grant, not a reclaim (_SWEEP_1_DEFERRAL_SQL).
+      AND NOT {caller_emit_hold}
       AND lock_expires_at < statement_timestamp()
       -- The mark rides EITHER carrier (the estate's fences read both:
       -- the column and the metadata stamp a cancel writes beside it),
@@ -683,6 +691,8 @@ heartbeat_arm AS MATERIALIZED (
     SELECT id, 'heartbeat_timeout'::text AS reason
     FROM "{schema}".jobs
     WHERE status = 'running'
+      -- The lease arm's caller-held exclusion, same contract.
+      AND NOT {caller_emit_hold}
       AND heartbeat_timeout > interval '0'
       AND lock_expires_at >= statement_timestamp()
       AND last_heartbeat_at < statement_timestamp()
@@ -697,11 +707,28 @@ heartbeat_arm AS MATERIALIZED (
     LIMIT $3
     FOR UPDATE SKIP LOCKED
 ),
-snap AS (
+snap AS MATERIALIZED (
     SELECT * FROM lease_arm
     UNION ALL
     SELECT * FROM heartbeat_arm
-)
+),
+-- THE CALLER-HELD PAGE IS NOT A CANDIDATE HERE. A caller-owned emit writes
+-- its page inside a transaction the caller owns, and that same row write (the
+-- fence + the reservation conversion + the claim's lease stamp) is a WRITE
+-- LOCK held until the caller commits. The holder's heartbeat therefore cannot
+-- renew that row while the transaction is open -- its renewal is SKIP LOCKED,
+-- which is exactly what keeps a caller hold from stalling or isolating the
+-- beat -- so the lease FREEZES at the emit instant. A caller that keeps
+-- working past it and commits leaves a durable page beside a lapsed lease. No
+-- commit-time hook can restamp it from inside that transaction (Postgres has
+-- none a caller cannot force: a DEFERRABLE INITIALLY DEFERRED trigger fires
+-- early on ``SET CONSTRAINTS ALL IMMEDIATE``), so the reclaim is the owner
+-- that must not read this lapse as abandonment. The mark the emit rides
+-- (``wf_caller_emit_hold``, committed and rolled back with the page) excludes
+-- the row from both arms above; the deferral grant is its own statement
+-- (_SWEEP_1_DEFERRAL_SQL), run in this same transaction, so a wave of marked
+-- rows can never consume the window that reclaimable rows need.
+reclaimed AS (
 UPDATE "{schema}".jobs j
 SET status = CASE
         -- Operator intent outranks retry budget. The cancel arm is
@@ -827,7 +854,9 @@ RETURNING j.id, j.status, j.attempt, j.started_at, j.actor,
           -- row on purpose: no SET arm of this statement touches them, so the
           -- two versions are the same value and an OLD read would only spell
           -- the same thing twice.
-          snap.reason AS reclaim_reason, clock_timestamp() AS now_ts"""
+          snap.reason AS reclaim_reason, clock_timestamp() AS now_ts
+)
+SELECT * FROM reclaimed"""
 
 #: The sweep with its shared fragments bound, still carrying ``{schema}``
 #: for the caller. The fragments are substituted by name rather than
@@ -835,9 +864,11 @@ RETURNING j.id, j.status, j.attempt, j.started_at, j.actor,
 #: and tests render it with ``.format(schema=...)`` and nothing else.
 #: ``$4`` is the effective-cap ceiling (max_retry_backoff, seconds), the
 #: statement's fourth parameter after the two grace intervals and the
-#: batch LIMIT.
+#: batch LIMIT. A caller-held page is not this statement's cohort at all —
+#: it is granted its lease by :data:`_SWEEP_1_DEFERRAL_SQL`.
 _SWEEP_1_SQL = (
     _SWEEP_1_BODY.replace("{has_budget}", _RECLAIM_HAS_BUDGET_SQL)
+    .replace("{caller_emit_hold}", CALLER_EMIT_HOLD_ROW_SQL)
     .replace("{workflow_node}", WORKFLOW_NODE_ROW_SQL)
     .replace("{reclaim_delay}", _RECLAIM_DELAY_SQL)
     .replace("{max_backoff_seconds}", "$4")
@@ -846,6 +877,77 @@ _SWEEP_1_SQL = (
     .replace("{heartbeat_timeout_message}", _ATTEMPT_MESSAGES["heartbeat_timeout"])
     .replace("{worker_crashed_class}", ERROR_CLASS_WORKER_CRASHED)
 )
+
+#: The caller-held page's deferral grant — the reclaim's sibling statement,
+#: run in the same batch transaction. A marked row's lease froze under a
+#: caller-owned transaction that held its row lock (see the ``reclaimed``
+#: note above), so it is not abandoned: it is handed exactly one ordinary
+#: lease and loses the mark. The holder's next due renewal then keeps the row
+#: alive on its own; a holder that never renews sees it reclaimed one lease
+#: later, when the granted lease lapses with the mark already gone.
+#:
+#: Two disjoint arms mirror the reclaim's, restricted to marked rows, each
+#: with its own ORDER BY + LIMIT so the candidate set is its own index-ordered
+#: window (never displacing a reclaimable row from the reclaim's window):
+#: ``$1`` is the batch LIMIT per arm and ``$2`` the granted lease in seconds.
+#: One call grants at most ``2 x batch_size`` rows. Both arms exclude a
+#: cancel-flagged row exactly as the reclaim arms do — a cancel-flagged
+#: workflow row is the workflow estate's, and a grant would spend its mark on
+#: a row already destined for the cancelled-claim arm. No attempt and no event
+#: is written (a grant is not a terminal); the ``id`` + ``actor`` RETURNING is
+#: what lets the caller count and log the deferral, which would otherwise be
+#: invisible except as a lease that moved.
+_SWEEP_1_DEFERRAL_SQL = """\
+-- Caller-held pages granted one lease instead of being reclaimed. Rows
+-- carrying the emit's hold mark are excluded from the reclaim arms; this
+-- statement is the grant those rows get instead (bounded LIMIT per arm).
+--
+-- The hold predicate is wrapped in ``IS TRUE`` deliberately: it implies the
+-- workflow-node partial indexes (it names ``metadata ? 'flow_id'`` and
+-- ``step_key``), and left bare the planner fractional-walks
+-- ``jobs_wf_flow_nodes_idx`` filtering for the rare marked row instead of
+-- seeking this arm's own range (measured in the index audit). Wrapped, the
+-- mark stays a filter over the range-served window, so each arm is bounded by
+-- its ORDER BY key + LIMIT exactly like the reclaim's own arms.
+WITH lease_deferral AS MATERIALIZED (
+    SELECT id
+    FROM "{schema}".jobs
+    WHERE status = 'running'
+      AND ({caller_emit_hold}) IS TRUE
+      AND lock_expires_at < statement_timestamp()
+      AND NOT metadata ? 'cancel_phase'
+      AND cancel_phase = 0
+    ORDER BY lock_expires_at
+    LIMIT $1
+    FOR UPDATE SKIP LOCKED
+),
+heartbeat_deferral AS MATERIALIZED (
+    SELECT id
+    FROM "{schema}".jobs
+    WHERE status = 'running'
+      AND ({caller_emit_hold}) IS TRUE
+      AND heartbeat_timeout > interval '0'
+      AND lock_expires_at >= statement_timestamp()
+      AND last_heartbeat_at < statement_timestamp()
+      AND last_heartbeat_at + heartbeat_timeout < statement_timestamp()
+      AND NOT metadata ? 'cancel_phase'
+      AND cancel_phase = 0
+    ORDER BY last_heartbeat_at
+    LIMIT $1
+    FOR UPDATE SKIP LOCKED
+),
+deferral AS MATERIALIZED (
+    SELECT * FROM lease_deferral
+    UNION ALL
+    SELECT * FROM heartbeat_deferral
+)
+UPDATE "{schema}".jobs AS j
+SET last_heartbeat_at = clock_timestamp(),
+    lock_expires_at = clock_timestamp() + make_interval(secs => $2::double precision),
+    metadata = j.metadata - 'wf_caller_emit_hold'
+FROM deferral
+WHERE j.id = deferral.id
+RETURNING j.id, j.actor""".replace("{caller_emit_hold}", CALLER_EMIT_HOLD_ROW_SQL)
 
 # The failure message is substituted by name from the shared constant (the
 # _SWEEP_1_BODY fragment mechanism): the row's text is the one message the
@@ -1595,6 +1697,7 @@ async def sweep_expired_locks(
     batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
     statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     max_retry_backoff: timedelta = DEFAULT_MAX_RETRY_BACKOFF,
+    claim_lease: timedelta = DEFAULT_CLAIM_LEASE,
 ) -> int:
     """Sweep 1: reclaim running jobs whose holder broke its liveness
     promise, one bounded batch per eligibility arm per call.
@@ -1605,7 +1708,8 @@ async def sweep_expired_locks(
     ``heartbeat_timeout`` while the lease is still valid (the per-job
     promise, the shorter of the two deadlines governs). One call
     transitions at most ``2 x batch_size`` rows (each arm's snap carries
-    its own LIMIT) in one short transaction (server-side
+    its own LIMIT) and grants a further ``2 x batch_size`` caller-held
+    pages their deferral lease in one short transaction (server-side
     ``statement_timeout`` included); repeated calls drain the eligible
     backlog a batch at a time.  For each reclaimed job:
 
@@ -1624,6 +1728,20 @@ async def sweep_expired_locks(
       and *max_retry_backoff*, the operator's global ceiling, the same
       effective cap the failure path's ``compute_backoff`` applies.
     - Otherwise: transition to ``'crashed'``.
+
+    One shape is NOT reclaimed by either deadline arm: a running row
+    carrying the caller-owned emit's mark (``wf_caller_emit_hold``). A
+    caller's transaction holds that row's write lock until it commits, so
+    the holder's heartbeat cannot renew it and its lease freezes at the
+    emit instant; a caller that keeps working past the lease therefore
+    commits a durable page beside a lapsed lease. The row is granted one
+    ordinary lease (``claim_lease``, the same two stamps a heartbeat
+    makes) and loses the mark instead of being re-pended -- the holder's
+    next renewal keeps it alive, and a holder that never renews sees it
+    reclaimed one lease later. The grant is its own bounded statement
+    (:data:`_SWEEP_1_DEFERRAL_SQL`), so marked rows never occupy the
+    reclaim arms' window: a wave of them cannot report zero reclaimed
+    while a reclaimable backlog waits behind it.
 
     Both terminal branches set ``finished_at = clock_timestamp()``; the
     re-pend branch leaves it NULL. The cancel columns are reset only on
@@ -1716,8 +1834,15 @@ async def sweep_expired_locks(
     require_schema(schema)
     validate_positive("batch_size", batch_size)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
+    if claim_lease <= timedelta(0):
+        raise ValueError(
+            f"claim_lease must be a positive duration; got {claim_lease!r}. "
+            "A non-positive deferral would spend the caller-page hold mark "
+            "while leaving the row immediately reclaimable."
+        )
 
     sql = _render_sweep_sql(_SWEEP_1_SQL, schema)
+    deferral_sql = _render_sweep_sql(_SWEEP_1_DEFERRAL_SQL, schema)
     attempt_sql = _render_sweep_sql(_SWEEP_1_ATTEMPTS_BATCH_SQL, schema)
     event_sql = _render_sweep_sql(INSERT_EVENTS_DETAIL_BATCH_SQL, schema)
 
@@ -1729,14 +1854,26 @@ async def sweep_expired_locks(
     # are what the batching exists to remove.
     reclaim_counts: Counter[tuple[str, str]] = Counter()
 
-    # Fetch + the attempts INSERT + the events INSERT + the wake notify: the
-    # batch's four statements size its cumulative transaction_timeout.
+    # The reclaim fetch + the deferral grant + the attempts INSERT + the
+    # events INSERT + the wake notify: the batch's five statements size its
+    # cumulative transaction_timeout.
     async with bounded_batch_gucs(
-        conn, statement_timeout_ms=statement_timeout_ms, statement_count=4
+        conn, statement_timeout_ms=statement_timeout_ms, statement_count=5
     ):
         rows = await conn.fetch(
-            sql, cancel_grace, cleanup_grace, batch_size, max_retry_backoff.total_seconds()
+            sql,
+            cancel_grace,
+            cleanup_grace,
+            batch_size,
+            max_retry_backoff.total_seconds(),
         )
+
+        # THE CALLER-HELD PAGE'S OWN WINDOW: a grant writes no attempt and no
+        # event, and the wake notify belongs to a real reclaim. It is its own
+        # bounded statement so a wave of marked rows can never fill the
+        # reclaim's LIMIT window and report zero over a reclaimable backlog.
+        deferred_rows = await conn.fetch(deferral_sql, batch_size, claim_lease.total_seconds())
+        deferred_counts: Counter[str] = Counter(str(row["actor"]) for row in deferred_rows)
 
         if rows:
             job_ids: list[JobId] = []
@@ -1844,8 +1981,24 @@ async def sweep_expired_locks(
             count=len(reclaimed),
             schema=schema,
         )
+    # The deferral is its own signal: the row was NOT reclaimed, it was handed
+    # one lease because the caller page that held it has since committed and
+    # left an expired, unrenewed lease behind (a still-open caller transaction
+    # is stepped over by the candidate lock, so its mark is invisible here).
+    # Counting it beside the reclaims (or not at all) hid a fleet slowly
+    # accumulating pages it cannot renew. It also writes no wake notify:
+    # nothing became dispatchable.
+    for actor_name, deferred in deferred_counts.items():
+        record_caller_page_deferrals(actor=actor_name, count=deferred)
+    if deferred_counts:
+        logger.info(
+            "recovery_reclaim_deferred",
+            kind="recovery_reclaim_deferred",
+            count=sum(deferred_counts.values()),
+            schema=schema,
+        )
 
-    return len(rows)
+    return len(reclaimed)
 
 
 async def sweep_deadline_exceeded(

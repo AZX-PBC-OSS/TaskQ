@@ -330,6 +330,19 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         # without scanning the live workflow population or crossing
         # jit_above_cost.
         "jobs_wf_root_retention_idx",
+        # 01.00.45_01.._04 (pre): the chain barrier's four partial indexes,
+        # one build per file — the armed-barrier probe's marker-keyed
+        # (flow uuid, id) lookup, the
+        # crash healer's id-ordered walk of that same population (the walk
+        # seeks past a persisted cursor, so id must lead), the drain-tail
+        # live-step probe's (flow uuid, step_key, id) backward scan, and the
+        # static-node probe that resolves a chain source (or the cursor row)
+        # without walking jobs_pkey across newer estate rows. All are
+        # index-only additions (no ALTER TABLE).
+        "jobs_wf_chain_barrier_idx",
+        "jobs_wf_chain_barrier_walk_idx",
+        "jobs_wf_active_step_idx",
+        "jobs_wf_static_step_idx",
     }
 )
 _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(

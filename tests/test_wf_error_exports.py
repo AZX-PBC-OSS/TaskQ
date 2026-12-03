@@ -168,3 +168,24 @@ def test_child_workflow_no_terminal_error_is_a_top_level_workflow_export() -> No
     assert "ChildWorkflowNoTerminalError" in wf.__all__
     assert ChildWorkflowNoTerminalError is childflow.ChildWorkflowNoTerminalError
     assert issubclass(ChildWorkflowNoTerminalError, ChildWorkflowUnknownError)
+
+
+def test_emit_transaction_error_is_a_top_level_workflow_export() -> None:
+    """``EmitTransactionError`` is re-exported from ``taskq.workflows`` as a ``WorkflowRunError``."""
+    import taskq.workflows as wf
+    import taskq.workflows.api._runner_errors as runner_errors
+    from taskq.workflows import EmitTransactionError, WorkflowRunError
+
+    assert "EmitTransactionError" in wf.__all__
+    assert EmitTransactionError is runner_errors.EmitTransactionError
+    assert issubclass(EmitTransactionError, WorkflowRunError)
+
+
+def test_the_deterministic_ladder_classes_include_emit_transaction_error() -> None:
+    """``EmitTransactionError`` is registered as deterministic so it fails immediately without retry."""
+    from taskq.workflows import EmitTransactionError
+    from taskq.workflows.api._runner_ladder import (
+        _deterministic_classes,  # pyright: ignore[reportPrivateUsage]  # Why: the tuple IS the contract this pin guards.
+    )
+
+    assert EmitTransactionError in _deterministic_classes()

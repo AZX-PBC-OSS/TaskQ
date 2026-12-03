@@ -11,9 +11,11 @@ from typing import Final, Literal, get_args
 from uuid import UUID
 
 __all__ = [
+    "ChainBarrierConservationError",
     "ClaimEpochMissingError",
     "DuplicateSubstepError",
     "EmitOutsideChainSourceError",
+    "EmitTransactionError",
     "RootMissingSeat",
     "RunReservationAncestorConflictError",
     "SkippedFanOutSourceError",
@@ -219,6 +221,33 @@ class EmitOutsideChainSourceError(WorkflowRunError):
             self.__cause__ = cause
 
 
+class EmitTransactionError(WorkflowRunError):
+    """The connection passed to ``ctx.emit_batch(conn=…)`` / ``ctx.cursor(conn=…)``
+    cannot carry the emit's checkpoint, so nothing was attempted.
+
+    The caller-owned emit joins the CALLER's transaction: its preflight must
+    prove, before any lock or write, that the connection is an ``asyncpg``
+    connection (or pool proxy) that is open, inside a transaction, at
+    ``read committed``, writable, and connected to this workflow's own
+    database. A wrapper (a SQLAlchemy ``AsyncConnection``, an ORM session
+    connection), an autocommit connection, a snapshot-isolation or read-only
+    transaction, a closed connection and a wrong-database connection are all
+    refused here — writing the page into another database, or making capacity
+    and claim-fence decisions from a stale snapshot, would be silent data
+    loss, not an error.
+
+    DETERMINISTIC BY CONSTRUCTION (registered in
+    :func:`_deterministic_classes`): no retry, re-run, or later tick can turn
+    a wrapper into an ``asyncpg`` connection, widen an isolation level, or
+    move a connection to another database, so the ladder's retry budget is
+    never spent — and it is never a capacity park. The node terminal-FAILS on
+    the attempt with this class on the record and the remedy in the message.
+    A connection that merely cannot ANSWER the preflight (a transport fault, an
+    already-aborted caller transaction) is deliberately not dressed as this
+    class: it propagates as itself so the ordinary retry/reclaim machinery owns
+    it."""
+
+
 class SkippedFanOutSourceError(WorkflowRunError):
     """A ``skip=``-carrying node that owns a FORK reached execution: the
     dispatch-time skip would finalize the source ``succeeded`` with
@@ -324,6 +353,21 @@ class _RouteForkMissingError(RuntimeError):  # pyright: ignore[reportUnusedClass
     fences is ever wrong, the refusal lands on the deterministic terminal
     (the named class on the row, the retry ladder unburned) instead of
     escaping the machinery boundary as an unnamed ``running`` row."""
+
+
+class ChainBarrierConservationError(WorkflowRunError):
+    """A ``chain_barrier`` body found its drained chain's records do not
+    reconcile: a record's chain row is still live, an emitted record has no
+    chain rows (or a chain row exists for a record the source never emitted),
+    or the per-record verdicts do not partition the emitted total.
+
+    The barrier is fail-closed: its whole contract is that the summary handed
+    downstream accounts for every emitted record exactly once, so a chain that
+    does not reconcile fails the barrier instead of reporting an accounting
+    that does not add up. DETERMINISTIC BY CONSTRUCTION (registered in
+    ``_deterministic_classes``): the rows are the record, and re-running the
+    body reads the same rows — the ladder's retry budget is never spent on it.
+    The message names the violated conservation fact and the source key."""
 
 
 class WorkflowRootMissingError(WorkflowRunError):

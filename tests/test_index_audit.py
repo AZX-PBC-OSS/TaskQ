@@ -57,6 +57,7 @@ from taskq.actor_config_ops import (
 )
 from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL
 from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: pinning the exact production statements is the point of these tests; redefining them here would let the pins drift from the SQL that actually runs.
+    _SWEEP_1_DEFERRAL_SQL,
     _SWEEP_1_SQL,
     _SWEEP_2_SQL,
     _SWEEP_3_SQL,
@@ -68,6 +69,7 @@ from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Wh
 )
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    DEFAULT_CLAIM_LEASE,
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_PRUNE_BATCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the production batch/retention the daily prune runs with; the corpus is seeded around them.
     DEFAULT_PRUNE_RETENTION,  # pyright: ignore[reportPrivateUsage]  # Why: same.
@@ -193,6 +195,36 @@ def _assert_index_cond(plan: str, index: str, cond_substring: str) -> None:
     assert cond_lines and any(cond_substring in line for line in cond_lines), (
         f"expected an Index Cond containing {cond_substring!r} on {index}; a "
         f"bound that only appears as a Filter is not index-served:\n{plan}"
+    )
+
+
+def _assert_index_scan_with_cond(plan: str, index: str, cond_substring: str) -> None:
+    """*index* must be scanned, and *cond_substring* must ride THAT scan's own
+    Index Cond line.
+
+    A plan-wide ``index in plan`` plus ``any Index Cond contains the bound``
+    accepts a bound belonging to a sibling arm's scan - which is exactly the
+    ambiguity a multi-armed statement (sweep 1's two arms, the deferral grant's
+    two windows) introduces: one arm's bound can vouch for the other arm's
+    index. The text plan indents a node's Cond lines under it, so pairing the
+    index with the cond inside one node block proves the bound is index-served
+    by that scan."""
+    lines = plan.splitlines()
+    for position, line in enumerate(lines):
+        if f"Index Scan using {index}" not in line and f"Bitmap Index Scan on {index}" not in line:
+            continue
+        indent = len(line) - len(line.lstrip())
+        for follow in lines[position + 1 :]:
+            if not follow.strip():
+                continue
+            if len(follow) - len(follow.lstrip()) <= indent:
+                break
+            if follow.strip().startswith("Index Cond:") and cond_substring in follow:
+                return
+    raise AssertionError(
+        f"expected an Index Cond containing {cond_substring!r} on the scan of "
+        f"{index} itself; a bound that only appears as a Filter (or under a "
+        f"sibling scan) is not index-served by this index:\n{plan}"
     )
 
 
@@ -625,10 +657,10 @@ async def audit_schema(pg_dsn: str) -> Any:
         await conn.close()
 
 
-async def test_sweep_1_snap_is_index_bounded(audit_schema: Any, pg_dsn: str) -> None:
-    """Sweep 1's snap must seek jobs_running_lock_expires_idx with the
-    expiry range as an Index Cond (statement_timestamp() is STABLE; the
-    old clock_timestamp() bound filtered a whole-table seq walk)."""
+async def test_sweep_1_arms_and_deferral_grant_are_index_bounded(
+    audit_schema: Any, pg_dsn: str
+) -> None:
+    """Each sweep-1 candidate arm rides its own partial index, never Seq Scan."""
     schema, _ = audit_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -640,47 +672,39 @@ async def test_sweep_1_snap_is_index_bounded(audit_schema: Any, pg_dsn: str) -> 
             100,
             DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
         )
-        _assert_index_cond(
+        _assert_index_scan_with_cond(
             plan,
             "jobs_running_lock_expires_idx",
             "(lock_expires_at < statement_timestamp())",
         )
-    finally:
-        await conn.close()
-
-
-async def test_sweep_1_heartbeat_arm_is_index_bounded(audit_schema: Any, pg_dsn: str) -> None:
-    """Sweep 1's heartbeat arm (the per-job ``heartbeat_timeout``
-    disjunct) must seek jobs_running_heartbeat_deadline_idx - partial on
-    ``status='running' and heartbeat_timeout IS not NULL`` - with
-    ``last_heartbeat_at < statement_timestamp()`` as an Index Cond.
-
-    The row-exact deadline (``last_heartbeat_at + heartbeat_timeout``)
-    cannot be an index condition (the bound is row-dependent, and
-    timestamptz+interval is STABLE so no expression index exists), so
-    the arm's necessary condition - a heartbeat at all in the past - is
-    stated explicitly to give the partial index its range bound, and the
-    ORDER BY last_heartbeat_at pins the scan to that index's key order
-    (the ORDER-BY-pins-the-scan rule the sibling sweeps follow). Without
-    the index the or's second arm degrades every sweep tick to a filter
-    over the whole running set - the exact whole-table-walk class this
-    audit family exists to prevent."""
-    schema, _ = audit_schema
-    conn = await asyncpg.connect(pg_dsn)
-    try:
-        plan = await _explain(
-            conn,
-            _SWEEP_1_SQL.format(schema=schema),
-            timedelta(seconds=30),
-            timedelta(seconds=10),
-            100,
-            DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
-        )
-        _assert_index_cond(
+        # The row-exact heartbeat deadline is row-dependent; the partial
+        # index's necessary past-heartbeat range is the indexable condition.
+        _assert_index_scan_with_cond(
             plan,
             "jobs_running_heartbeat_deadline_idx",
             "(last_heartbeat_at < statement_timestamp())",
         )
+        assert "Seq Scan on jobs" not in plan, plan
+
+        # The separate deferral statement gets the same per-scan audit: a
+        # marked wave cannot fill either reclaim arm's bounded window.
+        deferral_plan = await _explain(
+            conn,
+            _SWEEP_1_DEFERRAL_SQL.format(schema=schema),
+            100,
+            DEFAULT_CLAIM_LEASE.total_seconds(),
+        )
+        _assert_index_scan_with_cond(
+            deferral_plan,
+            "jobs_running_lock_expires_idx",
+            "(lock_expires_at < statement_timestamp())",
+        )
+        _assert_index_scan_with_cond(
+            deferral_plan,
+            "jobs_running_heartbeat_deadline_idx",
+            "(last_heartbeat_at < statement_timestamp())",
+        )
+        assert "Seq Scan on jobs" not in deferral_plan, deferral_plan
     finally:
         await conn.close()
 
@@ -1438,11 +1462,11 @@ async def test_archive_candidate_root_child_hold_uses_flow_index(
 ) -> None:
     """One eligible root must probe its own flow, not the active fleet.
 
-    The held-root CTE's child probe is a correlated scalar on the flow/status
-    expression index (``jobs_wf_flow_nodes_idx``): one bounded seek per
-    candidate root. The held set itself rides ``jobs_wf_root_retention_idx``,
-    and its exclusion from the outer window is the hashed subplan — the child
-    scan is never decorrelated across the live workflow population.
+    The held-root CTE's child probe is a correlated scalar on a flow-led live
+    index (``jobs_wf_active_step_idx``): one bounded seek per candidate root.
+    The held set itself rides ``jobs_wf_root_retention_idx``, and its
+    exclusion from the outer window is the hashed subplan — the child scan is
+    never decorrelated across the live workflow population.
     """
     schema = prune_audit_schema
     conn = await asyncpg.connect(pg_dsn)
@@ -1501,12 +1525,10 @@ async def test_archive_candidate_root_child_hold_uses_flow_index(
         assert "jobs_wf_root_retention_idx" in plan, (
             "the held-root set no longer rides the root-only retention index:\n" + plan
         )
-        _assert_index_cond_line(
-            plan,
-            "jobs_wf_flow_nodes_idx",
-            "metadata ->> 'flow_id'",
-            "status",
-        )
+        # The probe rides the live-step partial index: its population is the
+        # run's live workflow rows, so the live-status restriction is the
+        # index's own predicate rather than an Index Cond.
+        _assert_index_cond_line(plan, "jobs_wf_active_step_idx", "metadata ->> 'flow_id'")
     finally:
         await tx.rollback()
         await conn.close()
@@ -1521,7 +1543,7 @@ async def test_archive_candidate_root_hold_row_work_is_bounded_by_roots(
     A decorrelated hold would hash every active workflow row into a ``= ANY``
     set; the held-root CTE instead evaluates its correlated scalar once per
     terminal-aged root. With one finished root and thousands of unrelated
-    live children, the flow-index probe's ``Actual Loops`` must equal the
+    live children, the flow-led probe's ``Actual Loops`` must equal the
     candidate roots (one), not the live population.
     """
     schema = prune_audit_schema
@@ -1592,9 +1614,9 @@ async def test_archive_candidate_root_hold_row_work_is_bounded_by_roots(
             node
             for node in _plan_nodes(plan)
             if node.get("Relation Name") == "jobs"
-            and node.get("Index Name") == "jobs_wf_flow_nodes_idx"
+            and node.get("Index Name") == "jobs_wf_active_step_idx"
         ]
-        assert child_probe, "the held CTE's child probe left the flow index"
+        assert child_probe, "the held CTE's child probe left the live-step index"
         child_row_work = sum(
             float(node.get("Actual Rows") or 0) * float(node.get("Actual Loops") or 0)
             for node in child_probe

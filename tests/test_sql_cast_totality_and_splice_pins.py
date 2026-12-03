@@ -48,7 +48,7 @@ import pytest
 from taskq._ids import new_uuid
 from taskq.backend._sql import CANCEL_ESCALATION_SQL, POLL_CANCEL_FLAGS_SQL, READ_CANCEL_RECORD_SQL
 from taskq.backend._sql_templates import render as render_templates
-from taskq.backend._sweeps import _SWEEP_1_SQL
+from taskq.backend._sweeps import _SWEEP_1_DEFERRAL_SQL, _SWEEP_1_SQL
 from taskq.worker._leader_sweeps import _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE
 from taskq.worker.heartbeat import (
     _RECONCILE_LOST_CLAIMS_SQL_TEMPLATE,
@@ -227,6 +227,7 @@ async def test_every_spliced_maintenance_statement_prepares(
     templates = render_templates(wf_schema)
     statements: dict[str, str] = {
         "sweep_1": _SWEEP_1_SQL.format(schema=wf_schema),
+        "sweep_1_deferral": _SWEEP_1_DEFERRAL_SQL.format(schema=wf_schema),
         "reconcile_lost_claims": _RECONCILE_LOST_CLAIMS_SQL_TEMPLATE.format(schema=wf_schema),
         "select_running_jobs": _SELECT_RUNNING_JOBS_SQL_TEMPLATE.format(schema=wf_schema),
         "running_lease_expired": _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE.format(schema=wf_schema),
@@ -348,9 +349,10 @@ async def test_the_cancelled_claim_recovery_read_is_index_bounded(
     ``CANCELLED_CLAIM_CANDIDATES_SQL`` is the ONLY owner of a cancel-marked workflow
     node past the grace ladder, and it runs on every leader maintenance tick. Its
     predicate is an ``OR`` of two row-dependent deadlines, so no range index can serve
-    it; what must bound the scan is the node partial index
-    (``jobs_wf_flow_nodes_idx``, ``WHERE step_key IS NOT NULL AND metadata ?
-    'flow_id'``) whose conjuncts the statement restates. The seed is the estate's
+    it; what must bound the scan is the live-step partial index
+    (``jobs_wf_active_step_idx``, ``WHERE status IN ('pending', 'scheduled',
+    'running') AND step_key IS NOT NULL AND metadata ? 'flow_id'``) whose
+    conjuncts the statement restates. The seed is the estate's
     fleet ratio — a handful of eligible nodes among thousands of rows that must not
     match — because on a dense-fleet fixture a ``jobs_pkey`` walk with the whole
     predicate in ``Filter`` would look acceptable.
@@ -434,9 +436,9 @@ async def test_the_cancelled_claim_recovery_read_is_index_bounded(
         "the cancelled-claim recovery read seq-scans the fleet table on every leader "
         f"tick (it must stay inside the node partial index): {type_counts}"
     )
-    node_scans = [node for node in nodes if node.get("Index Name") == "jobs_wf_flow_nodes_idx"]
+    node_scans = [node for node in nodes if node.get("Index Name") == "jobs_wf_active_step_idx"]
     assert node_scans, (
-        "the recovery read does not walk jobs_wf_flow_nodes_idx — its node conjuncts no "
+        "the recovery read does not walk jobs_wf_active_step_idx — its node conjuncts no "
         f"longer bound the population (nodes: {type_counts})"
     )
     assert node_scans[0]["Actual Rows"] == expired_nodes, (

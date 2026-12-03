@@ -104,6 +104,27 @@ _EXPECTED_FLOW_FILTER = "(j.metadata->>'flow_id')::uuid = p_root"
 #: The trigger object's full WHEN clause (C4 item 4's written literal).
 _EXPECTED_TRIGGER_WHEN = "WHEN (OLD.status = 'scheduled' AND NEW.status = 'pending')"
 
+#: Written literal for the ``pg_catalog``-qualified park predicate used on
+#: caller-owned connections whose ``search_path`` may shadow operators.
+_EXPECTED_COMPLETE_J_CALLER_SAFE = (
+    "j.status OPERATOR(pg_catalog.=) 'scheduled' "
+    'AND j.metadata OPERATOR(pg_catalog.@>) \'{"blocking_reason":"backpressure"}\'::pg_catalog.jsonb '
+    "AND j.metadata OPERATOR(pg_catalog.@>) "
+    '\'{"wf_deferral":{"signal":"EmitBackpressure","consume_budget":false,"attempt":0}}\'::pg_catalog.jsonb '
+    'AND j.metadata OPERATOR(pg_catalog.@>) \'{"wf_emit_backpressure":{"version":1}}\'::pg_catalog.jsonb '
+    "AND j.step_key IS NOT NULL "
+    "AND j.step_key OPERATOR(pg_catalog.<>) '__flow__' "
+    "AND j.metadata OPERATOR(pg_catalog.?) 'flow_id'"
+)
+
+_CALLER_SAFE_OPERATOR_INVERSE = (
+    (" OPERATOR(pg_catalog.=) ", " = "),
+    (" OPERATOR(pg_catalog.@>) ", " @> "),
+    (" OPERATOR(pg_catalog.<>) ", " <> "),
+    (" OPERATOR(pg_catalog.?) ", " ? "),
+    ("::pg_catalog.jsonb", "::jsonb"),
+)
+
 
 def _undouble(text: str) -> str:
     """The doubled-brace encoding's exact inverse (a sequential pairwise
@@ -277,6 +298,29 @@ class TestParkPredicateParity:
         assert "status = 'scheduled'" not in span, (
             "the complete predicate's status leg is forbidden in the sweep's exclusion"
         )
+
+
+class TestCallerSafeRendering:
+    """Verify ``pg_catalog``-qualified park predicates and caller-run emit admission SQL."""
+
+    def test_caller_safe_predicate_is_the_written_qualified_literal(self) -> None:
+        from taskq.backend._sql_fragments import emit_park_predicate_qualified
+
+        rendered = emit_park_predicate_qualified("j")
+        assert _canon(rendered) == _canon(_EXPECTED_COMPLETE_J_CALLER_SAFE), rendered
+
+    def test_caller_safe_predicate_inverts_to_the_shared_renderer(self) -> None:
+        """De-qualifying the caller-safe predicate matches ``emit_park_predicate`` exactly."""
+        from taskq.backend._sql_fragments import (
+            emit_park_predicate,
+            emit_park_predicate_qualified,
+        )
+
+        unqualified = emit_park_predicate_qualified("j")
+        for qualified, plain in _CALLER_SAFE_OPERATOR_INVERSE:
+            assert qualified in unqualified, (qualified, unqualified)
+            unqualified = unqualified.replace(qualified, plain)
+        assert _canon(unqualified) == _canon(emit_park_predicate("j")), unqualified
 
 
 class TestMarkerCarryingPendingRowUnclaimable:

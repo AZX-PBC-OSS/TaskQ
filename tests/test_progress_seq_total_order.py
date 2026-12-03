@@ -300,7 +300,10 @@ class _MergeConn:
     def __init__(self, row_seq: list[int]) -> None:
         self._row_seq = row_seq
 
-    async def fetchrow(self, _sql: str, *args: object) -> dict[str, object]:
+    async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+        assert "progress_seq" in sql, (
+            f"_MergeConn models the progress flush statement only; got {sql[:120]!r}"
+        )
         deltas = args[1]
         assert isinstance(deltas, list)
         self._row_seq[0] += sum(deltas)

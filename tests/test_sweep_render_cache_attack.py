@@ -48,6 +48,7 @@ import taskq.constants as constants
 from taskq.backend import _sweeps as sweeps
 from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL, strip_sql_comments
 from taskq.backend._sweeps import (
+    _SWEEP_1_DEFERRAL_SQL,
     _SWEEP_1_SQL,
     _SWEEP_2_SQL,
     _SWEEP_3_SQL,
@@ -69,6 +70,7 @@ from taskq.backend.postgres import (
 #: iteration (ParameterSet is not a public unpacking API).
 TEMPLATES_AND_FIELDS_PLAIN: list[tuple[str, str, frozenset[str]]] = [
     ("_SWEEP_1_SQL", _SWEEP_1_SQL, frozenset({"schema"})),
+    ("_SWEEP_1_DEFERRAL_SQL", _SWEEP_1_DEFERRAL_SQL, frozenset({"schema"})),
     ("_SWEEP_1_ATTEMPTS_BATCH_SQL", sweeps._SWEEP_1_ATTEMPTS_BATCH_SQL, frozenset({"schema"})),
     ("_SWEEP_2_SQL", _SWEEP_2_SQL, frozenset({"schema"})),
     ("_SWEEP_2_ATTEMPTS_BATCH_SQL", sweeps._SWEEP_2_ATTEMPTS_BATCH_SQL, frozenset({"schema"})),
@@ -384,8 +386,8 @@ def test_call_sites_pass_module_constants_not_composed_templates() -> None:
         and isinstance(node.func, ast.Name)
         and node.func.id == "_render_sweep_sql"
     ]
-    # 10 direct call sites, including the shared single-statement helper.
-    assert len(calls) == 10, f"expected 10 direct call sites, found {len(calls)}"
+    # 11 direct call sites, including the shared single-statement helper.
+    assert len(calls) == 11, f"expected 11 direct call sites, found {len(calls)}"
     for call in calls:
         arg = call.args[0]
         if isinstance(arg, ast.Name) and arg.id == "sql_template":
@@ -398,6 +400,7 @@ def test_call_sites_pass_module_constants_not_composed_templates() -> None:
         )
         assert arg.id in {
             "_SWEEP_1_SQL",
+            "_SWEEP_1_DEFERRAL_SQL",
             "_SWEEP_1_ATTEMPTS_BATCH_SQL",
             "_SWEEP_2_SQL",
             "_SWEEP_2_ATTEMPTS_BATCH_SQL",

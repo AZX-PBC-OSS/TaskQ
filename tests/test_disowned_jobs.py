@@ -292,16 +292,31 @@ async def test_landed_terminal_write_does_not_disown() -> None:
 class _RecordingConn:
     """asyncpg connection stand-in recording every statement with its
     bound parameters; ``fetch`` answers the disowned-prune probe with the
-    ids the test declares still held."""
+    ids the test declares still held, and ``fetchrow`` answers the lock-first
+    jobs renewal's facts row."""
 
     def __init__(self, *, still_held: list[UUID]) -> None:
         self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
         self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.fetchrow_calls: list[tuple[str, tuple[object, ...]]] = []
         self._still_held = still_held
 
     async def execute(self, sql: str, *args: object) -> str:
         self.execute_calls.append((sql, args))
         return "UPDATE 1"
+
+    async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+        assert "lock_expires_at = clock_timestamp() + $2" in sql, (
+            f"_RecordingConn models the lock-renewal statement only; got {sql[:120]!r}"
+        )
+        self.fetchrow_calls.append((sql, args))
+        return {
+            "renewed_count": 1,
+            "skipped_count": 0,
+            "skipped_at_risk_count": 0,
+            "skipped_safe_count": 0,
+            "skipped_min_remaining_s": None,
+        }
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         self.fetch_calls.append((sql, args))
@@ -399,7 +414,7 @@ async def _one_tick(deps: WorkerDeps, worker_id: UUID) -> None:
 
 
 def _lease_renewals(conn: _RecordingConn) -> list[tuple[str, tuple[object, ...]]]:
-    return [(sql, args) for sql, args in conn.execute_calls if "lock_expires_at" in sql]
+    return [(sql, args) for sql, args in conn.fetchrow_calls if "lock_expires_at" in sql]
 
 
 async def test_heartbeat_excludes_disowned_jobs_from_lease_renewal() -> None:
@@ -414,9 +429,9 @@ async def test_heartbeat_excludes_disowned_jobs_from_lease_renewal() -> None:
     renewals = _lease_renewals(conn)
     assert len(renewals) == 1
     sql, args = renewals[0]
-    # $4 is the renewal threshold the loop binds since the gated
-    # renewal: (worker_id, lease, disowned, threshold).
-    assert len(args) == 4 and list(cast(list[UUID], args[2])) == [disowned], (
+    # The loop binds the gated renewal's whole shape since the at-risk split:
+    # (worker_id, lease, disowned, threshold, at_risk_gap_s).
+    assert len(args) == 5 and list(cast(list[UUID], args[2])) == [disowned], (
         f"the lease renewal ran with {args!r}: the disowned ids are not bound, so "
         "the statement still renews every row this worker holds"
     )
@@ -582,9 +597,10 @@ async def test_backend_heartbeat_jobs_skips_the_disowned_rows(
 
 
 @pytest.mark.integration
-async def test_backend_heartbeat_jobs_with_nothing_disowned_renews_every_row(
+async def test_backend_heartbeat_jobs_with_nothing_disowned_renews_every_uncontended_row(
     unbudgeted_heartbeat_backend: Backend,
 ) -> None:
+    """With no contended rows, every held non-disowned row is renewed."""
     worker_id, ids = await _two_running_jobs(unbudgeted_heartbeat_backend)
     assert await unbudgeted_heartbeat_backend.heartbeat_jobs(worker_id, timedelta(seconds=120)) == 2
     assert (

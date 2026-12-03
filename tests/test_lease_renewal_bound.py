@@ -77,6 +77,11 @@ _THRESHOLD = _lease_renewal_threshold(
     heartbeat_command_timeout=_COMMAND_TIMEOUT,
 )
 
+#: The worst gap between a beat's renewal and the next one (interval + the
+#: tick's command budget), bound as the gated statement's ``$5`` to split its
+#: skipped rows into at-risk and safe counts.
+_AT_RISK_GAP_S = _HEARTBEAT_INTERVAL + _COMMAND_TIMEOUT
+
 #: How much the aging step in the starvation pin removes between the two
 #: beats: enough to carry the row from remaining 6s (deferred) to
 #: remaining 2.5s - strictly under the 3.0s threshold, strictly above
@@ -145,14 +150,20 @@ async def _read_job(
 async def _renew(conn: asyncpg.Connection, schema: str, worker_id: UUID) -> int:
     """Run one gated renewal beat exactly as the heartbeat loop binds it."""
     _liveness, jobs_sql, _slots = build_heartbeat_sql(schema, renewal_threshold=_THRESHOLD)
-    tag = await conn.execute(
+    row = await conn.fetchrow(
         jobs_sql,
         worker_id,
         _LEASE,
         [],  # nothing disowned here
         _THRESHOLD,
+        _AT_RISK_GAP_S,
     )
-    return int(tag.rsplit(" ", 1)[-1])
+    assert row is not None, "the gated renewal always answers its facts row"
+    assert int(row["skipped_count"]) == 0, (
+        "nothing holds these rows, so the lock-first winner set must step over "
+        f"nothing: {dict(row)}"
+    )
+    return int(row["renewed_count"])
 
 
 async def _reclaim_event_count(conn: asyncpg.Connection, schema: str, job_id: UUID) -> int:
@@ -350,6 +361,7 @@ async def test_renewal_plan_is_index_bound_at_depth(
         _LEASE,
         [],
         _LEASE / 2,
+        _AT_RISK_GAP_S,
         analyze=True,
     )
 

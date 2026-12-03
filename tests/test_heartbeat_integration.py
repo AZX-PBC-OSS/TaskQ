@@ -27,12 +27,16 @@ import pytest
 import structlog
 
 from taskq.backend.postgres import _SWEEP_1_SQL
-from taskq.constants import DEFAULT_EVENT_WRITER_BATCH_SIZE, DEFAULT_MAX_RETRY_BACKOFF
+from taskq.constants import (
+    DEFAULT_EVENT_WRITER_BATCH_SIZE,
+    DEFAULT_MAX_RETRY_BACKOFF,
+)
 from taskq.testing.assertions import assert_job_status, wait_for_condition
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.pg import (
     create_pending_job,
     create_running_job,
+    create_worker,
     reset_schema,
     setup_running_job,
 )
@@ -50,6 +54,8 @@ from taskq.workflows._capability import WORKER_BOOT_WORKFLOW_SCHEMA
 pytestmark = pytest.mark.integration
 
 _HEARTBEAT_INTERVAL = 0.5
+_FLOW_ID = "01900000-0000-7000-8000-00000000beef"
+_AT_RISK_GAP_S = _HEARTBEAT_INTERVAL + 0.1  # interval + command budget ($5)
 # 3.0 >= the cascade floor 2.8 at the factory defaults (h=0.5, c=0.1);
 # the renewal threshold (2.8) then sits just under the lease, so a crafted
 # row renews on its first beat and every beat after.
@@ -412,9 +418,10 @@ async def test_sweep1_consistency(module_pg_schema: ModulePgSchema) -> None:
 
             # Third argument is the sweep's batch cap (LIMIT $3), added when
             # the sweep was bounded; the fourth is the reclaim delay's
-            # effective-cap ceiling ($4, max_retry_backoff in seconds). The
-            # production defaults are used so this direct-SQL drive mirrors
-            # what the sweep loop executes.
+            # effective-cap ceiling ($4, max_retry_backoff in seconds). A
+            # caller-held page is the deferral statement's cohort, not this
+            # one's. The production defaults are used so this direct-SQL drive
+            # mirrors what the sweep loop executes.
             await conn.execute(
                 _SWEEP_1_SQL.format(schema=schema),
                 timedelta(seconds=30),
@@ -828,7 +835,7 @@ async def test_threshold_gated_renewal_selects_rows_by_remaining_lease(
     * another worker's row is never touched.
     """
     from taskq._ids import new_uuid
-    from taskq.backend._sql import build_heartbeat_sql, parse_rowcount
+    from taskq.backend._sql import build_heartbeat_sql
     from taskq.worker.heartbeat import _lease_renewal_threshold
 
     stack, _deps, schema, obs_conn = await _setup_fast(module_pg_schema)
@@ -911,19 +918,25 @@ async def test_threshold_gated_renewal_selects_rows_by_remaining_lease(
             )
             assert before is not None
 
-            tag = await conn.execute(
+            renewal = await conn.fetchrow(
                 gated_sql,
                 worker_id,
                 lease,
                 [disowned_id],
                 threshold,
+                _AT_RISK_GAP_S,
             )
-            assert parse_rowcount(tag) == 4, (
+            assert renewal is not None
+            assert int(renewal["renewed_count"]) == 4, (
                 "the gated renewal must renew exactly the (30, 58]-band row, "
                 "the under-threshold row, the heartbeat_timeout row, and the "
                 "NULL-lease row - not the fresh row, not the disowned row, "
-                "not another worker's row. A rowcount of 3 here means the "
-                "naive half-lease threshold is what this build carries"
+                "not another worker's row. A renewal count of 3 here means "
+                "the naive half-lease threshold is what this build carries"
+            )
+            assert int(renewal["skipped_count"]) == 0, (
+                "nothing holds these rows, so the lock-first winner set had "
+                "nothing to step over: " + repr(dict(renewal))
             )
 
             # One statement per read: the server clock and the lease are
@@ -1120,6 +1133,127 @@ async def test_live_loop_skips_a_fresh_row_then_renews_it_on_decay(
             shutdown.set()
             await task
     finally:
+        await stack.aclose()
+
+
+async def _hold_job_row(blocker: asyncpg.Connection, schema: str, job_id: UUID) -> None:
+    """Acquire a FOR NO KEY UPDATE row lock matching an open caller-owned emit."""
+    await blocker.execute(f'UPDATE "{schema}".jobs SET metadata = metadata WHERE id = $1', job_id)
+
+
+async def test_skip_locked_renewal_steps_over_caller_held_row(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """SKIP LOCKED renewal skips a caller-held row, renews its sibling, and reports skipped count."""
+    from taskq._ids import new_uuid
+    from taskq.backend._sql import build_heartbeat_sql
+    from taskq.backend.clock import SystemClock
+    from taskq.backend.postgres import PostgresBackend
+    from taskq.worker.heartbeat import _lease_renewal_threshold
+
+    stack, deps, schema, obs_conn = await _setup_fast(module_pg_schema)
+    blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        lease = timedelta(seconds=3.0)
+        threshold = _lease_renewal_threshold(lease, _HEARTBEAT_INTERVAL, 3, 0.1)
+        _, gated_sql, _ = build_heartbeat_sql(schema, renewal_threshold=threshold)
+        worker_id = new_uuid()
+        await create_worker(obs_conn, schema, worker_id)
+        backend = PostgresBackend(
+            deps,
+            clock=SystemClock(),
+            cancellation_grace_period=timedelta(0),
+            cleanup_grace_period=timedelta(0),
+        )
+        expires = datetime.now(UTC) + timedelta(seconds=0.3)
+        blocked_id = await create_running_job(
+            obs_conn, schema, worker_id, lock_expires_at=expires, with_events=False
+        )
+        free_id = await create_running_job(
+            obs_conn, schema, worker_id, lock_expires_at=expires, with_events=False
+        )
+        blocked_before = await obs_conn.fetchrow(
+            f'SELECT last_heartbeat_at, lock_expires_at FROM "{schema}".jobs WHERE id = $1',
+            blocked_id,
+        )
+        assert blocked_before is not None
+
+        async with blocker.transaction():
+            await _hold_job_row(blocker, schema, blocked_id)
+            renewal = await obs_conn.fetchrow(
+                gated_sql, worker_id, lease, [], threshold, _AT_RISK_GAP_S
+            )
+            assert renewal is not None
+            assert int(renewal["renewed_count"]) == 1 and int(renewal["skipped_count"]) == 1
+            assert 0.0 < float(renewal["skipped_min_remaining_s"]) <= 1.0
+            held = await obs_conn.fetchrow(
+                f'SELECT last_heartbeat_at, lock_expires_at FROM "{schema}".jobs WHERE id = $1',
+                blocked_id,
+            )
+            assert held is not None and dict(held) == dict(blocked_before)
+            free_rem = float(
+                await obs_conn.fetchval(
+                    "SELECT EXTRACT(epoch FROM (lock_expires_at - clock_timestamp())) "
+                    f'FROM "{schema}".jobs WHERE id = $1',
+                    free_id,
+                )
+            )
+            assert free_rem > 2.0
+
+            # The public backend door uses the same SKIP LOCKED behavior.
+            renewed = await asyncio.wait_for(
+                backend.heartbeat_jobs(worker_id, timedelta(seconds=120.0)), timeout=5.0
+            )
+            assert renewed == 1
+            remaining_sql = (
+                "SELECT EXTRACT(epoch FROM (lock_expires_at - clock_timestamp()))::float8 "
+                f'FROM "{schema}".jobs WHERE id = $1'
+            )
+            assert float(await obs_conn.fetchval(remaining_sql, free_id)) > 60.0
+            assert float(await obs_conn.fetchval(remaining_sql, blocked_id)) < 20.0
+
+        after = await obs_conn.fetchrow(gated_sql, worker_id, lease, [], threshold, _AT_RISK_GAP_S)
+        assert after is not None and int(after["skipped_count"]) == 0
+        assert int(after["renewed_count"]) >= 1
+
+        # Fresh worker, same live stack: at-risk classification uses the
+        # earliest of lease and heartbeat deadline, with exact safe/at-risk counts.
+        lease, next_gap = timedelta(seconds=60.0), 12.0
+        threshold = _lease_renewal_threshold(lease, 10.0, 3, 2.0)
+        _, gated_sql, _ = build_heartbeat_sql(schema, renewal_threshold=threshold)
+        worker_id = new_uuid()
+        await create_worker(obs_conn, schema, worker_id)
+        now = datetime.now(UTC)
+        job_ids: list[UUID] = []
+        for hb_s, age_s in ((2, 10.0), (0, 10.0), (-1, 10.0), (2, None)):
+            jid = await create_running_job(
+                obs_conn,
+                schema,
+                worker_id,
+                lock_expires_at=now + timedelta(seconds=120.0),
+                with_events=False,
+            )
+            await obs_conn.execute(
+                f'UPDATE "{schema}".jobs SET heartbeat_timeout = $2, last_heartbeat_at = $3 '
+                "WHERE id = $1",
+                jid,
+                timedelta(seconds=hb_s),
+                None if age_s is None else now - timedelta(seconds=age_s),
+            )
+            job_ids.append(jid)
+        async with blocker.transaction():
+            for jid in job_ids:
+                await _hold_job_row(blocker, schema, jid)
+            renewal = await obs_conn.fetchrow(gated_sql, worker_id, lease, [], threshold, next_gap)
+        assert renewal is not None
+        assert (
+            int(renewal["skipped_count"]),
+            int(renewal["skipped_at_risk_count"]),
+            int(renewal["skipped_safe_count"]),
+        ) == (4, 1, 3)
+        assert float(renewal["skipped_min_remaining_s"]) <= next_gap
+    finally:
+        await blocker.close()
         await stack.aclose()
 
 
@@ -1379,6 +1513,7 @@ async def test_an_idle_worker_issues_only_the_liveness_statement(
     )
 
 
+@pytest.mark.load_sensitive
 async def test_a_held_row_keeps_its_lease_alive_past_the_idle_window(
     clean_jobs_app: JobsApp,
 ) -> None:
@@ -1673,3 +1808,125 @@ async def test_a_cancel_fenced_row_is_abandoned_after_the_window_closed(
             await heartbeat
     finally:
         await obs_conn.close()
+
+
+async def test_cancel_escalation_skips_caller_held_row_lock(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Phase-2 cancel escalation must skip a caller-held row instead of blocking the beat."""
+    import json
+
+    from taskq._ids import new_uuid
+    from taskq.backend._sql import CANCEL_ESCALATION_SQL, parse_rowcount
+
+    schema = module_pg_schema.schema_name
+    escalation = CANCEL_ESCALATION_SQL.format(schema=schema)
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    caller = await asyncpg.connect(module_pg_schema.pg_dsn)
+    heartbeat = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        worker_id = new_uuid()
+        await create_worker(conn, schema, worker_id)
+
+        async def _seed_cooperative_node() -> UUID:
+            job_id = await create_running_job(conn, schema, worker_id, with_events=False)
+            flow_id = new_uuid()
+            await conn.execute(
+                f'UPDATE "{schema}".jobs SET step_key = $2, fairness_key = $3, '
+                "cancel_phase = 1, metadata = $4::jsonb WHERE id = $1",
+                job_id,
+                "source",
+                str(flow_id),
+                json.dumps({"flow_id": str(flow_id)}),
+            )
+            return job_id
+
+        free_id = await _seed_cooperative_node()
+        assert parse_rowcount(await conn.execute(escalation, free_id, worker_id)) == 1
+
+        held_id = await _seed_cooperative_node()
+        async with caller.transaction():
+            await caller.execute(
+                f'UPDATE "{schema}".jobs SET metadata = '
+                "metadata || '{\"wf_caller_emit_hold\": true}'::jsonb WHERE id = $1",
+                held_id,
+            )
+            tag = await asyncio.wait_for(
+                heartbeat.execute(escalation, held_id, worker_id),
+                timeout=1.0,
+            )
+            assert parse_rowcount(tag) == 0, (
+                "cancel escalation waited on the caller-held row lock instead of skipping it"
+            )
+    finally:
+        await heartbeat.close()
+        await caller.close()
+        await conn.close()
+
+
+async def test_renewal_spends_the_caller_page_mark_only_on_workflow_nodes(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The lock renewal is the holder spending the mark it owns.
+
+    A vanilla job's metadata belongs to the application: a coincidentally-named
+    key must survive untouched.
+    """
+    from taskq._ids import new_uuid
+    from taskq.backend.clock import SystemClock
+    from taskq.backend.postgres import PostgresBackend
+
+    stack, deps, schema, obs_conn = await _setup_fast(module_pg_schema)
+    try:
+        backend = PostgresBackend(
+            deps,
+            clock=SystemClock(),
+            cancellation_grace_period=timedelta(0),
+            cleanup_grace_period=timedelta(0),
+        )
+        worker_id = new_uuid()
+        await create_worker(obs_conn, schema, worker_id)
+        expires = datetime.now(UTC) + timedelta(seconds=120.0)
+        node_id = await create_running_job(
+            obs_conn, schema, worker_id, lock_expires_at=expires, with_events=False
+        )
+        vanilla_id = await create_running_job(
+            obs_conn, schema, worker_id, lock_expires_at=expires, with_events=False
+        )
+        await obs_conn.execute(
+            f'UPDATE "{schema}".jobs SET metadata = $2::jsonb, step_key = $4, '
+            "fairness_key = $3 WHERE id = $1",
+            node_id,
+            json.dumps(
+                {
+                    "flow_id": _FLOW_ID,
+                    "step_key": "source",
+                    "wf_caller_emit_hold": True,
+                }
+            ),
+            _FLOW_ID,
+            "source",
+        )
+        await obs_conn.execute(
+            f'UPDATE "{schema}".jobs SET metadata = $2::jsonb WHERE id = $1',
+            vanilla_id,
+            json.dumps({"app_key": "kept", "wf_caller_emit_hold": True}),
+        )
+
+        assert await backend.heartbeat_jobs(worker_id, timedelta(seconds=120.0)) == 2
+
+        row = await obs_conn.fetchrow(
+            f'SELECT (SELECT metadata FROM "{schema}".jobs WHERE id = $1) AS node, '
+            f'(SELECT metadata FROM "{schema}".jobs WHERE id = $2) AS vanilla',
+            node_id,
+            vanilla_id,
+        )
+        assert row is not None
+        node_meta, vanilla_meta = row["node"], row["vanilla"]
+        node_doc = json.loads(node_meta) if isinstance(node_meta, str) else node_meta
+        vanilla_doc = json.loads(vanilla_meta) if isinstance(vanilla_meta, str) else vanilla_meta
+        assert "wf_caller_emit_hold" not in node_doc, node_doc
+        assert node_doc["step_key"] == "source", node_doc
+        assert vanilla_doc == {"app_key": "kept", "wf_caller_emit_hold": True}, vanilla_doc
+    finally:
+        await stack.aclose()

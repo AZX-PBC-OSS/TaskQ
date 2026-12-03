@@ -85,8 +85,10 @@ __all__ = [
     "record_archived_jobs",
     "record_attempt_failure",
     "record_backpressure_error",
+    "record_caller_page_deferrals",
     "record_cancel_actored",
     "record_cancel_requested",
+    "record_chain_barrier_settled",
     "record_consumed_message",
     "record_cron_failure",
     "record_cron_skipped_slots",
@@ -98,6 +100,7 @@ __all__ = [
     "record_heartbeat_miss",
     "record_job_abandoned",
     "record_leader_lease_expires_in_seconds",
+    "record_lease_renewal_skipped",
     "record_lock_expires_in_seconds",
     "record_process_duration",
     "record_progress_flush_failure",
@@ -124,6 +127,7 @@ __all__ = [
     "safe_start_span",
     "set_otel_enabled",
     "update_cancel_pending_cache",
+    "update_chain_barriers_armed_cache",
     "update_cron_slots_behind",
     "update_disabled_schedules_count",
     "update_heartbeat_consecutive_failures",
@@ -560,6 +564,77 @@ def record_reclaimed_jobs(actor: str, disposition: str, count: int = 1) -> None:
         _reclaimed_jobs.add(count, {"actor": actor, "disposition": disposition})
     except Exception:
         _log.warning("otel-metric-record-failed", instrument_name="taskq.jobs.reclaimed")
+
+
+_caller_page_deferrals = get_meter().create_counter(
+    "taskq.jobs.caller_page_deferrals",
+    description=(
+        "Crashed-reclaim deferrals granted to a caller-held page: the sweep "
+        "found an expired running row still carrying the caller page's hold "
+        "mark and granted it one lease instead of reclaiming it. The mark "
+        "only counts AFTER the caller's page commits: while the transaction "
+        "is open its row lock and uncommitted mark are invisible to the "
+        "sweep, which steps over the row. A steady rate here is a fleet "
+        "carrying caller transactions longer than the claim lease - the "
+        "pages it cannot renew - and it is the benign counterpart of "
+        "taskq.jobs.reclaimed, which counts the crashes. Labeled by actor, "
+        "like the reclaim counter it sits beside."
+    ),
+    unit="{row}",
+)
+
+
+def record_caller_page_deferrals(actor: str, count: int = 1) -> None:
+    """Count the caller-page deferral grants one sweep call made.
+
+    Unconditional (not gated by ``_otel_enabled``), for the same reason as
+    :func:`record_reclaimed_jobs`: a deferral is a maintenance-loop outcome
+    that must be visible even when OTel exporters are off. Aggregated per
+    actor after the sweep's transaction.
+    """
+    try:
+        _caller_page_deferrals.add(count, {"actor": actor})
+    except Exception:
+        _log.warning(
+            "otel-metric-record-failed", instrument_name="taskq.jobs.caller_page_deferrals"
+        )
+
+
+_chain_barrier_settled = get_meter().create_counter(
+    "taskq.workflows.chain_barrier.settled",
+    description=(
+        "Chain barriers settled, by outcome and by the seat that settled "
+        "them. outcome=released is the healthy reactive release; "
+        "outcome=failed_parent is a chain that failed (the barrier's record "
+        "names the row); outcome=flow_dead is a run that terminalized with "
+        "its barrier still armed; outcome=cancelled_source is a barrier whose "
+        "chain source was cancelled, so the run it belongs to can never drain "
+        "it (the record names the cancelled source). seat=reactive is a "
+        "finalize's own tx2, "
+        "seat=healer is the bounded sweep arm catching the crash window "
+        "between the two finalize transactions. A healer-only rate means the "
+        "reactive seat is missing; a failed_parent/flow_dead/cancelled_source "
+        "rate means runs are dying before their chains drain."
+    ),
+    unit="1",
+)
+
+
+def record_chain_barrier_settled(count: int, *, outcome: str, seat: str) -> None:
+    """Count settled chain barriers by outcome and seat.
+
+    Unconditional (not gated by ``_otel_enabled``): a fenced barrier is a run
+    that can never reach its downstream work, the same class of durable-state
+    signal as :func:`record_reclaimed_jobs`. Both labels are closed sets
+    (``released``/``failed_parent``/``flow_dead``/``cancelled_source`` and
+    ``reactive``/``healer``).
+    """
+    try:
+        _chain_barrier_settled.add(count, {"outcome": outcome, "seat": seat})
+    except Exception:
+        _log.warning(
+            "otel-metric-record-failed", instrument_name="taskq.workflows.chain_barrier.settled"
+        )
 
 
 #: Why the ``queue`` label is capped on the job-side instruments
@@ -1132,6 +1207,35 @@ _heartbeat_misses = get_meter().create_counter(
     description="Heartbeat renewal failures.",
     unit="1",
 )
+
+_lease_renewal_skipped = get_meter().create_counter(
+    "taskq.heartbeat.lease_renewal_skipped",
+    description=(
+        "Due job-lock leases a heartbeat beat could not renew because "
+        "another transaction held the row (the lock-first renewal's "
+        "SKIP LOCKED winner set). One dimension, at_risk (true/false): true "
+        "when the row's earliest reclaim deadline - its lock lease, or an "
+        "active per-job heartbeat_timeout when that is sooner - lapses "
+        "before the next beat can renew it. A steady rate of at_risk=true "
+        "means the worker is holding jobs whose reclaim deadline passes "
+        "under a caller-owned transaction - the reclaim sweep will hand "
+        "them back."
+    ),
+    unit="{row}",
+)
+
+
+def record_lease_renewal_skipped(skipped: int, *, at_risk: bool) -> None:
+    """Count the due leases one beat stepped over (SKIP LOCKED).
+
+    Called in heartbeat.py on a beat whose lock-first renewal skipped rows,
+    with the separate count for this ``at_risk`` class. A row is at risk when
+    its earliest reclaim deadline (lock lease or active heartbeat_timeout)
+    lapses before the next beat. Respects ``_otel_enabled``, no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _lease_renewal_skipped.add(skipped, {"at_risk": "true" if at_risk else "false"})
 
 
 def record_heartbeat_miss(worker_id: str) -> None:
@@ -2831,10 +2935,10 @@ _sweep_timeouts = get_meter().create_counter(
         "Sweep calls aborted by a deadline or server-side statement cancel, "
         "and gauge-sampler reads that did not complete for ANY reason (the "
         "sampler sweep_names are queue_depth / backlog_detection / "
-        "actor_backlog / reservation_slots / wf_progress / cancel_pending / "
-        "retry_ladder / ratelimit_buckets), labeled by sweep_name. A "
-        "non-zero rate means work is being aborted or going unobserved, "
-        "not completing slowly."
+        "actor_backlog / reservation_slots / wf_progress / chain_barriers / "
+        "cancel_pending / retry_ladder / ratelimit_buckets), labeled by "
+        "sweep_name. A non-zero rate means work is being aborted or going "
+        "unobserved, not completing slowly."
     ),
     unit="1",
 )
@@ -3444,6 +3548,76 @@ _scheduled_horizon_gauge = get_meter().create_observable_gauge(
 )
 
 
+_chain_barriers_armed: int | None = None
+_oldest_armed_barrier_age_s: float | None = None
+
+
+def update_chain_barriers_armed_cache(count: int | None, oldest_age_s: float | None) -> None:
+    """Record the armed chain-barrier population and its oldest member's age.
+
+    Both operands come from ONE statement in the backlog detector's tick, so
+    the count and the age always describe the same instant. ``count`` is exact
+    (an index-only ``count(*)`` over ``jobs_wf_chain_barrier_walk_idx``, which
+    is partial to the armed shape), never a capped estimate: a capped backlog
+    count plateaus during exactly the stall these gauges exist to expose.
+    ``oldest_age_s`` is 0.0 for an empty population (no armed barrier has an
+    age), matching the twin convention the other backlog operands use.
+
+    ``None`` means the sample could not be read. Both gauges then yield no data
+    point, so the series goes stale instead of exporting a healthy-looking
+    zero during the incident that broke the read (the same
+    empty-not-zero discipline ``taskq.jobs.cancel_pending`` follows).
+    """
+    global _chain_barriers_armed, _oldest_armed_barrier_age_s
+    _chain_barriers_armed = count
+    _oldest_armed_barrier_age_s = oldest_age_s
+
+
+def _observe_chain_barriers_armed(options: CallbackOptions) -> Iterable[Observation]:
+    if _chain_barriers_armed is not None:
+        yield Observation(_chain_barriers_armed)
+
+
+def _observe_oldest_armed_barrier_age(options: CallbackOptions) -> Iterable[Observation]:
+    if _oldest_armed_barrier_age_s is not None:
+        yield Observation(_oldest_armed_barrier_age_s)
+
+
+get_meter().create_observable_gauge(
+    name="taskq.workflows.chain_barriers_armed",
+    description=(
+        "Chain barriers currently armed (pending, still owing their reserved "
+        "dependency, still carrying the chain_barrier marker), sampled by "
+        "every worker with the other backlog operands. An exact count: it "
+        "rides the armed-shape partial index, never a capped estimate. Read "
+        "it with taskq.workflows.oldest_armed_barrier_age_seconds and the "
+        "run's own progress: a healthy streaming import keeps barriers armed "
+        "for as long as it runs, with arrivals and completions tracking each "
+        "other, so a high but moving count is work in flight. A count that "
+        "stops falling while no new runs are being created - the oldest age "
+        "climbing and no per-run progress - is the shape whose downstream "
+        "work will never start."
+    ),
+    unit="{barrier}",
+    callbacks=[_observe_chain_barriers_armed],
+)
+
+get_meter().create_observable_gauge(
+    name="taskq.workflows.oldest_armed_barrier_age_seconds",
+    description=(
+        "Age of the OLDEST armed chain barrier (now - created_at). Paired "
+        "with taskq.workflows.chain_barriers_armed from the same sample, so "
+        "a deep-but-moving backlog and a single stuck barrier are "
+        "distinguishable: a healthy long-running streaming import also "
+        "keeps this climbing while it is armed, so read it against the "
+        "armed count and the run's own progress rather than as a fault on "
+        "its own. A failed sample yields no data point instead of a zero."
+    ),
+    unit="s",
+    callbacks=[_observe_oldest_armed_barrier_age],
+)
+
+
 _cancel_pending_count: int | None = None
 
 
@@ -3510,10 +3684,18 @@ def update_running_lease_expired_cache(count: int) -> None:
     working, not a zombie: a cancel that never completes pages
     elsewhere (TaskQAbandonedJobs when its worker is alive to escalate
     through the phases, TaskQHeartbeatMisses when it died mid-cancel;
-    reclaim honors the row to 'cancelled' either way). No dimensions:
-    the fleet total is the alertable shape, and the per-job truth
-    (locked_by_worker, lock_expires_at) lives on the row and the admin
-    jobs page, not on a label.
+    reclaim honors the row to 'cancelled' either way). One benign cause
+    reads exactly like a zombie: a caller-owned emit's long-running open
+    transaction holds its source row, so the heartbeat cannot renew it and
+    the reclaim sweep steps over it while the transaction is open. Once
+    that page COMMITS with an expired, unrenewed lease the sweep grants the
+    row one lease instead of reclaiming it
+    (``taskq.jobs.caller_page_deferrals`` moves for the actor); the
+    deferral is therefore evidence of a hold that already ended. Confirm
+    the live-hold shape with ``pg_stat_activity`` before hunting a dead
+    worker. No dimensions: the fleet total is the alertable shape, and the
+    per-job truth (locked_by_worker, lock_expires_at) lives on the row and
+    the admin jobs page, not on a label.
     """
     global _running_lease_expired_count
     _running_lease_expired_count = count

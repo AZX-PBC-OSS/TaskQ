@@ -360,6 +360,82 @@ the claim arbiter leaves the stored `int4` coercion in place; the ledger's
 `ON CONFLICT` then fails with PostgreSQL `42P10`, and the bounded-emit
 preflight refuses with a remedy naming this file.
 
+## Chain-barrier indexes build under a write-blocking lock (`01.00.45`)
+
+`01.00.45_01` through `01.00.45_04` (pre) build four partial indexes on
+`jobs`: `jobs_wf_chain_barrier_idx`, `jobs_wf_chain_barrier_walk_idx`,
+`jobs_wf_active_step_idx` and `jobs_wf_static_step_idx`. Each file holds
+nothing but its own build, so exactly one `CREATE INDEX` runs per migration
+transaction and holds a `SHARE` lock on `jobs` — blocking every
+`INSERT`/`UPDATE`/`DELETE` (the whole worker fleet) for that one table scan,
+never for the sum of four.
+
+On a large `jobs` table, pre-build them concurrently so the migration finds
+them already present:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_chain_barrier_idx
+    ON "{schema}".jobs (((metadata->>'flow_id')::uuid), id)
+    WHERE status = 'pending'
+      AND deps_pending > 0
+      AND metadata @> '{"blocking_reason": "chain_barrier"}'::jsonb;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_chain_barrier_walk_idx
+    ON "{schema}".jobs (id) INCLUDE (created_at)
+    WHERE status = 'pending'
+      AND deps_pending > 0
+      AND metadata @> '{"blocking_reason": "chain_barrier"}'::jsonb;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_active_step_idx
+    ON "{schema}".jobs (((metadata->>'flow_id')::uuid), step_key, id)
+    WHERE status IN ('pending', 'scheduled', 'running')
+      AND step_key IS NOT NULL
+      AND metadata ? 'flow_id';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_static_step_idx
+    ON "{schema}".jobs (((metadata->>'flow_id')::uuid), step_key, id)
+    WHERE map_index IS NULL
+      AND step_key IS NOT NULL
+      AND metadata ? 'flow_id';
+```
+
+`CREATE INDEX IF NOT EXISTS` matches by NAME only. A pre-built index whose
+definition differs (a different expression, a different partial predicate) is
+kept silently, and the migration then believes it has built the index the
+engine needs. Compare the definitions before running
+`taskq migrate up --phase pre`, using the migration files as the source of
+truth:
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid) AS definition,
+       i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+WHERE c.relname IN (
+    'jobs_wf_chain_barrier_idx',
+    'jobs_wf_chain_barrier_walk_idx',
+    'jobs_wf_active_step_idx',
+    'jobs_wf_static_step_idx'
+);
+```
+
+An interrupted `CREATE INDEX CONCURRENTLY` also leaves an `INVALID` index with
+the right name, which `IF NOT EXISTS` accepts the same way. Build any missing
+index, and drop (`DROP INDEX CONCURRENTLY`) and rebuild any `indisvalid = false`
+or definitionally different index before the migration runs. `taskq migrate up`
+reports `INVALID` indexes in its failure report only for a failed
+non-transactional migration — a file that failed inside its own transaction
+rolls back entirely and leaves nothing to report — so this inventory read, not
+the migrate output, is what proves the estate is ready on a fleet that
+pre-built its indexes by hand.
+
+## `BackendSettings.lock_lease` (embedder settings stand-ins)
+
+The `BackendSettings` protocol gained `lock_lease` (the claim lease the
+reclaim sweep grants a caller-held page, and the one deferred lease the
+sweep's deferral arm stamps). If you implement `BackendSettings` outside this
+repository's settings classes, add the field; until you do, the backend reads
+it with a fallback to `DEFAULT_CLAIM_LEASE` (60 s) exactly as it does for the
+enqueue lock-timeout knobs, so an older stand-in keeps working and the moment
+the field appears your configured value flows through.
+
 ## If a migration goes wrong
 
 `taskq migrate up` diagnoses its own failures: it tells you which migration

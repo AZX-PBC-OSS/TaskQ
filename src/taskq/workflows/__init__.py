@@ -74,6 +74,7 @@ from taskq.workflows.api import (
     WorkflowApp,
     WorkflowBuildError,
     build,
+    chain_barrier,
     chain_source,
     gather,
     map_source,
@@ -109,14 +110,17 @@ from taskq.workflows.api._runner import (
     WorkflowRunError,
 )
 from taskq.workflows.api._runner_errors import (
+    ChainBarrierConservationError,
     DuplicateSubstepError,
     EmitOutsideChainSourceError,
+    EmitTransactionError,
     RunReservationAncestorConflictError,
 )
 from taskq.workflows.api._runner_exit import cancel_workflow_run, retry_workflow_node
 from taskq.workflows.chain import (
     DONE,
     Chain,
+    ChainBarrierSummary,
     Route,
     RouterNotTotal,
     Step,
@@ -134,6 +138,8 @@ __all__ = [
     "CancelOrigin",
     "CancelState",
     "Chain",
+    "ChainBarrierConservationError",
+    "ChainBarrierSummary",
     "ChildCancelled",
     "ChildFailed",
     "ChildFlowLostError",
@@ -151,6 +157,7 @@ __all__ = [
     "EmitBackpressure",
     "EmitOutsideChainSourceError",
     "EmitReservationExceededError",
+    "EmitTransactionError",
     "ExecutionPolicy",
     "ExhaustionEvent",
     "Exit",
@@ -196,6 +203,7 @@ __all__ = [
     "WorkflowRunResult",
     "build",
     "cancel_workflow_run",
+    "chain_barrier",
     "chain_fork",
     "chain_source",
     "chain_start",

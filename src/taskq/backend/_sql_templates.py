@@ -24,7 +24,7 @@ from taskq.backend._pg_capabilities import (
     conn_supports_on_conflict_do_select,
 )
 from taskq.backend._sql import (
-    CANCEL_ESCALATION_SQL,
+    CANCEL_ESCALATION_WAIT_SQL,
     INSERT_EVENT_SQL,
     POLL_CANCEL_FLAGS_SQL,
     WAKE_NOTIFY_SQL,
@@ -32,6 +32,7 @@ from taskq.backend._sql import (
 )
 from taskq.backend._sql_fragments import (
     ATTEMPT_REFUND_SQL,
+    CALLER_EMIT_HOLD_ROW_SQL,
     DEADLINE_EXCEEDED_MESSAGE,
     DEADLINE_RETRY_EXCEEDED_MESSAGE,
     JOB_FENCE_BOUND_SQL,
@@ -1802,6 +1803,14 @@ released AS (
         -- contract in taskq/backend/_dispatch_sql.py), the same
         -- re-pend class as the snooze/refund arms and the sweep.
         assignment_routed = true,
+        -- The caller-held-page mark is an episode fact of the claim being
+        -- released: the interrupted handler is going away, so its renewal
+        -- never spends the mark and the reclaim must not defer one lease for
+        -- a hold nothing owns. Gated on the canonical workflow node so a
+        -- vanilla job's caller-owned metadata is never rewritten here.
+        metadata = CASE WHEN {CALLER_EMIT_HOLD_ROW_SQL}
+                        THEN j.metadata - 'wf_caller_emit_hold'
+                        ELSE j.metadata END,
         -- Deliberately NO attempt refund (the snooze arms'
         -- ATTEMPT_REFUND_SQL): the attempt started executing, so its
         -- increment stands; a refund would re-create the epoch the
@@ -1989,7 +1998,10 @@ events AS (
 SELECT p.prev_status, p.is_workflow_excluded, p.step_key, p.flow_ref,
        u.prev_status AS applied_status, u.locked_by_worker
 FROM prev p LEFT JOIN upd u ON TRUE""",
-            cancel_escalation=CANCEL_ESCALATION_SQL.format(schema=s),
+            cancel_escalation=CANCEL_ESCALATION_WAIT_SQL.format(schema=s),
+            # The heartbeat's non-blocking render stays with
+            # taskq.worker.cancel's CancelController (it shares the beat's
+            # transaction and must never wait on a caller-held row lock).
             # ── Enqueue SQL templates ──────────────────────────────────
             enqueue=_enqueue_insert_sql(s, enqueue_conflict_floor),
             enqueue_do_select=_enqueue_insert_sql(s, enqueue_conflict_do_select),
@@ -2324,14 +2336,13 @@ WITH retried AS (
         result = NULL,
         result_size_bytes = NULL,
         result_expires_at = NULL,
-        -- Manual re-arm defensive strip: a manually re-armed terminal row
-        -- must not carry stale episode keys into its new attempt — clear the
-        -- reservation key (a future promotion re-grants it), the park marker
-        -- family (blocking_reason / wf_deferral / wf_emit_backpressure, so a
-        -- cancelled or fenced park restores as an ordinary claimable row),
-        -- any terminal-fence stamp, and cooperative cancel marks (otherwise
-        -- a peer-cancelled or loop-exhausted workflow row stays cancelled).
-        metadata = metadata - 'wf_emit_reservation'
+        -- Manual re-arm defensive strip: clear stale episode keys (reservation,
+        -- caller-held-page mark on workflow nodes only, park markers, terminal
+        -- fences, and cooperative cancel marks) so the re-armed row starts cleanly.
+        metadata = (CASE WHEN {CALLER_EMIT_HOLD_ROW_SQL}
+                         THEN metadata - 'wf_caller_emit_hold'
+                         ELSE metadata END)
+            - 'wf_emit_reservation'
             - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
             - 'wf_not_draining'
             - 'cancel_phase' - 'peer_cancel'

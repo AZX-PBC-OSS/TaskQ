@@ -2129,6 +2129,9 @@ class _BlackHoleConn:
                 self.hang_cancelled.set()
                 raise
             raise AssertionError("unreachable: the hang gate is never set")
+        assert "AS fresh" in sql, (
+            f"_BlackHoleConn models the worker health-check statement only; got {sql[:120]!r}"
+        )
         self.answered.set()
         return {"pid": 12345, "fresh": True, "age_s": 1.0}
 

@@ -13,7 +13,12 @@ from __future__ import annotations
 
 from typing import Final
 
-from taskq.backend._sql_fragments import double_braces, emit_park_predicate
+from taskq.backend._sql_fragments import (
+    double_braces,
+    emit_park_predicate,
+    emit_park_predicate_qualified,
+)
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.workflows._sql_claim import current_claim_join
 from taskq.workflows._sql_status import (
     CLAIMABLE_MARKERS_SQL,
@@ -57,22 +62,91 @@ def _wf_emit_park_predicate(alias: str) -> str:
     return double_braces(emit_park_predicate(alias))
 
 
-def _wf_emit_validated_park_width(alias: str) -> str:
+def _wf_emit_park_predicate_qualified(alias: str) -> str:
+    """The caller-path resolution of the shared exact-park predicate (see
+    :func:`_wf_emit_park_predicate`): the same one leaf, every operator
+    reference ``pg_catalog``-qualified — the caller-owned connection's
+    ``search_path`` resolves unqualified operators too."""
+    return double_braces(emit_park_predicate_qualified(alias))
+
+
+#: The two resolutions of the inline operators the caller-run admission
+#: statements' own expressions use (the validated width projections and
+#: the intent CASes). The plain column is the long-standing spelling; the
+#: caller-safe column pins every operator to ``pg_catalog`` — a caller
+#: -controlled ``search_path`` resolves unqualified operators exactly as
+#: it resolves unqualified functions, and a decoy ``?``/``@>``/``=`` could
+#: turn a live row into a zero-width park (over-admission) or make a
+#: generation CAS pass that the real rows refuse. Default rendering is
+#: byte-identical to the pre-flag spellings (the parity and pin controls
+#: keep their anchors); the caller-path callers opt into the qualified
+#: column, and ``tests/test_wf_park_predicate_parity.py``'s caller-safe
+#: class binds the two columns to one design.
+_PLAIN_OPERATORS: Final[dict[str, str]] = {
+    "arr": "->",
+    "arrs": "->>",
+    "eq": "=",
+    "neq": "<>",
+    "gt": ">",
+    "lt": "<",
+    "q": "?",
+    "re": "~",
+    "nre": "!~",
+    "strip": "-",
+    "add": "+",
+    "bigint": "::bigint",
+    "text": "::text",
+    "integer": "::integer",
+    "uuid": "::uuid",
+    "jsonb": "::jsonb",
+}
+#: The caller-safe column: bare operator texts — the SITES own the spacing
+#: (the plain arrow sites are unspaced, so the arrow tokens carry symmetric
+#: spaces in this column only).
+_CALLER_SAFE_OPERATORS: Final[dict[str, str]] = {
+    "arr": " OPERATOR(pg_catalog.->) ",
+    "arrs": " OPERATOR(pg_catalog.->>) ",
+    "eq": "OPERATOR(pg_catalog.=)",
+    "neq": "OPERATOR(pg_catalog.<>)",
+    "gt": "OPERATOR(pg_catalog.>)",
+    "lt": "OPERATOR(pg_catalog.<)",
+    "q": "OPERATOR(pg_catalog.?)",
+    "re": "OPERATOR(pg_catalog.~)",
+    "nre": "OPERATOR(pg_catalog.!~)",
+    "strip": "OPERATOR(pg_catalog.-)",
+    "add": "OPERATOR(pg_catalog.+)",
+    "bigint": "::pg_catalog.int8",
+    "text": "::pg_catalog.text",
+    "integer": "::pg_catalog.int4",
+    "uuid": "::pg_catalog.uuid",
+    "jsonb": "::pg_catalog.jsonb",
+}
+
+
+def _wf_emit_validated_park_width(alias: str, *, caller_safe: bool = False) -> str:
     """The shared inline scalar ``validated_park_width(a)``: NULL when the row
     is not an exact park; otherwise only the validated positive-or-zero
     ``wf_emit_backpressure.page_width``. Malformed values refuse (the
     row-dependent arm — a uuid-text cast cannot constant-fold) rather than
     coerce; constant raise arms such as ``1/0`` are forbidden because
-    PostgreSQL folds them at plan time."""
+    PostgreSQL folds them at plan time. ``caller_safe`` renders the same
+    validator with every operator reference ``pg_catalog``-qualified and
+    the predicate in its caller-path resolution (see
+    ``_PLAIN_OPERATORS``/``_CALLER_SAFE_OPERATORS``) — the caller-owned
+    admission observation resolves this expression on a connection whose
+    ``search_path`` the caller controls."""
     a = alias
-    width_text = f"{a}.metadata->'wf_emit_backpressure'->>'page_width'"
+    o = _CALLER_SAFE_OPERATORS if caller_safe else _PLAIN_OPERATORS
+    predicate = _wf_emit_park_predicate_qualified(a) if caller_safe else _wf_emit_park_predicate(a)
+    width_text = f"{a}.metadata{o['arr']}'wf_emit_backpressure'{o['arrs']}'page_width'"
     return (
-        "CASE WHEN NOT (" + _wf_emit_park_predicate(a) + ")\n"
+        "CASE WHEN NOT (" + predicate + ")\n"
         "     THEN NULL\n"
-        f"     WHEN jsonb_typeof({a}.metadata->'wf_emit_backpressure'->'page_width') = 'number'\n"
-        f"          AND {width_text} ~ '^[0-9]+$'\n"
-        f"     THEN ({width_text})::bigint\n"
-        f"     ELSE ({a}.id::text)::integer\n"
+        f"     WHEN pg_catalog.jsonb_typeof({a}.metadata{o['arr']}'wf_emit_backpressure'"
+        f"{o['arr']}'page_width') {o['eq']} 'number'\n"
+        f"          AND {width_text} {o['re']} '^[0-9]+$'\n"
+        f"     THEN ({width_text}){o['bigint']}\n"
+        f"     ELSE ({a}.id{o['text']}){o['integer']}\n"
         "END"
     )
 
@@ -85,7 +159,7 @@ def _wf_emit_validated_marker_bound(alias: str) -> str:
     return (
         "CASE WHEN NOT (" + _wf_emit_park_predicate(a) + ")\n"
         "     THEN NULL\n"
-        f"     WHEN jsonb_typeof({a}.metadata->'wf_emit_backpressure'->'bound') = 'number'\n"
+        f"     WHEN pg_catalog.jsonb_typeof({a}.metadata->'wf_emit_backpressure'->'bound') = 'number'\n"
         f"          AND {bound_text} ~ '^[1-9][0-9]*$'\n"
         f"     THEN ({bound_text})::bigint\n"
         f"     ELSE ({a}.id::text)::integer\n"
@@ -93,27 +167,32 @@ def _wf_emit_validated_marker_bound(alias: str) -> str:
     )
 
 
-def _wf_emit_validated_reservation_width(alias: str) -> str:
+def _wf_emit_validated_reservation_width(alias: str, *, caller_safe: bool = False) -> str:
     """The shared inline scalar ``validated_reservation_width(a)``: NULL when
     the reservation key is absent; otherwise exactly the two-key object
     ``{"version":1,"width":W}`` with validated positive-or-zero integer
     width. Unknown keys, wrong types, null, bool, float, negative widths, and
-    version drift fail closed; no reservation is valid on an exact park."""
+    version drift fail closed; no reservation is valid on an exact park.
+    ``caller_safe`` renders the same validator with every operator reference
+    ``pg_catalog``-qualified and the predicate in its caller-path resolution
+    (see ``_PLAIN_OPERATORS``/``_CALLER_SAFE_OPERATORS``)."""
     a = alias
-    res = f"{a}.metadata->'wf_emit_reservation'"
+    o = _CALLER_SAFE_OPERATORS if caller_safe else _PLAIN_OPERATORS
+    predicate = _wf_emit_park_predicate_qualified(a) if caller_safe else _wf_emit_park_predicate(a)
+    res = f"{a}.metadata{o['arr']}'wf_emit_reservation'"
     return (
-        f"CASE WHEN NOT ({a}.metadata ? 'wf_emit_reservation')\n"
+        f"CASE WHEN NOT ({a}.metadata {o['q']} 'wf_emit_reservation')\n"
         "     THEN NULL\n"
-        "     WHEN (" + _wf_emit_park_predicate(a) + ")\n"
+        "     WHEN (" + predicate + ")\n"
         "          -- No reservation is valid on an exact park.\n"
-        f"          OR jsonb_typeof({res}) <> 'object'\n"
-        f"          OR ({res}) - '{{\"version\",\"width\"}}'::text[] <> '{{}}'::jsonb\n"
-        f"          OR jsonb_typeof({res}->'version') <> 'number'\n"
-        f"          OR ({res}->>'version') <> '1'\n"
-        f"          OR jsonb_typeof({res}->'width') <> 'number'\n"
-        f"          OR ({res}->>'width') !~ '^[0-9]+$'\n"
-        f"     THEN ({a}.id::text)::integer\n"
-        f"     ELSE ({res}->>'width')::bigint\n"
+        f"          OR pg_catalog.jsonb_typeof({res}) {o['neq']} 'object'\n"
+        f"          OR ({res}) {o['strip']} '{{\"version\",\"width\"}}'{o['text']}[] {o['neq']} '{{}}'{o['jsonb']}\n"
+        f"          OR pg_catalog.jsonb_typeof({res}{o['arr']}'version') {o['neq']} 'number'\n"
+        f"          OR ({res}{o['arrs']}'version') {o['neq']} '1'\n"
+        f"          OR pg_catalog.jsonb_typeof({res}{o['arr']}'width') {o['neq']} 'number'\n"
+        f"          OR ({res}{o['arrs']}'width') {o['nre']} '^[0-9]+$'\n"
+        f"     THEN ({a}.id{o['text']}){o['integer']}\n"
+        f"     ELSE ({res}{o['arrs']}'width'){o['bigint']}\n"
         "END"
     )
 
@@ -372,6 +451,50 @@ VALUES ($1, $2, $3, $4, $5::bigint, $6::jsonb)
 """
 
 
+#: The early exit's terminal and every downstream skip share finalize tx1.
+#: Terminal rows and unspawned rows are untouched; a skip writes no ledger row.
+EXIT_SKIP_SQL_TEMPLATE = """\
+UPDATE {schema}.jobs
+SET status = 'succeeded',
+    result = $2::jsonb,
+    finished_at = clock_timestamp(),
+    -- No held page-width reservation survives a terminal row for re-arm.
+    metadata = metadata - 'wf_emit_reservation',
+    -- THE OWED COUNTER IS CLEARED WITH THE SKIP. A skipped row is terminal, so
+    -- tx2's DECREMENT_SQL (which requires status = 'pending') can never reach
+    -- it: leaving the counter alone leaves every exit-skipped row owing a
+    -- dependency that will never report again, and the retry re-arm then
+    -- restores that stale debt as blocking_reason='join' on a row whose
+    -- parents are all terminal, permanently unclaimable without a
+    -- join-rederive sweep. Recompute from the live edge ledger rather than
+    -- zeroing blindly: a multi-parent join must keep owing the sibling that is
+    -- NOT being skipped, and a chain barrier keeps its reserved wait (it has
+    -- no wf_edge from its source, so the count would wrongly read 0).
+    deps_pending = CASE
+        WHEN {schema}.jobs.metadata ? 'wf_barrier_source'
+            THEN {schema}.jobs.deps_pending
+        ELSE (
+            SELECT count(*)::integer
+            FROM {schema}.wf_edge e
+            JOIN {schema}.jobs p ON p.id = e.parent_id
+            WHERE e.child_id = {schema}.jobs.id
+              -- A parent being skipped by this same statement still reads
+              -- pre-update here, so its key excludes it explicitly.
+              AND p.status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
+              AND NOT (p.step_key = ANY($3))
+        )
+    END
+WHERE (metadata->>'flow_id')::uuid = $1
+  -- Index provability, never a narrower write set: jobs_wf_flow_nodes_idx is
+  -- partial on the key's existence, so without this leg the exit's downstream
+  -- mark scans the estate to reach one run's rows (RETRY_DESCENDANTS_SQL's
+  -- note in api/_sql_runner.py).
+  AND metadata ? 'flow_id'
+  AND status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
+  AND step_key = ANY($3)
+"""
+
+
 # The single-node insert (the workflow-row enqueue path's core write; the
 # API wraps it). A joined node is born with deps_pending = <declared parent
 # count> and blocking_reason='join' in metadata; vanilla enqueues never set
@@ -473,27 +596,97 @@ INSERT INTO {schema}.jobs
      idempotency_scope, idempotency_key, fairness_key, priority, start_to_close,
      retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter,
      required_worker_schema)
+-- ``pg_catalog``-qualified unnest: this statement runs on the caller-owned
+-- connection too, and an unqualified function resolves through the
+-- caller-controlled ``search_path`` — a decoy ``unnest(anyarray)`` could
+-- silently drop (or duplicate) a page's rows while the checkpoint commits.
+-- (ROWS FROM is the explicit form of the multi-array unnest sugar; the
+-- parser only expands bare multi-arg ``unnest(...)``.)
 SELECT page.*, source.required_worker_schema
-FROM unnest(
-    $1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::smallint[],
-    $6::text[], $7::uuid[], $8::bigint[], $9::text[], $10::text[],
-    $11::jsonb[], $12::text[], $13::text[], $14::text[],
-    $15::smallint[], $16::interval[], $17::double precision[],
-    $18::double precision[], $19::text[], $20::double precision[]
+FROM ROWS FROM (
+    pg_catalog.unnest($1::pg_catalog.uuid[]),
+    pg_catalog.unnest($2::pg_catalog.text[]),
+    pg_catalog.unnest($3::pg_catalog.text[]),
+    pg_catalog.unnest($4::pg_catalog.text[]::pg_catalog.jsonb[]),
+    pg_catalog.unnest($5::pg_catalog.int2[]),
+    pg_catalog.unnest($6::pg_catalog.text[]),
+    pg_catalog.unnest($7::pg_catalog.uuid[]),
+    pg_catalog.unnest($8::pg_catalog.int8[]),
+    pg_catalog.unnest($9::pg_catalog.text[]),
+    pg_catalog.unnest($10::pg_catalog.text[]),
+    pg_catalog.unnest($11::pg_catalog.text[]::pg_catalog.jsonb[]),
+    pg_catalog.unnest($12::pg_catalog.text[]),
+    pg_catalog.unnest($13::pg_catalog.text[]),
+    pg_catalog.unnest($14::pg_catalog.text[]),
+    pg_catalog.unnest($15::pg_catalog.int2[]),
+    pg_catalog.unnest($16::pg_catalog.interval[]),
+    pg_catalog.unnest($17::pg_catalog.float8[]),
+    pg_catalog.unnest($18::pg_catalog.float8[]),
+    pg_catalog.unnest($19::pg_catalog.text[]),
+    pg_catalog.unnest($20::pg_catalog.float8[])
 ) AS page(
     id, actor, queue, payload, max_attempts, retry_kind,
     parent_id, map_index, step_key, trace_id, metadata,
     idempotency_scope, idempotency_key, fairness_key, priority, start_to_close,
     retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter
 )
-JOIN {schema}.jobs AS source ON source.id = page.parent_id
+JOIN {schema}.jobs AS source ON source.id OPERATOR(pg_catalog.=) page.parent_id
 """
 
 
 EMIT_EDGES_SQL = """\
 INSERT INTO {schema}.wf_edge (child_id, parent_id, flow_id, failure_policy)
-SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[])
+SELECT * FROM ROWS FROM (
+    pg_catalog.unnest($1::pg_catalog.uuid[]),
+    pg_catalog.unnest($2::pg_catalog.uuid[]),
+    pg_catalog.unnest($3::pg_catalog.uuid[]),
+    pg_catalog.unnest($4::pg_catalog.text[])
+)
 """
+
+
+# The two JSONB payload binds are TEXT-FIRST (``$4::text[]::jsonb[]``,
+# ``$11::text[]::jsonb[]``, and ``$2::text::jsonb`` in the cursor
+# statements below) so a caller-owned connection whose pool registered
+# ``set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads)`` — or
+# none at all — encodes the same bytes: the parameters ride as text and
+# PostgreSQL parses them into jsonb. Bound as ``jsonb[]`` instead, a
+# caller's encoder re-serialises the already-serialised document and the
+# row stores a jsonb STRING where the payload object belongs.
+
+
+def _emit_cursor_fence(*, caller_safe: bool = False) -> str:
+    """THE zombie-claim fence both cursor checkpoints share (its ``WHERE``).
+
+    ``caller_safe`` renders every operator ``pg_catalog``-qualified, because the
+    caller's connection resolves them through its own ``search_path`` (so the
+    terminal statuses become an ``OR``-disjunction, never ``IN``). The
+    vocabulary comes from ``statemachine.TERMINAL_STATUSES`` so a new terminal
+    reaches this fence instead of failing open.
+    """
+    statuses = tuple(sorted(TERMINAL_STATUSES))
+    o = _CALLER_SAFE_OPERATORS if caller_safe else _PLAIN_OPERATORS
+    eq = o["eq"]
+    if caller_safe:
+        first, *rest = statuses
+        or_terms = "\n".join(f"             OR root.status {eq} '{status}'" for status in rest)
+        root_status = f"(root.status {eq} '{first}'\n{or_terms}\n        )"
+    else:
+        root_status = "root.status IN (" + ",".join(f"'{status}'" for status in statuses) + ")"
+    return (
+        f"WHERE id {eq} $1\n"
+        f"  AND status {eq} 'running'\n"
+        f"  AND locked_by_worker {eq} $3\n"
+        f"  AND attempt {eq} $4\n"
+        f"  AND claim_epoch {eq} $5\n"
+        f"  AND cancel_phase {eq} 0\n"
+        f"  AND NOT metadata {o['q']} 'cancel_phase'\n"
+        "  AND NOT EXISTS (\n"
+        "      SELECT 1 FROM {schema}.jobs AS root\n"
+        f"      WHERE root.id {eq} ({{schema}}.jobs.metadata{o['arrs']}'flow_id'){o['uuid']}\n"
+        f"        AND {root_status}\n"
+        "  )"
+    )
 
 
 # the cursor checkpoint — the fence carrier. A zombie source (its claim
@@ -503,36 +696,71 @@ SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[])
 # converts the reservation into live child rows (derived charge changes by
 # W' - W; unreserved emits carry no key and are unchanged).
 #
-# The root condition is deliberately the NEGATIVE form: this fences an
-# in-flight COMMIT, never a claim. Root absent → NOT EXISTS holds → the
-# checkpoint succeeds (a vanished root must not freeze an already-admitted
-# source). Flipping it to a positive root test would also need an error
-# route: _emit.py reads a LEFT JOIN and would misdiagnose the vanished root
-# as EmitStaleClaimError, sending corruption to the ladder instead of the
-# root-missing vocabulary.
-EMIT_CURSOR_SQL = """\
+# The root test is deliberately the NEGATIVE form (see ``_emit_cursor_fence``):
+# root absent → NOT EXISTS holds → the checkpoint succeeds, so a vanished root
+# cannot freeze an already-admitted source.
+EMIT_CURSOR_SQL = (
+    """\
 UPDATE {schema}.jobs
-SET metadata = (metadata - 'wf_emit_reservation') || $2::jsonb
-WHERE id = $1
-  AND status = 'running'
-  AND locked_by_worker = $3
-  AND attempt = $4
-  AND claim_epoch = $5
-  AND cancel_phase = 0
-  AND NOT metadata ? 'cancel_phase'
-  AND NOT EXISTS (
-      SELECT 1 FROM {schema}.jobs AS root
-      WHERE root.id = ({schema}.jobs.metadata->>'flow_id')::uuid
-        AND root.status IN ('succeeded','failed','cancelled','crashed','abandoned')
-  )
+SET metadata = (metadata - 'wf_emit_reservation') || $2::text::jsonb
+"""
+    + _emit_cursor_fence()
+    + """
 RETURNING id
 """
+)
+
+#: The same checkpoint for a CALLER-OWNED transaction (``conn=``). Two
+#: differences, both from one fact: this row write is a WRITE LOCK held until
+#: the caller commits, so the holder's heartbeat cannot renew this row while
+#: the transaction is open (its renewal is ``SKIP LOCKED``, which is exactly
+#: how a caller hold must not stall or isolate it).
+#:
+#: 1. The lease is re-stamped here (the caller's real claim lease, ``$6``,
+#:    never a default), so a page from a caller that has already sat on the row
+#:    for most of a lease still commits with a live one.
+#: 2. The row is MARKED (``wf_caller_emit_hold``). Nothing inside the caller's
+#:    transaction can move that stamp to the commit instant — no commit-time
+#:    hook exists that the caller cannot force — so a caller that keeps working
+#:    past the lease leaves a durable page beside a lapsed lease. The mark says
+#:    so to the one owner that can act on it: the reclaim sweep, which grants
+#:    the row one ordinary lease instead of re-pending it
+#:    (:data:`taskq.backend._sweeps._SWEEP_1_DEFERRAL_SQL`). It rides this
+#:    statement, so a refused page and a rolled-back transaction leave no mark behind.
+#:
+#: The fence is :func:`_emit_cursor_fence` with ``caller_safe=True``, and every
+#: operator and cast type name in the ``SET`` is ``pg_catalog``-qualified too:
+#: PostgreSQL resolves both through the caller-controlled ``search_path``, so a
+#: decoy ``||(jsonb, jsonb)`` could rewrite the merged checkpoint and a decoy
+#: ``?(jsonb, text)`` could hide a cooperative-cancel mark from the fence.
+EMIT_CURSOR_CALLER_TX_SQL = (
+    """\
+UPDATE {schema}.jobs
+SET metadata = (metadata OPERATOR(pg_catalog.-) 'wf_emit_reservation')
+                   OPERATOR(pg_catalog.||) $2::pg_catalog.text::pg_catalog.jsonb
+                   OPERATOR(pg_catalog.||) pg_catalog.jsonb_build_object('wf_caller_emit_hold', true),
+    last_heartbeat_at = pg_catalog.clock_timestamp(),
+    lock_expires_at = pg_catalog.clock_timestamp() OPERATOR(pg_catalog.+) $6::pg_catalog.interval
+"""
+    + _emit_cursor_fence(caller_safe=True)
+    + """
+RETURNING id
+"""
+)
+
+
+#: The metadata key the create stamps on a chain barrier and every static node
+#: reachable downstream of it. The emit-capacity observation is its only
+#: reader: those rows' pending dependency waits are exempt from the live
+#: charge, because a barrier behind a full-capacity page must not consume the
+#: budget its own chain needs to drain.
+WF_POST_BARRIER_KEY: Final[str] = "wf_post_barrier"
 
 
 #: The derived observation — the sole capacity authority and the folded home
 #: of the legacy in-flight count. The status leg is HOISTED outside the
-#: aggregate so the scan stays on ``jobs_wf_flow_nodes_idx`` (its required
-#: key: the flow uuid, then the full pending/scheduled/running domain); the
+#: aggregate so the scan stays on ``jobs_wf_active_step_idx`` (the flow uuid,
+#: step key and id, partial to the full pending/scheduled/running domain); the
 #: examined rows are the live non-root rows plus exact parks admitted by
 #: those predicates — never terminal history, so the observation is
 #: ``Theta(live + parked)``. ``$2`` is the running source's own id for
@@ -540,35 +768,84 @@ RETURNING id
 #: NULL for terminal, park, and drain observations — in particular the park
 #: observation includes its own newly written row. No persisted charge
 #: exists to drift: every counted leg derives from these real rows.
+#:
+#: ``is_barrier_wait`` is the ONE exemption from the live charge: a pending
+#: row behind an ARMED chain barrier, waiting on its reserved dependency, is
+#: not consuming the chain's materialization capacity — it cannot run until
+#: the barrier fires, and charging it would wedge the barrier when the page
+#: width equals the bound. The create stamps ``wf_post_barrier`` with the step
+#: keys of the barriers each downstream node waits behind, so the exemption is
+#: BARRIER-scoped: releasing one barrier re-charges its own downstream family
+#: even while an unrelated sibling barrier is still armed. A row behind two
+#: barriers names both and stays exempt until the last of them releases. A
+#: post-barrier row whose dependencies have resolved (``deps_pending = 0``) is
+#: live work and is charged.
+#:
+#: This observation runs on the CALLER-OWNED connection too (the bounded
+#: emit's admission), so every operator it resolves — the shared park
+#: predicate's legs, the width validators' arrows/regexes, the barrier
+#: -wait exemption, the row filters, and the aggregates — is
+#: ``pg_catalog``-qualified: a caller-controlled ``search_path`` resolves
+#: unqualified operators and functions exactly as the decoy probes prove
+#: (a shadowed ``@>`` turned a live row into a zero-width park and
+#: over-admitted past the bound on a warm capability cache). The engine
+#: -pool renders of the same statements are unaffected: the qualified
+#: operators resolve to the same catalog objects.
 WF_EMIT_CAPACITY_OBSERVATION_SQL = (
     "WITH observed AS MATERIALIZED (\n"
     "    SELECT\n"
-    "        (" + _wf_emit_park_predicate("j") + ") AS is_park,\n"
-    "        " + _wf_emit_validated_park_width("j") + " AS park_width,\n"
-    "        " + _wf_emit_validated_reservation_width("j") + " AS reservation_width\n"
+    "        j.step_key AS step_key,\n"
+    "        j.metadata OPERATOR(pg_catalog.->) '" + WF_POST_BARRIER_KEY + "' AS post_barrier,\n"
+    "        (" + _wf_emit_park_predicate_qualified("j") + ") AS is_park,\n"
+    "        (j.status OPERATOR(pg_catalog.=) 'pending'\n"
+    "         AND j.deps_pending OPERATOR(pg_catalog.>) 0\n"
+    '         AND j.metadata OPERATOR(pg_catalog.@>) \'{"blocking_reason":"chain_barrier"}\'::pg_catalog.jsonb) AS is_armed_barrier,\n'
+    "        (j.status OPERATOR(pg_catalog.=) 'pending'\n"
+    "         AND j.deps_pending OPERATOR(pg_catalog.>) 0\n"
+    "         AND j.metadata OPERATOR(pg_catalog.?) '"
+    + WF_POST_BARRIER_KEY
+    + "') AS is_barrier_wait,\n"
+    "        " + _wf_emit_validated_park_width("j", caller_safe=True) + " AS park_width,\n"
+    "        "
+    + _wf_emit_validated_reservation_width("j", caller_safe=True)
+    + " AS reservation_width\n"
     "    FROM {schema}.jobs AS j\n"
-    "    WHERE (j.metadata->>'flow_id')::uuid = $1::uuid\n"
-    "      AND j.status IN ('pending', 'scheduled', 'running')\n"
-    "      AND j.metadata ? 'flow_id'\n"
+    "    WHERE (j.metadata OPERATOR(pg_catalog.->>) 'flow_id')::pg_catalog.uuid"
+    " OPERATOR(pg_catalog.=) $1::pg_catalog.uuid\n"
+    "      AND (j.status OPERATOR(pg_catalog.=) 'pending'\n"
+    "           OR j.status OPERATOR(pg_catalog.=) 'scheduled'\n"
+    "           OR j.status OPERATOR(pg_catalog.=) 'running')\n"
+    "      AND j.metadata OPERATOR(pg_catalog.?) 'flow_id'\n"
     "      AND j.step_key IS NOT NULL\n"
-    "      AND j.step_key <> '__flow__'\n"
-    "      AND ($2::uuid IS NULL OR j.id <> $2::uuid)\n"
+    "      AND j.step_key OPERATOR(pg_catalog.<>) '__flow__'\n"
+    "      AND ($2::pg_catalog.uuid IS NULL"
+    " OR j.id OPERATOR(pg_catalog.<>) $2::pg_catalog.uuid)\n"
     ")\n"
-    "SELECT count(*) FILTER (WHERE NOT is_park) AS live_rows,\n"
-    "       coalesce(sum(reservation_width), 0)::bigint AS reservations,\n"
-    "       min(park_width) FILTER (WHERE is_park) AS min_waiting_width\n"
-    "FROM observed\n"
+    "SELECT pg_catalog.count(*) FILTER (WHERE NOT o.is_park AND NOT (\n"
+    "           o.is_barrier_wait\n"
+    "           AND pg_catalog.jsonb_typeof(o.post_barrier)"
+    " OPERATOR(pg_catalog.=) 'array'\n"
+    "           AND EXISTS (SELECT 1 FROM observed AS ob\n"
+    "                       WHERE ob.is_armed_barrier\n"
+    "                         AND o.post_barrier OPERATOR(pg_catalog.?) ob.step_key)\n"
+    "       )) AS live_rows,\n"
+    "       coalesce(pg_catalog.sum(o.reservation_width), 0)::pg_catalog.int8"
+    " AS reservations,\n"
+    "       pg_catalog.min(o.park_width) FILTER (WHERE o.is_park) AS min_waiting_width\n"
+    "FROM observed AS o\n"
 )
 
 #: The per-terminal exact-marker existence probe (the event rule's step 1):
 #: one indexed zero-row query through ``jobs_wf_emit_park_idx`` for a
 #: non-crossing terminal; no count, no intent, no notify follows a zero-row
-#: probe.
+#: probe. Runs on the caller-owned connection too — the same caller-safe
+#: operator qualification as the observation above.
 WF_EMIT_PARK_EXISTS_SQL = (
     "SELECT 1\n"
     "FROM {schema}.jobs AS j\n"
-    "WHERE (j.metadata->>'flow_id')::uuid = $1::uuid\n"
-    "  AND " + _wf_emit_park_predicate("j") + "\n"
+    "WHERE (j.metadata OPERATOR(pg_catalog.->>) 'flow_id')::pg_catalog.uuid"
+    " OPERATOR(pg_catalog.=) $1::pg_catalog.uuid\n"
+    "  AND " + _wf_emit_park_predicate_qualified("j") + "\n"
     "LIMIT 1\n"
 )
 
@@ -594,7 +871,7 @@ WF_EMIT_CANDIDATE_SQL = (
 WF_EMIT_INTENT_LOCK_SQL = """\
 SELECT bound, wake_generation, handled_generation
 FROM {schema}.wf_emit_capacity
-WHERE flow_id = $1
+WHERE flow_id OPERATOR(pg_catalog.=) $1
 FOR UPDATE
 """
 
@@ -625,7 +902,8 @@ WF_EMIT_INTENT_STAMP_DO_SELECT_SQL = (
 #: The adopted record's bound read-back (the missing/mismatched fail-closed
 #: check before feature use).
 WF_EMIT_INTENT_BOUND_SQL = """\
-SELECT bound FROM {schema}.wf_emit_capacity WHERE flow_id = $1
+SELECT bound FROM {schema}.wf_emit_capacity
+WHERE flow_id OPERATOR(pg_catalog.=) $1
 """
 
 #: The threshold crossing: one durable generation bump, only when no intent
@@ -633,10 +911,10 @@ SELECT bound FROM {schema}.wf_emit_capacity WHERE flow_id = $1
 #: the bigint domains never wrap or reset.
 WF_EMIT_INTENT_GENERATION_SQL = """\
 UPDATE {schema}.wf_emit_capacity
-SET wake_generation = wake_generation + 1
-WHERE flow_id = $1
-  AND wake_generation = handled_generation
-  AND wake_generation < 9223372036854775806::bigint
+SET wake_generation = wake_generation OPERATOR(pg_catalog.+) 1
+WHERE flow_id OPERATOR(pg_catalog.=) $1
+  AND wake_generation OPERATOR(pg_catalog.=) handled_generation
+  AND wake_generation OPERATOR(pg_catalog.<) 9223372036854775806::pg_catalog.int8
 RETURNING wake_generation
 """
 
@@ -800,8 +1078,12 @@ WF_NOT_DRAINING_FENCE_SQL = (
     "       (SELECT coalesce(array_agg(id), '{}'::uuid[]) FROM fenced) AS fenced_ids\n"
 )
 
+#: The flow admission arbitration lock. Both functions are ``pg_catalog``
+#: qualified: a caller-owned connection may run under a ``search_path`` whose
+#: earlier schema shadows ``hashtext`` or ``pg_advisory_xact_lock``, and a
+#: shadowed hash would serialise a different key (or none at all) mid-page.
 EMIT_ADMISSION_LOCK_SQL = """\
-SELECT pg_advisory_xact_lock(hashtext($1::text))
+SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1::pg_catalog.text))
 """
 
 #: Canonical live root lock: every drain chunk locks the run's live root row
@@ -856,8 +1138,13 @@ WITH params AS (
         attempt = 0,
         assignment_routed = true,
         -- A park strips any stale reservation key: no reservation is valid
-        -- on an exact park (the derived observation's own invariant).
-        metadata = (j.metadata - 'wf_emit_reservation') || jsonb_build_object(
+        -- on an exact park (the derived observation's own invariant). The
+        -- caller-held-page mark goes with it: the page it was frozen at is
+        -- being handed back to the pool, and the mark's spenders (the holder's
+        -- renewal, the reclaim's one-lease grant) must never see a hold whose
+        -- emit already parked.
+        metadata = (j.metadata - 'wf_emit_reservation' - 'wf_caller_emit_hold')
+            || jsonb_build_object(
             'blocking_reason', 'backpressure',
             'wf_source_logical_attempt', (SELECT logical_attempt FROM params),
             'wf_deferral', jsonb_build_object(
@@ -1608,8 +1895,10 @@ deferred AS (
                             ELSE j.snooze_count + 1 END,
         -- THE DEFERRAL STAMP (the run page's visibility — see the block
         -- comment): the signal + the budget face + the disposition's own
-        -- post-attempt ordinal, one derived write.
-        metadata = j.metadata || jsonb_build_object(
+        -- post-attempt ordinal, one derived write. The caller-held-page mark
+        -- is an episode fact of the claim being closed, so it never rides
+        -- into the deferred episode.
+        metadata = (j.metadata - 'wf_caller_emit_hold') || jsonb_build_object(
             'wf_deferral',
             jsonb_build_object(
                 'signal', (SELECT signal_name FROM params),

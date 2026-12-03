@@ -198,6 +198,7 @@ from taskq.connections import (
 )
 from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
+    DEFAULT_CLAIM_LEASE,
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
@@ -1281,6 +1282,22 @@ class PostgresBackend:
                     # reclaim path here, the same value the consumer's
                     # failure path hands compute_backoff.
                     max_retry_backoff=self._deps.settings.max_retry_backoff,
+                    # The fleet's own claim lease: the length of the one
+                    # deferred lease a caller-held page is granted instead
+                    # of being re-pended (see sweep_expired_locks), read
+                    # from the same settings object as the ceiling above.
+                    # ``lock_lease`` postdates several embedders' structural
+                    # BackendSettings stand-ins, so the read falls back to the
+                    # module default exactly as ``_enqueue_lock_budgets``
+                    # does: an undeclared settings object behaves as it did
+                    # before the knob existed.
+                    claim_lease=timedelta(
+                        seconds=getattr(
+                            self._deps.settings,
+                            "lock_lease",
+                            DEFAULT_CLAIM_LEASE.total_seconds(),
+                        )
+                    ),
                 ),
             )
 
@@ -1294,6 +1311,7 @@ class PostgresBackend:
         batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
         statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
         max_retry_backoff: timedelta = DEFAULT_MAX_RETRY_BACKOFF,
+        claim_lease: timedelta = DEFAULT_CLAIM_LEASE,
     ) -> int:
         return await sweep_expired_locks(
             conn,
@@ -1303,6 +1321,7 @@ class PostgresBackend:
             batch_size=batch_size,
             statement_timeout_ms=statement_timeout_ms,
             max_retry_backoff=max_retry_backoff,
+            claim_lease=claim_lease,
         )
 
     @staticmethod

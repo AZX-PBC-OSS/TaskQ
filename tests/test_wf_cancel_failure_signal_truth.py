@@ -335,6 +335,9 @@ async def test_write_cancel_request_counts_the_pg_notify_calls_it_fires(
             return _Tx()
 
         async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+            assert "is_workflow_excluded" in sql, (
+                f"_SingleConn models the conditional-update read only; got {sql[:120]!r}"
+            )
             return {
                 "applied_status": "running",
                 "locked_by_worker": worker_id,

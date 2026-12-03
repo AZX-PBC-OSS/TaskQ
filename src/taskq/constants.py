@@ -24,6 +24,7 @@ __all__ = [
     "CANCEL_ORIGIN_PENDING",
     "CANCEL_ORIGIN_UNREQUESTED",
     "DEFAULT_CHUNK_SIZE",
+    "DEFAULT_CLAIM_LEASE",
     "DEFAULT_DISPATCHER_COMMAND_TIMEOUT",
     "DEFAULT_EVENT_RETENTION_BATCH_SIZE",
     "DEFAULT_EVENT_RETENTION_PERIOD",
@@ -427,6 +428,15 @@ point eviction is vetoed until the drain empties it. The heal-stamp
 dicts sit at or below the tracked-entry count (they ride the
 registration lifecycle). Named here so the settings default and the
 registry fallback cannot drift apart.
+"""
+
+DEFAULT_CLAIM_LEASE: Final[timedelta] = timedelta(seconds=60)
+"""Default lifetime of a claimed row's lease before recovery may reclaim it.
+
+This is ``WorkerSettings.lock_lease``'s default and the fallback lease the
+reclaim sweep grants a row marked by a caller-owned emit whose page committed
+after its emit-time lease lapsed. The leader threads the configured value;
+the fallback serves callers constructed without settings.
 """
 
 DEFAULT_DISPATCHER_COMMAND_TIMEOUT: Final[float] = 5.0

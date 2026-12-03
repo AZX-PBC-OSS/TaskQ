@@ -176,6 +176,9 @@ class _CountingConn:
         self.jobs_fetch_sqls: list[str] = []
 
     async def fetchrow(self, sql: str, *args: object) -> Any:
+        assert "run_reservations" in sql, (
+            f"_CountingConn models the flows-status node read only; got {sql[:120]!r}"
+        )
         return {
             "status": "running",
             "actor": "wf-scenario",
@@ -221,6 +224,10 @@ def _node_row(**overrides: Any) -> dict[str, Any]:
         "failed_step": None,
         "cancelled_parent": None,
         "cancelled_step": None,
+        "post_barrier": False,
+        "post_barrier_keys": [],
+        "barrier_source": None,
+        "barrier_step_keys": [],
         "lock_expires_at": real_now + timedelta(minutes=5),
         "last_heartbeat_at": started,
         # the node row's code_version rides the row; the stamps' read names a

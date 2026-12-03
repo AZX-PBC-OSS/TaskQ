@@ -29,12 +29,13 @@ from taskq.backend._cancel_notify import (
 from taskq.backend._protocol import JobId
 from taskq.constants import WF_CANCEL_METADATA_KEY, WF_CANCEL_PRINCIPAL_KEY, WF_CANCEL_REASON_KEY
 from taskq.obs import get_logger
+from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER
 from taskq.workflows._sql_run_reservation import RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL
 from taskq.workflows._types import FinalizeResult, _jsonb
 from taskq.workflows.api._runner_errors import WorkflowRunError
 from taskq.workflows.api._sql_runner import (
     CANCEL_ROOT_SQL_TEMPLATE,
-    EXIT_SKIP_SQL_TEMPLATE,
+    RETRY_DESCENDANTS_SQL,
     RETRY_FLOW_REOPEN_SQL_TEMPLATE,
     RETRY_NODE_CAS_SQL_TEMPLATE,
     RETRY_REOPEN_CLOSURE_SQL_TEMPLATE,
@@ -107,6 +108,9 @@ class ExitOps(_ExitHost):
         so this tail cannot encode a second, divergent shape.
         """
         step_key: str = row["step_key"]
+        # The exited node and this compiled closure commit together in tx1.
+        # A cancelled or fenced exit's converted outcome writes no skips.
+        descendants = tuple(sorted(self._descendants_of(step_key)))
         exit_final = await finalize_node(
             self.pool,
             self.wsql,
@@ -122,27 +126,9 @@ class ExitOps(_ExitHost):
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
             emit_capacity=self._emit_capacity,
+            exit_descendants=descendants,
         )
         await self._drain_created_intent(flow_id, exit_final.intent_created)
-        # the compiled graph's descendants (the wiring's own edges — never a
-        # runtime guess), skipped with the record. Bounded by the graph's size;
-        # a downstream row that is already terminal (or does not exist — an
-        # unspawned map join) is untouched.
-        # A late Exit on a run that already committed a terminal (a cancelled
-        # run's `cancelled`, a fenced claim whose row had already moved) cannot
-        # resolve descendants as skipped-succeeded: only a finalize that
-        # actually committed `succeeded` owns them.
-        descendants: set[str] = (
-            self._descendants_of(step_key) if exit_final.outcome == "succeeded" else set()
-        )
-        if descendants:
-            async with self.pool.acquire() as conn:
-                await conn.execute(
-                    render_sql(EXIT_SKIP_SQL_TEMPLATE, self.schema),
-                    flow_id,
-                    _jsonb({"skipped": True, "exit_from": step_key}),
-                    sorted(descendants),
-                )
         return exit_final
 
     def _descendants_of(self, node_key: str) -> set[str]:
@@ -150,7 +136,10 @@ class ExitOps(_ExitHost):
         wiring's children adjacency — the exit's marked set)."""
         children: dict[str, list[str]] = {}
         for key, node in self.compiled.nodes.items():
-            for parent in node.parents:
+            # A chain barrier's reserved wait is downstream of its source even
+            # though it deliberately has no wf_edge; an early exit must skip
+            # that barrier and its ordinary consumers with the rest of the graph.
+            for parent in node.waits_on:
                 children.setdefault(parent, []).append(key)
         seen: set[str] = set()
         frontier = [node_key]
@@ -490,14 +479,27 @@ async def retry_workflow_node(
         # reports the verdict per re-armed row.
         ordinary_rearmed = any(bool(row["is_ordinary"]) for row in rows)
         if ordinary_rearmed:
-            descendants = await conn.fetch(
-                render_sql(_DESCENDANTS_SQL, schema), flow_id, [node_key]
+            closure = await conn.fetchrow(
+                render_sql(RETRY_DESCENDANTS_SQL, schema), flow_id, [node_key]
             )
-            keys = [r["step_key"] for r in descendants]
-            if keys:
-                await conn.execute(
-                    render_sql(RETRY_REOPEN_CLOSURE_SQL_TEMPLATE, schema), flow_id, keys
-                )
+            # The retried node itself rides the reopen set with its transitive
+            # descendants. The closure's links include the barrier's key-based
+            # wait relation, so a chain retry reaches the barrier and every
+            # downstream consumer even though no source-to-barrier wf_edge exists.
+            # The dead-flowed barriers and their own closures ride the second
+            # set: an unrelated branch's failure fenced them, so only this
+            # retry's flow-scoped re-arm can settle them again. The last bind is
+            # the barrier's armed reason: a reopened barrier returns to its
+            # reserved-dependency wait, not to join-wait.
+            assert closure is not None  # the statement always returns its summary row
+            keys = [node_key, *(closure["closure_keys"] or ())]
+            await conn.execute(
+                render_sql(RETRY_REOPEN_CLOSURE_SQL_TEMPLATE, schema),
+                flow_id,
+                keys,
+                list(closure["barrier_closure_keys"] or ()),
+                BLOCKING_REASON_CHAIN_BARRIER,
+            )
             # the run's exit-skipped rows (the typed early-exit's downstream mark —
             # the engine's own SKIPPED_RESULT contract, ``{"skipped": true}``
             # containment) return to pending with the envelope cleared — the
@@ -528,12 +530,3 @@ async def retry_workflow_node(
             },
         )
     return len(rows)
-
-
-_DESCENDANTS_SQL = """
-SELECT DISTINCT c.step_key
-FROM {schema}.wf_edge e
-JOIN {schema}.jobs c ON c.id = e.child_id
-JOIN {schema}.jobs p ON p.id = e.parent_id
-WHERE (p.metadata->>'flow_id')::uuid = $1 AND p.step_key = ANY($2)
-"""

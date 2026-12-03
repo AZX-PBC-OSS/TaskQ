@@ -4737,10 +4737,15 @@ async def _flows_status(
             # face's columns.
             job_id=str(row["id"]),
             started_at=row["started_at"],
+            map_index=row["map_index"],
             failed_parent=row["failed_parent"],
             failed_step=row["failed_step"],
             cancelled_parent=row["cancelled_parent"],
             cancelled_step=row["cancelled_step"],
+            post_barrier=bool(row["post_barrier"]),
+            post_barrier_keys=tuple(row["post_barrier_keys"] or ()),
+            barrier_source=row["barrier_source"],
+            barrier_step_keys=tuple(row["barrier_step_keys"] or ()),
             lock_expires_at=row["lock_expires_at"],
             last_heartbeat_at=row["last_heartbeat_at"],
             hold=(

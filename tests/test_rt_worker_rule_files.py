@@ -115,6 +115,17 @@ _MVCC_SEVERITIES = {
     "TaskQClaimLatencyDegraded": "warning",
 }
 
+#: The lease-renewal family: a beat stepped over due leases whose earliest
+#: reclaim deadline passes before the next beat (a degradation signal at
+#: warning). Its critical sibling, TaskQRunningLeaseExpired, lives in the
+#: outage family.
+_LEASE_RENEWAL_ALERTS = ("TaskQLeaseRenewalSkipsAtRisk",)
+
+#: The workflow blocked-node family: a run whose blocked-node count stays
+#: pinned past the bound (the typed node view's own alert, shipped with its
+#: gauge). A warning-class degradation signal like its siblings.
+_WORKFLOW_BLOCKED_ALERTS = ("TaskQWorkflowBlockedStuck", "TaskQWorkflowChainBarrierStalled")
+
 #: Every runbook-carrying alert, for the checks that apply to both
 #: generations alike.
 _ALL_RUNBOOKED_ALERTS = (
@@ -126,6 +137,8 @@ _ALL_RUNBOOKED_ALERTS = (
     + _CRON_BUDGET_ALERTS
     + _CRON_SKIP_ALERTS
     + _MVCC_ALERTS
+    + _LEASE_RENEWAL_ALERTS
+    + _WORKFLOW_BLOCKED_ALERTS
 )
 
 
@@ -532,6 +545,10 @@ _SERIES_LABELS: dict[str, frozenset[str]] = {
     "taskq_admin_sse_rejections_total": frozenset({"topic", "surface"}),
     "taskq_jobs_cancels_actored_total": frozenset({"actor"}),
     "taskq_jobs_stranded": frozenset({"actor", "reason"}),
+    # The armed-barrier pair: fleet-level, label-free, sampled on every worker.
+    # Pinned empty so a join between them can never silently go empty.
+    "taskq_workflows_chain_barriers_armed": frozenset(),
+    "taskq_workflows_oldest_armed_barrier_age_seconds": frozenset(),
 }
 
 #: Matches `<series_name>{<label filters>}` or a bare `<series_name>`.

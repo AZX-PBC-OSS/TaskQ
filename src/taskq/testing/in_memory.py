@@ -32,10 +32,15 @@ The divergences that remain are inherent: the twin cannot model them
 without a server. They are simulations, silently standing in for the
 production behavior named here:
 
-- Advisory locks and ``FOR UPDATE SKIP LOCKED``: single-threaded
-  execution never contends, so lock waits, fencing races, and
-  concurrent-claim interleavings answer "uncontended" always. A test
-  that needs a lost race needs PG.
+- Advisory locks and ``SKIP LOCKED`` (``FOR UPDATE``, and the
+  ``FOR NO KEY UPDATE`` winner set ``heartbeat_jobs`` renews through):
+  single-threaded execution never contends, so lock waits, fencing
+  races, and concurrent-claim interleavings answer "uncontended"
+  always. ``InMemoryBackend.heartbeat_jobs`` therefore renews every held
+  non-disowned row; the contended-skip shape is PG-only, pinned by
+  ``tests/test_heartbeat_integration.py::
+  test_public_heartbeat_jobs_skips_locked_rows_and_renews_siblings``. A
+  test that needs a lost race needs PG.
 - Statement timeouts, pool checkouts, and connection lifecycle: no
   driver exists; a timeout abort or a dead connection has no twin shape.
 - ``pg_notify`` transport: wake subscriptions are in-process events;

@@ -176,7 +176,7 @@ Extra workers consume `pending` jobs faster but promote nothing.
 
 ## TaskQSweepTimeouts
 
-**What fired.** `rate(taskq_maintenance_leader_sweep_timeouts_total[5m]) > 0` for 5 minutes: sweep batches are being aborted by deadlines (`TimeoutError` on the client) or server-side cancels (`QueryCanceledError` from `statement_timeout`): the database cannot finish bounded batches, or a gauge sampler's read did not complete. The `sweep_name` label says which: sweep names are aborted batches; the sampler names (`queue_depth`, `backlog_detection`, `actor_backlog`, `reservation_slots`, `wf_progress`, `cancel_pending`, `retry_ladder`, `ratelimit_buckets`) are reads that did not happen, counted for every failure class; a dead sampler's gauges go stale or absent while nothing else names the loss, and the per-actor backlog read dying resolves `TaskQQueueDepthHigh` at the exact moment the incident it alerts on is killing the read, which is why that failure must land here. `wf_progress` is the sampler behind `TaskQWorkflowBlockedStuck`: while it is dead that alert is reading a frozen series, not a cleared one.
+**What fired.** `rate(taskq_maintenance_leader_sweep_timeouts_total[5m]) > 0` for 5 minutes: sweep batches are being aborted by deadlines (`TimeoutError` on the client) or server-side cancels (`QueryCanceledError` from `statement_timeout`): the database cannot finish bounded batches, or a gauge sampler's read did not complete. The `sweep_name` label says which: sweep names are aborted batches; the sampler names (`queue_depth`, `backlog_detection`, `actor_backlog`, `reservation_slots`, `wf_progress`, `chain_barriers`, `cancel_pending`, `retry_ladder`, `ratelimit_buckets`) are reads that did not happen, counted for every failure class; a dead sampler's gauges go stale or absent while nothing else names the loss, and the per-actor backlog read dying resolves `TaskQQueueDepthHigh` at the exact moment the incident it alerts on is killing the read, which is why that failure must land here. `wf_progress` is the sampler behind `TaskQWorkflowBlockedStuck`, `chain_barriers` behind the two armed-barrier gauges, and `cancel_pending` behind `taskq_jobs_cancel_pending`: while a sampler is dead its alert is reading a frozen (or absent) series, not a cleared one.
 
 **How to confirm.**
 
@@ -612,6 +612,17 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
   ```
 
 - The admin `/jobs` page shows the per-row lease facts and holding worker. Its display-only `expired` badge is the immediate `lock_expires_at`/`cancel_phase` check, not the gauge's grace-ladder predicate, so a cancelling row inside the ladder can carry the badge without being a zombie.
+- **A long-running caller-owned emit is a benign cause that reads exactly like this.** `ctx.emit_batch(conn=...)` writes its page inside the caller's own transaction, and that row write is a lock held until the caller commits — so the worker's heartbeat cannot renew the source row and its lease freezes at the emit instant. While that transaction is open the reclaim sweep cannot see the row at all: its `FOR UPDATE SKIP LOCKED` candidate lock steps over the locked row, and the row's `wf_caller_emit_hold` mark is uncommitted (MVCC-invisible to every other session). Only once the page COMMITS with the lease still expired does the sweep grant the row one ordinary lease (`taskq_jobs_caller_page_deferrals_total` rises for the actor then) and leave it to the holder's next renewal. A caller that keeps working past the lease therefore shows up here until it commits or rolls back. Confirm the shape before hunting a zombie:
+
+  ```sql
+  SELECT pid, state, xact_start, now() - xact_start AS xact_age,
+         left(query, 120) AS query
+  FROM pg_stat_activity
+  WHERE xact_start IS NOT NULL AND now() - xact_start > interval '60 seconds'
+  ORDER BY xact_start;
+  ```
+
+  A matching long-lived idle-in-transaction backend on the caller's connection, together with `taskq_jobs_caller_page_deferrals_total` moving and `heartbeat-lease-renewal-skipped` lines naming the skipped count, is that cause. The remedy is on the caller: keep a `conn=` transaction short (one page per commit is the documented shape).
 
 - If the stuck rows are workflow nodes with a cancel in flight, the workflow
   engine's own failures are named: `workflow-cancel-terminal-failed` (the
@@ -642,6 +653,36 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
 2. If the reclaim sweep is stalled or timing out: follow [TaskQPromotionStalled](#taskqpromotionstalled) and [TaskQSweepTimeouts](#taskqsweeptimeouts); fix the sweep/database; the zombies are a symptom.
 3. If the sweep is healthy and the count still regrows: jobs are repeatedly outliving their lease: the lease (`lock_lease`-shaped settings) is shorter than the actor's real run time and heartbeats are not renewing fast enough. Check `TaskQLockExpiringSoon` (it reads the measured lease left at each renewal: `lock_lease` minus the gap since the previous one, so firing means renewals are landing late, from a slow heartbeat pool, failed ticks or a blocked event loop; `taskq_worker_event_loop_lag_seconds` and `taskq_heartbeat_misses_total` say which) and widen the lease/heartbeat budget for those actors; do not restart workers to "clear" the gauge: the same jobs will zombie again.
 4. Confirm recovery: `taskq_jobs_running_lease_expired` returns to 0 and stays there across several sweep intervals.
+
+---
+
+## TaskQLeaseRenewalSkipsAtRisk
+
+**What fired.** `rate(taskq_heartbeat_lease_renewal_skipped_total{at_risk="true"}[5m]) > 0` for two minutes: heartbeat beats are stepping over due job locks whose earliest reclaim deadline — the lock lease, or an active per-job `heartbeat_timeout` when that is sooner — will pass before the next beat can renew them. The renewal is one lock-first statement whose losers are `SKIP LOCKED`, so a row another transaction holds is simply not renewed by this beat — and it may be far below the renewal threshold, which is why this series exists beside `TaskQLockExpiringSoon` (that histogram is a beat-cadence measure and cannot see a row the beat never touched). The two-minute pending window is deliberate: [TaskQRunningLeaseExpired](#taskqrunningleaseexpired) pages five minutes after a lease has already expired, so a longer window here could never precede it. When a job's own `heartbeat_timeout` is shorter than its lease, the lease stays live (so `TaskQRunningLeaseExpired` does not fire) and skipped beats still commit (so `TaskQHeartbeatMisses` does not fire); this series is then the primary warning while the reclaim sweep acts on that shorter deadline.
+
+**What it usually is.** A caller-owned emit transaction: `ctx.emit_batch(conn=...)` writes its page inside the caller's own transaction, and that row write is a lock held until the caller commits. The heartbeat cannot renew the source row, and its reclaim deadline freezes at the emit instant or, when the job sets a `heartbeat_timeout`, keeps running toward that deadline. While the caller's transaction is open the reclaim sweep cannot see the row at all (its `FOR UPDATE SKIP LOCKED` candidate lock steps over it); once that page commits with the lease still expired, the sweep grants the row one lease instead of reclaiming it (`taskq_jobs_caller_page_deferrals_total` rises for the actor, and the `recovery_reclaim_deferred` line names the count). That is the protocol working — the series is a warning precisely so an operator sees it *before* [TaskQRunningLeaseExpired](#taskqrunningleaseexpired) pages five minutes after a real expiry.
+
+**How to confirm.**
+
+- Metrics: `taskq_heartbeat_lease_renewal_skipped_total{at_risk="true"}` beside `taskq_jobs_caller_page_deferrals_total`. Read the deferrals LAST, not first: while the caller's transaction is still open, its row's `wf_caller_emit_hold` mark is uncommitted (MVCC-invisible to every other session) and the row lock is what the reclaim sweep's `FOR UPDATE SKIP LOCKED` steps over, so deferrals stay flat for as long as the hold lasts. They rise only AFTER a late page commits and the mark becomes visible — which is exactly the page that no longer needs the deferral. Flat deferrals therefore do NOT rule out a caller hold; the open transaction itself is the evidence.
+- Log: the `heartbeat-lease-renewal-skipped` WARNING names the beat's `skipped`, `skipped_at_risk` and `skipped_safe` counts and the soonest remaining deadline (a lock lease or an active `heartbeat_timeout`, whichever is nearer). It fires when an at-risk skip appears and then at most once a minute while the hold persists (suppressed beats log `heartbeat-lease-renewal-skipped-benign` at debug), so its cadence is a reminder, never a per-beat rate.
+- SQL: the transactions holding the rows — lead with this, since it is the only direct evidence while the caller transaction is still open:
+
+  ```sql
+  SELECT pid, state, xact_start, now() - xact_start AS xact_age,
+         left(query, 120) AS query
+  FROM pg_stat_activity
+  WHERE xact_start IS NOT NULL AND now() - xact_start > interval '60 seconds'
+  ORDER BY xact_start;
+  ```
+
+  A long-lived `idle in transaction` backend on the caller's connection is the signature.
+
+**How to remediate.**
+
+1. If the holders are caller-owned emit transactions (the `pg_stat_activity` read above names them): shorten them. The documented shape is one page per commit (`async with conn.transaction(): ... emit_batch(..., conn=conn)`); a body that keeps application work in the same transaction as many pages holds the row — and the run's admission lock — for the whole span.
+2. If no open caller transaction is visible, treat it as ordinary lock contention: check for a stalled heartbeat pool or a blocked event loop (`taskq_worker_event_loop_lag_seconds`, `taskq_heartbeat_misses_total`) before widening any interval.
+3. Confirm recovery: the at-risk rate returns to 0 and the WARNING's reminder stops; `taskq_jobs_caller_page_deferrals_total` may tick up once as the last held page commits.
 
 ---
 
@@ -996,11 +1037,11 @@ The warning's `frame` field is `file:line:function` of the deepest non-taskq fra
 
 ## TaskQWorkflowBlockedStuck
 
-**What fired.** `taskq_wf_progress_nodes_total{state="blocked"} > 0` for 30 minutes: workflow node rows are sitting in a BLOCKED representation — join-wait (`pending` + `deps_pending > 0`), a blocked-with-reason stamp (`metadata.blocking_reason` set to `'orphan_parent'`, `'failed_parent'`, or `'flow_dead'`), or held (`metadata ? 'hold'` — the dispatch fence the hold stamp sets) — with no transition for half an hour. A fired join's `'join'` marker (`deps_pending = 0`) and `'body_unavailable'` are NOT blocked rows on their own: both derive `state="pending"` **unless the same row is also held** (`metadata ? 'hold'`), which is a block in its own right and makes the row unclaimable. The gauge is sampled by the maintenance leader on the admin's surface, dimensioned by the DECLARED workflow (`_other_` carries the unregistered collapse; never per-node labels).
+**What fired.** `taskq_wf_progress_nodes_total{state="blocked"} > 0` for 30 minutes: workflow node rows are sitting in a BLOCKED representation — join-wait (`pending` + `deps_pending > 0`), a blocked-with-reason stamp (`metadata.blocking_reason` set to `'orphan_parent'`, `'failed_parent'`, or `'flow_dead'`), or held (`metadata ? 'hold'` — the dispatch fence the hold stamp sets) — with no transition for half an hour. The rule carries **no progress gate**: the gauge aggregates by DECLARED workflow and never by run, so no expression can tell a healthy sibling run's completion from the stuck run's own progress — a gate on it muted the alert for *every* stuck run in a workflow with a healthy sibling. A healthy multi-hour streaming import (its armed barrier plus the consumer waiting on it) therefore pages here at the 30-minute mark: raise the rule's `for:` in your own copy, or add a `workflow!="<the long-running one>"` variant. One stalled armed barrier also has its own fleet-level rule, [TaskQWorkflowChainBarrierStalled](#taskqworkflowchainbarrierstalled). A fired join's `'join'` marker (`deps_pending = 0`) and `'body_unavailable'` are NOT blocked rows on their own: both derive `state="pending"` **unless the same row is also held** (`metadata ? 'hold'`), which is a block in its own right and makes the row unclaimable. The gauge is sampled by the maintenance leader on the admin's surface, dimensioned by the DECLARED workflow (`_other_` carries the unregistered collapse; never per-node labels).
 
 **How to confirm.**
 
-- Metric: `taskq_wf_progress_nodes_total{state="blocked"}` per workflow. A healthy fleet reads 0 or a number that moves; a pinned count with the run's other states frozen is a wedged run.
+- Metric: `taskq_wf_progress_nodes_total{state="blocked"}` per workflow. A healthy fleet reads 0, and a count that moves with the run's other states is progress. A pinned count is a pin only once the run's other states freeze: a multi-hour streaming import legitimately holds its armed barrier plus its downstream consumer blocked for the import's whole duration, so read the per-run rows (below) before concluding the run is wedged.
 - SQL: the blocked nodes and their reasons (the run id from the workflow's run key / the admin's runs page):
 
   ```sql
@@ -1016,7 +1057,8 @@ The warning's `frame` field is `file:line:function` of the deepest non-taskq fra
   - `'join'` — the join is waiting on its parents: check the parents' states (the per-node rollup query, `docs/guides/insights.md`'s blocked-by recipe). A parent stuck mid-ladder is normal; a parent gone (pruned, never inserted) wedges the join — the sweep stamps it `'orphan_parent'`. **Only a `'join'` row with `deps_pending > 0` counts as `state="blocked"`**: once the counter reaches 0 the marker stays as the fire record and the gauge reads it `state="pending"` — unless the row also carries the hold stamp (`metadata ? 'hold'`), in which case it is still `state="blocked"` and is NOT claimable until the hold resolves.
   - `'orphan_parent'` — an edge points at a parent row that does not exist (a misnamed child): the join can never fire; fix the definition and re-run.
   - `'failed_parent'` — the fail-closed cascade or the sweep's heal resolved this join because a parent reached a FAILURE terminal (`failed`, `crashed`, or `abandoned`) on a non-absorbing edge; the terminal-flow fence also uses this stamp to name a failure-terminal parent on an absorbing edge. The record names the parent in `metadata.failed_parent` / `metadata.failed_step`. Other unresolved work can keep the root running; a live fail-closed run converges to `failed`. The retained `pending` join row derives `state="blocked"` — so this alert keeps firing for that workflow until the row is cleared (see **How to remediate**).
-  - `'flow_dead'` — the run's root terminalized while this join still waited: the flow is dead, so the fire can never happen. Same alert-visible consequence as `'failed_parent'` (a retained `pending` row), with no parent left to retry.
+  - `'flow_dead'` — the run's root terminalized while this join still waited: the flow is dead, so the fire can never happen. Same alert-visible consequence as `'failed_parent'` (a retained `pending` row), with no parent left to retry. A `flow_dead` CHAIN BARRIER is the exception a retry can repair — see **How to remediate**.
+  - `'chain_barrier'` — an ARMED chain barrier: it waits for its chain source to finish emitting and for every emitted record's branch to reach a terminal state. Healthy while the chain drains; a candidate that stops moving is a stalled chain (the source stalled, or a chain branch is stuck mid-ladder). Read `taskq.workflows.chain_barriers_armed` beside `taskq.workflows.oldest_armed_barrier_age_seconds` for the fleet view, and the barrier's own `metadata.wf_barrier_source` / `wf_barrier_steps` for the chain it drains.
   - A join over a CANCELLED parent is not a retained block: the sweep terminalizes it (`status='cancelled'`, `error_class='CancelledByCancelledParent'`, the parent named in `metadata.cancelled_parent`). Once other live work finishes, the run converges to `cancelled` unless an unabsorbed failure takes precedence and makes it `failed`. Find those rows with the same query — `status = 'cancelled' AND error_class = 'CancelledByCancelledParent'` — and note that the retained `blocking_reason='join'` on them is the joined-row family marker, not a wait. The same marker also lands on the converged `__flow__` run root (with a message naming the graph origin), so add `step_key != '__flow__'` when you want the join rows only.
   - `'body_unavailable'` — the join FIRED but its reducer body resolved NOWHERE: the delivery continued, the record is loud, and the row is **not** `state="blocked"` (it derives `state="pending"`, unless the same row is also held — then the hold is the block). **This is a deployment defect**: the workflow's definitions are not imported in every worker process — the fire arm resolves bodies from the REGISTERED definition (D1); make every worker carry the same definitions.
 - If a run's rows are blocked but its flow root is `running` with NO live nodes, the sweep's maintenance leg will resolve the root at its next tick; a root still `running` past a tick or two is the sweep's own health (see [TaskQPromotionStalled](#taskqpromotionstalled) — the same signature, different sweep).
@@ -1033,12 +1075,46 @@ The warning's `frame` field is `file:line:function` of the deepest non-taskq fra
 
 1. The run holds on a human: `taskq flows resolve <hold_id> '<decision json>' --app myapp.workflows:app` (the typed door — a wrong payload is refused with the named error and the hold survives).
 2. A node failed: `taskq flows retry <run_id> <node>` (the ledger is kept; neither count resets, so a transient node whose ladder ran out gets one more body attempt and its first crash is terminal; the blocked closure re-opens).
-3. A join waiting on the fence's record (`failed_parent`): retry the failed parent — `taskq flows retry <run_id> <node>` re-opens a `failed` root (`running`) and re-stamps its `'failed_parent'` closure back to `'join'` on the non-terminal rows. The re-stamped row is join-wait again (`deps_pending > 0`), so it still derives `state="blocked"` — the series clears when the retried parent completes and the rederive resolves the join, **not** when the retry returns. The join fires only if every parent-edge resolved; if the earlier fail-closed cascade cancelled a peer, the rederive instead terminalizes the unreachable join with `CancelledByCancelledParent`. A parent that ended `crashed` or `abandoned` is NOT re-armable (`taskq flows retry` re-opens `status='failed'` rows only), and a cancelled root refuses retry: re-run the work under a new `run_key`. Two debris shapes have no shipped CLI verb that clears them: an `'orphan_parent'` join (the parent never existed — fix the definition and start a new run) and a `'flow_dead'` join, plus any `'failed_parent'` join on a run you will not retry. Those retained `pending` rows keep both `state="blocked"` and the prune root-hold active until they are terminalised directly; the same gap is noted in `docs/guides/maintenance-sweeps.md`.
+3. A join waiting on the fence's record (`failed_parent`): retry the failed parent — `taskq flows retry <run_id> <node>` re-opens a `failed` root (`running`) and re-stamps its `'failed_parent'` closure back to `'join'` on the non-terminal rows. The same retry re-arms every `'flow_dead'`-fenced CHAIN BARRIER of the run (a barrier is outside any branch's descendant closure, so a closure-only re-arm would leave it fenced with a marker no settle seat recognises and wedge the run). The re-stamped row is join-wait again (`deps_pending > 0`), so it still derives `state="blocked"` — the series clears when the retried parent completes and the rederive resolves the join, **not** when the retry returns. The join fires only if every parent-edge resolved; if the earlier fail-closed cascade cancelled a peer, the rederive instead terminalizes the unreachable join with `CancelledByCancelledParent`. A parent that ended `crashed` or `abandoned` is NOT re-armable (`taskq flows retry` re-opens `status='failed'` rows only), and a cancelled root refuses retry: re-run the work under a new `run_key`. Debris shapes with no shipped CLI verb that clears them: an `'orphan_parent'` join (the parent never existed — fix the definition and start a new run), a `'flow_dead'` ordinary join on a terminal or live root (outside the retried branch and not a barrier), and any `'failed_parent'` join on a run you will not retry. Those retained `pending` rows keep both `state="blocked"` and the prune root-hold active until they are terminalised directly (a hand `UPDATE` restoring or clearing the stamp); `taskq flows status <run_id>` reports such a row truthfully as a stale `flow_dead` fence when the root is not terminal. A `'flow_dead'` row that waits on a chain barrier is NOT debris while that barrier's failed owner is still retryable — including on a live root: retrying an unrelated failed branch reopens the root to `running` and leaves the barrier `failed_parent`-fenced, but retrying the barrier's own failed chain step re-arms it and returns the consumer to its join wait, and `taskq flows status <run_id>` prescribes exactly that retry. The same gap is noted in `docs/guides/maintenance-sweeps.md`.
 4. The run should never finish: `taskq flows cancel <run_id> --reason ...` (the cascade resolves the held signals in the same snapshot; the audit row carries the reason). The cancel terminalises pending nodes only while the run root is still non-terminal — on an already-terminal root it is an idempotent no-op and does NOT clear a retained `pending` fenced join.
 
 **The hold-expiry face** (a resolved-loud `expired` under the same alert's held arm): the signals' expiry sweep resolved hold rows past their deadline — a human did not answer in the gate's window, and the gate's `on_timeout` policy took over (`fail` → the node fails through the ladder; the sweep-enforced cap). Confirm with `taskq flows holds <run_id>` (the pending set) vs the run's `wf_signals` rows with `status='expired'`; the node panel's attempt ledger shows the expiry's terminal. Remediate by re-running the node (`taskq flows retry <run_id> <node>`) — the re-run registers a NEW hold (a NEW epoch; the stale payload cannot answer it — the epoch is the fence). If the deadline was too tight for the humans, declare a longer `timeout_s=` at the gate (or accept the W1 warning and wait forever — deliberately, with the warning read).
 
 Nothing is lost by waiting: a held run's budget is PAUSED (the hold counts for nothing on wake), and the rows are the truth — the driver picks the work up when the resolve lands.
+
+---
+
+## TaskQWorkflowChainBarrierStalled
+
+**What fired.** `taskq_workflows_oldest_armed_barrier_age_seconds > 3600 and taskq_workflows_chain_barriers_armed > 0` for 10 minutes: at least one chain barrier has stayed ARMED for over an hour. An armed barrier waits on REAL work — its chain source finishing its emission pages, and every emitted record's chain branch reaching a terminal state — so an hour of that means either the source stopped emitting or a chain branch is stuck mid-ladder. Both operands are fleet-level and label-free: the armed COUNT and the age of the single OLDEST armed barrier, sampled on every worker (`src/taskq/worker/_leader_sweeps.py`). That is why this rule exists beside [TaskQWorkflowBlockedStuck](#taskqworkflowblockedstuck): the node gauge aggregates per declared workflow, so one healthy sibling run's completions cannot mask a single stalled barrier here.
+
+**How to confirm.**
+
+- Metric: `taskq.workflows.chain_barriers_armed` and `taskq.workflows.oldest_armed_barrier_age_seconds`, read together. A deep-but-moving chain and a single stuck barrier look the same in the age gauge alone — a healthy long-running streaming import keeps climbing while it stays armed. The fault is a rising age beside an armed count that never falls **and** a run whose other states stopped moving.
+- SQL: the armed barriers and the chain they wait on:
+
+  ```sql
+  SELECT id, step_key, created_at,
+         metadata->>'flow_id'          AS flow_id,
+         metadata->>'wf_barrier_source' AS barrier_source,
+         metadata->>'wf_barrier_steps'  AS barrier_steps
+  FROM taskq.jobs
+  WHERE status = 'pending'
+    AND metadata->>'blocking_reason' = 'chain_barrier'
+  ORDER BY created_at;
+  ```
+
+  Then read the barrier's source row and its emitted chain rows (`taskq flows status <run_id>` does both, and names what each row is waiting on). Rows still reaching `succeeded` between two checks are a chain that is draining, not a stall.
+- Confirm the sampler itself is alive: an absent `taskq.workflows.chain_barriers_armed` is a FAILED sample (the series never reports a healthy-looking zero on failure), and those failures count on `taskq_maintenance_leader_sweep_timeouts_total{sweep_name="chain_barriers"}`.
+
+**What not to do.** Do not cancel the run because the barrier is old — cancel resolves a live source's remaining work and the run converges to `cancelled`. Do not retry a chain row that has not failed: `taskq flows retry` re-opens `status='failed'` rows only.
+
+**How to remediate.**
+
+1. A chain branch failed and the barrier is `'failed_parent'`-fenced: `taskq flows retry <run_id> <the step named by metadata.failed_step>`. The retry re-arms the barrier and returns its consumer to join wait; the run then drains or terminalises per the fail-closed rules.
+2. The source stopped emitting (its row is `running` under a dead lease, or the emitting process died): follow [A workflow run's mid-run hard crash](#a-workflow-runs-mid-run-hard-crash-the-operators-page) — reclaim re-pends the killed attempt.
+3. A chain row is stuck mid-ladder: `taskq flows status <run_id>` names its claim headroom (`attempt` vs `max_attempts`). Let the ladder run out (it terminalises `failed`), then step 1.
+4. The chain is genuinely long and healthy: raise the rule's 3600 s threshold in your own copy. Age alone cannot distinguish a healthy multi-hour chain from a stalled one, which is why this page asks you to confirm first.
 
 ---
 

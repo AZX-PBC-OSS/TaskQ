@@ -6,7 +6,7 @@
   // the MUST_ERROR probes assert. This config re-arms the reports the
   // probes pin; the CI `type-probes` job runs the gate against it with
   // the pinned checkers (the typeprobe dependency group:
-  // pyright 1.1.414 + ty 0.0.85 — see the gate script for the ty half).
+  // pyright 1.1.414 + ty 0.0.112 — see the gate script for the ty half).
   "include": ["."],
   "typeCheckingMode": "strict",
   "pythonVersion": "3.12",

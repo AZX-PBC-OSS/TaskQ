@@ -44,7 +44,7 @@ the same methods, the same rows.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -71,7 +71,7 @@ from taskq.workflows._capability import (
     postgres_capability_error,
     validate_required_worker_schema,
 )
-from taskq.workflows._emit import EmitBackpressure, run_pays_emit_capacity
+from taskq.workflows._emit import EmitBackpressure, prime_pool_target, run_pays_emit_capacity
 from taskq.workflows._obs import (
     finish_step_span,
     record_step_deferred,
@@ -94,11 +94,17 @@ from taskq.workflows._progress import (
     ProgressEmitter,
     project_auto_event,
 )
-from taskq.workflows._sql import WorkflowSql
+from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER, WorkflowSql
+from taskq.workflows._sql_barrier import (
+    WF_BARRIER_SOURCE_KEY,
+    WF_BARRIER_STEPS_KEY,
+    WF_CHAIN_BARRIER_KEY,
+)
 from taskq.workflows._sql_finalize import (
     COLLECT_TRUNCATION_RECEIPT_SQL,
     FANIN_FAILURES_BYTE_CAP,
     NODE_INSERT_SQL,
+    WF_POST_BARRIER_KEY,
 )
 from taskq.workflows._types import (
     ChildSpec,
@@ -117,6 +123,7 @@ from taskq.workflows.api._deps import deps_param_declared
 from taskq.workflows.api._deps_factory import DepsResolution, DepsRotation, Generation
 from taskq.workflows.api._graph import (
     Exit,
+    NodeDecl,
     keyed_rate_limit_names,
     rate_limit_names,
     reservation_names,
@@ -167,6 +174,7 @@ from taskq.workflows.api._sql_runner import (
     ITEM_KEY,
     NODE_BY_STEP_KEY_SQL_TEMPLATE,
     NODE_CLAIM_SQL_TEMPLATE,
+    NODE_CLAIM_WITH_LEASE_SQL_TEMPLATE,
     PARENT_RESULTS_BY_KEY_SQL_TEMPLATE,
     RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE,
     ROOT_PRIORITY_STAMP_SQL_TEMPLATE,
@@ -329,6 +337,57 @@ def _first_declared(*levels: timedelta | None) -> timedelta | None:
     return None
 
 
+def _post_barrier_nodes(nodes: Mapping[str, NodeDecl]) -> dict[str, list[str]]:
+    """Every node that lives behind a declared chain barrier, mapped to the
+    sorted step keys of the barriers it waits behind.
+
+    The create stamps ``wf_post_barrier`` on this family so the emit-capacity
+    observation exempts their dependency waits: an armed barrier behind a
+    full-capacity page must not charge against the very budget its own chain
+    needs to drain. The stamp is BARRIER-SCOPED, not run-scoped: a node that
+    waits behind two barriers names both, and a node behind a released barrier
+    is charged again as soon as THAT barrier is released, even while an
+    unrelated sibling barrier is still armed. Reachability is graph-directional
+    (parent links), the same edges the static insert writes, so each barrier
+    contributes its own downstream family.
+    """
+    children: dict[str, list[str]] = {}
+    for key, node in nodes.items():
+        for parent in node.parents:
+            children.setdefault(parent, []).append(key)
+    owners: dict[str, set[str]] = {}
+    for barrier in sorted(key for key, node in nodes.items() if node.kind == "chain_barrier"):
+        stack = [barrier]
+        seen: set[str] = set()
+        while stack:
+            key = stack.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            owners.setdefault(key, set()).add(barrier)
+            stack.extend(children.get(key, ()))
+    return {key: sorted(value) for key, value in owners.items()}
+
+
+def _barrier_step_keys(compiled: CompiledWorkflow, barrier: NodeDecl) -> list[str]:
+    """The step keys of the chain a barrier drains: the chain declared by the
+    ``chain_source`` node the barrier names.
+
+    The barrier row records them so its release probe and crash healer work from
+    the row's own facts — the healer runs in whatever process the leader belt
+    picked, which may never have compiled this graph. The summary body instead
+    uses the compiled chain declaration captured by its closure. The barrier verb
+    requires a ``chain_source`` parent, so the source node and its chain are
+    always present here.
+    """
+    source = compiled.nodes.get(barrier.barrier_source or "")
+    chain = getattr(source, "chain", None) if source is not None else None
+    steps = getattr(chain, "steps", None)
+    if not isinstance(steps, dict):
+        return []
+    return [str(step_key) for step_key in cast("dict[object, object]", steps)]
+
+
 def _list_width(value: object) -> int:
     """The element count of a body-returned list, or 0 for a non-list.
 
@@ -418,6 +477,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         cancel_state: CancelCarrier | None = None,
         acquire_timeout: float | None = None,
         prefer_sql: bool = False,
+        lock_lease: timedelta | None = None,
     ) -> None:
         from taskq.workflows.api._deps_factory import DepsResolver, deps_factory_declaration
         from taskq.workflows.api._validate import validate_compiled
@@ -518,6 +578,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         self._chain_steps: dict[str, Chain] = {
             step_key: chain for chain in getattr(compiled, "chains", ()) for step_key in chain.steps
         }
+        #: Whether this workflow declares an all-emitted chain barrier. The
+        #: create stamps it on the run root, and the finalize's tx2 reads the
+        #: stamp to decide whether to settle an armed barrier — a barrier-free
+        #: run never runs the probe.
+        self._declares_chain_barrier = any(
+            node.kind == "chain_barrier" for node in getattr(compiled, "nodes", {}).values()
+        )
         # the child flow's runner resolved once per drive (the root's stamped
         # workflow name → the compile registry).
         self._child_runners: dict[str, FlowRunner] = {}
@@ -551,6 +618,21 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         self._acquire_timeout = (
             DEFAULT_DISPATCHER_COMMAND_TIMEOUT if acquire_timeout is None else acquire_timeout
         )
+        #: The claim lease this runner's rows are claimed with (the worker's
+        #: ``lock_lease``), threaded to every ``StepContext`` so a body's
+        #: caller-owned emit can re-stamp the source's lease when the caller's
+        #: own transaction commits a page. ``None`` = no lease known (the
+        #: direct/dev door that never passes one): a ``conn=`` emit then
+        #: refuses loudly instead of inventing a lease.
+        if lock_lease is not None and lock_lease <= timedelta(0):
+            raise ValueError(
+                f"lock_lease must be a positive duration; got {lock_lease!r}. "
+                "The claim stamps lock_expires_at = now() + lock_lease, so a "
+                "zero or negative lease is already expired when the row is "
+                "claimed and the reclaim sweep can hand it to a second worker "
+                "while this one is still running the body."
+            )
+        self._lock_lease = lock_lease
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -752,6 +834,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             }
         if priority is not None:
             root_metadata_extra = {**(root_metadata_extra or {}), "wf_priority": priority}
+        if self._declares_chain_barrier:
+            # The run's barrier declaration: every terminal of this run settles
+            # its armed barrier (the finalize reads this under the root's entry
+            # lock), and the crash healer resolves the same fact from the rows.
+            root_metadata_extra = {**(root_metadata_extra or {}), WF_CHAIN_BARRIER_KEY: True}
         try:
             async with self.pool.acquire() as conn, conn.transaction():
                 claim = await self._insert_root(
@@ -898,6 +985,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         run_priority: int | None = None,
         required_worker_schema: int | None = None,
     ) -> None:
+        post_barrier = _post_barrier_nodes(self.compiled.nodes)
         for key in sorted(self.compiled.nodes):
             node = self.compiled.nodes[key]
             if node.is_fork_spawned_join:
@@ -972,6 +1060,26 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # first claim. Park/wake preserve it; only P0's genuine source
                 # failure disposition advances it.
                 row_meta["wf_source_logical_attempt"] = 1
+            if key in post_barrier:
+                # The emit-capacity exemption's marker: the family behind a
+                # barrier is stamped with the barrier keys it waits behind, so
+                # only the still-armed barrier's own downstream waits are
+                # exempt from the live charge (see
+                # ``WF_EMIT_CAPACITY_OBSERVATION_SQL``).
+                row_meta[WF_POST_BARRIER_KEY] = post_barrier[key]
+            barrier_dependency = node.kind == "chain_barrier"
+            if barrier_dependency:
+                # The barrier's dependency is RESERVED, not an edge: it must
+                # never carry a wf_edge from its source (the source to barrier
+                # relation is not a join), so the counter that arms it is the
+                # row's own birth stamp and the barrier's release owns the
+                # decrement. The row also carries WHAT it drains — the source's
+                # step key and the chain's step keys — so the release probe and
+                # crash healer need no compiled graph. The summary body carries
+                # the same declaration in its compiled closure.
+                row_meta["blocking_reason"] = BLOCKING_REASON_CHAIN_BARRIER
+                row_meta[WF_BARRIER_SOURCE_KEY] = node.barrier_source
+                row_meta[WF_BARRIER_STEPS_KEY] = _barrier_step_keys(self.compiled, node)
             if node.kind == "gather" and node.body is None:
                 # THE DURABLE FLATTEN MARKER (born with the row, the
                 # create transaction's own write): a bodyless ``gather``
@@ -999,7 +1107,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 None,
                 None,
                 spec.step_key,
-                spec.deps_pending,
+                1 if barrier_dependency else spec.deps_pending,
                 None,
                 _jsonb(row_meta),
                 step_idempotency_scope(flow_id),
@@ -1323,6 +1431,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             cancel_state=self._cancel_state,
             acquire_timeout=self._acquire_timeout,
             prefer_sql=self.wsql.prefer_sql,
+            lock_lease=self._lock_lease,
         )
         self._child_runners[str(flow_id)] = child
         return child
@@ -1331,6 +1440,20 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(render_sql(CLAIMABLE_NODES_SQL_TEMPLATE, self.schema), flow_id)
         return [dict(r) for r in rows]
+
+    async def _claim_node_row(self, conn: ConnLike, node_id: JobId) -> asyncpg.Record | None:
+        """Claim with the lease this runner later threads into caller-owned
+        emit checkpoints; the no-configuration door keeps its legacy 90s."""
+        if self._lock_lease is None:
+            return await conn.fetchrow(
+                render_sql(NODE_CLAIM_SQL_TEMPLATE, self.schema), node_id, self._worker_id
+            )
+        return await conn.fetchrow(
+            render_sql(NODE_CLAIM_WITH_LEASE_SQL_TEMPLATE, self.schema),
+            node_id,
+            self._worker_id,
+            self._lock_lease,
+        )
 
     async def _run_node(
         self, flow_id: JobId, row: dict[str, Any], *, run_priority: int | None
@@ -1372,9 +1495,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         entry_claim: LedgerClaim | None = None
         async with self.pool.acquire() as conn:
             try:
-                claimed_row = await conn.fetchrow(
-                    render_sql(NODE_CLAIM_SQL_TEMPLATE, self.schema), row["id"], self._worker_id
-                )
+                claimed_row = await self._claim_node_row(conn, JobId(row["id"]))
             except asyncpg.PostgresError as claim_exc:
                 mapped = postgres_capability_error(
                     claim_exc, flow_id=flow_id, job_id=JobId(row["id"])
@@ -1456,9 +1577,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         entry_claim: LedgerClaim | None = None
         async with self.pool.acquire() as conn:
             try:
-                claimed_row = await conn.fetchrow(
-                    render_sql(NODE_CLAIM_SQL_TEMPLATE, self.schema), row["id"], self._worker_id
-                )
+                claimed_row = await self._claim_node_row(conn, JobId(row["id"]))
             except asyncpg.PostgresError as claim_exc:
                 mapped = postgres_capability_error(
                     claim_exc, flow_id=flow_id, job_id=JobId(row["id"])
@@ -2060,6 +2179,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # The durable carrier is the only public source attempt authority;
             # the actual claim's physical attempt stays private to fencing.
             logical_attempt = resolve_source_logical_attempt(row["metadata"], attempt)
+            # Warm the pool's identity BEFORE the body can open its caller-owned
+            # transaction: a caller-owned page performs zero pool acquires, and
+            # a cold cache would otherwise have to acquire a connection from the
+            # very pool the body is holding.
+            await prime_pool_target(self.pool)
         try:
             step_input = (
                 await self._flow_input(flow_id) if flow_input is FLOW_INPUT_UNREAD else flow_input
@@ -2091,6 +2215,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 claimed_at=datetime.now(UTC),
                 run_priority=run_priority,
                 cancel_state=cancel_state,
+                lock_lease=self._lock_lease,
             )
         except asyncio.CancelledError:
             # The unfolded path's flow-input read is an await between the

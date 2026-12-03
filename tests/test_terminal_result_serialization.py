@@ -37,6 +37,9 @@ class _FakeConn:
         self.executes: list[tuple[str, tuple[object, ...]]] = []
 
     async def fetchrow(self, query: object, *args: object) -> dict[str, object]:
+        assert "attempt" in str(query), (
+            f"_FakeConn models the terminal result's attempt read only; got {query!r}"
+        )
         self.fetchrow_args = (query, *args)
         return {"attempt": 1, "started_at": None, "finished_at": None}
 

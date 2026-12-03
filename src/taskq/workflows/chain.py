@@ -38,6 +38,11 @@ identity (``map_index``) and trace ride forward on the child, and the
 chain instantiates per record through the certified fork-at-finalize
 machinery. The run completes from the rows (the shipped root-finalize
 derivation) — never a join.
+
+:class:`ChainBarrierSummary` is the ALL-EMITTED barrier's report: the
+barrier node (``api/_graph.chain_barrier``) waits until the streaming
+source has finished emitting and every emitted record's chain branch has
+reached a terminal state, then hands this summary downstream.
 """
 
 from __future__ import annotations
@@ -67,6 +72,7 @@ if TYPE_CHECKING:
 __all__ = [
     "DONE",
     "Chain",
+    "ChainBarrierSummary",
     "Route",
     "RouterNotTotal",
     "Step",
@@ -78,6 +84,27 @@ __all__ = [
 #: The chain's terminal route: a body outcome that ends the record's
 #: chain (the step's finalize carries no fork — the chain ends here).
 DONE = "__done__"
+
+
+class ChainBarrierSummary(BaseModel):
+    """One chain barrier's drained account: the source's key, the final
+    cursor checkpoint, and the per-record verdicts of every record the
+    source emitted.
+
+    The counts partition ``emitted_records`` exactly
+    (``emitted == succeeded + failed + cancelled``); a caller that receives
+    a summary may rely on that conservation, which the barrier's own body
+    cross-checks against the records' rows before it returns. The barrier is
+    fail-closed: every emitted record is counted in exactly one bucket, and a
+    live record makes the barrier wait rather than reporting a verdict.
+    """
+
+    source_key: str
+    emitted_records: int
+    succeeded_records: int
+    failed_records: int
+    cancelled_records: int
+    cursor: dict[str, object]
 
 
 def type_tag(cls: type) -> str:

@@ -1360,3 +1360,63 @@ async def test_the_deadlines_burn_cannot_stamp_a_reminted_live_row(
         f"winner's row survives live (no failed stamp, no fenced record), "
         f"got {ledger}"
     )
+
+
+# ── the caller-held-page mark's deadline exit ──────────────────────────
+
+
+async def test_deadline_repend_spends_the_hold_mark_of_the_claim_it_closes(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+    clean_pg_conn: asyncpg.Connection,
+    demo_app_module: Any,
+) -> None:
+    """The deadline's re-pend ends the mark's claim, so it spends it."""
+    from taskq.workflows.ledger import claim_step_ledger
+    from tests._wf_fixtures import seed_flow, seed_running_node
+
+    schema = module_pg_schema.schema_name
+    compiled = sys.modules[MODULE_NAME].app.get("hang_flow_declared")  # type: ignore[attr-defined]
+    flow_id = await seed_flow(clean_pg_conn, schema, status="running")
+    node_id = await seed_running_node(clean_pg_conn, schema, flow_id, step_key="solo")
+    seeded = await clean_pg_conn.fetchrow(
+        f'SELECT locked_by_worker, attempt, claim_epoch FROM "{schema}".jobs WHERE id = $1',
+        node_id,
+    )
+    assert seeded is not None and seeded["locked_by_worker"] is not None
+    worker_id = JobId(seeded["locked_by_worker"])
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".jobs SET metadata = metadata || $2::jsonb WHERE id = $1',
+        node_id,
+        json.dumps({"wf_caller_emit_hold": True}),
+    )
+    runner = FlowRunner(compiled, module_pg_pool, schema, worker_id=worker_id)
+    claim = await claim_step_ledger(
+        clean_pg_conn,
+        runner.wsql,
+        flow_id=flow_id,
+        job_id=node_id,
+        step_key="solo",
+        map_index=None,
+        attempt=int(seeded["attempt"]),
+        claim_epoch=int(seeded["claim_epoch"]),
+    )
+
+    label = await runner._deadline_disposition(  # pyright: ignore[reportPrivateUsage]  # Why: the pins drive the ladder's own disposition seam.
+        flow_id,
+        {"id": node_id, "step_key": "solo", "map_index": None},
+        int(seeded["attempt"]),
+        compiled.nodes.get("solo"),
+        claim_epoch=int(seeded["claim_epoch"]),
+        ledger_id=claim.ledger_id,
+        ledger_claimed_at=claim.claimed_at,
+    )
+
+    assert label == "laddered"
+    row = await _node_row(module_pg_pool, schema, str(flow_id), "solo")
+    assert row["status"] == "scheduled", row
+    raw_metadata = await module_pg_pool.fetchval(
+        f'SELECT metadata FROM "{schema}".jobs WHERE id = $1', node_id
+    )
+    metadata = json.loads(raw_metadata) if isinstance(raw_metadata, str) else raw_metadata
+    assert "wf_caller_emit_hold" not in metadata, metadata

@@ -20,6 +20,7 @@ stays the sweep-name total and is pinned separately
 (test_rt_worker_sweep_telemetry.py).
 """
 
+import asyncio
 from collections import Counter
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime, timedelta
@@ -376,6 +377,9 @@ class _FabricatedReturningConn:
                 }
             ]
         if "RETURNING" in sql:
+            if "- 'wf_caller_emit_hold'" in sql:
+                # The deferral grant: this harness fabricates reclaim rows only.
+                return []
             # The claim statement: the sweep's row loop reads these.
             return self._rows
         raise AssertionError(f"unmatched statement: {sql}")
@@ -487,3 +491,282 @@ async def test_twin_reclaim_survives_an_unmapped_status(
         attrs = dict(dp.attributes or {})
         observed[(str(attrs["actor"]), str(attrs["disposition"]))] += dp.value
     assert observed == Counter({("actor_alpha", "unknown"): 3})
+
+
+# ── the caller-page deferral: counted, logged, and it writes nothing ─────
+
+
+@pytest.fixture
+def deferral_metric_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricReader:
+    """Per-test OTel isolation for the caller-page deferral counter."""
+    from opentelemetry.sdk.metrics import MeterProvider
+
+    import taskq.obs as obs_mod
+    import taskq.obs._otel as otel_mod
+
+    reader = InMemoryMetricReader()
+    new_meter = MeterProvider(metric_readers=[reader]).get_meter(
+        obs_mod.INSTRUMENTATION_NAME,
+        otel_mod._version(),  # pyright: ignore[reportPrivateUsage]  # Why: the instrumentation version is the module's own, not a public surface.
+    )
+    monkeypatch.setattr(
+        otel_mod,
+        "_caller_page_deferrals",
+        new_meter.create_counter("taskq.jobs.caller_page_deferrals"),
+    )
+    return reader
+
+
+async def _seed_deferral_row(
+    conn: object,
+    schema: str,
+    *,
+    actor: str,
+    expired_s: float = 10.0,
+    heartbeat_timeout_s: float | None = None,
+    heartbeat_elapsed_s: float = 120.0,
+    mark: bool = True,
+) -> UUID:
+    """Seed one expired-lease (or elapsed-heartbeat-deadline) candidate.
+
+    ``expired_s`` is how long ago the lease expired (negative keeps it live, the
+    heartbeat-deadline shape); ``heartbeat_timeout_s`` declares the per-job
+    deadline and ``heartbeat_elapsed_s`` how long ago the last beat landed.
+    """
+    job_id = new_uuid()
+    metadata = (
+        '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f", "wf_caller_emit_hold": true}'
+        if mark
+        else '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f"}'
+    )
+    await conn.execute(  # type: ignore[attr-defined]  # Why: the helper takes the fixture's asyncpg connection.
+        f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier, rendered only after apply_pending created it.
+        "(id, actor, queue, payload, status, max_attempts, retry_kind, attempt, "
+        " scheduled_at, locked_by_worker, lock_expires_at, started_at, step_key, "
+        " deps_pending, metadata, fairness_key, heartbeat_timeout, last_heartbeat_at) "
+        "VALUES ($1, $2, 'default', '{}'::jsonb, 'running', 3, 'transient', 1, "
+        " clock_timestamp(), NULL, "
+        " clock_timestamp() - make_interval(secs => $4::double precision), "
+        " clock_timestamp() - interval '30 seconds', 'source', 0, $3::jsonb, $5, "
+        " CASE WHEN $6::double precision IS NULL THEN interval '0'"
+        "      ELSE make_interval(secs => $6::double precision) END, "
+        " clock_timestamp() - make_interval(secs => $7::double precision))",
+        job_id,
+        actor,
+        metadata,
+        expired_s,
+        "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f",
+        heartbeat_timeout_s,
+        heartbeat_elapsed_s,
+    )
+    return job_id
+
+
+@pytest.mark.integration
+async def test_heartbeat_deadline_deferral_spends_the_mark_and_grants_the_lease(
+    deferral_metric_reader: InMemoryMetricReader,
+    pg_dsn: str,
+) -> None:
+    """A marked row whose per-job heartbeat deadline has passed is deferred.
+
+    With a live ``lock_expires_at`` and an elapsed ``heartbeat_timeout``, the
+    sweep's heartbeat-deadline arm reclaims an unmarked row (the control below)
+    while deferring a row carrying ``wf_caller_emit_hold``: spending the mark,
+    refreshing ``last_heartbeat_at``, and granting the configured lease.
+    """
+    import asyncpg
+
+    from taskq.backend._sweeps import sweep_expired_locks
+    from taskq.migrate import apply_pending
+
+    schema = f"torc_hbdef_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await apply_pending(conn, schema=schema)
+        grant = timedelta(seconds=45)
+        marked = await _seed_deferral_row(
+            conn,
+            schema,
+            actor="heartbeat_builder",
+            expired_s=-600.0,
+            heartbeat_timeout_s=30.0,
+            heartbeat_elapsed_s=120.0,
+        )
+        reclaimed_control = await _seed_deferral_row(
+            conn,
+            schema,
+            actor="control_builder",
+            expired_s=-600.0,
+            heartbeat_timeout_s=30.0,
+            heartbeat_elapsed_s=120.0,
+            mark=False,
+        )
+
+        swept = await sweep_expired_locks(
+            conn,  # type: ignore[arg-type]  # Why: asyncpg.Connection satisfies ConnLike.
+            _GRACE,
+            _GRACE,
+            schema=schema,
+            claim_lease=grant,
+        )
+        assert swept == 1, (
+            f"the unmarked heartbeat-deadline control was not reclaimed; got {swept!r}"
+        )
+
+        marked_row = await conn.fetchrow(
+            f"SELECT status::text AS status, metadata, "  # noqa: S608
+            "EXTRACT(epoch FROM (lock_expires_at - clock_timestamp())) AS remaining_s, "
+            "EXTRACT(epoch FROM (clock_timestamp() - last_heartbeat_at)) AS heartbeat_age_s "
+            f'FROM "{schema}".jobs WHERE id = $1',
+            marked,
+        )
+        assert marked_row is not None
+        assert marked_row["status"] == "running"
+        assert (
+            await conn.fetchval(
+                f"SELECT metadata ? 'wf_caller_emit_hold' FROM \"{schema}\".jobs WHERE id = $1",  # noqa: S608
+                marked,
+            )
+            is False
+        ), "the heartbeat-deadline deferral must spend the hold mark"
+        assert (
+            grant.total_seconds() - 5.0
+            < float(marked_row["remaining_s"])
+            <= (grant.total_seconds() + 1.0)
+        ), marked_row
+        assert float(marked_row["heartbeat_age_s"]) < 5.0, (
+            f"deferral must refresh last_heartbeat_at; age={marked_row['heartbeat_age_s']}"
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1',  # noqa: S608
+                marked,
+            )
+            == 0
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # noqa: S608
+                reclaimed_control,
+            )
+            == "pending"
+        )
+        points = counter_data_points(deferral_metric_reader, "taskq.jobs.caller_page_deferrals")
+        assert [(p.value, dict(p.attributes or {})) for p in points] == [
+            (1, {"actor": "heartbeat_builder"})
+        ], points
+    finally:
+        await conn.close()
+
+
+@pytest.mark.integration
+async def test_deferral_writes_nothing_and_does_not_starve_reclaimable_backlog(
+    deferral_metric_reader: InMemoryMetricReader,
+    pg_dsn: str,
+) -> None:
+    """A held row defers without writes; the next bounded pass reclaims its peer."""
+    import json
+
+    import asyncpg
+    import structlog
+
+    from taskq.backend._sweeps import sweep_expired_locks
+    from taskq.constants import DEFAULT_CLAIM_LEASE, wake_channel
+    from taskq.migrate import apply_pending
+
+    schema = f"torc_def_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    listener: asyncpg.Connection | None = None
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await apply_pending(conn, schema=schema)
+        expired_id = await _seed_deferral_row(conn, schema, actor="builder")
+
+        notified: list[object] = []
+        listener_notice = asyncio.Event()
+        listener = await asyncpg.connect(pg_dsn)
+        await listener.add_listener(
+            wake_channel(schema),
+            lambda *args: (notified.append(args), listener_notice.set()),
+        )
+
+        with structlog.testing.capture_logs() as logs:
+            swept = await sweep_expired_locks(
+                conn,  # type: ignore[arg-type]  # Why: asyncpg.Connection satisfies ConnLike.
+                _GRACE,
+                _GRACE,
+                schema=schema,
+            )
+
+        assert swept == 0, f"expected 0 reclaimed on deferral-only pass; got {swept!r}"
+        points = counter_data_points(deferral_metric_reader, "taskq.jobs.caller_page_deferrals")
+        assert [(p.value, dict(p.attributes or {})) for p in points] == [
+            (1, {"actor": "builder"})
+        ], points
+        assert any(entry["event"] == "recovery_reclaim_deferred" for entry in logs), logs
+        attempts = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1',  # noqa: S608
+            expired_id,
+        )
+        events = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1',  # noqa: S608
+            expired_id,
+        )
+        assert (int(attempts), int(events)) == (0, 0), (
+            f"deferral must write no attempt or event (attempts={attempts}, events={events})"
+        )
+        assert (
+            await conn.fetchval(
+                f"SELECT metadata ? 'wf_caller_emit_hold' FROM \"{schema}\".jobs WHERE id = $1",  # noqa: S608
+                expired_id,
+            )
+            is False
+        ), "deferral must spend the hold mark"
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(listener_notice.wait(), timeout=1.0)
+        assert not notified, f"deferral-only pass fired a wake notify: {notified}"
+
+        # Deferral renewed the first row's lease; re-expire that now-unmarked
+        # row as backlog. A newly marked row fills the one-row candidate window.
+        await conn.execute(
+            f"UPDATE \"{schema}\".jobs SET lock_expires_at = clock_timestamp() - interval '10 seconds' "  # noqa: S608  # Why: fixture-created schema identifier; the job id is bound.
+            "WHERE id = $1",
+            expired_id,
+        )
+        marked_id = await _seed_deferral_row(conn, schema, actor="builder", expired_s=100.0)
+        swept = await sweep_expired_locks(
+            conn,  # type: ignore[arg-type]  # Why: asyncpg.Connection satisfies ConnLike.
+            _GRACE,
+            _GRACE,
+            schema=schema,
+            batch_size=1,
+        )
+        marked_row = await conn.fetchrow(
+            f"SELECT status::text AS status, metadata, "  # noqa: S608
+            "EXTRACT(epoch FROM (lock_expires_at - clock_timestamp())) AS remaining_s "
+            f'FROM "{schema}".jobs WHERE id = $1',
+            marked_id,
+        )
+        assert marked_row is not None
+        decoded = (
+            json.loads(marked_row["metadata"])
+            if isinstance(marked_row["metadata"], str)
+            else marked_row["metadata"]
+        )
+        assert "wf_caller_emit_hold" not in decoded
+        assert marked_row["status"] == "running"
+        assert (
+            DEFAULT_CLAIM_LEASE.total_seconds() - 5.0
+            < float(marked_row["remaining_s"])
+            <= DEFAULT_CLAIM_LEASE.total_seconds() + 1.0
+        )
+        behind_status = await conn.fetchval(
+            f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # noqa: S608
+            expired_id,
+        )
+        assert swept == 1, swept
+        assert behind_status == "pending", behind_status
+    finally:
+        if listener is not None:
+            await listener.close()
+        await conn.close()

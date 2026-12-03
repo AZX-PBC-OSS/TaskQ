@@ -100,6 +100,10 @@ over-rejected).
   self-deadlock no retry or sweep can break. Checked by exact bucket
   name and by keyed base namespace (``tenant`` covers ``tenant:foo``, in
   either direction), plus finite-cohort buckets.
+* E24 chain-barrier-source — ``kind == 'chain_barrier'`` exactly when
+  ``barrier_source`` names a ``chain_source``: a step carrying a source
+  would consume it without arming a wait, and a barrier without one arms a
+  wait no settle seat can resolve.
 * W1 the-eternal-wait — a node whose gate declares no timeout: a workflow
   that waits forever on a human is a support ticket (the explicitness
   warning, the hold's ``timeout=None`` rule).
@@ -365,6 +369,7 @@ def _run_rules(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
     diagnostics += _rule_cache_unverifiable_source(compiled)
     diagnostics += _rule_skip_fan_out_source(compiled)
     diagnostics += _rule_run_reservation_overlap(compiled)
+    diagnostics += _rule_chain_barrier_source(compiled)
     diagnostics += _rule_gate_door(compiled)
     diagnostics += _rule_gate_wiring(compiled)
     diagnostics += _rule_fan_in_bound(compiled)
@@ -389,7 +394,11 @@ def _rule_acyclicity(compiled: CompiledWorkflow) -> list[WorkflowValidationError
 
     def visit(key: str, path: tuple[str, ...]) -> WorkflowValidationError | None:
         color[key] = gray
-        for parent in compiled.nodes[key].parents:
+        node = compiled.nodes[key]
+        # A chain barrier's wait is a dependency even though it deliberately
+        # has no wf_edge: omitting it here would let a source/downstream/
+        # barrier cycle compile into rows that can never release one another.
+        for parent in node.waits_on:
             if color.get(parent, white) == gray:
                 cycle = (*path, key, parent)
                 return WorkflowValidationError(
@@ -418,7 +427,7 @@ def _rule_residuals(compiled: CompiledWorkflow) -> list[WorkflowValidationError]
     """E2: every promise is consumed by a downstream edge, sunk
     explicitly, or named the terminal — anything else is the unconsumed
     residual (work that will never be acknowledged)."""
-    consumed = {parent for node in compiled.nodes.values() for parent in node.parents}
+    consumed = {parent for node in compiled.nodes.values() for parent in node.waits_on}
     diagnostics: list[WorkflowValidationError] = []
     for key in compiled.nodes:
         if key in consumed or key in compiled.sunk or key == compiled.terminal:
@@ -557,7 +566,9 @@ def _rule_consumer_compat(compiled: CompiledWorkflow) -> list[WorkflowValidation
             # directions was the probed hole: a consumer's ``list[Other]``
             # param under a join of ``Report`` sources crossed unvalidated. The
             # shape is derived here; no sources → no shape → the skip is
-            # honest.
+            # honest. A ``chain_barrier`` is not bodyless: its body is typed
+            # ``-> ChainBarrierSummary``, so the ordinary body-hints arm below
+            # covers it.
             if parent.body is None:
                 produced = _join_produced_shape(compiled, parent)
             else:
@@ -1476,6 +1487,59 @@ def _rule_run_reservation_overlap(compiled: CompiledWorkflow) -> list[WorkflowVa
                 "the run-level declaration and rely on the node's own reservation",
             )
         )
+    return diagnostics
+
+
+def _rule_chain_barrier_source(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
+    """E24: ``kind == 'chain_barrier'`` exactly when ``barrier_source`` is set.
+
+    ``NodeDecl`` is publicly mutable and ``validate_compiled`` re-proves
+    mutated graphs, so both halves are reachable: a non-barrier would consume
+    its source's promise (silencing E2) without arming a wait, and a barrier
+    with no source arms a wait nothing resolves. A source smuggled from
+    another app is skipped — :func:`_rule_cross_graph` already reports it.
+    """
+    smuggled_parents = {parent for _consumer, parent in compiled.smuggled}
+    diagnostics: list[WorkflowValidationError] = []
+    for key, node in compiled.nodes.items():
+        is_barrier = node.kind == "chain_barrier"
+        if is_barrier and node.barrier_source is None:
+            diagnostics.append(
+                WorkflowValidationError(
+                    "E24-chain-barrier-source",
+                    "error",
+                    f"node {key!r} is a chain_barrier with no barrier_source: it "
+                    "would arm a barrier that drains nothing, and no settle seat "
+                    "can ever resolve it. Build it with chain_barrier(source)",
+                )
+            )
+            continue
+        if not is_barrier and node.barrier_source is not None:
+            diagnostics.append(
+                WorkflowValidationError(
+                    "E24-chain-barrier-source",
+                    "error",
+                    f"node {key!r} carries barrier_source={node.barrier_source!r} but "
+                    f"its kind is {node.kind!r}: it would consume that source without "
+                    "arming a barrier wait. Only a chain_barrier may name a "
+                    "barrier_source, and only chain_barrier(source) builds one",
+                )
+            )
+            continue
+        source_key = node.barrier_source
+        if source_key is None or source_key in smuggled_parents:
+            continue
+        source_node = compiled.nodes.get(source_key)
+        if source_node is None or source_node.kind != "chain_source" or source_node.chain is None:
+            diagnostics.append(
+                WorkflowValidationError(
+                    "E24-chain-barrier-source",
+                    "error",
+                    f"node {key!r} is a chain_barrier over {source_key!r}, which is "
+                    "not a chain_source node of this workflow: the barrier would "
+                    "wait on a chain nothing emits",
+                )
+            )
     return diagnostics
 
 

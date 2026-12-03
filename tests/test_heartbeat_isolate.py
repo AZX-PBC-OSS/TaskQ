@@ -694,6 +694,22 @@ async def test_isolate_self_transitions_each_disposition_arm_on_a_real_server(
             crashed_id = await create_running_job(
                 conn, schema, isolate_worker, attempt=3, max_attempts=3, with_events=False
             )
+            vanilla_id = await create_running_job(
+                conn, schema, isolate_worker, attempt=0, max_attempts=3, with_events=False
+            )
+            flow_id = new_uuid()
+            await conn.execute(
+                f"UPDATE \"{schema}\".jobs SET step_key = 'src', fairness_key = $2, "
+                "metadata = metadata || $3::jsonb WHERE id = $1",
+                repended_id,
+                str(flow_id),
+                json.dumps({"flow_id": str(flow_id), "wf_caller_emit_hold": True}),
+            )
+            await conn.execute(
+                f'UPDATE "{schema}".jobs SET metadata = $2::jsonb WHERE id = $1',
+                vanilla_id,
+                json.dumps({"wf_caller_emit_hold": True}),
+            )
             # A distinctive retry curve on all three rows: base = cap = 30 s,
             # fixed backoff, no jitter. The re-pend must land the row on THIS
             # curve, so a hardcoded flat delay (or the enqueue default of 5 s)
@@ -780,12 +796,16 @@ async def test_isolate_self_transitions_each_disposition_arm_on_a_real_server(
             f"back off-schedule, got {delay_seconds:.1f}s"
         )
         assert repended["error_class"] is None
-        assert json.loads(repended["metadata"])["wf_emit_reservation"] == {
-            "version": 1,
-            "width": 3,
-        }, (
+        repended_metadata = json.loads(repended["metadata"])
+        assert repended_metadata["wf_emit_reservation"] == {"version": 1, "width": 3}, (
             "a handed-back row is still live work: its reservation key must survive "
             "the re-pend or the run's derived capacity stops charging it"
+        )
+        assert "wf_caller_emit_hold" not in repended_metadata, repended_metadata
+        vanilla = rows[vanilla_id]
+        assert vanilla["status"] == "pending"
+        assert json.loads(vanilla["metadata"]).get("wf_caller_emit_hold") is True, (
+            "isolate re-pend mutated vanilla caller-owned metadata"
         )
 
         crashed = rows[crashed_id]
@@ -806,15 +826,13 @@ async def test_isolate_self_transitions_each_disposition_arm_on_a_real_server(
             str(cancelled_id),
             str(repended_id),
             str(crashed_id),
+            str(vanilla_id),
         }
         by_job = {str(event["job_id"]): json.loads(str(event["detail"])) for event in events}
         assert [
-            by_job[str(job)]["to_state"] for job in (cancelled_id, repended_id, crashed_id)
-        ] == [
-            "cancelled",
-            "pending",
-            "crashed",
-        ]
+            by_job[str(job)]["to_state"]
+            for job in (cancelled_id, repended_id, crashed_id, vanilla_id)
+        ] == ["cancelled", "pending", "crashed", "pending"]
         for detail in by_job.values():
             assert detail["reason"] == "lock_expired"
             assert detail["cause"] == "isolate_self"
@@ -823,6 +841,7 @@ async def test_isolate_self_transitions_each_disposition_arm_on_a_real_server(
             str(cancelled_id),
             str(repended_id),
             str(crashed_id),
+            str(vanilla_id),
         }
         assert all(attempt["error_class"] == "HeartbeatLost" for attempt in attempts)
 
@@ -832,7 +851,7 @@ async def test_isolate_self_transitions_each_disposition_arm_on_a_real_server(
             complete["jobs_crashed_count"],
             complete["jobs_cancelled_count"],
             complete["jobs_lost_race_count"],
-        ) == (1, 1, 1, 0)
+        ) == (2, 1, 1, 0)
 
 
 @pytest.mark.integration

@@ -74,6 +74,19 @@ class _FakeTickConn:
         self.execute_calls.append((sql, args))
         return "UPDATE 1"
 
+    async def fetchrow(self, sql: str, *_args: object) -> dict[str, object]:
+        """The lock-first jobs renewal's facts row (one row renewed, none skipped)."""
+        assert "lock_expires_at = clock_timestamp() + $2" in sql, (
+            f"_FakeTickConn models the lock-renewal statement only; got {sql[:120]!r}"
+        )
+        return {
+            "renewed_count": 1,
+            "skipped_count": 0,
+            "skipped_at_risk_count": 0,
+            "skipped_safe_count": 0,
+            "skipped_min_remaining_s": None,
+        }
+
     async def fetch(self, _sql: str, *_args: object) -> list[dict[str, object]]:
         return []
 

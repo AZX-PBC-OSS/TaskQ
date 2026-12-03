@@ -9,7 +9,7 @@ import re
 from datetime import timedelta
 from typing import Final
 
-from taskq.backend._sql_fragments import WORKFLOW_NODE_ROW_SQL
+from taskq.backend._sql_fragments import CALLER_EMIT_HOLD_ROW_SQL, WORKFLOW_NODE_ROW_SQL
 from taskq.constants import (
     WF_CANCEL_METADATA_KEY,
     WF_CANCEL_PRINCIPAL_KEY,
@@ -19,6 +19,7 @@ from taskq.constants import (
 
 __all__ = [
     "CANCEL_ESCALATION_SQL",
+    "CANCEL_ESCALATION_WAIT_SQL",
     "CANCEL_RECORD_ALIASES",
     "CANCEL_RECORD_FIELDS",
     "INSERT_EVENT_SQL",
@@ -178,20 +179,47 @@ WHERE id = $1
 # through the same column expressions, so the record it stamps on the live
 # context is the record the poll would have stamped.
 
-CANCEL_ESCALATION_SQL = """\
-UPDATE "{schema}".jobs
+
+# The two callers of the escalation write have OPPOSITE locking needs, so
+# the statement is defined once and rendered with each caller's own row lock:
+#
+# * the heartbeat's CancelController runs inside the SHARED heartbeat
+#   transaction, so it must not wait: a caller-owned emit transaction holds
+#   this row's write lock from inside its own page, and blocking would spend
+#   the beat past its command timeout and roll back every sibling lease
+#   renewal written beside it. A skipped row is simply not escalated this
+#   tick; the controller retries on the next beat (CANCEL_ESCALATION_SQL).
+# * the shutdown's forcing probe owns its connection and transaction and runs
+#   concurrently under the phase's force budget, so it WAITS for the transient
+#   caller lock and then durably writes the phase-2 mark. Skipping there
+#   dropped the mark while the probe reported "no live request": the operator's
+#   forced escalation was lost, and the entry's terminal write then labelled
+#   that cancel cooperative (CANCEL_ESCALATION_WAIT_SQL).
+def _cancel_escalation_sql(row_lock: str) -> str:
+    """One escalation statement, rendered with the caller's own row lock."""
+    return """\
+WITH target AS MATERIALIZED (
+    SELECT id
+    FROM "{schema}".jobs
+    WHERE id = $1 AND status = 'running' AND locked_by_worker = $2
+      AND (cancel_phase = 1 OR __legacy_workflow_cancel__)
+    __row_lock__
+)
+UPDATE "{schema}".jobs AS j
 SET cancel_phase = 2,
     -- Adopt the pre-column carrier into the current request shape when the
     -- forced write lands, so later polls and recovery reads see one record.
-    cancel_requested_at = COALESCE(cancel_requested_at, clock_timestamp())
-WHERE id = $1 AND status = 'running' AND locked_by_worker = $2
-  AND (cancel_phase = 1 OR __legacy_workflow_cancel__)""".replace(
-    "__legacy_workflow_cancel__", _LEGACY_WORKFLOW_CANCEL_SQL
-)
-# Shared between PostgresBackend and the cancel-poll hook factory
-# (taskq.worker.cancel), the hook uses a bare conn.execute on the heartbeat
-# connection that already holds an open transaction.  Keeping the SQL in a
-# single module-level constant prevents drift between the two call sites (dry).
+    cancel_requested_at = COALESCE(j.cancel_requested_at, clock_timestamp())
+FROM target
+WHERE j.id = target.id""".replace(
+        "__legacy_workflow_cancel__", _LEGACY_WORKFLOW_CANCEL_SQL
+    ).replace("__row_lock__", row_lock)
+
+
+#: The heartbeat caller's render: never waits (see above).
+CANCEL_ESCALATION_SQL: Final[str] = _cancel_escalation_sql("FOR NO KEY UPDATE SKIP LOCKED")
+#: The shutdown's own-transaction render: waits out a transient caller lock.
+CANCEL_ESCALATION_WAIT_SQL: Final[str] = _cancel_escalation_sql("FOR NO KEY UPDATE")
 
 
 # The one worker-registration column list, shared by the boot registration
@@ -370,24 +398,35 @@ UPDATE_WORKER_LIVENESS_SQL_TEMPLATE = (
     "SET last_seen_at = clock_timestamp(), metadata = metadata || $2::jsonb "
     "WHERE id = $1"
 )
-# The WHERE core shared by both jobs-lock statements (the unconditional
-# renewal below and the threshold-gated renewal after it): the disowned
-# exclusion must never drift between the two. $3 is the worker's
-# disowned set (WorkerDeps.disowned_jobs): rows this worker holds but
-# could not record an outcome for, whose leases must lapse so the
-# reclaim sweep can hand them back. The exclusion lives in this shared
-# core so every renewal, the heartbeat loop's gated statement and the
-# backend's own heartbeat_jobs, carries it; a renewal without it would
-# keep a disowned row's lease alive for as long as the process lived.
-# An empty array excludes nothing.
-_UPDATE_JOBS_LOCK_WHERE_CORE = (
-    "WHERE locked_by_worker = $1 AND status = 'running' AND NOT (id = ANY($3::uuid[]))"
+# Both jobs-lock statements carry the holder, the running status, and the
+# disowned exclusion inline; the exclusion must never drift between them. $3 is
+# the worker's disowned set (WorkerDeps.disowned_jobs): rows this worker holds
+# but could not record an outcome for, whose leases must lapse so the reclaim
+# sweep can hand them back. The predicates stay in each statement's own
+# module-level constant because those constants are the bounded-write audit's
+# scoping anchors.
+#
+# The unconditional renewal (the public ``PostgresBackend.heartbeat_jobs``)
+# takes the same lock-first winner set the threshold-gated renewal below does,
+# so a row another transaction currently holds is stepped over instead of
+# waited for; the statement's ``UPDATE <n>`` tag still reports exactly the
+# renewed-row count.
+UPDATE_JOBS_LOCK_SQL_TEMPLATE = """\
+WITH locked AS MATERIALIZED (
+    SELECT j.id FROM "{schema}".jobs AS j
+    WHERE j.locked_by_worker = $1 AND j.status = 'running'
+      AND NOT (j.id = ANY($3::uuid[]))
+    FOR NO KEY UPDATE OF j SKIP LOCKED
 )
-UPDATE_JOBS_LOCK_SQL_TEMPLATE = (
-    'UPDATE "{schema}".jobs '
-    "SET last_heartbeat_at = clock_timestamp(), lock_expires_at = clock_timestamp() + $2 "
-    + _UPDATE_JOBS_LOCK_WHERE_CORE
-)
+UPDATE "{schema}".jobs AS j
+SET last_heartbeat_at = clock_timestamp(), lock_expires_at = clock_timestamp() + $2,
+    -- The caller-held-page mark is spent by this renewal (see
+    -- UPDATE_JOBS_LOCK_RENEWAL_SQL_TEMPLATE's comment): the same write, so
+    -- the two renewal spellings cannot disagree about the mark's lifetime.
+    metadata = CASE WHEN {caller_emit_hold}
+         THEN metadata - 'wf_caller_emit_hold' ELSE metadata END
+FROM locked
+WHERE j.id = locked.id""".replace("{caller_emit_hold}", CALLER_EMIT_HOLD_ROW_SQL)
 # The heartbeat loop's renewal: the same write, threshold-gated by the
 # caller.
 #
@@ -461,16 +500,30 @@ UPDATE_JOBS_LOCK_SQL_TEMPLATE = (
 #   range that includes NULLs for a bound that excludes them).
 #
 # The arms are unioned (deduplicated): a row matching two arms (a
-# heartbeat_timeout row whose lease is also due) must appear once, and
-# the outer statement re-checks the full core either way, so arm
-# membership is a pure over-approximation of the or spelling - the renewed
-# row set is provably identical. The join is ``UPDATE ... FROM`` with
-# ``jobs.id = due.id`` so the planner drives it from ``due`` (the
-# shortlist) into PK lookups; an ``id in (SELECT ...)`` semi-join could
-# instead probe from the worker's fleet side, which reintroduces the
-# O(held rows) visit the CTE exists to remove.
+# heartbeat_timeout row whose lease is also due) must appear once, so arm
+# membership is a pure over-approximation of the or spelling — the renewed
+# row set is provably identical. The shortlist is ``MATERIALIZED`` so the
+# planner builds it once and then drives PK lookups into ``jobs`` from it;
+# inlining it back into the join would let the union's arms collapse into
+# one fleet-side scan, which is the O(held rows) visit the CTE exists to
+# remove.
+#
+# THE LOCK-FIRST WINNER SET. The renewal takes ``FOR NO KEY UPDATE OF j
+# SKIP LOCKED`` on the shortlist before it writes. A row another
+# transaction currently holds - the case that matters: a caller-owned
+# workflow transaction holding its ``chain_source`` row open while it
+# writes application state - is stepped over instead of waited for. The
+# waiting shape was a pod-wide hazard: one such row stalled the beat past
+# ``heartbeat_command_timeout``, the tick failed, and
+# ``max_heartbeat_failures`` beats later the worker isolated itself and
+# handed back every other job it held. A skipped row's facts are reported
+# by the statement itself (``skipped_count``, ``skipped_min_remaining_s``,
+# ``skipped_at_risk_count``, ``skipped_safe_count``) so the loop can warn
+# and count per row when a skipped row's earliest reclaim deadline is about
+# to pass before the next beat can renew it; the row keeps its old stamps
+# and the next beat - or the committed emit's own lease refresh - owns it.
 UPDATE_JOBS_LOCK_RENEWAL_SQL_TEMPLATE = """\
-WITH due AS (
+WITH due AS MATERIALIZED (
     SELECT id FROM "{schema}".jobs
     WHERE status = 'running' AND locked_by_worker = $1
       AND NOT (id = ANY($3::uuid[]))
@@ -485,13 +538,61 @@ WITH due AS (
     WHERE status = 'running'
       AND NOT (id = ANY($3::uuid[]))
       AND lock_expires_at <= statement_timestamp() + $4::interval
+), locked AS MATERIALIZED (
+    SELECT j.id FROM "{schema}".jobs AS j
+    JOIN due ON j.id = due.id
+    WHERE j.locked_by_worker = $1 AND j.status = 'running'
+      AND NOT (j.id = ANY($3::uuid[]))
+    FOR NO KEY UPDATE OF j SKIP LOCKED
+), renewed AS (
+    UPDATE "{schema}".jobs AS j
+    SET last_heartbeat_at = clock_timestamp(), lock_expires_at = clock_timestamp() + $2,
+        -- The caller-held-page mark is spent by this renewal: the mark exists
+        -- only while the claim's lease is frozen at a caller-emitted page's
+        -- instant (that transaction holds the row's write lock, so this
+        -- renewal could not reach it). A renewal that DID reach the row
+        -- proves the hold ended and the holder is beating, so the reclaim
+        -- must stop deferring to it.
+        metadata = CASE WHEN {caller_emit_hold}
+             THEN metadata - 'wf_caller_emit_hold' ELSE metadata END
+    FROM locked
+    WHERE j.id = locked.id
+    RETURNING j.id
+), skipped AS MATERIALIZED (
+    -- The earliest instant the reclaim sweep may take the row: its lease, or
+    -- (when the per-job heartbeat arm is active) its heartbeat deadline.
+    -- PostgreSQL's LEAST ignores the NULL arm, so a row without an active
+    -- heartbeat_timeout reads exactly its lease remaining.
+    SELECT LEAST(
+               COALESCE(
+                   EXTRACT(epoch FROM (j.lock_expires_at - statement_timestamp())), -1.0
+               ),
+               CASE WHEN j.heartbeat_timeout > interval '0'
+                         AND j.last_heartbeat_at IS NOT NULL
+                    THEN EXTRACT(epoch FROM (
+                        j.last_heartbeat_at + j.heartbeat_timeout - statement_timestamp()
+                    ))
+               END
+           ) AS remaining_s
+    FROM "{schema}".jobs AS j
+    JOIN due ON j.id = due.id
+    WHERE j.locked_by_worker = $1 AND j.status = 'running'
+      AND NOT (j.id = ANY($3::uuid[]))
+      AND NOT EXISTS (SELECT 1 FROM locked AS l WHERE l.id = j.id)
 )
-UPDATE "{schema}".jobs
-SET last_heartbeat_at = clock_timestamp(), lock_expires_at = clock_timestamp() + $2
-FROM due
-WHERE locked_by_worker = $1 AND status = 'running'
-  AND NOT (jobs.id = ANY($3::uuid[]))
-  AND jobs.id = due.id"""
+SELECT (SELECT count(*) FROM renewed) AS renewed_count,
+       (SELECT count(*) FROM skipped) AS skipped_count,
+       (SELECT min(remaining_s) FROM skipped) AS skipped_min_remaining_s,
+       -- The skipped set split by the one fact that separates an operator's
+       -- alarm from ordinary row contention: does the row's earliest reclaim
+       -- deadline lapse before the next beat can renew it? ``$5`` is that gap
+       -- (interval + the tick's command budget). Both sides are counted, so
+       -- the metric's ``at_risk`` attribute is a per-ROW fact rather than one
+       -- beat-level label applied to every skipped row.
+       (SELECT count(*) FROM skipped WHERE remaining_s <= $5::double precision)
+           AS skipped_at_risk_count,
+       (SELECT count(*) FROM skipped WHERE remaining_s > $5::double precision)
+           AS skipped_safe_count""".replace("{caller_emit_hold}", CALLER_EMIT_HOLD_ROW_SQL)
 # Only worker-leased rows are renewed: a non-worker-leased hold (job_id set,
 # held_by_worker_id and lease_expires_at alike NULL) carries no lease by
 # design, and stamping one onto it would hand expiry - the abandonment signal
@@ -522,9 +623,13 @@ def build_heartbeat_sql(
     lease-renewal then only renews rows whose remaining lease is at or
     under the threshold (or that carry a per-job ``heartbeat_timeout``,
     whose beats must stay fresh for the reclaim sweep's heartbeat arm ,
-    see UPDATE_JOBS_LOCK_RENEWAL_SQL_TEMPLATE). ``None``, the default ,
+    see UPDATE_JOBS_LOCK_RENEWAL_SQL_TEMPLATE). The same statement's
+    ``$5`` is the worst gap to the next beat, which splits the skipped
+    rows into the ones whose earliest reclaim deadline — the lock lease or
+    an active ``heartbeat_timeout`` — may lapse first (``at_risk``) and the
+    ones that will be renewed in time. ``None``, the default ,
     keeps the unconditional renewal every existing caller and test of
-    this helper binds, renewing every held row on every call.
+    this helper binds, renewing every currently lockable held row on every call.
 
     The liveness statement's ``$2`` merge is deliberately a jsonb
     concat (``metadata || $2``) rather than a metadata overwrite: the

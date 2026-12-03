@@ -1,5 +1,5 @@
 """The workflow sweep arms: the lock-first re-derive + its fire arm,
-the outbox drain, the phantom-ledger reaper.
+the outbox drain, the phantom-ledger reaper, the chain barrier's healer.
 
 Each arm is its own function on its own statement constants (concerns
 separate: the finalize owns tx1/tx2 in ``engine.py``, the arms own the
@@ -162,6 +162,20 @@ class SweepResult:
     #: next sweep interval. Defaulted so existing constructions keep their
     #: meaning.
     roots_updated: int = 0
+    #: The armed chain barriers this pass released (the crash-window heal: a
+    #: chain branch terminalized, the releasing transaction never ran). Reported
+    #: for the same reason ``roots_updated`` is — a pass that only released a
+    #: barrier moved real work.
+    barriers_released: int = 0
+    #: The armed chain barriers this pass fenced because the chain failed or the
+    #: run died under them — the barrier-level half of ``flow_fenced``.
+    barriers_fenced: int = 0
+    #: The armed chain barriers this pass terminalized because their chain
+    #: source was cancelled and no chain row can settle them. Real work for the
+    #: leader's drain: the cancelled-parent cascade over their consumers runs on
+    #: the following pass, so reporting zero here would leave the run resting
+    #: until the next sweep interval.
+    barriers_cancelled_source: int = 0
 
 
 async def sweep_join_rederive(
@@ -184,18 +198,21 @@ async def sweep_join_rederive(
     resolves a cancelled edge, so the row would otherwise hold its run live
     and its batch slot forever)
     → report counts), then the set-based fire arm for the firable set
-    (the flow-status leg rides inside the fire statement — a post-cancel
-    re-derive refuses; the unfenced variant is pin 5's red, kept forever).
+    (the flow-status leg rides inside the fire statement, so a post-cancel
+    re-derive cannot fire a join whose run has ended),
+    then the chain barrier's bounded healer arm (an armed barrier whose chain
+    drained — or whose run died — while its releasing transaction never ran).
 
     The whole pass runs in one transaction: the rederive statement's row
     locks are held until the fire arm + outbox rows commit, so the fire's
     re-derivation of the firable set is deterministic.
 
-    Lock-order note: this sweep acquires join rows with
-    ``FOR UPDATE SKIP LOCKED`` so it never blocks on contended rows and
-    cannot form a root/drain lock cycle. The nested root-maintenance call
-    likewise selects roots with ``FOR UPDATE SKIP LOCKED``, deferring
-    contended nodes/roots to a later pass.
+    Lock-order note: join rows and nested root-maintenance roots use
+    ``FOR UPDATE SKIP LOCKED``, and chain-barrier settlement probes the root
+    with ``FOR SHARE SKIP LOCKED``. The only blocking lock is the settle's
+    failed-chain-row ``FOR SHARE`` probe, which serializes with a manual retry's
+    ``FOR NO KEY UPDATE`` without forming a cycle because the root probe never
+    queues behind root-first writers. Contended rows defer to a later pass.
 
     The fired join's reducer body resolves durably — from the registered
     definition of the workflow stamped on the flow root's
@@ -329,6 +346,14 @@ async def sweep_join_rederive(
         if maintain is not None and "flow_fenced" in maintain:
             flow_fenced += int(maintain["flow_fenced"] or 0)
             roots_updated = int(maintain["roots_updated"] or 0)
+        # After root maintenance (so barriers see newly terminalized roots),
+        # settle one bounded batch of armed chain barriers via SKIP LOCKED.
+        from taskq.workflows._barrier import sweep_chain_barriers
+
+        barrier_settle = await sweep_chain_barriers(conn, wsql, batch_size=batch_size)
+        barriers_released = barrier_settle.released
+        barriers_fenced = barrier_settle.fenced
+        barriers_cancelled_source = barrier_settle.cancelled_source
         # Log and count durable non-drainage refusals fenced by the
         # maintenance statement's not_draining CTE above.
         if maintain is not None and int(maintain["not_draining_fenced"] or 0):
@@ -346,6 +371,13 @@ async def sweep_join_rederive(
                 error_class=WORKFLOW_NOT_DRAINING_CLASS,
                 fenced=int(maintain["not_draining_fenced"]),
             )
+    # STRICTLY POST-COMMIT: the healer's settle wrote inside the pass's
+    # transaction, and that pass can still roll back (a raising reducer body
+    # rolls the whole re-derive back), so its counters and log lines are
+    # published only now that the commit has returned.
+    from taskq.workflows._barrier import record_chain_barrier_settlements
+
+    record_chain_barrier_settlements(barrier_settle, schema=wsql.schema)
     return SweepResult(
         blocked=summary["blocked"],
         blocked_required=summary["blocked_required"],
@@ -355,6 +387,9 @@ async def sweep_join_rederive(
         firable=firable,
         fired=fired,
         roots_updated=roots_updated,
+        barriers_released=barriers_released,
+        barriers_fenced=barriers_fenced,
+        barriers_cancelled_source=barriers_cancelled_source,
     )
 
 

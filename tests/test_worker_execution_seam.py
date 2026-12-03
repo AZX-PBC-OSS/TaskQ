@@ -30,7 +30,7 @@ import asyncio
 import copy
 import enum
 import json
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -54,8 +54,22 @@ from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.shutdown import ShutdownPhase
-from taskq.workflows import Done, FlowRunner, Promise, Refine, WorkflowApp, build, step
+from taskq.workflows import (
+    Chain,
+    Done,
+    FlowRunner,
+    Promise,
+    Refine,
+    Route,
+    Step,
+    WorkflowApp,
+    build,
+    chain_source,
+    chain_start,
+    step,
+)
 from taskq.workflows import _worker_execution as seam
+from taskq.workflows.chain import DONE
 
 if TYPE_CHECKING:
     from taskq.workflows.api._app import CompiledWorkflow
@@ -750,6 +764,7 @@ async def _claim_one_flow_node(
     topology: Any,
     *,
     seed_metadata: dict[str, object] | None = None,
+    claim_lease: timedelta = timedelta(seconds=30),
 ) -> tuple[JobId, JobRow, UUID]:
     """Compile a one-node flow, project its cohorts, create the run and
     claim its node row through the production dispatch statement.
@@ -781,7 +796,7 @@ async def _claim_one_flow_node(
         queues=["default"],
         limit_n=10,
         worker_id=worker_id,
-        lock_lease=timedelta(seconds=30),
+        lock_lease=claim_lease,
     )
     claimed = [row for row in dispatched if _flow_of(row) == str(flow_id)]
     assert len(claimed) == 1, f"the run's node was not claimed exactly once: {dispatched}"
@@ -2478,6 +2493,7 @@ async def test_the_flow_door_hands_the_seam_the_worker_pool_and_its_render_flag(
     async def _door(**kwargs: Any) -> seam.FlowExecution:
         handed["pool"] = kwargs["pool"]
         handed["prefer_sql"] = kwargs["prefer_sql"]
+        handed["lock_lease"] = kwargs["lock_lease"]
         return seam.FlowExecution(
             outcome="succeeded", step_key="solo", workflow_name="w", flow_id=flow_id
         )
@@ -2507,6 +2523,10 @@ async def test_the_flow_door_hands_the_seam_the_worker_pool_and_its_render_flag(
             default_start_to_close=None,
             dispatcher_command_timeout=5.0,
             pg_is_pooled=pooled,
+            # The flow door threads the worker's claim lease into the runner.
+            # Deliberately non-default (``DEFAULT_CLAIM_LEASE`` is 60s), so a
+            # silent fallback to the default cannot pass the hand-off below.
+            lock_lease=90.0,
         ),
         producer_stop_event=asyncio.Event(),
         shutdown_phase=ShutdownPhase.NONE,
@@ -2525,6 +2545,7 @@ async def test_the_flow_door_hands_the_seam_the_worker_pool_and_its_render_flag(
         "the door handed the execution seam a pool other than the worker pool"
     )
     assert handed["prefer_sql"] is expected_prefer_sql, handed
+    assert handed["lock_lease"] == timedelta(seconds=90), handed
 
 
 # ── the starvation face: more concurrent steps than dispatcher connections ──
@@ -2619,3 +2640,137 @@ async def test_concurrent_fleet_steps_do_not_starve_on_the_dispatcher_pool(
         _STARVED_STARTED.clear()
         await starved_dispatcher.close()
         seam.reset_app_registry_for_tests()
+
+
+# ── the worker-door claim lease (the whole wiring chain, end to end) ──────
+#
+# ``worker/run.py`` reads ``settings.lock_lease`` and hands it to
+# ``execute_flow_job``, which hands it to the runner, which hands it to
+# ``build_step_context``, which hands it to ``emit_batch(claim_lease=...)``,
+# where the caller-owned checkpoint re-stamps ``lock_expires_at``. The claim
+# this suite stages is deliberately ONE second: the ~90 s lease the body
+# observes after its page commits can only come from the door's lease. The
+# same flow driven through the same door with no lease is the discriminating
+# control — the emit refuses, so a dropped link turns the positive test red.
+
+_LEASE_DOOR_WORKER = timedelta(seconds=90)
+_LEASE_DOOR_STAGED = timedelta(seconds=1)
+
+
+class _LeaseDoorOk(enum.Enum):
+    OK = "ok"
+
+
+async def _lease_door_leaf(ctx: Any, item: object) -> _LeaseDoorOk:
+    del ctx, item
+    return _LeaseDoorOk.OK
+
+
+def _lease_door_chain() -> Chain:
+    leaf = Step(
+        body=_lease_door_leaf,
+        outcomes=_LeaseDoorOk,
+        route=Route({_LeaseDoorOk.OK: DONE}),
+    )
+    return Chain(name=f"lease-door-{new_uuid().hex}", start="leaf", steps={"leaf": leaf})
+
+
+def _lease_door_source(
+    pool: asyncpg.Pool, schema: str, observed: dict[str, Any]
+) -> Callable[[Any], Awaitable[None]]:
+    """Build a chain source that pages through a caller-owned transaction."""
+
+    async def source(ctx: Any) -> None:
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                f'INSERT INTO "{schema}".queues (name) VALUES ($1)', f"a-{ctx.flow_id}"
+            )
+            child = chain_start(
+                _lease_door_chain(), {"item": 0}, map_index=0, trace_id=f"t-{ctx.flow_id}-0"
+            )
+            await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)
+            observed["lease_s"] = await conn.fetchval(
+                "SELECT EXTRACT(epoch FROM (lock_expires_at - clock_timestamp())) "
+                f'FROM "{schema}".jobs WHERE id = $1',
+                ctx.job_id,
+            )
+            observed["held"] = bool(
+                await conn.fetchval(
+                    f"SELECT metadata ? 'wf_caller_emit_hold' FROM \"{schema}\".jobs WHERE id = $1",
+                    ctx.job_id,
+                )
+            )
+
+    return source
+
+
+async def _run_lease_door(
+    wf_conn: asyncpg.Connection, pool: asyncpg.Pool, schema: str, *, lease: timedelta | None
+) -> tuple[JobId, JobId, seam.FlowExecution, dict[str, Any]]:
+    """Claim a real source row through dispatch, then execute the worker door."""
+    observed: dict[str, Any] = {}
+    name = f"lease_door_{new_uuid().hex}"
+    source = _lease_door_source(pool, schema, observed)
+
+    def _build() -> Any:
+        return build(chain_source(_lease_door_chain(), source, key="src"))
+
+    flow_id, job, worker_id = await _claim_one_flow_node(
+        wf_conn, schema, pool, name, _build, claim_lease=_LEASE_DOOR_STAGED
+    )
+    execution = await seam.execute_flow_job(
+        pool=pool,
+        schema=schema,
+        worker_id=JobId(worker_id),
+        job=job,
+        lock_lease=lease,
+    )
+    return flow_id, job.id, execution, observed
+
+
+@pytest.mark.parametrize("lease", [_LEASE_DOOR_WORKER, None], ids=["leased", "unleased"])
+async def test_the_fleet_door_threads_its_lease_or_refuses_the_caller_owned_page(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    lease: timedelta | None,
+) -> None:
+    """The door's lease commits and re-stamps the page; no lease rolls it back."""
+    flow_id, source_id, execution, observed = await _run_lease_door(
+        wf_conn, wf_pool, wf_schema, lease=lease
+    )
+    expected_rows = 1
+    if lease is None:
+        row = await wf_conn.fetchrow(
+            f'SELECT status::text AS status, attempt, error_class FROM "{wf_schema}".jobs '
+            "WHERE id = $1",
+            source_id,
+        )
+        assert row is not None
+        assert (row["status"], row["attempt"], row["error_class"]) == (
+            "failed",
+            1,
+            "EmitTransactionError",
+        ), row
+        expected_rows = 0
+    else:
+        assert execution.outcome == "succeeded", execution
+        assert observed["held"] is True, "the caller-owned checkpoint did not mark its hold"
+        assert (
+            lease.total_seconds() - 5.0 < float(observed["lease_s"]) <= lease.total_seconds() + 5.0
+        ), (
+            f"the caller-owned checkpoint re-stamped {observed['lease_s']}s of lease; the "
+            f"door's {lease.total_seconds()}s lease never reached the emit "
+            f"(the staged claim was only {_LEASE_DOOR_STAGED.total_seconds()}s)"
+        )
+
+    children = int(
+        await wf_conn.fetchval(
+            f'SELECT count(*) FROM "{wf_schema}".jobs WHERE parent_id = $1', source_id
+        )
+    )
+    assert children == expected_rows, "the caller-owned page's child writes were not atomic"
+    staged = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".queues WHERE name = $1', f"a-{flow_id}"
+    )
+    assert staged == expected_rows, "the caller's application write did not follow the page"

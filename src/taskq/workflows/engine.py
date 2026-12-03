@@ -71,10 +71,10 @@ generation pin greps this package).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import asyncpg
 import structlog
@@ -98,6 +98,7 @@ from taskq.workflows._sql import (
     BLOCKING_REASON_FAILED_PARENT,
     WorkflowSql,
 )
+from taskq.workflows._sql_barrier import WF_CHAIN_BARRIER_KEY
 from taskq.workflows._sql_finalize import FANIN_FAILURES_BYTE_CAP
 from taskq.workflows._types import (
     MAP_INDEX_CEILING,
@@ -114,6 +115,9 @@ from taskq.workflows._types import (
     resolve_map_index_domain,
     validate_map_index_identity,
 )
+
+if TYPE_CHECKING:
+    from taskq.workflows._barrier import BarrierSettle
 
 __all__ = [
     "DISPATCH_EXCLUSION_CLAUSE",
@@ -278,6 +282,10 @@ class _Tx1Outcome:
     #: never the operator's ``WorkflowCancelled``).
     error_class: str | None = None
     intent_created: bool = False
+    #: The run's own barrier declaration (the root's ``wf_chain_barrier`` stamp,
+    #: read under tx1's entry lock): a barrier-declaring run's terminals settle
+    #: their armed barrier in tx2, every other run pays nothing there.
+    chain_barrier: bool = False
 
 
 async def _classify_own_ledger_no_match(
@@ -359,6 +367,7 @@ async def _run_tx1(
     emit_capacity: bool = False,
     terminal_effect: TerminalEffect | None = None,
     terminal_reason: TerminalEffectReason = "retry_exhausted",
+    exit_descendants: Sequence[str] = (),
 ) -> _Tx1Outcome:
     """tx1 in one transaction: the fenced terminal mark; the ledger's
     terminal write; the fork's children + edges + join node. Returns
@@ -382,7 +391,8 @@ async def _run_tx1(
         # cascade committing while tx1 waits would otherwise be invisible and
         # the late body outcome would win over the already-committed cancel.
         root = await conn.fetchrow(
-            f"SELECT status, run_epoch, metadata->>'workflow' AS workflow_name "
+            f"SELECT status, run_epoch, metadata->>'workflow' AS workflow_name, "
+            f"(metadata ? '{WF_CHAIN_BARRIER_KEY}') AS chain_barrier "
             f"FROM {wsql.schema}.jobs WHERE id = $1 FOR UPDATE",
             flow_id,
         )
@@ -518,6 +528,17 @@ async def _run_tx1(
                     conn, wsql, ledger_id, flow_id, step_key, outcome
                 )
 
+        if exit_descendants and outcome == "succeeded":
+            # The early exit's terminal and its downstream skips are ONE tx1.
+            # A separate post-finalize write opened both a claimable race and
+            # an unrecoverable terminal-to-skip crash window. The converted
+            # outcome above is authoritative: a cancelled exit skips nothing.
+            await conn.execute(
+                wsql.exit_skip,
+                flow_id,
+                _jsonb({"skipped": True, "exit_from": step_key}),
+                list(exit_descendants),
+            )
         if fork is not None:
             await insert_fork(
                 conn,
@@ -586,6 +607,7 @@ async def _run_tx1(
             outcome=outcome,
             error_class=error_class,
             intent_created=intent_created,
+            chain_barrier=bool(root["chain_barrier"]) if root is not None else False,
         )
 
 
@@ -676,7 +698,9 @@ async def _run_tx2(
     error_message: str | None = None,
     error_traceback: str | None = None,
     notify_targets: list[dict[str, Any]] | None = None,
+    barrier_settles: list[BarrierSettle] | None = None,
     skip_fan_in: bool = False,
+    chain_barrier_probe: bool = False,
 ) -> tuple[tuple[DecrementHit, ...], tuple[FiredJoin, ...]]:
     """tx2 in one transaction: the guarded decrement (the edge ledger, the
     flow-status leg, ``deps_pending > 0``); rows hitting 0 → the guarded
@@ -706,6 +730,13 @@ async def _run_tx2(
       root is still 'running' and the decrement would fire a downstream join
       over a node whose work never happened. (An operator cancel's run is
       already terminal, so its decrement was always a no-op.)
+
+    *chain_barrier_probe* rides a barrier-declaring run's terminal (the
+    caller gates it on the node carrying no fork): a success or cancel terminal
+    asks the armed barrier to settle (release on a drained chain, the
+    cancelled-source terminal when the source was cancelled), and a failed
+    terminal stamps the barrier fail-closed naming this row. A barrier-free run
+    pays nothing.
     """
     async with conn.transaction():
         if outcome == "failed":
@@ -757,6 +788,35 @@ async def _run_tx2(
             )
             if result is not None:
                 fired.append(result)
+        if chain_barrier_probe:
+            # The armed barrier's own settle, in this terminal's transaction:
+            # the release, the cancelled-source terminal (or the fail-closed
+            # fence) commits with the terminal that made it decidable, so no
+            # later reader sees a decided chain beside a still-armed barrier.
+            # The report travels back to the caller, which publishes its
+            # telemetry only after the commit — this transaction can still
+            # roll back (the deadlock retry is the common case), and a
+            # settlement that never committed must leave no counter behind.
+            from taskq.workflows._barrier import (
+                settle_flow_chain_barriers,
+                stamp_failed_chain_barrier,
+            )
+
+            if outcome in ("failed", "crashed", "abandoned"):
+                assert step_key is not None  # _run_tx2's rows always name their node
+                settle = await stamp_failed_chain_barrier(
+                    conn,
+                    wsql,
+                    flow_id=flow_id,
+                    step_key=step_key,
+                    failed_node_id=parent_id,
+                )
+            else:
+                # ``succeeded`` or ``cancelled``: the chain source reached a
+                # state the barrier settles from.
+                settle = await settle_flow_chain_barriers(conn, wsql, flow_id=flow_id)
+            if barrier_settles is not None:
+                barrier_settles.append(settle)
         return hits, tuple(fired)
 
 
@@ -1003,6 +1063,7 @@ async def finalize_node(
     terminal_effect: TerminalEffect | None = None,
     terminal_reason: TerminalEffectReason = "retry_exhausted",
     skip_fan_in: bool = False,
+    exit_descendants: Sequence[str] = (),
 ) -> FinalizeResult:
     """Finalize one workflow node: tx1 then (rowcount-gated) tx2.
 
@@ -1028,7 +1089,12 @@ async def finalize_node(
     tx1 (one indexed exact-marker probe; only a marker-positive probe
     derives capacity and may create the durable promotion intent). It is a
     declaration fact of the run, never a wake seat: no promotion executes
-    here."""
+    here.
+
+    *exit_descendants* is the early exit's compiled skip closure. Its rows
+    terminalize in the same tx1 as the exited node, so neither a barrier nor
+    an ordinary consumer can run in a terminal-to-skip gap; a cancelled or
+    fenced exit writes no skips."""
     # THE LEDGER-TRUTH LAW, fail closed at the door: an APPLIED terminal
     # must carry its claim's ledger identity. The history write keys the
     # claim's own RETURNING id (LEDGER_TERMINAL_BY_ID_SQL) — a finalize
@@ -1094,6 +1160,7 @@ async def finalize_node(
                 emit_capacity=emit_capacity,
                 terminal_effect=terminal_effect,
                 terminal_reason=terminal_reason,
+                exit_descendants=exit_descendants,
             )
 
     tx1 = await _deadlock_retry(_tx1)
@@ -1103,12 +1170,16 @@ async def finalize_node(
     committed_outcome = tx1.outcome
     assert committed_outcome is not None  # every applied tx1 returns its committed verdict
     notify_targets: list[dict[str, Any]] = []
+    settles: list[BarrierSettle] = []
 
     async def _tx2() -> tuple[tuple[DecrementHit, ...], tuple[FiredJoin, ...]]:
         # The attempt's own notify list: a `_deadlock_retry` attempt that rolls
         # back must discard what its rolled-back cascade reported, so the list
-        # is copied into the post-commit holder only on a clean return.
+        # is copied into the post-commit holder only on a clean return. The
+        # barrier settlement report follows the same rule: a rolled-back tx2
+        # settled nothing, so its telemetry must never be published.
         attempt_targets: list[dict[str, Any]] = []
+        attempt_settles: list[BarrierSettle] = []
         async with pool.acquire() as conn:
             result = await _run_tx2(
                 conn,
@@ -1123,12 +1194,27 @@ async def finalize_node(
                 error_message=error_message,
                 error_traceback=error_traceback,
                 notify_targets=attempt_targets,
+                barrier_settles=attempt_settles,
                 skip_fan_in=skip_fan_in,
+                # A run that declares a chain barrier settles it here — but
+                # only a node that forked nothing: an intermediate hop of a
+                # chain cannot have drained it, and the barrier's own terminal
+                # re-probe is the one cheap no-op. The declaration rides the
+                # root row tx1 read under its entry lock (zero extra reads for
+                # a barrier-free run).
+                chain_barrier_probe=tx1.chain_barrier and fork is None,
             )
         notify_targets[:] = attempt_targets
+        settles[:] = attempt_settles
         return result
 
     _, fired = await _deadlock_retry(_tx2)
+    if settles:
+        # Publish settlement counters/logs strictly after tx2 commits.
+        from taskq.workflows._barrier import record_chain_barrier_settlements
+
+        for settle in settles:
+            record_chain_barrier_settlements(settle, schema=wsql.schema)
     if notify_targets:
         # STRICTLY POST-COMMIT: the peers the cascade marked cooperatively are
         # still running, and this is the wake-up that tells their workers the

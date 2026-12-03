@@ -225,7 +225,14 @@ class TestInMemoryRetryJob:
 
     async def test_retry_strips_the_previous_episodes_workflow_markers(self) -> None:
         """The in-memory twin applies the same seven-key episode strip as PG,
-        while preserving unrelated caller metadata."""
+        while preserving unrelated caller metadata.
+
+        ``wf_caller_emit_hold`` is caller metadata, not an episode marker, on
+        every row this backend can represent: ``JobRow`` has no ``step_key``,
+        so it models vanilla rows only, and PG's ``retry_job`` strips the mark
+        behind ``CALLER_EMIT_HOLD_ROW_SQL`` (a canonical workflow node) and
+        preserves it on a vanilla row. This is the parity pin for that.
+        """
         backend = _make_backend()
         job_id = await _enqueue_job(backend)
         row = backend._jobs[job_id]
@@ -240,6 +247,7 @@ class TestInMemoryRetryJob:
                 "wf_not_draining": {"reason": "terminal_root"},
                 "cancel_phase": "cooperative",
                 "peer_cancel": {"by": "peer_failure"},
+                "wf_caller_emit_hold": True,
                 "keep": "caller-owned",
             },
         )
@@ -248,7 +256,7 @@ class TestInMemoryRetryJob:
 
         row = await backend.get(job_id)
         assert row is not None
-        assert row.metadata == {"keep": "caller-owned"}
+        assert row.metadata == {"wf_caller_emit_hold": True, "keep": "caller-owned"}
 
     async def test_retry_clears_result_fields(self) -> None:
         """retry_job clears result, result_size_bytes, and result_expires_at."""

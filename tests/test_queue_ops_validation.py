@@ -33,6 +33,9 @@ class _RecordingConn:
         self.statements: list[str] = []
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, object]:
+        assert "max_concurrent" in query, (
+            f"_RecordingConn models the stored-queue read only; got {query[:120]!r}"
+        )
         self.statements.append(query)
         # A plausible stored row, so a call that misses the guard fails on
         # "did not raise" rather than on a downstream assert.

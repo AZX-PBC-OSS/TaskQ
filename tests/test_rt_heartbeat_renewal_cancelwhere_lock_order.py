@@ -1,30 +1,24 @@
 # ruff: noqa: S608  # Why: schema is a fixture identifier, validated by render()/the backend in every caller; every user-supplied value is $-bound.
 """Hunt-gap probe: the heartbeat's lease renewal vs the bulk-cancel drain.
 
-The lock-order inventory's only UNPINNED blocking-x-blocking pair on the
-jobs rows: ``heartbeat_jobs``' renewal is one multi-row UPDATE whose row
-locks are taken in the driving index's heap order (the
-locked_by_worker partial index; within one worker's key, insertion
-order), while ``cancel_where``'s running arm takes its row locks in
-ascending id order (per-id primary-key probes over the keyset page's
-array, no SKIP LOCKED - a window that skips is a window that strands).
-Opposite orders over one row set is the classic lock-order inversion:
-the renewal holds a high-heap-position row and waits on a low id the
-drain holds, the drain holds the low id and waits on a high one the
-renewal holds, and PG's deadlock detector kills one side with 40P01.
+The lock-order inventory's one remaining pair on the jobs rows:
+``heartbeat_jobs``' renewal and ``cancel_where``'s running arm (per-id
+primary-keys probes in ascending id order, no ``SKIP LOCKED`` - a window
+that skips is a window that strands). The renewal takes
+``FOR NO KEY UPDATE OF j SKIP LOCKED``, so a row the drain currently holds
+is stepped over rather than waited for: no blocking wait, no lock-order
+inversion, and no beat starvation behind a long drain statement. A skipped
+row keeps its old stamps and the next beat owns it.
 
-Every other sweep arm rides FOR UPDATE SKIP LOCKED (the conflict is the
-signal, no wait, no cycle) or is pinned against the drain already
-(test_rt_cancel_sweep2_lock_order.py pins the deadline sweep); the
-renewal cannot skip - a skipped row is a lease that lapses into a false
-crash-reclaim - so this pair is the inventory's residue.
-
-This probe seeds the inversion on purpose (rows INSERTed in DESCENDING
-id order, so the renewal's heap scan runs opposite the drain's id
-probes) and races the two public surfaces for several rounds. The
+The probe seeds contention on purpose (rows INSERTed in DESCENDING id
+order) and races the two public surfaces for several rounds. The
 assertions are the observable contract:
 
 * both operations complete - neither parks unbounded behind the other;
+* the renewal never reports more rows than the worker holds (it may report
+  fewer while the drain holds rows), and once the drain releases them a
+  post-drain beat renews EVERY held row: skipping deferred a lease, it never
+  lost one;
 * no lost update: every held row ends the round with cancel_phase = 1
   and a fresh lease, exactly one cancel_request event per row per
   round;
@@ -198,9 +192,16 @@ async def test_heartbeat_renewal_vs_bulk_cancel_running_arm_no_deadlock_no_lost_
         await asyncio.wait_for(hb_task, timeout=_RACE_BOUND_SECS)
 
         for renewed in renewals:
-            assert renewed == _JOBS, (
-                f"round {round_no}: the renewal must stamp every held row (got {renewed}/{_JOBS})"
+            assert 0 <= renewed <= _JOBS, (
+                f"round {round_no}: the renewal reported {renewed} rows from a held set of {_JOBS}"
             )
+        # The post-drain beat: with the drain's row locks released, every held
+        # row is lockable again, so a skip deferred a lease instead of losing it.
+        settled = await backend.heartbeat_jobs(worker_id, timedelta(seconds=30))
+        assert settled == _JOBS, (
+            f"round {round_no}: only {settled}/{_JOBS} held rows were renewable "
+            "once the drain released its row locks - a skipped lease was lost"
+        )
         # The loop-liveness teeth: the renewal raced this round - it either
         # landed stamps (renewals) or its beats were starved by the drain's
         # row locks and recorded (failed_beats). A round with neither means

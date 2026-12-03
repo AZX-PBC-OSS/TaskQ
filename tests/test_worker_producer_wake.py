@@ -682,6 +682,9 @@ async def _drive_one_flow_job_through_di_loop(
             default_start_to_close=30.0,
             dispatcher_command_timeout=5.0,
             max_concurrency=1,
+            # The flow door threads the worker's claim lease into the runner
+            # (a caller-owned emit re-stamps the source's lease with it).
+            lock_lease=60.0,
         ),
         dispatcher_pool=object(),
         heartbeat_pool=object(),

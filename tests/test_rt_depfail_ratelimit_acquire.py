@@ -124,6 +124,9 @@ class _FakePgConn:
         return "OK"
 
     async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+        assert "tokens_after" in sql, (
+            f"_FakePgConn models the fused ratelimit acquire only; got {sql[:120]!r}"
+        )
         self.fetched.append(sql)
         # The fused acquire's RETURNING row: the final token count
         # and the decision bit. 5.0 capacity, 1.0 spent -> 4.0 remaining,

@@ -48,7 +48,10 @@ from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import JobRow
 from taskq.backend._sweeps import _SWEEP_1_SQL
 from taskq.client._enqueuer import SubJobEnqueuer
-from taskq.constants import DEFAULT_EVENT_WRITER_BATCH_SIZE, DEFAULT_MAX_RETRY_BACKOFF
+from taskq.constants import (
+    DEFAULT_EVENT_WRITER_BATCH_SIZE,
+    DEFAULT_MAX_RETRY_BACKOFF,
+)
 from taskq.context import CancelOrigin, JobContext
 from taskq.migrate import apply_pending
 from taskq.obs import bind_job_context

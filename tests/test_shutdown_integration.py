@@ -28,6 +28,7 @@ from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend, CancelPhase, EnqueueArgs, JobId, parse_cancel_phase
 from taskq.backend.postgres import PostgresBackend
 from taskq.client._jobs import JobsClient
+from taskq.constants import CANCEL_ORIGIN_FORCED
 from taskq.context import CancelOrigin
 from taskq.obs import bind_job_context
 from taskq.settings import WorkerSettings
@@ -1442,3 +1443,124 @@ async def test_the_ladder_stops_dispatch_before_the_hand_back(
         "the real drain must have handed the claimed row back to the fleet"
     )
     _ = _new_uuid
+
+
+async def test_forcing_escalates_operator_cancel_when_caller_holds_row_lock(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """Shutdown FORCING must not misread a caller-held row lock as 'no live request'.
+
+    When an operator cancel (cancel_phase=1) was already observed and a
+    caller-owned emit transaction transiently holds the row lock on ``jobs.id``,
+    shutdown's own-transaction escalation must wait past the lock, persist
+    ``cancel_phase = 2`` without emitting ``force-cancel-escalation-unmatched``,
+    and let the releasing terminal write label the row ``CancelledForced``.
+    """
+    deps = clean_jobs_app.deps
+    backend = clean_jobs_app.backend
+    schema = deps.settings.schema_name
+
+    jid = new_uuid()
+    stop_actor = asyncio.Event()
+
+    async def _stubborn_actor() -> None:
+        while not stop_actor.is_set():
+            try:
+                await stop_actor.wait()
+            except asyncio.CancelledError:
+                continue
+
+    active = _fake_active_job(job_id=jid, cancel_phase=CancelPhase.COOPERATIVE)
+    active.task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await active.task
+    active.task = asyncio.create_task(_stubborn_actor())
+    active.cancel_origin = CancelOrigin.OPERATOR
+    await deps.active_jobs.register(active.job_id, active.task, active.ctx)  # type: ignore[arg-type] # Why: JobContext[PassthroughPayload] is a JobContext[BaseModel]; pyright cannot widen Generic contravariance.
+    registered = deps.active_jobs.get(active.job_id)
+    assert registered is not None
+    registered.cancel_phase = CancelPhase.COOPERATIVE
+    registered.cancel_origin = CancelOrigin.OPERATOR
+
+    await backend.enqueue(
+        EnqueueArgs(
+            id=JobId(jid),
+            actor="test_actor",
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=_immediate(),
+        )
+    )
+    worker_id = new_uuid()
+    await _mark_jobs_running(deps, [jid], worker_id, cancel_phase=1)
+
+    lock_acquired = asyncio.Event()
+    probe_entered = asyncio.Event()
+    probe_exited = asyncio.Event()
+
+    real_escalation = backend.write_cancel_escalation
+
+    async def _observing_escalation(job_id: JobId, wid: UUID, phase: int) -> bool:
+        probe_entered.set()
+        try:
+            return await real_escalation(job_id, wid, phase)  # type: ignore[arg-type] # Why: Literal[2] passed through test wrapper.
+        finally:
+            probe_exited.set()
+
+    backend.write_cancel_escalation = _observing_escalation  # type: ignore[method-assign] # Why: thin observer wrapper to release the caller row lock deterministically once FORCING reaches escalation.
+
+    async def _hold_caller_row_lock() -> None:
+        conn = await asyncpg.connect(str(deps.settings.pg_dsn_direct))
+        try:
+            async with conn.transaction():
+                await conn.execute(
+                    f'UPDATE "{schema}".jobs SET metadata = '  # noqa: S608 # Why: schema validated by fixture; values are $N-bound.
+                    "metadata || '{\"wf_caller_emit_hold\": true}'::jsonb WHERE id = $1",
+                    jid,
+                )
+                lock_acquired.set()
+                await probe_entered.wait()
+                # Release as soon as a non-waiting probe exits, or after a brief
+                # hold so a waiting/retrying probe genuinely experiences contention.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(probe_exited.wait(), timeout=0.2)
+        finally:
+            await conn.close()
+
+    holder_task = asyncio.create_task(_hold_caller_row_lock())
+    await lock_acquired.wait()
+
+    try:
+        with structlog.testing.capture_logs() as captured:
+            await orchestrate_shutdown(
+                deps,
+                deps.settings,
+                worker_id,
+                asyncio.Event(),
+                None,
+                backend=backend,
+            )
+    finally:
+        stop_actor.set()
+        await holder_task
+        with contextlib.suppress(asyncio.CancelledError):
+            await active.task
+
+    unmatched = [e for e in captured if e.get("event") == "force-cancel-escalation-unmatched"]
+    assert not unmatched, f"lock contention misclassified as unmatched escalation: {unmatched}"
+
+    row = await backend.get(JobId(jid))
+    assert row is not None
+    assert parse_cancel_phase(row.cancel_phase) == CancelPhase.FORCED, (
+        f"shutdown escalation dropped the phase-2 write under caller lock; got cancel_phase={row.cancel_phase}"
+    )
+    # The operator ladder's own verdict, not `abandoned`: a still-registered
+    # operator entry is settled by the same `mark_cancelled` its unwinding
+    # consumer races, and that write labels the row from the DURABLE phase it
+    # reads — `CancelledForced` only when phase 2 landed.
+    assert row.status == "cancelled", row.status
+    assert row.error_class == CANCEL_ORIGIN_FORCED, (
+        f"the durable phase-2 mark is what labels a forced escalation; got {row.error_class!r}"
+    )

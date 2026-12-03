@@ -23,6 +23,7 @@ from taskq.constants import MIN_DEFERRAL_INTERVAL
 
 __all__ = [
     "ATTEMPT_REFUND_SQL",
+    "CALLER_EMIT_HOLD_ROW_SQL",
     "DEADLINE_EXCEEDED_MESSAGE",
     "DEADLINE_RETRY_EXCEEDED_MESSAGE",
     "JOB_FENCE_BOUND_SQL",
@@ -36,6 +37,7 @@ __all__ = [
     "double_braces",
     "emit_park_marker_core",
     "emit_park_predicate",
+    "emit_park_predicate_qualified",
     "workflow_cancel_excluded_row",
 ]
 
@@ -51,6 +53,15 @@ __all__ = [
 #: not become a template dependency.
 WORKFLOW_NODE_ROW_SQL: Final[str] = (
     "(metadata ? 'flow_id' AND step_key IS NOT NULL AND step_key <> '__flow__')"
+)
+
+#: The caller-owned emit's internal hold mark, recognised only on the
+#: canonical workflow-node shape. Vanilla job metadata is caller-owned: a
+#: coincidental key must neither be stripped by a heartbeat nor defer the
+#: generic reclaim. Unqualified for the same single-row-scope consumers as
+#: WORKFLOW_NODE_ROW_SQL.
+CALLER_EMIT_HOLD_ROW_SQL: Final[str] = (
+    f"({WORKFLOW_NODE_ROW_SQL} AND metadata ? 'wf_caller_emit_hold')"
 )
 
 #: The ownership partition: TRUE exactly for the rows a generic cancel must
@@ -271,6 +282,41 @@ def _render_park_legs(alias: str, first: int) -> str:
     the unqualified form; otherwise the alias qualifies every leg."""
     q = f"{alias}." if alias else ""
     return "\n  AND ".join(leg.replace("{q}", q) for leg in _PARK_LEGS[first:])
+
+
+#: The caller-path resolution of the SAME seven legs, in the same order,
+#: with every operator reference pinned to ``pg_catalog``: PostgreSQL
+#: resolves unqualified OPERATORS through the connection's ``search_path``
+#: exactly as it resolves unqualified functions, and the caller-owned
+#: emit's admission statements run on a connection whose ``search_path``
+#: the caller controls — a decoy ``@(jsonb, jsonb)`` defined in an earlier
+#: schema could turn a live row into a zero-width park and over-admit
+#: past the bound. The unqualified list above stays the engine/catalog
+#: spelling bound by the written-literal parity control; this list is the
+#: SAME design at the caller's resolution, and
+#: ``tests/test_wf_park_predicate_parity.py`` owns the boundary between
+#: them (the written qualified literal + the inverse-map structural
+#: binding to :func:`emit_park_predicate`).
+_PARK_LEGS_CALLER_SAFE: Final[tuple[str, ...]] = (
+    "{q}status OPERATOR(pg_catalog.=) 'scheduled'",
+    '{q}metadata OPERATOR(pg_catalog.@>) \'{"blocking_reason":"backpressure"}\'::pg_catalog.jsonb',
+    '{q}metadata OPERATOR(pg_catalog.@>) \'{"wf_deferral":{"signal":"EmitBackpressure","consume_budget":false,"attempt":0}}\'::pg_catalog.jsonb',
+    '{q}metadata OPERATOR(pg_catalog.@>) \'{"wf_emit_backpressure":{"version":1}}\'::pg_catalog.jsonb',
+    "{q}step_key IS NOT NULL",
+    "{q}step_key OPERATOR(pg_catalog.<>) '__flow__'",
+    "{q}metadata OPERATOR(pg_catalog.?) 'flow_id'",
+)
+
+
+def emit_park_predicate_qualified(alias: str) -> str:
+    """The COMPLETE exact-park predicate ``P(a)`` in its caller-path
+    resolution: the same seven legs in the same order, every operator
+    reference ``pg_catalog``-qualified (see
+    :data:`_PARK_LEGS_CALLER_SAFE`). Bound to the shared leaf by the
+    parity control's structural inverse-map test — a leg drift in either
+    spelling reds."""
+    q = f"{alias}." if alias else ""
+    return "\n  AND ".join(leg.replace("{q}", q) for leg in _PARK_LEGS_CALLER_SAFE)
 
 
 def emit_park_predicate(alias: str) -> str:

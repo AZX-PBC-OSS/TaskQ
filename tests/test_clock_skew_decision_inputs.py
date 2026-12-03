@@ -206,18 +206,26 @@ async def test_renewal_gate_judged_in_the_lease_domain_under_python_clock_skew(
     # expiry arm's index condition on jobs_running_lock_expires_idx),
     # never a bound absolute instant or a Python now.
     assert "lock_expires_at <= statement_timestamp() + $4::interval" in jobs_lock_sql
-    assert "::timestamptz" not in jobs_lock_sql and "$5" not in jobs_lock_sql
+    # ``$5`` is the at-risk split's GAP (a duration in seconds), never an
+    # instant: the statement carries no bound absolute time at all.
+    assert "::timestamptz" not in jobs_lock_sql
+    assert "skipped_at_risk_count" in jobs_lock_sql and "$5::double precision" in jobs_lock_sql
     # The heartbeat loop's exact call shape: (worker_id, lease, disowned,
-    # threshold). No Python timestamp crosses this boundary - the pin
-    # fails if one ever does (see the mutation note in the module
+    # threshold, at_risk_gap_s). No Python timestamp crosses this boundary -
+    # the pin fails if one ever does (see the mutation note in the module
     # docstring).
-    await clean_pg_conn.execute(
+    renewed = await clean_pg_conn.fetchrow(
         jobs_lock_sql,
         worker_id,
         _LEASE,
         [],
         _THRESHOLD,
+        10.5,
     )
+    # The statement's own report of the gate's verdict — the same row the
+    # heartbeat's renewal path reads.
+    assert renewed is not None
+    assert int(renewed["renewed_count"]) == (1 if server_renews else 0), dict(renewed)
 
     pg_now_after, lease_after = await _read_lease_with_clock(clean_pg_conn, schema, job_id)
 

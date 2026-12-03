@@ -202,6 +202,31 @@ _NAME_MAP: list[tuple[str, str, str]] = [
         "gauge",
     ),  # ends in unit word
     ("taskq.jobs.cancel_pending", "taskq_jobs_cancel_pending", "gauge"),
+    (
+        "taskq.jobs.caller_page_deferrals",
+        "taskq_jobs_caller_page_deferrals_total",
+        "counter",
+    ),
+    (
+        "taskq.heartbeat.lease_renewal_skipped",
+        "taskq_heartbeat_lease_renewal_skipped_total",
+        "counter",
+    ),
+    (
+        "taskq.workflows.chain_barrier.settled",
+        "taskq_workflows_chain_barrier_settled_total",
+        "counter",
+    ),
+    (
+        "taskq.workflows.chain_barriers_armed",
+        "taskq_workflows_chain_barriers_armed",
+        "gauge",
+    ),
+    (
+        "taskq.workflows.oldest_armed_barrier_age_seconds",
+        "taskq_workflows_oldest_armed_barrier_age_seconds",
+        "gauge",
+    ),
     ("taskq.ratelimit.bucket_tokens", "taskq_ratelimit_bucket_tokens", "gauge"),
     ("taskq.admin.sse.connections", "taskq_admin_sse_connections", "gauge"),
     ("taskq.admin.sse.rejections", "taskq_admin_sse_rejections_total", "counter"),
@@ -257,6 +282,7 @@ _EXPECTED_ALERT_NAMES = {
     "TaskQFailedJobRateHigh",
     "TaskQRetryRateHigh",
     "TaskQAbandonedJobs",
+    "TaskQLeaseRenewalSkipsAtRisk",
     "TaskQLockExpiringSoon",
     "TaskQLeaderSplitBrainOrNoLeader",
     "TaskQDispatchLatencyHigh",
@@ -277,6 +303,7 @@ _EXPECTED_ALERT_NAMES = {
     "TaskQStrandedJobs",
     "TaskQClaimLatencyDegraded",
     "TaskQWorkflowBlockedStuck",
+    "TaskQWorkflowChainBarrierStalled",
 }
 
 
@@ -408,6 +435,23 @@ def _populate_all_instruments(meter: Any) -> None:
     meter.create_observable_gauge(
         "taskq.jobs.cancel_pending", unit="1", callbacks=[lambda _: [Observation(1)]]
     )
+    meter.create_counter("taskq.jobs.caller_page_deferrals", unit="{row}").add(1, {"actor": "a"})
+    meter.create_counter("taskq.workflows.chain_barrier.settled", unit="1").add(
+        1, {"outcome": "released", "seat": "reactive"}
+    )
+    meter.create_counter("taskq.heartbeat.lease_renewal_skipped", unit="{row}").add(
+        2, {"at_risk": "true"}
+    )
+    meter.create_observable_gauge(
+        "taskq.workflows.chain_barriers_armed",
+        unit="{barrier}",
+        callbacks=[lambda _: [Observation(2)]],
+    )
+    meter.create_observable_gauge(
+        "taskq.workflows.oldest_armed_barrier_age_seconds",
+        unit="s",
+        callbacks=[lambda _: [Observation(90.0)]],
+    )
     meter.create_observable_gauge(
         "taskq.ratelimit.bucket_tokens",
         unit="1",
@@ -496,13 +540,13 @@ def _populate_all_instruments(meter: Any) -> None:
 
 
 def test_rules_yaml_parses_correctly() -> None:
-    """rules.yaml has no YAML errors; single group; 25 rules with required fields."""
+    """rules.yaml has no YAML errors; single group; 27 rules with required fields."""
     assert _RULES_YAML.exists(), f"rules.yaml not found at {_RULES_YAML}"
     data = yaml.safe_load(_RULES_YAML.read_text())
     groups = data["groups"]
     assert len(groups) == 1
     rules = groups[0]["rules"]
-    assert len(rules) == 25
+    assert len(rules) == 27
     for rule in rules:
         assert "alert" in rule
         assert "expr" in rule
@@ -511,14 +555,14 @@ def test_rules_yaml_parses_correctly() -> None:
         assert "summary" in rule.get("annotations", {})
 
 
-# ── rules.yaml has exactly 25 alerts ───────────────────────────────
+# ── rules.yaml has exactly 27 alerts ───────────────────────────────
 
 
 def test_rules_yaml_exactly_21_alerts() -> None:
-    """rules.yaml contains exactly 25 alerts with the names."""
+    """rules.yaml contains exactly 27 alerts with the names."""
     data = yaml.safe_load(_RULES_YAML.read_text())
     rules = data["groups"][0]["rules"]
-    assert len(rules) == 25
+    assert len(rules) == 27
     assert {r["alert"] for r in rules} == _EXPECTED_ALERT_NAMES
 
 

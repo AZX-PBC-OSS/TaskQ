@@ -134,6 +134,24 @@ class _ScriptedConn:
             await asyncio.sleep(30)
         return "UPDATE 1"
 
+    async def fetchrow(self, sql: str, *_args: object) -> dict[str, object]:
+        """The lock-first jobs renewal's facts row."""
+        assert "lock_expires_at = clock_timestamp() + $2" in sql, (
+            f"_ScriptedConn models the lock-renewal statement only; got {sql[:120]!r}"
+        )
+        self._calls += 1
+        if self._fail_on_call and self._calls == self._fail_on_call:
+            raise asyncpg.PostgresConnectionError("chaos: mid-tick command lost")
+        if self._stall:
+            await asyncio.sleep(30)
+        return {
+            "renewed_count": 1,
+            "skipped_count": 0,
+            "skipped_at_risk_count": 0,
+            "skipped_safe_count": 0,
+            "skipped_min_remaining_s": None,
+        }
+
     async def fetch(self, _sql: str, *_args: object) -> list[dict[str, object]]:
         if self._stall:
             await asyncio.sleep(30)
