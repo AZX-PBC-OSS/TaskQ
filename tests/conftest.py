@@ -252,8 +252,7 @@ def _isolate_health_server_socket(  # pyright: ignore[reportUnusedFunction]  # W
 def _isolate_workflow_app_registry() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]  # Why: autouse fixture consumed implicitly by the test runner.
     """Clear the workflow app registry around every test.
 
-    the LEAKED-PROJECTION CLASS (named and fixed 2026-10-08; ported to
-    this lane with the evidence-integrity round's executor tests): the
+    the LEAKED-PROJECTION CLASS (named and fixed 2026-10-08): the
     boot projection (``project_workflow_actor_configs``) reads the
     process-global app registry at every in-process worker boot, so a
     WorkflowApp one module constructed keeps projecting its cohorts into

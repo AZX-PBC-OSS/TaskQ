@@ -231,8 +231,8 @@ include = ["/src/taskq", "/examples", "/README.md", "/LICENSE", "/pyproject.toml
 line-length = 100
 target-version = "py312"
 src = ["src", "tests", "examples"]
-# F1 (the certifier's finding): the append-only measurement corpus's probe
-# scripts are captured artifacts, not linted source — they stay out of the gate.
+# The append-only measurement corpus's probe scripts are captured artifacts,
+# not linted source — they stay out of the gate.
 extend-exclude = [".measurements/**"]
 
 [tool.ruff.lint]
@@ -289,8 +289,14 @@ ignore = [
 #
 # `uuid_utils.uuid7` is banned alongside `uuid4` so callers go through
 # `new_uuid()`/`new_job_id()` (which return a stdlib `uuid.UUID`, not
-# `uuid_utils.UUID`) rather than re-deriving the conversion; `_ids.py` itself
-# is the single allowlisted call site, below.
+# `uuid_utils.UUID`) rather than re-deriving the conversion; the one call in
+# `_ids.py` carries a line-scoped `# noqa: TID251` so the ban stays active on
+# every other line of that file.
+#
+# Ruff enforces the UUIDv7 ban repo-wide; `src/ruff.toml` adds the
+# stdlib-`json` ban for the library source tree only (tests and scripts use
+# stdlib `json` legitimately). No file-level `TID251` ignore exists anywhere
+# under `src/`.
 #
 # Python 3.14 added `uuid.uuid7()` to the stdlib, but this project supports
 # 3.12+, so `uuid_utils` remains the correct source. If the floor ever moves to
@@ -310,10 +316,9 @@ ignore = [
 # The ergonomics abstraction check: the same shape — a fixed-argv grep over the
 # repo's own surface paths (no user input; the check IS the grep).
 "tests/test_wf_ergonomics_contract.py" = ["S603", "S607"]
-# The one sanctioned `uuid_utils.uuid7()` call site: `new_uuid()` is the seam
-# every other module goes through, so the ban cannot apply to its definition.
-"src/taskq/_ids.py" = ["TID251"]
-# Same rationale — schema name validated against _IDENT_RE; all
+# The `uuid_utils.uuid7()` call inside `new_uuid()` carries a line-scoped
+# `# noqa: TID251` (the seam's definition), so no file under `src/` is exempt.
+# The e2e suite's SQL: schema name validated against _IDENT_RE; all
 # user-supplied values use $N parameter binding.
 "tests/e2e/**" = ["S608"]
 # Same rationale as tests/e2e: the f-strings' ONLY interpolation is the
@@ -326,9 +331,9 @@ ignore = [
 # caller-controlled value uses $N parameter binding. The file's SQL is the
 # audit-trail red-team's own setup and assertion DDL (test-local triggers).
 "tests/test_audit_redteam.py" = ["S608"]
-# The fleet executor's pins (the evidence-integrity round): the SAME
-# shape — the f-strings' ONLY interpolation is the module fixture's
-# schema identifier, values all $N-bound.
+# The fleet executor's pins: the SAME shape — the f-strings' ONLY
+# interpolation is the module fixture's schema identifier, values all
+# $N-bound.
 "tests/test_worker_execution_seam.py" = ["S608"]
 # The wf fixtures' head_sha() helper + the coverage gate + the head-stamp
 # verifier: fixed-argv git probes of the repo's own state (the
@@ -474,7 +479,7 @@ ignore = [
 # the pin files split by pin family (finalize/sweep/fork/units/_schema/
 # perf-bands/ledger). S311: timing jitter in the race pins. S607: the
 # head-stamp law's head_sha() helper — a fixed-argv git probe of the
-# repo's own state (the evidence-integrity round; no user input).
+# repo's own state (no user input).
 "tests/_wf_fixtures.py" = ["S608", "S607", "S603"]
 "tests/test_wf_schema_migration.py" = ["S608"]
 "tests/test_wf_progress_persistence.py" = ["S608"]

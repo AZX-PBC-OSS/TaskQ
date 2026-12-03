@@ -1,9 +1,9 @@
 name: Set up Python and uv
 description: >
-  Installs uv, pins the interpreter for every uv call in the calling job, and
-  performs the single locked sync that the job's `uv run --no-sync` steps rely
-  on. This action is the only place in the repository that CI is allowed to
-  build an environment.
+  Installs uv, pins the interpreter and uv's sync/lock discipline for every
+  uv call in the calling job, and performs the single locked sync that the
+  job's steps rely on. This action is the only place in the repository that
+  CI is allowed to build an environment.
 
 inputs:
   python-version:
@@ -43,13 +43,25 @@ runs:
     # Written to $GITHUB_ENV, not just exported here: a composite action's
     # steps run in their own shells, so a plain `export` would be gone by the
     # time the calling job's own steps run. $GITHUB_ENV persists for the rest
-    # of the job, which is the scope this pin needs.
-    - name: Pin the interpreter for every uv call in this job
+    # of the job, which is the scope these pins need.
+    #
+    # UV_NO_SYNC=1 and UV_LOCKED=1 are the job-level equivalents of the two
+    # flags every calling step spells out: a forgotten `--no-sync` on one
+    # `uv run` re-resolves and can rebuild the venv from the default
+    # dependency set, and a forgotten `--locked` lets a drifted lock resolve
+    # silently. Pinning them here makes the discipline structural instead of
+    # a per-step convention; the explicit flags stay on the commands in the
+    # workflows for local copy-paste, and are redundant with this environment.
+    - name: Pin the interpreter and uv's sync/lock discipline for this job
       shell: bash
       run: |
         set -euo pipefail
         uv python install "${{ inputs.python-version }}"
-        echo "UV_PYTHON=${{ inputs.python-version }}" >> "$GITHUB_ENV"
+        {
+          echo "UV_PYTHON=${{ inputs.python-version }}"
+          echo "UV_NO_SYNC=1"
+          echo "UV_LOCKED=1"
+        } >> "$GITHUB_ENV"
 
     # `--locked`, never `--frozen`. Both refuse to re-resolve, so neither can
     # install a version uv.lock never described; they differ on what happens

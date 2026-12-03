@@ -396,11 +396,11 @@ def register(router: APIRouter) -> None:
                 "args": _field_of(h["payload"], "args"),
                 "created_at": h["created_at"],
                 # the view's holds are already normalized (_normalize_hold's
-                # contract — the clocks as ISO text, JSON-safe), so a second
-                # _iso() here read a string, answered None, and the page's
-                # deadline line rendered the none-face for every hold — the
-                # with-deadline face was dead code (the deadline-face pin's
-                # defect).
+                # contract — the clocks as ISO text, JSON-safe), so re-deriving
+                # them with iso_timestamp() here read a string, answered None,
+                # and the page's deadline line rendered the none-face for every
+                # hold — the with-deadline face was dead code (the deadline-face
+                # pin's defect).
                 "expires_at": h["expires_at"],
                 "resolved_at": h["resolved_at"],
                 # the normalized row's own timer mark (the reserved prefix's

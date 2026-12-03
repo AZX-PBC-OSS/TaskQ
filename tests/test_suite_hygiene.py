@@ -507,6 +507,34 @@ def test_no_test_file_writes_os_environ_directly() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("snippet", "expected"),
+    [
+        pytest.param('os.environ["X"] = "1"', "os.environ subscript write/del", id="store"),
+        pytest.param('del os.environ["X"]', "os.environ subscript write/del", id="delete"),
+        pytest.param("os.environ = {}", "os.environ assignment", id="whole-object"),
+        pytest.param('os.environ.pop("X", None)', "os.environ.pop()", id="pop"),
+        pytest.param('os.environ.update({"X": "1"})', "os.environ.update()", id="update"),
+        pytest.param('os.putenv("X", "1")', "os.putenv()", id="putenv"),
+        pytest.param('os.unsetenv("X")', "os.unsetenv()", id="unsetenv"),
+    ],
+)
+def test_os_environ_write_scan_recognizes_every_mutation_form(snippet: str, expected: str) -> None:
+    """Each mutation form the scan claims to police must actually be recognized.
+
+    Without this, a dropped or broken AST arm leaves the tree-wide pin green
+    for the worst possible reason: it found nothing to report.
+    """
+    assert _os_environ_direct_writes(ast.parse(snippet)) == [f"line 1: {expected}"]
+
+
+def test_os_environ_write_scan_ignores_pure_reads() -> None:
+    """Reading the environment is not mutating it; a scanner that flagged reads
+    would accuse every test that inspects its own process environment."""
+    for snippet in ('os.environ.get("X")', 'os.environ["X"]', 'os.getenv("X")'):
+        assert _os_environ_direct_writes(ast.parse(snippet)) == [], snippet
+
+
 # ── Process-global stdlib-module patching ────────────────────────────
 # The asyncio.sleep incident: ``monkeypatch.setattr(run_mod.asyncio,
 # "sleep", fake)`` reads as if it scoped the fake to ``run_mod``, but

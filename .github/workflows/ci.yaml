@@ -23,14 +23,16 @@ env:
   TASKQ_TEST_TMPFS_SIZE: 4g
 
 # ---------------------------------------------------------------------------
-# uv discipline. Every job in this file obeys three rules, so a forgotten
-# flag cannot silently change what CI tested.
-#
-# Rules 1 and 3 are not left to each job to remember: they live in the shared
-# composite action at .github/actions/setup-uv-env, which is the only place in
-# the repository that CI builds an environment. A job says what extras and
-# groups it needs and nothing else, so there is no per-job flag to forget and
-# no pair of flags that has to be kept in step by hand.
+# uv discipline. Every job in this file obeys three rules. All three are
+# enforced structurally, not by per-step memory: the shared composite action
+# at .github/actions/setup-uv-env -- the only place in the repository that CI
+# builds an environment -- exports UV_PYTHON, UV_NO_SYNC=1 and UV_LOCKED=1 to
+# $GITHUB_ENV for the rest of the job. A job says what extras and groups it
+# needs and nothing else, so there is no per-job flag to forget and no pair of
+# flags that has to be kept in step by hand; a step's forgotten flag cannot
+# silently change what CI tested. The explicit `--locked` / `--no-sync` flags
+# stay on the commands below for local copy-paste and are redundant with that
+# environment.
 #
 # 1. Sync exactly once per job, always with `--locked`. Both `--locked` and
 #    `--frozen` refuse to re-resolve, so neither can install a version the lock
@@ -55,6 +57,12 @@ env:
 #    (3.13) and builds a 3.13 environment under a step labelled "Set up Python
 #    3.12" while actually building a 3.13 environment. UV_PYTHON is read by
 #    `sync` and `run` alike, so nothing downstream can disagree with the sync.
+#
+# What this discipline does NOT cover, and what is reviewed as its own scope:
+# Docker and image builds, the compose services those images run, lane/matrix
+# selection (the workflow's own `strategy` blocks and pytest `-m` filters), and
+# jobs that do not invoke the shared action (admin-css-drift drives Node, not
+# uv).
 #
 # `--no-dev` is the only sanctioned pruning, and only for deployment
 # artifacts. Anything that would otherwise be injected with `uv run --with`

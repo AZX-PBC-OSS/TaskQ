@@ -149,7 +149,7 @@ async def _run_sync_actor_tracked(
     consumer's ``except BaseException`` attempt boundary) can run: the
     worker dies, the consumer teardown records the job ``cancelled``, and
     every co-resident sibling is cancelled with it. Raising
-    :class:`taskq.worker._handlers._ActorSystemExitAttemptError` (an ordinary
+    :class:`taskq.exceptions.SystemExitCarrierError` (an ordinary
     ``Exception``) instead lets the outcome cross the task boundary as an
     attempt outcome; ``_dispatch_exception`` unwraps the carrier, so the
     row records the actor's own ``SystemExit``. ``KeyboardInterrupt`` is

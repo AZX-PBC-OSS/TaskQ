@@ -233,6 +233,13 @@ _SQL_TYPE_CAST_RE: Final[re.Pattern[str]] = re.compile(
 )
 _COALESCE_MAP_INDEX_RE: Final[re.Pattern[str]] = re.compile(r"coalesce\s+map_index\s*,\s*'?-\s*1'?")
 _JSONB_CONTAINS_RE: Final[re.Pattern[str]] = re.compile(r"^metadata\s+@>\s+'((?:''|[^'])*)'$")
+#: The ``WHEN`` body as ``pg_get_triggerdef`` deparses it — the same extraction
+#: PostgreSQL's own ``information_schema.triggers`` view performs, because
+#: ``pg_get_expr(tgqual, tgrelid)`` refuses a ``tgqual`` that names both the OLD
+#: and NEW relations ("expression contains variables of more than one relation").
+_TRIGGER_WHEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"WHEN \((.+)\) EXECUTE (?:FUNCTION|PROCEDURE)\b"
+)
 
 
 def _normalize_sql_expr(expr: str) -> str:
@@ -346,8 +353,23 @@ class _IndexSpec:
 class _ConstraintSpec:
     contype: str
     is_validated: bool
+    is_deferrable: bool
     cols: tuple[str, ...]
     expr_sql: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _TriggerSpec:
+    """One ``pg_trigger`` row plus the ``pg_proc`` function it is bound to."""
+
+    tgenabled: str
+    tgtype: int
+    cols: tuple[str, ...]
+    triggerdef: str
+    fn_schema: str
+    fn_name: str
+    fn_nargs: int
+    fn_rettype: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,6 +478,7 @@ async def _fetch_table_constraints(
         """SELECT c.conname AS name,
                   c.contype::text AS contype,
                   c.convalidated AS is_validated,
+                  c.condeferrable AS is_deferrable,
                   (
                       SELECT array_agg(a.attname ORDER BY k.ord)
                       FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
@@ -474,6 +497,7 @@ async def _fetch_table_constraints(
         str(r["name"]): _ConstraintSpec(
             contype=_contype(r["contype"]),
             is_validated=bool(r["is_validated"]),
+            is_deferrable=bool(r["is_deferrable"]),
             cols=tuple(str(col) for col in (r["cols"] or ())),
             expr_sql=None if r["expr_sql"] is None else str(r["expr_sql"]),
         )
@@ -516,6 +540,8 @@ def _missing_primary_key(
     for spec in present.values():
         if spec.contype != "p":
             continue
+        if spec.is_deferrable:
+            return f"{table}'s PRIMARY KEY is deferrable, not the migration's immediate key"
         if spec.cols == columns:
             return None
         return (
@@ -594,6 +620,160 @@ def _is_valid_park_index(spec: _IndexSpec | None) -> bool:
     return frozenset(_canonical_park_clause(c) for c in clauses) == _EXPECTED_PARK_PREDICATE_CLAUSES
 
 
+def _capability_refusal(detail: str, *, remedy: str | None = None) -> WorkflowWorkerCapabilityError:
+    """The typed refusal for a schema that lacks part of the ``01.00.42_01``
+    emit-capability object set. *remedy* replaces the default "apply the
+    migration" guidance when the observed cause is something else."""
+    return WorkflowWorkerCapabilityError(
+        "the schema lacks part of the 01.00.42_01 emit-capability object "
+        f"set ({detail}); "
+        + (
+            remedy
+            if remedy is not None
+            else "apply 01.00.42_01_pre_wf_step_ledger_claim_epoch.sql "
+            "(the one folded PRE migration) before running bounded emit "
+            "workflows. No body, child, cursor, or park write was made."
+        ),
+        required_worker_schema=None,
+    )
+
+
+async def _fetch_trigger_spec(
+    conn: ConnLike, schema: str, table_name: str, trigger_name: str
+) -> _TriggerSpec | None:
+    """One ``pg_trigger`` row and the ``pg_proc`` function its ``tgfoid`` binds.
+
+    The ``WHERE`` clause matches the trigger's identity only, never the bound
+    function's name or schema: a trigger rebound to another function still
+    returns its row for the validator to diagnose instead of collapsing into a
+    false "trigger missing" refusal.
+    """
+    row = await conn.fetchrow(
+        """SELECT tg.tgenabled::text AS tgenabled,
+                  tg.tgtype AS tgtype,
+                  pg_get_triggerdef(tg.oid) AS triggerdef,
+                  (
+                      SELECT array_agg(a.attname ORDER BY k.ord)
+                      FROM unnest(tg.tgattr::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                      JOIN pg_attribute a
+                          ON a.attrelid = tg.tgrelid AND a.attnum = k.attnum
+                  ) AS cols,
+                  pn.nspname AS fn_schema,
+                  p.proname AS fn_name,
+                  p.pronargs AS fn_nargs,
+                  format_type(p.prorettype, NULL) AS fn_rettype
+           FROM pg_trigger tg
+           JOIN pg_class t ON t.oid = tg.tgrelid
+           JOIN pg_namespace n ON n.oid = t.relnamespace
+           JOIN pg_proc p ON p.oid = tg.tgfoid
+           JOIN pg_namespace pn ON pn.oid = p.pronamespace
+           WHERE n.nspname = $1 AND t.relname = $2 AND tg.tgname = $3
+             AND NOT tg.tgisinternal""",
+        schema,
+        table_name,
+        trigger_name,
+    )
+    if row is None:
+        return None
+    return _TriggerSpec(
+        tgenabled=str(row["tgenabled"]),
+        tgtype=int(row["tgtype"]),
+        cols=tuple(str(col) for col in (row["cols"] or ())),
+        triggerdef=str(row["triggerdef"]),
+        fn_schema=str(row["fn_schema"]),
+        fn_name=str(row["fn_name"]),
+        fn_nargs=int(row["fn_nargs"]),
+        fn_rettype=str(row["fn_rettype"]),
+    )
+
+
+#: ``pg_trigger.tgtype`` bits (PostgreSQL's documented encoding): the low bit is
+#: row granularity, the next is timing, then one bit per event.
+_TRIGGER_FOR_EACH_ROW: Final[int] = 1 << 0
+_TRIGGER_BEFORE: Final[int] = 1 << 1
+_TRIGGER_UPDATE: Final[int] = 1 << 4
+#: ``BEFORE UPDATE OF status ... FOR EACH ROW``, the frozen ``01.00.42_01`` shape.
+_PARK_GUARD_TGTYPE: Final[int] = _TRIGGER_FOR_EACH_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE
+
+#: ``pg_trigger.tgenabled`` letters and what each means for an origin write.
+_TRIGGER_ENABLEMENT: Final[dict[str, str]] = {
+    "O": "origin-enabled",
+    "D": "disabled",
+    "R": "replica-only, so it is skipped on origin writes",
+    "A": "always, which also fires when a logical-replication subscriber applies",
+}
+
+_PARK_GUARD_WHEN_OLD: Final[frozenset[str]] = frozenset(
+    {"old.status = 'scheduled'", "'scheduled' = old.status"}
+)
+_PARK_GUARD_WHEN_NEW: Final[frozenset[str]] = frozenset(
+    {"new.status = 'pending'", "'pending' = new.status"}
+)
+
+
+def _park_guard_when_matches(raw_qual: str) -> bool:
+    """Whether *raw_qual* is exactly ``OLD.status = 'scheduled' AND
+    NEW.status = 'pending'`` (either operand order), cast- and quote-agnostically."""
+    clauses = [_normalize_sql_expr(clause) for clause in _split_and_clauses(raw_qual)]
+    if len(clauses) != 2:
+        return False
+    first, second = clauses
+    return (first in _PARK_GUARD_WHEN_OLD and second in _PARK_GUARD_WHEN_NEW) or (
+        first in _PARK_GUARD_WHEN_NEW and second in _PARK_GUARD_WHEN_OLD
+    )
+
+
+def _park_guard_refusal(
+    spec: _TriggerSpec | None, schema: str
+) -> WorkflowWorkerCapabilityError | None:
+    """Refuse a ``wf_emit_park_guard`` trigger that is absent from ``jobs`` or
+    does not match the frozen ``01.00.42_01`` definition, naming the concrete
+    mismatch; ``None`` when the trigger guards origin writes as migrated."""
+    if spec is None:
+        return _capability_refusal("the wf_emit_park_guard trigger is missing on jobs")
+    if spec.tgenabled != "O":
+        state = _TRIGGER_ENABLEMENT.get(spec.tgenabled, "in an unrecognised state")
+        return _capability_refusal(
+            f"wf_emit_park_guard is {state} (pg_trigger.tgenabled = {spec.tgenabled!r}), "
+            "not origin-enabled as 01.00.42_01 creates it",
+            remedy=f'run ALTER TABLE "{schema}".jobs ENABLE TRIGGER wf_emit_park_guard. '
+            "No body, child, cursor, or park write was made.",
+        )
+    if (spec.fn_schema, spec.fn_name, spec.fn_nargs, spec.fn_rettype) != (
+        schema,
+        "wf_emit_park_guard",
+        0,
+        "trigger",
+    ):
+        return _capability_refusal(
+            "the wf_emit_park_guard trigger is bound to "
+            f"{spec.fn_schema}.{spec.fn_name}({spec.fn_nargs} args), not the schema's "
+            "own wf_emit_park_guard() trigger function"
+        )
+    if spec.tgtype != _PARK_GUARD_TGTYPE:
+        return _capability_refusal(
+            "wf_emit_park_guard is not a BEFORE UPDATE ... FOR EACH ROW trigger "
+            f"(pg_trigger.tgtype = {spec.tgtype}, expected {_PARK_GUARD_TGTYPE})"
+        )
+    if spec.cols != ("status",):
+        return _capability_refusal(
+            "wf_emit_park_guard does not fire on its status column event alone "
+            f"(pg_trigger.tgattr names {', '.join(spec.cols) if spec.cols else 'no columns'})"
+        )
+    when = _TRIGGER_WHEN_RE.search(spec.triggerdef)
+    if when is None:
+        return _capability_refusal(
+            "wf_emit_park_guard carries no WHEN (OLD.status = 'scheduled' AND "
+            "NEW.status = 'pending') qualifier"
+        )
+    if not _park_guard_when_matches(when.group(1)):
+        return _capability_refusal(
+            "wf_emit_park_guard's WHEN qualifier is not OLD.status = 'scheduled' AND "
+            f"NEW.status = 'pending' (the catalog carries {when.group(1)!r})"
+        )
+    return None
+
+
 async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
     """Whole-object-set catalog preflight for ``01.00.42_01`` emit-capacity objects.
 
@@ -626,20 +806,6 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
     if verdicts is not None and verdicts.get(schema) == width:
         return
 
-    def _fail(detail: str, *, remedy: str | None = None) -> WorkflowWorkerCapabilityError:
-        return WorkflowWorkerCapabilityError(
-            "the schema lacks part of the 01.00.42_01 emit-capability object "
-            f"set ({detail}); "
-            + (
-                remedy
-                if remedy is not None
-                else "apply 01.00.42_01_pre_wf_step_ledger_claim_epoch.sql "
-                "(the one folded PRE migration) before running bounded emit "
-                "workflows. No body, child, cursor, or park write was made."
-            ),
-            required_worker_schema=None,
-        )
-
     # 1. Carrier width already resolved above; select arbiter remedy if widened.
     arbiter_remedy = (
         None
@@ -659,12 +825,12 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
         schema,
     )
     if epoch_col is None:
-        raise _fail("wf_step_ledger.claim_epoch is missing")
+        raise _capability_refusal("wf_step_ledger.claim_epoch is missing")
 
     # 3. Five-expression claim arbiter index (pg_index + pg_attribute).
     arbiter_spec = await _fetch_index_spec(conn, schema, "wf_step_ledger_claim_uniq")
     if not _is_valid_arbiter_index(arbiter_spec, width=width):
-        raise _fail(
+        raise _capability_refusal(
             "wf_step_ledger_claim_uniq is not the exact five-expression claim_epoch "
             f"arbiter for the {width} identity",
             remedy=arbiter_remedy,
@@ -689,14 +855,14 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
     ):
         got = col_types.get(name)
         if got is None or got[0] != want or not got[1]:
-            raise _fail(f"wf_emit_capacity.{name} is missing, mistyped, or nullable")
+            raise _capability_refusal(f"wf_emit_capacity.{name} is missing, mistyped, or nullable")
     capacity_constraints = await _fetch_table_constraints(conn, schema, "wf_emit_capacity")
     checks = _missing_check_constraint(capacity_constraints, _CAPACITY_CHECKS, "wf_emit_capacity")
     if checks is not None:
-        raise _fail(checks)
+        raise _capability_refusal(checks)
     pk = _missing_primary_key(capacity_constraints, ("flow_id",), "wf_emit_capacity")
     if pk is not None:
-        raise _fail(pk)
+        raise _capability_refusal(pk)
 
     # 5. wf_emit_intent_rotation columns, CHECK constraint, PRIMARY KEY, and singleton row.
     rotation_cols = await conn.fetch(
@@ -712,51 +878,44 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
     for name, want in (("id", "boolean"), ("after_flow_id", "uuid")):
         got = rotation_types.get(name)
         if got is None or got[0] != want or not got[1]:
-            raise _fail(f"wf_emit_intent_rotation.{name} is missing, mistyped, or nullable")
+            raise _capability_refusal(
+                f"wf_emit_intent_rotation.{name} is missing, mistyped, or nullable"
+            )
     rotation_constraints = await _fetch_table_constraints(conn, schema, "wf_emit_intent_rotation")
     checks = _missing_check_constraint(
         rotation_constraints, _ROTATION_CHECKS, "wf_emit_intent_rotation"
     )
     if checks is not None:
-        raise _fail(checks)
+        raise _capability_refusal(checks)
     pk = _missing_primary_key(rotation_constraints, ("id",), "wf_emit_intent_rotation")
     if pk is not None:
-        raise _fail(pk)
+        raise _capability_refusal(pk)
     rotation = await conn.fetchval(
         "SELECT after_flow_id FROM " + f'"{schema}".wf_emit_intent_rotation WHERE id'
     )
     if rotation is None:
-        raise _fail("wf_emit_intent_rotation's singleton row is missing")
+        raise _capability_refusal("wf_emit_intent_rotation's singleton row is missing")
 
     # 6. Pending-generation partial index (pg_index + pg_attribute).
     pending_spec = await _fetch_index_spec(conn, schema, "wf_emit_capacity_pending_idx")
     if not _is_valid_pending_index(pending_spec):
-        raise _fail("wf_emit_capacity_pending_idx is not the exact pending-generation index")
+        raise _capability_refusal(
+            "wf_emit_capacity_pending_idx is not the exact pending-generation index"
+        )
 
-    # 7. Guard function (pg_proc) and trigger (pg_trigger).
-    fn = await conn.fetchval(
-        """SELECT 1 FROM pg_proc p
-           JOIN pg_namespace n ON n.oid = p.pronamespace
-           WHERE n.nspname = $1 AND p.proname = 'wf_emit_park_guard'""",
-        schema,
+    # 7. Guard function (pg_proc) bound by the jobs trigger (pg_trigger).
+    guard_refusal = _park_guard_refusal(
+        await _fetch_trigger_spec(conn, schema, "jobs", "wf_emit_park_guard"), schema
     )
-    if fn is None:
-        raise _fail("the wf_emit_park_guard function is missing")
-    trig = await conn.fetchval(
-        """SELECT 1 FROM pg_trigger tg
-           JOIN pg_class t ON t.oid = tg.tgrelid
-           JOIN pg_namespace n ON n.oid = t.relnamespace
-           WHERE n.nspname = $1 AND t.relname = 'jobs'
-             AND tg.tgname = 'wf_emit_park_guard' AND NOT tg.tgisinternal""",
-        schema,
-    )
-    if trig is None:
-        raise _fail("the wf_emit_park_guard trigger is missing on jobs")
+    if guard_refusal is not None:
+        raise guard_refusal
 
     # 8. Exact-park partial index (pg_index + pg_attribute).
     park_spec = await _fetch_index_spec(conn, schema, "jobs_wf_emit_park_idx")
     if not _is_valid_park_index(park_spec):
-        raise _fail("jobs_wf_emit_park_idx is not the exact-park partial index definition")
+        raise _capability_refusal(
+            "jobs_wf_emit_park_idx is not the exact-park partial index definition"
+        )
 
     if verdicts is not None:
         verdicts[schema] = width

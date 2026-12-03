@@ -1925,7 +1925,7 @@ async def consume_one_job(
             # its executor thread) is an attempt outcome, not worker death. The
             # two delivery shapes differ, and only together cover the contract:
             # a BaseException raised in this task's frame (an async actor's
-            # body, or the _ActorSystemExitAttemptError carrier the sync-actor
+            # body, or the SystemExitCarrierError carrier the sync-actor
             # thread boundary raises for a raw thread SystemExit, and the tx
             # task boundary likewise) is delivered into this frame by the
             # awaiting task's normal wakeup and lands here; a raw SystemExit
@@ -2171,7 +2171,7 @@ async def _enforce_start_to_close(
     its own class.
 
     The body-task boundary also converts ``SystemExit`` to the
-    ``_ActorSystemExitAttemptError`` carrier, the third task boundary
+    ``SystemExitCarrierError`` carrier, the third task boundary
     after the sync executor thread and the tx task (CPython's
     ``Task.__step`` re-raises that pair bare and would kill the loop).
 
@@ -2743,7 +2743,7 @@ async def _consume_transactional(
         # and skip the truthful error stamping entirely. KeyboardInterrupt
         # keeps its interpreter/operator semantics, as there.
         # ``SystemExit`` from an async actor arrives as the
-        # _ActorSystemExitAttemptError carrier (the tx task's own step would
+        # SystemExitCarrierError carrier (the tx task's own step would
         # otherwise re-raise it bare and kill the loop, see
         # _run_actor_in_tx_tracked above); _dispatch_exception unwraps it,
         # so the row records the actor's own SystemExit.

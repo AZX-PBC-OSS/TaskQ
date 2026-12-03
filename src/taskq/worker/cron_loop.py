@@ -1530,7 +1530,7 @@ async def tick_cron(
                 # committed, a rollback takes this failure with it.
                 #
                 # The unwrap first: a payload factory's SystemExit arrives
-                # as the _CronFactorySystemExitError carrier (resolve_payload
+                # as the SystemExitCarrierError carrier (resolve_payload
                 # converts it, see there), and the strike must record the
                 # factory's own exception, never the carrier's name (a
                 # false audit trail).

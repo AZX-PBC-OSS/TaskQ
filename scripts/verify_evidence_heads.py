@@ -377,9 +377,7 @@ _DOCS_SENSITIVE_STEM_PREFIXES = ("mkdocs-strict", "docs-examples", "docs-lane")
 #: directory pathspec covers its subtree from the root; ``readme*`` and the
 #: ``glob``-magic ``*.md`` match at the root only (glob magic: ``*`` does not
 #: cross ``/``) — a nested ``tests/*.md`` capture or a ``src/readme`` still
-#: stalifies. the law's second face: the in-suite mirror
-#: (``tests/_wf_fixtures.OFF_BY_ONE_DIFF_EXCLUSIONS``) carries the same sets —
-#: the sync pin holds the two faces in step.
+#: stalifies.
 _NONBEHAVIORAL_EXCLUSIONS = (
     *_NARROW_EXCLUSIONS,
     ":(exclude)LEDGER.md",
@@ -467,9 +465,7 @@ def _source_changes_since(head_sha: str, stem: str | None = None) -> bool:
     FIRST by ``git merge-base --is-ancestor``: a two-dot diff compares
     two snapshots and cannot see ancestry, so two lineages carrying the
     same source tree (the frozen evidence branch against the main commit
-    it was synced to) would read as fresh. This is the same shape as the
-    in-suite mirror's ``tests/_wf_fixtures.source_changes_since`` — one
-    law, two faces, and the sync pin holds their exclusion sets in step."""
+    it was synced to) would read as fresh."""
     ancestor = subprocess.run(
         ["git", "merge-base", "--is-ancestor", "--", head_sha, "HEAD"],
         cwd=REPO,
@@ -511,8 +507,8 @@ def _off_by_one_fresh(recorded: str, stem: str | None = None) -> bool:
     (the exclusion set is per stem, see ``_DOCS_SENSITIVE_STEM_PREFIXES``).
 
     Both halves live in :func:`_source_changes_since` (the ancestry probe is
-    its first ``git merge-base --is-ancestor``, exactly as the in-suite mirror
-    carries it); this wrapper is the composed verdict its call sites expect."""
+    its first ``git merge-base --is-ancestor``); this wrapper is the composed
+    verdict its call sites expect."""
     return not _source_changes_since(recorded, stem)
 
 

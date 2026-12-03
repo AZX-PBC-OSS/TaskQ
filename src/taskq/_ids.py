@@ -134,7 +134,7 @@ def new_base62(
 
 def new_uuid() -> UUID:
     """Return a new UUIDv7 as a stdlib :class:`~uuid.UUID`."""
-    return UUID(bytes=uuid_utils.uuid7().bytes)
+    return UUID(bytes=uuid_utils.uuid7().bytes)  # noqa: TID251  # Why: the single generation seam the UUIDv7 invariant is enforced at.
 
 
 def new_job_id() -> JobId:
