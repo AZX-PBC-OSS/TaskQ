@@ -40,7 +40,6 @@ from taskq.actor_config import ActorConfig
 from taskq.actor_config_ops import deregister_actor
 from taskq.backend._cancel_bulk import _cancel_where
 from taskq.backend._protocol import JobFilter
-from taskq.backend._sql_templates import render
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.startup import sync_actor_config
 
@@ -144,7 +143,6 @@ async def test_cancel_where_rejects_degenerate_batch_bounds_before_db_access() -
             await _cancel_where(
                 _TouchRaisesPool(),  # type: ignore[arg-type]  # Why: the pool must never be used - validation precedes acquisition.
                 "taskq",
-                render("taskq"),
                 JobFilter(tags=("guards",)),
                 None,
                 **kwargs,  # type: ignore[arg-type]  # Why: the degenerate values under test.
@@ -186,7 +184,6 @@ async def test_cancel_batch_statement_timeout_aborts_a_slow_batch(
         await _cancel_where(
             slow_pool,  # type: ignore[arg-type]  # Why: same seam as above.
             schema,
-            render(schema),
             JobFilter(tags=("guards",)),
             "offboard",
             batch_size=10,

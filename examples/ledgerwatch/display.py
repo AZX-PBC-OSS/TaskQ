@@ -16,12 +16,7 @@ from typing import Any
 
 import asyncpg
 
-from taskq.workflows import ProgressListener
-
-# The display read is documented at ``taskq.workflows.run_display`` (the
-# progress guide's verified fence); the module lives under the private
-# underscore path — filed as adoption friction, used as documented.
-from taskq.workflows._progress_read import keyed_display, run_display
+from taskq.workflows import ProgressListener, keyed_display, run_display
 
 
 async def operator_view(pool: asyncpg.Pool, runner_wsql: Any, flow_id: str) -> dict[str, Any]:

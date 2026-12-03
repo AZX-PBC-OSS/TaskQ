@@ -14,10 +14,9 @@ watchdog exists to attribute. ``content_hash`` has no ``tors.aio`` twin
 — it is sync-but-GIL-free, so the call stays short-input and loop-safe
 by construction.
 
-§12.7-5's hash-instability lesson applies even to a record: a
-dict-ordering/float-repr mutation must not change the hash (a false
-invalidation is the silent failure). ``content_hash`` is
-verified canonical under dict ordering (the pin holds the door).
+Hash stability matters even for a record: a dict-ordering or float-repr
+variation must not change the hash and cause spurious drift. ``content_hash``
+is canonical under dict ordering.
 """
 
 from __future__ import annotations

@@ -613,16 +613,6 @@ def _resolve_hints(fn: Callable[..., object]) -> dict[str, object]:
         return dict(getattr(fn, "__annotations__", {}))
 
 
-def _origin_is_job_context(annotation: object) -> bool:
-    """Return ``True`` if ``annotation`` resolves to ``JobContext[...]``."""
-    from taskq.context import JobContext
-
-    origin = typing.get_origin(annotation)
-    if origin is JobContext:
-        return True
-    return annotation is JobContext
-
-
 def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTypeVarUse]  # Why: TypeVars P, R are intentional for variance-free generics; each appears in the return type of this helper.
     fn: Callable[..., object],
     *,
@@ -747,6 +737,8 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
 
     # Walk remaining parameters: classify each as ctx or di by annotation.
     wants_ctx = False
+    from taskq._di._utils import origin_is_job_context
+
     ctx_param_name: str | None = None
     dependencies: dict[str, type[object]] = {}
     for param in params[1:]:
@@ -757,7 +749,7 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
                 "DI pass cannot resolve unannotated parameters",
             )
         annotation = hints[param.name]
-        if _origin_is_job_context(annotation):
+        if origin_is_job_context(annotation):
             if wants_ctx:
                 raise TypeError(
                     f"actor handler {fn.__qualname__!r} declares more than "

@@ -109,11 +109,9 @@ What deleted: the in-memory checkpoint store, the TTL eviction, the
 session lock, the hand-driven resume protocol re-implemented by every
 client. What replaced them: **one hold row, one resolve by id.**
 
-The dynamic fan-out port (`Send` → `map_source`, the exactly-once join)
-is the same two-line move — the verified shape is
-`docs/guides/verify_guide.py` beside this doc (blocks B1–B3: the
-cardinality, the join-fired-once, the run-key arbiter; 11/11 verdicts
-captured there).
+The dynamic fan-out port (`Send` → `map_source`, with an exactly-once join)
+is the same two-line move; see the [Workflows guide](workflows.md) for the
+cardinality, join-once, and `run_key` arbiter semantics.
 
 ## 3. The honest gaps (what does NOT map — stated, not papered)
 

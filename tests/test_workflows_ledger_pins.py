@@ -261,8 +261,7 @@ async def test_pin_4_run_key_replay_one_run(
     # pre-F4 shape, the founding incident's scope): a different flow with the
     # same key is silently deduped onto this flow's run — created=False,
     # someone else's run id, nothing launched. The shipped per-flow scope
-    # greens it (the attack file keeps the same contract:
-    # tests/attack_wf_runkey_scope_collision.py).
+    # greens it.
     import taskq.workflows.ledger as ledger_module
 
     other = FlowStandIn(name="nightly-prune")

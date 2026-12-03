@@ -99,6 +99,13 @@ class TestLoadsReturnsPlainTypes:
         assert result["count"] == 42
 
 
+def test_dumps_str_supports_canonical_key_ordering() -> None:
+    """Canonical JSON comparisons can request recursive key ordering."""
+    assert dumps_str({"z": {"b": 1, "a": 2}, "a": 0}, sort_keys=True) == (
+        '{"a":0,"z":{"a":2,"b":1}}'
+    )
+
+
 # ── Pydantic model_validate handles type coercion correctly ─────────────
 
 

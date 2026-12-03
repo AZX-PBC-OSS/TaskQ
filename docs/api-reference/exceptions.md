@@ -2,8 +2,15 @@
 
 `taskq.exceptions` is the single home for the classes the library raises on
 the job surface — the errors application code meets in ordinary operation
-(the tables below). Operator machinery keeps its own typed errors beside its
-code, not here: `taskq.migrate`'s `MigrationLockTimeoutError` /
+(the tables below). It also hosts the subsystem exceptions and internal
+runtime helpers that share its base classes: `SystemExitCarrierError` with
+`unwrap_system_exit` (the carrier that lets a `SystemExit` cross an asyncio
+task boundary without killing the loop), the settlement-stage helpers, and
+the worker/subsystem errors (`BatchIdExistsError`, `PgCapabilityProbeError`,
+`ReservedTimerNamespaceError`, the `Signal*` family). Those render under
+*Module reference* below but are not job-operation errors, so the consumer
+taxonomy does not index them. Operator machinery keeps its own typed errors
+beside its code, not here: `taskq.migrate`'s `MigrationLockTimeoutError` /
 `ChecksumDriftError` (the CLI surfaces them as `SystemExit`), the worker
 health probes' bind errors, `OtelExporterConfigurationError`,
 `TimescaleDBUnavailableError`. None of them is a job-operation error.
@@ -58,14 +65,24 @@ are NOT errors — they are signals an actor raises to translate into state
 transitions; see [Actors: Control-flow exceptions](../guides/actors.md#control-flow-exceptions)
 and [Retries](../guides/retries.md).
 
-!!! note "The five names outside the package `__all__`"
+!!! note "Names outside the package `__all__`"
 
-    `CorruptJobDataError`, `UnencodableValue`, `IdempotencyKeyLockTimeoutError`,
-    `RateLimitDependencyUnavailable`, and `RateLimitStoreCorrupt` are public
-    here in `taskq.exceptions` but deliberately not re-exported from
-    `taskq.__all__` — the export surface is frozen pending a separate
-    decision. Import them from `taskq.exceptions` (as this page does); every
-    other name in the table above resolves from both homes.
+    The five consumer errors in the table above that are public here but
+    deliberately not re-exported from `taskq.__all__` — the export surface is
+    frozen pending a separate decision — are `CorruptJobDataError`,
+    `UnencodableValue`, `IdempotencyKeyLockTimeoutError`,
+    `RateLimitDependencyUnavailable`, and `RateLimitStoreCorrupt`. Import them
+    from `taskq.exceptions` (as this page does).
+
+    The subsystem and runtime names rendered under *Module reference* below
+    are likewise imported from `taskq.exceptions`, not from the top-level
+    `taskq`: `BatchIdExistsError`, `PgCapabilityProbeError`,
+    `ReservedTimerNamespaceError`, `SignalAbandonedError`,
+    `SignalPayloadAmbiguousError`, `SignalPayloadError`, `SignalTimeoutError`,
+    `SystemExitCarrierError`, `settlement_stage_of`, `tag_settlement_stage`,
+    and `unwrap_system_exit`.
+
+    Every other name in the table above resolves from both homes.
 
 ## Module reference
 

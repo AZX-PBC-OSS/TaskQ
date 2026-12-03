@@ -1080,7 +1080,6 @@ class PostgresBackend:
         result, notify_targets = await _cancel_where(
             self._worker_pool,
             self._schema_name,
-            self._sql,
             filter,
             reason,
             batch_size=self._deps.settings.event_writer_batch_size,

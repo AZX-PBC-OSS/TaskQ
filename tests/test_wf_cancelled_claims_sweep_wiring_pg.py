@@ -3,11 +3,11 @@ real rows.
 
 Every other test of the cancel-marked-claim recovery calls
 ``workflows/_sweep.reclaim_cancelled_claims`` DIRECTLY with a hand-seeded row.
-The spec registry's own pins (``tests/test_audit_sweep_registry_differential.py``)
-run the real ``_leader_sweeps._sweep_loop`` but over a double whose ``fetch``
-always answers ``[]``, so the arm is admitted, called and returns zero: no
-candidate row ever travels from the registry, through the arm's own statement,
-into the engine's operator-cancel terminal.
+The spec registry's own pins (``tests/test_leader_sweep_tick_table.py``) run
+the real ``_leader_sweeps._sweep_loop`` with the arm's own call doubled at the
+spec seam, so the arm is admitted, called and returns zero: no candidate row
+ever travels from the registry, through the arm's own statement, into the
+engine's operator-cancel terminal.
 
 This test closes that gap: a real migrated schema, a real ``PostgresBackend``,
 the real ``_sweep_loop``, and a cancel-marked running node whose lease lapsed

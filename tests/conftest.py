@@ -252,8 +252,7 @@ def _isolate_health_server_socket(  # pyright: ignore[reportUnusedFunction]  # W
 def _isolate_workflow_app_registry() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]  # Why: autouse fixture consumed implicitly by the test runner.
     """Clear the workflow app registry around every test.
 
-    the LEAKED-PROJECTION CLASS (named and fixed 2026-10-08; ported to
-    this lane with the evidence-integrity round's executor tests): the
+    the LEAKED-PROJECTION CLASS (named and fixed 2026-10-08): the
     boot projection (``project_workflow_actor_configs``) reads the
     process-global app registry at every in-process worker boot, so a
     WorkflowApp one module constructed keeps projecting its cohorts into
@@ -724,7 +723,7 @@ async def _fail_on_leaked_asyncio_tasks(request: pytest.FixtureRequest) -> Async
     into a test that never asked for it.  The leak is a defect at the
     test that created the task, so the failure lands there, naming the
     task: cancel-and-await on every path is the suite's own loop-teardown
-    doctrine (``_stop_loop`` in test_leader_sweeps_coverage.py, the
+    doctrine (``_stop_loop`` in tests/_leader_sweep_fixtures.py, the
     leader_task finally blocks in test_otel_integration.py).
 
     Before failing, the guard drains the call phase's own tasks: the
@@ -1718,6 +1717,7 @@ async def pg_conn(settings: TaskQSettings) -> AsyncIterator[asyncpg.Connection]:
         await conn.close()
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Group ``integration`` and ``e2e`` tests by module for ``--dist=loadgroup``.
 
@@ -1726,49 +1726,50 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     schedules everything else (ungrouped items) individually via the
     default load-balancing strategy.
 
-    Grouping is defense-in-depth and efficiency, not a correctness
-    requirement for the NAMES alone: every module-scoped name is already
-    worker-qualified (``module_pg_schema`` / ``module_pg_pool`` /
-    ``module_jobs_app`` hash the xdist worker id into the schema name,
-    ``_module_db_name`` does the same for the per-module database, and
-    ``module_redis_url`` allocates from a per-process counter), so a module
-    accidentally split across workers would get DISTINCT schemas/databases/
-    Redis DBs rather than clobbering. What grouping prevents is the waste
-    and noise of that split: duplicated create/migrate/drop work per worker,
-    doubled pool pressure against the session container, and e2e modules
-    paying for a second worker container (``e2e_schema``, ``e2e_pg_pool``,
-    ``e2e_worker``). This hook assigns ``xdist_group(name=<module
-    basename>)`` to every ``integration`` or ``e2e`` test that doesn't
-    already carry an explicit ``xdist_group`` marker, so chaos-style tests
-    keep whatever group they already declared (e.g. the per-module chaos
-    families: ``chaos_leader``, ``chaos_notify``, ``chaos_ratelimit``,
-    ``chaos_livelock``, ``chaos_health``) while everything else gets a
-    safe, per-file default. The e2e namespace prefix keeps an e2e module from
-    ever sharing a group with a same-stem integration module.
+    ``tryfirst=True`` is load-bearing, not a preference: xdist's worker-side
+    hook only schedules groups it can see, and pluggy runs equal-priority
+    hook implementations in reverse registration order, so without the
+    priority this hook's injected markers land after xdist already read
+    them and every injected group is silently split. Keep it first.
 
-    the SPLIT-DROP CLASS (named and fixed 2026-10-08, the recon run's 3
-    failed + 3 errors): grouping IS a correctness requirement for every
-    module-scoped FIXTURE LIFECYCLE, not just its names. A fast-tier module
-    whose tests take the module-scoped PG fixtures (``pg_dsn`` et al.) but
-    carries no ``integration`` mark was not grouped — its tests split
-    across THREE workers under load-scheduling, and each worker ran its
-    own module-db lifecycle (create at first use, drop at scope end). The
-    drops land while the module is still mid-flight elsewhere:
-    ``DROP DATABASE ... WITH (FORCE)`` terminated live connections
-    (``terminating connection due to administrator command`` in the PG
-    log) and the stranded tests died on ``InvalidCatalogNameError:
-    database "tq_db_..." does not exist`` — rotating with pytest-randomly's
-    seed, every victim green solo. The fix is the same grouping the
-    integration modules have always had: any item requesting a
-    module-scoped PG/Redis fixture joins its module's own group, so the
-    whole module — one fixture lifecycle, one create/migrate/drop — runs
-    on one worker.
+    Grouping the injected per-module groups is defense-in-depth and
+    efficiency, not a correctness requirement for the NAMES alone: every
+    module-scoped name is already worker-qualified (``module_pg_schema`` /
+    ``module_pg_pool`` / ``module_jobs_app`` hash the xdist worker id into the
+    schema name, ``_module_db_name`` does the same for the per-module
+    database, and ``module_redis_url`` allocates from the invocation-wide,
+    file-locked ``next_redis_logical_db`` counter in
+    :mod:`taskq.testing.fixtures`), so a module accidentally split across
+    workers would get DISTINCT schemas/databases/Redis DBs rather than
+    clobbering. What grouping prevents is the waste and noise of that split:
+    duplicated create/migrate/drop work per worker, doubled pool pressure
+    against the session container, and e2e modules paying for a second worker
+    container (``e2e_schema``, ``e2e_pg_pool``, ``e2e_worker``). This hook
+    assigns ``xdist_group(name=<module basename>)`` to every ``integration``
+    or ``e2e`` test that doesn't already carry an explicit ``xdist_group``
+    marker, so chaos-style tests keep whatever group they already declared
+    (e.g. the per-module chaos families: ``chaos_leader``, ``chaos_notify``,
+    ``chaos_ratelimit``, ``chaos_livelock``, ``chaos_health``) while
+    everything else gets a safe, per-file default. The e2e namespace prefix
+    keeps an e2e module from ever sharing a group with a same-stem
+    integration module. An explicit group can express an affinity the
+    injected module group cannot: the two ``listen`` modules share one
+    ``listen`` group because they hold the same fixed LISTEN channels on the
+    shared database, and a per-module split would let each receive the other's
+    NOTIFYs. Those declarations are load-bearing and this hook leaves them
+    alone.
+
+    Fast-tier items riding a module-scoped PG/Redis fixture join their
+    module's group too. That used to be a safety rule — before the per-worker
+    naming above, a split module's ``DROP DATABASE ... WITH (FORCE)`` killed
+    another worker's live pools — and it is now a cost rule: one fixture
+    lifecycle, one create/migrate/drop per module instead of one per worker.
     """
-    # The module-scoped fixtures whose lifecycle (not just their names)
-    # assumes the module's tests all land on one worker: the PG database
-    # (``pg_dsn``), the schema/pool/jobs-app stack built on it, and the
-    # per-process Redis DB. ``fixturenames`` is the transitive closure, so
-    # a test requesting ``module_pg_schema`` (which requests ``pg_dsn``)
+    # The module-scoped fixtures whose lifecycle (one create/migrate/drop per
+    # module) is only shared as long as the module's tests land on one worker:
+    # the PG database (``pg_dsn``), the schema/pool/jobs-app stack built on it,
+    # and the per-module Redis DB. ``fixturenames`` is the transitive closure,
+    # so a test requesting ``module_pg_schema`` (which requests ``pg_dsn``)
     # matches on ``pg_dsn`` alone.
     _lifecycle_fixtures = ("pg_dsn", "module_redis_url")
     for item in items:
@@ -1776,9 +1777,9 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         if item.get_closest_marker("xdist_group") is not None:
             continue
         if "integration" not in item.keywords and not is_e2e:
-            # The split-drop fix: a fast-tier item riding a module-scoped
-            # PG/Redis fixture joins its module's group too — same law, the
-            # lifecycle needs the single worker regardless of the tier.
+            # A fast-tier item riding a module-scoped PG/Redis fixture joins
+            # its module's group too — the lifecycle needs the single worker
+            # regardless of the tier.
             # (The Function narrow: ``fixturenames`` — the transitive
             # fixture closure — is a Function attribute; non-Function
             # items request no fixtures and have no lifecycle stake.)

@@ -961,13 +961,25 @@ initial states.
 Integration tests are grouped by module via the `pytest_collection_modifyitems`
 hook in `conftest.py`, which assigns `xdist_group(name=<module basename>)` to
 every integration test without an explicit group (see `pyproject.toml` for the
-`--dist=loadgroup` setting). Grouping is defense-in-depth and efficiency, not
-a correctness requirement: every module-scoped name is already worker-qualified
-(schema names hash in the xdist worker id, per-module database names likewise,
-and Redis DBs come from a per-process counter), so a module accidentally split
-across workers would get distinct resources rather than clobbering. What
-grouping prevents is the duplicated create/migrate/drop work and doubled
-connection pressure of such a split.
+`--dist=loadgroup` setting). That hook runs with `tryfirst=True` because
+xdist's worker-side hook only schedules groups it can see: pluggy runs
+equal-priority hook implementations in reverse registration order, so a
+priority-less hook injects its markers after xdist has already read them.
+
+Grouping the injected per-module groups is defense-in-depth and efficiency,
+not a correctness requirement: every module-scoped name is already
+worker-qualified (schema names hash in the xdist worker id, per-module
+database names likewise, and Redis DBs are drawn from an invocation-wide
+file-locked counter that every worker of the run shares), and each worker's
+`pg_dsn` teardown drops only its own worker-distinct database (the
+`DROP DATABASE ... WITH (FORCE)` targets that name, never another worker's).
+So a module accidentally split across workers would get distinct resources
+rather than clobbering. What grouping prevents is the duplicated
+create/migrate/drop work and doubled connection pressure of such a split.
+An explicit `xdist_group` can express an affinity the injected module group
+cannot: the two `listen` modules share one group because they hold the same
+fixed LISTEN channels on the shared database. Those declarations are
+load-bearing rather than an optimisation, so the hook leaves them alone.
 
 ---
 

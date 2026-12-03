@@ -2,7 +2,7 @@
 
 One scenario, every face a bulk import needs, built on the
 `taskq.workflows` engine (import it directly — `import taskq.workflows`;
-the engine is the `taskq[flows]` extra's opt-in):
+the engine is the `taskq-py[flows]` extra's opt-in):
 
 - **Ingest + transform + partition** — one step reads a generated feed
   (a few thousand JSONL records), runs the per-row transform, and

@@ -9,7 +9,7 @@ compose E2E (``tests/test_compose_stack_e2e.py``) and every local
 skipped entirely — even when BuildKit's layer cache is gone (pruned, or a
 fresh CI runner), because the image itself is the cache key.
 
-Measured (2026-09, see ``perf-evidence-containerspec-image.md``): true-cold
+Measured 2026-09: true-cold
 build is ~9 s slower via the spec (staging + digest + ``--pull``), the
 repeated-run path drops from ~2.4-5.5 s (warm ``docker compose build``) to
 ~1.2 s (tag-exists skip), and after a builder-cache eviction from ~36 s to

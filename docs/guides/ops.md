@@ -370,9 +370,7 @@ and the floor covers `max_heartbeat_failures + 1` of them (the cascade the
 default settings (60 s lease, 10 s interval, 2 s command timeout) the floor
 is 58 s, at or above what the lease has to harvest, so the renewal runs
 on **every beat exactly as before**; the rewrite savings apply from leases
-of roughly 70 s upward (2× at 70 s, 4× at 90 s, ~6× at 120 s; see
-`perf-evidence-lease-renewal.md` at the repo root for the
-sizing math, the enforced-bound measurement, and the fix-round history).
+of roughly 70 s upward (2× at 70 s, 4× at 90 s, ~6× at 120 s).
 A live worker's lease never comes closer to expiring than one worst
 beat-gap below the renewal threshold (`threshold − interval − 2 ×
 command_timeout`, or `lock_lease −` that same gap on every-beat configs):
@@ -1267,8 +1265,7 @@ free count (times the dispatch oversample). Without this gate, a saturated actor
 were claimed into the worker's shared `TASKQ_MAX_CONCURRENCY` consumer pool, denied by the
 post-claim acquire, and snoozed, every cycle, for as long as the backlog and the exhaustion both
 lasted, each denied job occupying a consumer slot while it was denied (measured: 25-45% throughput
-loss for a healthy actor sharing the worker; after the gate, none (see
-`perf-evidence-dispatch.md`).
+loss for a healthy actor sharing the worker; after the gate, none).
 
 What you observe instead:
 
@@ -1443,8 +1440,7 @@ reads at most **1000** rows in dispatch-head order (`priority DESC, scheduled_at
 at most (#pairs holding pending work) × 1000 row visits (shaped by the deployment's actors and
 queues, never by how deep a backlog gets) and touches no terminal rows. Measured on a single
 100k-deep pair (local Postgres 18): ~14 ms and ~6000 shared buffers per tick before the bound,
-~0.4 ms and ~100 buffers after, flat against the 10k case
-(see `perf-evidence-dispatch.md`).
+~0.4 ms and ~100 buffers after, flat against the 10k case.
 
 What the cap does to the numbers you read:
 

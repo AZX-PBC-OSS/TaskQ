@@ -361,7 +361,7 @@ A fleet's trigger endpoints get retried — the browser refreshes, the
 queue redelivers, the cron double-fires. The run key is the answer:
 **the same key twice is ONE run.**
 
-```python no-exec — not executed: the trigger face (verified shape: examples/workflows.py's trigger_run + docs/guides/verify_guide.py's B3 verdict — same slot twice → identical flow ids)
+```python no-exec — not executed: the trigger face (same slot twice → identical flow ids)
 runner = FlowRunner(dr_app.get("deep_research"), pool, schema)
 claim = await runner.create_flow(input={"topic": topic}, run_key=f"research:{user_id}:{topic}")
 # claim.kind: "created" | "existing-running" | "existing-terminal"

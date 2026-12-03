@@ -859,9 +859,9 @@ _EXPIRY_CTE_SQL = (
 # predicate inside the window. Composed by anchored .replace (the
 # {name}-fragment mechanism _SWEEP_1_SQL uses, not str.format: the
 # no-floor rendering must stay byte-identical for every existing
-# .format(schema=...) caller — tests/test_index_audit.py,
-# tests/test_sweepaudit_bounded_writes.py, the benchmark — and an
-# un-substituted format field here would KeyError those callers).
+# .format(schema=...) caller — tests/test_index_audit.py and the
+# benchmark — and an un-substituted format field here would KeyError those
+# callers).
 _EXPIRY_FLOOR_ANCHOR = "WHERE expire_at < statement_timestamp()"
 _EXPIRY_FLOOR_PRED = " AND finished_at >= $2::timestamptz"
 

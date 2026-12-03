@@ -166,45 +166,22 @@ async def _catalog_facts(conn: asyncpg.Connection, schema: str) -> dict[str, Any
     return facts
 
 
-def _normalized_indexdef(text: str) -> str:
-    """The exact-definition comparison's normal form (the capability
-    preflight's own: whitespace collapsed, quote characters removed)."""
-    return " ".join(text.replace('"', "").split())
-
-
-def _post_fold_complete(facts: dict[str, Any]) -> bool:
-    """The EXACT catalog check (C6/D4's own law): the three indexes compare
-    FULL-EQUALITY against the declared exact definitions (PostgreSQL's own
-    ``pg_get_indexdef`` output format, normalized) — a substring check
-    accepted a wrong five-expression arbiter (the 42P10 claim death) and a
-    wrong same-name park index (the Seq Scan probe)."""
+async def _post_fold_complete(conn: asyncpg.Connection, schema: str) -> bool:
+    """Return True when the complete 01.00.42_01 object set passes catalog preflight."""
     from taskq.workflows._capability import (
-        _LEDGER_ARBITER_INDEXDEF,
-        _PARK_IDX_INDEXDEF,
-        _PENDING_IDX_INDEXDEF,
+        WorkflowWorkerCapabilityError,
+        reset_emit_capability_cache,
+        verify_emit_capacity_objects,
     )
 
-    schema_token = facts["schema"]
-    arbiter = facts["arbiter"] or ""
-    pending = facts["pending_idx"] or ""
-    park = facts["park_idx"] or ""
-    want_arbiter = _normalized_indexdef(
-        _LEDGER_ARBITER_INDEXDEF.replace("{schema}", f'"{schema_token}"')
-    )
-    want_pending = _normalized_indexdef(
-        _PENDING_IDX_INDEXDEF.replace("{schema}", f'"{schema_token}"')
-    )
-    want_park = _normalized_indexdef(_PARK_IDX_INDEXDEF.replace("{schema}", f'"{schema_token}"'))
-    return bool(
-        facts["epoch_col"] == 1
-        and _normalized_indexdef(arbiter) == want_arbiter
-        and facts["capacity_cols"] == 4
-        and facts["rotation_row"] is not None
-        and _normalized_indexdef(pending) == want_pending
-        and facts["guard_fn"] == 1
-        and facts["guard_trig"] == 1
-        and _normalized_indexdef(park) == want_park
-    )
+    reset_emit_capability_cache(schema)
+    try:
+        await verify_emit_capacity_objects(conn, schema)
+    except (WorkflowWorkerCapabilityError, asyncpg.UndefinedTableError):
+        return False
+    finally:
+        reset_emit_capability_cache(schema)
+    return True
 
 
 @pytest.mark.integration
@@ -348,7 +325,7 @@ async def test_migration_deadlock_handshake_is_victim_agnostic(pg_dsn: str) -> N
         if victim == "migration":
             # The pre-fold shape intact, every addition absent, no record.
             assert record == 0, facts
-            assert not _post_fold_complete(facts)
+            assert not await _post_fold_complete(probe, schema)
             # Drain and re-apply → the complete post-fold shape, exactly
             # one record.
             await probe.close()
@@ -361,16 +338,16 @@ async def test_migration_deadlock_handshake_is_victim_agnostic(pg_dsn: str) -> N
             )
             facts = await _catalog_facts(probe, schema)
             assert record == 1, facts
-            assert _post_fold_complete(facts), facts
+            assert await _post_fold_complete(probe, schema), facts
         else:
             # The committed post-fold set with the runner's own record (no
             # re-apply owed); the writer's application rolled back.
             assert record == 1, facts
-            assert _post_fold_complete(facts), facts
+            assert await _post_fold_complete(probe, schema), facts
         # No partial object set in either branch: the post-fold set is
         # complete (the surviving migration) or the pre-fold shape is
         # intact with no record (the lost migration, re-applied above).
-        assert record == 1 and _post_fold_complete(facts)
+        assert record == 1 and await _post_fold_complete(probe, schema)
         await probe.close()
         await migration_conn.close()
         await writer_conn.close()

@@ -351,7 +351,7 @@ loop_row AS (
         -- (the same leg every other terminal write carries).
         locked_by_worker = NULL,
         lock_expires_at = NULL,
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY.
+        -- Terminal transition clears wf_emit_reservation.
         metadata = (metadata - 'wf_emit_reservation') || $3::jsonb
     WHERE id = $1
       AND status = 'running'
@@ -518,7 +518,7 @@ loop_row AS (
         -- THE TERMINAL RELEASES THE LEASE: a finished row holds no lock.
         locked_by_worker = NULL,
         lock_expires_at = NULL,
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY.
+        -- Terminal transition clears wf_emit_reservation.
         metadata = (j.metadata - 'wf_emit_reservation') || b.exhaust_meta
     FROM batch b
     WHERE j.id = b.loop_id
@@ -757,17 +757,6 @@ LOOP_NODE_STATE_SQL = """\
 SELECT status, metadata, budget_deadline, budget_paused
 FROM {schema}.jobs
 WHERE id = $1
-"""
-
-#: The iteration's carried state update is the advance statement's job —
-#: this read is the memoized iteration timeline (the §13.3 trace shape:
-#: the iteration index + the Done/Refine kind per iteration).
-LOOP_TIMELINE_SQL = """\
-SELECT step_key, map_index, attempt, status, result
-FROM {schema}.wf_step_ledger
-WHERE flow_id = $1
-  AND step_key LIKE $2 || '.iter%'
-ORDER BY id
 """
 
 #: The index-driven plan's assert target (the ≤ 5 ms-class band — the

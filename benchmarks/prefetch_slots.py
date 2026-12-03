@@ -11,9 +11,8 @@ producer, whose behavior is pinned by
 Both sides run the same harness - one real ``PostgresBackend``, real
 ``consumer_loop_stub`` consumers (real terminal writes), one shared
 slot-freed event, the claim cooldown and jitter verbatim - differing
-only in the availability expression, the A6 harness doctrine
-(perf-evidence-dispatch.md: the measurement isolates the one changed
-expression, everything else identical in-process).
+only in the availability expression: the measurement isolates the one
+changed expression, everything else identical in-process.
 
 Scenarios:
 

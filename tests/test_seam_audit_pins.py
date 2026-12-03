@@ -1,11 +1,10 @@
 """Seam-audit pins: shared-seam interleavings the regression review surfaced.
 
-Companion to ``docs/design/seam-audit-matrix.md``. Each test here closes a
-MISSING cell in that matrix: an invariant that held in the source but had no
-test constructing the neighbor-caller or interleaved state, so a regression
-at the seam would not have been caught. Every pin is deterministic (forced
-interleave, stubbed clock or captured SQL; no wall-clock sleeps) and green
-on the tree it was written against.
+Each test closes an invariant gap that review surfaced: it held in the
+source but had no test constructing the neighbor-caller or interleaved
+state, so a regression at the seam would not have been caught. Every pin
+is deterministic (forced interleave, stubbed clock or captured SQL; no
+wall-clock sleeps) and green on the tree it was written against.
 
 Pins and the seams they guard:
 

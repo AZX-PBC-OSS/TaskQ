@@ -28,6 +28,7 @@ from taskq._json import loads, sanitize_nul_str
 from taskq._sql_render import render as shared_render
 from taskq.backend._protocol import Backend, DstStrategy, EnqueueArgs, IdentityKey, parse_retry_kind
 from taskq.backend._records import parse_rowcount
+from taskq.connections import unwrap_physical_conn
 from taskq.constants import (
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     cron_commit_gate_channel,
@@ -37,13 +38,13 @@ from taskq.constants import (
 )
 from taskq.cron import (
     DST_STRATEGIES,
-    _unwrap_cron_factory_system_exit,  # pyright: ignore[reportPrivateUsage]  # Why: the single unwrapping point for the factory-SystemExit carrier lives in taskq.cron beside the conversion; the tick's failure choke point is the only consumer.
     compute_next_fire_after,
     repeated_range_bounds,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical bounds of a repeated wall range; redefining them here would let the tick's delivery hop and compute_next_fire_after drift on what "the repeated range" is.
 )
 from taskq.cron import (
     resolve_payload as resolve_cron_payload,
 )
+from taskq.exceptions import unwrap_system_exit
 from taskq.obs import (
     get_logger,
     otel_enabled,
@@ -490,17 +491,8 @@ the hook, no live object can share its ``id`` while the entry stands.
 
 
 def _hook_target(conn: object) -> object:
-    """The connection a termination hook is actually attached to.
-
-    A pooled acquire returns a per-acquire proxy whose ``__getattr__``
-    delegates to the wrapped ``Connection``; ``add_termination_listener``
-    lands on the wrapped object, so the suppression must key the wrapped
-    object too. A raw (unpooled) connection has no ``_con`` and is its
-    own target. The ``or conn`` guard keeps a detached proxy (``_con``
-    already ``None``) from keying ``id(None)``, though arming only ever
-    runs inside a live checkout.
-    """
-    return getattr(conn, "_con", None) or conn
+    """The connection a termination hook is actually attached to."""
+    return unwrap_physical_conn(conn)
 
 
 def _forget_commit_gate_session(hook_key: int, pid: int) -> None:
@@ -1538,11 +1530,11 @@ async def tick_cron(
                 # committed, a rollback takes this failure with it.
                 #
                 # The unwrap first: a payload factory's SystemExit arrives
-                # as the _CronFactorySystemExitError carrier (resolve_payload
+                # as the SystemExitCarrierError carrier (resolve_payload
                 # converts it, see there), and the strike must record the
                 # factory's own exception, never the carrier's name (a
                 # false audit trail).
-                exc = _unwrap_cron_factory_system_exit(exc)
+                exc = unwrap_system_exit(exc)
                 failure = _compute_fire_failure(row, exc, settings)
                 failures.append(failure)
                 failure_telemetry.append(

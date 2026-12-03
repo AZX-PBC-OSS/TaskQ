@@ -5,14 +5,11 @@ wait machinery's PER-SITE cursor — the timer counts its own
 consumptions under its own key, scoped to the executing claim so a
 refunded-attempt re-claim replays the wake instead of sleeping again.)
 
-the TIMER'S FACE INVERTS the EXPIRY'S (the design law this module
-implements; the guide's §4b carries the same text): the HITL wait's
-deadline-pass (``wait_signal``'s ``timeout_s``) = the :class:`~taskq.
-workflows.api._ctx_wait.Expired` MEMBER — the fail-close arm the
-checker forces. the TIMER'S deadline-pass = the WAKE: the sweep's timer
-arm CAS's the hold ``'held' → 'delivered'`` with the CLOCK'S own
-RECEIPT (the ``TimerWake`` payload — ``fired_by='timer'``, the
-scheduled vs the fired-at stamps), clears the node's held
+Timers invert expiry semantics compared to HITL waits: a ``wait_signal``
+timeout resolves to :class:`~taskq.workflows.api._ctx_wait.Expired`, whereas
+a timer's deadline-pass resolves as a wake (``'held' -> 'delivered'`` with a
+``TimerWake`` payload carrying ``fired_by='timer'`` and scheduled/fired-at
+timestamps), clearing the node's held
 representation, and the body RESUMES — the timer's point is the
 CONTINUATION ("remind them tomorrow"), never the fail-close.
 

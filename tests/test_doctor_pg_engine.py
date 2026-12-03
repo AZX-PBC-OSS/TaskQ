@@ -39,7 +39,7 @@ from taskq._ids import new_base62
 from taskq.actor import ActorRef, actor
 from taskq.backend._pg_capabilities import probe_pg_capabilities
 from taskq.cli import app
-from taskq.doctor.engine import DoctorContext, DoctorReads, doctor_report
+from taskq.doctor.engine import DoctorReads, doctor_report
 from taskq.doctor.fetchers import (  # pyright: ignore[reportPrivateUsage]  # Why: the live tier reads the engine snapshot through the fetcher itself; a re-implementation would test a copy.
     _collect_reads,
     _read_hot_tables,
@@ -48,63 +48,26 @@ from taskq.doctor.fetchers import (  # pyright: ignore[reportPrivateUsage]  # Wh
 )
 from taskq.doctor.pg_engine import (
     PgEngineSnapshot,
-    RelationHealth,
     pg_engine_findings,
 )
 from taskq.exceptions import UnsupportedPostgresVersionError
-from taskq.insights import StrandedActorJobs
 from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.timescale import StorageMode
+from tests._doctor_fixtures import (
+    _FREEZE_MAX_AGE,
+    _context,
+    _reads,
+    _snapshot,
+    _stranded,
+    _table,
+)
 
 runner = CliRunner()
 
 
 # ── The pure tier: one snapshot in, report lines out ───────────────────
-
-_FREEZE_MAX_AGE = 200_000_000
-
-
-def _table(**over: Any) -> RelationHealth:
-    """A healthy ``jobs``' statistics row (ratios well inside both thresholds)."""
-    base: dict[str, Any] = {
-        "relname": "jobs",
-        "live_tuples": 10_000,
-        "dead_tuples": 100,
-        "updates": 5_000,
-        "newpage_updates": 500,
-        "autovacuum_ms": 12_000.0,
-        "hypertable": False,
-    }
-    base.update(over)
-    return RelationHealth(**base)
-
-
-def _snapshot(**over: Any) -> PgEngineSnapshot:
-    """A healthy server's snapshot: every threshold on its healthy side."""
-    base: dict[str, Any] = {
-        "role": "taskq",
-        "schema": "taskq",
-        "server_version_num": 180006,
-        "version_text": "18.6",
-        "on_conflict_do_select": False,
-        "tables": (
-            _table(),
-            _table(relname="job_events", updates=0, newpage_updates=0, dead_tuples=10),
-        ),
-        "chunk_stats_error": None,
-        "autovacuum_freeze_max_age": _FREEZE_MAX_AGE,
-        "other_sessions": 3,
-        "oldest_xmin_age": 1_000,
-        "datfrozenxid_age": 2_000_000,
-        "stats_visible": True,
-        "transaction_timeout_ms": 0,
-        "jit_enabled": False,
-        "io_method": "worker",
-    }
-    base.update(over)
-    return PgEngineSnapshot(**base)
 
 
 def _lines(snapshot: PgEngineSnapshot) -> list[str]:
@@ -434,42 +397,6 @@ def test_a_server_that_does_not_report_io_method_is_stated_not_guessed() -> None
 # ── the family's place in the whole report ────────────────────────────
 
 
-def _reads(**over: Any) -> DoctorReads:
-    base: dict[str, Any] = {
-        "actor_rows": (),
-        "queues": (),
-        "stranded": (),
-        "worker_stalls": (),
-        "imbalance_rows": (),
-        "wait_rows": (),
-        "overprovisioning_rows": (),
-        "drain_rows": (),
-        "cron_rows": (),
-        "storage_mode": StorageMode.VANILLA,
-        "downgraded_policies": (),
-        "downgraded_policies_error": None,
-        "engine": _snapshot(),
-    }
-    base.update(over)
-    return DoctorReads(**base)
-
-
-def _context(**over: Any) -> DoctorContext:
-    base: dict[str, Any] = {
-        "registry": {},
-        "reads": _reads(),
-        # The worker's modelled worst-case shutdown; the platform-grace checks
-        # below override it (and the grace) explicitly.
-        "worst_case_shutdown_seconds": 90.0,
-        # A fleet that boots with the hypertable flag off and no stray TASKQ_
-        # variables: the two condition families are clean, not unasked.
-        "unknown_env_vars": (),
-        "timescaledb_flag": False,
-    }
-    base.update(over)
-    return DoctorContext(**base)
-
-
 async def test_an_unreadable_apache_policy_catalog_is_not_a_healthy_empty_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -555,22 +482,6 @@ def test_the_platform_grace_answer_is_a_finding_when_it_undercuts_the_worst_case
     assert report.confirmations == ()
     shortfall = [f for f in report.findings if "below the worker's modelled" in f]
     assert shortfall and "SIGKILL" in shortfall[0]
-
-
-def _stranded(**over: Any) -> StrandedActorJobs:
-    base: dict[str, Any] = {
-        "actor": "flow_actor",
-        "total": 1,
-        "no_actor_config": 0,
-        "unserved_queue": 0,
-        "unserved_queues": (),
-        "workflow_root_missing": 0,
-        "root_missing_flow_ids": (),
-        "stamp_unresolved": 0,
-        "stamp_unresolved_flow_ids": (),
-    }
-    base.update(over)
-    return StrandedActorJobs(**base)
 
 
 def test_doctor_renders_the_shared_reads_workflow_root_missing_leg() -> None:

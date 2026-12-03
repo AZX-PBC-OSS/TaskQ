@@ -3,10 +3,10 @@
 When a ``map_join`` or ``gather`` node collects more than the 64 KiB
 ``FANIN_FAILURES_BYTE_CAP``, ``_bounded_collect`` writes a bounded envelope
 (``value`` prefix + ``__truncated__`` count + ``detail_home``) while the full
-elements remain on the parent rows. Every join-row reader must detect
-``result_truncation`` and rebuild the complete list from parent rows (flattening
-for ``gather`` and failing closed if parent detail rows are missing), rather
-than silently handing callers the 64 KiB prefix.
+elements remain on the parent rows. Every join-row reader must detect the
+bounded collect's truncation marker and rebuild the complete list from parent
+rows (flattening for ``gather`` and failing closed if parent detail rows are
+missing), rather than silently handing callers the 64 KiB prefix.
 
 The same fail-closed contract covers rows with no durable value at all — a
 result the retention sweep nulled, or one an operator retry re-pended — the

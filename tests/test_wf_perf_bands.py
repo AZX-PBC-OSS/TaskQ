@@ -93,8 +93,6 @@ async def test_fan_out_tx_band_1000_children(
     assert int(children) == 1001  # 1000 children + the join node
     outbox = await wf_conn.fetchval(f'SELECT count(*) FROM "{wf_schema}".wf_outbox')
     assert int(outbox) == 0  # the join has deps 1000: nothing fired yet
-    # the band is a run-scoped, head-stamped file (the in-place write_text was
-    # the torn-write race + the unstamped rumor the verifier refuses).
     write_band_artifact(
         "fanout-1000-tx-band.json",
         {
@@ -162,7 +160,6 @@ async def test_join_fire_latency_band(
 
     samples_ms = [await _run_one_join_fire() for _ in range(5)]
     median_ms = sorted(samples_ms)[len(samples_ms) // 2]
-    # run-scoped + head-stamped, never the in-place rewrite.
     write_band_artifact(
         "join-fire-latency.json",
         {
@@ -191,11 +188,7 @@ def _percentile(data: list[int], pct: float) -> int:
 
 
 def _write_measurement(name: str, payload: object) -> None:
-    """The run-scoped + head-stamped writer (the append-only conversion's
-    own helper, :func:`write_band_artifact`) — the module's remaining
-    in-place writer converted at the source (the stale-evidence hunt's
-    class 7: the unstamped in-place write was the torn-write race and
-    the verifier's unstamped-rumor)."""
+    """Write a run-scoped JSON measurement artifact."""
     write_band_artifact(name, payload if isinstance(payload, dict) else {"payload": payload})
 
 

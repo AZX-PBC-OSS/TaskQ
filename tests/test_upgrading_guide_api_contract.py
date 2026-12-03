@@ -14,8 +14,6 @@ single-implementation identity are already covered by
 test_exceptions.py; what is pinned here is the parameter naming and
 kind, and the absence of the ``input`` / ``url`` keys, which nothing else
 asserts.
-
-Contract-test precedent: test_max_concurrent_docs_contract.py.
 """
 
 import inspect

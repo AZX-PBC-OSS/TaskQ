@@ -273,7 +273,7 @@ Extra workers consume `pending` jobs faster but promote nothing.
   ```
 
   `wait_event_type = 'Lock'` with short ages is dispatcher-on-dispatcher contention; ages near the threshold with an I/O wait is heap or index pressure on `jobs`.
-- Plan check: the claim reads the `pending` partial index (`jobs_dispatch_idx`). A bloated table or a dropped index shows as a sequential-scan plan; `EXPLAIN` the claim query and compare against the flat sub-millisecond expectation in `docs/design/sql-hotpath-followups.md`.
+- Plan check: the claim reads the `pending` partial index (`jobs_dispatch_idx`). A bloated table or a dropped index shows as a sequential-scan plan; `EXPLAIN` the claim query to verify it uses an index scan with sub-millisecond latency.
 
 **How to remediate.**
 
@@ -319,7 +319,7 @@ Do not scale dispatchers out to fix this: more concurrent claim rounds multiply 
 **Why the timeouts do not save you.** Postgres ships three relevant knobs, and none of them catches this failure:
 
 - `idle_in_transaction_session_timeout` (default 0 = off) fires only when a session sits IDLE inside a transaction - an *actively working* long transaction (a batch migration, a COPY) never trips it;
-- `transaction_timeout` (Postgres 17+, default 0 = off) caps a transaction's total lifetime, but the pinning transactions in production are usually *legitimate* - a 20-minute migration is not a leak - so operators leave the knob off, and an app pool's idle-in-transaction session may not be the one pinning anything anyway;
+- `transaction_timeout` (default 0 = off) caps a transaction's total lifetime, but the pinning transactions in production are usually *legitimate* - a 20-minute migration is not a leak - so operators leave the knob off, and an app pool's idle-in-transaction session may not be the one pinning anything anyway;
 - `statement_timeout` bounds ONE statement, not the transaction: a transaction that runs a million short statements never trips it while pinning the horizon for its whole life.
 
 And even when a timeout fires, it fixes the future, not the present: the dead tuples accumulated while the horizon was pinned stay until VACUUM reaches them.
@@ -330,7 +330,7 @@ And even when a timeout fires, it fixes the future, not the present: the dead tu
 2. Confirm VACUUM drains: `n_dead_tup` falls and `taskq_claim_degradation_ratio` returns toward 1. The ratio falls within a claim-window of the vacuum, which is the confirmation the incident is over - do not re-page on the absolute gauge's slow decay.
 3. Check what held the horizon: an application session left `idle in transaction` needs `idle_in_transaction_session_timeout` set on THAT role (`ALTER ROLE app SET idle_in_transaction_session_timeout = '5min'`), which is a targeted fix that cannot break legitimate long migrations.
 
-**Mitigation, bounded and measured:** the claim cursor (`TASKQ_CLAIM_CURSOR_RESET_SECONDS`, opt-in - default off) bounds the claim query's candidates at the worker's per-queue high-water mark of claimed ids, so the candidate probe's seek lands on live tuples instead of walking the dead zone. It is a selection predicate (a below-cursor row strands until the jitter reset forgets the cursor - the knob's interval, ±50%), round-robin queues are exempt, and its end-to-end win on this codebase's claim CTE is plan-dependent (the spiral's planner-blindness keeps some probes on index choices the bound cannot position) - measured in `perf-evidence-mvcc-horizon.md` and gated in `tests/perf/test_mvcc_claim_degradation.py`. The gauges are the part that works everywhere; the cursor is the bounded experiment for fleets whose shape matches the isolated measurement.
+**Opt-in mitigation:** the claim cursor (`TASKQ_CLAIM_CURSOR_RESET_SECONDS`, default off) bounds the claim query's candidates at the worker's per-queue high-water mark of claimed ids, so the candidate probe's seek can land on live tuples instead of walking the dead zone. It is a selection predicate: a below-cursor row strands until the jitter reset forgets the cursor (the configured interval, ±50%), and round-robin queues are exempt. Its end-to-end benefit is plan-dependent because other claim-query surfaces may still walk dead tuples. Enable it only when the fleet's claim plans benefit from the candidate bound; it does not replace ending the pinning transaction and letting VACUUM drain.
 
 ---
 

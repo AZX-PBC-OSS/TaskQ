@@ -72,7 +72,6 @@ from taskq.actor_config import ActorConfig
 from taskq.actor_config_ops import deregister_actor
 from taskq.backend._cancel_bulk import _cancel_where
 from taskq.backend._protocol import ErrorInfo, JobFilter, JobId
-from taskq.backend._sql_templates import render
 from taskq.backend._sweeps import (
     sweep_deadline_exceeded,
     sweep_expired_locks,
@@ -286,7 +285,6 @@ async def test_cancel_where_records_the_post_epq_status_it_cancelled(
     row, so ``from_state`` is 'pending', never the stale snapshot 'scheduled'.
     """
     schema = module_pg_schema.schema_name
-    sql = render(schema)
     job_id = await _seed_job(
         clean_pg_conn, schema, status="scheduled", actor=_CANCEL_ACTOR, tags=(_WAKE_TAG,)
     )
@@ -297,7 +295,6 @@ async def test_cancel_where_records_the_post_epq_status_it_cancelled(
             _cancel_where(
                 module_pg_pool,
                 schema,
-                sql,
                 JobFilter(tags=(_WAKE_TAG,)),
                 "operator",
             )

@@ -17,7 +17,6 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import islice
-from random import random
 from typing import TYPE_CHECKING, Final, cast
 from uuid import UUID
 
@@ -46,7 +45,7 @@ from taskq.backend._protocol import (
 from taskq.backend._records import _batch_row_from_record
 from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
 from taskq.backend._sql_templates import SqlTemplates
-from taskq.backend._txn_gucs import bounded_batch_gucs
+from taskq.backend._txn_gucs import bounded_batch_gucs, deadlock_backoff_seconds
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.connections import (
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
@@ -802,7 +801,7 @@ async def abort_batch(
             except asyncpg.DeadlockDetectedError:
                 if attempt == attempts - 1:
                     raise
-                await asyncio.sleep(0.1 * (2**attempt) + random() * 0.05)
+                await asyncio.sleep(deadlock_backoff_seconds(attempt))
         # Termination keys on the window count, not the aborted count:
         # a row windowed by the CTE that a dispatcher claims
         # (pending -> running) between the snapshot and the row lock
@@ -1076,13 +1075,13 @@ async def enqueue_batch_atomic(
     ``metadata.batch_id``.  Optionally insert a batch row and enqueue a
     finalizer job as the last statements.
 
-    The finalizer is not stamped with ``batch_id`` metadata (deadlock
-    prevention, see spec §5.4).
+    The finalizer is not stamped with ``batch_id`` metadata to prevent
+    deadlocks.
 
     Consumes the iterable lazily in chunks of *chunk_size*, never
     materializes the full list.  On any exception (including generator
     failure mid-stream) the transaction is rolled back and the exception
-    re-raised (MEDIUM-4).
+    re-raised.
 
     Why *queue* is unused here: this implementation takes each job's queue
     from ``args.queue`` and the batch row's from *batch_row*, so the

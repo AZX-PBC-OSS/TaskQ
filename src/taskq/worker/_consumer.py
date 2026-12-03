@@ -71,6 +71,7 @@ from taskq.exceptions import (
     RetryAfter,
     Snooze,
     SubEnqueueError,
+    SystemExitCarrierError,
 )
 from taskq.obs import (
     ErrorReporter,
@@ -108,7 +109,6 @@ from taskq.worker._handlers import (
     _TERMINAL_WRITE_BUDGET,  # pyright: ignore[reportPrivateUsage]  # Why: the release write's own bounded budget sizes the reserve the interrupted-actor exit park must leave before the shutdown deadline (see _interrupted_actor_hold).
     _TERMINAL_WRITE_INFRA_EXCEPTIONS,
     AttemptOutcome,
-    _ActorSystemExitAttemptError,
     _AttemptFencedOut,
     _disown_job,
     _dispatch_exception,
@@ -1925,7 +1925,7 @@ async def consume_one_job(
             # its executor thread) is an attempt outcome, not worker death. The
             # two delivery shapes differ, and only together cover the contract:
             # a BaseException raised in this task's frame (an async actor's
-            # body, or the _ActorSystemExitAttemptError carrier the sync-actor
+            # body, or the SystemExitCarrierError carrier the sync-actor
             # thread boundary raises for a raw thread SystemExit, and the tx
             # task boundary likewise) is delivered into this frame by the
             # awaiting task's normal wakeup and lands here; a raw SystemExit
@@ -2171,7 +2171,7 @@ async def _enforce_start_to_close(
     its own class.
 
     The body-task boundary also converts ``SystemExit`` to the
-    ``_ActorSystemExitAttemptError`` carrier, the third task boundary
+    ``SystemExitCarrierError`` carrier, the third task boundary
     after the sync executor thread and the tx task (CPython's
     ``Task.__step`` re-raises that pair bare and would kill the loop).
 
@@ -2207,7 +2207,7 @@ async def _enforce_start_to_close(
             # _run_sync_actor_tracked._thread_body apply at their task
             # boundaries). _dispatch_exception unwraps the carrier, so the
             # row records the actor's own SystemExit.
-            carrier = _ActorSystemExitAttemptError(exc)
+            carrier = SystemExitCarrierError(exc, source="actor")
             ctx._record_actor_body_outcome(None, carrier)
             raise carrier from exc
         except BaseException as exc:
@@ -2626,7 +2626,7 @@ async def _consume_transactional(
         try:
             return await _run_actor_in_tx()
         except SystemExit as exc:
-            raise _ActorSystemExitAttemptError(exc) from exc
+            raise SystemExitCarrierError(exc, source="actor") from exc
 
     tx_task: asyncio.Task[object] = asyncio.create_task(_run_actor_in_tx_tracked())
     try:
@@ -2743,7 +2743,7 @@ async def _consume_transactional(
         # and skip the truthful error stamping entirely. KeyboardInterrupt
         # keeps its interpreter/operator semantics, as there.
         # ``SystemExit`` from an async actor arrives as the
-        # _ActorSystemExitAttemptError carrier (the tx task's own step would
+        # SystemExitCarrierError carrier (the tx task's own step would
         # otherwise re-raise it bare and kill the loop, see
         # _run_actor_in_tx_tracked above); _dispatch_exception unwraps it,
         # so the row records the actor's own SystemExit.

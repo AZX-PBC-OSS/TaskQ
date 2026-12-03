@@ -82,7 +82,6 @@ engine does not read.
 """
 
 import asyncio
-import random
 from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Final, NamedTuple
@@ -96,8 +95,7 @@ from taskq.backend._protocol import BulkCancelResult, ConnLike, JobFilter
 from taskq.backend._records import jsonb_param
 from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL
 from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
-from taskq.backend._sql_templates import SqlTemplates
-from taskq.backend._txn_gucs import bounded_batch_gucs
+from taskq.backend._txn_gucs import bounded_batch_gucs, deadlock_backoff_seconds
 from taskq.connections import (
     _RetryGuard,  # pyright: ignore[reportPrivateUsage]  # Why: the per-attempt pool discipline the dead-on-acquire retry hands to this drain's batch op: the annotation seam for _one_batch below; a local copy would drift from the discipline it documents.
     _with_fresh_connection_retry,  # pyright: ignore[reportPrivateUsage]  # Why: the one implementation of the dead-on-acquire retry, shared with the enqueue paths, a local copy would drift from the discipline it documents.
@@ -270,7 +268,7 @@ async def _drain_cancel_batches(
             except asyncpg.DeadlockDetectedError:
                 if attempt == 2:
                     raise
-                await asyncio.sleep(0.1 * (2**attempt) + random.random() * 0.05)
+                await asyncio.sleep(deadlock_backoff_seconds(attempt))
         matched_count = int(row["matched_count"]) if row is not None else 0
         if matched_count < batch_size:
             return
@@ -290,7 +288,6 @@ async def _drain_cancel_batches(
 async def _cancel_where(
     pool: asyncpg.Pool,
     schema: str,
-    sql: SqlTemplates,  # kept: the backend caller holds the pre-rendered bundle and passes it through; the batched event INSERT below renders from the schema directly
     filter: JobFilter,
     reason: str | None,
     batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
@@ -390,10 +387,8 @@ async def _cancel_where(
         -- detail shape stays {{from_state, to_state}}.
         SET status = 'cancelled', finished_at = clock_timestamp(),
             error_class = '{CANCEL_ORIGIN_PENDING}',
-            -- THE TERMINAL REMOVES THE RESERVATION KEY (§2.4): the bulk
-            -- cancel's terminal removes any held page-width reservation
-            -- in the same winning statement — no key survives a terminal
-            -- row for re-arm.
+            -- Terminal transition clears wf_emit_reservation in the same
+            -- statement so no reservation key survives on a terminal row.
             metadata = metadata - 'wf_emit_reservation'
         WHERE j.id = ANY ((SELECT ids FROM batch_ids)::uuid[])
           AND j.status IN ('pending', 'scheduled')

@@ -117,7 +117,6 @@ async def test_mid_drain_statement_failure_raises_keeps_batch1_and_rerun_complet
         await _cancel_where(
             pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
             schema,
-            render(schema),
             JobFilter(tags=("bulk",)),
             "offboard",
             batch_size=100,
@@ -166,7 +165,6 @@ async def test_mid_drain_statement_failure_raises_keeps_batch1_and_rerun_complet
     result, _notify = await _cancel_where(
         module_pg_pool,
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
         batch_size=100,
@@ -224,7 +222,6 @@ async def test_running_drain_failure_after_ps_completion_leaves_ps_committed(
         await _cancel_where(
             pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
             schema,
-            render(schema),
             JobFilter(tags=("bulk",)),
             "offboard",
             batch_size=100,
@@ -259,7 +256,6 @@ async def test_running_drain_failure_after_ps_completion_leaves_ps_committed(
     result, notify_targets = await _cancel_where(
         module_pg_pool,
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
         batch_size=100,

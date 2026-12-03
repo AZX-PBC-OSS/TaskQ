@@ -223,8 +223,8 @@ async def test_slot_release_wakes_the_saturated_producer_without_a_poll_sleep(
     # (calling task, duration): the patch is global to the asyncio module,
     # so the test's own waits and the wait helper's polls land here too -
     # filtered by task identity, the producer's own waits are the gate.
-    # Signature mirrors asyncio.sleep(delay, result) - the signature-drift
-    # guard (test_double_signature_drift.py) fails narrower doubles.
+    # Signature mirrors asyncio.sleep(delay, result): a narrower double would
+    # keep passing after the real signature changes.
     sleeps: list[tuple[object, float]] = []
     real_sleep = asyncio.sleep
 

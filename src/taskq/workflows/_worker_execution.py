@@ -64,7 +64,7 @@ from taskq.context import CancelOrigin
 from taskq.exceptions import settlement_stage_of, tag_settlement_stage
 from taskq.obs import get_logger
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
-from taskq.ratelimit.registry import RateLimitRegistry
+from taskq.ratelimit.registry import RateLimitRegistry, rate_limit_config_diff
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.workflows._policy import FiniteReservationCohort, iter_reservation_declaration_sites
 from taskq.workflows._sql_claim import current_claim_join
@@ -964,41 +964,11 @@ def project_workflow_actor_configs() -> list[ActorConfig]:
 # ── the boot's rate-limit collection (the admission terms) ────────────────────────────
 
 
-#: The rate-limit buckets' config fields the duplicate-name law compares
-#: (the ``_same_config`` surface's union — ``TokenBucket``:
-#: capacity/refill_per_second/backend/ttl; ``SlidingWindow``:
-#: limit/window/backend/style/ttl; ``name`` is the registry's key, equal
-#: by construction). The collect's conflict refusal names these — never
-#: a raw ``__slots__`` repr (the reservation face's own fix, mirrored:
-#: the default repr is an address, not a diagnosis).
-_RATE_LIMIT_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
-    {"capacity", "refill_per_second", "limit", "window", "backend", "style", "ttl"}
-)
-
-
-def _rate_limit_config_diff(existing: object, declared: object) -> str:
-    """The differing config fields' render (the reservation face's
-    ``_reservation_config_diff`` shape, mirrored for the rate-limit
-    buckets — the field names WITH their values, never an ``object at
-    0x…`` dump). A kind mismatch (a TokenBucket against a SlidingWindow
-    of one name) is itself the first differing field."""
-    if type(existing) is not type(declared):
-        return f"kind: {type(existing).__name__} vs {type(declared).__name__}"
-    differing = [
-        f"{field}: {getattr(existing, field, None)!r} vs {getattr(declared, field, None)!r}"
-        for field in sorted(_RATE_LIMIT_CONFIG_FIELDS)
-        if getattr(existing, field, None) != getattr(declared, field, None)
-    ]
-    return "; ".join(differing)
-
-
 def _iter_live_recorded_workflows() -> Iterator[tuple[str, str, CompiledWorkflow | None]]:
-    """The LIVE apps' workflow names (:func:`iter_imported_apps`'s
-    own walk — the reservations collect's base all along), each name
-    resolved through the RECORDED compile cache (H-D1's law: the build
-    fn is never re-invoked here), yielded as ``(app_face, name,
-    compiled)`` — ``compiled`` is ``None`` when the projection's
-    isolation arm skipped the workflow (the cache holds no recording).
+    """Yield ``(app_face, name, compiled)`` for every workflow declared on
+    live imported apps (:func:`iter_imported_apps`), resolving each through
+    the recorded compile cache without re-invoking the build function.
+    ``compiled`` is ``None`` when projection skipped the workflow.
 
     Never the process-global ``_compiled`` dict alone: that cache has no
     eviction, so a workflow deleted from its app in-process (the
@@ -1126,7 +1096,7 @@ def collect_workflow_rate_limits(registry: RateLimitRegistry) -> tuple[list[str]
                     except KeyError:
                         existing = None
                     where = (
-                        _rate_limit_config_diff(existing, entry)
+                        "; ".join(rate_limit_config_diff(existing, entry))
                         if existing is not None
                         else f"the registry refused it ({exc})"
                     )
@@ -1155,9 +1125,9 @@ def collect_workflow_reservations(
     collection pass's sibling — ``_bootstrap``'s ``actor_ref.reservations``
     loop, over the projected graphs): every imported app's RECORDED
     compiled graphs walk once — the collect reads the projection's own
-    ``record_compiled`` cache (the sibling
-    :func:`collect_workflow_rate_limits`' shape; H-D1: the collect never
-    re-invokes the build fn, the compile+validate doubling is dead);
+    ``record_compiled`` cache (matching
+    :func:`collect_workflow_rate_limits`: never re-invokes the build
+    function or repeats compile+validate);
     each node decl's ``ConcurrencyReservation`` INSTANCE is gathered —
     the ``@app.actor(reservations=[...])`` handle's terms flowing through
     the wiring into the decls, the step's own ``reservations=``
@@ -1250,13 +1220,9 @@ def collect_workflow_reservations(
 
     for app_face, name, compiled in _iter_live_recorded_workflows():
         if compiled is None:
-            # not recorded = the projection skipped this workflow (a
-            # raising build fn, a validation refusal, the workflow's
-            # own queue conflict — the projection's isolation arm
-            # named the defect there): the collect's isolation
-            # matches (skip loudly, H-D1's cache-read shape — the
-            # build fn is never re-invoked here to resurrect it),
-            # the healthy workflows' reservations still collect.
+            # Not recorded means projection skipped this workflow (build error,
+            # validation failure, or queue conflict); skip loudly without
+            # re-invoking the build function so healthy workflows still collect.
             logger.error(
                 "workflow-reservation-collect-skipped",
                 app=app_face,
@@ -1724,10 +1690,10 @@ async def _write_cancelled_terminal(
         try:
             compiled = get_compiled_workflow(workflow_name)
         except KeyError:
-            # The stamp names a workflow this process did not compile (a
-            # rolling wave's superseded definition, a hand-built row). The
-            # cancel terminal still lands; only the §4.1 capacity probe is
-            # skipped, and the durable exact-marker sweep owns that rule.
+            # The stamp names a workflow this process did not compile (e.g., a
+            # rolling deploy's superseded definition). The cancel terminal
+            # still lands; only the emit-capacity probe is skipped, and the
+            # durable exact-marker sweep covers recovery.
             logger.info(
                 "workflow-cancel-terminal-uncompiled-run",
                 flow_id=str(flow_id),
@@ -1754,10 +1720,9 @@ async def _write_cancelled_terminal(
             map_index=map_index,
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
-            # The run's own §4.1 predicate (the shared one): only a bounded run
-            # with a capacity-parking source pays the terminal probe, and an
-            # unbuilt workflow here simply pays it not at all — the durable
-            # exact-marker sweep remains that rule's completeness authority.
+            # Only bounded runs with a capacity-parking source pay the
+            # terminal emit-capacity probe; uncompiled workflows skip it and
+            # rely on the durable exact-marker sweep.
             emit_capacity=compiled is not None
             and run_pays_emit_capacity(cast("EmitCapacityDeclaration", compiled)),
         ),
@@ -1985,12 +1950,9 @@ async def execute_flow_job(
             admission_refusal=admission_refusal,
         )
     except WorkflowRootMissingError:
-        # THE ROOT-MISSING PASS-THROUGH (A9.2): durable run-root corruption
-        # is never a body-resolution failure — the tx2 already rolled back
-        # (nothing was written), the committed tx1 child terminal stands,
-        # and the worker's own bounded release arm owns the disposition.
-        # Wrapping it here would misdiagnose the corruption as a missing
-        # step key and snooze it under the wrong reason forever.
+        # Pass through durable run-root corruption without wrapping it as a
+        # body-resolution failure; tx2 already rolled back and the worker's
+        # bounded release arm handles the disposition.
         raise
     except asyncio.CancelledError:
         # AN OPERATOR'S CANCELLED CLAIM TERMINALISES HERE, inside the attempt's

@@ -290,8 +290,7 @@ class TestWaitForBatchFoldedStatement:
     ignores bound arguments, so the parameter contract ($1 containment,
     $2 the batches row join, $3 the caller-only exclusion) is pinned here
     against drift a real connection would reject as an argument-count
-    error; pinning the production constant, not a copy, is the
-    test_sweepaudit_bounded_writes precedent."""
+    error; pinning the production constant, not a copy."""
 
     def test_base_statement_is_one_statement_with_row_join(self) -> None:
         sql = _WAIT_FOR_BATCH_SQL.format(

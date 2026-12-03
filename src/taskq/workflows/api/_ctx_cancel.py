@@ -1,7 +1,6 @@
-"""The body's CANCELLATION face (the split of ``api/_runner`` — §7b's
-concerns-separate law): the live cancel state a workflow body observes
-through :class:`~taskq.workflows.api._ctx.StepContext`, and the one
-carrier the two doors read it from.
+"""Workflow step cancellation state observed through
+:class:`~taskq.workflows.api._ctx.StepContext`, backed by a single shared
+carrier across fleet workers and direct runner invocations.
 
 ONE CARRIER, TWO PRODUCERS. The body never learns who holds the pen:
 

@@ -33,8 +33,7 @@ shape (``test_wf_attack_loop``: the body raises ``CancelledError`` and the
 drive dies with it, the claim left unwritten), then the dead lease lapses
 and the REAL reclaim sweep (``sweep_expired_locks``) runs, and a fresh
 runner (the restarted process) drives on. These pins hold the shipped
-behaviour; the guide's statement of it is pinned in
-``tests/test_retries_crash_accounting_docs_contract.py``.
+behaviour.
 """
 
 from __future__ import annotations

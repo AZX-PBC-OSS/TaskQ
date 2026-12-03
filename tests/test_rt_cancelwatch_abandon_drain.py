@@ -136,7 +136,7 @@ async def _reap_sleeper(task: asyncio.Task[object]) -> None:
     """Cancel and await the sleeper task the test registered as its job.
 
     The suite's loop-teardown doctrine (``_stop_loop`` in
-    test_leader_sweeps_coverage.py, ``_stop_quietly`` in
+    tests/_leader_sweep_fixtures.py, ``_stop_quietly`` in
     test_drain_liveness.py): a task minted on the module loop is the
     minting test's to retrieve. The registry's ``deregister`` only drops
     bookkeeping - it never touches the task - and the controller cancels

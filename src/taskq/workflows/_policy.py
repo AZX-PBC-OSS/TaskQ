@@ -588,22 +588,6 @@ class ResolvedExecutionPolicy:
             else self.legacy_retry_kind
         )
 
-    @property
-    def retry_for_rows(self) -> RetryPolicy | None:
-        """Only authored policies restamp the pre-existing row-curve columns."""
-        return self.retry.policy if self.retry is not None else None
-
-    def row_metadata(self) -> dict[str, object]:
-        """Concrete admission names plus the bounded provider deferral limit."""
-        document: dict[str, object] = {}
-        if self.rate_limits:
-            document["rate_limits"] = list(self.rate_limits)
-        if self.reservations:
-            document["reservations"] = list(self.reservations)
-        if self.retry is not None and self.retry.non_consuming_limit is not None:
-            document["wf_retry"] = {"non_consuming_limit": self.retry.non_consuming_limit}
-        return document
-
 
 def row_retry_curve(policy: RetryPolicy | None) -> tuple[float, float, str, float]:
     """Persist exactly the columns the existing reclaim SQL consumes."""

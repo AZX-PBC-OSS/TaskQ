@@ -37,8 +37,10 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from weakref import WeakKeyDictionary, ref
+
+from taskq.connections import unwrap_physical_conn
 
 if TYPE_CHECKING:
     from taskq.backend._protocol import ConnLike
@@ -85,10 +87,9 @@ def _availability_cache_key(conn: ConnLike) -> ConnLike | None:
     correct but not memoized). Guarded: the cache may never raise
     through the sweep."""
     try:
-        underlying = getattr(conn, "_con", None)
+        candidate = cast("ConnLike", unwrap_physical_conn(conn))
     except Exception:  # Why: a wrapper whose attribute access itself raises is an unkeyable caller, not a sweep failure — answered uncached below.
         return None
-    candidate = conn if underlying is None else underlying
     try:
         ref(candidate)
         hash(candidate)

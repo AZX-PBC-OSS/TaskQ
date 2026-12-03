@@ -15,14 +15,13 @@ stranding trade the design accepts is BOUNDED on a real backend:
    cursor of its own claims unbound.
 3. **selection parity, cursor on vs off**: under monotone FIFO seeding -
    claim order == id order, the steady state - the cursor is a
-   correctness no-op: the same rows claim in the same rounds. This is
-   the pin that makes DEFAULT-ON defensible.
+   correctness no-op: the same rows claim in the same rounds.
 4. **the round-robin exemption**: an RR queue's round ignores the cursor
    entirely (the id-seek contradicts cohort fairness - a bounded RR
    round would strand whole cohorts for the window; documented, not
    shipped).
 5. **the off switch**: ``claim_cursor_reset_seconds=0`` runs the naive
-   shape - the A/B harness's naive arm and opting-out operators ride it.
+   shape for operators who opt out.
 
 The skewed lower-id rows every pin needs are minted by rewinding
 uuid7's nanosecond clock (``uuid7(nanoseconds=...)``): a real UUIDv7
@@ -190,9 +189,8 @@ async def test_under_monotone_fifo_the_cursor_is_a_selection_noop(
         await app.backend.enqueue(args)
     rows = await app.backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
     assert {r.id for r in rows} == set(ids), (
-        "under monotone FIFO the cursor must be selection-inert: all 5 "
-        "monotone rows claim in one round with the cursor live - this "
-        "no-op property is what makes the cursor DEFAULT-ON defensible"
+        "under monotone FIFO the opt-in cursor must be selection-inert: "
+        "all 5 monotone rows claim in one round with the cursor live"
     )
 
 
@@ -247,7 +245,7 @@ async def test_reset_seconds_zero_runs_the_naive_shape(
 ) -> None:
     """``claim_cursor_reset_seconds=0``: the cursor is inert end-to-end -
     a below-cursor row claims IMMEDIATELY (no jitter wait), which is the
-    naive shape and the A/B harness's control arm."""
+    naive shape."""
     app = clean_jobs_app
     app.deps.settings.claim_cursor_reset_seconds = 0.0
     await _ensure_actor(app, "off")

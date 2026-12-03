@@ -61,7 +61,7 @@ from taskq.workflows import (
 )
 from taskq.workflows import _worker_execution as seam
 from taskq.workflows.api._runner_exit import cancel_workflow_run
-from tests._wf_fixtures import seed_flow, seed_running_node
+from tests._wf_fixtures import seed_flow, seed_join, seed_running_node
 
 pytestmark = pytest.mark.integration
 
@@ -333,6 +333,44 @@ async def test_a_second_cancel_is_an_idempotent_no_op_without_a_second_knock(
     assert first >= 1
     assert second == 0, "a terminal run's cancel is the idempotent no-op"
     assert len(fired) == 1, f"the second cancel knocked again: {fired}"
+
+
+async def test_cancel_on_a_terminal_root_leaves_its_fenced_join_blocked(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """A terminal root's idempotent cancel cannot clear a retained flow_dead join."""
+    from taskq.workflows._sql_status import WORKFLOW_PROGRESS_SQL  # pyright: ignore[reportPrivateUsage]  # Why: the alert's blocked count is the observable surface under test.
+
+    flow_id = await seed_flow(wf_conn, wf_schema, status="cancelled", workflow="terminal_cancel")
+    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="join", deps=1)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET metadata = metadata || jsonb_build_object('blocking_reason', 'flow_dead') "
+        "WHERE id = $1",
+        join_id,
+    )
+
+    async def blocked_count() -> int:
+        rows = await wf_conn.fetch(WORKFLOW_PROGRESS_SQL.format(schema=wf_schema))
+        return sum(
+            int(row["count"])
+            for row in rows
+            if row["workflow"] == "terminal_cancel" and row["state"] == "blocked"
+        )
+
+    assert await blocked_count() == 1
+    assert await cancel_workflow_run(wf_pool, schema=wf_schema, flow_id=flow_id) == 0
+
+    row = await wf_conn.fetchrow(
+        f"SELECT status::text AS status, metadata->>'blocking_reason' AS reason "
+        f'FROM "{wf_schema}".jobs WHERE id = $1',
+        join_id,
+    )
+    assert row is not None
+    assert (row["status"], row["reason"]) == ("pending", "flow_dead")
+    assert await blocked_count() == 1
 
 
 # ── the worker's observation ────────────────────────────────────────────

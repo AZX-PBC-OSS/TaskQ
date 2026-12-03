@@ -13,8 +13,8 @@ file guards the *surface*: it walks every module under ``taskq.web``, so the
 third factory fails the registry check on arrival, and the behavioural half
 proves the gate rather than trusting the registration.
 
-Precedent: ``tests/test_sweepaudit_bounded_writes.py`` - per-site pins guard
-each known site, a walked registry catches the next one.
+The registry pairs per-site behavioural pins with a walked surface that
+catches the next one.
 
 What to do when the registry check fails on a factory you added: nothing in
 this file needs editing unless the factory is deliberate. If it raises

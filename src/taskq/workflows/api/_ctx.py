@@ -1,10 +1,8 @@
-"""The body's RUNTIME CONTEXT (the split of ``api/_runner`` — §7b's
-concerns-separate law): :class:`StepContext` is the annotation every
-workflow body declares — bodies read ``ctx.input`` and run side effects
-through ``ctx.substep`` (the ledger's replay contract), report progress
-through ``ctx.progress``, and stream pages through ``ctx.emit_batch``
-(``chain_source`` bodies only: the claim view is necessary and
-``chain_source`` ownership is additionally required — see
+"""Workflow step runtime context (:class:`StepContext`).
+
+Bodies read ``ctx.input``, run side effects through ``ctx.substep``
+(ledger replay), report progress through ``ctx.progress``, and stream
+pages through ``ctx.emit_batch`` (``chain_source`` bodies only — see
 :func:`build_step_context`).
 
 The wait/deliver face (``wait_signal``/``signal`` — the HITL machinery)

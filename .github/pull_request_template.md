@@ -1,8 +1,3 @@
-<!--
-The quality doctrine lives in docs/design/invariant-corpus.md:
-hypothesise the invariant, pin it, attack it, merge against the corpus.
--->
-
 ## What changed
 
 <!-- One paragraph. The why belongs here, not in the commit title. -->

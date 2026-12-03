@@ -101,7 +101,6 @@ async def _drain(
     result, _notify = await _cancel_where(
         counter,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=(tag,)),
         reason,
         batch_size=_BATCH,

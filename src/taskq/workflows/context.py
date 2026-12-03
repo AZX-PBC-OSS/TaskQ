@@ -206,10 +206,10 @@ class WorkflowSteps:
         error_class: str | None,
         error_message: str | None,
     ) -> None:
-        """The step ledger's terminal write on ITS own acquisition (the
-        LedgerWatch F4 fix, leg 2: the terminal never rides a connection held from
-        the claim). The write keys the claim's OWN row id AND its own claim
-        instant — the strongest identity there is
+        """Write the step ledger's terminal state on its own pool connection
+        (never reusing a connection held from the claim). The write keys on
+        the claim's own row id and claim instant — the strongest identity
+        available
         (``claim_substep_ledger`` returns a nonnull id and a nonnull
         ``updated_at``; ``claim_step_ledger`` returns the same pair for the
         node/loop claim this statement also serves; no four-expression

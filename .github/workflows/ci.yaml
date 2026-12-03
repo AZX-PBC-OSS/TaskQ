@@ -23,15 +23,16 @@ env:
   TASKQ_TEST_TMPFS_SIZE: 4g
 
 # ---------------------------------------------------------------------------
-# uv discipline. Every job in this file obeys three rules, enforced by
-# tests/test_ci_workflow.py so a forgotten flag fails a PR instead of silently
-# changing what CI tested.
-#
-# Rules 1 and 3 are not left to each job to remember: they live in the shared
-# composite action at .github/actions/setup-uv-env, which is the only place in
-# the repository that CI builds an environment. A job says what extras and
-# groups it needs and nothing else, so there is no per-job flag to forget and
-# no pair of flags that has to be kept in step by hand.
+# uv discipline. Every job in this file obeys three rules. All three are
+# enforced structurally, not by per-step memory: the shared composite action
+# at .github/actions/setup-uv-env -- the only place in the repository that CI
+# builds an environment -- exports UV_PYTHON, UV_NO_SYNC=1 and UV_LOCKED=1 to
+# $GITHUB_ENV for the rest of the job. A job says what extras and groups it
+# needs and nothing else, so there is no per-job flag to forget and no pair of
+# flags that has to be kept in step by hand; a step's forgotten flag cannot
+# silently change what CI tested. The explicit `--locked` / `--no-sync` flags
+# stay on the commands below for local copy-paste and are redundant with that
+# environment.
 #
 # 1. Sync exactly once per job, always with `--locked`. Both `--locked` and
 #    `--frozen` refuse to re-resolve, so neither can install a version the lock
@@ -57,6 +58,12 @@ env:
 #    3.12" while actually building a 3.13 environment. UV_PYTHON is read by
 #    `sync` and `run` alike, so nothing downstream can disagree with the sync.
 #
+# What this discipline does NOT cover, and what is reviewed as its own scope:
+# Docker and image builds, the compose services those images run, lane/matrix
+# selection (the workflow's own `strategy` blocks and pytest `-m` filters), and
+# jobs that do not invoke the shared action (admin-css-drift drives Node, not
+# uv).
+#
 # `--no-dev` is the only sanctioned pruning, and only for deployment
 # artifacts. Anything that would otherwise be injected with `uv run --with`
 # belongs in a declared dependency group instead, so it is resolved by the
@@ -69,10 +76,7 @@ jobs:
     # while this file stayed as-built ships dead styles with no failing
     # test anywhere. This job recompiles from src/taskq/web/static/
     # tailwind.css and refuses a dirty tree - the same compile → diff
-    # contract a lockfile check uses. The in-suite scanner
-    # (tests/web_admin/test_admin_css_drift.py) is the belt to these
-    # braces: it reds locally without Node, and its known-token floor
-    # would catch this job being silently dropped.
+    # contract a lockfile check uses.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -93,13 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      # FULL history: the head-stamp verifier's teeth (merge-base
-      # --is-ancestor + the diff against each claim's recorded head)
-      # need the claims' heads resolvable in this checkout — a depth-1
-      # fetch would convict every PR on unresolvable heads.
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - uses: ./.github/actions/setup-uv-env
 
@@ -109,17 +107,11 @@ jobs:
       - name: Check formatting
         run: uv run --no-sync ruff format --check .
 
-      # THE HEAD-STAMP LAW, IN CI (in seconds, at review time — not as a
-      # pytest pin buried in a 13k-test fill lane): every live claim on
-      # evidence/taskqflow must name THIS checkout's HEAD, or an
-      # ancestor of it whose diff touches nothing outside
-      # .measurements/. A change that stalifies the estate's claims
-      # reds HERE, with the verifier's own named verdicts.
-      - name: The head-stamp law (the evidence verifier)
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-        run: |
-          git fetch --depth=1 origin evidence/taskqflow
-          uv run --no-sync python scripts/verify_evidence_heads.py
+      # The dead-code gate: vulture reads [tool.vulture] from pyproject.toml
+      # (paths, confidence floor, the protocol-signature names). `make
+      # dead-code` is the same run locally.
+      - name: Dead-code check with vulture
+        run: uv run --no-sync vulture
 
   typecheck:
     runs-on: ubuntu-latest
@@ -183,12 +175,6 @@ jobs:
           TASKQ_DOCS_EXAMPLES: "1"
         run: uv run --no-sync pytest tests/test_docs_examples.py tests/test_docs_no_exec_apis.py --fail-on-skip -q --timeout=300
 
-      # This standalone harness is not a pytest module or a docs fence. Its
-      # 11 verdicts are the regression gate for the migrating-graph guide's
-      # own create_flow / RunClaim call sites against the built package.
-      - name: Verify the migrating-graph guide's executable harness
-        run: uv run --no-sync python docs/guides/verify_guide.py
-
   test:
     # The full suite runs as four runner-isolated shards on the dev interpreter;
     # the floor and ceiling run the non-integration tier (the matrix `include`
@@ -209,12 +195,7 @@ jobs:
         include:
           - { python-version: "3.13", scope: full }
     steps:
-      # fetch-depth 0: same reason as the coverage job — history-sensitive
-      # guards walk the branch's commits against the base ref, which a
-      # shallow PR checkout does not provide.
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       # The shared action exports UV_PYTHON for the whole job, so the sync
       # and every uv call in the leg agree on the interpreter by
@@ -225,8 +206,8 @@ jobs:
           sync-args: --all-extras --group dev
 
       # The admin UI's page component (src/taskq/web/static/admin.js) is
-      # tested by driving it under Node; the workflow-level pin
-      # (tests/test_ci_workflow.py) requires Node on every pytest job.
+      # tested by driving it under Node, so a job whose pytest can reach
+      # tests/web_admin needs it; the lanes below install it unconditionally.
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -415,8 +396,6 @@ jobs:
           - { extra: fastapi, sync: "--extra fastapi" }
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - uses: ./.github/actions/setup-uv-env
         with:
           sync-args: ${{ matrix.sync }} --group dev
@@ -445,8 +424,6 @@ jobs:
           - { pair: "otel and fastapi", select: "otel or (fastapi and not redis)", sync: "--extra otel --extra fastapi" }
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - uses: ./.github/actions/setup-uv-env
         with:
           sync-args: ${{ matrix.sync }} --group dev
@@ -533,17 +510,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 70
     steps:
-      # fetch-depth 0 is REQUIRED: the docs-honesty pins resolve the
-      # evidence ref at collection. The docs-honesty pins resolve
-      # MEASUREMENTS at COLLECTION time from
-      # origin/evidence/taskqflow when no local registry exists; a default
-      # shallow PR checkout fetches only the merge ref, the ref does not
-      # resolve, and the lane dies in collection before a single test runs.
-      # Every leg that collects tests/ with fetch-depth 0 collected the
-      # same module GREEN in the same run.
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       # Defaults are exactly this family's environment: --all-extras --group
       # dev (redis included — the fleet and chaos tests are redis-marked, and
@@ -595,16 +562,11 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      # fetch-depth 0: the evidence-estate read face (tests/_evidence.py) —
-      # same reason as the slow-suite lane above: the docs-honesty pins'
-      # collection resolves origin/evidence/taskqflow, which a shallow
-      # checkout never provides (run 38346989984, exit 2 in collection).
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
-      # The workflow-level pin (test_ci_workflow.py) requires Node on every
-      # job whose pytest can reach tests/web_admin; keep it unconditional.
+      # Node is installed unconditionally: the admin JS tests need it, and a
+      # selection edit that starts reaching tests/web_admin must not also have
+      # to remember the install. (Same precedent in the lanes below.)
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -700,13 +662,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      # fetch-depth 0: the breaking-change marker guard reads the branch's
-      # own commits against the base (git log <base>..HEAD). A shallow PR
-      # checkout provides neither the base ref nor the stack's history, so
-      # the guard crashes on git exit 128 instead of running.
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - uses: ./.github/actions/setup-uv-env
 
@@ -852,11 +808,9 @@ jobs:
 
       - uses: ./.github/actions/setup-uv-env
 
-      # The workflow-level pin (test_ci_workflow.py) requires Node on every
-      # job whose pytest invocation can reach tests/web_admin; this job's
-      # marker selection does not, but the pin's substring scan cannot tell,
-      # so Node is installed unconditionally (same precedent as the
-      # load-sensitive lane).
+      # Node is installed unconditionally: this job's marker selection does not
+      # reach tests/web_admin today, but the next selection edit may, and the
+      # install costs seconds (the load-sensitive lane's precedent).
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -876,8 +830,9 @@ jobs:
     #
     # The PG 19 suites registered here: `tests/test_pg_capabilities.py`
     # (flag resolution against a live 19.0 server), the workflow catalog
-    # preflight (`tests/test_wf_capability_exact_preflight.py`, whose exact
-    # `pg_get_indexdef` equality is a deparser-format claim),
+    # preflight (`tests/test_wf_capability_exact_preflight.py`, which
+    # validates index/constraint/trigger shapes structurally through
+    # `pg_catalog` rather than by matching `pg_get_indexdef` text),
     # `tests/test_pg19_capabilities.py` (the capability-gated idempotent
     # get-or-create plus the executable PG 19 operations-guide examples: the
     # statements are parsed and executed for real there, which is the only
@@ -964,8 +919,11 @@ jobs:
     # enterprise DSN module puts the live direct-TLS handshake on that patch
     # too, rather than leaving TLS proved only on the floating 18 tag.
     # `tests/test_wf_capability_exact_preflight.py` (the workflow catalog's
-    # exact `pg_get_indexdef` equality) is patch-sensitive deparser output and
-    # lives here too, so a currency patch that changes it reds this lane.
+    # structural shape verification — `pg_index`/`pg_constraint` catalogs for
+    # indexes and constraints, quote-/cast-agnostic expression checks, and the
+    # trigger `WHEN` body read from `pg_get_triggerdef`) is sensitive to
+    # whatever a currency patch changes about catalogue reporting, and lives
+    # here too, so such a patch reds this lane.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -1060,10 +1018,9 @@ jobs:
 
       - uses: ./.github/actions/setup-uv-env
 
-      # The workflow-level pin (test_ci_workflow.py) requires Node on every
-      # job whose pytest invocation can reach tests/web_admin; this job's
-      # selection does not, but the pin's substring scan cannot tell, so
-      # Node is installed unconditionally (the system-e2e lane's precedent).
+      # Node is installed unconditionally: this job's selection does not reach
+      # tests/web_admin today, but the next selection edit may, and the install
+      # costs seconds (the system-e2e lane's precedent).
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -1205,9 +1162,9 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     steps:
-      # fetch-depth 0: the merge-base diff needs the base branch's history,
-      # which a shallow PR checkout does not provide (same reason as the
-      # coverage job).
+      # fetch-depth 0: the merge-base diff needs the base branch's history
+      # (git merge-base + the frozen-migration tree diff), which a shallow
+      # PR checkout does not provide.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0

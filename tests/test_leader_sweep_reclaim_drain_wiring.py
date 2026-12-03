@@ -31,7 +31,7 @@ from taskq.worker.deps import WorkerDeps
 class _FakeConn:
     """The deps' connection shell.
 
-    FAIL CLOSED (tests/test_suite_hygiene.py's rule) with exactly the
+    FAIL CLOSED (the house rule) with exactly the
     pending-reclaim drain's named fetch shapes answered: the registry's
     real drain method runs its real statements (all RETURNING fetches)
     through this pool, and an empty list is the drain's no-survivors

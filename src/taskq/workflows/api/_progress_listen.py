@@ -117,9 +117,8 @@ ProgressEvent = Annotated[ProgressUpdated | ProgressBackfilled, Field(discrimina
 
 
 class ProgressListener(_BroadcastListener[ProgressEvent]):
-    """the TYPED PROGRESS LISTENER (public — the SSE face and
-    programmatic consumers share it), DIRECTLY ASYNC-ITERABLE (the
-    amendment — no ceremony between the author and the events):
+    """Typed progress listener shared by the SSE endpoint and programmatic
+    consumers, directly async-iterable:
 
     >>> listener = ProgressListener(pool, schema, flow_id=flow_id)
     >>> async with listener:

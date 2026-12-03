@@ -194,9 +194,8 @@ HoldEvent = Annotated[
 
 
 class HitlListener(_BroadcastListener[HoldEvent]):
-    """the TYPED LISTENER (public — the SSE face and programmatic
-    consumers share it), DIRECTLY ASYNC-ITERABLE (the amendment — no
-    ceremony between the author and the events):
+    """Typed HITL hold listener shared by the SSE endpoint and programmatic
+    consumers, directly async-iterable:
 
     >>> listener = HitlListener(pool, schema)
     >>> async with listener:

@@ -2410,11 +2410,11 @@ def test_scrubbing_a_realistic_traceback_preserves_the_diagnostics() -> None:
     Why this is not a timing gate: an earlier revision asserted the scrub
     stayed under 1 ms here, and failed at 2.2 ms on a loaded CI runner --
     a single scheduler preemption between the two clock reads, not a code
-    change. That is the same lottery ``perf-evidence-redaction.md``
-    documents for the retired 10 us ``redact_payload`` gate, so the
-    per-traceback cost claim (measured 8.9 us median for 27 frames, linear
-    in frames: a 1080-frame traceback scrubs in ~0.29 ms) lives there now,
-    where runner noise can be stated honestly instead of failing a PR.
+    change. That is the same lottery the retired 10 us ``redact_payload``
+    gate hit, so the per-traceback cost claim (measured 8.9 us median for 27
+    frames, linear in frames: a 1080-frame traceback scrubs in ~0.29 ms) is
+    recorded here rather than gated, where runner noise can be stated
+    honestly instead of failing a PR.
     The blowup guard stays in the suite as a wall-clock budget, deliberately
     generous: ``test_jwt_scan_stays_linear_on_long_word_runs`` holds the
     scan's linearity on the dotted shapes a traceback reaches the scrub

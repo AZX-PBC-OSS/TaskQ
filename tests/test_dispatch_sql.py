@@ -221,7 +221,7 @@ class TestDispatchStrictFifoSql:
         assert "LIMIT $2::int" in top_ids_body, (
             "top_ids' bound must be the direct $2 parameter - subquery "
             "LIMITs never fold into row estimates and re-open the "
-            "estimate cascade (see docs/design/sql-hotpath-followups.md)"
+            "estimate cascade"
         )
 
     def test_no_subquery_limit_bounds_anywhere(self) -> None:

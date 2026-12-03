@@ -1,5 +1,4 @@
-"""the EMIT TX — the streaming source's per-page statement group,
-the design's one new primitive (PROOF.md §6a).
+"""The emit transaction — per-page child emission for streaming workflow sources.
 
 The shipped fork inserts children only inside the parent's terminal-mark
 tx1 (fork-at-finalize): a child's existence is INDEXED to its parent's
@@ -134,7 +133,7 @@ logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 
 def run_pays_emit_capacity(compiled: EmitCapacityDeclaration) -> bool:
-    """Whether a compiled workflow pays the §4.1 terminal/park event rule.
+    """Whether a compiled workflow participates in emit-capacity tracking.
 
     The predicate is the run's own declaration: a whole-page bound
     (``max_in_flight``) plus a ``chain_source`` node — the only node kind
@@ -152,12 +151,9 @@ def run_pays_emit_capacity(compiled: EmitCapacityDeclaration) -> bool:
     return any(getattr(node, "kind", None) == "chain_source" for node in compiled.nodes.values())
 
 
-#: The §5.4 non-drainage refusal's own counter — the ONE declaration (the
-#: maintenance seat imports this; two instruments with divergent attribute
-#: streams would silently split the operator's alert). The attribute
-#: contract is one truth: BOTH seats emit exactly ``error_class`` (always
-#: the WORKFLOW_NOT_DRAINING_CLASS constant), so an alert/dashboard
-#: filtering on it sees every refusal from either seat.
+#: Counter for durable non-drainage refusals — single shared declaration
+#: imported by the maintenance seat so both seats emit identical
+#: ``error_class`` attributes (always ``WORKFLOW_NOT_DRAINING_CLASS``).
 NOT_DRAINING_COUNTER = get_meter().create_counter(
     name="taskq.workflows.wf_not_draining",
     unit="{refusal}",
@@ -170,23 +166,16 @@ NOT_DRAINING_COUNTER = get_meter().create_counter(
 
 @dataclass(frozen=True, slots=True)
 class EmitCapacityCounters:
-    """The §4.2 operation-family census, live at the real sites.
+    """Live operation-family counters for emit-capacity admission and draining.
 
-    Every family the invocation-bound table names is counted exactly once
-    per operation instance: ``admission_decisions`` (P + K: one whole-page
-    admission decision each), ``source_body_claims`` (P + K + S + J + C),
-    ``fitted_grants`` (G), ``new_intents`` (I), ``flow_drains`` (D: per
-    ENTERED drain transaction, never per invocation — a chunked
-    invocation contributes one D per entered chunk transaction,
-    including a transaction that subsequently fails; pool-acquisition or
-    transaction-entry failure is not a D), ``global_drains`` (U), and the
-    read families ``probes`` (E_probe = T) and ``observations``
-    (E_observation = X + K) plus ``candidate_reads`` (ACTUAL SQL query
-    executions: each drain read point is one shared aggregate observation
-    plus one fitting-candidate query, so the family is exactly
-    ``2 * (G + D)`` for every ordinarily terminating drain; an exception
-    before a read point can only lower it). No count is hidden inside
-    another; the snapshot is the acceptance report's input."""
+    Each operation family is counted once per instance: ``admission_decisions``
+    (whole-page admission checks), ``source_body_claims``, ``fitted_grants``,
+    ``new_intents``, ``flow_drains`` (per entered drain transaction, including
+    chunk transactions that subsequently fail; pool-acquisition or
+    transaction-entry failure is not counted), ``global_drains``,
+    ``probes``, ``observations``, and ``candidate_reads`` (actual SQL query
+    executions: each drain read point runs one aggregate observation plus one
+    fitting-candidate query, i.e. 2 per read point)."""
 
     admission_decisions: int = 0
     source_body_claims: int = 0
@@ -199,8 +188,8 @@ class EmitCapacityCounters:
     candidate_reads: int = 0
     parks: int = 0
     terminals: int = 0
-    # THE M FAMILY (§4.2): the disclosed maintenance-interval recovery
-    # arms' own reads/repairs — outside the healthy lane's V and E.
+    # Maintenance-interval recovery reads and repairs (tracked separately from
+    # normal event/drain lane counters).
     maintenance_probes: int = 0
     maintenance_observations: int = 0
     maintenance_selections: int = 0
@@ -389,7 +378,7 @@ class EmitCapacityCorruptionError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class EmitCapacityObservation:
-    """One derived-capacity observation's returned values (§2.3).
+    """Derived emit-capacity observation returned by the aggregate query.
 
     ``charge = live_rows + reservations`` is computed from the returned
     values — never a persisted column. ``min_waiting_width`` is the minimum
@@ -421,7 +410,7 @@ async def observe_emit_capacity(
     flow_id: JobId,
     source_id: JobId | None = None,
 ) -> EmitCapacityObservation:
-    """The shared derived observation (§2.3): one hoisted status-leg scan of
+    """Shared derived capacity observation: one hoisted status-leg scan of
     the flow's live non-root rows plus exact parks.
 
     ``source_id`` is the currently running source's own id for unreserved
@@ -501,9 +490,9 @@ async def ensure_emit_capacity(
     stamp or first new-binary bounded claim adoption) and return the
     authoritative stored bound. A record that already exists with a
     different bound fails closed — the bound is immutable, so a mismatch is
-    corruption, never an update. The §2.1 whole-object-set preflight runs
+    corruption, never an update. The whole-object-set catalog preflight runs
     first (cached per connection scope and schema): a schema lacking any part
-    of the folded ``42_01`` object set refuses before any write. This is the
+    of the ``01.00.42_01`` object set refuses before any write. This is the
     one preflight the park seat's adoption and the marker sweep's repair need,
     so the emit step that follows them in the same transaction does not repeat
     it (see :func:`emit_capacity_event`'s ``_preflight_checked``)."""
@@ -542,8 +531,8 @@ async def emit_capacity_event(
     census_family: str = "lane",
     _preflight_checked: bool = False,
 ) -> bool:
-    """The §4.1 terminal event rule, run in the caller's transaction
-    under the canonical root -> intent -> winning-nodes order.
+    """Emit-capacity terminal event rule, run in the caller's transaction
+    under the canonical root -> intent -> winning-nodes lock order.
 
     ``probe=True`` (a terminal event) executes the one indexed exact-marker
     existence probe first: a zero-row probe performs no count, no width
@@ -603,14 +592,11 @@ async def adopt_and_lock_emit_intent(
     flow_id: JobId,
     bound: int,
 ) -> tuple[int, int, int]:
-    """The park seat's ADOPT/LOCK phase (A9.2): the §2.1 whole-object-set
-    preflight and the bound record's one-time adoption (:func:`ensure_emit_capacity`
-    runs that preflight), then the intent row's own ``FOR UPDATE`` — the park
-    UPDATE's preceding serialization point. Returns the locked row's validated
-    ``(bound, wake, handled)`` facts for the caller's observe/decide phase. One
-    intent authority: the adoption and the lock are this module's existing
-    primitive split across two calls, never a second stamp or a second
-    generation owner."""
+    """Park-seat adopt/lock phase: runs the whole-object-set catalog preflight
+    and one-time bound adoption (:func:`ensure_emit_capacity`), then acquires
+    ``FOR UPDATE`` on the intent row before the park UPDATE. Returns the
+    locked row's validated ``(bound, wake, handled)`` facts for the caller's
+    observe/decide phase."""
     await ensure_emit_capacity(conn, wsql, flow_id=flow_id, bound=bound)
     intent = await conn.fetchrow(wsql.emit_intent_lock, flow_id)
     if intent is None:
@@ -630,18 +616,13 @@ async def emit_capacity_event_locked(
     census_family: str,
     intent: tuple[int, int, int],
 ) -> bool:
-    """The OBSERVE/DECIDE phase against the caller's already-locked intent
-    row (A9.2's park phase split): the census's own bump point, the one
-    shared observation, and the threshold's generation decision. The park
-    seat runs this AFTER its park write, so the observation includes the
-    newly parked row (its own row is in the observation and excluded from
-    the live charge). Exactly one census bump point and one generation
-    decision per committed park/terminal event — never duplicated across
-    the split phases."""
+    """Observe/decide phase against an already-locked intent row: bumps
+    counters, runs the shared observation, and decides whether to advance the
+    wake generation. The park seat runs this after its park write so the
+    observation includes the newly parked row (excluded from live charge)."""
     bound, wake_generation, handled_generation = intent
     if not probe:
-        # The park's own event (§4.1 rule 4): the park IS the K family's
-        # admission decision and its one observation.
+        # Park event counts as an admission decision and a park observation.
         bump_emit_census("parks")
         bump_emit_census("admission_decisions")
     if census_family == "maintenance":
@@ -685,7 +666,7 @@ def _metadata_document(raw: object) -> dict[str, object]:
 
 
 async def _reserved_width(metadata: object) -> int | None:
-    """The claimed source row's validated page-width reservation (§2.5), or
+    """Return the claimed source row's validated page-width reservation, or
     None when the row carries no reservation key. Malformed facts fail
     closed — a reservation is exactly the two-key object
     ``{"version":1,"width":W}`` with a validated positive-or-zero integer
@@ -1029,10 +1010,9 @@ async def emit_batch(
                 "bound; the loud config refusal, never a silent starve)"
             )
 
-        # The reserved replay's own law (§2.5): the source was promoted with
-        # a page-width reservation. A smaller or equal page is charge-neutral
-        # or freeing and commits without a new fit test; a wider page was
-        # never granted.
+        # Reserved replay: the source was promoted with a page-width
+        # reservation. A smaller or equal page is charge-neutral or freeing
+        # and commits without a new fit test; a wider page was never granted.
         async with pool.acquire() as conn:
             source_metadata = await conn.fetchval(
                 "SELECT metadata FROM {schema}.jobs WHERE id = $1".replace("{schema}", wsql.schema),
@@ -1089,11 +1069,9 @@ async def emit_batch(
                 # The bounded run's one-time adoption: existing active runs
                 # get their immutable bound record stamped at the first
                 # new-binary bounded claim (a no-op probe once stamped).
-                # THE STORED BOUND IS THE ADMISSION'S AUTHORITY (§2.1): the
-                # stamp reads the stored bound back and fails closed on a
-                # mismatch with the compiled declaration (a declaration
-                # change / deploy skew never widens a live run's bound) —
-                # the locked recheck compares against the STORED bound.
+                # The stored bound is the admission authority: ensure_emit_capacity
+                # reads the stored bound back and fails closed on mismatch with the
+                # compiled declaration so deploy skew never widens a live run's bound.
                 stored_bound = await ensure_emit_capacity(
                     conn, wsql, flow_id=flow_id, bound=max_in_flight
                 )
@@ -1151,8 +1129,8 @@ async def emit_batch(
     return tuple(child_ids)
 
 
-#: The flow-target drain's hard committed-transaction ceiling (§6): at most
-#: 200 winning source CASes and queue notifications in one transaction.
+#: Per-transaction ceiling on winning source CAS promotions and queue
+#: notifications in a single flow-targeted drain transaction.
 FLOW_DRAIN_MAX_WINS: Final[int] = 200
 
 
@@ -1162,22 +1140,16 @@ async def wake_emit_backpressure(
     *,
     flow_id: JobId,
 ) -> EmitWakeResult:
-    """The one promotion primitive: a commit-acknowledged, run-targeted
-    drain of this flow's parked waiters (§1, §3.1, §6).
+    """Commit-acknowledged, run-targeted drain of a flow's parked waiters.
 
-    Canonical order per transaction: the run's intent/admission advisory
-    lock, the LIVE root row (``step_key='__flow__'``) ``FOR UPDATE``, the
-    durable intent row, then the winning-nodes CAS. The root lock
-    serializes the drain with the root-failure and maintenance seats
-    (which hold the same row lock): a root-finalize either runs before
-    the drain — the §5.4 fence fences the still-parked source — or after
-    it, where the promoted source is unresolved live work and BOTH root
-    -failure seats (the maintenance's ``has_unresolved`` aggregate and
-    the failure cascade's own unresolved-live gate) legitimately withhold
-    the finalize while that work rests — the run continues and the later
-    pass owns the terminal once the live work rests. A terminal root can
-    never be raced by a promotion that then strands a reserved pending
-    source under it.
+    Canonical lock order per transaction: the run's intent/admission advisory
+    lock, the live root row (``step_key='__flow__'``) ``FOR UPDATE``, the
+    durable intent row, then the winning-nodes CAS. The root lock serializes
+    the drain with root-failure and maintenance transactions: a root finalize
+    either runs before the drain (fencing the still-parked source) or after
+    it (where the promoted source is unresolved live work so root finalization
+    legitimately waits until it finishes). A terminal root can never be raced
+    by a promotion that strands a reserved pending source under it.
     Each iteration runs one fresh shared observation (the derived
     ``charge``) and the single authoritative candidate comparison —
     the oldest FITTING waiter on real rows, never a cached head. A
@@ -1208,11 +1180,8 @@ async def wake_emit_backpressure(
     while True:
         wins_tx = 0
         async with pool.acquire() as conn, conn.transaction():
-            # D IS PER ENTERED DRAIN TRANSACTION (A10): the census's first
-            # statement inside the transaction, so pool-acquisition or
-            # transaction-entry failure is not counted as an entered drain
-            # transaction, and every entered chunk transaction — including
-            # one that subsequently fails — is counted exactly once.
+            # Count each entered drain chunk transaction once (pool-acquisition
+            # or transaction-entry failure is not counted).
             bump_emit_census("flow_drains")
             from taskq.workflows._capability import verify_emit_capacity_objects
 
@@ -1234,12 +1203,9 @@ async def wake_emit_backpressure(
                 chunk_pause_s = os.environ.get("TASKQ_TEST_DRAIN_CHUNK_PAUSE_S")
                 if chunk_pause_s:
                     await asyncio.sleep(float(chunk_pause_s))
-            # THE LIVE ROOT LOCK (§3.1's canonical order): the root row
-            # lock serializes this chunk with the root-failure and
-            # maintenance seats — a root-finalize cannot interleave
-            # between this transaction's observations and CASes, so a
-            # promoted source can never be stranded pending-with-
-            # reservation under a root that terminalized behind it.
+            # Canonical live root lock: serializes this drain chunk with
+            # root-failure and maintenance seats so a root finalize cannot
+            # interleave between observations and CAS promotions.
             root_row = await conn.fetchval(wsql.emit_root_lock, flow_id)
             if root_row is None:
                 # The flow's root row is absent: not a live bounded run's
@@ -1259,11 +1225,8 @@ async def wake_emit_backpressure(
                 )
             bound, _wake_generation, _handled_generation = _intent_generation(intent)
             while True:
-                # The drain's reads are the §4.2 V-family's own units in
-                # ACTUAL SQL QUERY EXECUTIONS (A10): each read point is the
-                # shared aggregate observation plus the fitting-candidate
-                # query (bumped by 2) — never duplicated into the event-side
-                # E census.
+                # Count both SQL queries executed at each drain read point
+                # (shared aggregate observation + fitting-candidate query).
                 observation = await observe_emit_capacity(conn, wsql, flow_id=flow_id)
                 bump_emit_census("candidate_reads", 2)
                 candidate = await conn.fetchrow(
@@ -1326,11 +1289,10 @@ async def drain_pending_emit_intents(
     *,
     trigger: str = "notification",
 ) -> int:
-    """The leader's global drain (§6): the pending-intent selection — at most
-    100 distinct flow ids in one short indexed read, under the persistent
-    rotating ``after_flow_id`` cursor — followed by each selected flow's own
-    bounded drain transaction (each commits independently; no row lock is
-    retained past the selection).
+    """Leader's global pending-intent drain: selects at most 100 distinct
+    flow ids in one short indexed read using the persistent rotating
+    ``after_flow_id`` cursor, then runs each selected flow's bounded drain
+    transaction independently (no row lock is held past the selection).
 
     A full selection persists its last ``flow_id`` as the rotation cursor
     even if a selected flow failed; a short selection resets the cursor to
@@ -1366,16 +1328,10 @@ async def drain_pending_emit_intents(
             try:
                 await wake_emit_backpressure(pool, wsql, flow_id=flow)
             except Exception as exc:
-                # One flow's failure never suppresses the rotation's
-                # advancement (§6): the bounded diagnostic stands in for the
-                # flow, later flows are still offered, and the failed flow's
-                # own pending intent is retried on a later selection. THE
-                # SIBLINGS' DIAGNOSTIC CONTRACT (M-4): the same
-                # `error_class`/`error` fields both sibling seats log — an
-                # EmitCapacityCorruptionError raised by the drain's own
-                # typed doors is NAMED here (a per-flow refusal that
-                # re-offers every selection with no name is an anonymous
-                # warning the operator cannot alert on).
+                # One flow's failure never suppresses rotation advancement:
+                # log a bounded diagnostic with error_class/error, continue
+                # offering later flows, and retry the failed flow on a later
+                # selection.
                 logger.warning(
                     "wf.emit_intent_drain_flow_failed",
                     flow_id=str(flow),
@@ -1395,73 +1351,46 @@ async def drain_pending_emit_intents(
     return offered
 
 
-#: The marker sweep's per-process rotation cursor (D7's bounded keyset):
-#: schema → the last visited flow id. Persistent for the leader process's
-#: lifetime; a leader restart re-walks from the start (the walk completes
-#: within ceil(N/100) + 1 selections and the repaired flows leave the
-#: selection through their created intent rows). The intent selection's
-#: own cursor is the durable §6 singleton; the sweep's is process-local
-#: because the sweep's authority (the exact marker) re-derives its whole
-#: work set from real rows every call — a restart loses only position,
-#: never work.
+#: Marker sweep's per-process rotation cursor: schema -> last visited flow id.
+#: Persistent for the leader process lifetime; a restart re-walks from the
+#: start (the walk completes within ceil(N/100) + 1 selections and repaired
+#: flows drop out via their created intent rows). Unlike the durable global
+#: intent rotation singleton, this cursor is process-local because the sweep
+#: re-derives its work set from live park markers on every call.
 _SWEEP_CURSORS: dict[str, str] = {}
 
-#: The marker sweep's per-call flow batch — the ONE shared rotation bound
-#: (L-3: the SQL ``LIMIT`` renders from `WF_EMIT_ROTATION_BATCH` and the
-#: Python checks compare against it; a second spelling would let the SQL
-#: LIMIT exceed the Python literal, every selection would look "short",
-#: the rotation cursor would reset, and flows past the first batch would
-#: never be offered).
+#: Marker sweep per-call flow batch, sharing ``WF_EMIT_ROTATION_BATCH`` with
+#: the SQL ``LIMIT`` so a full batch is never misclassified as short.
 _SWEEP_BATCH: Final[int] = WF_EMIT_ROTATION_BATCH
 
 
 async def sweep_emit_markers(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
-    """The bounded exact-marker recovery sweep (§5.3): visit only the
-    ``jobs_wf_emit_park_idx`` partial index, derive just the marked bounded
-    flows that still LACK their required intent record, and repair each in
-    its OWN transaction — the one-time bound adoption from the marker's
-    own validated facts, then the §4.1 threshold rule itself (the shared
-    observation; a generation bump only when a waiter NEWLY fits and no
-    intent is pending).
+    """Bounded exact-marker recovery sweep: visits only the
+    ``jobs_wf_emit_park_idx`` partial index, finds marked bounded flows that
+    still lack their required intent record, and repairs each in its own
+    transaction — adopting the bound from the marker's validated facts, then
+    applying the threshold rule (bumping the generation only when a waiter
+    newly fits and no intent is pending).
 
-    The selection is an ordered KEYSET rotation (D7): ``flow_id >
-    $after`` in ``ORDER BY flow_id`` order, at most 100 flows per call,
-    the caller's process-local cursor persisting the last visited flow;
-    an empty read wraps the cursor once. A full selection persists its
-    last flow id; a short selection resets to the start. A repaired flow
-    leaves the selection through its created intent row.
+    Selection uses keyset rotation (``flow_id > $after`` in ``ORDER BY flow_id``
+    order, at most 100 flows per call) with a process-local cursor; an empty
+    read wraps to the start, a full batch advances the cursor, and a short
+    batch resets it.
 
-    The SELECTION's re-observation law (N3, the maintenance cadence): a
-    handled-but-not-fitting marked flow (its intent exists with
-    ``wake = handled``) is RE-OBSERVED at each maintenance interval —
-    exactly one real observation per sweep, no re-bump of its
-    generations — so the steady state is NOT an empty read for every
-    flow: a flow whose parked waiter still cannot fit keeps its single
-    per-sweep observation until the rows change. Only the handled/pending
-    rules stated in the selection's own SQL may be claimed of it.
+    A handled-but-not-fitting marked flow (intent exists with
+    ``wake = handled``) is re-observed once per maintenance interval without
+    re-bumping generations until live rows change.
 
-    Each flow's repair is its OWN transaction: a malformed marker bound
-    or width poisons only its own flow — the flow is quarantined with a
-    bounded diagnostic and retried on a later selection, and every other
-    selected flow's repair commits. An empty index result ends the
-    sweep's work: there is no parked-estate scan, no source re-claim, no
-    due-time wake, and NO re-bump of an intent the drain already handled
-    (that would be a busy loop, not recovery).
-
-    THE LOCK-ORDER EXEMPTION (A9.2's named list, the real reason): this
-    seat takes NO root lock. Its per-flow transaction reads the marker
-    and bound without ``FOR UPDATE`` and adopts/locks only the flow's
-    single intent row — it never queues a root holder behind work it
-    already owns, so a root lock would be pure serialization with the
-    drain/cascade seats and no cycle to prevent. Contended intent rows
-    defer to a later selection."""
+    Each flow's repair runs in its own transaction so a malformed marker
+    quarantines only that flow with a bounded warning. This seat deliberately
+    takes no root lock: it reads the marker and bound without ``FOR UPDATE``
+    and locks only the flow's single intent row, avoiding unnecessary
+    serialization with drain and cascade transactions."""
     after = _SWEEP_CURSORS.get(wsql.schema, str(_ZERO_UUID))
     async with pool.acquire() as conn:
         rows = await conn.fetch(wsql.emit_marker_sweep, after)
     if not rows:
-        # An empty ordered read wraps the cursor immediately once (the
-        # §6 rotation's own semantics): the walk restarts on the next
-        # call, and this call performed zero per-flow work.
+        # Empty ordered read wraps the cursor to the start for the next call.
         _SWEEP_CURSORS[wsql.schema] = str(_ZERO_UUID)
         return 0
     repaired = 0
@@ -1493,11 +1422,8 @@ async def sweep_emit_markers(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
                 ):
                     repaired += 1
         except Exception as exc:
-            # One flow's malformed marker never aborts the others'
-            # repairs (D7's per-flow isolation): the bounded diagnostic
-            # stands in for the flow — NAMING the fault (the operator's
-            # own quarantine record) — and it is retried on a later
-            # selection, never dropped.
+            # One flow's malformed marker never aborts other flows' repairs:
+            # log a bounded diagnostic and retry on a later selection.
             logger.warning(
                 "wf.emit_marker_sweep_flow_failed",
                 flow_id=str(flow),
@@ -1510,8 +1436,8 @@ async def sweep_emit_markers(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
         # cursor even if a selected flow failed.
         _SWEEP_CURSORS[wsql.schema] = str(rows[-1]["flow_id"])
     else:
-        # A short selection resets the cursor to the start after its
-        # flows were offered (the §6 wrap shape).
+        # A short selection resets the cursor to the start after offering
+        # its flows.
         _SWEEP_CURSORS[wsql.schema] = str(_ZERO_UUID)
     if repaired:
         logger.warning(
@@ -1530,7 +1456,7 @@ async def fence_not_draining_parked_sources(
     child_id: JobId | None,
     child_step_key: str | None = None,
 ) -> int:
-    """The §5.4 loud refusal, run in the CALLER's failure-cascade
+    """Durable non-drainage refusal, run in the caller's failure-cascade
     transaction.
 
     The proof condition is precise and durable: the root terminal

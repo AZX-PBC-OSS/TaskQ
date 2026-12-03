@@ -1,6 +1,7 @@
 """The D4 capability-preflight negative controls: the catalog preflight
-compares EXACT definitions (``pg_get_indexdef``, normalized, full
-equality) — never substrings.
+validates exact index and constraint shapes structurally via ``pg_catalog``
+(``pg_index``, ``pg_class``, ``pg_am``, ``pg_attribute``, ``pg_constraint``,
+``pg_namespace``) and cast-/quote-agnostic expression checks — never substrings.
 
 The defect this control pins: the preflight's arbiter check was a
 five-NAME substring scan and the park-index check a three-token
@@ -10,20 +11,29 @@ wrong-column park index whose probe then plans a Seq Scan on jobs —
 was accepted by the preflight and failed only later, at feature use,
 in the claim's or the probe's own path. A same-name wrong object is
 exactly the shape ``CREATE INDEX IF NOT EXISTS`` cannot detect; the
-preflight's exact-definition equality is the enforcement point.
+preflight's structured catalog verification is the enforcement point.
 
-The constraint class (the final whole-diff review's finding, KF-2):
+The constraint class (any CHECK at all was the wrong question):
 the capacity table's CHECK check was a bare COUNT of ``contype='c'``
 rows — it accepted at least-two CHECK constraints of ANY body. The
 executed exploit on real PostgreSQL 18.7: drop both shipped CHECKs and
 recreate them under their ORIGINAL names as ``CHECK (true)`` — the
 preflight accepted, and PostgreSQL then accepted ``bound = 0`` and
 ``wake_generation = 0, handled_generation = 1``. The preflight now
-validates each required constraint by NAME, contype, and EXACT
-normalized body (``pg_get_constraintdef``, whitespace/quote/paren
-normalised), and the rotation singleton's whole shape the same way;
-a missing, renamed, wrong-contype, unparseable, or same-name
-wrong-body constraint is a refusal, never a pass.
+validates each required constraint by NAME, contype, validated state,
+constrained columns, and normalized body expression, and the rotation
+singleton's whole shape the same way; a missing, renamed, wrong-contype,
+unvalidated, unparseable, or same-name wrong-body constraint is a refusal,
+never a pass.
+
+The park guard is the same class one level up: the ``wf_emit_park_guard``
+function and trigger were checked by NAME only, so a disabled, replica-only,
+rebound-to-noop, AFTER/STATEMENT, wrong-column, or wrong-``WHEN`` guard was
+certified while permitting the ``scheduled -> pending`` promotion a bounded
+emit must never perform unreserved. The preflight now binds the trigger to
+the schema's own zero-argument guard function and validates enablement,
+timing, granularity, column event, and ``WHEN`` qualifier against the frozen
+migration.
 
 Each control: apply the real folded migration to a fresh schema,
 replace one object with a plausible wrong definition, reset the
@@ -31,9 +41,8 @@ capability cache (the connection-scoped verdict is a cached fact about
 the catalog's SHAPE — a replaced object must re-verify), and
 assert the REAL ``verify_emit_capacity_objects`` refuses with the
 typed capability error. The positive arm re-asserts the migrated
-schema's own definitions pass, so the constants cannot drift away from
-PostgreSQL's real ``pg_get_indexdef``/``pg_get_constraintdef`` output
-format without a red.
+schema's own definitions pass, so the structured checks cannot drift away
+from PostgreSQL's real catalog representation without a red.
 
 The cache's own law is pinned here too: a schema verified at the
 irreversible terminal ``bigint`` width serves every later preflight with
@@ -55,7 +64,8 @@ from urllib.parse import urlsplit, urlunsplit
 import asyncpg
 import pytest
 
-from taskq._ids import new_base62
+from taskq import _json
+from taskq._ids import new_base62, new_uuid
 from taskq.constants import SMALLINT_MAX
 from taskq.migrate import apply_pending
 from taskq.workflows._capability import (
@@ -82,8 +92,8 @@ async def test_preflight_accepts_the_real_migrated_definitions_exactly(
     pg_dsn: str,
 ) -> None:
     """The positive arm: the real migration's own object set satisfies the
-    exact-definition preflight — the constants track PostgreSQL's real
-    ``pg_get_indexdef`` output format (a format drift reds here)."""
+    structured catalog preflight — any drift against PostgreSQL's real
+    catalog representation reds here."""
     schema = "cap4_positive_probe"
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -103,9 +113,8 @@ async def test_preflight_accepts_the_real_migrated_definitions_exactly(
 async def test_preflight_refuses_a_wrong_same_name_arbiter(pg_dsn: str) -> None:
     """A five-expression arbiter that carries every arbiter NAME but
     drops ``claim_epoch``'s unique enforcement (a COALESCE-wrapped
-    ``claim_epoch + 0`` — the review's own wrong shape) must refuse
-    BEFORE any feature use: the real claim's ON CONFLICT would fail
-    42P10 against it."""
+    ``claim_epoch + 0``) must refuse BEFORE any feature use: the real
+    claim's ON CONFLICT would fail 42P10 against it."""
     schema = "cap4_wrong_arbiter"
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -158,9 +167,8 @@ async def test_preflight_refuses_the_stale_int4_arbiter_on_a_bigint_identity(
 
 async def test_preflight_refuses_a_wrong_same_name_park_index(pg_dsn: str) -> None:
     """A same-name park index over the wrong key columns (every
-    substring token present: the review's own wrong shape) must refuse —
-    its probe planned a Seq Scan on jobs and its candidate fell back to
-    the flow-nodes index."""
+    substring token present) must refuse — its probe planned a Seq Scan
+    on jobs and its candidate fell back to the flow-nodes index."""
     schema = "cap4_wrong_park_idx"
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -211,13 +219,13 @@ async def test_preflight_refuses_a_wrong_same_name_pending_index(pg_dsn: str) ->
 async def test_preflight_refuses_both_capacity_checks_recreated_as_check_true(
     pg_dsn: str,
 ) -> None:
-    """THE EXECUTED EXPLOIT (the review's own shape, on real PostgreSQL):
-    drop both shipped CHECK constraints and recreate them under their
-    ORIGINAL names as ``CHECK (true)``. The count-of-CHECKs preflight
-    accepted this (two CHECK constraints exist), and PostgreSQL then
-    accepted ``bound = 0`` and ``wake_generation = 0,
-    handled_generation = 1`` — the promotion-ordering invariant gone.
-    The preflight must refuse by name and body."""
+    """The executed exploit, on real PostgreSQL: drop both shipped CHECK
+    constraints and recreate them under their ORIGINAL names as ``CHECK
+    (true)``. A count-of-CHECKs preflight accepted this (two CHECK
+    constraints exist), and PostgreSQL then accepted ``bound = 0`` and
+    ``wake_generation = 0, handled_generation = 1`` — the
+    promotion-ordering invariant gone. The preflight must refuse by name
+    and body."""
     schema = "cap4_check_true_pair"
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -437,8 +445,8 @@ async def test_preflight_refuses_a_missing_park_index_with_the_typed_error(
     """A schema whose park index is absent (a dropped object / a drifted or
     partially migrated schema) must refuse through the typed capability
     error that names the migration — not leak a raw ``UndefinedTableError``
-    from the catalog read. The W1 fix moved this lookup to ``to_regclass``,
-    whose NULL must stay a fail-closed refusal."""
+    from the catalog read: the ``pg_index``/``pg_class``/``pg_namespace``
+    lookup's empty row must stay a fail-closed refusal."""
     schema = "cap4_missing_park_idx"
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -448,6 +456,103 @@ async def test_preflight_refuses_a_missing_park_index_with_the_typed_error(
         with pytest.raises(WorkflowWorkerCapabilityError, match="jobs_wf_emit_park_idx"):
             await verify_emit_capacity_objects(conn, schema)
         reset_emit_capability_cache(schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_preflight_refuses_a_not_valid_capacity_check(pg_dsn: str) -> None:
+    """A correctly spelled but unvalidated CHECK does not prove existing rows."""
+    schema = "cap4_not_valid_check"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        await conn.execute(
+            f'ALTER TABLE "{schema}".wf_emit_capacity '
+            "DROP CONSTRAINT wf_emit_capacity_bound_positive"
+        )
+        await conn.execute(
+            f'ALTER TABLE "{schema}".wf_emit_capacity '
+            "ADD CONSTRAINT wf_emit_capacity_bound_positive CHECK (bound > 0) NOT VALID"
+        )
+        reset_emit_capability_cache(schema)
+        with pytest.raises(WorkflowWorkerCapabilityError, match="not validated"):
+            await verify_emit_capacity_objects(conn, schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_preflight_refuses_a_primary_key_with_an_extra_column(pg_dsn: str) -> None:
+    """The capacity identity is exactly flow_id, not a wider composite key."""
+    schema = "cap4_wrong_primary_key"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        await conn.execute(
+            f'ALTER TABLE "{schema}".wf_emit_capacity DROP CONSTRAINT wf_emit_capacity_pkey'
+        )
+        await conn.execute(
+            f'ALTER TABLE "{schema}".wf_emit_capacity '
+            "ADD CONSTRAINT wf_emit_capacity_pkey PRIMARY KEY (flow_id, bound)"
+        )
+        reset_emit_capability_cache(schema)
+        with pytest.raises(WorkflowWorkerCapabilityError, match="PRIMARY KEY"):
+            await verify_emit_capacity_objects(conn, schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_preflight_refuses_a_deferrable_capacity_primary_key(pg_dsn: str) -> None:
+    """A same-column but deferrable PK cannot arbitrate the capacity upsert."""
+    schema = "cap4_deferrable_primary_key"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        await conn.execute(
+            f'ALTER TABLE "{schema}".wf_emit_capacity DROP CONSTRAINT wf_emit_capacity_pkey'
+        )
+        await conn.execute(
+            f'ALTER TABLE "{schema}".wf_emit_capacity '
+            "ADD CONSTRAINT wf_emit_capacity_pkey PRIMARY KEY (flow_id) DEFERRABLE"
+        )
+        with pytest.raises(asyncpg.PostgresError) as excinfo:
+            await conn.execute(
+                f'INSERT INTO "{schema}".wf_emit_capacity (flow_id, bound) '  # noqa: S608  # Why: fixed test schema identifier; the values are fixed literals.
+                "VALUES (gen_random_uuid(), 1) ON CONFLICT (flow_id) DO NOTHING"
+            )
+        assert excinfo.value.sqlstate == "55000", str(excinfo.value)
+
+        reset_emit_capability_cache(schema)
+        with pytest.raises(WorkflowWorkerCapabilityError, match="deferrable"):
+            await verify_emit_capacity_objects(conn, schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_preflight_refuses_a_same_key_park_index_with_a_broader_predicate(
+    pg_dsn: str,
+) -> None:
+    """The right keys do not make an over-broad partial index the exact-park index."""
+    schema = "cap4_broad_park_predicate"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        await conn.execute(f'DROP INDEX "{schema}".jobs_wf_emit_park_idx')
+        await conn.execute(
+            f'CREATE INDEX jobs_wf_emit_park_idx ON "{schema}".jobs '
+            "USING btree (((metadata->>'flow_id')::uuid), created_at, id) "
+            f"WHERE status = 'scheduled'::\"{schema}\".job_status"
+        )
+        reset_emit_capability_cache(schema)
+        with pytest.raises(WorkflowWorkerCapabilityError, match="jobs_wf_emit_park_idx"):
+            await verify_emit_capacity_objects(conn, schema)
     finally:
         reset_emit_capability_cache(schema)
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
@@ -540,7 +645,7 @@ async def test_preflight_accepts_public_schema_on_default_search_path_and_refuse
 async def test_preflight_accepts_a_quoted_schema_and_every_visibility_state(
     pg_dsn: str,
 ) -> None:
-    """The W1 fix's other visibility edges: a mixed-case schema (every schema
+    """Every ``search_path`` visibility state: a mixed-case schema (every schema
     token in the expected deparse needs quoting), reached through a
     ``search_path`` where it is NOT first (``public`` has no ``job_status``,
     so the type is still visible and deparse drops the qualifier), and then a
@@ -578,7 +683,7 @@ _CAPABILITY_CATALOG_READS: tuple[str, ...] = (
     "information_schema.columns",
     "pg_attribute",
     "pg_constraint",
-    "pg_get_indexdef",
+    "pg_index",
     "pg_proc",
     "pg_trigger",
 )
@@ -1200,3 +1305,228 @@ async def test_schema_reset_invalidates_every_connection_scope(pg_dsn: str) -> N
             await second.close()
         await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await admin.close()
+
+
+async def _seed_exact_parked_job(conn: asyncpg.Connection, schema: str) -> str:
+    """Insert an exact-parked ``scheduled`` workflow source row and return its id."""
+    park_id = str(new_uuid())
+    flow_id = str(new_uuid())
+    metadata = _json.dumps_str(
+        {
+            "flow_id": flow_id,
+            "blocking_reason": "backpressure",
+            "wf_deferral": {
+                "signal": "EmitBackpressure",
+                "consume_budget": False,
+                "attempt": 0,
+            },
+            "wf_emit_backpressure": {"version": 1, "page_width": 1, "bound": 2},
+        }
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: test-local schema identifier; all row values are $N-bound or fixed literals.
+        "(id, actor, queue, payload, status, max_attempts, retry_kind, "
+        "step_key, metadata, scheduled_at, fairness_key) "
+        "VALUES ($1, 'a', 'q', '{}', 'scheduled', 3, 'transient', 'src', "
+        "$2::jsonb, clock_timestamp(), $3)",
+        park_id,
+        metadata,
+        flow_id,
+    )
+    return park_id
+
+
+async def test_preflight_refuses_a_disabled_park_guard_trigger(pg_dsn: str) -> None:
+    """A disabled ``wf_emit_park_guard`` trigger still exists in ``pg_trigger``
+    under the expected name, yet allows a bare ``scheduled -> pending`` update
+    on an exact parked source without a winning reservation. Preflight must
+    refuse rather than certify a disabled guard."""
+    schema = "cap4_disabled_park_guard"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        park_id = await _seed_exact_parked_job(conn, schema)
+
+        # Premise: the migrated trigger actively blocks an unreserved transition.
+        with pytest.raises(asyncpg.PostgresError) as excinfo:
+            await conn.execute(
+                f"UPDATE \"{schema}\".jobs SET status = 'pending' WHERE id = $1",  # noqa: S608  # Why: fixed test schema identifier; row id is $1-bound.
+                park_id,
+            )
+        assert excinfo.value.sqlstate == "WF002"
+
+        await conn.execute(f'ALTER TABLE "{schema}".jobs DISABLE TRIGGER wf_emit_park_guard')
+        # The corruption is real: disabling the guard allows the forbidden transition.
+        await conn.execute(
+            f"UPDATE \"{schema}\".jobs SET status = 'pending' WHERE id = $1",  # noqa: S608  # Why: fixed test schema identifier; row id is $1-bound.
+            park_id,
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixed test schema identifier; row id is $1-bound.
+                park_id,
+            )
+            == "pending"
+        )
+
+        reset_emit_capability_cache(schema)
+        with pytest.raises(WorkflowWorkerCapabilityError, match="wf_emit_park_guard"):
+            await verify_emit_capacity_objects(conn, schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_preflight_refuses_a_park_guard_trigger_rebound_to_noop(
+    pg_dsn: str,
+) -> None:
+    """Recreating ``wf_emit_park_guard`` with the same trigger name and event
+    clauses but bound to a no-op function (while leaving ``wf_emit_park_guard()``
+    present in ``pg_proc``) satisfies independent name-only queries yet permits
+    the forbidden ``scheduled -> pending`` update. Preflight must verify
+    ``tgfoid`` binds directly to the schema's checked ``wf_emit_park_guard()``."""
+    schema = "cap4_rebound_park_guard"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        park_id = await _seed_exact_parked_job(conn, schema)
+
+        await conn.execute(
+            f'CREATE FUNCTION "{schema}".wf_emit_park_noop() RETURNS pg_catalog.trigger '
+            "LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$"
+        )
+        await conn.execute(f'DROP TRIGGER wf_emit_park_guard ON "{schema}".jobs')
+        await conn.execute(
+            f'CREATE TRIGGER wf_emit_park_guard BEFORE UPDATE OF status ON "{schema}".jobs '
+            "FOR EACH ROW WHEN (OLD.status = 'scheduled' AND NEW.status = 'pending') "
+            f'EXECUTE FUNCTION "{schema}".wf_emit_park_noop()'
+        )
+        # The corruption is real: the rebound trigger lets the bare promotion through.
+        await conn.execute(
+            f"UPDATE \"{schema}\".jobs SET status = 'pending' WHERE id = $1",  # noqa: S608  # Why: fixed test schema identifier; row id is $1-bound.
+            park_id,
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixed test schema identifier; row id is $1-bound.
+                park_id,
+            )
+            == "pending"
+        )
+
+        reset_emit_capability_cache(schema)
+        with pytest.raises(
+            WorkflowWorkerCapabilityError, match=r"wf_emit_park_guard.*wf_emit_park_noop"
+        ):
+            await verify_emit_capacity_objects(conn, schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("variant", "ddl_template"),
+    [
+        pytest.param(
+            "enable_replica",
+            'ALTER TABLE "{schema}".jobs ENABLE REPLICA TRIGGER wf_emit_park_guard',
+            id="enable_replica",
+        ),
+        pytest.param(
+            "enable_always",
+            'ALTER TABLE "{schema}".jobs ENABLE ALWAYS TRIGGER wf_emit_park_guard',
+            id="enable_always",
+        ),
+        pytest.param(
+            "after_update",
+            'CREATE TRIGGER wf_emit_park_guard AFTER UPDATE OF status ON "{schema}".jobs '
+            "FOR EACH ROW WHEN (OLD.status = 'scheduled' AND NEW.status = 'pending') "
+            'EXECUTE FUNCTION "{schema}".wf_emit_park_guard()',
+            id="after_update",
+        ),
+        pytest.param(
+            "for_each_statement",
+            'CREATE TRIGGER wf_emit_park_guard BEFORE UPDATE OF status ON "{schema}".jobs '
+            'FOR EACH STATEMENT EXECUTE FUNCTION "{schema}".wf_emit_park_guard()',
+            id="for_each_statement",
+        ),
+        pytest.param(
+            "wrong_column",
+            'CREATE TRIGGER wf_emit_park_guard BEFORE UPDATE OF queue ON "{schema}".jobs '
+            "FOR EACH ROW WHEN (OLD.status = 'scheduled' AND NEW.status = 'pending') "
+            'EXECUTE FUNCTION "{schema}".wf_emit_park_guard()',
+            id="wrong_column",
+        ),
+        pytest.param(
+            "unscoped_update",
+            'CREATE TRIGGER wf_emit_park_guard BEFORE UPDATE ON "{schema}".jobs '
+            "FOR EACH ROW WHEN (OLD.status = 'scheduled' AND NEW.status = 'pending') "
+            'EXECUTE FUNCTION "{schema}".wf_emit_park_guard()',
+            id="unscoped_update",
+        ),
+        pytest.param(
+            "wrong_when_qual",
+            'CREATE TRIGGER wf_emit_park_guard BEFORE UPDATE OF status ON "{schema}".jobs '
+            "FOR EACH ROW WHEN (OLD.status = 'pending' AND NEW.status = 'scheduled') "
+            'EXECUTE FUNCTION "{schema}".wf_emit_park_guard()',
+            id="wrong_when_qual",
+        ),
+        pytest.param(
+            "no_when_qual",
+            'CREATE TRIGGER wf_emit_park_guard BEFORE UPDATE OF status ON "{schema}".jobs '
+            'FOR EACH ROW EXECUTE FUNCTION "{schema}".wf_emit_park_guard()',
+            id="no_when_qual",
+        ),
+    ],
+)
+async def test_preflight_refuses_a_park_guard_trigger_with_wrong_contract(
+    pg_dsn: str, variant: str, ddl_template: str
+) -> None:
+    """Every clause of the frozen ``wf_emit_park_guard`` trigger contract —
+    origin-enabled state, BEFORE/ROW/UPDATE timing and granularity, ``OF status``
+    column event, and ``OLD.status = 'scheduled' AND NEW.status = 'pending'``
+    qualifier — must be validated structurally by preflight."""
+    schema = f"cap4_park_guard_{variant}"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        if variant not in {"enable_replica", "enable_always"}:
+            await conn.execute(f'DROP TRIGGER wf_emit_park_guard ON "{schema}".jobs')
+        await conn.execute(ddl_template.format(schema=schema))
+        reset_emit_capability_cache(schema)
+        with pytest.raises(WorkflowWorkerCapabilityError, match="wf_emit_park_guard"):
+            await verify_emit_capacity_objects(conn, schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_preflight_accepts_park_guard_with_commuted_when_operands(pg_dsn: str) -> None:
+    """Equivalent operand and conjunction ordering must not false-refuse a guard."""
+    schema = "cap4_park_guard_commuted_when"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        await conn.execute(f'DROP TRIGGER wf_emit_park_guard ON "{schema}".jobs')
+        await conn.execute(
+            f'CREATE TRIGGER wf_emit_park_guard BEFORE UPDATE OF status ON "{schema}".jobs '
+            "FOR EACH ROW WHEN ('pending' = NEW.status AND 'scheduled' = OLD.status) "
+            f'EXECUTE FUNCTION "{schema}".wf_emit_park_guard()'
+        )
+        park_id = await _seed_exact_parked_job(conn, schema)
+        with pytest.raises(asyncpg.PostgresError) as excinfo:
+            await conn.execute(
+                f"UPDATE \"{schema}\".jobs SET status = 'pending' WHERE id = $1",  # noqa: S608  # Why: fixed test schema identifier; row id is $1-bound.
+                park_id,
+            )
+        assert excinfo.value.sqlstate == "WF002"
+
+        reset_emit_capability_cache(schema)
+        await verify_emit_capacity_objects(conn, schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()

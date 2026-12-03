@@ -174,10 +174,7 @@ async def test_pin_2_dispatch_fence_refuses_post_cancel_claim(
     and the finalize fence are the other two). The leg refuses cleanly and
     the sweep re-derives (the asymmetry doctrine: a refused claim is
     re-derivable, a claimed one is not un-runnable). The RED scenario is the
-    fence dropped (recorded: ``.measurements/attack/B2-red-dispatch-fence.txt``
-    — the shipped claim re-claims the dead flow's child); the attack file
-    ``tests/attack_wf_dispatch_fence.py`` keeps the same contract on the
-    REAL backend path (``dispatch_batch`` over ``clean_jobs_app``).
+    fence dropped (the shipped claim re-claims the dead flow's child).
 
     The plan stays serviceable: the fence short-circuits on the step_key
     probe (vanilla rows evaluate no subplan) — this pin records the

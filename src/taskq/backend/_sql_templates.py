@@ -279,7 +279,6 @@ class SqlTemplates:
     retry_job: str
 
     # ── COPY FROM column lists ─────────────────────────────────────
-    copy_from_columns: tuple[str, ...]
     copy_enqueue_columns: tuple[str, ...]
     supports_on_conflict_do_select: bool = False
 
@@ -533,7 +532,7 @@ RETURNING (OLD.id IS NOT NULL) AS existed, NEW.*"""
 WITH upd AS (
     UPDATE "{s}".jobs
     SET status = 'succeeded',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         locked_by_worker = NULL,
@@ -583,7 +582,7 @@ SELECT upd.attempt FROM upd""",
 WITH upd AS (
     UPDATE "{s}".jobs
     SET status = 'failed',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         locked_by_worker = NULL,
@@ -733,7 +732,7 @@ retried AS (
 deadline_failed AS (
     UPDATE "{s}".jobs j
     SET status = 'failed',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         error_class = '{ERROR_CLASS_DEADLINE_EXCEEDED}',
@@ -851,7 +850,7 @@ SELECT * FROM retried UNION ALL SELECT * FROM deadline_failed""",
 WITH upd AS (
     UPDATE "{s}".jobs
     SET status = 'cancelled',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         locked_by_worker = NULL,
@@ -897,7 +896,7 @@ SELECT upd.attempt FROM upd""",
 WITH upd AS (
     UPDATE "{s}".jobs
     SET status = 'abandoned',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         error_class = '{CANCEL_ORIGIN_ABANDONED}',
@@ -1161,7 +1160,7 @@ deadline_cancelled AS (
     -- (no flow link / no step_key) are unaffected.
     UPDATE "{s}".jobs j
     SET status = 'cancelled',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         error_class = CASE WHEN j.cancel_phase = 2 THEN '{CANCEL_ORIGIN_FORCED}'
@@ -1181,7 +1180,7 @@ deadline_cancelled AS (
 deadline_failed AS (
     UPDATE "{s}".jobs j
     SET status = 'failed',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         error_class = '{ERROR_CLASS_DEADLINE_EXCEEDED}',
@@ -1353,7 +1352,7 @@ deadline_cancelled AS (
     -- terminal arms: the row's claim is released either way.
     UPDATE "{s}".jobs j
     SET status = 'cancelled',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         error_class = CASE WHEN j.cancel_phase = 2 THEN '{CANCEL_ORIGIN_FORCED}'
@@ -1375,7 +1374,7 @@ deadline_cancelled AS (
 max_attempts_failed AS (
     UPDATE "{s}".jobs j
     SET status = 'failed',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         error_class = '{ERROR_CLASS_MAX_ATTEMPTS_EXCEEDED}',
@@ -1407,7 +1406,7 @@ max_attempts_failed AS (
 deadline_failed AS (
     UPDATE "{s}".jobs j
     SET status = 'failed',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         error_class = '{ERROR_CLASS_DEADLINE_EXCEEDED}',
@@ -1621,7 +1620,7 @@ deadline_cancelled AS (
     -- is released either way.
     UPDATE "{s}".jobs j
     SET status = 'cancelled',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         error_class = CASE WHEN j.cancel_phase = 2 THEN '{CANCEL_ORIGIN_FORCED}'
@@ -1639,7 +1638,7 @@ deadline_cancelled AS (
 deadline_failed AS (
     UPDATE "{s}".jobs j
     SET status = 'failed',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         error_class = '{ERROR_CLASS_DEADLINE_EXCEEDED}',
@@ -1826,7 +1825,7 @@ released AS (
 deadline_failed AS (
     UPDATE "{s}".jobs j
     SET status = 'failed',
-        -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+        -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
         metadata = metadata - 'wf_emit_reservation',
         finished_at = clock_timestamp(),
         error_class = '{ERROR_CLASS_DEADLINE_EXCEEDED}',
@@ -1917,7 +1916,7 @@ UPDATE "{s}".jobs
 -- graph node or `__flow__` root belongs to `cancel_workflow_run`, which
 -- settles it against its ledger, so the generic verb matches nothing there.
 SET status = 'cancelled', finished_at = clock_timestamp(),
-    -- THE §2.4 TERMINAL REMOVES THE RESERVATION KEY: no key survives a terminal row for re-arm (a row without one is unchanged).
+    -- Terminal transition clears wf_emit_reservation so no reservation key survives for re-arm (rows without one are unchanged).
     metadata = metadata - 'wf_emit_reservation',
     error_class = '{CANCEL_ORIGIN_PENDING}'
 WHERE "{s}".jobs.id = $1 AND "{s}".jobs.status IN ('pending', 'scheduled')
@@ -2325,17 +2324,13 @@ WITH retried AS (
         result = NULL,
         result_size_bytes = NULL,
         result_expires_at = NULL,
-        -- THE MANUAL RE-ARM'S DEFENSIVE STRIP (§2.4): a manually re-armed
-        -- terminal row carries no old episode's keys into its new one —
-        -- the reservation key (a future promotion re-grants it), the
-        -- park marker family (blocking_reason / wf_deferral /
-        -- wf_emit_backpressure: a cancelled or fenced exact park must
-        -- restore an ORDINARY live row, or the claim/derived predicates
-        -- see a park no promotion owns and the row is permanently
-        -- unclaimable), any terminal-fence stamp, and the cooperative
-        -- cancel marks (a peer-cancelled or loop-exhausted workflow row
-        -- would otherwise look cancelled forever: the engine's terminal
-        -- conversion and the cancelled-claim recovery both read them).
+        -- Manual re-arm defensive strip: a manually re-armed terminal row
+        -- must not carry stale episode keys into its new attempt — clear the
+        -- reservation key (a future promotion re-grants it), the park marker
+        -- family (blocking_reason / wf_deferral / wf_emit_backpressure, so a
+        -- cancelled or fenced park restores as an ordinary claimable row),
+        -- any terminal-fence stamp, and cooperative cancel marks (otherwise
+        -- a peer-cancelled or loop-exhausted workflow row stays cancelled).
         metadata = metadata - 'wf_emit_reservation'
             - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
             - 'wf_not_draining'
@@ -2373,7 +2368,6 @@ reopened AS (
 )
 SELECT id, batch_id, EXISTS (SELECT 1 FROM reopened) AS reopened_batch FROM retried""",
             # ── COPY FROM column lists ─────────────────────────────────
-            copy_from_columns=COPY_FROM_COLUMNS,
             copy_enqueue_columns=COPY_ENQUEUE_COLUMNS,
             supports_on_conflict_do_select=False,
         )

@@ -3,14 +3,13 @@
 Checker-INDEPENDENT: pyright/ty are not present at runtime — the validator
 re-proves the wiring's totality from the compiled graph itself, in pytest,
 CI, and at worker boot. ~6 rules, each classified ERROR (the graph cannot
-be right if this fires) or WARNING (probably wrong, never a refusal — the
-zero-false-positive doctrine, §15.5: over-refusing valid graphs is the
-compile's version of over-rejection).
+be right if this fires) or WARNING (probably wrong, never a refusal —
+following the zero-false-positive principle so valid graphs are never
+over-rejected).
 
 
-* E1 acyclicity — OWNED UNCONDITIONALLY here (the §5.5 checker claim is
-  dead errata): a self-referential wiring reds here; the probe documenting
-  pyright's silence stays in this corpus.
+* E1 acyclicity — checked unconditionally here (type checkers do not reject
+  self-referential wirings at runtime).
 * E2 produced-never-consumed — a promise nobody consumes, nobody sunk, and
   nobody named terminal is the unconsumed residual (the Never-residual
   red): work that will never be acknowledged.
@@ -87,11 +86,9 @@ compile's version of over-rejection).
   Exit-returning body silently no-ops (the exit finalize is not the
   success-only store's seam). Refused at the wiring verb; re-proved
   here.
-* E20 cache-unverifiable-source (the round's AMENDMENT B) —
-  ``cache=True`` on a body whose own source is not verifiable is the
-  SILENTLY uncached step (the operator learns it from a missing hit).
-  Refused at the wiring verb on the same ``own_source`` read the
-  stamper shares; re-proved here.
+* E20 cache-unverifiable-source — ``cache=True`` on a body whose own source
+  is not verifiable would silently never cache. Refused at the wiring verb
+  on the same ``own_source`` read the stamper shares; re-proved here.
 * E22 skip-fan-out-source — ``skip=`` on a fan-out source (a node
   carrying ``map_item`` or ``map_arms``) is the run that wedges forever
   the first time the predicate returns true: the skip path never spawns
@@ -541,14 +538,11 @@ def _rule_consumer_compat(compiled: CompiledWorkflow) -> list[WorkflowValidation
             continue
         hints = body_hints(node.body)
         params = [v for k, v in hints.items() if k not in ("return", "ctx")]
-        # F3-4's fix — the zero-false- positive doctrine. the body's params map
-        # to the wired sources in ORDER (the wiring's own rule — node.args
-        # records the sources in signature order). The cross-product rejected
-        # the legitimate mixed signature — step(body, p, 3) for body(ctx, item:
-        # Report, page: int) — the page param compared against p's Report and
-        # refused, told to annotate the param that is annotated. The real
-        # mismatches still refuse; the data sources (the literals) need no
-        # compatibility check (the runtime codec coerces them).
+        # Map body parameters to wired promise sources in signature order
+        # (matching node.args) so mixed signatures like
+        # step(body, p, 3) -> body(ctx, item: Report, page: int) are not
+        # falsely rejected by cross-product comparison; literal data args are
+        # coerced at runtime.
         wired = [a for a in node.args if a[0] == "p"]
         # strict=True: a wiring with more promise sources than the
         # body's params is E10's own refusal (the rule below); the zip
@@ -747,15 +741,9 @@ def _element_compat(
 
 
 def _rule_ctx_annotation(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
-    """E9 (F3-1's fix — the PICKED DOOR): the body's ``ctx`` annotation
-    must BE :class:`StepContext` (or a subclass), or the
-    declared-unchecked Any/object. A FABRICATED ctx annotation (a
-    stand-in that CLAIMS the type it does not have) is the wiring-site
-    erasure: the checker verifies the body's ``ctx.*`` reads against the
-    LIE, every face reports clean. The conformance is verified at BUILD
-    — the annotation is verification, not documentation.
-
-    — the annotation is verification, not documentation."""
+    """E9: the body's ``ctx`` annotation must be :class:`StepContext` (or a
+    subclass), or explicitly unchecked ``Any``/``object``. Rejects fabricated
+    stand-in context annotations at build time."""
     from taskq.workflows.api._ctx import StepContext
 
     diagnostics: list[WorkflowValidationError] = []
@@ -829,12 +817,9 @@ def _rule_ctx_annotation(compiled: CompiledWorkflow) -> list[WorkflowValidationE
 
 
 def _rule_arity(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
-    """E10 (F3-2's fix — the ARITY GAP): the body's params (beyond ctx)
-    must match the wired sources' count. A body taking MORE params than
-    wired compiled + validated clean and the mismatch rode the RETRY
-    LADDER MID-FLOW (the TypeError at the body's invocation — the
-    run-time discovery of a wiring-time lie). The mismatch is a BUILD
-    refusal; the ladder never sees it.
+    """E10: the body's parameter count (beyond ``ctx``) must match the wired
+    source count so arity mismatches fail at build time rather than raising
+    ``TypeError`` on the retry ladder mid-flow.
 
     The
     declared count reads the body's ACTUAL signature
@@ -1313,18 +1298,12 @@ def _rule_cache_exit_body(compiled: CompiledWorkflow) -> list[WorkflowValidation
 
 
 def _rule_cache_unverifiable_source(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
-    """E20 (the UNVERIFIABLE-SOURCE PRECONDITION — the cache-fixes
-    round's AMENDMENT B, the import-probe's #3): ``cache=True`` on a body
-    whose own source is not verifiable (a builtin, a partial, an exec'd
-    fragment whose slice cannot be proven its own) is the SILENTLY
-    uncached step. The address requires the code-version canon —
-    module + qualname + the body's own source, through the same
-    :func:`taskq.workflows.api._hints.own_source` read the claim path's
-    stamper shares — and an unreadable source made the runner log
-    ``step-cache-unaddressable`` and cache NOTHING: the wiring accepted
-    cache=True, every run re-executed the body, and the only trace was a
-    log line the operator never reads (the operator learned the face
-    from a MISSING HIT — the defect the loud face exists to refuse). The
+    """E20: ``cache=True`` on a body whose own source cannot be verified
+    (a builtin, a partial, or an ``exec`` fragment) would silently never
+    cache. The cache address requires module + qualname + source via
+    :func:`taskq.workflows.api._hints.own_source`, so an unreadable source
+    is refused at build time instead of logging ``step-cache-unaddressable``
+    at runtime and re-executing on every run. The
     wiring verb refuses on the same read (deterministic — the claim
     path's hash reads the same source through the same seam, so no
     false-positive risk); this rule re-proves the fence from the
@@ -2184,15 +2163,11 @@ def _rule_actor_queue_cohort(compiled: CompiledWorkflow) -> list[WorkflowValidat
 
 
 def _rule_carrier_type(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
-    """E8: the loop's CARRIER-TYPE declaration, ENFORCED (the carrier-type rule —
-    the attack-audit's "recorded, never enforced" finding): the declared
-    ``carry_type=`` (or the model instance passed as ``initial=``, whose
-    own type IS the declaration) vs the body's ``Refine[...]`` feedback
-    type — both pydantic models and unrelated means the loop threads a
-    carry the body cannot receive. Unenforceable when undeclarable (no
-    model declared — a scalar/dict initial, or an unresolvable body
-    hint): the zero-false-positive doctrine — a guess is never
-    rejected."""
+    """E8: enforce the loop's carrier-type declaration — compare the declared
+    ``carry_type=`` (or the model instance passed as ``initial=``) against
+    the body's ``Refine[...]`` feedback type. When both are unrelated Pydantic
+    models, fail validation; when either is undeclared or unresolvable, allow
+    it without false positives."""
     from types import UnionType
     from typing import get_args, get_origin
 

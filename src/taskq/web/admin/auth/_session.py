@@ -107,6 +107,11 @@ async def require_logout_csrf(request: Request, session_manager: "SessionManager
         )
 
 
+def error_redirect(base_path: str) -> RedirectResponse:
+    """Redirect back to the admin base path with a generic authentication error."""
+    return RedirectResponse(url=f"{base_path}?error=authentication+failed", status_code=302)
+
+
 def _logout_route(  # pyright: ignore[reportUnusedFunction]  # Why: registered by both sso factories (saml.py, oidc.py) via their router decorators — the same checker-invisible registration the previous per-factory handlers carried.
     session_manager: "SessionManager",
     base_path: str,

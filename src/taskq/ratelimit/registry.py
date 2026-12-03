@@ -211,6 +211,42 @@ def _ref_display(ref: "str | KeyedRateLimitRef | KeyedReservationRef") -> str:
     return f"{type(ref).__name__}({ref.base_name})"
 
 
+#: The public config fields that make two primitives the same declaration.
+#: ``name`` is compared separately by :func:`_same_config`.
+_TOKEN_BUCKET_CONFIG_FIELDS: Final[tuple[str, ...]] = (
+    "capacity",
+    "refill_per_second",
+    "backend",
+    "ttl",
+    "keyed",
+)
+
+_SLIDING_WINDOW_CONFIG_FIELDS: Final[tuple[str, ...]] = (
+    "limit",
+    "window",
+    "backend",
+    "style",
+    "ttl",
+)
+
+#: The reservation identity that survives the rebind. The schema is EXCLUDED: a
+#: reservation is declared at module import (the settings' schema unknowable
+#: there) and the worker's registration rebinds the live entry to the
+#: deployment's schema (the rebind doctrine) — a same-config differing-schema
+#: re-register is one reservation meeting its own rebind, never a conflict. A
+#: differing ``keyed``/``lock_lease`` is materially different (the fleet-reclaim
+#: mark, the heartbeat's extension).
+_RESERVATION_CONFIG_FIELDS: Final[tuple[str, ...]] = ("slots", "lease", "keyed", "lock_lease")
+
+
+def _same_name_and_fields(
+    a: TokenBucket | SlidingWindow | ConcurrencyReservation,
+    b: TokenBucket | SlidingWindow | ConcurrencyReservation,
+    fields: tuple[str, ...],
+) -> bool:
+    return a.name == b.name and all(getattr(a, field) == getattr(b, field) for field in fields)
+
+
 def _same_config(
     a: TokenBucket | SlidingWindow | ConcurrencyReservation,
     b: TokenBucket | SlidingWindow | ConcurrencyReservation,
@@ -222,49 +258,17 @@ def _same_config(
     comparison), so two distinct instances built from the same config
     (e.g. a module re-imported under ``importlib.reload``, or a config
     reconstructed on worker restart) would never compare equal via
-    ``==``.  Compares only the public, immutable config surface,  not
-    internal state such as cached Lua scripts or the in-memory bucket.
+    ``==``.  Compares only the public, immutable config surface — the
+    ``*_CONFIG_FIELDS`` tuples that also drive ``rate_limit_config_diff`` —
+    never internal state such as cached Lua scripts or the in-memory bucket.
     """
     if isinstance(a, TokenBucket) and isinstance(b, TokenBucket):
-        return (
-            a.name == b.name
-            and a.capacity == b.capacity
-            and a.refill_per_second == b.refill_per_second
-            and a.backend == b.backend
-            and a.ttl == b.ttl
-        )
+        return _same_name_and_fields(a, b, _TOKEN_BUCKET_CONFIG_FIELDS)
     if isinstance(a, SlidingWindow) and isinstance(b, SlidingWindow):
-        return (
-            a.name == b.name
-            and a.limit == b.limit
-            and a.window == b.window
-            and a.backend == b.backend
-            and a.style == b.style
-            and a.ttl == b.ttl
-        )
+        return _same_name_and_fields(a, b, _SLIDING_WINDOW_CONFIG_FIELDS)
     if isinstance(a, ConcurrencyReservation) and isinstance(b, ConcurrencyReservation):
-        # the identity that survives the rebind — ``(name, slots, lease, keyed,
-        # lock_lease)``. The schema is EXCLUDED: a reservation is declared at
-        # module import (the settings' schema unknowable there) and the
-        # worker's registration rebinds the live entry to the deployment's
-        # schema (the rebind doctrine) — a same-config differing-schema
-        # re-register is one reservation meeting its own rebind, never a
-        # conflict. A differing ``keyed``/``lock_lease`` is materially
-        # different (the fleet-reclaim mark, the heartbeat's extension).
-        return (
-            a.name == b.name
-            and a.slots == b.slots
-            and a.lease == b.lease
-            and a.keyed == b.keyed
-            and a.lock_lease == b.lock_lease
-        )
+        return _same_name_and_fields(a, b, _RESERVATION_CONFIG_FIELDS)
     return False
-
-
-#: The reservation-config fields the duplicate-name law compares (the
-#: schema deliberately absent — the rebind owns it; see
-#: :func:`_same_config`).
-_RESERVATION_CONFIG_FIELDS: Final[tuple[str, ...]] = ("slots", "lease", "keyed", "lock_lease")
 
 
 def _reservation_config_diff(a: ConcurrencyReservation, b: ConcurrencyReservation) -> list[str]:
@@ -280,21 +284,20 @@ def _reservation_config_diff(a: ConcurrencyReservation, b: ConcurrencyReservatio
     return differing
 
 
-def _rate_limit_config_diff(
+def rate_limit_config_diff(
     a: "TokenBucket | SlidingWindow", b: "TokenBucket | SlidingWindow"
 ) -> list[str]:
-    """The FIELD NAMES (with their values) the two rate-limit primitives
-    differ on — the reservation face's own rule (mirrored here):
-    the refusal names the field, never a values-only repr dump (the
-    default repr is an address, not a diagnosis)."""
-    differing: list[str] = []
+    """Return ``"field: a_val vs b_val"`` entries for each differing config field."""
     if type(a) is not type(b):
-        differing.append(f"type: {type(a).__name__} vs {type(b).__name__}")
-        return differing
-    for field_name in ("capacity", "refill_per_sec", "window", "burst", "schema"):
-        a_val = getattr(a, field_name, None)
-        b_val = getattr(b, field_name, None)
-        if a_val is not None and b_val is not None and a_val != b_val:
+        return [f"type: {type(a).__name__} vs {type(b).__name__}"]
+    fields = (
+        _TOKEN_BUCKET_CONFIG_FIELDS if isinstance(a, TokenBucket) else _SLIDING_WINDOW_CONFIG_FIELDS
+    )
+    differing: list[str] = []
+    for field_name in fields:
+        a_val = getattr(a, field_name)
+        b_val = getattr(b, field_name)
+        if a_val != b_val:
             differing.append(f"{field_name}: {a_val!r} vs {b_val!r}")
     return differing or ["config fields are identical (a state or identity difference)"]
 
@@ -528,7 +531,7 @@ class RateLimitRegistry:
                 return
             raise ValueError(
                 f"rate-limit name already registered with a different config: "
-                f"{name!r} ({'; '.join(_rate_limit_config_diff(existing, primitive))}), "
+                f"{name!r} ({'; '.join(rate_limit_config_diff(existing, primitive))})"
             )
         self._rate_limits[name] = primitive
         logger.debug(

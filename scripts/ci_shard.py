@@ -24,13 +24,9 @@ forces pytest to import the module before ``pytest_collection_modifyitems``
 deselects it, which executes ``tests/system_e2e/_wf_app.py`` and pollutes
 the global workflow registry (colliding with ``examples/deep_research.py``).
 
-Directories belonging exclusively to other lanes stay out: the OPT-IN lanes
-(``tests/e2e`` behind ``--e2e``, ``tests/otel_validation`` behind
-``--otel-validation`` — flags the sharded legs never pass) and the ``perf``
-tier. ``perf`` is not an opt-in lane: no flag gates ``tests/perf``, and its
-tests carry ``load_sensitive`` so they are marker-eligible in the serial lane —
-but no CI lane owns the directory today (whether and where ``perf`` gets one is
-a CI-owner decision). This constant is what keeps it out, not a flag.
+Directories belonging exclusively to opt-in lanes stay out: ``tests/e2e``
+behind ``--e2e`` and ``tests/otel_validation`` behind ``--otel-validation``,
+flags the sharded legs never pass.
 
 Usage: ``python scripts/ci_shard.py --shard 1 --total 4`` → the paths, one per
 line, for that shard. ``--verify`` prints the per-shard weight totals.
@@ -51,9 +47,9 @@ _DB_FIXTURES = re.compile(
 )
 _TEST_DEF = re.compile(r"^\s*(?:async\s+)?def test_", re.M)
 #: Nested directories owned exclusively by opt-in lanes (``--e2e`` and
-#: ``--otel-validation``) and the perf tier. System-e2e is different: its
-#: load-sensitive subset belongs to the serial shards, which pass its flag.
-_DEDICATED_LANE_DIRS = frozenset({"e2e", "otel_validation", "perf"})
+#: ``--otel-validation``). System-e2e is different: its load-sensitive subset
+#: belongs to the serial shards, which pass its flag.
+_DEDICATED_LANE_DIRS = frozenset({"e2e", "otel_validation"})
 #: The fixed cost of a module that provisions its own database, in test-equivalents.
 _DB_SETUP_WEIGHT = 20
 

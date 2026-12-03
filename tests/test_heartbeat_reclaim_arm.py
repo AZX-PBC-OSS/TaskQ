@@ -1127,8 +1127,7 @@ def test_ops_footgun_registry_names_the_inversion_trap() -> None:
     ``docs/guides/ops.md``'s footgun registry is the project's
     misconfiguration registry and already carries the SIBLING trap (the
     lower-bound row: "heartbeat_timeout set below one heartbeat
-    interval"); docs-contract pins are house style
-    (tests/test_max_concurrent_docs_contract.py). The inversion row is
+    interval"). The inversion row is
     one table line: name the knob, name the lease, say the knob never
     governs. A runtime warning at dispatch is the stronger fix (the
     ``actors-on-unconsumed-queues`` boot-warning precedent); this pin

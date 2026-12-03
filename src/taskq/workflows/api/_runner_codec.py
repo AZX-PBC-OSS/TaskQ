@@ -525,22 +525,6 @@ def truncation_marker(raw: object) -> tuple[bool, object]:
     return True, mapping["__truncated__"]
 
 
-def result_truncation(raw: object) -> int | None:
-    """The RAW row's truncation count: the marker when the envelope is the
-    bounded collect's TRUNCATED shape with a positive ``int`` count,
-    ``None`` otherwise (a None raw, a plain envelope, a body's own dict, a
-    malformed marker). The decode's unwrap drops the markers from the
-    consumer's value — THIS seam is how the reads recover the count (the
-    runner's detail re-read keys on it: ``detail_home`` says the full
-    collect lives on the children's own result rows)."""
-    carries, marker = truncation_marker(raw)
-    if not carries:
-        return None
-    if isinstance(marker, int) and not isinstance(marker, bool) and marker > 0:
-        return marker
-    return None
-
-
 # ── the typed boundary is complete (the typed boundary): a param's
 # annotation — bare model, list, union, generic — re-validates the jsonb
 # round-trip's value. The collect's dicts reached the body raw and the

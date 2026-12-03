@@ -828,8 +828,6 @@ async def test_rollup_cost_gate_index_driven(
         "review, never edit it silently"
     )
 
-    # the band is a run-scoped, head-stamped artifact — the in-place write_text
-    # was the torn-write race + the unstamped rumor.
     write_band_artifact(
         "wf-rollup-band.json",
         {
@@ -2579,6 +2577,80 @@ async def test_wf_progress_sampler_emits_derived_node_states(
     ]
     assert len(blocked_obs) == 1 and blocked_obs[0].value == 5, (
         f"TaskQWorkflowBlockedStuck selector state='blocked' did not match: {observations}"
+    )
+
+
+@pytest.mark.integration
+async def test_a_fired_join_that_is_held_remains_blocked(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+) -> None:
+    """A fired join's retained marker does not hide its later human hold."""
+    from taskq.workflows._sql_status import WORKFLOW_PROGRESS_SQL  # pyright: ignore[reportPrivateUsage]  # Why: the leader gauge's own derivation is under test.
+
+    flow_id = await seed_flow(wf_conn, wf_schema, workflow="held_fired_join")
+    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="approval", deps=0)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET metadata = metadata || jsonb_build_object('hold', $2::text) WHERE id = $1",
+        join_id,
+        str(new_uuid()),
+    )
+
+    rows = await wf_conn.fetch(WORKFLOW_PROGRESS_SQL.format(schema=wf_schema))
+    counts = {
+        (str(row["workflow"]), str(row["state"])): int(row["count"])
+        for row in rows
+        if row["workflow"] == "held_fired_join"
+    }
+    assert counts == {("held_fired_join", "blocked"): 1}
+
+
+@pytest.mark.integration
+async def test_retrying_a_failed_parent_leaves_the_join_blocked_until_it_fires(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """Retry re-arms the parent; the still-waiting join remains alert-visible."""
+    from taskq.workflows._sql_status import WORKFLOW_PROGRESS_SQL  # pyright: ignore[reportPrivateUsage]  # Why: the leader gauge's own derivation is under test.
+    from taskq.workflows.api._runner_exit import retry_workflow_node
+
+    flow_id = await seed_flow(wf_conn, wf_schema, status="failed", workflow="retry_join")
+    parent_id = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="parent")
+    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="join", deps=1)
+    await seed_edge(wf_conn, wf_schema, join_id, parent_id, flow_id)
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'failed' WHERE id = $1", parent_id
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET metadata = metadata || jsonb_build_object('blocking_reason', 'failed_parent') "
+        "WHERE id = $1",
+        join_id,
+    )
+
+    async def blocked_count() -> int:
+        rows = await wf_conn.fetch(WORKFLOW_PROGRESS_SQL.format(schema=wf_schema))
+        return sum(
+            int(row["count"])
+            for row in rows
+            if row["workflow"] == "retry_join" and row["state"] == "blocked"
+        )
+
+    assert await blocked_count() == 1
+    reopened = await retry_workflow_node(
+        module_pg_pool, schema=wf_schema, flow_id=flow_id, node_key="parent"
+    )
+
+    assert reopened == 1
+    assert await blocked_count() == 1
+    assert (
+        await wf_conn.fetchval(
+            f"SELECT metadata->>'blocking_reason' FROM \"{wf_schema}\".jobs WHERE id = $1",
+            join_id,
+        )
+        == "join"
     )
 
 

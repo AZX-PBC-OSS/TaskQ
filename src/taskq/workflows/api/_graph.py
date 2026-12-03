@@ -24,7 +24,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Concatenate, Final, cast, get_args, get_origin, overload
+from typing import TYPE_CHECKING, Any, Concatenate, cast, get_args, get_origin, overload
 
 from pydantic import BaseModel
 
@@ -391,12 +391,6 @@ def _refuse_skipped_fan_out_source(source_node: object, *, what: str) -> None:
     )
 
 
-#: the handle's term fields (the capacity surface the ``@app.actor``
-#: handle carries — the surface's axes; the ``capacity_owner="code"`` opt-in is
-#: the fourth).
-_HANDLE_TERM_FIELDS: Final = ("max_concurrent", "reservations", "result_ttl", "capacity_owner")
-
-
 def _capped_handle_of(body: object) -> WorkflowActor | None:
     """The wired body's ``WorkflowActor`` handle WHEN it carries capacity
     terms (the subject — "a capped body"); ``None`` when the body is
@@ -522,10 +516,9 @@ class WorkflowBuildError(TypeError):
 
 
 class Exit[T]:
-    """the TYPED EARLY-EXIT SENTINEL (§17.1 — the None-end's
-    sanctioned escape): a body returns ``Exit(payload)`` to
-    TERMINAL-SUCCEED the node with a typed result now — the workflow's
-    answer is decided, the remaining downstream graph does not run.
+    """Typed early-exit sentinel: a body returns ``Exit(payload)`` to
+    terminal-succeed the node with a typed result immediately so the workflow's
+    answer is decided and the remaining downstream graph does not run.
 
     * the RUNNER UNWRAPS IT: the exited node terminal-succeeds with the
       Exit's payload as its typed result (a plain ``T`` return is the
@@ -632,19 +625,12 @@ class GateDecl:
     validate warning ("a workflow that waits forever on a human") read —
     the gate is COMPILE-VISIBLE, not discovered at runtime.
 
-    the TIMER-POLICY DISPOSITION (recorded — the alignment audit's
-    finding, the don't-pay law): ``on_timeout="fail"`` is the v1 arm
-    and its face is the CLOSED UNION's ``Expired`` MEMBER (the
-    amendment — the expiry is a VALUE, not an exception): the wait site
-    RETURNS ``Expired`` and the body MATCHES the fail-close arm (the
-    checker forces it); a body that WANTS the failure raises
-    :class:`taskq.exceptions.SignalTimeoutError` ITSELF off the member.
-    The other arms (``resume_with_default`` / the timer's own
-    ``escalate``) are recorded LATER (the docs' timer section names the
-    deferral + the sanctioned body-level composition: match the member,
-    return the default or enqueue the escalation yourself) — this field
-    records the AUTHOR'S DECLARATION for the compile-time surfaces (the
-    Mermaid face, the docs), it does not introduce a second runtime
+    Timer-policy semantics: ``on_timeout="fail"`` returns the closed union's
+    ``Expired`` value rather than raising; bodies that want a failure raise
+    :class:`taskq.exceptions.SignalTimeoutError` when matching ``Expired``.
+    Other arms (``resume_with_default`` / ``escalate``) are recorded on the
+    declaration for compile-time surfaces (such as Mermaid) without
+    introducing a second runtime path.
     vocabulary.
 
     the DOUBLE-TIMEOUT PRECEDENCE (the law, the timeout is DECLARED in

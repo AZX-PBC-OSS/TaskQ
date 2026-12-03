@@ -231,8 +231,8 @@ include = ["/src/taskq", "/examples", "/README.md", "/LICENSE", "/pyproject.toml
 line-length = 100
 target-version = "py312"
 src = ["src", "tests", "examples"]
-# F1 (the certifier's finding): the append-only measurement corpus's probe
-# scripts are captured artifacts, not linted source — they stay out of the gate.
+# The append-only measurement corpus's probe scripts are captured artifacts,
+# not linted source — they stay out of the gate.
 extend-exclude = [".measurements/**"]
 
 [tool.ruff.lint]
@@ -289,8 +289,14 @@ ignore = [
 #
 # `uuid_utils.uuid7` is banned alongside `uuid4` so callers go through
 # `new_uuid()`/`new_job_id()` (which return a stdlib `uuid.UUID`, not
-# `uuid_utils.UUID`) rather than re-deriving the conversion; `_ids.py` itself
-# is the single allowlisted call site, below.
+# `uuid_utils.UUID`) rather than re-deriving the conversion; the one call in
+# `_ids.py` carries a line-scoped `# noqa: TID251` so the ban stays active on
+# every other line of that file.
+#
+# Ruff enforces the UUIDv7 ban repo-wide; `src/ruff.toml` adds the
+# stdlib-`json` ban for the library source tree only (tests and scripts use
+# stdlib `json` legitimately). No file-level `TID251` ignore exists anywhere
+# under `src/`.
 #
 # Python 3.14 added `uuid.uuid7()` to the stdlib, but this project supports
 # 3.12+, so `uuid_utils` remains the correct source. If the floor ever moves to
@@ -310,10 +316,9 @@ ignore = [
 # The ergonomics abstraction check: the same shape — a fixed-argv grep over the
 # repo's own surface paths (no user input; the check IS the grep).
 "tests/test_wf_ergonomics_contract.py" = ["S603", "S607"]
-# The one sanctioned `uuid_utils.uuid7()` call site: `new_uuid()` is the seam
-# every other module goes through, so the ban cannot apply to its definition.
-"src/taskq/_ids.py" = ["TID251"]
-# Same rationale — schema name validated against _IDENT_RE; all
+# The `uuid_utils.uuid7()` call inside `new_uuid()` carries a line-scoped
+# `# noqa: TID251` (the seam's definition), so no file under `src/` is exempt.
+# The e2e suite's SQL: schema name validated against _IDENT_RE; all
 # user-supplied values use $N parameter binding.
 "tests/e2e/**" = ["S608"]
 # Same rationale as tests/e2e: the f-strings' ONLY interpolation is the
@@ -326,15 +331,10 @@ ignore = [
 # caller-controlled value uses $N parameter binding. The file's SQL is the
 # audit-trail red-team's own setup and assertion DDL (test-local triggers).
 "tests/test_audit_redteam.py" = ["S608"]
-# The fleet executor's pins (the evidence-integrity round): the SAME
-# shape — the f-strings' ONLY interpolation is the module fixture's
-# schema identifier, values all $N-bound.
+# The fleet executor's pins: the SAME shape — the f-strings' ONLY
+# interpolation is the module fixture's schema identifier, values all
+# $N-bound.
 "tests/test_worker_execution_seam.py" = ["S608"]
-# The wf fixtures' head_sha() helper + the coverage gate + the head-stamp
-# verifier: fixed-argv git probes of the repo's own state (the
-# head-stamp law's provenance check; no user input reaches a command line).
-"scripts/check_wf_coverage.py" = ["S603", "S607"]
-"scripts/verify_evidence_heads.py" = ["S603", "S607"]
 # The runner pins' packs: the same shape — the f-string's ONLY interpolation
 # is the module fixture's schema identifier (module_pg_schema), values all
 # $N-bound.
@@ -472,19 +472,12 @@ ignore = [
 # fixture builds; all user-supplied values use $N parameter binding. The
 # shared seed helpers live in _wf_fixtures (the composed-fixture home);
 # the pin files split by pin family (finalize/sweep/fork/units/_schema/
-# perf-bands/ledger). S311: timing jitter in the race pins. S607: the
-# head-stamp law's head_sha() helper — a fixed-argv git probe of the
-# repo's own state (the evidence-integrity round; no user input).
-"tests/_wf_fixtures.py" = ["S608", "S607", "S603"]
-# The redlog guard's scoping probes git the same fixed-argv way (the
-# head-sha read + the off-by-one's diff probe + the captures'-home
-# trackability check — the repo's own state, never user input).
-"tests/test_fv_redlog_guard.py" = ["S603", "S607"]
+# perf-bands/ledger). S311: timing jitter in the race pins.
+"tests/_wf_fixtures.py" = ["S608"]
 "tests/test_wf_schema_migration.py" = ["S608"]
 "tests/test_wf_progress_persistence.py" = ["S608"]
 "tests/test_wf_progress_emission.py" = ["S608"]
 "tests/test_wf_progress_faces.py" = ["S608"]
-"tests/progress_numbers_run.py" = ["S608"]
 "tests/test_wf_progress_gate_cures.py" = ["S608"]
 "tests/test_wf_crashed_terminal_wedge.py" = ["S608"]
 "tests/test_wf_finalize_pins.py" = ["S608", "S311"]
@@ -926,7 +919,6 @@ markers = [
 #   uv run pytest tests/test_retry_after_header_sniffing.py \
 #       tests/test_failure_taxonomy_classifier.py \
 #       tests/test_retry_classifier_composition.py \
-#       tests/test_retry_sniffing_docs_contract.py \
 #       --gremlins --gremlin-executor=subprocess --gremlin-report=console
 paths = [
     "src/taskq/exceptions.py",
@@ -1016,6 +1008,39 @@ exclude_lines = [
     "@abstractmethod",
 ]
 
+[tool.vulture]
+# The dead-code gate (make dead-code).
+#
+# src only: every test module is collected by pytest and every fixture is
+# consumed by a decorator or a test signature, so including tests/ would only
+# produce whitelist entries for consumers vulture cannot see.
+#
+# The floor is vulture 2.16's own confidence scale, measured against this tree:
+#   90  unused imports (ruff's F401 already covers these)
+#   100 unreachable code, and unused function ARGUMENTS — the reason for
+#       ignore_names below
+#   60  unused functions, methods, classes, attributes, properties, module
+#       variables: the dead-symbol class this gate exists for, but at that
+#       confidence every consumer vulture cannot see reports as dead —
+#       Pydantic/dataclass fields, the public workflow API called from outside
+#       this repo, Typer commands, Protocol signatures. Gating at 60 needs a
+#       several-hundred-name whitelist, which is worse than no gate.
+# 80 keeps the 90/100 classes and drops the 60 soup. The 60-class triage is a
+# human pass (`uv run --no-sync vulture --min-confidence 60` + `git grep`),
+# which is how the dead symbols this floor cannot see get found and deleted.
+paths = ["src/taskq"]
+min_confidence = 80
+# Structural-protocol parameters. A Protocol method's signature IS its
+# contract: the names must match the external callable's keyword surface
+# (Azure's TokenCredential.get_token, docker-py's with_tmpfs_mount, Starlette's
+# add_exception_handler), and the stub body that would "use" them does not
+# exist. Three entries, each a signature vulture cannot see a consumer for.
+ignore_names = [
+    "tenant_id",
+    "container_path",
+    "exc_class_or_status_code",
+]
+
 [dependency-groups]
 dev = [
     "anyio>=4.14.2",
@@ -1028,13 +1053,6 @@ dev = [
     "hypothesis>=6.157.1",
     "itsdangerous>=2.2.0",
     "jsonschema>=4.26.0",
-    # The stranded-reason vocabulary invariant's markdown units are driven
-    # by markdown-it-py's block token/line map (the tests import it
-    # directly, so it is declared here rather than ridden transitively);
-    # the floor matches the locked version the scanner's spans are
-    # derived from. The docs BUILD's parser stays Python-Markdown via
-    # mkdocs below — that parser exposes no line map to drive spans from.
-    "markdown-it-py>=4.2.0",
     "mkdocs>=1.6.1",
     "mkdocs-material>=9.7.7",
     "mkdocstrings[python]>=1.0.6",
@@ -1048,7 +1066,12 @@ dev = [
     "opentelemetry-sdk>=1.30.0",
     "pip-audit>=2.10.1",
     "pyright>=1.1.411",
-    "pytest>=9.1.1",
+    # Capped below 9.2: xdist 3.8 (still the newest release) writes the
+    # loadgroup suffix to ``item._nodeid`` while pytest 9.2's ``Node.nodeid``
+    # reads ``self._id``, so no declared ``xdist_group`` reached the scheduler
+    # and every grouped test was split across workers. Lift the cap once an
+    # xdist release reads pytest 9.2's node ID.
+    "pytest>=9.1.1,<9.2.0",
     "pytest-asyncio>=1.4.0",
     "pytest-cov>=7.1.0",
     "pytest-gremlins>=1.9.0",
@@ -1060,6 +1083,8 @@ dev = [
     "respx>=0.23.1",
     "ruff>=0.16.5",
     "testcontainers[postgres,redis]>=4.14.2",
+    # The dead-code gate's toolchain; the gate's policy is [tool.vulture] above.
+    "vulture>=2.16",
 ]
 # The negative type-probe corpus's checkers, pinned EXACTLY: the probes'
 # MUST_ERROR markers are asserted against specific checker releases (a

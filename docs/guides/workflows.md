@@ -1,4 +1,4 @@
-# Workflows — the DAG engine (`taskq[flows]`)
+# Workflows — the DAG engine (`taskq-py[flows]`)
 
 > **START HERE, newcomer:** the five-minute path is the next section —
 > wire a DAG, run it, read the result, one fence. After it, this page is
@@ -129,19 +129,11 @@ fan-out → [Event pipelines](event-pipeline.md); what you get vs the
 other orchestrators → [the pattern catalog](patterns.md). The rest of
 this page is the machinery those fences ride.
 
->
-> **The reader's key**: `§N` references this page's own
-> sections. "P3 rule N" is the engine's
-> own rulebook (see the design docs under `docs/design/`; the layer's
-> SPEC — the built truth, the kill list, the adoption pitch, the LATER
-> rows — is [docs/design/workflows-spec.md](../design/workflows-spec.md)).
-
 The workflow engine turns a fan-out/fan-in shape into queue rows with a
 counter and a ledger: fork N children atomically, join when the ledger
 says they are done, fire exactly once, deliver the declared consumers.
 Nothing here is a second task system — every workflow row IS a `jobs` row,
-dispatched by the vanilla claim path, and every invariant below is pinned
-by a test that can fail (the pin inventory at the foot of this page).
+dispatched by the vanilla claim path.
 
 ```python
 import taskq.workflows as wf
@@ -149,7 +141,7 @@ import taskq.workflows as wf
 
 THE IMPORT LAW: `import taskq` never imports this package. The only
 sanctioned entry is `import taskq.workflows` by a caller that opted into
-the `taskq[flows]` extra. The engine is core-deps-only (tors, asyncpg,
+the `taskq-py[flows]` extra. The engine is core-deps-only (tors, asyncpg,
 uuid_utils); the extra exists as the operator-facing opt-in marker.
 
 ## The join-wait representation
@@ -995,7 +987,7 @@ HELD signals delete with the flow — nothing will ever deliver them (the
 wait site is terminal) — while a LIVE flow's holds are never touched
 (the deliver/resolve/expire arms own those).
 
-## THE WORKER EXECUTION — the queue is the runtime, in production
+## The worker execution — the queue is the runtime, in production
 
 A workflow row IS a `jobs` row, and the vanilla claim path dispatches it
 — but a claimed row is work only if the claiming worker can RESOLVE the
@@ -1059,7 +1051,7 @@ The stranded detector's `workflow_root_missing` reason is the witness on
 the run's surviving rows; the remedy is the runbook's
 restore-or-quarantine recovery, never a worker knob.
 
-### THE WORKFLOW-ONLY WORKER — how the worker imports definitions
+### The workflow-only worker — how the worker imports definitions
 
 The worker imports definitions through `--actors`, the only registration
 mechanism the boot has: the module at `module:attr` is IMPORTED, and that
@@ -1109,10 +1101,10 @@ steps only. The refusal (`nothing to dispatch … refusing to boot`) names
 both ingredients — the actor registry and the workflow app — and stays
 for a module with genuinely neither.
 
-### THE SPLIT PLACEMENT — one actor, one queue (the design law)
+### The split placement — one actor, one queue (the design law)
 
 `actor_config` is keyed by actor name: ONE queue per actor, the estate's
-own law. A flow's heterogeneous placement (§9.1 — a source on `default`,
+own law. A flow's heterogeneous placement (a source on `default`,
 a chain on `gpu`) is therefore expressed with **distinct actor names per
 queue** — the chain's gpu step is a gpu-named actor:
 
@@ -1137,7 +1129,7 @@ loudly (the boot refuses, the drift-guard precedent; the error names the
 fix). The override-warning path (one queue silently winning) is dead by
 construction.
 
-### THE CAPACITY SURFACE — the declared admission terms
+### The capacity surface — the declared admission terms
 
 `@app.actor()` and `wf.step()` both accept the vanilla actor surface's
 capacity fields — and, beside them, the vanilla enqueue's `priority=`
@@ -1283,7 +1275,7 @@ per actor, the estate's own law — so the capacity is the ACTOR's, not
 the node's: give the differing node its own actor name (the error's
 message names the fix).
 
-### THE QUEUE-DEFAULT TRAP — declare the queue your workers run
+### The queue-default trap — declare the queue your workers run
 
 Every wiring verb's queue default is `"default"` (`step`'s
 `queue=`, the map's `map_queue=`, the `RouteArm`'s fallback, the chain's
@@ -1477,9 +1469,9 @@ the eternal wait (the warning class) · **W2** the unknown queue (a queue
 no actor declares and TASKQ_QUEUES does not name — the warning class;
 the worker-boot fail-fast stays the runtime door).
 
-## THE DEPS SEAM — the body's dependency door (the DI capability)
+## The deps seam — the body's dependency door (the DI capability)
 
-### THE BODY'S THREE INPUT CHANNELS (one table, one place)
+### The body's three input channels (one table, one place)
 
 A body's parameters arrive through THREE distinct channels — the
 convention is positional, and every wiring question ("why is my param
@@ -1786,78 +1778,7 @@ On the worker-hosted door, the structured log events
 `worker_id` is an identity, never a metric dimension (the metric cardinality
 contract), so per-worker attribution is the log line's job.
 
-## The pin inventory
-
-Every invariant above is pinned by a test that can fail: each
-pin's proof is a REAL mutation of the shipped engine (a guard flipped, a
-statement mutated, a resolver swapped), observed and recorded. The
-families:
-
-| file | family |
-| --- | --- |
-| `tests/test_wf_schema_migration.py` | the schema round: the three-file lock-class split, the partial-index doctrine, the import law, the dispatch exclusion |
-| `tests/test_wf_finalize_pins.py` | the finalize family: the deps fingerprint (pin 1), the rowcount gate (6), the attempt fence (13), the gremlin guards (23: the `>= 0` flip; 24: the flow-status leg) |
-| `tests/test_wf_sweep_pins.py` | the sweep family: the post-cancel fire refusal (2+5), the misnamed child (8), held-row exclusivity (4), the phantom reaper (15), the empty join (17), the dispatch fence (2's claim leg), the sweep-arm wiring (21), the bounded reducer cache (22) |
-| `tests/test_wf_fork_pins.py` | the fork family: the id-collision (18), fork atomicity (19), the outbox drain exactly-once (20) |
-| `tests/test_workflows_ledger_pins.py` | the ledger family: the double-run (1), the lost-completion window (2), the concurrent claim (3), the run-key replay (4), the claim-atomic window (5), the terminal-atomic split-write (6), the map-children arbiter (7) |
-| `tests/test_wf_engine_units.py` | the in-process pins: the seam-only generation (10), redact-before-persist (11), the canonical hash (12), the deadlock budget (14), body-from-definition (16) |
-| `tests/test_wf_propagation_pins.py` | the propagation family: the stranded join (pin 1), the peer-cancel record (pin 2), the collect exhaustion fan-in + the ts ordering (pin 3), the skip's zero ledger rows (pin 4), the mid-ladder composition (pin 5), the sweep's crash-window heal (pin 6), the policy validator (pin 7) |
-| `tests/test_wf_loop_pins.py` | the loop family: the two walls (the budget's paused-blind arm, the iteration cap's advance-shared guard), the carry's frozen-at-spawn single-apply (the typed carry at iteration 0, the resume's exact sequence), the advance/exhaust statements' claim fence (the zombie strike), the union return's named failure, the exhaustion's honest count, the waits-forever warning, the carrier-type's registration refusal, the held iteration's invisibility |
-| `tests/test_wf_hitl_pins.py` | the HITL family: the hold/resume contract, the deliver's CAS, the timed hold's expiry, the cancel cascade's hold leg |
-| `tests/test_wf_phase3_cure_pins.py` | the phase's cure pins: the typed early-exit sentinel, the manual resume, the map-join consumption door, the hold and loop blockers' fixes |
-| `tests/test_wf_progress_emission.py` + `test_wf_progress_faces.py` + `test_wf_progress_persistence.py` | the progress family: the emission op's typed gate (the validated dump is the record), the coalesce cadence + the constant rows, the auto projections' counted trims, the two-channel persistence, the faces' contracts |
-| `tests/typeprobe/` | the negative type probes (pyright + ty, the CI `type-probes` gate) |
-| `tests/test_wf_perf_bands.py` | the perf bands: the 1000-child fan-out tx, the join-fire latency, the enqueue/dispatch noise bands, the edge-join scale curve (the refit + the 100k-edge plan assert) |
-| `tests/test_wf_step_cache_pins.py` | the cross-run cache family: the hit (the body runs ONCE across runs; the receipt on the node row), the success-only law (a failed body's key never squats), the TTL's expiry (the scaled clock: expired is a miss, the re-fill beats the corpse), the CAS (two concurrent misses, ONE winner), the typed decode at the hit, the address's code sensitivity (the stale-code face dead), the wiring refusals (the TTL without the opt-in, the non-positive TTL, the gather), the retention arm's fresh/expired split + the disable sentinel |
-| `tests/test_wf_timer_pins.py` | the durable-timer family: the at-least wake (never early, the receipt's arithmetic), the slot's release (the held representation, the ledger's `awaited`), the crash-mid-wait durability (the successor's sweep fires the wake), the cancel interplay (the hold dies with the flow), the Expired/timer orthogonality (both named outcomes fan in), the resolve boundary's refusal (the clock is the only resolver) |
-| `tests/test_wf_versioning_pins.py` | the versioning-contract family: the redeploy face (the adopt at the next node claim + the stamps proving WHICH code ran each row), the mid-wait redeploy (the wake re-enters the NEW body, the replay law across the deploy) |
-| `tests/test_wf_otel_pins.py` | the wf-otel family: the run span (the root + the ambient link, the attribute contract, the lifecycle events, the terminal's status), the step spans (the children in-process, the fleet door's per-process root, the attribute contract), the ladder's scrubbed failure (the retried/terminal routes, the DSN canary), the deferral/hold/fork/join events, the crashed face, the no-op law (telemetry off, the provider absent), the rows-identical parity |
-
-The schema pins' homes: the schema-pin file (`tests/test_workflows_schema_pins.py`)
-was folded — its pins live in
-`tests/test_wf_schema_migration.py` (the schema/lock-class/import families)
-and `tests/test_wf_perf_bands.py` the cost bands' pins); no pin was dropped.
-
-| `tests/test_wf_maintenance_liveness.py` | the liveness core: the failed arm gates on live UNRESOLVED work (the 149-siblings scenario, observed live; the wedge-fix-stands regression) |
-| `tests/test_wf_emit_tx_pins.py` | the emit tx: the kill-storm at every statement window (zero re-emitted, zero lost), the between-pages kill, the zombie fence, the map_index discipline |
-| `tests/test_wf_source_terminal_fence.py` | the source-terminal fences: the 30-sweep premature-terminal probe (no worker — nothing terminalizes), the mutation probe's teeth, the source-terminal subject |
-| `tests/test_wf_router_pins.py` | the router: both totality doors + the flips, the route through the certified fork, the end-to-end author surface, the loud refusal's row |
-| `tests/test_wf_emit_backpressure_pins.py` | the backpressure law: the no-fit page refuses immediately — the typed `EmitBackpressure` raised before any child/edge/cursor write, the refused page writes nothing (the unbounded variant's blow-out captured as a failing run), admission lands only on a retry after the worker's committed progress frees capacity, the wide-page refusal, the workflow-level declare end to end (saturation is a park — never a ladder failure — and the resume replays from the cursor) |
-| `tests/test_wf_crashed_terminal_wedge.py` | THE TERMINAL-CRASH SEMANTICS: the corpse derives the failed-class terminal (it derived `running` forever before the fix), the wedged root heals on ONE maintenance pass, the mutation pin (the assertion fails on a corpse the heal cannot land — the no-op-maintenance mutant), the reclaim-input asymmetry (the ledger's attempt-level crash stays live), the zombie-audit structural pin (the liveness spellings) |
-| `tests/test_wf_progress_gate_cures.py` | the progress gate's cures: the VALIDATED dump is the record (the lax-pydantic string hole), the buffer door is private + the public op validates, the pct domain CHECK is real at the storage domain, the auto class's drop record, the failure-class ROUTING per class (3 deterministic legs + the transient leg), the poison record kills ITSELF loudly — never its mates |
-
-## The ergonomic contract
-
-The API's bar is **"first-try correct, no boilerplate, IDE
-autocompletion resolves the wiring."** The authoring session's paper
-cuts are standing law. The disposition ledger — every cut, its
-disposition, and the re-test that proves it closed — is recorded with
-the engine's evidence runs; the counts live there and nowhere else
-(this page carries no arithmetic of its own). Each remedy's CONTRACT:
-
-| Paper cut (the stumble) | The remedy's contract | Landed in |
-| --- | --- | --- |
-| "Nothing runs after the join" | A join's user reducer body is spelled **in the wiring** — the fan-in node IS the reducer; its consumers dispatch as normal steps | flow API |
-| "No sequencing — a depth-3 DAG didn't fit one flow" | Sequencing is dataflow: consume a node's promise downstream and it dispatches strictly after; nested maps compile | flow API |
-| "`deliver()` dropped my payload" | The signal row CARRIES the payload; the resumed body reads it | HITL |
-| "A second hold on the same name exploded" | A new hold mints a NEW epoch — the identity is the hold epoch, not the name; the same signal can hold again | HITL |
-| "The guard was decided at create time" | Skip guards are evaluated **at dispatch**, against the flow's state | flow API |
-| "My holds ate the retry budget" | RESUME-NOT-RETRY: a hold's resume consumes NO ladder attempts — the ladder counts failures only; each resume is still a claim, so it spends crash headroom ([retries.md §12](retries.md#12-crash-vs-shutdown-what-happens-to-the-attempt-count)) | HITL |
-| "The parent came from splitting a string" | The parent is a COLUMN; bad node-key spelling is refused at compile, never mis-derived (this engine — verified) | the core |
-| "`create_flow` took no input" | The run carries its input; bodies read `ctx.input` | flow API |
-| "Everything was a dict at the boundary" | Bodies are annotated; the compile reads the annotations; an unannotated actor is a compile error | flow API |
-| "The collect result was raw rows" | Fan-in bodies receive DECODED results; a skipped child arrives as a typed absorbed item — never silently missing | flow API |
-| "No `drive(until=…)`" | The driver takes `until="held" \| "terminal"` — no hand-rolled dispatch-poll loops | loops |
-| "The ladder laddered everything" | Each node takes `retry=` (the transient/permanent classifier) + `max_attempts` | flow API |
-| "jsonb decoded differently on every path" | Read paths decode once, through the estate's JSON seam | flow API |
-| "No way to read the flow's answer" | The flow result surface: by id, decoded | flow API |
-
-The two spike-hygiene nits (a vestigial join arg; a module-constant
-SCHEMA) have no repo counterpart — the engine carries the parent as a
-column, the registry is instance-owned, and the schema is
-settings-driven (`TaskQSettings.schema_name`, validated at render).
-
-## §1 — The flow API: the concept
+## The flow API: the concept
 
 `taskq.workflows` now ships the authoring surface: **plain types for
 data, `Promise[T]` for wiring**. A workflow is a build function — SYNC
@@ -1895,7 +1816,7 @@ and PURE — that SPELLS the graph by dataflow:
   nodes whose step keys NAME their arm
   (`<source>.item:<module.qualname>`), and the join feeds the
   downstream wiring like any node's — FORK, FAN BACK IN at the next
-  step (the barrier, §1's barrier section below).
+  step (the barrier section below).
   `map_source(source, {A: fn_a, B: fn_b})` is the same verb's dict
   form — one machinery, two spellings;
   **The route attaches to a wired source node** (the constraint stated
@@ -1920,7 +1841,7 @@ non-list value fails the source deterministically on attempt 1 with
 `error_class='RouterNotTotal'` — nothing routes, and `[]` remains the
 honest empty-corpus return. There is no per-value arm dispatch on a plain
 step: routing ONE union value is the chain step's in-body `Route`
-(the §router below — `Route({EnrichOutcome.OK: "score", …})`, the
+(see the router section below — `Route({EnrichOutcome.OK: "score", …})`, the
 total-over-the-outcome-enum fence at declaration time); inside a graph
 body, match the union yourself and return the arm's product.
 - `sink(...)` is the explicit fire-and-forget (RECORDED in the compiled
@@ -2084,7 +2005,7 @@ returned re-pends with no claim ceiling and never spends the ladder,
 though the re-run's claim still spends crash headroom — see
 [retries.md §12](retries.md#12-crash-vs-shutdown-what-happens-to-the-attempt-count).
 
-### THE CONTROL-FLOW SIGNALS (the same typed signals the vanilla bodies raise)
+### The control-flow signals (the same typed signals the vanilla bodies raise)
 
 A workflow body raising `taskq.exceptions.Snooze` or `RetryAfter` does
 NOT ladder — the signals are the body's control flow, never a failure —
@@ -2185,7 +2106,7 @@ re-issue runbook (a fresh `run_key`) is the alternative when the
 re-drive is not wanted — the idempotent absorbs make the re-issue's
 re-execution safe.
 
-## §2 — The type contract
+## The type contract
 
 The wiring's typing story has TWO faces, and both are load-bearing:
 
@@ -2199,7 +2120,7 @@ The wiring's typing story has TWO faces, and both are load-bearing:
    table in the API reference). A graph that typechecks AND validates
    is pinned clean by BOTH; a mutation of either face fails its own pin.
 
-### THE TWO FACES — what each one owns (the honest boundary)
+### The two faces — what each one owns (the honest boundary)
 
 The mechanism shipped in the verbs is probe-proven (the type-mechanism
 corpus, `wf_generic_step_negative_types.py`, on both pinned checkers):
@@ -2239,7 +2160,7 @@ is the DECODED-payload compat. Read the gate's error as the handle-flow
 law; read validate()'s refusal as the payload law; neither report
 subsumes the other.
 
-## §3 — Fan-out & reduce: the one-flow shape
+## Fan-out & reduce: the one-flow shape
 
 The common pipeline — fan-out N independent steps, reduce into a join,
 cascade downstream — is spelled (never glued):
@@ -2331,7 +2252,7 @@ node's ladder is this plain doubling). A rehearsal's worst-case wall
 budget for `max_attempts=N` is therefore the sum of the first N−1
 doublings plus each attempt's own run time.
 
-## §3b — Child flows: a step spawns a sub-flow and joins its result
+## Child flows: a step spawns a sub-flow and joins its result
 
 The map's fork fans out inside ONE flow. When the sub-work is another
 WHOLE flow — the agent spawning sub-investigations, each a real run the
@@ -2622,7 +2543,7 @@ parent↔child links the rows carry: the parent's page links each child
 flow's run page, a child's page links its parent — the identity faces
 the child line landed, surfaced.
 
-## §9 — Loops & back-edges
+## Loops & back-edges
 
 `wf.loop(name, body, *, initial, carry_type, until, max_iterations,
 budget_s, on_exhausted, escalates_to, gates)` — the loop is v1; the
@@ -2726,7 +2647,7 @@ never write.
 The driver (`drive(flow_id, until="held" | "terminal")`) is bounded —
 `max_ticks` fences the hang.
 
-## §10 — The streaming source & the chain
+## The streaming source & the chain
 
 A "source sync" — a paged upstream whose run executes a body that is a
 **paged generator**: fetch page → `ctx.emit_batch(children, cursor=…)`
@@ -2783,7 +2704,7 @@ it is not a fire at all. The 30-sweep probe (a mid-stream death, then
 `firable=0`, zero join-wait rows — the join machinery is inert in this
 design.
 
-### THE REFUTED-CLAIM DISCIPLINE: `map_index` is load-bearing
+### The refuted-claim discipline: `map_index` is load-bearing
 
 The per-record identity rides **`map_index`, stamped at emit** (with the
 record's `trace_id`). The certified fork's idempotency key
@@ -2906,13 +2827,13 @@ payload, `map_index` and trace riding forward.
 ### The typed route at the GRAPH level
 
 The chain's route is the per-record stream's router. The GRAPH DSL has
-its own face of the same machinery — `route(promise, arms)` (§1's
+its own face of the same machinery — `route(promise, arms)` (the flow API's
 typed route): the union MEMBERS key the arms, the per-arm placement
 rides `RouteArm`, the arm bodies receive the DECODED typed models, and
 the children's rows ARE graph nodes feeding the derived join (the
 fan-back-in the chain cannot spell). The arm contract is EXACT: each
 arm body declares ITS OWN member on the item param — a superclass (or
-an unrelated model) is the build refusal (E15's exact-member law, §1).
+an unrelated model) is the build refusal (E15's exact-member law).
 The totality fence is the same
 vocabulary at both levels, at THREE doors: the wiring verb's refusal
 (missing/unknown members, NAMED), the validator's
@@ -2931,7 +2852,7 @@ both levels.
 **The chain is the per-record stream** — a route arm per outcome, at
 most one child per step, no fan-in, no join; pick it when every record
 flows ALONG ONE PATH and the arms are the branching. **The DAG is the
-shared shape** — `step`/`gather`/`map_source` wiring (§3) with real
+shared shape** — `step`/`gather`/`map_source` wiring with real
 fan-in joins: pick it when independent results CONVERGE (a reducer
 consuming two parents, a `gather`'s all-upstream join, a map's
 collected join). **The typed route (`route`) is the
@@ -2944,7 +2865,7 @@ migration: a fan-in spelled as a chain has NOWHERE to put the second
 parent (the chain's finalize forks at most one child — the convergence
 is unwritable), and a route spelled as a DAG arm drags the whole graph
 into the per-record stream where the shared joins never fire. The two
-compose — the chain's records fan OUT of a `chain_source` (§10's emit
+compose — the chain's records fan OUT of a `chain_source` (the emit
 tx) into any downstream DAG node, and a chain step's body can be the
 consumer of an upstream `gather`: the stream is the row source, the
 graph is the convergence.
@@ -2963,7 +2884,7 @@ truth from the rows without it. Partial success as an AUTHORED ROUTE is
 the ergonomic answer: route the degraded outcome to a fallback step and
 the run succeeds with the degraded records visibly on their own route.
 
-### THE MIGRATION PATH: from the actor's ad-hoc children to the chain
+### The migration path: from the actor's ad-hoc children to the chain
 
 The TaskQ-native pattern this replaces — an actor body dispatching its
 own child jobs ad hoc (the hand-rolled "spawn a follow-up job per
@@ -2990,17 +2911,12 @@ ad-hoc children that must remain in the NATIVE queue (no flow) keep
 their no-lineage semantics — the migration is opt-in per workload, not
 a fleet conversion.
 
-The bands (measured on the built code): the
-emit tx's p50 stays single-digit ms per page (3.2–8.1 ms across the
-five captured runs; the max TAIL reaches 20.6 ms on the loaded-box
-capture — the artifacts' own range, the figures' truth), and the
+The emit transaction's p50 stays single-digit ms per page, and a
 chain-shaped dispatch backlog costs the same ms-class as plain jobs at
-200 chains — the streaming source adds ONE bounded tx per page, not per
-record. See `perf-evidence-workflows-streaming.md` and the captures it
-cites (the range is every
-captured run, never the friendliest).
+200 chains — the streaming source adds one bounded transaction per page,
+not per record.
 
-## §4 — HITL: humans are rows
+## HITL: humans are rows
 
 `ctx.wait_signal((Approval, Escalate), timeout_s=…, tool=…, args=…,
 reason=…)` — THE TYPED WAIT. The tuple form is the typed wait (PEP 604
@@ -3257,10 +3173,7 @@ the ladder counts `failed` only. The shared-counter variant (2 holds +
 max_attempts=3 = terminal failure with zero retries) is the defective
 shape, named for the operator.
 
-The hold→resume latency band is measured and pinned in
-`perf-evidence-workflows.md`.
-
-## §4b — The durable timer: the clock is a resolver
+## The durable timer: the clock is a resolver
 
 "Remind them tomorrow" is a hold whose RESOLVER IS THE CLOCK:
 `ctx.wait_until(when, key=…)` — the body sleeps, the run survives, the
@@ -3380,7 +3293,7 @@ The machinery, and the laws each piece carries:
   and `TimerWake` are orthogonal in one flow (a human gate's
   fail-close beside a clock's wake fan in as two named outcomes); a
   mid-wait REDEPLOY re-enters the NEW body on the wake's resume (the
-  versioning contract, §6). In a LOOP the timer shares the answer
+  versioning contract). In a LOOP the timer shares the answer
   queue's cursor — the ONE-wait-per-iteration shape law (W5) reads a
   conditional timer exactly as a conditional `wait_signal`.
 
@@ -3396,7 +3309,7 @@ to mean what you said; a naive one is accepted for continuity and reads
 as UTC. (A `float` of seconds keeps the relative face — the DB clock's
 own `now` is its base.)
 
-## §5 — Progress: the nodes report
+## Progress: the nodes report
 
 A workflow body reports its own progress: `await ctx.progress(75, "page
 3/4", {"page": 3})` — `pct` (int 0..100 or None), `message` (chars-capped
@@ -3473,16 +3386,13 @@ would block on a display question).
   contract), and — when the ring pruned past a reconnecting cursor — a
   NAMED `resync` frame (the partial mode + the state payload): the
   display converges, never a silent empty-success.
-- the run display:
-  `taskq.workflows._progress_read.run_display(pool, wsql, flow_id)` —
+- the run display: `run_display(pool, wsql, flow_id)` —
   the ledger-derived states with the progress inside (the explorer's
-  data contract); `keyed_display(display)` renders it name-first. The
+  data contract); `keyed_display(display)` renders it name-first. Both are
+  public API of the workflows package:
+  `from taskq.workflows import keyed_display, run_display`. The
   `wsql` is the runner's own statement bag (`runner.wsql` — the
-  `FlowRunner` builds it from the schema); the display plumbing is an
-  ENGINE INTERNAL by the package's own surface law, so the import is
-  from its submodule — the documented path
-  (`from taskq.workflows._progress_read import keyed_display,
-  run_display`), never from the root namespace. See
+  `FlowRunner` builds it from the schema). See
   `docs/guides/progress.md`'s executable fence.
 - the gauge: workflow-dimensioned ONLY (the `_other_` collapse) —
   **per-child progress is NEVER a metric label series**; it lives in the
@@ -3504,7 +3414,7 @@ vocabulary cannot sprout: the kind set is closed at the emit path and by
 the storage CHECK).
 ---
 
-## §6 — The in-flight versioning contract
+## The in-flight versioning contract
 
 **The decision — the registry-is-truth contract:** a REDEPLOYED
 definition is adopted by the in-flight runs at their NEXT NODE CLAIM.
@@ -3556,7 +3466,7 @@ same claim-time resolution — the pin covers the second):
   the next iteration (and the resumed one) runs the NEW code. If the body
   SPAWNS, the iteration's (or map item's) unkeyed child run keys are derived
   by whichever release executes it — the loop body's `<key>.iter<i>` and the
-  map item's `<key>.item<m>` (§3b's per-iteration/per-item key, and the
+  map item's `<key>.item<m>` (the per-iteration/per-item key, and the
   spawn-key upgrade note in [Upgrading](upgrading.md)). An iteration or item
   that re-runs across the redeploy can mint its unkeyed children once more.
   Drain the run, or cancel-and-restart it, when a duplicated child side
@@ -3576,12 +3486,10 @@ same claim-time resolution — the pin covers the second):
 
 **The snapshot-per-run design:** pinning each
 run's code AT CREATE (the create stamps the definition snapshot, the
-run reads its own snapshot forever) is the LATER design — it re-derives
-the compile-time registry discipline and is recorded in
-[the spec's open LATER rows](../design/workflows-spec.md) (§8), not
-shipped. Until it lands, the registry-is-truth contract above is THE
-behavior — rely on the stamps to see it, and on cancel-restart to
-escape it.
+run reads its own snapshot forever) is not shipped yet — it would
+re-derive the compile-time registry discipline. Until it lands, the
+registry-is-truth contract above is THE behavior — rely on the stamps
+to see it, and on cancel-restart to escape it.
 
 **The versioning wedge** (know it before you
 rename): because the CURRENT registry is the only body source, a
@@ -3744,7 +3652,7 @@ package emits its own spans at the wf lifecycle's points, with the SAME
 machinery and the SAME laws (no new otel machinery, no new metrics):
 
 - **The RUN span** — `run {workflow}` (INTERNAL): one per
-  [`taskq.workflows.run`](#1-the-flow-api-the-concept) call. It is
+  [`taskq.workflows.run`](#the-flow-api-the-concept) call. It is
   a **root** (`new_root=True`, the producer-link pattern): linked, never
   parented, to the ambient trace — a caller's own span is not held open
   for the run's lifetime, the link is the correlation. Created at the
@@ -3828,7 +3736,7 @@ imported in THAT process to validate and drive the hold's payload.
 - **The live transport** — SSE (`/taskq/api/runs/{id}/stream`): every frame is a revisioned FULL snapshot; the seq-cursor drops stale frames; `Last-Event-ID` (EventSource supplies it for free on reconnect) continues the cursor and the next frame carries the whole state — **the reconnect never loses state**. The stream re-checks the admin session every poll — a session revoked MID-STREAM ends the stream at the next tick (the same law `/sse/{topic}` keeps; a verifier error or a hung verifier fails closed). An UNKNOWN run id is a `404` at subscribe (the same subscribe-time refusal `/sse/{topic}` gives an unknown topic) — a run that exists but has no node rows yet still streams. The page sets `suppress_refresh=True` (the meta refresh would destroy the live SVG).
 - **The no-JS story, stated honestly**: the no-JS surface is the SERVER-RENDERED INITIAL SNAPSHOT (the state at page load, from the same grouped query the boot JSON carries). No interactive no-JS mode is invented; without JS the page is a snapshot, and says so where the live badge would be.
 
-## §7 — the diagnosis runbook
+## The diagnosis runbook
 
 A workflow is stuck. The order of questions:
 
@@ -3842,7 +3750,7 @@ A workflow is stuck. The order of questions:
    - The reclaim sweep repends a lapsed row (or crashes it past the attempt budget) within `TASKQ_SWEEP_INTERVAL` (default 30 s) — **but only while a leader is up.** A lapsed lease with no live worker stays `running` until one returns: if the whole fleet died, the rows wait, and the FIRST 3am fix is to bring a worker back. Confirm the death from the record: `taskq job events <job_id>` carries one `state_change` row with `reason: lock_expired` and the dead worker's id per reclaim.
    - The timers' face: a node waiting on a typed signal (a hold) is NOT running — `taskq flows holds <run_id>` names the hold with its DEADLINE (the wake time: when the timeout fires, the body's `Expired` arm runs). A hold with no deadline is the W1 warning's subject (step 2).
 
-## §7.1 — the operator's rows: the `wf_*` tables and the closed vocabularies
+### The operator's rows: the `wf_*` tables and the closed vocabularies
 
 Every workflow fact is a row in the same database; the CLI and the explorer are conveniences over these tables, and at 3am the raw query is always reachable. The tables (all in your schema, default `taskq`):
 
@@ -3874,7 +3782,7 @@ Every workflow fact is a row in the same database; the CLI and the explorer are 
 - The run status is DERIVED from the node rows: `running` (any node live or a cancel in flight) → `failed` (any unabsorbed failure) → `blocked` (any hold, join-wait, or blocked row) → `complete` → `cancelled` → `pending`. The root row's own `status` is a CACHE of this derivation.
 - `metadata.blocking_reason` (why a pending row cannot be claimed): `join` — a HEALTHY join-wait (fires when its parents finalize); `failed_parent` — a parent reached a failure terminal (`failed`, `crashed`, `abandoned`), either on a non-absorbing (fail-closed) edge or as the terminal-flow fence's attribution on an absorbing edge (the parent's id and step key are stamped beside it in `metadata.failed_parent` / `metadata.failed_step`); `orphan_parent` — the rederive arm found join-wait rows with no edges (the belt-and-suspenders stamp); `flow_dead` — the fence's record: the flow died and the join can never fire; `body_unavailable` — a fired join whose body never resolved in any worker's process (the delivery CONTINUED; the warning is the record). The markers describe a `pending` row's reason; a join that reached a terminal status keeps `'join'` as the joined-row family marker (a swept unreachable join is `cancelled` + `error_class='CancelledByCancelledParent'`).
 
-## §7.2 — the audit recipe: "what did this run actually do?"
+### The audit recipe: "what did this run actually do?"
 
 Reconstructing a run's story from the surfaces (no app source, no logs):
 
@@ -3886,7 +3794,7 @@ Reconstructing a run's story from the surfaces (no app source, no logs):
 5. **The graph:** `jobs.parent_id` is the fork's source pointer (every map child points at the source node; node rows point at their wired parents); `wf_edge` is the complete edge list with each edge's failure policy. The parent↔child walk is a two-column query:
    `SELECT child.step_key, child.map_index, parent.step_key AS via FROM taskq.wf_edge e JOIN taskq.jobs child ON child.id = e.child_id JOIN taskq.jobs parent ON parent.id = e.parent_id WHERE e.flow_id = '<run_id>';`
 6. **The operator's actions:** the explorer's audit-trail section (and `admin_audit` rows) record every resolve/deliver/cancel — including the REFUSED ones.
-### CHAIN EXECUTION POLICY — one target resolver
+### Chain execution policy — one target resolver
 
 `Step(body=..., policy=ExecutionPolicy(...))`, `Chain(default_policy=...)`, and
 `chain_source(..., policy=...)` share the converted target terms; they are not a

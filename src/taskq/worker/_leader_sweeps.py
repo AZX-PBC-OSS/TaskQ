@@ -21,6 +21,7 @@ import asyncpg
 import croniter as cr
 import structlog
 
+from taskq._advisory import ADVISORY_UNLOCK_SQL
 from taskq.backend._protocol import ConnLike
 from taskq.backend._sql_fragments import (
     RECLAIM_CANCEL_LADDER_SQL,
@@ -712,7 +713,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         # wider backlog drains over further ticks. An operator who lowers the
         # event-writer batch size for its own documented reason lowers this
         # repair's throughput by the same factor. Pinned at the wiring by
-        # tests/test_audit_sweep_registry_differential.py.
+        # tests/test_leader_sweep_tick_table.py.
         from taskq.workflows._sweep import sweep_hold_stamps
         from taskq.workflows.engine import render_workflow_sql
 
@@ -722,12 +723,10 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             batch_size=ctx.deps.settings.event_writer_batch_size,
         )
 
-    # The bounded recovery arms (§5.3): the pending-intent selection (the
-    # §6 global rotation over `wf_emit_capacity`) and the bounded
-    # exact-marker sweep (the completeness authority for an omitted
-    # terminal seat). Both cease work when their index result is empty;
-    # neither is a parked-estate seq scan, a source re-claim, or a due-time
-    # wake.
+    # Bounded emit recovery arms: pending-intent selection (global rotation
+    # over `wf_emit_capacity`) and the bounded exact-marker sweep (for missed
+    # terminal notifications). Both stop immediately when their index query
+    # returns empty; neither performs a full scan of parked jobs.
     async def wf_emit_intent_drain_call() -> int:
         from taskq.workflows._emit import drain_pending_emit_intents
         from taskq.workflows.engine import render_workflow_sql
@@ -1300,10 +1299,10 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             dbg_tick=_dbg_tick("wf_hold_stamp_reconcile_tick"),
         ),
         _SweepSpec(
-            # The pending-intent selection (§5.3/§6): one indexed 100-flow
-            # read under the persistent rotation, then each selected flow's
-            # own bounded drain transaction. NOTIFY loss and queue overflow
-            # heal here; an empty index costs one short read.
+            # Pending-intent selection: one indexed 100-flow read using the
+            # persistent rotation cursor, then each selected flow's bounded
+            # drain transaction. Heals NOTIFY loss and queue overflow; an
+            # empty index costs one short read.
             name="wf_emit_intent_drain",
             call=wf_emit_intent_drain_call,
             warn_event="sweep-wf-emit-intent-drain-failed",
@@ -1313,10 +1312,9 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             dbg_tick=_dbg_tick("wf_emit_intent_drain_tick"),
         ),
         _SweepSpec(
-            # The bounded exact-marker sweep (§5.3): visits only the
-            # jobs_wf_emit_park_idx partial index and creates the missing
-            # required intent for a marked bounded flow (the completeness
-            # authority for an omitted terminal seat).
+            # Bounded exact-marker sweep: visits only the
+            # jobs_wf_emit_park_idx partial index and creates any missing
+            # drain intent for a marked bounded flow.
             name="wf_emit_marker_sweep",
             call=wf_emit_marker_sweep_call,
             warn_event="sweep-wf-emit-marker-sweep-failed",
@@ -1789,11 +1787,6 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         await _sleep_interruptible(shutdown, ctx.deps.settings.sweep_interval)
 
 
-#: The session-level advisory lock unlock for the cron-driven maintenance
-#: loops (prune / archive-expiry), the hashtextextended key convention
-#: their ``pg_try_advisory_lock`` acquires use.
-_ADVISORY_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtextextended($1, 0))"
-
 #: The connection-gone family of the transient set. An unlock failing this
 #: way resolved itself: the session died and took its session-scoped locks
 #: with it, so nothing is stranded, unlike a cancel or client-side
@@ -1866,7 +1859,7 @@ async def _release_session_lock(conn: ConnLike, lock_name: str, *, kind: str) ->
     a DIFFERENT lock name or an unfamiliar key in the same warning is.
     """
     try:
-        await conn.execute(_ADVISORY_UNLOCK_SQL, lock_name)
+        await conn.execute(ADVISORY_UNLOCK_SQL, lock_name)
     except TRANSIENT_PG_ERRORS as exc:
         log.warning(
             "advisory-unlock-attempt-failed",
@@ -1876,7 +1869,7 @@ async def _release_session_lock(conn: ConnLike, lock_name: str, *, kind: str) ->
         )
     for _ in range(_RELEASE_DRAIN_ROUNDS):
         try:
-            released = await conn.fetchval(_ADVISORY_UNLOCK_SQL, lock_name)
+            released = await conn.fetchval(ADVISORY_UNLOCK_SQL, lock_name)
         except _SESSION_GONE_ERRORS:
             log.warning(
                 "advisory-unlock-session-gone",

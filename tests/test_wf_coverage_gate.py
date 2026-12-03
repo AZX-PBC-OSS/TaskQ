@@ -1,14 +1,13 @@
-"""The coverage gate's behavioral face (the de-slop round, fix 1's
-residue): the scoped-coverage run EXECUTES the wf pin files — measured
-off the target's own command, never against a second hand list.
+"""The coverage gate's behavioral face: the scoped-coverage run EXECUTES
+the wf pin files — measured off the target's own command, never against a
+second hand list.
 
-``test_wf_coverage_gate_
-wiring.py`` sniffed STRUCTURE — it re-parsed the Makefile's test list
-and diffed it against the directory walk. Two hand lists (or a hand list
-vs a walk) drift by construction; a guard pinning one list to another is
-itself the coupling it polices. the CONTRACT: the Makefile's ``test-wf-cov``
-list IS the walk now (``$(shell ls tests/test_wf_*.py)``) — a pin file
-that exists is wired, structurally, with nothing to assert.
+A guard that sniffed STRUCTURE (re-parsing the Makefile's test list and
+diffing it against the directory walk) is the coupling it would police: two
+hand lists (or a hand list vs a walk) drift by construction. the CONTRACT:
+the Makefile's ``test-wf-cov`` list IS the walk
+(``$(shell ls tests/test_wf_*.py)``) — a pin file that exists is wired,
+structurally, with nothing to assert.
 
 What remains to pin is BEHAVIOR: the gate target's measured command (a
 dry ``make -n`` run — make expands the derivation, runs nothing) must

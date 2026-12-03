@@ -1,8 +1,7 @@
-"""The body's HITL WAIT/DELIVER machinery (the split of ``api/_runner`` —
-§7b's concerns-separate law): the wait site's typed hold, the
-answer-queue replay, the timeout face, and the delivered-payload read.
-The deliver boundary itself (the admin/hitl client's side) lives in
-``api/_hitl``; THIS module is the ctx's side of the same contract.
+"""HITL wait/deliver context machinery: typed holds, answer-queue replay,
+timeout handling, and delivered-payload reads. The deliver boundary itself
+(admin/HITL client side) lives in ``api/_hitl``; this module is the
+``StepContext`` side of the same contract.
 
 the RESUME CONTRACT (documented ON the wait method —
 disposition): **the body re-executes FROM the TOP on resume** — make it
@@ -232,15 +231,9 @@ class LoopWaitShapeError(RuntimeError):
 
 
 class Expired(BaseModel):
-    """the TYPED EXPIRY MEMBER (the amendment — the timeout face is a
-    VALUE, not an exception): the hold's deadline passed the DB clock
-    (the sweep abandoned it) and the wait site RETURNS this member
-    instead of raising — the wait's outcome is the CLOSED union
-    ``Decision | Expired``, so the CHECKER forces the fail-close arm: a
-    body that matches only the decision arm falls through and reds
-    against its own declared return; a body that bare-unwraps reds the
-    attribute (``Expired`` carries no decision fields — only the
-    pointers).
+    """Typed expiry value returned when a hold's deadline passes the DB clock
+    (abandoned by the sweep) rather than raising an exception, so callers
+    handle the closed ``Decision | Expired`` union explicitly.
 
     ``abandoned_by`` names the door that wrote the abandoned state (the
     state is one; the doors are two): ``"timeout"`` — the expiry sweep

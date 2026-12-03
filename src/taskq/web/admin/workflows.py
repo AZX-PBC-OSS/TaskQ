@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from datetime import datetime
 from typing import Any, Final, cast
 
 import asyncpg
@@ -56,6 +55,7 @@ from taskq.web.admin._wf_rows import (
     NOT_INSTALLED,
     RunView,
     fetch_run_view,
+    iso_timestamp,
     rows_mermaid,
     run_state_json,
     status_class,
@@ -70,13 +70,13 @@ _RUNS_PAGE_SIZE = 200
 
 
 def _park_predicate() -> str:
-    """The shared ``P(j)`` predicate (the workflows package's own scalar
-    renderer, the §7 law's one authoritative spelling), imported lazily —
-    the admin module must not couple every page load to the workflows
-    package (the module-scope import the law's pin had caught). The
-    renderer's output carries the doubled-brace .format convention; as a
-    ``format`` VALUE (not part of the template) the braces collapse here —
-    the same collapse the bundle's render pass applies."""
+    """Return the shared ``P(j)`` park predicate from the workflows package.
+
+    Imported lazily so admin page loads do not couple unconditionally to the
+    workflows package. The renderer emits doubled braces for ``.format``
+    templates; collapse them here since the returned string is substituted
+    as a format value.
+    """
     from taskq.workflows._sql_finalize import park_predicate as _pp
 
     _wf_emit_park_predicate = _pp
@@ -93,26 +93,17 @@ _RUNS_SQL = (
     # page's label law, guarded in SQL so a hostile non-numeric stamp degrades
     # to NULL — never a cast death), the earliest next fire, and the deferral
     # depth (the max snooze count among the sitting rows). one bounded lateral
-    # per root row (the run's own node scan, the workflow-rows partial index's
-    # shape) — the list's read budget unchanged. the cast's bound (the
-    # re-review's 500): the discriminator's regex admits at most nine digits —
-    # int4's own domain tops at 2147483647 (10 digits) and the attempt
-    # ordinal's estate ceiling is 32767 (5), so a 10+-digit stamp (an 11-digit
-    # overflow-shaped write 500'd the whole list on the ::int cast) is a
-    # hostile stamp, refused the badge: the case degrades it to NULL, NULL
-    # never equals the row's attempt, the row drops out of the sitting count
-    # (the badge's law keeps its discriminator; the page renders). The doubled
-    # braces are the .format convention (the JSONB-landmine rule's own face).
+    # per root row (using the workflow-rows partial index). The discriminator
+    # regex admits at most nine digits (int4 max is 2147483647, 10 digits,
+    # and attempt ordinals fit in 5 digits) so an overflow-sized stamp
+    # degrades to NULL instead of raising a cast error. Doubled braces escape
+    # JSONB operators for ``.format``.
     "d.deferring, d.next_fire, d.parked, d.snooze_count "
     'FROM "{schema}".jobs r '
     "LEFT JOIN LATERAL ("
-    # THE PARK EXCLUSION IS THE SHARED P(j) PREDICATE (§7 rule 4, D8): a
-    # row the exact-park law owns is excluded from the generic
-    # deferring/next-fire aggregates (park time displays separately as
-    # `parked`), keyed on the MARKER — never on the wf_emit_backpressure
-    # blob's presence, which a non-park reserved row (a re-pended
-    # reserved source) also carries and whose live deferral must render
-    # honestly.
+    # Exclude exact-park rows via the shared P(j) predicate so park time
+    # renders separately under `parked`, keyed on the park marker rather than
+    # `wf_emit_backpressure` (which a re-pended reserved source also carries).
     "    SELECT count(*) FILTER (WHERE NOT ({park_predicate})) AS deferring, "
     "           min(j.scheduled_at) FILTER (WHERE NOT ({park_predicate})) AS next_fire, "
     "           count(*) FILTER (WHERE ({park_predicate})) AS parked, "
@@ -136,10 +127,6 @@ _RUN_EVENTS_SQL = (
     "OR detail->>'run_id' = $1 "
     "ORDER BY id DESC LIMIT 50"
 )
-
-
-def _iso(value: Any) -> str | None:
-    return value.isoformat() if isinstance(value, datetime) else None
 
 
 def _json_of(raw: object) -> object:
@@ -279,13 +266,13 @@ def register(router: APIRouter) -> None:
                 "id": str(r["id"]),
                 "workflow": r["workflow"] or r["actor"],
                 "root_status": r["status"],
-                "created_at": _iso(r["created_at"]),
+                "created_at": iso_timestamp(r["created_at"]),
                 # the badge's inputs — a run with no sitting deferral reads
                 # all-None/0 (the defined absent face). A parked-only run's
                 # next_fire is None (a park has no timer): the badge names
                 # the parked marker instead of rendering a NULL fire time.
                 "deferring": int(r["deferring"] or 0),
-                "next_fire": _iso(r["next_fire"]),
+                "next_fire": iso_timestamp(r["next_fire"]),
                 "parked": int(r["parked"] or 0),
                 "snooze_count": int(r["snooze_count"] or 0),
             }
@@ -409,11 +396,11 @@ def register(router: APIRouter) -> None:
                 "args": _field_of(h["payload"], "args"),
                 "created_at": h["created_at"],
                 # the view's holds are already normalized (_normalize_hold's
-                # contract — the clocks as ISO text, JSON-safe), so a second
-                # _iso() here read a string, answered None, and the page's
-                # deadline line rendered the none-face for every hold — the
-                # with-deadline face was dead code (the deadline-face pin's
-                # defect).
+                # contract — the clocks as ISO text, JSON-safe), so re-deriving
+                # them with iso_timestamp() here read a string, answered None,
+                # and the page's deadline line rendered the none-face for every
+                # hold — the with-deadline face was dead code (the deadline-face
+                # pin's defect).
                 "expires_at": h["expires_at"],
                 "resolved_at": h["resolved_at"],
                 # the normalized row's own timer mark (the reserved prefix's
@@ -450,7 +437,7 @@ def register(router: APIRouter) -> None:
             events=[
                 dict(e)
                 | {
-                    "occurred_at": _iso(e["occurred_at"]),
+                    "occurred_at": iso_timestamp(e["occurred_at"]),
                     # The refusal's fact is the row's own content: the
                     # detail's jsonb (asyncpg hands it as str without a
                     # codec) parses here so the template can render what

@@ -1,11 +1,9 @@
 """positive type probe — the typed context (the §7b hygiene round's
 complement to the MUST_ERROR corpus): a workflow body declaring
 ``ctx: StepContext`` and reading the documented surface must pyright
-clean — zero errors, both faces (this file is run by
-``tests/test_wf_ctx_annotation_pins.py::test_the_typed_ctx_type_checks``
-under this directory's strict pyrightconfig; it is deliberately not in
-``_gate.py``'s corpus — the gate asserts reds, this probe asserts the
-green door the docs promise).
+clean — zero errors, both faces (``_gate.py`` runs this file under this
+directory's strict pyrightconfig alongside the negative corpus; this probe
+asserts the green door the docs promise).
 
 The reads the docs teach (every one must resolve against the real
 frozen dataclass, no ``Any`` laundering):

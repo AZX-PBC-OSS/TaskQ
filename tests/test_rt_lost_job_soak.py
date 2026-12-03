@@ -715,10 +715,9 @@ async def stop_worker_and_reap_bootstrap(
 # settle's quiescence detection and wall cap, the 30s-capped worker
 # shutdown step, 30s handback) and the finally's two-stage teardown must
 # fit inside the same item: stage 1's 120s graceful-stop bound (above the
-# worker's own 85s + 8s exit bound) plus stage 2's 30s residue reap.
-# test_suite_hygiene.py pins this arithmetic against drift
-# (test_soak_worst_case_fits_the_timeout_mark and
-# test_soak_stage1_stop_bound_exceeds_the_worker_exit_bound).
+# worker's own 85s + 8s exit bound) plus stage 2's 30s residue reap. No
+# test pins this sum: re-check it by hand whenever a constant feeding it
+# (the round count, the settle cap, a teardown bound, the mark) moves.
 #
 # load_sensitive: the soak's entire subject is wall-clock settling under
 # load — the settle-cap comment above says a still-moving population that

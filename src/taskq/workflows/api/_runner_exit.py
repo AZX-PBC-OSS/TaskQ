@@ -1,8 +1,6 @@
-"""The typed EARLY-EXIT + the manual retry (the split of ``api/_runner``
-— §7b's concerns-separate law): §17.1's exit (the sentinel ends the
-flow, the downstream marked skipped-with-the-record) and §17.2's manual
-resume (the operator's audited, CAS-guarded re-arm of a terminal-failed
-node's ladder).
+"""Typed early-exit and manual retry support: early exit completes the flow
+and marks downstream nodes skipped, while manual resume performs an audited,
+CAS-guarded re-arm of a terminal-failed node's retry ladder.
 
 Module homes: the ``Exit`` sentinel's declaration lives in
 ``api/_graph``; the engine's ``finalize_node``/``fan_in_skip`` own the
@@ -65,8 +63,8 @@ class _ExitHost(Protocol):
     schema: str
     compiled: Any
     _worker_id: JobId
-    # The bounded-run gate (the §4.1 event rule's host-side fact) and the
-    # terminal route's own post-COMMIT drain trigger.
+    # Host-side gate for bounded-run emit-capacity probes and post-COMMIT
+    # drain triggering.
     _emit_capacity: bool
 
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None: ...
@@ -94,18 +92,14 @@ class ExitOps(_ExitHost):
         ledger_id: JobId | None = None,
         ledger_claimed_at: datetime | None = None,
     ) -> FinalizeResult:
-        """TYPED EARLY-EXIT (§17.1, attack-audit's Missing #1): the
-        body returned ``Exit(payload)`` — the node TERMINAL-SUCCEEDS
-        with the typed payload (the envelope records the exit — it never
-        lies about what ran), and every non-terminal DOWNSTREAM node is
-        marked SKIPPED-WITH-the-RECORD (``{"skipped": true,
-        "exit_from": <node>}`` — zero ledger rows, a skip is not an
-        attempt; the join-firing machinery never runs for rows the exit
-        resolved). All rows terminal → the derivation reports the
-        workflow COMPLETE. The LEDGER records the exit on the exited
-        node's own terminal row (the result carries the marker) — keyed
-        on the EXACT claim identity (the claim's own row id + instant),
-        never a four-expression fallback.
+        """Typed early-exit: the body returned ``Exit(payload)`` — the node
+        terminal-succeeds with the typed payload (the envelope records the
+        exit), and every non-terminal downstream node is marked skipped
+        (``{"skipped": true, "exit_from": <node>}``, with zero ledger rows
+        and without running join firing). Once all rows are terminal, the
+        derivation reports the workflow complete. The ledger records the exit
+        on the exited node's own terminal row keyed on exact claim identity
+        (row id + claimed_at).
 
         *exit_result* is the envelope the body boundary already encoded and
         validated (an unencodable payload is an authoring failure the body
@@ -442,10 +436,9 @@ async def retry_workflow_node(
     deliberate — re-opening it is a second decision, not a resume).
     The row.
 
-    * the ROOT KEY IS not A NODE (H-C1): ``node_key='__flow__'`` matches
-      nothing (the CAS's own guard) — returns 0, the root's bytes stay
-      put; the run's own re-run is the RUN-rerun's concern (a fresh run,
-      or the run-rerun composition — never the per-node CAS).
+    * Root key protection: ``node_key='__flow__'`` matches nothing (guarded
+      in SQL) and returns 0 so the root row is never re-armed by per-node
+      retry; re-running an entire flow requires a new run.
     * the CANCEL/RETRY SERIALIZATION: the root's status read
       takes ``FOR UPDATE`` — a cancel committing between the read and
       the CAS can no longer strand a PENDING node under a CANCELLED

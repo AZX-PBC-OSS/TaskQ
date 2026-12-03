@@ -34,9 +34,8 @@ from taskq.workflows._sql_status import (
 # child's own row lock.
 #
 # Missing parents (a misnamed-child edge) never fire silently: the blocked
-# arm stamps metadata.blocking_reason='orphan_parent' (the blocked-with-
-# reason state, §17.2's chains render from it) and the firable arm excludes
-# them — the record must never look healthy while the work is wrong. The
+# arm stamps metadata.blocking_reason='orphan_parent' and the firable arm
+# excludes them — the record must never look healthy while the work is wrong. The
 # stamp is a LIVE-FLOW diagnosis: a flow-terminal row is flow_fenced's
 # (its 'flow_dead'/'failed_parent' resolution is the truthful one, and
 # the blocked stamp would destroy the 'join' sentinel that arm keys on),
@@ -1407,13 +1406,10 @@ deleted AS (
     RETURNING x.id
 ),
 capacity_gone AS (
-    -- THE RUN'S OWN CAPACITY RECORD DIES WITH ITS RUN (D10, §2.1/N5):
-    -- the record's retention lifetime IS the run's, and retention can
-    -- NEVER remove it while a live node references the run — the doomed
-    -- flows are terminal-aged AND have NO live (pending/scheduled/
-    -- running) node row left; the same retention pass that deletes the
-    -- run's ledger rows deletes the run's intent record in this same
-    -- statement. Never a separate sweep, never an unbounded walk.
+    -- A run's capacity record shares its run's retention lifetime and is
+    -- deleted only once the run is terminal-aged with no live
+    -- (pending/scheduled/running) node rows remaining, in the same retention
+    -- statement that deletes the run's ledger rows.
     DELETE FROM {schema}.wf_emit_capacity c
     USING doomed_flows df
     WHERE c.flow_id = df.id

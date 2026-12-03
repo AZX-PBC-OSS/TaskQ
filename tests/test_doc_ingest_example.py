@@ -43,10 +43,10 @@ _FORBIDDEN = (
 )
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def example_fence() -> str:
     """The example's code (one source of truth — the fence IS the
-    module; the smoke renders it, the full run executes it).
+    example; the smoke renders it, the full run executes it).
 
     The
     fence's workflow name is substituted ``doc_ingest`` →
@@ -68,11 +68,17 @@ def example_fence() -> str:
     )
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def example_ns(example_fence: str) -> dict[str, Any]:
     """The fence's one exec per process: the D1 body registry is exact —
     a second exec mints new function objects and is the refused shadow.
-    Every test reads the same module namespace (the wiring, the app)."""
+    Every test reads the same namespace (the wiring, the app).
+
+    Session scope, not module scope, because ``WorkflowRegistry`` is
+    process-global: pytest tears a module-scoped fixture down whenever it
+    leaves the module, so a loadgroup run that groups this module's
+    ``pg_dsn``-bearing tests and leaves the fast-tier ones ungrouped can
+    re-enter the module on one worker and exec the fence a second time."""
     code = example_fence.replace("main_task = asyncio.run(main())", "")
     ns: dict[str, Any] = {"__name__": "doc_ingest_example"}
     exec(compile(code, FENCE_PATH, "exec"), ns)  # noqa: S102  # Why: the example is the under-test artifact; the fence's own namespace is the test bench.

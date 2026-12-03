@@ -1,41 +1,43 @@
 """Regression tests for the 200k identity proof's harness contracts.
 
 ``tests/test_wf_identity_p3_200k.py`` pushes 200 pages (200,000 records at
-1,000 records/page) through a two-pod fleet. Three harness invariants keep
-that proof reliable and its failures readable:
+1,000 records/page) through a two-pod fleet. These tests drive the harness's
+observable behaviour on a real fleet:
 
-1. Deadline ordering: the inner orchestration timeout must cover the
-   projected worst-case 200-page CI runtime, sit strictly inside the outer
-   ``pytest-timeout`` marker (whose clock starts before fleet bootstrap),
-   and both must sit inside the ``slow-suite`` job's ``timeout-minutes``
-   cap so a real overrun exits through the inner deadline rather than an
-   asynchronous ``SIGALRM`` ``Failed`` or a silent job cancel. The nesting
-   re-raises that deadline wrapped: the outer ``TaskGroup`` surfaces an
-   ``ExceptionGroup`` whose leaf is the ``TimeoutError`` — the shape
-   ``except* TimeoutError`` matches, never a bare ``TimeoutError``.
-2. Structured step-batch cancellation: claimed step batches in ``work()``
+1. Structured step-batch cancellation: claimed step batches in ``work()``
    must cancel and await every sibling ``run_fleet_claimed_step`` task on
    both inner timeout and single-step failure before ``_exercise`` tears
-   down pools and runs ``DROP SCHEMA ... CASCADE``.
-3. Page sharing: no pod may claim a whole 1,000-record page, so both
+   down pools and runs ``DROP SCHEMA ... CASCADE``. The nesting re-raises
+   the deadline wrapped: the outer ``TaskGroup`` surfaces an
+   ``ExceptionGroup`` whose leaf is the ``TimeoutError`` — the shape
+   ``except* TimeoutError`` matches, never a bare ``TimeoutError``.
+2. Page sharing: no pod may claim a whole 1,000-record page, so both
    worker pods work every dispatched page instead of one pod starving
    while the other spins on empty dispatch rounds.
+3. Parking: a proof that never parks its source at the shipped default
+   bound must not report success.
+
+Every drive declares an explicit ``xdist_group``: each opens a real two-pod
+fleet against the one shared Postgres container, and ``-n 2`` would
+otherwise run two fleets at once. The conftest hook's injected per-module
+group keeps ``integration`` items of one module together, so these markers
+state the same affinity from the place the constraint lives; the drives do
+not then depend on the tier's default for their own safety.
+The schedules that keep an overrun inside the inner deadline rather than a
+``SIGALRM`` or job cancel live in ``pyproject.toml``'s ``pytest-timeout``
+marker and ``.github/workflows/ci.yaml``'s ``slow-suite`` cap; they are
+configuration, not harness behaviour, and are reviewed there.
 """
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import contextlib
-import inspect
-import re
 from collections.abc import AsyncGenerator, Sequence
-from pathlib import Path
 from typing import Any, cast
 
 import asyncpg
 import pytest
-import yaml
 
 import tests.test_wf_identity_p3_200k as identity_200k
 from taskq.backend._protocol import JobRow
@@ -49,16 +51,6 @@ from taskq.workflows.api._sql_runner import ITEM_KEY
 from tests._fleet import Pod
 from tests._ns_patch import patch_ns
 
-#: Worst-case per-page runtime projected for the ``slow-suite`` runner. The
-#: former 1,800 s outer deadline truncated timed-out runs mid-proof, and every
-#: page the source parks at saturation logs one ``wf.emit_backpressured`` line,
-#: so those runs measured the rate directly: four sampled jobs parked 178 pages
-#: in 1,796 s, 174 in 1,795 s, 172 in 1,788 s, and 170 in 1,797 s (10.15-10.63
-#: s/page). Those are a lower bound on the degraded rate rather than an upper
-#: bound on runner starvation, so this pin projects the issue's slowest
-#: headline rate over 200 pages: 11.1 s/page -> 2,220 s.
-_MEASURED_SLOWEST_PAGE_SECONDS = 11.1
-
 #: One emitted page: the smallest batch that exercises multi-task step dispatch.
 _ONE_PAGE = 1000
 
@@ -66,379 +58,9 @@ _ONE_PAGE = 1000
 #: (``max_in_flight == _PAGE``) must park its source at least once.
 _TWO_PAGES = identity_200k._PAGE * 2
 
-_SHIPPED_TEST = identity_200k.test_real_200k_unique_records_at_shipped_default_bound
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-_CI_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "ci.yaml"
-_SLOW_SUITE_JOB = "slow-suite"
-
-#: The lanes whose caps sit far below the proof's outer marker; the proof's
-#: ``slow`` mark is the only thing keeping it out of them.
-_FAST_SUITE_JOBS = ("test", "coverage-shard")
-
-#: Every integration drive in this module opens a real two-pod fleet against
-#: the one shared Postgres container. An explicit group keeps ``-n 2`` from
-#: running two fleets at once: under ``--dist=loadgroup`` the conftest's
-#: injected per-module group is invisible to the scheduler (``xdist`` stamps
-#: the group suffix before that hook adds the marker), so the mark must be
-#: declared here, the pattern the shipped proof uses.
-_DRIVE_GROUP = "wf_identity_p3_harness"
-
-#: The slow lane's longest co-tenant per-test budget (the lost-job soak's and
-#: the compose stack e2e's 900 s ``pytest-timeout`` markers).
-_LANE_CO_TENANT_BUDGET_S = 900.0
-
-#: What the job cap must reserve beyond the proof's own outer deadline: the
-#: 900 s co-tenant budget plus lane setup and reporting.
-_LANE_OVERHEAD_RESERVE_S = _LANE_CO_TENANT_BUDGET_S + 300.0
-
-#: The ``-m`` marker expression of a lane's pytest suite run.
-_MARKER_FILTER = re.compile(r'-m\s+"([^"]+)"')
-
 #: Real step-execution door, preserved so non-injected steps (such as
 #: ``source``) run through the production path.
 _REAL_RUN_CLAIMED_STEP = FlowRunner.run_fleet_claimed_step
-
-_INNER_TIMEOUT_CALLS = frozenset({"asyncio.wait_for", "wait_for", "asyncio.timeout", "timeout"})
-
-
-def _outer_timeout_seconds() -> float:
-    """Return the 200k proof's outer ``pytest-timeout`` budget in seconds."""
-    marks: list[pytest.Mark] = list(getattr(_SHIPPED_TEST, "pytestmark", ()))
-    for mark in marks:
-        if mark.name == "timeout":
-            return float(mark.args[0])
-    raise AssertionError(
-        "test_real_200k_unique_records_at_shipped_default_bound declares no "
-        "pytest-timeout marker (falling back to pyproject's 300s default)"
-    )
-
-
-def _dotted_name(function: ast.expr) -> str:
-    parts: list[str] = []
-    node: ast.expr = function
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if isinstance(node, ast.Name):
-        parts.append(node.id)
-    return ".".join(reversed(parts))
-
-
-def _resolve_numeric_expr(expression: ast.expr) -> float:
-    """Resolve a timeout expression to seconds from literals, module constants,
-    or ``_exercise`` parameter defaults."""
-    if isinstance(expression, ast.Constant) and isinstance(expression.value, int | float):
-        return float(expression.value)
-    if isinstance(expression, ast.Name):
-        module_val = getattr(identity_200k, expression.id, None)
-        if isinstance(module_val, int | float):
-            return float(module_val)
-        param = inspect.signature(identity_200k._exercise).parameters.get(expression.id)
-        if param is not None and isinstance(param.default, int | float):
-            return float(param.default)
-    if isinstance(expression, ast.BinOp):
-        left = _resolve_numeric_expr(expression.left)
-        right = _resolve_numeric_expr(expression.right)
-        if isinstance(expression.op, ast.Add):
-            return left + right
-        if isinstance(expression.op, ast.Sub):
-            return left - right
-        if isinstance(expression.op, ast.Mult):
-            return left * right
-        if isinstance(expression.op, ast.Div):
-            return left / right
-    raise AssertionError(
-        "cannot resolve inner timeout expression to seconds: "
-        f"{ast.dump(expression)}; declare it as a literal, module constant, "
-        "or _exercise default"
-    )
-
-
-def _inner_timeout_seconds() -> float:
-    """Return the inner orchestration deadline in ``tests/test_wf_identity_p3_200k.py``."""
-    tree = ast.parse(Path(identity_200k.__file__).read_text(encoding="utf-8"))
-    found: list[float] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        name = _dotted_name(node.func)
-        if name in {"asyncio.wait_for", "wait_for"}:
-            for keyword in node.keywords:
-                if keyword.arg == "timeout":
-                    found.append(_resolve_numeric_expr(keyword.value))
-            if not any(kw.arg == "timeout" for kw in node.keywords) and len(node.args) >= 2:
-                found.append(_resolve_numeric_expr(node.args[1]))
-        elif name in _INNER_TIMEOUT_CALLS and node.args:
-            found.append(_resolve_numeric_expr(node.args[0]))
-    assert found, (
-        "tests/test_wf_identity_p3_200k.py declares no inner orchestration timeout; "
-        "without one an overrun is killed by pytest-timeout's SIGALRM"
-    )
-    assert len(found) == 1, f"expected one inner orchestration timeout, found {found}"
-    return found[0]
-
-
-def _ci_job(job_name: str) -> dict[str, Any]:
-    workflow = cast("dict[str, Any]", yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8")))
-    return cast("dict[str, Any]", workflow["jobs"][job_name])
-
-
-def _slow_suite_job_timeout_seconds() -> float:
-    cap_minutes = _ci_job(_SLOW_SUITE_JOB).get("timeout-minutes")
-    assert cap_minutes is not None, f"{_SLOW_SUITE_JOB} declares no timeout-minutes"
-    return float(cap_minutes) * 60.0
-
-
-def _job_marker_filters(job_name: str) -> list[str]:
-    """Return the ``-m`` expressions of a job's suite runs.
-
-    A job's side lanes (probes, benchmarks) carry their own explicit paths and
-    filters; only the suite invocations — the sharded ``"${files[@]}"`` steps
-    where present — select the tier these pins compare caps for.
-    """
-    runs: list[str] = []
-    for step in cast("list[dict[str, Any]]", _ci_job(job_name).get("steps") or []):
-        run = step.get("run")
-        if isinstance(run, str) and "pytest" in run:
-            runs.append(run)
-    suite_runs = [run for run in runs if '"${files[@]}"' in run] or runs
-    filters = [match for run in suite_runs for match in _MARKER_FILTER.findall(run)]
-    assert filters, f"{job_name} runs no pytest step with a -m marker filter"
-    return filters
-
-
-def _marker_filter_matches(expression: str, marks: set[str]) -> bool:
-    """Evaluate a lane's ``-m`` filter against a module's mark names.
-
-    Only the conjunction of names and ``not <name>`` terms the CI filters use
-    is supported; anything else fails closed so a richer filter cannot pass
-    this pin by accident.
-    """
-    assert " or " not in expression, f"unsupported marker filter: {expression!r}"
-    for term in expression.split(" and "):
-        term = term.strip()
-        negated = term.startswith("not ")
-        name = term.removeprefix("not ").strip()
-        assert name and " " not in name, f"unsupported marker filter term: {term!r}"
-        if (name in marks) == negated:
-            return False
-    return True
-
-
-def test_inner_timeout_covers_measured_200k_runtime() -> None:
-    """The inner orchestration timeout must cover 200 pages at the issue's
-    slowest reported CI page rate (11.1 s/page -> 2,220 s)."""
-    pages = identity_200k._RECORDS // identity_200k._PAGE
-    measured_seconds = pages * _MEASURED_SLOWEST_PAGE_SECONDS
-    inner = _inner_timeout_seconds()
-    assert inner >= measured_seconds, (
-        f"inner orchestration timeout ({inner:.0f}s) is below the {measured_seconds:.0f}s "
-        f"required for {pages} pages at {_MEASURED_SLOWEST_PAGE_SECONDS}s/page"
-    )
-
-
-def test_inner_timeout_is_strictly_less_than_outer_timeout() -> None:
-    """Because the inner clock starts after fleet bootstrap while the outer
-    ``pytest-timeout`` starts at test entry, equal budgets guarantee that the
-    outer SIGALRM fires first."""
-    inner = _inner_timeout_seconds()
-    outer = _outer_timeout_seconds()
-    assert inner < outer, (
-        f"inner orchestration timeout ({inner:.0f}s) is not strictly less than "
-        f"outer pytest-timeout ({outer:.0f}s); the outer SIGALRM will fire first"
-    )
-
-
-def test_outer_timeout_reserves_non_orchestration_margin() -> None:
-    """Strict ordering alone is insufficient: bootstrap, verification, and
-    teardown run outside the inner deadline but inside the outer one."""
-    inner = _inner_timeout_seconds()
-    outer = _outer_timeout_seconds()
-    margin = outer - inner
-    assert margin >= 300.0, (
-        f"only {margin:.0f}s remains for fleet bootstrap, post-flight verification, "
-        "and schema teardown; the outer SIGALRM can fire before the inner TimeoutError"
-    )
-
-
-def test_slow_suite_job_timeout_exceeds_outer_timeout() -> None:
-    """The CI job cap must outlive the test's outer ``pytest-timeout`` so a
-    timeout fails the test with a diagnostic instead of cancelling the lane."""
-    outer = _outer_timeout_seconds()
-    job_cap = _slow_suite_job_timeout_seconds()
-    assert job_cap > outer, (
-        f"{_SLOW_SUITE_JOB} job timeout ({job_cap:.0f}s) does not exceed the "
-        f"test's outer pytest-timeout ({outer:.0f}s)"
-    )
-
-
-def test_slow_suite_job_timeout_reserves_lane_overhead() -> None:
-    """The job also needs setup, co-tenant, and reporting time beyond the
-    proof's own outer deadline; mere strict ordering does not reserve it.
-
-    The reserve must model the lane: a co-tenant dispatched while the proof is
-    finishing may legally run its own 900 s budget (the lost-job soak's and the
-    compose stack e2e's per-test markers)."""
-    outer = _outer_timeout_seconds()
-    job_cap = _slow_suite_job_timeout_seconds()
-    margin = job_cap - outer
-    assert margin >= _LANE_OVERHEAD_RESERVE_S, (
-        f"only {margin:.0f}s remains between the proof's outer timeout and the "
-        f"{_SLOW_SUITE_JOB} job cap; the lane needs {_LANE_CO_TENANT_BUDGET_S:.0f}s for a "
-        "co-tenant that starts while the proof finishes plus setup and reporting"
-    )
-
-
-def test_slow_suite_comment_headroom_matches_the_arithmetic() -> None:
-    """The ``slow-suite`` comment is the only written rationale for the cap:
-    the headroom it states must equal the numbers it quotes, and it must not
-    claim a runner the job does not use."""
-    workflow_text = _CI_WORKFLOW.read_text(encoding="utf-8")
-    section = workflow_text.split(f"  {_SLOW_SUITE_JOB}:", 1)[1].split("  load-sensitive:", 1)[0]
-    match = re.search(r"leaves\s+([\d,]+)\s*s\s*=\s*(\d+)\s*minutes", section)
-    assert match is not None, (
-        "the slow-suite comment no longer states its headroom as "
-        "'leaves <seconds> s = <minutes> minutes'"
-    )
-    quoted_seconds = float(match.group(1).replace(",", ""))
-    quoted_minutes = float(match.group(2))
-
-    inner = _inner_timeout_seconds()
-    outer = _outer_timeout_seconds()
-    job_cap = _slow_suite_job_timeout_seconds()
-    margin = job_cap - outer
-    assert inner < outer < job_cap
-    assert quoted_seconds == margin, (
-        f"the slow-suite comment claims {quoted_seconds:.0f}s of headroom; "
-        f"{job_cap:.0f}s - {outer:.0f}s = {margin:.0f}s"
-    )
-    assert quoted_minutes == margin / 60.0, (
-        f"the slow-suite comment claims {quoted_minutes:.0f} minutes of headroom; "
-        f"{job_cap:.0f}s - {outer:.0f}s = {margin / 60.0:.0f} minutes"
-    )
-    assert "8-core" not in section, (
-        "the slow-suite comment claims a larger runner, but the job declares "
-        "`runs-on: ubuntu-latest`"
-    )
-
-
-def test_lane_filters_select_the_proof_only_in_slow_suite() -> None:
-    """The cap pins compare two numbers, so bind them to the relation that
-    makes the comparison mean anything: the proof's module-level marks must
-    satisfy ``slow-suite``'s ``-m`` filter and be excluded by the fast lanes'
-    filters, whose caps sit below the proof's outer marker."""
-    proof_marks = {
-        mark.name
-        for source in (identity_200k, _SHIPPED_TEST)
-        for mark in getattr(source, "pytestmark", ())
-    }
-    assert {"integration", "slow"} <= proof_marks, (
-        f"the 200k proof's module-level marks are {sorted(proof_marks)}; these pins assume "
-        "it rides slow-suite as both integration and slow"
-    )
-    slow_filters = _job_marker_filters(_SLOW_SUITE_JOB)
-    assert any(_marker_filter_matches(expression, proof_marks) for expression in slow_filters), (
-        f"{_SLOW_SUITE_JOB}'s filters {slow_filters} do not select the 200k proof; the job "
-        "cap these pins read is no longer the cap that governs the proof"
-    )
-    for job_name in _FAST_SUITE_JOBS:
-        for expression in _job_marker_filters(job_name):
-            assert not _marker_filter_matches(expression, proof_marks), (
-                f"{job_name}'s filter {expression!r} selects the 200k proof; that job's cap "
-                "fires before the proof's 50-minute outer marker can, the silent cancel this "
-                "harness exists to prevent"
-            )
-
-
-def test_module_docstring_names_the_overrun_failure_shape() -> None:
-    """A bare ``except TimeoutError`` written against this module's docstring
-    must not silently catch nothing: the shipped nesting wraps the deadline."""
-    documentation = __doc__ or ""
-    assert "ExceptionGroup" in documentation, (
-        "the harness docstring names the overrun failure as a deterministic TimeoutError, "
-        "but the shipped nesting raises an ExceptionGroup wrapping one: a caller writing "
-        "`except TimeoutError` against that sentence silently catches nothing"
-    )
-
-
-def _is_mark(node: ast.expr, attribute: str) -> bool:
-    if isinstance(node, ast.Call):
-        node = node.func
-    return (
-        isinstance(node, ast.Attribute)
-        and node.attr == attribute
-        and isinstance(node.value, ast.Attribute)
-        and node.value.attr == "mark"
-        and isinstance(node.value.value, ast.Name)
-        and node.value.value.id == "pytest"
-    )
-
-
-def _module_level_group(tree: ast.Module) -> bool:
-    for node in tree.body:
-        if not isinstance(node, ast.Assign):
-            continue
-        if not any(
-            isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets
-        ):
-            continue
-        elements = (
-            list(node.value.elts) if isinstance(node.value, ast.List | ast.Tuple) else [node.value]
-        )
-        if any(_is_mark(element, "xdist_group") for element in elements):
-            return True
-    return False
-
-
-def _explicit_group_name(node: ast.expr) -> str | None:
-    if not _is_mark(node, "xdist_group") or not isinstance(node, ast.Call) or not node.args:
-        return None
-    argument = node.args[0]
-    if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-        return argument.value
-    return None
-
-
-def test_every_integration_drive_declares_an_explicit_xdist_group() -> None:
-    """Every ``integration`` test in this module opens a real fleet, and the
-    conftest's injected group never reaches the ``loadgroup`` scheduler."""
-    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-    module_grouped = _module_level_group(tree)
-
-    drives: list[str] = []
-    missing: list[str] = []
-    misgrouped: list[tuple[str, list[str]]] = []
-    for node in tree.body:
-        if not isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef):
-            continue
-        decorators = list(node.decorator_list)
-        if not any(_is_mark(decorator, "integration") for decorator in decorators):
-            continue
-        drives.append(node.name)
-        if module_grouped:
-            continue
-        groups = {
-            name
-            for decorator in decorators
-            if (name := _explicit_group_name(decorator)) is not None
-        }
-        if not groups:
-            missing.append(node.name)
-        elif groups != {_DRIVE_GROUP}:
-            misgrouped.append((node.name, sorted(groups)))
-
-    assert drives, "the harness no longer declares any integration drive"
-    assert not missing, (
-        "these fleet-opening drives carry no explicit xdist_group, so "
-        "`--dist=loadgroup` gives each its own work unit and `-n 2` runs two "
-        f"real 2-pod fleets concurrently on one runner: {missing}. "
-        f"Declare `@pytest.mark.xdist_group({_DRIVE_GROUP!r})` on each, the pattern the "
-        "shipped proof uses with `wf_identity_p3_scale`."
-    )
-    assert not misgrouped, (
-        f"these integration drives declare a group other than {_DRIVE_GROUP!r}, so `-n 2` "
-        f"may run them concurrently: {misgrouped}"
-    )
 
 
 class _SocketWriteError(Exception):

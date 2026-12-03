@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -21,6 +22,7 @@ __all__ = [
     "TRANSACTION_TIMEOUT_MARGIN_MS",
     "BatchGucScope",
     "bounded_batch_gucs",
+    "deadlock_backoff_seconds",
     "is_transaction_timeout",
 ]
 
@@ -28,6 +30,24 @@ logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 TRANSACTION_TIMEOUT_MARGIN_MS: Final[int] = 5_000
 _INT4_MAX_MS: Final[int] = 2_147_483_647
+
+
+def deadlock_backoff_seconds(
+    attempt: int,
+    *,
+    base: float = 0.1,
+    jitter: float | None = 0.05,
+) -> float:
+    """Compute jittered exponential backoff (seconds) for a PostgreSQL deadlock retry.
+
+    With a numeric *jitter* (default), adds ``random() * jitter`` to
+    ``base * 2**attempt``. With ``jitter=None``, applies multiplicative jitter
+    in ``[0.5, 1.5)``.
+    """
+    delay = base * (2**attempt)
+    if jitter is None:
+        return delay * (0.5 + random.random())  # noqa: S311  # Why: timing jitter for deadlock retry backoff, not cryptography.
+    return delay + random.random() * jitter  # noqa: S311  # Why: timing jitter for deadlock retry backoff, not cryptography.
 
 
 class _DerivedTransactionTimeoutError(RuntimeError):

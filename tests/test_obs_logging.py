@@ -1122,7 +1122,6 @@ async def test_cancel_where_notify_failed_event_name_is_kebab(
     async def _fake_cancel_where(
         pool: object,
         schema: str,
-        sql: object,
         filter: object,
         reason: object,
         # Mirrors the real callable's batch cap and per-batch timeout so the

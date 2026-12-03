@@ -2563,20 +2563,13 @@ async def di_consumer_loop(
                         admission_refusal=_flow_gate.conflict,
                     )
                 except _flow_seam.WorkflowRootMissingError:
-                    # THE ROOT-MISSING RELEASE (A9.2): durable run-root
-                    # corruption — the run's own __flow__ row is gone, so
-                    # the run can never progress. The claim fences refuse
-                    # later attempts; this arm owns the one claimed row
-                    # whose root vanished before its execution-door read.
-                    # Re-running it cannot help until the root is restored.
-                    # The defined disposition is ONE bounded budget-free release at
-                    # the documented delay with its own reason/log —
-                    # never the body-unresolvable vocabulary (this is not
-                    # a body-resolution failure) and never the generic
-                    # dispatch-flow-failed owner (whose refund/reclaim
-                    # recovery would loop a deterministic corruption).
-                    # The stranded-jobs detector's workflow_root_missing
-                    # leg is the witness.
+                    # Durable run-root corruption: the run's __flow__ row is
+                    # gone, so the run cannot progress. Re-running cannot help
+                    # until the root is restored, so perform a single bounded
+                    # budget-free release at the configured delay rather than
+                    # misclassifying it as a body-resolution failure or looping
+                    # in generic dispatch recovery. The stranded-jobs detector's
+                    # workflow_root_missing leg surfaces it.
                     _consumer_log.error(
                         "dispatch-workflow-root-missing",
                         job_id=str(job.id),

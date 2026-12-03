@@ -147,7 +147,7 @@ class Route:
     the runtime door (:meth:`next_step`) raises the loud refusal for an
     outcome with no arm, never a silent ``None``."""
 
-    __slots__ = ("_routes", "_type_tags")
+    __slots__ = ("_routes",)
 
     def __init__(self, routes: dict[enum.Enum | type, str | None]) -> None:
         # The keys normalize: an enum member through its enum value (the
@@ -155,16 +155,10 @@ class Route:
         # non-type key — a raw string — is the declaration-time refusal's
         # other face: bind() names it 'unknown' below.
         normalized: dict[str, str | None] = {}
-        type_tags: set[str] = set()
         for k, v in routes.items():
-            if isinstance(k, type):
-                tag = type_tag(k)
-                type_tags.add(tag)
-            else:
-                tag = str(getattr(k, "value", k))
+            tag = type_tag(k) if isinstance(k, type) else str(getattr(k, "value", k))
             normalized[tag] = v
         self._routes = normalized
-        self._type_tags = type_tags
 
     def bind(
         self, outcomes: type[enum.Enum] | types.UnionType | type[object], step_key: str

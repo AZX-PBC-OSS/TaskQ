@@ -17,9 +17,7 @@ from typing import (
 
 import structlog
 
-from taskq._di._utils import (
-    _origin_is_job_context,  # pyright: ignore[reportPrivateUsage], internal helper shared within _di package; the _di prefix itself signals package-level privacy
-)
+from taskq._di._utils import origin_is_job_context
 from taskq._di.scope import LifecycleDetectionWarning, Scope
 from taskq._di.types import ProviderEntry
 from taskq.exceptions import (
@@ -73,7 +71,7 @@ def _collect_actor_edges(
             if annotation is None:
                 continue
 
-            if _origin_is_job_context(annotation) or param_name == "ctx":
+            if origin_is_job_context(annotation) or param_name == "ctx":
                 continue
 
             unwrapped_type: type | None = None
@@ -133,7 +131,7 @@ def _emit_redundant_override_warnings(  # pyright: ignore[reportUnusedFunction],
             if annotation is None:
                 continue
 
-            if _origin_is_job_context(annotation) or param_name == "ctx":
+            if origin_is_job_context(annotation) or param_name == "ctx":
                 continue
 
             origin = get_origin(annotation)
@@ -276,7 +274,7 @@ def _actor_deps_at_scope(
         if annotation is None:
             continue
 
-        if _origin_is_job_context(annotation) or param_name == "ctx":
+        if origin_is_job_context(annotation) or param_name == "ctx":
             continue
 
         unwrapped_type: type | None = None

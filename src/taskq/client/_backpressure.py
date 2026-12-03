@@ -81,9 +81,6 @@ class _StagedReader(Protocol):
     def __call__(self, *args: Any) -> Any: ...
 
 
-_GroupedResult = "tuple[dict[str, int] | None, str | None]"
-
-
 async def _resolve_now(
     result: dict[str, int] | None, reason: str | None
 ) -> "tuple[dict[str, int] | None, str | None]":

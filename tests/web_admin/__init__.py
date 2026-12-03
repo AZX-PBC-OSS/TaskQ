@@ -68,8 +68,8 @@ class StubTransaction:
 
 
 class StubConnection:
-    """FAIL-CLOSED admin connection double (tests/test_suite_hygiene.py's
-    rule): the blind defaults the old stub answered — ``fetch`` → ``[]``,
+    """FAIL-CLOSED admin connection double (the house rule): the blind
+    defaults the old stub answered — ``fetch`` → ``[]``,
     ``fetchval`` → ``False``, ``execute`` → ``""`` — died there. A
     statement reaching this double now needs a NAMED script: *scripts*
     maps a distinctive SQL fragment to the answer (a list for ``fetch``,
@@ -99,7 +99,7 @@ class StubConnection:
                 return answer
         raise AssertionError(
             f"StubConnection: no script answers statement {query!r} - the "
-            "fail-closed rule (tests/test_suite_hygiene.py) forbids a blind "
+            "fail-closed rule forbids a blind "
             "default. Script the statement (scripts={fragment: answer}), or "
             "the happy path belongs to the real-PG admin packs."
         )

@@ -58,9 +58,9 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 
 from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
-from taskq.workflows.api._hitl import HitlClient
-from taskq.workflows.api._hitl_listen import (
+from taskq.workflows import (
     Backfilled,
+    HitlClient,
     HitlListener,
     HoldCreated,
     HoldEvent,

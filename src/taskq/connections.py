@@ -1214,6 +1214,19 @@ async def _with_fresh_connection_retry[T](  # pyright: ignore[reportUnusedFuncti
         return await op(_RetryGuard(pool, operation))
 
 
+def unwrap_physical_conn(conn: object) -> object:
+    """Return the underlying asyncpg ``Connection`` behind a pool proxy, or *conn* itself.
+
+    ``asyncpg`` mints a per-acquire ``PoolConnectionProxy`` whose ``_con``
+    attribute references the weak-referenceable physical ``Connection``.
+    Raw connections have no ``_con`` and return themselves; a detached proxy
+    whose ``_con`` is ``None`` falls back to *conn* so callers never key on
+    ``None``.
+    """
+    underlying: object = getattr(conn, "_con", None)
+    return conn if underlying is None else underlying
+
+
 # ── Factory type aliases (PEP 695) ─────────────────────────────────────
 #
 # Zero-arg async factories, closures that capture whatever they need

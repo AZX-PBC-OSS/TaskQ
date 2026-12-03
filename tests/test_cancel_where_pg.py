@@ -409,10 +409,7 @@ class TestDeadlockRetry:
             ]
         )
 
-        sql = MagicMock()
-        sql.insert_event = "INSERT INTO job_events VALUES ($1, $2, $3, $4)"
-
-        result, _notify = await _cancel_where(pool, "taskq", sql, JobFilter(tags=("x",)), "test")
+        result, _notify = await _cancel_where(pool, "taskq", JobFilter(tags=("x",)), "test")
 
         assert result.cancelled_directly == 1
         assert result.cancel_requested == 0
@@ -424,10 +421,8 @@ class TestDeadlockRetry:
             fetch_rows=[asyncpg.DeadlockDetectedError()] * 3,
         )
 
-        sql = MagicMock()
-
         with pytest.raises(asyncpg.DeadlockDetectedError):
-            await _cancel_where(pool, "taskq", sql, JobFilter(tags=("x",)), "test")
+            await _cancel_where(pool, "taskq", JobFilter(tags=("x",)), "test")
 
     async def test_no_deadlock_no_retry(self) -> None:
         """_cancel_where succeeds immediately without retry."""
@@ -445,10 +440,7 @@ class TestDeadlockRetry:
             ]
         )
 
-        sql = MagicMock()
-        sql.insert_event = "INSERT INTO job_events VALUES ($1, $2, $3, $4)"
-
-        await _cancel_where(pool, "taskq", sql, JobFilter(tags=("x",)), "test")
+        await _cancel_where(pool, "taskq", JobFilter(tags=("x",)), "test")
 
         assert conn.fetchrow.call_count == 4, (
             "round 1's two driving batches plus round 2's two empty "
@@ -497,10 +489,7 @@ class TestDeadlockRetry:
 
         conn.execute = _flaky_execute
 
-        sql = MagicMock()
-        sql.insert_event = "INSERT INTO job_events VALUES ($1, $2, $3, $4)"
-
-        result, _notify = await _cancel_where(pool, "taskq", sql, JobFilter(tags=("x",)), "test")
+        result, _notify = await _cancel_where(pool, "taskq", JobFilter(tags=("x",)), "test")
 
         assert result.cancelled_directly == 1
         assert len(result.cancelled_ids) == 1
@@ -523,10 +512,7 @@ class TestDeadlockRetry:
             ]
         )
 
-        sql = MagicMock()
-        sql.insert_event = "INSERT INTO job_events VALUES ($1, $2, $3, $4)"
-
-        result, notify = await _cancel_where(pool, "taskq", sql, JobFilter(tags=("x",)), "test")
+        result, notify = await _cancel_where(pool, "taskq", JobFilter(tags=("x",)), "test")
 
         assert result.cancel_requested == 1
         assert len(notify) == 0

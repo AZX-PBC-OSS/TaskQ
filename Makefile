@@ -1,4 +1,4 @@
-.PHONY: help install env test test-fast test-e2e test-system test-otel clean-e2e test-cov lint format type-check clean build css security docs docs-serve bench bench-save bench-check bench-profile bench-matrix bench-stall test-contended soak-contended
+.PHONY: help install env test test-fast test-e2e test-system test-otel clean-e2e test-cov lint format type-check dead-code clean build css security docs docs-serve bench bench-save bench-check bench-profile bench-matrix bench-stall test-contended soak-contended
 
 help:
 	@echo "Available commands:"
@@ -12,6 +12,7 @@ help:
 	@echo "  make lint         - Run ruff linter"
 	@echo "  make format       - Format code with ruff"
 	@echo "  make type-check   - Run pyright type checker"
+	@echo "  make dead-code    - Run vulture dead-code detection ([tool.vulture] in pyproject.toml)"
 	@echo "  make clean        - Clean build artifacts"
 	@echo "  make build        - Clean and build package"
 	@echo "  make css          - Rebuild admin UI CSS from Tailwind source"
@@ -29,7 +30,7 @@ help:
 
 # ---------------------------------------------------------------------------
 # Environment discipline. Mirrors the policy comment at the top of
-# .github/workflows/ci.yaml, and tests/test_ci_workflow.py enforces both.
+# .github/workflows/ci.yaml.
 #
 # Exactly one place in this file builds the environment (the `env` target).
 # Everything that runs out of it goes through $(UVRUN), which is
@@ -78,32 +79,30 @@ test: env
 test-cov: env
 	$(UVRUN) pytest -n 4 --cov=taskq --cov-report=term-missing --cov-report=html --cov-fail-under=90
 
-# THE WORKFLOWS-SCOPED COVERAGE GATE (the evidence-integrity round's cure
-# 1): the scoped branch floor as an honest CI-leg-shaped gate. The wf pin
-# suite + the attack probes run UNDER the scoped tracer, then the gate
-# checks the number — and REFUSES a stale tree (the data predating the
-# head, or a dirty source tree): the recorded artifact carries the HEAD
-# SHA the number was measured on, and a mismatch fails the gate.
+# THE WORKFLOWS-SCOPED COVERAGE GATE: the scoped branch floor as an honest
+# CI-leg-shaped gate. The wf pin suite + the attack probes run UNDER the
+# scoped tracer, then the gate checks the number — and REFUSES a stale tree
+# (the data predating the head, or a dirty source tree): the recorded
+# artifact carries the HEAD SHA the number was measured on, and a mismatch
+# fails the gate.
 #
-# THE LIST IS THE WALK (the de-slop round's cure 1): the wf pin files are
-# DIRECTORY-DERIVED (`ls tests/test_wf_*.py`), never a hand-maintained
+# THE LIST IS THE WALK: the wf pin files are DIRECTORY-DERIVED
+# (`ls tests/test_wf_*.py`), never a hand-maintained
 # list — a hand list drifts (a new pin file unwired = its executions
 # invisible to the coverage number, the gate reporting 90% of a partially
 # seen suite). With the derivation, the drift class is structurally
 # impossible: a pin file that exists is IN the run, by construction.
-# (The former walk-guard pin, tests/test_wf_coverage_gate_wiring.py, is
-# DELETED — it sniffed the Makefile's file list against a second list,
-# the exact structure-coupling this cure removes; its behavioral residue
-# — the scoped run EXECUTES the pin files — lives on as the measured
-# assert in tests/test_wf_coverage_gate.py. The four explicit tests/
-# paths below are the deliberate NON-wf-named additions.)
+# (A pin that sniffed the Makefile's file list against a second list was
+# the exact structure-coupling this derivation removes; its behavioral
+# residue — the scoped run EXECUTES the pin files — lives on as the
+# measured assert in tests/test_wf_coverage_gate.py. The three explicit
+# tests/ paths below are the deliberate NON-wf-named additions.)
 # Exclude `slow` scale soaks (`slow-suite`) and `load_sensitive` wall-clock
 # timing guards (`load-sensitive` serial lane), matching CI's `coverage-shard`
 # filter: neither belongs under parallel `-n 4 --cov-branch` tracing.
 test-wf-cov: env
 	$(UVRUN) pytest \
 		$(shell ls tests/test_wf_*.py 2>/dev/null) \
-		tests/test_fv_redlog_guard.py \
 		tests/test_worker_execution_seam.py tests/probes_validator_rules.py \
 		tests/probes_coverage_closers.py \
 		-m "not slow and not load_sensitive" \
@@ -175,6 +174,12 @@ format: env
 
 type-check: env
 	$(UVRUN) pyright src/taskq tests
+
+# The dead-code gate: vulture's config (paths, confidence floor, the three
+# protocol-signature names) is [tool.vulture] in pyproject.toml, so the target
+# carries no arguments of its own.
+dead-code: env
+	$(UVRUN) vulture
 
 clean:
 	rm -rf build/

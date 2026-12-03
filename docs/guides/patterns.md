@@ -4,12 +4,7 @@ The adopter's question is "does it have what I'm leaving?" — this page
 answers it per feature, honestly: **the pattern (as the ecosystem's
 orchestrators name it) → the face here → the runnable example**. Where
 the honest answer is "not built", that is said in the same row, with the
-current answer named. The landing faces are pinned by tests that can
-fail; every claim links its guide section and its example. For the
-whole-competitor comparison (Temporal, DBOS, Hatchet, Restate, Prefect,
-Dagster, Airflow, Windmill, Trigger.dev, Inngest — the faces, the
-verdicts, and the ranked gap list), read [the coverage doc's ecosystem
-matrix](../taskqflow-coverage.md#the-matrix).
+current answer named. Every claim links its guide section and its example.
 
 ## The headline: one hold row, five mechanisms
 
@@ -49,17 +44,5 @@ deadline explicitly), not a production surprise.
 | **backpressured fan-out** | the credit-based backpressure (Flink) | the declared `max_in_flight=` per workflow: the admission fence (in-tx advisory lock), the wide-page refusal, and a no-fit page raises `EmitBackpressure` immediately — the runner parks the source (never a ladder failure) until a promotion intent wakes it. Observability degrades FIRST (coalesced emissions, the drop on the record); correctness never | [Event pipelines](event-pipeline.md) §backpressure; the backpressure pins (the unbounded variant's captured failure) |
 | **windowed aggregation** | Flink/Kafka's event-time windows | **DECLINED, deliberately**: one clock domain (the database's) — the loop + `gather` + the read-side `aggregate=` recipe covers the real cases; a stream processor composes beside | [Event pipelines](event-pipeline.md) §the windows |
 | **the asset graph** | Dagster's versioned, materialized assets | DIVERGENT: data moves as typed payloads riding job rows; the lineage is `wf_edge`, the backfill safety is the run key; no catalog, no partitioned materializations — a documented trade | [Task stacks](task-stacks.md) §where the limits are |
-| **subflows / cross-flow triggers** | Prefect-style subflows, Airflow's dataset-triggered DAGs | **NOT TYPED yet**: `FlowRunner.create_flow` inside a body works and is idempotent via the run key, but the child edge is invisible to `validate()` and the graph view — recorded backlog (S) | [Task stacks](task-stacks.md) §where the limits are |
-| **named query handlers** | Temporal's queries (typed read handlers) | **NOT BUILT**: the rows answer everything raw (`flows status`, the run explorer, `HitlClient`); no registered typed query surface — recorded backlog (S) | [Task stacks](task-stacks.md) §the operator's day |
-
-## The evidence discipline
-
-The parity claims above are not asserted from the armchair — the
-internal campaign's pattern probes ran each EXPRESSED claim against a
-live database (the hold's slot release, the replay's once-only memo,
-the dynamic map's cardinality, the outbox's idempotence, the run key's
-arbiter) and the captures live on the evidence branch
-recorded with the patterns' evidence runs. The claims stay
-modest: **one mechanism per
-pattern, one row for five of them, and the limits named in the same
-breath as the wins.**
+| **subflows / cross-flow triggers** | Prefect-style subflows, Airflow's dataset-triggered DAGs | `await ctx.spawn_flow(name, input=..., result=OutputModel)` returns a typed `ChildHandle[OutputModel]`; `await handle.wait()` joins the child's decoded result (or `Expired` / failure) with lineage recorded in `jobs` and bounded nesting depth (`max_depth`) | [Workflows — Child flows](workflows.md#child-flows-a-step-spawns-a-sub-flow-and-joins-its-result) |
+| **named query handlers** | Temporal's queries (typed read handlers) | **NOT BUILT**: the rows answer everything raw (`flows status`, the run explorer, `HitlClient`); no registered typed query surface | [Task stacks](task-stacks.md) §the operator's day |

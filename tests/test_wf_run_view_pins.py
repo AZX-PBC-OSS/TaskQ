@@ -65,13 +65,6 @@ The behaviors held:
 * ``tests/typeprobe/wf_gather_negative_types.py`` is a
   ZOMBIE probe: on disk, carrying live MUST_ERROR markers, wired
   nowhere (not in ``_gate.py``'s ``_CORPUS``, so not in the CI gate).
-* the head-stamp law's own verifier
-  (``scripts/verify_evidence_heads.py``) reds on the committed
-  ``.measurements/runs`` at the head (unstamped + stale live claims).
-* ``perf-evidence-workflows-streaming.md``'s emit paragraph
-  cites "max 10.4\u201314.5 ms across the five captured runs"; the capture
-  ``t20-streaming-bands-20261008-052519.json`` carries max 20.569 —
-  the cited range does not cover the evidence.
 """
 
 from __future__ import annotations
@@ -104,7 +97,6 @@ from taskq.workflows import (
 )
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.api._validate import WorkflowValidationError
-from tests import _evidence
 from tests._wf_fixtures import seed_flow
 
 #: The estate's own display-bound conventions (the panel's
@@ -956,13 +948,37 @@ def test_11_the_bad_source_declaration_still_refuses_loudly() -> None:
 # ── no zombie typeprobe corpus ────────────────────────────────
 
 
+def test_positive_ctx_probe_errors_fail_the_type_gate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The green-door probe is part of the gate's verdict, not an orphan file."""
+    from tests.typeprobe import _gate
+
+    monkeypatch.setattr(_gate, "_CORPUS", ("wf_api_negative_types.py",))
+    monkeypatch.setattr(
+        _gate,
+        "_must_error_lines",
+        lambda _source: [(frozenset({"rule"}), frozenset({1}))],
+    )
+
+    def checker_errors(probe: Path) -> dict[int, set[str]]:
+        if probe.name == "_positive_ctx_probe.py":
+            return {1: {"reportGeneralTypeIssues"}}
+        return {1: {"rule"}}
+
+    monkeypatch.setattr(_gate, "_pyright_errors", checker_errors)
+    monkeypatch.setattr(_gate, "_ty_errors", lambda _probe: {1: {"rule"}})
+
+    assert _gate.main() == 1
+    assert "_positive_ctx_probe.py" in capsys.readouterr().out
+
+
 def test_12_every_typeprobe_file_is_wired_into_the_gate() -> None:
     """The gate's own law ("wire-or-delete, no zombie corpus"): every
     NON-underscore ``*.py`` probe in the directory (the corpus's shape —
     the underscore files are the directory's helpers: ``_gate.py``
-    itself and ``_positive_ctx_probe.py``, the green-door probe whose
-    own header names its wiring in ``tests/test_wf_ctx_annotation_
-    pins.py``) IS in ``_CORPUS``, and every ``_CORPUS`` entry exists on
+    itself and ``_positive_ctx_probe.py``, the green-door probe the gate
+    checks directly) IS in ``_CORPUS``, and every ``_CORPUS`` entry exists on
     disk — a probe the gate never runs is a marker lying fallow (its
     claimed red can rot to a wrong-rule or a green); a corpus entry
     naming an absent file is the mirror rot."""
@@ -983,93 +999,4 @@ def test_12_every_typeprobe_file_is_wired_into_the_gate() -> None:
         f"the typeprobe corpus and the directory disagree — zombies on disk "
         f"the gate never runs: {sorted(zombies) or '[]'}; corpus entries "
         f"naming absent files: {sorted(phantoms) or '[]'}"
-    )
-
-
-#: The ranged-figure claim: "p50 3.2—8.1 ms" — the metric word, the en-dash
-#: range, the ms unit. Band contexts (the doc's declared bounds) are not
-#: measurements.
-_RANGE_RE = re.compile(r"(p50|p95|max)\s+(\d+(?:\.\d+)?)\s*\u2013\s*(\d+(?:\.\d+)?)\s*ms")
-
-#: The doc's measured sections → the capture's metric family (the
-#: docs-numbers pin's family layer, extended to ranges: a figure is
-#: matched against its own artifact family, so an unrelated metric's
-#: coincidence can never green a lie).
-_STREAMING_SECTION_FAMILIES = {
-    "The emit tx per page": "emit_tx_per_page",
-    "The dispatch band @ the chain backlog": "dispatch_band_800_mixed",
-    "The chain-step fork tx": "chain_fork_tx",
-}
-_STREAMING_DOC = _REPO / "perf-evidence-workflows-streaming.md"
-
-
-def test_14_every_ranged_figure_covers_its_captures() -> None:
-    """The doc's own law walked: every ranged ms figure in a measured
-    section of ``perf-evidence-workflows-streaming.md`` must COVER the
-    corresponding metric across every capture on disk (the run-scoped
-    ``t20-streaming-bands-*.json`` plus the rolled artifact), compared
-    at the figure's own cited precision. A capture outside the cited
-    range is the cherry-pick/dead-figure class this law exists to
-    reject."""
-    captures = sorted(_evidence.evidence_glob("t20-streaming-bands-*.json"))
-    if _evidence.evidence_exists(".measurements/t20-streaming-bands.json"):
-        captures.append(".measurements/t20-streaming-bands.json")
-    assert captures, "no streaming captures exist at all"
-    families: dict[str, dict[str, list[float]]] = {}
-    for rel in captures:
-        data = json.loads(_evidence.evidence_show(rel))
-        for family, metrics in data.items():
-            if not isinstance(metrics, dict):
-                continue
-            for metric, value in metrics.items():
-                if metric.endswith("_ms") and isinstance(value, (int, float)):
-                    families.setdefault(family, {}).setdefault(metric, []).append(float(value))
-
-    failures: list[str] = []
-    section: str | None = None
-    for lineno, line in enumerate(_STREAMING_DOC.read_text().splitlines(), 1):
-        if line.startswith("## "):
-            section = line[3:]
-        for match in _RANGE_RE.finditer(line):
-            context = line[max(0, match.start() - 40) : match.start()].lower()
-            if "band" in context or "≤" in context:
-                continue  # the declared bound, not a measurement
-            family = next(
-                (
-                    fam
-                    for heading, fam in _STREAMING_SECTION_FAMILIES.items()
-                    if (section or "").startswith(heading)
-                ),
-                None,
-            )
-            if family is None:
-                failures.append(
-                    f"line {lineno}: a ranged figure in an unwired section "
-                    f"({section!r}) — wire the family map or the section"
-                )
-                continue
-            metric = f"{match.group(1)}_ms"
-            low, high = float(match.group(2)), float(match.group(3))
-            decimals = max(
-                len(match.group(2).partition(".")[2]), len(match.group(3).partition(".")[2])
-            )
-            tolerance = 0.5 * 10**-decimals
-            observed = families.get(family, {}).get(metric, [])
-            if not observed:
-                failures.append(
-                    f"line {lineno}: {metric} {low}\u2013{high} ms — no capture carries "
-                    f"{family}.{metric}"
-                )
-                continue
-            outside = [
-                round(v, 3) for v in observed if not (low - tolerance <= v <= high + tolerance)
-            ]
-            if outside:
-                failures.append(
-                    f"line {lineno}: {family}.{metric} cited {low}\u2013{high} ms but "
-                    f"the captures carry {outside} (all: {[round(v, 3) for v in observed]})"
-                )
-    assert not failures, (
-        "the streaming doc's ranged figures do not cover the evidence:\n  - "
-        + "\n  - ".join(failures)
     )

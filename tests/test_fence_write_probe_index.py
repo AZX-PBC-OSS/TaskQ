@@ -7,13 +7,12 @@ one row by
 and claim_epoch = $m``.  The row is unique by ``id = $1``, but the planner
 is free to drive the UPDATE from any index the quals admit, and after bulk
 churn (a large enqueue burst before autovacuum's next ANALYZE - the
-measured regime in ``benchmarks/ab_fence_index.py`` and
-``perf-evidence-terminal-fence.md``) the estimate collapse mispicks the
-running-holder partial index and evaluates ``id = $1`` as a post-scan
-Filter over every running row the worker holds: measured at 1.07 ms of
-heap-filter walking per terminal write at a 2,000-row running population
-(2.56 ms statement total) where the primary-key-driven form costs 0.04 ms
-(1.42 ms total).
+measured regime in ``benchmarks/ab_fence_index.py``) the estimate collapse
+mispicks the running-holder partial index and evaluates ``id = $1`` as a
+post-scan Filter over every running row the worker holds: measured at
+1.07 ms of heap-filter walking per terminal write at a 2,000-row running
+population (2.56 ms statement total) where the primary-key-driven form
+costs 0.04 ms (1.42 ms total).
 
 Migration 01.00.19_01 rebuilds that partial index with the job id as a
 trailing KEY column, so the same mispicked plan filters inside the index
@@ -139,7 +138,7 @@ async def _assert_no_heap_filter_walk(
             f"running population ({removed} rows removed by filter over "
             f"{node.get('Index Name') or node.get('Node Type')}) - the trailing-id "
             "probe index (01.00.19_01) is gone or was reshaped; see "
-            "perf-evidence-terminal-fence.md for the measured cost curve"
+            "benchmarks/ab_fence_index.py for the measured cost curve"
         )
 
 

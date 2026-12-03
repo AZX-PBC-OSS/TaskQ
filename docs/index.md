@@ -105,8 +105,8 @@ TaskQ's key capabilities and where it fits:
 
     !!! tip "Fail-closed by default"
         The admin UI raises `RuntimeError` at startup in non-dev environments
-        if no `auth_dependency` is configured. Configure SSO via `taskq[oidc]`
-        or `taskq[saml]`, pass a custom `auth_dependency`, or explicitly opt
+        if no `auth_dependency` is configured. Configure SSO via `taskq-py[oidc]`
+        or `taskq-py[saml]`, pass a custom `auth_dependency`, or explicitly opt
         out with `TASKQ_ADMIN_UI_REQUIRE_AUTH=false`. See
         [Admin UI: Security](guides/admin-ui.md#security).
 

@@ -397,12 +397,164 @@ async def test_sync_rate_limit_buckets_invalid_schema_raises() -> None:
         await sync_rate_limit_buckets(reg, pool, schema="not valid; drop table")
 
 
-# NOTE (the mock-subtraction cure): the upsert-recording fake arm
-# (which kinds sync, the keyed=False mark) converted to the real fixture in
-# tests/test_keyed_row_fleet_reclaim.py
-# (test_startup_sync_publishes_pg_backed_kinds_only): the assertion counts
-# the rows the upserts wrote on real PG and the log-style window's absence,
-# not the recorded calls.
+def test_rate_limit_config_diff_reports_real_token_bucket_fields() -> None:
+    """Conflicting TokenBucket registrations report every differing config field."""
+    from taskq.ratelimit.registry import rate_limit_config_diff
+
+    base = TokenBucket(
+        "tb", capacity=10.0, refill_per_second=1.0, backend="memory", ttl=timedelta(seconds=30)
+    )
+    # ``keyed`` only governs a PG-state bucket's fleet reclaim, so its case
+    # compares two ``backend="postgres"`` declarations.
+    pg_base = TokenBucket(
+        "tb", capacity=10.0, refill_per_second=1.0, backend="postgres", ttl=timedelta(seconds=30)
+    )
+    cases = [
+        (
+            base,
+            TokenBucket(
+                "tb",
+                capacity=20.0,
+                refill_per_second=1.0,
+                backend="memory",
+                ttl=timedelta(seconds=30),
+            ),
+            "capacity: 10.0 vs 20.0",
+        ),
+        (
+            base,
+            TokenBucket(
+                "tb",
+                capacity=10.0,
+                refill_per_second=5.0,
+                backend="memory",
+                ttl=timedelta(seconds=30),
+            ),
+            "refill_per_second: 1.0 vs 5.0",
+        ),
+        (
+            base,
+            TokenBucket(
+                "tb",
+                capacity=10.0,
+                refill_per_second=1.0,
+                backend="postgres",
+                ttl=timedelta(seconds=30),
+            ),
+            "backend: 'memory' vs 'postgres'",
+        ),
+        (
+            base,
+            TokenBucket("tb", capacity=10.0, refill_per_second=1.0, backend="memory", ttl=None),
+            "ttl:",
+        ),
+        (
+            pg_base,
+            TokenBucket(
+                "tb",
+                capacity=10.0,
+                refill_per_second=1.0,
+                backend="postgres",
+                ttl=timedelta(seconds=30),
+                keyed=True,
+            ),
+            "keyed: False vs True",
+        ),
+    ]
+    for case_base, other, expected in cases:
+        diff = rate_limit_config_diff(case_base, other)
+        assert any(expected in entry for entry in diff), diff
+        assert not any("identical" in entry for entry in diff), diff
+
+        reg = RateLimitRegistry()
+        reg.register(case_base)
+        with pytest.raises(ValueError, match="rate-limit name already registered") as exc_info:
+            reg.register(other)
+        assert expected in str(exc_info.value)
+
+
+def test_rate_limit_config_diff_reports_real_sliding_window_fields_and_type_mismatch() -> None:
+    """Conflicting SlidingWindow registrations and type mismatches name exact fields."""
+    from taskq.ratelimit.registry import rate_limit_config_diff
+
+    base = SlidingWindow(
+        "sw",
+        limit=10,
+        window=timedelta(seconds=60),
+        backend="memory",
+        style="log",
+        ttl=timedelta(seconds=120),
+    )
+    cases = [
+        (
+            SlidingWindow(
+                "sw",
+                limit=25,
+                window=timedelta(seconds=60),
+                backend="memory",
+                style="log",
+                ttl=timedelta(seconds=120),
+            ),
+            "limit: 10 vs 25",
+        ),
+        (
+            SlidingWindow(
+                "sw",
+                limit=10,
+                window=timedelta(seconds=30),
+                backend="memory",
+                style="log",
+                ttl=timedelta(seconds=120),
+            ),
+            "window:",
+        ),
+        (
+            SlidingWindow(
+                "sw",
+                limit=10,
+                window=timedelta(seconds=60),
+                backend="postgres",
+                style="log",
+                ttl=timedelta(seconds=120),
+            ),
+            "backend: 'memory' vs 'postgres'",
+        ),
+        (
+            SlidingWindow(
+                "sw",
+                limit=10,
+                window=timedelta(seconds=60),
+                backend="memory",
+                style="gcra",
+                ttl=timedelta(seconds=120),
+            ),
+            "style: 'log' vs 'gcra'",
+        ),
+        (
+            SlidingWindow(
+                "sw",
+                limit=10,
+                window=timedelta(seconds=60),
+                backend="memory",
+                style="log",
+                ttl=None,
+            ),
+            "ttl:",
+        ),
+    ]
+    for other, expected in cases:
+        diff = rate_limit_config_diff(base, other)
+        assert any(expected in entry for entry in diff), diff
+        assert not any("identical" in entry for entry in diff), diff
+
+        reg = RateLimitRegistry()
+        reg.register(base)
+        with pytest.raises(ValueError, match="rate-limit name already registered") as exc_info:
+            reg.register(other)
+        assert expected in str(exc_info.value)
+
+    tb = TokenBucket("sw", capacity=10.0, refill_per_second=1.0, backend="memory")
+    assert rate_limit_config_diff(base, tb) == ["type: SlidingWindow vs TokenBucket"]
 
 
 # NOTE (the mock-subtraction cure): the upsert-recording fake arm

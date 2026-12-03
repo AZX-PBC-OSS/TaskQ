@@ -24,7 +24,7 @@ import os
 import re
 import signal
 import sys
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Final, cast
@@ -59,6 +59,7 @@ from taskq._humantime import humanize_age
 from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
 from taskq.actor import ActorRef
+from taskq.actor_config import CAPACITY_FIELDS
 from taskq.actor_config_ops import (
     UNSET,
     ActorConfigRow,
@@ -1572,9 +1573,6 @@ def _report_queue_move(result: ActorQueueMoveResult) -> None:
     )
 
 
-_CAPACITY_DIFF_FIELDS = ("max_concurrent", "max_pending", "result_ttl")
-
-
 def _literal_for_field(ref: ActorRef[Any, Any], field: str) -> object:
     value: object = getattr(ref, field)
     if field == "result_ttl" and value is not None:
@@ -1630,7 +1628,7 @@ def _print_actor_diff(
             "worker startup. Until then the actor DOES NOT DISPATCH (the "
             "dispatch capacity gate reads only actor_config rows)."
         )
-        for field in _CAPACITY_DIFF_FIELDS:
+        for field in CAPACITY_FIELDS:
             literal = _literal_for_field(ref, field)
             if field == "max_concurrent":
                 typer.echo(
@@ -1648,7 +1646,7 @@ def _print_actor_diff(
         )
         _print_actor_config_row(row)
         return False
-    for field in _CAPACITY_DIFF_FIELDS:
+    for field in CAPACITY_FIELDS:
         literal = _literal_for_field(ref, field)
         stored = getattr(row, field)
         effective, source = _effective_capacity(field, literal, row)
@@ -4143,14 +4141,11 @@ _FLOWS_LIST_LIMIT: Final[int] = 20
 
 
 def _cli_principal() -> str:
-    """The CLI's audit subject: the KERNEL'S WORD (F-CLI-3's fix) —
-    ``os.getuid()`` through ``pwd``, never the environment. ``getpass.
-    getuser()`` reads ``LOGNAME``/``USER`` first, so
-    ``LOGNAME=postgres taskq flows resolve …`` wrote the mutation as
-    ``cli:postgres`` — the audit row's principal was spoofable by any
-    env var the calling shell already controls. The uid is the one
-    fact the kernel attests; an unresolvable uid (a container without
-    the passwd entry) names the NUMBER, never a borrowed name."""
+    """Resolve the CLI audit principal from ``os.getuid()`` via ``pwd``,
+    never from environment variables. ``getpass.getuser()`` reads
+    ``LOGNAME``/``USER`` first, which lets the calling shell spoof the
+    audit principal. The uid is attested by the kernel; if the uid has no
+    passwd entry (e.g. inside a container), fall back to ``uid<N>``."""
     import os
 
     try:
@@ -4757,10 +4752,9 @@ async def _flows_status(
         for row in node_rows
     ]
     # with --app, the run's node inventory is checked against the current
-    # registry's compiled graph — a node the current code no longer declares is
-    # a zombie's home, and the status names it (the drift the docs' §6 wedge
-    # paragraph teaches). Without --app, no drift check runs (the honest
-    # absence: nothing to compare against).
+    # registry's compiled graph — a node the current code no longer declares
+    # cannot make progress, and the status output flags the drift. Without
+    # --app, no drift check runs (nothing to compare against).
     registry_node_keys: list[str] | None = None
     if app_ref is not None and root["workflow"]:
         app_obj = _load_flows_app(app_ref)
@@ -5108,6 +5102,24 @@ def flows_resolve(
     asyncio.run(_flows_resolve(settings, parsed, decision_dict, app_obj, reason))
 
 
+@contextlib.contextmanager
+def _handle_flows_write_race(
+    subject: str, action: str, *, include_status_hint: bool = True
+) -> Generator[None]:
+    """Translate PostgreSQL deadlock/serialization errors into an actionable CLI exit."""
+    try:
+        yield
+    except (asyncpg.DeadlockDetectedError, asyncpg.SerializationError):
+        hint = " (or `taskq flows status`)" if include_status_hint else ""
+        typer.echo(
+            f"{subject}'s writers raced and PG resolved the "
+            f"deadlock in another writer's favour — {action} by the winner; "
+            f"re-run this verb{hint} to see the settled state",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+
+
 async def _flows_resolve(
     settings: TaskQSettings,
     hold_id: UUID,
@@ -5131,23 +5143,12 @@ async def _flows_resolve(
         validated = _validate_through_gate(
             app_obj, root_name, hold.node_key, hold.signal_name, decision
         )
-        try:
+        with _handle_flows_write_race(
+            f"the hold {hold_id}", "the hold is being resolved OR the run cancelled"
+        ):
             result = await client.resolve(
                 str(hold_id), validated, reason=reason, principal=_cli_principal()
             )
-        except (asyncpg.DeadlockDetectedError, asyncpg.SerializationError):
-            # the race's honest loser (the same deadlock-refusal the cancel
-            # verb carries — the two verbs' cascades can deadlock; PG kills
-            # one writer; the CLI's answer is the named refusal with the
-            # remedy, never a rich traceback — the diagnostics-first law).
-            typer.echo(
-                f"the hold {hold_id}'s writers raced and PG resolved the "
-                "deadlock in another writer's favour — the hold is being "
-                "resolved OR the run cancelled by the winner; re-run this "
-                "verb (or `taskq flows status`) to see the settled state",
-                err=True,
-            )
-            raise typer.Exit(code=1) from None
         _echo_delivery(result, str(hold_id))
 
 
@@ -5179,22 +5180,10 @@ async def _flows_abandon(
 
     async with _flows_pool(settings) as pool:
         client = HitlClient(pool, schema=settings.schema_name)
-        try:
+        with _handle_flows_write_race(
+            f"the hold {hold_id}", "the hold is being abandoned OR resolved/cancelled"
+        ):
             result = await client.abandon(str(hold_id), reason=reason, principal=_cli_principal())
-        except (asyncpg.DeadlockDetectedError, asyncpg.SerializationError):
-            # the race's honest loser (the same deadlock-refusal the
-            # resolve and cancel verbs carry — the verbs' cascades can
-            # deadlock; PG kills one writer; the CLI's answer is the
-            # named refusal with the remedy, never a rich traceback —
-            # the diagnostics-first law).
-            typer.echo(
-                f"the hold {hold_id}'s writers raced and PG resolved the "
-                "deadlock in another writer's favour — the hold is being "
-                "abandoned OR resolved/cancelled by the winner; re-run this "
-                "verb (or `taskq flows status`) to see the settled state",
-                err=True,
-            )
-            raise typer.Exit(code=1) from None
         _echo_abandon(result, str(hold_id))
 
 
@@ -5214,10 +5203,8 @@ def flows_cancel(
 
     async def run() -> None:
         async with _flows_pool(settings) as pool:
-            # F-CLI-2: the ghost distinguished from the terminal — a run id
-            # that exists in no table is the honest rc=1 refusal (the same
-            # answer `flows status` gives), never a silent "no-op" with
-            # rc=0 over an id that names nothing.
+            # Distinguish a nonexistent run id from an already-terminal run:
+            # return rc=1 (matching `flows status`) instead of a silent rc=0 no-op.
             exists = await pool.fetchval(
                 f'SELECT 1 FROM "{settings.schema_name}".jobs '  # noqa: S608  # Why: schema identifier-validated above.
                 "WHERE id = $1 AND step_key = '__flow__'",
@@ -5230,8 +5217,11 @@ def flows_cancel(
                     err=True,
                 )
                 raise typer.Exit(code=1)
-            stopped = None
-            try:
+            with _handle_flows_write_race(
+                f"the run {parsed}",
+                "the run is being cancelled OR resolved",
+                include_status_hint=False,
+            ):
                 stopped = await cancel_workflow_run(
                     pool,
                     schema=settings.schema_name,
@@ -5239,21 +5229,6 @@ def flows_cancel(
                     reason=reason,
                     principal=_cli_principal(),
                 )
-            except (asyncpg.DeadlockDetectedError, asyncpg.SerializationError):
-                # the race's honest loser (the resolve/cancel race pin's
-                # — the two verbs' cascades can deadlock: PG
-                # kills one writer, and the CLI's answer must be the named
-                # refusal with the remedy, never a rich traceback — the
-                # diagnostics-first law). The winner's own voice is honest;
-                # the loser retries by re-running the verb.
-                typer.echo(
-                    f"the run {parsed}'s writers raced and PG resolved the "
-                    "deadlock in another writer's favour — the run is being "
-                    "cancelled OR resolved by the winner; re-run this verb "
-                    "to see the settled state",
-                    err=True,
-                )
-                raise typer.Exit(code=1) from None
             if stopped:
                 typer.echo(
                     f"cancelled: run {parsed} (the cascade landed; "
@@ -5283,35 +5258,22 @@ def flows_retry(
     async def run() -> None:
         from taskq.workflows import WorkflowRunError
 
-        try:
-            async with _flows_pool(settings) as pool:
-                reopened = await retry_workflow_node(
-                    pool,
-                    schema=settings.schema_name,
-                    flow_id=JobId(parsed),
-                    node_key=node,
-                    reason=reason,
-                    principal=_cli_principal(),
-                )
-        except WorkflowRunError as exc:
-            typer.echo(str(exc), err=True)
-            raise typer.Exit(code=1) from None
-        except (asyncpg.DeadlockDetectedError, asyncpg.SerializationError):
-            # the race's honest loser (the same named pair the cancel and
-            # resolve verbs carry — the retry's own writers can deadlock a
-            # laggard's exactly the same way, and PG kills one writer; the
-            # CLI's answer is the named refusal with the remedy, never a
-            # rich traceback — the diagnostics-first law). The winner's own
-            # voice is honest; the loser re-runs this verb (or `taskq flows
-            # status`) to see the settled state.
-            typer.echo(
-                f"the run {parsed}'s writers raced and PG resolved the "
-                "deadlock in another writer's favour — the node is being "
-                "re-opened OR the run cancelled by the winner; re-run this "
-                "verb (or `taskq flows status`) to see the settled state",
-                err=True,
-            )
-            raise typer.Exit(code=1) from None
+        with _handle_flows_write_race(
+            f"the run {parsed}", "the node is being re-opened OR the run cancelled"
+        ):
+            try:
+                async with _flows_pool(settings) as pool:
+                    reopened = await retry_workflow_node(
+                        pool,
+                        schema=settings.schema_name,
+                        flow_id=JobId(parsed),
+                        node_key=node,
+                        reason=reason,
+                        principal=_cli_principal(),
+                    )
+            except WorkflowRunError as exc:
+                typer.echo(str(exc), err=True)
+                raise typer.Exit(code=1) from None
         if reopened:
             typer.echo(
                 f"re-opened {reopened} row(s): node {node!r} re-pends, its blocked "

@@ -740,13 +740,13 @@ _RETRY_AFTER_HEADERS: Final[tuple[str, str]] = ("retry-after", "x-retry-after")
 #: count of seconds, and every parser trick beyond the fraction (locale
 #: decimals, exponents) is a divergence surface between consumers, not a
 #: feature — a consumer wanting a richer grammar fences the header in
-#: their own classifier first (composition order, §5). This grammar is a
+#: their own classifier first (via classifier composition order). This grammar is a
 #: tightening of the previous ``int()`` parse, not a preservation: the
 #: old parse silently honored a leading sign (``"+30"`` → 30 s), an
 #: underscore digit separator (``"1_000"`` → 1000 s), and non-ASCII
 #: decimal digits (``"١٢٣"`` → 123 s) — none of them an RFC 9110
 #: delta-seconds form (``1*digit``, ASCII); all three are curve-fallback
-#: garbage now. Pinned in ``tests/test_rate_limit_claim_kind.py``.
+#: garbage now.
 _RETRY_AFTER_SECONDS_PATTERN: Final[re.Pattern[str]] = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 
 #: The parse-level saturation for a finite hint whose value exceeds
@@ -906,8 +906,7 @@ def rate_limit_aware_classifier(
     rescheduled, no attempt is charged) and never reaches this
     classifier; what this classifier recognizes is the moment an
     application's *outgoing* call is rate-limited and the actor lets the
-    signal propagate, the shape the cbre-pfc migration audit (W3.H/F1)
-    found consumers hand-rolling: without it a declared ``transient``
+    signal propagate: without it a declared ``transient``
     policy burns one attempt of ``max_attempts`` per 429 and the job dies
     after a few tens of seconds (base=5s exponential, max_attempts=3: two
     delays, 5s + 10s — the 20s rung is never reached, the third failure is
@@ -942,12 +941,9 @@ def rate_limit_aware_classifier(
     verdict even when this classifier is composed in. Header sniffing
     runs only on a claimed signal: the miss path (the path every ordinary
     exception takes) does no ``getattr`` chains beyond the status
-    duck-typing and allocates nothing (pinned by
-    ``tests/perf/test_retry_classifier_miss_benchmark.py`` and the
-    tracemalloc pin in ``tests/test_retry_after_header_sniffing.py``).
+    duck-typing and allocates nothing.
 
-    The override and what bounds it (the full table lives in
-    ``docs/guides/retries.md`` §5):
+    The override and what bounds it (see ``docs/guides/retries.md``):
 
     * a parsed hint → ``RetryOverride(kind="indefinite", delay=hint)``:
       the hint flows through as the override delay VERBATIM (honored
@@ -1089,22 +1085,20 @@ def make_rate_limit_aware_classifier(
     modes raises ``ValueError`` here — fail loud at build time, never a
     silently-misclaiming classifier at override time. ``"non_retryable"``
     is deliberately not a mode: a rate limit means "retry later" by
-    definition (§4), so stamping one non-retryable is the misclaim this
+    definition, so stamping one non-retryable is the misclaim this
     factory exists to make impossible — build that intent with a domain
     classifier registered *before* this one (composition order), where
     the decision is visible in your own code.
 
     The returned hook carries the built-in's injectable ``now``
     (keyword-only, defaulting to the real clock) so tests and custom
-    clock domains pin HTTP-date parsing exactly as they pin the
-    built-in's. The ``attempt`` argument is the
-    :data:`RetryClassifierHook` protocol's required arity and is
-    deliberately unread — the verdict never depends on the attempt
-    count (pinned by the identity battery's ``attempt`` sweep).
+    clock domains can test HTTP-date parsing deterministically. The ``attempt``
+    argument is required by the :data:`RetryClassifierHook` protocol and is
+    deliberately unread — the verdict never depends on the attempt count.
 
     Why the transient mode exists: the built-in's indefinite claim is
-    the haunt class for a ``transient`` actor with no ``time_budget``
-    (the §5 danger block). A consumer who wants 429 → BOUNDED retry must
+    a hazard for a ``transient`` actor with no ``time_budget``
+    (see ``docs/guides/retries.md``). A consumer who wants 429 → BOUNDED retry must
     not have to hand-roll a classifier to say so — build this mode, keep
     the shared parsing and bounds, and ``max_attempts`` does the
     stopping.
@@ -1141,13 +1135,13 @@ def make_rate_limit_aware_classifier(
 
 
 #: Statuses the taxonomy claims ``transient``: 408 Request Timeout and 425
-#: Too Early (the two 4xx the §4 table calls retryable-because-timing) plus
+#: Too Early (timing-related 4xx statuses) plus
 #: the whole 5xx band (server-side, usually recovers).
 DEFAULT_TRANSIENT_STATUSES: Final[frozenset[int]] = frozenset({408, 425, *range(500, 600)})
 
 #: Statuses the taxonomy claims ``non_retryable``: the 4xx band minus the
 #: carve-outs {408, 425} (transient above) and {429} — 429 is the single
-#: most important status to retry (see the §4 danger block) and belongs to
+#: most important status to retry and belongs to
 #: :func:`rate_limit_aware_classifier`; the taxonomy deliberately claims
 #: nothing for it so the two compose safely in either order.
 DEFAULT_NON_RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset(
@@ -1170,8 +1164,8 @@ DEFAULT_NON_RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset(
 #: ``TimeoutError`` subclass, so only the exact name claims them).
 #: ``Timeout`` exact matches the bare
 #: class name some amqp/mqtt clients use. Exact-name matching is the
-#: contract: a name ending in ``Timeout`` that is not listed here (the
-#: audit's counterexample: ``pymongo.errors.ExecutionTimeout``) is not
+#: contract: a name ending in ``Timeout`` that is not listed here (for
+#: example, ``pymongo.errors.ExecutionTimeout``) is not
 #: claimed unless the consumer opts into the suffix inference.
 DEFAULT_TRANSIENT_EXCEPTION_NAMES: Final[frozenset[str]] = frozenset(
     {
@@ -1206,8 +1200,7 @@ def failure_taxonomy_classifier(
     exclude_names: Iterable[str] | None = None,
     infer_timeout_by_suffix: bool = False,
 ) -> RetryClassifierHook:
-    """Configurable classifier for the common failure shapes, the
-    conservative default the §4 table describes.
+    """Configurable classifier for common failure shapes with conservative defaults.
 
     Where :func:`rate_limit_aware_classifier` owns the one signal with
     dedicated semantics (429/rate-limit → ``indefinite``), this classifier
@@ -1275,15 +1268,14 @@ def failure_taxonomy_classifier(
     ``indefinite``-declared policy), so composing an
     ``indefinite``-claiming classifier into a ``transient`` actor retries
     the job forever: no attempt ceiling, no deadline, no warning at
-    registration or override time. That is the haunt this module's §5
-    danger block documents for the one built-in that genuinely needs the
+    registration or override time. That is the hazard ``docs/guides/retries.md``
+    documents for the one built-in that genuinely needs the
     kind (a rate limit means "wait it out"). The taxonomy's signals carry
     no such semantics: a connection reset or a 503 is what
     ``max_attempts``-bounded retrying is FOR, so every claim here is
     ``transient`` (bounded by the declared budget) or ``non_retryable``
     (terminal), and the declared policy keeps governing everything the
-    taxonomy is unsure about. Pin:
-    ``tests/test_failure_taxonomy_classifier.py::test_taxonomy_never_returns_indefinite``.
+    taxonomy is unsure about.
     """
     transient = (
         DEFAULT_TRANSIENT_STATUSES if transient_status is None else frozenset(transient_status)

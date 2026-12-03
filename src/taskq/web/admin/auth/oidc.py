@@ -22,6 +22,7 @@ from taskq.web.admin.auth._session import (
     SessionManager,
     _logout_route,
     create_auth_dependency,
+    error_redirect,
     warn_if_no_group_allowlist,
 )
 
@@ -249,10 +250,6 @@ def _clear_state_cookie(response: Response, secure: bool, path: str) -> None:
     )
 
 
-def _error_redirect(base_path: str) -> RedirectResponse:
-    return RedirectResponse(url=f"{base_path}?error=authentication+failed", status_code=302)
-
-
 def _extract_groups(claim_value: object) -> frozenset[str]:
     if isinstance(claim_value, str):
         return frozenset({claim_value})
@@ -335,7 +332,7 @@ def create_oidc_auth(config: OIDCAuthConfig, *, base_path: str = "") -> AuthBund
             return response
         except Exception:
             logger.exception("oidc-login-error")
-            return _error_redirect(base_path)
+            return error_redirect(base_path)
 
     @router.get("/callback")
     async def callback(request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
@@ -437,7 +434,7 @@ def create_oidc_auth(config: OIDCAuthConfig, *, base_path: str = "") -> AuthBund
             return response
         except Exception:
             logger.exception("oidc-callback-error")
-            resp = _error_redirect(base_path)
+            resp = error_redirect(base_path)
             _clear_state_cookie(resp, config.secure_cookie, callback_path)
             return resp
 

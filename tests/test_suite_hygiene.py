@@ -41,6 +41,12 @@ mocks. A mock that covers only some of the stacks in use reads as a mock
 while part of the traffic leaves the machine, or - worse - the suite
 compensates by substituting one stack for the other and then tests a client
 production never constructs. See the section comment there.
+
+The rest of the file executes runtime checks rather than scanning source:
+the conftest asyncio task-leak guard (driven through the real
+``pytest_runtest_call`` hook and the real autouse fixture), the soak's
+stage-2 residue reap, and the ``warn_once`` stamp reset. Those drive the
+shipped helpers directly, so a regression in their wiring reds here.
 """
 
 # ── Static guards elsewhere in the suite: triage of record ────────────────
@@ -64,10 +70,11 @@ production never constructs. See the section comment there.
 #   - test_scheduled_writers_audit.py - inventory of `mark_*` methods.
 #   - test_sse_connection_caps.py::test_no_uncapped_sse_endpoint_remains -
 #     inventory over the web package; it guards endpoints not yet written.
-#   - test_max_concurrent_docs_contract.py, and the readme/deployment-guide
-#     checks in test_migrate_on_start_worker.py - documentation contracts,
-#     reading docs rather than source. Same shape as test_ci_workflow.py.
-#   - this file - greps the test tree for anti-patterns, which is its job.
+#   - the readme/deployment-guide checks in test_migrate_on_start_worker.py -
+#     documentation contracts, reading docs rather than source.
+#   - this file - greps the test tree for anti-patterns, which is its job
+#     (its runtime pins under "Guard wiring" and "stage-2 residue reap"
+#     exercise shipped helpers instead, and are not scans).
 #
 # The rule that settled each case: if a scanner's protection was already
 # provided by behavioural tests, it was deleted rather than rewritten, and the
@@ -82,10 +89,11 @@ import asyncio
 import contextlib
 import gc
 import hashlib
-import inspect
 import itertools
 import os
 import re
+import subprocess
+import sys
 import textwrap
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from pathlib import Path
@@ -95,7 +103,6 @@ from typing import Any, cast
 import asyncpg
 import pytest
 
-from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import (
     RUN_TOKEN_ENV_VAR,
     _schema_name_from_module,  # pyright: ignore[reportPrivateUsage]  # Why: shared test-infra naming helper under test; private prefix scopes it to the testing package (same pattern as _create_worker).
@@ -112,17 +119,7 @@ from tests.conftest import (
     pytest_runtest_call,  # pyright: ignore[reportPrivateUsage]  # Why: the call-end snapshot hook under test; driven manually below.
 )
 from tests.test_rt_lost_job_soak import (
-    _HANDBACK_BOUND_SECS,  # pyright: ignore[reportPrivateUsage]  # Why: soak budget constant under test; mirrors the conftest imports above.
-    _ROUNDS,  # pyright: ignore[reportPrivateUsage]  # Why: same.
-    _SETTLE_CAP_FLOOR_SECS,  # pyright: ignore[reportPrivateUsage]  # Why: same.
-    _SETTLE_CAP_SECS_PER_JOB,  # pyright: ignore[reportPrivateUsage]  # Why: same.
-    _STEP_BOUND_SECS,  # pyright: ignore[reportPrivateUsage]  # Why: same.
-    _TERMINATE_RECONNECT_POLL_SECS,  # pyright: ignore[reportPrivateUsage]  # Why: same.
-    _TERMINATE_RECONNECT_WINDOW_SECS,  # pyright: ignore[reportPrivateUsage]  # Why: same.
-    stop_worker_and_reap_bootstrap,  # pyright: ignore[reportPrivateUsage]  # Why: same.
-)
-from tests.test_rt_lost_job_soak import (
-    test_lost_job_soak_grand_mixin as _soak_grand_mixin,  # pyright: ignore[reportPrivateUsage]  # Why: aliased with the underscore so importing it does not collect the soak trial into this module's suite - only its timeout mark is read.
+    stop_worker_and_reap_bootstrap,  # pyright: ignore[reportPrivateUsage]  # Why: the soak's stage-2 residue reap under test; mirrors the conftest imports above.
 )
 
 _TESTS_DIR = Path(__file__).parent
@@ -480,11 +477,11 @@ def _os_environ_direct_writes(tree: ast.Module) -> list[str]:
             sites.append(f"line {node.lineno}: os.environ assignment")
             continue
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            full = _dotted_name(node.func)
-            if full == "os.environ" and node.func.attr in _ENV_MUTATING_METHODS:
+            receiver = _dotted_name(node.func.value)
+            if receiver == "os.environ" and node.func.attr in _ENV_MUTATING_METHODS:
                 sites.append(f"line {node.lineno}: os.environ.{node.func.attr}()")
-            elif full in {"os.putenv", "os.unsetenv"}:
-                sites.append(f"line {node.lineno}: {full}()")
+            elif receiver == "os" and node.func.attr in {"putenv", "unsetenv"}:
+                sites.append(f"line {node.lineno}: os.{node.func.attr}()")
     return sites
 
 
@@ -510,6 +507,34 @@ def test_no_test_file_writes_os_environ_directly() -> None:
         "the process environment. A bare os.environ write has no teardown and\n"
         "leaks into later tests' settings loads (the atk_iso incident)."
     )
+
+
+@pytest.mark.parametrize(
+    ("snippet", "expected"),
+    [
+        pytest.param('os.environ["X"] = "1"', "os.environ subscript write/del", id="store"),
+        pytest.param('del os.environ["X"]', "os.environ subscript write/del", id="delete"),
+        pytest.param("os.environ = {}", "os.environ assignment", id="whole-object"),
+        pytest.param('os.environ.pop("X", None)', "os.environ.pop()", id="pop"),
+        pytest.param('os.environ.update({"X": "1"})', "os.environ.update()", id="update"),
+        pytest.param('os.putenv("X", "1")', "os.putenv()", id="putenv"),
+        pytest.param('os.unsetenv("X")', "os.unsetenv()", id="unsetenv"),
+    ],
+)
+def test_os_environ_write_scan_recognizes_every_mutation_form(snippet: str, expected: str) -> None:
+    """Each mutation form the scan claims to police must actually be recognized.
+
+    Without this, a dropped or broken AST arm leaves the tree-wide pin green
+    for the worst possible reason: it found nothing to report.
+    """
+    assert _os_environ_direct_writes(ast.parse(snippet)) == [f"line 1: {expected}"]
+
+
+def test_os_environ_write_scan_ignores_pure_reads() -> None:
+    """Reading the environment is not mutating it; a scanner that flagged reads
+    would accuse every test that inspects its own process environment."""
+    for snippet in ('os.environ.get("X")', 'os.environ["X"]', 'os.getenv("X")'):
+        assert _os_environ_direct_writes(ast.parse(snippet)) == [], snippet
 
 
 # ── Process-global stdlib-module patching ────────────────────────────
@@ -816,438 +841,6 @@ def test_pg_stat_activity_queries_are_scoped_to_the_current_database() -> None:
     )
 
 
-# ── The system-e2e tier's undrained-PIPE spawn rule ──────────────────
-# The kill9pg incident (system-e2e lane 1 failed / 58 passed):
-# test_kill9_pg_crash.py spawned its workers with
-# ``subprocess.Popen(stdout=PIPE, stderr=PIPE)`` and no reader - the
-# tier's ``reap`` only kill()+wait()s, nothing ever reads. The killed
-# worker's own log on the dead-PG path measured 43,806 bytes (66.8% of
-# the 65,536-byte OS pipe buffer) at rest; under lane contention the
-# isolation window stretches, the log volume crosses 64K, and the child
-# blocks mid-write on its own log line - it can never reach the exit the
-# test waits 180s for. A harness-manufactured wedge, not a product
-# defect.
-#
-# The tier's drain authority is ``tests/system_e2e/_harness.py::
-# spawn_worker``, and its real invariant is PER-STREAM: with a
-# ``log_sink`` both streams ride that file; without one the worker's
-# stdout is ``DEVNULL`` (the worker's log surface is stderr - the
-# bootstrap's logging handler defaults to stderr and faulthandler dumps
-# there - so the tier never needs a worker's stdout, and an unread
-# stdout PIPE is the wedge class again) and the stderr PIPE is teed by
-# the module's own ``_tee_stderr`` daemon reader for the process's
-# whole life, ``WorkerProc.log_drain`` joining the reader at the
-# process's death. The rule therefore holds every spawn - the
-# authority's own included - to the same per-stream standard instead of
-# exempting the authority by name: a stream wired to PIPE must reach a
-# genuine drain within the same function, and the authority's stdout
-# wiring is checked exactly like any other site's.
-#
-# The sanctioned drains, all same-function:
-# - the harness's own ``_tee_stderr`` (defined in the authority file or
-#   imported from a ``*_harness`` module - a local function that merely
-#   ends in the same suffix is not the drain) with the spawn handle as
-#   its argument AND its result bound to a ``WorkerProc``'s
-#   ``log_drain``. This credits the STDERR stream only, because that is
-#   the stream the reader actually reads - a stdout PIPE "drained" by
-#   the stderr tee is the round-25 C-1 defect shape and is named as its
-#   own violation;
-# - a ``communicate()`` call on the spawn handle;
-# - a ``Thread`` constructed on the handle and started.
-# ``DEVNULL``, a file object, and an inherited stream (the kwarg
-# absent) are safe by construction - none is a pipe the child can fill.
-# ``asyncio.create_subprocess_exec`` is outside the shape: its
-# transports drain continuously from spawn, and the tier's one use
-# reads to EOF under a timeout.
-#
-# Honest limit (the source-pin precedent of this file): a PIPE
-# smuggled through a container, a dict splat or ``globals()`` is
-# invisible to a source scan, and so is an alias of an alias; the
-# suite's convention is direct spellings only. The one variable form
-# the harness's own spawner uses - a same-function direct assignment
-# of ``subprocess.PIPE`` handed to the ``Popen`` by name - IS
-# resolved. The credits are same-function lexical checks, not dataflow
-# proofs: the tee credit's two hops (handle → ``_tee_stderr`` →
-# ``WorkerProc(log_drain=...)``) are matched lexically inside the
-# enclosing function, and a drain routed across a function boundary
-# through a container would still pass unseen (a review finding, not a
-# pin).
-
-_SYSE2E_DIR = _TESTS_DIR / "system_e2e"
-#: The tier's drain authority module: it defines ``_tee_stderr`` and
-#: ``WorkerProc``, and its own spawner is held to the same per-stream
-#: rule as every other spawn (no by-name exemption - its stdout is
-#: ``DEVNULL``, its stderr is the tee's).
-_DRAIN_AUTHORITY = "system_e2e/_harness.py"
-_TEE_DRAIN_NAME = "_tee_stderr"
-_WORKER_PROC_NAME = "WorkerProc"
-
-
-def _subprocess_names(tree: ast.Module) -> tuple[set[str], dict[str, str]]:
-    """(module aliases of ``subprocess``, {imported-as: original-name}
-    from ``from subprocess import ...``) for *tree*."""
-    module_aliases: set[str] = set()
-    direct: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            module_aliases.update(
-                (alias.asname or alias.name) for alias in node.names if alias.name == "subprocess"
-            )
-        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
-            direct.update({alias.asname or alias.name: alias.name for alias in node.names})
-    return module_aliases, direct
-
-
-def _is_subprocess_pipe(value: ast.expr, module_aliases: set[str], direct: dict[str, str]) -> bool:
-    """True when *value* is the ``subprocess.PIPE`` spelling: an
-    attribute chain on a module alias, or a direct-imported PIPE alias."""
-    if isinstance(value, ast.Attribute):
-        return value.attr == "PIPE" and _dotted_name(value.value) in module_aliases
-    if isinstance(value, ast.Name):
-        return direct.get(value.id) == "PIPE"
-    return False
-
-
-def _is_subprocess_popen(node: ast.Call, module_aliases: set[str], direct: dict[str, str]) -> bool:
-    """True when *node* calls ``subprocess.Popen`` (module alias or
-    direct import)."""
-    func = node.func
-    if isinstance(func, ast.Attribute):
-        return func.attr == "Popen" and _dotted_name(func.value) in module_aliases
-    if isinstance(func, ast.Name):
-        return direct.get(func.id) == "Popen"
-    return False
-
-
-def _harness_tee_names(tree: ast.Module, relpath: str) -> tuple[set[str], set[str]]:
-    """The local spellings that resolve to the harness's own
-    ``_tee_stderr`` function and ``WorkerProc`` class for *tree*:
-    module-level definitions in the authority file, or names imported
-    from a ``*_harness`` module. A local function that merely ends in
-    the same suffix is neither."""
-    tee_names: set[str] = set()
-    proc_names: set[str] = set()
-    in_authority = relpath == _DRAIN_AUTHORITY
-    for node in ast.walk(tree):
-        if in_authority and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name == _TEE_DRAIN_NAME:
-                tee_names.add(_TEE_DRAIN_NAME)
-        elif in_authority and isinstance(node, ast.ClassDef):
-            if node.name == _WORKER_PROC_NAME:
-                proc_names.add(_WORKER_PROC_NAME)
-        elif isinstance(node, ast.ImportFrom) and (node.module or "").endswith("_harness"):
-            for alias in node.names:
-                if alias.name == _TEE_DRAIN_NAME:
-                    tee_names.add(alias.asname or alias.name)
-                elif alias.name == _WORKER_PROC_NAME:
-                    proc_names.add(alias.asname or alias.name)
-    return tee_names, proc_names
-
-
-def _harness_module_roots(tree: ast.Module) -> set[str]:
-    """The local names bound to a ``*_harness`` module by a plain
-    ``import ... [as ...]`` - the roots an attribute spelling like
-    ``harness._tee_stderr`` may hang from."""
-    roots: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                top, _, leaf = alias.name.rpartition(".")
-                if leaf.endswith("_harness"):
-                    roots.add(alias.asname or top or leaf)
-    return roots
-
-
-def _expr_reaches_handle(value: ast.expr, handle_name: str) -> bool:
-    """True when *value* carries the spawn handle's pipe surface: the
-    handle itself, or an attribute chain rooted at it that names the
-    stream (``proc.stdout``, ``proc.stderr``) - the shapes a reader
-    thread's target/args spell."""
-    if isinstance(value, ast.Name):
-        return value.id == handle_name
-    if isinstance(value, ast.Attribute):
-        dotted = _dotted_name(value)
-        if dotted is None:
-            return False
-        return (
-            dotted == handle_name
-            or dotted.startswith(f"{handle_name}.stdout")
-            or dotted.startswith(f"{handle_name}.stderr")
-        )
-    return False
-
-
-def _call_reaches_handle(node: ast.Call, handle_name: str) -> bool:
-    """True when the call's arguments carry the spawn handle's pipe
-    surface directly (positional or keyword)."""
-    if any(_expr_reaches_handle(arg, handle_name) for arg in node.args):
-        return True
-    return any(_expr_reaches_handle(kw.value, handle_name) for kw in node.keywords)
-
-
-def _is_harness_attr_call(
-    node: ast.Call, attr: str, local_names: set[str], harness_roots: set[str]
-) -> bool:
-    """True when *node* calls *attr* through a spelling that resolves to
-    the harness's own definition: the imported local name, an import
-    alias of the harness module, or a dotted chain ending in the
-    module."""
-    func = node.func
-    if isinstance(func, ast.Name):
-        return func.id in local_names
-    if isinstance(func, ast.Attribute):
-        dotted = _dotted_name(func.value)
-        return (
-            func.attr == attr
-            and dotted is not None
-            and (dotted.endswith("_harness") or dotted in harness_roots)
-        )
-    return False
-
-
-def _tee_stderr_credits_stderr(
-    scope: ast.AST | None, tree: ast.Module, relpath: str, handle_name: str | None
-) -> bool:
-    """True when *scope* (the spawn's enclosing function) hands the
-    spawn handle to the harness's own ``_tee_stderr`` AND binds the
-    reader to a ``WorkerProc``'s ``log_drain`` - the sanctioned
-    hand-built drain. Same-function and lexical: both hops (handle →
-    tee call → ``log_drain`` keyword) must appear here. This credits
-    the child's STDERR only, because that is the stream the reader
-    reads."""
-    if scope is None or handle_name is None:
-        return False
-    tee_names, proc_names = _harness_tee_names(tree, relpath)
-    if not tee_names or not proc_names:
-        return False
-    harness_roots = _harness_module_roots(tree)
-
-    def _tee(node: ast.Call) -> bool:
-        return _is_harness_attr_call(
-            node, _TEE_DRAIN_NAME, tee_names, harness_roots
-        ) and _call_reaches_handle(node, handle_name)
-
-    tee_vars: set[str] = set()
-    for node in ast.walk(scope):
-        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-            continue
-        target = (
-            node.target
-            if isinstance(node, ast.AnnAssign)
-            else (node.targets[0] if len(node.targets) == 1 else None)
-        )
-        if isinstance(node.value, ast.Call) and _tee(node.value) and isinstance(target, ast.Name):
-            tee_vars.add(target.id)
-    for node in ast.walk(scope):
-        if not (
-            isinstance(node, ast.Call)
-            and _is_harness_attr_call(node, _WORKER_PROC_NAME, proc_names, harness_roots)
-        ):
-            continue
-        for kw in node.keywords:
-            if kw.arg != "log_drain":
-                continue
-            if isinstance(kw.value, ast.Call) and _tee(kw.value):
-                return True
-            if isinstance(kw.value, ast.Name) and kw.value.id in tee_vars:
-                return True
-    return False
-
-
-def _handle_communicates(scope: ast.AST | None, handle_name: str | None) -> bool:
-    """True when *scope* calls ``communicate()`` on the spawn handle -
-    subprocess draining its own pipes to EOF."""
-    if scope is None or handle_name is None:
-        return False
-    for node in ast.walk(scope):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "communicate"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == handle_name
-        ):
-            return True
-    return False
-
-
-def _is_thread_construction(node: ast.Call) -> bool:
-    func = node.func
-    if isinstance(func, ast.Name):
-        return func.id == "Thread"
-    return isinstance(func, ast.Attribute) and func.attr == "Thread"
-
-
-def _thread_started_on_handle(scope: ast.AST | None, handle_name: str | None) -> bool:
-    """True when *scope* constructs a ``Thread`` on the spawn handle and
-    starts it - a hand-built reader-thread drain (same-function: the
-    construction, the handle argument, and the ``.start()`` all live
-    here)."""
-    if scope is None or handle_name is None:
-        return False
-    started_call_ids: set[int] = set()
-    started_names: set[str] = set()
-    for node in ast.walk(scope):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "start"
-        ):
-            value = node.func.value
-            if isinstance(value, ast.Call):
-                started_call_ids.add(id(value))
-            elif isinstance(value, ast.Name):
-                started_names.add(value.id)
-    assignments: dict[int, str] = {}
-    for node in ast.walk(scope):
-        if (
-            isinstance(node, ast.Assign)
-            and isinstance(node.value, ast.Call)
-            and _is_thread_construction(node.value)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-        ):
-            assignments[id(node.value)] = node.targets[0].id
-    for node in ast.walk(scope):
-        if not (isinstance(node, ast.Call) and _is_thread_construction(node)):
-            continue
-        if not _call_reaches_handle(node, handle_name):
-            continue
-        if id(node) in started_call_ids:
-            return True
-        if assignments.get(id(node)) in started_names:
-            return True
-    return False
-
-
-def _pipe_alias_names(scope: ast.AST, module_aliases: set[str], direct: dict[str, str]) -> set[str]:
-    """The local names *scope* binds directly to the ``subprocess.PIPE``
-    spelling - the same-function variable form the harness's own
-    spawner uses (``stdout: IO[str] | int = subprocess.PIPE`` handed to
-    the ``Popen`` as ``stdout=stdout``). Direct assignment only: an
-    alias of an alias, a container element or a ``globals()`` smuggle
-    stays invisible (the section's honest limit)."""
-    names: set[str] = set()
-    for node in ast.walk(scope):
-        value = None
-        target = None
-        if isinstance(node, ast.Assign):
-            value = node.value
-            target = node.targets[0] if len(node.targets) == 1 else None
-        elif isinstance(node, ast.AnnAssign):
-            value = node.value
-            target = node.target
-        if (
-            value is not None
-            and isinstance(target, ast.Name)
-            and _is_subprocess_pipe(value, module_aliases, direct)
-        ):
-            names.add(target.id)
-    return names
-
-
-def _popen_pipe_violations(tree: ast.Module, relpath: str) -> list[str]:
-    """The ``file:line`` sites in *tree* where a ``subprocess.Popen``
-    wires ``stdout/stderr=subprocess.PIPE`` (directly or through a
-    same-function alias) and that STREAM never reaches a drain (see the
-    section comment for the sanctioned shapes). The stream is the
-    subject: the harness's ``_tee_stderr`` reads the child's stderr
-    only, so it credits stderr and never stdout - the authority's own
-    spawner is held to the same per-stream rule, with no by-name
-    exemption."""
-    module_aliases, direct = _subprocess_names(tree)
-    func_nodes: list[tuple[int, int, ast.AST]] = [
-        (node.lineno, node.end_lineno or node.lineno, node)
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    ]
-    pipe_aliases = {
-        id(fnode): _pipe_alias_names(fnode, module_aliases, direct) for _, _, fnode in func_nodes
-    }
-    targets: dict[int, str] = {}
-    for node in ast.walk(tree):
-        value: ast.expr | None = None
-        target: ast.expr | None = None
-        if isinstance(node, ast.Assign):
-            value = node.value
-            target = node.targets[0] if len(node.targets) == 1 else None
-        elif isinstance(node, ast.AnnAssign):
-            value = node.value
-            target = node.target
-        if value is not None and isinstance(target, ast.Name) and isinstance(value, ast.Call):
-            targets[id(value)] = target.id
-    violations: list[str] = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and _is_subprocess_popen(node, module_aliases, direct)):
-            continue
-        handle_name = targets.get(id(node))
-        enclosing: ast.AST | None = None
-        span = 10**9
-        for start, end, fnode in func_nodes:
-            if start <= node.lineno <= end and (end - start) < span:
-                enclosing, span = fnode, end - start
-        aliases = pipe_aliases.get(id(enclosing), set()) if enclosing is not None else set()
-        pipe_streams = sorted(
-            kw.arg
-            for kw in node.keywords
-            if kw.arg in ("stdout", "stderr")
-            and (
-                _is_subprocess_pipe(kw.value, module_aliases, direct)
-                or (isinstance(kw.value, ast.Name) and kw.value.id in aliases)
-            )
-        )
-        if not pipe_streams:
-            continue
-        stderr_tee = _tee_stderr_credits_stderr(enclosing, tree, relpath, handle_name)
-        communicates = _handle_communicates(enclosing, handle_name)
-        thread_started = _thread_started_on_handle(enclosing, handle_name)
-        for stream in pipe_streams:
-            if stream == "stderr" and stderr_tee:
-                continue  # the harness's own reader drains the child's stderr
-            if communicates or thread_started:
-                continue  # a drain on the handle itself covers every PIPE stream
-            if stderr_tee:
-                # The round-25 C-1 defect shape: a stdout PIPE whose only
-                # reader is the stderr tee.
-                violations.append(
-                    f"{relpath}:{node.lineno}: stdout=subprocess.PIPE whose only "
-                    f"reader is the stderr tee ({handle_name or 'unbound'} reaches "
-                    f"{_TEE_DRAIN_NAME}, which reads the child's stderr, never "
-                    "its stdout)"
-                )
-            else:
-                violations.append(
-                    f"{relpath}:{node.lineno}: {stream}=subprocess.PIPE "
-                    f"with no drain on the spawn handle ({handle_name or 'unbound'})"
-                )
-    return violations
-
-
-def test_system_e2e_popen_pipes_are_drained() -> None:
-    """No ``subprocess.Popen`` under ``tests/system_e2e/`` may leave a
-    PIPE-wired stream without a drain - the exact shape that wedged the
-    kill9pg lane (see the section comment). The STREAM is the rule's
-    subject, not the handle: the harness's ``_tee_stderr`` reader drains
-    the child's stderr only, so a stdout PIPE whose only reader is that
-    tee is the round-25 C-1 defect and is named as its own violation."""
-    offenders: list[str] = []
-    for path in sorted(_SYSE2E_DIR.rglob("*.py")):
-        rel = path.relative_to(_TESTS_DIR).as_posix()
-        offenders.extend(_popen_pipe_violations(_parsed_ast(path), rel))
-    assert not offenders, (
-        "Found undrained subprocess.PIPE spawn(s) under tests/system_e2e/:\n"
-        + "\n".join(f"  - {f}" for f in offenders)
-        + "\n\nA PIPE nobody reads fills at 64K and blocks the child mid-log - the\n"
-        "harness-manufactured wedge behind the kill9pg lane's phantom 180s exit\n"
-        "timeout. Workers: spawn through _harness.spawn_worker (stdout DEVNULL,\n"
-        "stderr teed; pass log_sink for the continuously-chatty cases). Other\n"
-        "long-lived children (admin/web): give them a file sink, drain with\n"
-        "communicate(), or start a reader thread on the handle. Never a bare\n"
-        "PIPE pair, and never a stdout PIPE whose only reader is the stderr\n"
-        "tee."
-    )
-
-
 # ── Two-HTTP-stack hygiene ──────────────────────────────────────────────
 # The `taskq[oidc]` extra ships only httpx2 - nothing under src/taskq
 # imports httpx - but the dev group installs httpx as well, so the test
@@ -1443,14 +1036,13 @@ def test_session_publishes_run_isolation_token(
     assert token == str(tmp_path_factory.getbasetemp())
 
 
-# ── Asyncio task-leak guard ────────────────────────────────────────
+# ── The warn-once stamp reset ───────────────────────────────────────
 #
-# conftest's _fail_on_leaked_asyncio_tasks fails any test that leaves an
-# asyncio task pending on the module event loop - a live loop keeps
-# writing shared state into later tests (module-scoped loops mean the
-# task advances at every later test's await points). This pin holds the
-# guard's classification to its contract: leaks are named (task name and
-# coroutine), completed tasks and inherited baselines are not leaks.
+# A warned path stamps a process-global dict with a 60s log window, so a
+# later warning-existence pin in the same worker finds its warning
+# suppressed - an order-dependent red. The autouse reset clears every
+# stamp in place; these pins hold the known stamps and the discovery that
+# keeps the reset's list complete.
 
 
 def test_warn_once_stamp_reset_restores_the_global_stamps() -> None:
@@ -1552,6 +1144,16 @@ def test_every_module_level_warn_once_stamp_is_covered_by_the_reset() -> None:
         "_reset_warn_once_stamps_reset, or rename if the _*_warned shape is not a "
         "window-gated stamp."
     )
+
+
+# ── Asyncio task-leak guard ────────────────────────────────────────
+#
+# conftest's _fail_on_leaked_asyncio_tasks fails any test that leaves an
+# asyncio task pending on the module event loop - a live loop keeps
+# writing shared state into later tests (module-scoped loops mean the
+# task advances at every later test's await points). This pin holds the
+# guard's classification to its contract: leaks are named (task name and
+# coroutine), completed tasks and inherited baselines are not leaks.
 
 
 async def _hygiene_leak_probe_coro() -> None:
@@ -2265,90 +1867,6 @@ async def test_guard_passes_a_genuinely_fixture_owned_task() -> None:
             await fixture_owned
 
 
-# ── The soak's teardown budget arithmetic ───────────────────────────
-#
-# The soak's outer 2700s pytest-timeout mark must cover the legitimate
-# worst case including the two-stage teardown, and stage 1's stop bound
-# must exceed the worker's own exit bound - the invariant that keeps the
-# shutdown watchdog's os._exit (if it trips at all) inside stage 1's
-# wait, so stage 2's reaping never feeds an armed watchdog.
-
-
-def test_soak_stage1_stop_bound_exceeds_the_worker_exit_bound() -> None:
-    """Stage 1's stop_timeout (120s) must exceed the worker's own exit
-    bound: ``termination_grace_period`` (85s, counted from the shutdown's
-    start) plus the exit tail (the dump-interval lag before the deadline
-    trip is observed and the bounded metrics flush before os._exit, 8s as
-    the settings property models it).  The bound is what makes the
-    disarm-skip shape unreachable: a drain parked at the tracked-actor
-    reap gate is bounded by the worker's own watchdog trip (whose
-    ``os._exit`` lands inside stage 1's wait, killing a wedged process
-    loudly); stage 2's awaits only run once the worker task is done and
-    the watchdog disarmed.  If stage 1's bound ever dips below the
-    worker's, a stage-1 timeout delivers a second cancellation into
-    _main's cleanup finally - skipping ``shutdown_watchdog.cancel()`` and
-    ``lag_watchdog.stop()`` (they sit after the gate await) - and stage 2
-    runs with the watchdog armed: the os._exit lands mid-reaping, the CI
-    EXIT=2 shape."""
-    defaults = inspect.signature(stop_worker_and_reap_bootstrap).parameters
-    stop_timeout = defaults["stop_timeout"].default
-    reap_timeout = defaults["reap_timeout"].default
-    settings = WorkerSettings.load_from_dict(
-        {"pg_dsn": "postgresql://soak-budget.invalid/db", "schema_name": "soak_budget"}
-    )
-    worker_exit_bound = settings.termination_grace_period + settings.release_exit_tail_seconds
-    assert stop_timeout > worker_exit_bound, (
-        f"stage 1's stop bound ({stop_timeout}s) no longer exceeds the "
-        f"worker's own exit bound ({worker_exit_bound}s = termination grace "
-        f"{settings.termination_grace_period}s + exit tail "
-        f"{settings.release_exit_tail_seconds}s): a wedged drain can now "
-        "outlive stage 1, the timeout's second cancellation skips the "
-        "watchdog disarm, and stage 2 reaps under an armed os._exit"
-    )
-    assert 0 < reap_timeout < stop_timeout, (
-        "the residue reap must be bounded and strictly inside the stop "
-        f"bound, got stop={stop_timeout}s reap={reap_timeout}s"
-    )
-
-
-def test_soak_worst_case_fits_the_timeout_mark() -> None:
-    """The per-trial budget: the 2700s mark is PER ITEM (three trials are
-    three items, each with its own budget), and each item's legitimate
-    worst case - the body's bounds plus the finally's two-stage teardown
-    (120s stop + 30s reap) - must fit inside it.  Bumping any constant
-    that feeds this sum (the settle cap's per-job rate, the round count,
-    a teardown bound) without re-checking the mark turns a worst-case
-    failure into a pytest-timeout kill mid-teardown: the exact unbounded
-    teardown this branch exists to prevent."""
-    defaults = inspect.signature(stop_worker_and_reap_bootstrap).parameters
-    stop_timeout = defaults["stop_timeout"].default
-    reap_timeout = defaults["reap_timeout"].default
-
-    slow_rounds = [r for r in range(_ROUNDS) if r % 40 == 11]
-    kill_rounds = [r for r in range(_ROUNDS) if r % 33 == 5]
-    job_count = 2 * _ROUNDS + len(slow_rounds)
-    settle_cap = max(_SETTLE_CAP_FLOOR_SECS, _SETTLE_CAP_SECS_PER_JOB * job_count)
-    body_worst = (
-        2.0  # the bootstrap wait
-        + _ROUNDS * 0.1  # the per-round pace sleep
-        + len(kill_rounds) * (_TERMINATE_RECONNECT_WINDOW_SECS + _TERMINATE_RECONNECT_POLL_SECS)
-        + settle_cap  # quiescence normally ends the settle far sooner
-        + _STEP_BOUND_SECS  # the trial's worker-shutdown step (the outer bound)
-        + _HANDBACK_BOUND_SECS
-    )
-    teardown_worst = stop_timeout + reap_timeout
-    marks = {m.name: m for m in getattr(_soak_grand_mixin, "pytestmark", [])}
-    mark_budget = marks["timeout"].args[0]
-    total_worst = body_worst + teardown_worst
-    assert total_worst < mark_budget, (
-        f"the soak's worst case ({total_worst:.0f}s = body {body_worst:.0f}s "
-        f"+ teardown {teardown_worst:.0f}s) no longer fits the "
-        f"{mark_budget}s timeout mark: a worst-case trial now dies under "
-        "pytest-timeout mid-teardown instead of through its own bounded "
-        "watchdogs"
-    )
-
-
 # ── The soak's stage-2 residue reap, against its contract ───────────
 #
 # stop_worker_and_reap_bootstrap's stage 2 must hold its bound, name any
@@ -2454,976 +1972,104 @@ async def test_soak_stage2_stays_silent_when_residue_honours_cancel() -> None:
     assert honest.cancelled() or honest.done()
 
 
-# ── xdist_group pins: the measured state-affinity map ──────────────────────
-#
-# The five chaos modules share no single xdist_group: one shared group
-# holds all 15 of their tests for a single worker as a convoy under
-# --dist=loadgroup (measured: 62.1-72.6s of wall at -n 2 vs 46.1s
-# split per-module (41 passed both ways). The db-global mechanisms that
-# presumably motivated the shared group are all schema-qualified — the
-# advisory locks go through schema_lock_name(...) on per-test-unique schemas
-# (tc1_ .. tc5_{new_base62()}) and the NOTIFY channels are
-# wake_channel(schema_name) — so each module now pins its own group and the
-# pins below keep it that way.
+@pytest.mark.parametrize("group_source", ["marker", "conftest", "cross_module_marker"])
+def test_xdist_group_marker_preserves_single_worker_affinity(
+    tmp_path: Path, group_source: str
+) -> None:
+    """Explicit and injected groups share a worker, including across modules.
 
-_CHAOS_GROUP_MEMBERS: dict[str, str] = {
-    "test_leader_chaos.py": "chaos_leader",
-    "test_notify_chaos.py": "chaos_notify",
-    "test_ratelimit_reservation_chaos.py": "chaos_ratelimit",
-    "test_attack_livelock_pins.py": "chaos_livelock",
-    "test_health_integration.py": "chaos_health",
-}
-
-
-def test_chaos_modules_carry_per_module_xdist_groups() -> None:
-    """Every xdist_group in each chaos module must be exactly that module's
-    own group — never a resurrected shared ``chaos`` group, never a stranger's
-    name (loadgroup holds a group's tests for one worker: a shared name would
-    re-form the convoy the split removed)."""
-    seen: dict[str, str] = {}
-    for filename, expected in _CHAOS_GROUP_MEMBERS.items():
-        text = (Path(__file__).parent / filename).read_text(encoding="utf-8")
-        groups = set(re.findall(r'xdist_group\(name="([^"]+)"\)', text))
-        assert groups == {expected}, (
-            f"{filename}: expected every xdist_group to be {expected!r} "
-            f"(the per-module chaos split; see the tests/conftest.py docstring "
-            f"for the schema-qualification that makes the split safe), "
-            f"got {sorted(groups)}"
+    This drives the installed pytest/xdist pair in a child session rather than
+    inspecting marker text. Two workers and four distinct parametrized node IDs
+    make ordinary load balancing observable without relying on test duration.
+    The ``conftest`` and ``cross_module_marker`` arms drive the real
+    :func:`tests.conftest.pytest_collection_modifyitems`: dropping its
+    ``tryfirst`` priority splits the injected group, while replacing an
+    explicit marker with the hook's per-module default splits any module pair
+    relying on shared affinity, as the LISTEN channels' ``listen`` group does.
+    """
+    worker_log = tmp_path / "workers.txt"
+    test_module = tmp_path / "test_grouped.py"
+    if group_source == "conftest":
+        group_declaration = "pytestmark = pytest.mark.integration"
+    elif group_source == "cross_module_marker":
+        group_declaration = (
+            'pytestmark = [pytest.mark.integration, pytest.mark.xdist_group("single_worker")]'
         )
-        seen[filename] = expected
-    # The split's whole point: no two chaos modules share a group name.
-    assert len(set(seen.values())) == len(seen), f"two chaos modules share an xdist_group: {seen}"
+    else:
+        group_declaration = 'pytestmark = pytest.mark.xdist_group("single_worker")'
+    if group_source != "marker":
+        (tmp_path / "conftest.py").write_text(
+            textwrap.dedent(
+                """
+                import sys
 
+                sys.path.insert(0, __REPO_ROOT__)
 
-def test_the_listen_group_stays_whole() -> None:
-    """tests/web_admin/test_listen_coverage.py's ``listen`` group is the
-    chaos family's one genuine db-global affinity: fixed LISTEN channel
-    names on the shared pg_dsn, where two workers would receive each other's
-    NOTIFYs (everything else in the family is schema-qualified). It must
-    keep its group — whole and named ``listen``."""
-    text = (Path(__file__).parent / "web_admin" / "test_listen_coverage.py").read_text(
-        encoding="utf-8"
-    )
-    groups = re.findall(r'xdist_group\(name="([^"]+)"\)', text)
-    assert groups and set(groups) == {"listen"}, (
-        f"test_listen_coverage.py: the listen group moved, renamed or split: {groups}"
-    )
-
-
-# ── The mock-subtraction law, part 1: the fakes fail closed ──────────────
-#
-# A fake connection class whose fetch/fetchrow/fetchval/execute answers an
-# unknown statement from a silent default (a literal, an unscripted
-# ``self._x_result`` attribute, a sequential ``.pop(0)`` script) is a liar
-# double: the recorded incident had the availability gate's probe eat a
-# scripted batch and the sweeps deleted 0 of 7 — the probe matched nothing,
-# the fake answered anyway, and every downstream assertion measured the
-# answer, not the database. Two cures exist:
-#
-#   1. fail closed — the method's fall-through raises AssertionError naming
-#      the statement fragment (every statement shape is a named match), and
-#      the sequential pop(0) script dies with it; a named-subclass match
-#      with an explicit raise-on-unmatched replaces it.
-#   2. count, don't answer — where the property is statement
-#      identity/order/count, the test wraps the real connection (the
-#      recording-proxy pattern:
-#      tests/test_cancel_where_bounded.py::_StatementRecordingPool); a fake
-#      answers only for fault injection.
-#
-# A fake whose remaining purpose is fault injection (a branch no real
-# database reaches deterministically — a driver raising mid-statement, a
-# trigger swallowing RETURNING) stays exempt, but must say so: the class
-# docstring carries the marker ``fail-closed-exempt:`` followed by the
-# fault-injection subject it exists to inject. A marker without a subject
-# is an offender like an unmarked class.
-
-_FAIL_CLOSED_EXEMPT_MARKER = "fail-closed-exempt:"
-_FAKE_CONN_METHOD_NAMES = frozenset({"fetch", "fetchrow", "fetchval", "execute"})
-
-
-def _class_docstring(node: ast.ClassDef) -> str:
-    body = node.body
-    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
-        doc = body[0].value.value
-        return doc if isinstance(doc, str) else ""
-    return ""
-
-
-def _is_default_answer_value(value: ast.AST) -> bool:
-    """Whether *value* is the blind-default answer shape: a bare constant, a
-    literal page (empty or not), a generated page, an unscripted
-    private-attribute answer (``self._x_result``), or the sequential pop(0)
-    script's next page.
-
-    A literal or generated container is the shape that made the original
-    predicate miss: ``return [{"relname": name} for name in (...)]`` answers
-    every unrecognised statement with a plausible page, which is exactly the
-    silent-default the fail-closed rule exists to catch.
-    """
-    if isinstance(value, ast.Constant):
-        return True
-    if isinstance(value, (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.ListComp)):
-        return True
-    if isinstance(value, ast.Attribute):
-        return (
-            isinstance(value.value, ast.Name)
-            and value.value.id == "self"
-            and value.attr.startswith("_")
+                from tests.conftest import pytest_collection_modifyitems  # noqa: F401
+                """
+            ).replace("__REPO_ROOT__", repr(str(Path(__file__).resolve().parent.parent))),
+            encoding="utf-8",
         )
-    if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
-        # the sequential script: return self._results.pop(0)
-        func = value.func
-        return (
-            func.attr == "pop"
-            and isinstance(func.value, ast.Attribute)
-            and isinstance(func.value.value, ast.Name)
-            and func.value.value.id == "self"
-            and func.value.attr.startswith("_")
-        )
-    return False
+    module_source = textwrap.dedent(
+        """
+        import os
+        from pathlib import Path
 
+        import pytest
 
-def _mentions_sql(node: ast.AST, sql_names: set[str]) -> bool:
-    """Whether *node* reads one of the statement's parameter names."""
-    return any(isinstance(inner, ast.Name) and inner.id in sql_names for inner in ast.walk(node))
+        __GROUP_DECLARATION__
 
+        @pytest.mark.parametrize("case", range(4))
+        def test_grouped(case: int) -> None:
+            worker = os.environ["PYTEST_XDIST_WORKER"]
+            with Path(os.environ["TASKQ_TEST_XDIST_GROUP_LOG"]).open(
+                "a", encoding="utf-8"
+            ) as stream:
+                stream.write(f"{worker}:{Path(__file__).stem}:{case}\\n")
+        """
+    ).replace("__GROUP_DECLARATION__", group_declaration)
+    test_modules = [test_module]
+    if group_source == "cross_module_marker":
+        test_modules.append(tmp_path / "test_grouped_other.py")
+    for module in test_modules:
+        module.write_text(module_source, encoding="utf-8")
+    env = os.environ.copy()
+    env["TASKQ_TEST_XDIST_GROUP_LOG"] = str(worker_log)
+    env["PYTEST_ADDOPTS"] = ""
 
-def _is_empty_needle_membership(test: ast.AST, sql_names: set[str]) -> bool:
-    """Whether *test* is ``'' in sql`` / ``'' not in sql``.
-
-    Empty-string membership is true for every string, so neither its positive
-    nor negative form distinguishes one statement from another.
-    """
-    if not isinstance(test, ast.Compare):
-        return False
-    if not isinstance(test.left, ast.Constant) or test.left.value != "":
-        return False
-    if not any(isinstance(op, (ast.In, ast.NotIn)) for op in test.ops):
-        return False
-    return any(_mentions_sql(side, sql_names) for side in test.comparators)
-
-
-def _is_fail_closed_assert(test: ast.AST, sql_names: set[str]) -> bool:
-    """Whether an assertion requires a recognised statement, not just a value.
-
-    ``assert sql != ''`` / ``assert sql.strip()`` only reject empty input and
-    still let every unknown non-empty statement reach the default. Positive
-    membership/equality and statement predicates are the assertions that
-    actually prove the fall-through was reached by a named match. The empty
-    string is not a membership needle: it matches every statement.
-    """
-    if not _mentions_sql(test, sql_names):
-        return False
-    if _is_empty_needle_membership(test, sql_names):
-        return False
-    if isinstance(test, ast.Compare):
-        return any(isinstance(op, (ast.In, ast.Eq)) for op in test.ops)
-    if isinstance(test, ast.Call):
-        if isinstance(test.func, ast.Attribute):
-            return test.func.attr in {"startswith", "endswith"}
-        if isinstance(test.func, ast.Name):
-            return test.func.id not in {"any", "all", "bool", "len", "str", "repr"}
-    return False
-
-
-def _is_fail_closed_raise(test: ast.AST, sql_names: set[str]) -> bool:
-    """Whether a raise guard refuses every statement but a recognised match.
-
-    ``if not sql: raise`` is the same wrong-pass as ``assert sql``: it rejects
-    only empty input and answers every unknown non-empty statement. The unary
-    ``not`` form therefore has to wrap an actual statement predicate. Negative
-    comparisons already have that meaning, except empty-string membership,
-    which can never fire.
-    """
-    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        return _is_fail_closed_assert(test.operand, sql_names)
-    if isinstance(test, ast.Compare):
-        if _is_empty_needle_membership(test, sql_names):
-            return False
-        return _mentions_sql(test, sql_names) and any(
-            isinstance(op, (ast.NotIn, ast.NotEq, ast.IsNot)) for op in test.ops
-        )
-    return False
-
-
-def _has_fail_closed_guard(
-    item: ast.FunctionDef | ast.AsyncFunctionDef, sql_names: set[str]
-) -> bool:
-    """Whether the method refuses the statements its arms do NOT name.
-
-    The idiom: ``if "fragment" not in sql: raise AssertionError(...)`` (or its
-    ``if not _is_fragment(sql): raise`` spelling) before the final return, or the
-    equivalent ``assert "fragment" in sql`` statement. That guard is a NEGATIVE
-    match - it fires precisely for the statements no arm named - so the return
-    after it is a reached-by-proof answer, not a fall-through default. A raise
-    buried in a POSITIVE arm excuses nothing: it fires only for the statements
-    that arm names. Only TOP-LEVEL statements before the final return count:
-    the same negative match nested under a positive arm leaves every other
-    statement on the default path, and a guard after the return is unreachable.
-    """
-    # The caller has already established that the final statement is the
-    # default return. Looking only at its preceding top-level statements is
-    # what makes the guard dominate that return; ast.walk would also find
-    # nested, conditional, and unreachable lookalikes.
-    for node in item.body[:-1]:
-        if isinstance(node, ast.Assert):
-            # `assert "fragment" in sql` refuses every other statement;
-            # a truthiness/non-emptiness assertion proves nothing about the
-            # statement's identity and must not excuse the default.
-            if _is_fail_closed_assert(node.test, sql_names):
-                return True
-            continue
-        if not isinstance(node, ast.If):
-            continue
-        if not any(isinstance(stmt, ast.Raise) for stmt in node.body):
-            continue
-        if _is_fail_closed_raise(node.test, sql_names):
-            return True
-    return False
-
-
-def _method_discriminates_on_sql(item: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Whether the method's control flow BRANCHES on the statement text:
-    the sql parameter (or a helper predicate called on it) participates in
-    a comparison or a call — the shape that can answer unmatched SQL from
-    a fall-through default. A method that never reads the statement (a
-    pure recorder: record + return the tag) cannot lie per-statement."""
-    return _method_sql_names(item) != set() and _method_reads_sql_in_branch(item)
-
-
-def _method_sql_names(item: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    """The statement-parameter names the method declares."""
-    params = {a.arg for a in item.args.args}
-    return params & {"sql", "query", "statement", "q"}
-
-
-def _method_reads_sql_in_branch(item: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Whether the statement text participates in a comparison or a call."""
-    sql_names = _method_sql_names(item)
-    for n in ast.walk(item):
-        # `if "fragment" in sql` / `sql == ...` / `sql.startswith(...)`
-        if isinstance(n, ast.Compare):
-            for side in (n.left, *n.comparators):
-                for name in ast.walk(side):
-                    if isinstance(name, ast.Name) and name.id in sql_names:
-                        return True
-        # `if _is_lease_statement(sql)` / `sql.strip().upper()...`
-        if (
-            isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Name)
-            and "sql" in n.func.id.lower()
-            and n.args
-        ):
-            for a in n.args:
-                if isinstance(a, ast.Name) and a.id in sql_names:
-                    return True
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
-            base = n.func.value
-            if isinstance(base, ast.Name) and base.id in sql_names:
-                return True
-    return False
-
-
-def _fake_conn_default_answer_sites(tree: ast.Module) -> list[str]:
-    """Every fake-class conn method that discriminates on the statement
-    text and whose fall-through answers from a silent default: the
-    method's final statement (the code an unmatched statement reaches)
-    is a ``return`` of a default answer shape — a constant, an empty
-    page, an unscripted private attribute, the next ``.pop(0)`` script
-    page. A raise buried in a conditional arm does not excuse the
-    fall-through: that raise fires only for the statements its arm
-    names, and the fall-through still answers everything else (the
-    recorded incident: the availability gate's probe matched nothing and
-    the fall-through fed it the next scripted batch anyway). The one
-    exception is a fail-closed guard (:func:`_has_fail_closed_guard`):
-    an ``if <negative match> : raise`` arm refuses exactly the statements
-    no other arm named, so the return after it is reached by proof. A
-    method that never reads the statement text (a pure recorder — record
-    + return the tag) cannot lie per-statement; it is not an offender.
-    Returns offender descriptions."""
-    offenders: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef):
-            continue
-        for item in node.body:
-            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if item.name not in _FAKE_CONN_METHOD_NAMES:
-                continue
-            if not _method_discriminates_on_sql(item):
-                continue  # a pure recorder answers no "unmatched" SQL
-            body = item.body
-            if not body:
-                continue
-            last = body[-1]
-            if not isinstance(last, ast.Return):
-                continue  # the fall-through is not a return (a raise, a helper call)
-            value = last.value
-            if value is None or not _is_default_answer_value(value):
-                continue
-            if _has_fail_closed_guard(item, _method_sql_names(item)):
-                continue  # the unmatched statement is refused, not answered
-            offenders.append(
-                f"{node.name}.{item.name} (line {item.lineno}): the fall-through "
-                f"answers from a silent default"
-            )
-    return offenders
-
-
-def _fail_closed_exempt_subject(doc: str) -> str:
-    """The subject the class docstring's ``fail-closed-exempt:`` marker
-    names, or ``""`` when the marker is absent or bare (nothing after
-    it). The subject is the fault injection the fake exists to inject —
-    a marker without one excuses nothing."""
-    idx = doc.find(_FAIL_CLOSED_EXEMPT_MARKER)
-    if idx < 0:
-        return ""
-    return doc[idx + len(_FAIL_CLOSED_EXEMPT_MARKER) :].strip()
-
-
-def _fail_closed_offenders(tree: ast.Module) -> list[str]:
-    """The tree's fail-closed offenders after the exempt adjudication: a
-    site whose class docstring carries ``fail-closed-exempt:`` with a
-    non-empty subject stays exempt; an unmarked class, or one carrying
-    the bare marker, is an offender."""
-    sites = _fake_conn_default_answer_sites(tree)
-    if not sites:
-        return []
-    docstrings = {
-        node.name: _class_docstring(node)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ClassDef)
-    }
-    offenders: list[str] = []
-    for site in sites:
-        class_name = site.split(".")[0]
-        doc = docstrings.get(class_name, "")
-        if _fail_closed_exempt_subject(doc):
-            continue
-        offenders.append(site)
-    return offenders
-
-
-def test_fake_connection_classes_fail_closed_on_unmatched_sql() -> None:
-    """No fake class under tests/ may answer an unmatched statement from a
-    silent default.
-
-    A conn double (any class defining ``fetch``/``fetchrow``/``fetchval``/
-    ``execute``) whose method's fall-through returns a literal, an
-    unscripted ``self._x_result`` attribute, an empty page, or the next
-    ``.pop(0)`` script is the shape that produced the probe-ate-a-batch
-    incident (the availability gate's probe consumed a scripted batch; the
-    sweeps deleted 0 of 7; every assertion downstream measured the fake's
-    answer, not the database). The fall-through must RAISE naming the
-    statement fragment, or the class docstring must carry
-    ``fail-closed-exempt: <subject>`` naming the fault injection the fake
-    exists to inject — a driver raising mid-statement, a trigger swallowing
-    RETURNING — the branches no real database reaches deterministically.
-    Where the property under test is statement identity/order/count, do not
-    answer at all: wrap the real connection in a recording proxy
-    (tests/test_cancel_where_bounded.py::_StatementRecordingPool).
-    """
-    offenders: list[str] = []
-    for path in _all_test_tree_files():
-        tree = _parsed_ast(path)
-        offenders.extend(
-            f"{path.relative_to(_TESTS_DIR)}: {site}" for site in _fail_closed_offenders(tree)
-        )
-    assert not offenders, (
-        "Found fake conn class(es) answering unmatched SQL from a silent default:\n"
-        + "\n".join(f"  - {f}" for f in offenders)
-        + "\n\nThe fall-through must raise AssertionError naming the statement "
-        "fragment (every shape a named match), or the class docstring must "
-        "carry 'fail-closed-exempt: <subject>' naming the fault injection the "
-        "fake exists to inject. Where the property is statement identity/order/"
-        "count, wrap the real connection in a recording proxy instead "
-        "(tests/test_cancel_where_bounded.py::_StatementRecordingPool) - the "
-        "assertion counts real statements."
+    result = subprocess.run(  # noqa: S603  # Why: fixed interpreter/flags and a test-owned path; no shell or untrusted input.
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            *(str(module) for module in test_modules),
+            "-n",
+            "2",
+            "--dist=loadgroup",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:randomly",
+            "-q",
+            "--no-header",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
     )
-
-
-# The fail-closed guard's adversarial self-checks: the guard's own walk,
-# exercised on synthetic classes this pack carries as source strings (the
-# guard scans this pack too, so the offenders must never exist as real
-# class definitions).
-
-_FAIL_CLOSED_SELF_SILENT_DEFAULT = '''
-class _SyntheticSilentDefault:
-    """Answers every unmatched statement from the next scripted page."""
-
-    def __init__(self) -> None:
-        self._results: list[list[object]] = []
-
-    async def fetch(self, sql: str) -> list[object]:
-        if "sweep" in sql:
-            return [{"deleted": 7}]
-        return self._results.pop(0)
-'''
-
-_FAIL_CLOSED_SELF_CONDITIONAL_RAISE_DEFAULT = '''
-class _SyntheticConditionalRaiseDefault:
-    """The shape that escaped the guard's first body: one arm raises,
-    the fall-through still answers."""
-
-    def __init__(self) -> None:
-        self._results: list[list[object]] = []
-
-    async def fetchrow(self, sql: str) -> object:
-        if "availability_gate" in sql:
-            raise AssertionError(f"unmatched statement: {sql}")
-        return self._results.pop(0)
-'''
-
-_FAIL_CLOSED_SELF_NESTED_GUARD_DEFAULT = '''
-class _SyntheticNestedGuardDefault:
-    """A negative-match raise inside one positive arm is not a global guard."""
-
-    def __init__(self) -> None:
-        self._results: list[list[object]] = []
-
-    async def fetchrow(self, sql: str) -> object:
-        if "known" in sql:
-            if "unexpected" not in sql:
-                raise AssertionError(f"unmatched statement: {sql}")
-            return {"known": True}
-        return self._results.pop(0)
-'''
-
-
-_FAIL_CLOSED_SELF_ASSERT_TRUTHINESS_DEFAULT = '''
-class _SyntheticAssertTruthinessDefault:
-    """A non-empty-SQL assertion is not statement discrimination."""
-
-    def __init__(self) -> None:
-        self._results: list[list[object]] = []
-
-    async def fetchrow(self, sql: str) -> object:
-        if "known" in sql:
-            return {"known": True}
-        assert sql != ""
-        return self._results.pop(0)
-'''
-
-
-_FAIL_CLOSED_SELF_ASSERT_EMPTY_MEMBERSHIP_DEFAULT = '''
-class _SyntheticAssertEmptyMembershipDefault:
-    """Asserting empty-string membership accepts every SQL statement."""
-
-    def __init__(self) -> None:
-        self._results: list[list[object]] = []
-
-    async def fetchrow(self, sql: str) -> object:
-        if "known" in sql:
-            return {"known": True}
-        assert "" in sql
-        return self._results.pop(0)
-'''
-
-
-_FAIL_CLOSED_SELF_RAISE_TRUTHINESS_DEFAULT = '''
-class _SyntheticRaiseTruthinessDefault:
-    """Rejecting only empty SQL leaves every unknown non-empty statement answered."""
-
-    def __init__(self) -> None:
-        self._results: list[list[object]] = []
-
-    async def fetchrow(self, sql: str) -> object:
-        if "known" in sql:
-            return {"known": True}
-        if not sql:
-            raise AssertionError("empty SQL")
-        return self._results.pop(0)
-'''
-
-
-_FAIL_CLOSED_SELF_EMPTY_MEMBERSHIP_DEFAULT = '''
-class _SyntheticEmptyMembershipDefault:
-    """The empty string is a member of every SQL statement, not a discriminator."""
-
-    def __init__(self) -> None:
-        self._results: list[list[object]] = []
-
-    async def fetchrow(self, sql: str) -> object:
-        if "known" in sql:
-            return {"known": True}
-        if "" not in sql:
-            raise AssertionError("unreachable")
-        return self._results.pop(0)
-'''
-
-
-_FAIL_CLOSED_SELF_FAIL_CLOSED = '''
-class _SyntheticFailClosed:
-    """Every shape a named match; the fall-through raises."""
-
-    async def fetchrow(self, sql: str) -> object:
-        if "hold" in sql:
-            return {"hold_id": "h1"}
-        raise AssertionError(f"unmatched statement: {sql}")
-'''
-
-_FAIL_CLOSED_SELF_ASSERT_GUARD = '''
-class _SyntheticAssertGuard:
-    """A positive statement assertion is a real fail-closed guard."""
-
-    async def fetchrow(self, sql: str) -> object:
-        assert "hold" in sql
-        return {"hold_id": "h1"}
-'''
-
-
-_FAIL_CLOSED_SELF_BARE_EXEMPT = '''
-class _SyntheticBareExempt:
-    """fail-closed-exempt:"""
-
-    def __init__(self) -> None:
-        self._answer: object = None
-
-    async def fetchval(self, sql: str) -> object:
-        if "lease" in sql:
-            raise RuntimeError("injected lease fault")
-        return self._answer
-'''
-
-_FAIL_CLOSED_SELF_SUBJECT_EXEMPT = '''
-class _SyntheticSubjectExempt:
-    """fail-closed-exempt: the driver raises mid-statement — a branch no
-    real database reaches deterministically."""
-
-    async def execute(self, sql: str) -> str:
-        if "swallow" in sql:
-            raise ConnectionError("injected mid-statement drop")
-        return "UPDATE 10"
-'''
-
-
-def test_fail_closed_guard_adversarial_self_check() -> None:
-    """The guard's eleven verdicts on its own synthetic estate: the same
-    AST walk the real guard runs must red the silent default, red the
-    conditional-raise, nested-guard, truthiness, and empty-membership shapes,
-    pass positive assertion and raise guards, red the bare exempt marker, and
-    pass the subject-carrying exempt."""
-    silent = ast.parse(_FAIL_CLOSED_SELF_SILENT_DEFAULT)
-    conditional = ast.parse(_FAIL_CLOSED_SELF_CONDITIONAL_RAISE_DEFAULT)
-    nested_guard = ast.parse(_FAIL_CLOSED_SELF_NESTED_GUARD_DEFAULT)
-    truthiness_assert = ast.parse(_FAIL_CLOSED_SELF_ASSERT_TRUTHINESS_DEFAULT)
-    assert_empty_membership = ast.parse(_FAIL_CLOSED_SELF_ASSERT_EMPTY_MEMBERSHIP_DEFAULT)
-    truthiness_raise = ast.parse(_FAIL_CLOSED_SELF_RAISE_TRUTHINESS_DEFAULT)
-    empty_membership = ast.parse(_FAIL_CLOSED_SELF_EMPTY_MEMBERSHIP_DEFAULT)
-    assert_guard = ast.parse(_FAIL_CLOSED_SELF_ASSERT_GUARD)
-    closed = ast.parse(_FAIL_CLOSED_SELF_FAIL_CLOSED)
-    bare = ast.parse(_FAIL_CLOSED_SELF_BARE_EXEMPT)
-    subject = ast.parse(_FAIL_CLOSED_SELF_SUBJECT_EXEMPT)
-    assert _fail_closed_offenders(silent), "(a) the silent-default fall-through must be an offender"
-    assert _fail_closed_offenders(conditional), (
-        "(b) the conditional-raise-plus-default shape must be an offender — "
-        "the raise lives in one arm; the unmatched statement still reaches "
-        "the answering fall-through"
+    assert result.returncode == 0, (
+        f"nested pytest exited {result.returncode}\n"
+        f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
     )
-    assert _fail_closed_offenders(nested_guard), (
-        "(b2) a negative-match raise nested under a positive arm must not "
-        "excuse the default reached by every other statement"
-    )
-    assert _fail_closed_offenders(truthiness_assert), (
-        "(b3) asserting only that SQL is non-empty must not excuse a default "
-        "for every unrecognised non-empty statement"
-    )
-    assert _fail_closed_offenders(assert_empty_membership), (
-        "(b4) asserting empty-string membership must not excuse a default for "
-        "every unrecognised statement"
-    )
-    assert _fail_closed_offenders(truthiness_raise), (
-        "(b5) raising only for empty SQL must not excuse a default for every "
-        "unrecognised non-empty statement"
-    )
-    assert _fail_closed_offenders(empty_membership), (
-        "(b6) empty-string membership is true for every SQL statement and must "
-        "not excuse the default"
-    )
-    assert not _fail_closed_offenders(assert_guard), (
-        "(b7) a positive statement assertion must remain an accepted guard"
-    )
-    assert not _fail_closed_offenders(closed), (
-        "(c) the fail-closed class (its fall-through raises) must pass"
-    )
-    assert _fail_closed_offenders(bare), (
-        "(d) a bare 'fail-closed-exempt:' marker with no subject must be an offender"
-    )
-    assert not _fail_closed_offenders(subject), "(e) a subject-carrying exempt marker must pass"
-
-
-# The mock-subtraction law, part 2: the patch-site registry.
-#
-# Part A's mock subtraction cured the unit packs whose modules-under-test
-# have real-PG sibling packs: the SQL-semantics arms died, and the
-# survivors are fault injection and wiring the siblings do not own. The
-# cured packs' — and only their — ``monkeypatch.setattr`` sites on
-# ``taskq.*`` attributes live in the registry below: each attribute gets
-# the reason it may stay patched (the real-PG sibling that owns the
-# behavior, or why no sibling can). A new patch site in a registered pack
-# must add its own entry with its own reason; the registry is the ledger,
-# and the failure message points at it. A patch site in an unregistered
-# pack is not this guard's business — whether that pack's module has a
-# real-PG sibling is a human judgment the registry records when the pack
-# is cured.
-
-_TASKQ_PATCH_EXEMPT: dict[str, dict[str, str]] = {
-    "test_leader.py": {
-        "open_dedicated_conn": (
-            "the dedicated-conn FACTORY seam: the unit pins the loop's wiring "
-            "of the factory; the connections themselves are the real-PG packs' "
-            "(tests/test_leader_prune.py, tests/test_postgres_sweeps.py)"
-        ),
-        "croniter": (
-            "the cron CLOCK: the loops' fire cadence is time; the real-PG packs "
-            "own what a fire DOES (tests/test_leader_prune.py), not when the "
-            "schedule wakes"
-        ),
-        "_PRUNE_RETRY_BACKOFF_INITIAL_SECS": (
-            "the retry ladder's tunable: the ladder's CADENCE is the unit's "
-            "subject; the real-PG packs own the retried attempt's SQL"
-        ),
-        "_PRUNE_RETRY_BACKOFF_CAP_SECS": "same ladder tunable, the cap arm",
-        "_otel_enabled": "the obs seam: the gauge/counter stamps are pinned on the OTel test stack (tests/test_obs.py), no PG involved",
-        "_leader_lease_expires_in_seconds_cache": "same obs seam: the lease gauge's cached value",
-        "asyncio": (
-            "patched where LOOKED UP (tests/_ns_patch.py): the module's own "
-            "asyncio binding, so the TEST's real sleeps keep their timing - "
-            "the delegation-proxy pattern, not a behavior patch"
-        ),
-        "revert_stale_auto_disables": (
-            "the takeover recovery's SEAM: the unit pins the assume-path's "
-            "wiring; the recovery itself is the cron ownership pack's"
-        ),
-        "record_election_attempt": "the OTel counter's stamp site on the unit path; the counter's contract is tests/test_obs.py's",
-        "tick_cron": (
-            "the cron LOOP's seam: the deadline/repair/unwind pins drive the "
-            "loop by making the tick time out or spend its budget; what a fire "
-            "DOES (rows, locks, the commit gate) is the real-PG packs' "
-            "(tests/test_cron_integration.py, "
-            "tests/test_rt_cron_tick_cancel_txn.py)"
-        ),
-        "record_sweep_success": (
-            "the obs seam: the pins observe which arm of the loop's finally "
-            "ran; the sweep-health stamps' own contract is "
-            "tests/test_sweep_timeout_metrics.py's"
-        ),
-        "record_sweep_timeout": "same obs seam, the timeout arm",
-        "CLOSE_TIMEOUT_SECS": (
-            "the bounded-close deadline's TUNABLE: the hang/close arms drive "
-            "the deadline deterministically on the fake clock; the close "
-            "path's real behavior is tests/test_worker_deps_teardown.py's"
-        ),
-        "apply_keepalive_to_conn": (
-            "the keepalive wiring's SEAM: the unit pins the factory path "
-            "applies it; the socket work itself is the deps module's"
-        ),
-    },
-    "test_cron_loop.py": {
-        "resolve_payload": (
-            "the payload-resolution SEAM: the unit pins the tick's planning "
-            "arms around it; the resolution itself is the factories' unit pack"
-        ),
-        "time": "the tick's budget CLOCK: the deadline arithmetic is time; the fires' SQL is tests/test_cron_integration.py's",
-        "record_cron_budget_deferral": "the deferral telemetry's seam: the wiring pin observes the call; the metric's contract is tests/test_obs.py's",
-        "_otel_enabled": "the obs seam (no PG)",
-        "croniter": "the schedule CLOCK (see test_leader.py's entry)",
-        "compute_next_fire_after": "the fire computation's seam for the DST arms; the real DST behavior is tests/test_cron_integration.py's DST tests",
-        "logger": "structlog capture seam: capture_logs cannot see through a frozen proxy; re-binding the module logger is the recorded workaround",
-        "record_cron_failure": "the failure telemetry's seam: the wiring pins observe the emit; the counter's contract is tests/test_obs.py's",
-    },
-    "test_ratelimit_token_bucket.py": {
-        "_acquire_pg": (
-            "the BACKEND-DISPATCH isolation pin: backend='postgres' must reach "
-            "_acquire_pg and never Redis - the dispatch shape is the unit's "
-            "subject; the PG arm's behavior is tests/test_ratelimit_token_bucket_pg.py's"
-        ),
-        "_bucket_label_values": "the label-cap's cache reset (no PG; the cap's contract is tests/test_rt_worker_metric_cardinality.py's)",
-    },
-    "test_ratelimit_reservation.py": {
-        "_probe_pg_lock_timeout_guc": "the lock-budget seam: the typed boundary arms; the real lock behavior is tests/test_rt_pools_ratelimit_lock_timeout_guc.py's",
-    },
-    "test_heartbeat.py": {
-        "_tick_duration": (
-            "the tick-completion WITNESS: the histogram's record call is the "
-            "event the waits synchronize on (the house no-sleeps pattern); the "
-            "histogram's own contract is tests/test_obs.py's"
-        ),
-        "update_heartbeat_consecutive_failures": "the failure-counter gauge's seam: the counter increments are the unit's subject (fault injection); the gauge's contract is tests/test_obs.py's",
-        "time": (
-            "the JobDmlWindow's AGING CLOCK in taskq.worker.deps: the idle-skip "
-            "arms are decided by how much time has passed since claim-side "
-            "activity, and the unit pins them by aging exactly that clock; the "
-            "window's real-time behavior against a live loop and real rows is "
-            "tests/test_heartbeat_integration.py's "
-            "(test_an_idle_worker_issues_only_the_liveness_statement,"
-            " test_a_lost_dispatch_response_is_reconciled_past_the_lease_horizon,"
-            " test_a_cancel_fenced_row_is_abandoned_after_the_window_closed)"
-        ),
-        "_otel_enabled": "the obs seam (no PG)",
-    },
-    "test_shutdown_orchestrator.py": {
-        "drain_local_queue_to_pending": (
-            "the ladder's SCAFFOLDING: the phase-ladder arms (budgets, "
-            "isolation, timeouts) need the ladder driven deterministically on "
-            "the fake clock; the DRAIN itself is tests/test_shutdown_integration.py's "
-            "(test_ti4_drain_to_pending, and the converted ordering pin "
-            "test_the_ladder_stops_dispatch_before_the_hand_back)"
-        ),
-        "_METRICS_FLUSH_TIMEOUT_SECS": "the exit-tail constant the hold arithmetic reads (no PG; the bound's proof is test_suite_hygiene's own soak-budget pins)",
-        "CLOSE_TIMEOUT_SECS": (
-            "the bounded-close deadline's TUNABLE: the ladder's close arms "
-            "drive the deadline deterministically; the close path's real "
-            "behavior is tests/test_worker_deps_teardown.py's"
-        ),
-        "asyncio": "patched where LOOKED UP (tests/_ns_patch.py): the module's own asyncio binding - the delegation-proxy pattern, not a behavior patch",
-    },
-    "test_enqueue_coverage.py": {
-        "NATIVE_TYPES": (
-            "the record-shape fault injection: the enqueue paths' jsonb decode "
-            "arms (a row the real driver cannot produce deterministically); "
-            "the enqueue SQL's behavior is tests/test_postgres_enqueue.py's"
-        ),
-    },
-    "test_postgres_dispatch.py": {},
-    "test_dispatch_queue_mode_cache.py": {},
-    "test_ratelimit_sliding_window.py": {},
-    "test_ratelimit_refund_fix.py": {},
-    "test_ratelimit_registry.py": {},
-    "web_admin/test_ops_mutations.py": {
-        "logger": "structlog capture seam (the audit-trail arms re-bind the module logger capture cannot see through)",
-        "_SCHEDULE_RUN_COOLDOWN_SECONDS": (
-            "the run-now cooldown's TUNABLE: the churn-bound arms drive the "
-            "map's growth deterministically (no PG; the cooldown's own "
-            "behavior is the ops route's)"
-        ),
-        "_last_schedule_run": (
-            "the run-now cooldown map's STATE reset: the arms isolate the "
-            "process-global map between tests (a per-test hygiene reset, "
-            "not a behavior patch)"
-        ),
-        "_rate_limits": (
-            "the registry's bucket MAP: the mutation arms seed/clear the "
-            "in-process registry the route reads (the reset's real row "
-            "behavior is tests/test_ratelimit_token_bucket_pg.py's "
-            "test_pg_reset_deletes_the_bucket_row)"
-        ),
-        "_reservations": "same registry-state hygiene for the reservations page's arms",
-        "reset": "the reset SEAM: the arm pins the route's delegation to the registry's reset; the reset's real behavior is the token-bucket _pg pack's",
-        "peek_all": "the peek-all SEAM: the arm pins the route's error wrapping around the registry's own aggregate",
-        "compute_next_fire_after": (
-            "the skip/run-now fire computation's SEAM: the arms pin the "
-            "route's wiring - the row's stored dst_strategy is what the "
-            "route forwards, and a computation that never advances past "
-            "the db clock (fault injection) must 400 before the skip "
-            "UPDATE runs; the computation's own real behavior, the DST "
-            "overlap included, is tests/test_cron_integration.py's DST "
-            "tests (the unit arithmetic: tests/test_cron.py)"
-        ),
-        "resolve_payload": (
-            "the payload-resolution FAULT-INJECTION seam: a factory "
-            "raising (a wrong-type return, a generic error) is a branch "
-            "the real factory path cannot reach deterministically; the "
-            "arms pin the route's redirect-with-error-code wrapping "
-            "around the raise, and the resolution's own behavior is "
-            "tests/test_cron.py's resolve_payload unit pack"
-        ),
-        "sync_slots": (
-            "the reservations page's sync SEAM: the success arm pins the "
-            "page's re-fetch of the held/free rows after a successful "
-            "sync, and the spy arm pins that foreign-schema reservations "
-            "never reach the sync; the sync's real row behavior "
-            "(reservation_slots insert/delete) is "
-            "tests/test_ratelimit_reservation_pg.py's"
-        ),
-        "_fetch_redis_rl_state": (
-            "the Redis-outage FAULT-INJECTION seam: the fetch returning "
-            "None is the broker-down shape (no real Redis here) - the arm "
-            "pins the page's visible degradation (redis_available flips "
-            "back to False); the fetch's own contract (key conventions, "
-            "decode, the one-pipeline round trip) is "
-            "tests/web_admin/test_ops.py's fetch_redis_rl_state pack - "
-            "no PG sibling can own a Redis read"
-        ),
-    },
-}
-
-
-def _taskq_module_aliases(tree: ast.Module) -> dict[str, str]:
-    """Local names bound to taskq.* modules/classes by the file's imports."""
-    aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for a in node.names:
-                if a.name.startswith("taskq"):
-                    aliases[a.asname or a.name.split(".")[0]] = a.name
-        elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("taskq"):
-            for a in node.names:
-                aliases[a.asname or a.name] = f"{node.module}.{a.name}"
-    return aliases
-
-
-def _setattr_site_target(node: ast.Call, aliases: dict[str, str]) -> tuple[str, str, bool] | None:
-    """The (taskq module path, attribute name, string-form flag) a
-    ``setattr`` call patches, when statically resolvable; ``None``
-    otherwise.
-
-    pytest's two spellings name the same (module, attribute) pair and the
-    guard must read both:
-
-    * the object form - ``monkeypatch.setattr(module, "attr", value)`` -
-      where the module comes from the file's ``taskq.*`` imports and the
-      SECOND positional argument is the attribute-name literal;
-    * the string form - ``monkeypatch.setattr("taskq.mod.attr", value)`` -
-      where the FIRST argument is the fully-qualified dotted path and the
-      second argument is already the replacement value: the attribute is
-      the path's last component, the module everything before it.
-    """
-    args = node.args
-    if len(args) < 2:
-        return None
-    target, second = args[0], args[1]
-    if isinstance(target, ast.Name) and target.id in aliases:
-        # The object form: the attribute name is the second argument's
-        # string literal; the second argument is NOT the replacement here.
-        if isinstance(second, ast.Constant) and isinstance(second.value, str):
-            # ``import taskq.worker.leader as leader_mod`` aliases the
-            # module; a ``from taskq.x import Thing`` alias binds a class
-            # - the attribute is patched on the class whose module the
-            # alias names.
-            return aliases[target.id], second.value, False
-        return None
-    if isinstance(target, ast.Constant) and isinstance(target.value, str):
-        dotted = target.value
-        if not dotted.startswith("taskq"):
-            return None
-        module_path, _, attr = dotted.rpartition(".")
-        if not module_path or not attr:
-            return None
-        return module_path, attr, True
-    return None
-
-
-def _taskq_patch_offenders(
-    tree: ast.Module, aliases: dict[str, str], allowed: set[str]
-) -> list[str]:
-    """The tree's unregistered ``taskq.*`` patch sites, one description
-    each; ``allowed`` is the pack's registered attribute names."""
-    offenders: list[str] = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
-            continue
-        if not (node.func.attr == "setattr" and isinstance(node.func.value, ast.Name)):
-            continue
-        target = _setattr_site_target(node, aliases)
-        if target is None:
-            continue
-        module_path, attr, string_form = target
-        if attr in allowed:
-            continue
-        if string_form:
-            offenders.append(
-                f"line {node.lineno}: monkeypatch.setattr("
-                f'"{module_path}.{attr}", ...) is unregistered'
-            )
-        else:
-            offenders.append(
-                f"line {node.lineno}: monkeypatch.setattr({module_path}, "
-                f'"{attr}", ...) is unregistered'
-            )
-    return offenders
-
-
-def test_taskq_patch_sites_in_the_cured_packs_are_registered() -> None:
-    """Every ``monkeypatch.setattr`` on a ``taskq.*`` attribute inside a
-    pack the mock-subtraction cured must carry a registry entry with its
-    reason.
-
-    The registry (:data:`_TASKQ_PATCH_EXEMPT`) is the ledger: each entry
-    names the real-PG sibling pack that owns the patched attribute's
-    behavior, or the reason no sibling can (fault injection, the obs
-    seams, the delegation proxies). A NEW patch site in a registered pack
-    turns this guard red until it adds its own entry - the message says
-    exactly that. A patch site in an unregistered pack is not this guard's
-    business: whether THAT pack's module has a real-PG sibling is the
-    judgment the registry records when the pack is cured.
-    """
-    offenders: list[str] = []
-    registry_names = set(_TASKQ_PATCH_EXEMPT)
-    for name in sorted(registry_names):
-        path = _TESTS_DIR / name
-        if not path.exists():
-            offenders.append(f"{name}: a registry entry names a file that does not exist")
-            continue
-        tree = _parsed_ast(path)
-        aliases = _taskq_module_aliases(tree)
-        for site in _taskq_patch_offenders(tree, aliases, set(_TASKQ_PATCH_EXEMPT[name])):
-            offenders.append(f"{name}:{site}")
-    assert not offenders, (
-        "Found unregistered taskq.* patch site(s) in the mock-subtraction's "
-        "cured packs:\n"
-        + "\n".join(f"  - {f}" for f in offenders)
-        + "\n\nThese packs' SQL-semantics arms were subtracted because real-PG "
-        "sibling packs own the behavior; a patch site here must say why it may "
-        "stay. Add the attribute to _TASKQ_PATCH_EXEMPT[<this pack>] with the "
-        "reason naming the real-PG sibling that owns the attribute's behavior "
-        "(or why no sibling can - fault injection, the obs seams, the "
-        "delegation proxies) - or delete the patch and drive the real seam. "
-        "Both pytest spellings count: the object form "
-        'monkeypatch.setattr(module, "attr", ...) and the string form '
-        'monkeypatch.setattr("taskq.mod.attr", ...) - in the string form the '
-        "second argument is the replacement, not the name."
-    )
-
-
-# The registry guard's adversarial self-check: pytest's string spelling
-# must resolve to the same (module, attribute) the object form names. The
-# synthetic sites live as source strings (the guard scans this pack too,
-# so the offenders must never exist as real call sites).
-
-_PATCH_GUARD_SELF_STRING_FORM_UNREGISTERED = """
-import pytest
-
-
-def _synthetic_string_form_patch(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("taskq.web.admin.ops._synthetic_unregistered_attr", None)
-"""
-
-_PATCH_GUARD_SELF_STRING_FORM_REGISTERED = """
-import pytest
-
-
-def _synthetic_string_form_patch(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "taskq.web.admin.ops.compute_next_fire_after", lambda *args: None
-    )
-"""
-
-
-def test_taskq_patch_guard_catches_the_string_form() -> None:
-    """The guard's two verdicts on pytest's string spelling: a
-    ``monkeypatch.setattr("taskq.mod.attr", value)`` site whose attribute
-    is unregistered must red the same walk the object form feeds, and the
-    same spelling over a registered attribute must pass."""
-    unregistered_tree = ast.parse(_PATCH_GUARD_SELF_STRING_FORM_UNREGISTERED)
-    registered_tree = ast.parse(_PATCH_GUARD_SELF_STRING_FORM_REGISTERED)
-    assert _taskq_patch_offenders(unregistered_tree, {}, set()), (
-        '(a) a string-form setattr("taskq.mod.attr", ...) over an '
-        "unregistered attribute must be an offender"
-    )
-    registered_attrs = set(_TASKQ_PATCH_EXEMPT["web_admin/test_ops_mutations.py"])
-    assert not _taskq_patch_offenders(registered_tree, {}, registered_attrs), (
-        "(b) a string-form setattr over a registered attribute must pass"
-    )
-    # And the object form's verdicts are unchanged by the shared walk.
-    object_form = ast.parse(
-        "import pytest\n"
-        "def _synthetic_object_form_patch(monkeypatch: pytest.MonkeyPatch) -> None:\n"
-        "    monkeypatch.setattr(ops, '_synthetic_unregistered_attr', None)\n"
-    )
-    assert _taskq_patch_offenders(object_form, {"ops": "taskq.web.admin.ops"}, set()), (
-        "(c) the object form over an unregistered attribute must still be an offender"
-    )
+    records = worker_log.read_text(encoding="utf-8").splitlines()
+    assert len(records) == 4 * len(test_modules), records
+    workers = {record.partition(":")[0] for record in records}
+    assert len(workers) == 1, f"one xdist group was split across workers: {records}"
+    modules = {record.split(":")[1] for record in records}
+    assert modules == {module.stem for module in test_modules}, records
 
 
 # ── Long-running loop drivers go through the lifecycle supervisor ─────────

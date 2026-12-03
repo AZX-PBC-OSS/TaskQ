@@ -29,6 +29,9 @@ pyproject's ``tests`` executionEnvironment sets ``reportArgumentType =
 false``, which would mute exactly the violations the probes assert (the
 claim-door hole this config exists to fix).
 
+The positive ``StepContext`` probe also runs under Pyright: its documented
+calls must produce zero errors, complementing the negative corpus.
+
 Run: ``uv run --no-sync python tests/typeprobe/_gate.py`` (the CI
 ``type-probes`` job's single step).
 """
@@ -47,16 +50,14 @@ from pathlib import Path
 PYRIGHT_VERSION = "1.1.414"
 TY_VERSION = "0.0.112"
 
-#: The probe corpus: one file per API surface round (the claim door's engine corpus,
-#: the typed API flow API's wiring corpus, the type-mechanism round's generic
-#: wiring corpus, the phase-2/-3/-4 attack rounds' surface corpora — the
+#: The probe corpus: one file per API surface (the claim door's engine corpus,
+#: the typed API flow API's wiring corpus, the generic type-mechanism corpus,
+#: the phase-2/-3/-4 attack rounds' surface corpora — the
 #: negative probes ship with the API, build-protocol §7b). Each
 #: MUST_ERROR marker reds on both checkers — with the rule-ids the
-#: marker declares. the evidence-integrity round's wiring (fix 4):
-#: the phase-probe corpora ran only under their own invocations and rotted off this gate — three of seven corpus files
-#: unwired, their markers dead or wrong-rule as the signatures moved.
-#: They are wired here, re-derived against the current signatures
-#: (wire-or-delete, no zombie corpus).
+#: marker declares. Every corpus file is wired here: running the phase
+#: probes only under their own invocations let three of seven rot off this
+#: gate, their markers dead or wrong-rule as the signatures moved.
 _CORPUS: tuple[str, ...] = (
     "attack_wf_negative_types.py",
     "wf_api_negative_types.py",
@@ -64,12 +65,12 @@ _CORPUS: tuple[str, ...] = (
     "attack2_wf_phase2_types.py",
     "attack3_wf_negative_types.py",
     "attack4_new_surfaces_negative_types.py",
-    # finding 7's fix — wire-or-delete, the gate's own law.
+    # wire-or-delete, the gate's own law:
     # ``wf_gather_negative_types.py`` carried a live ``MUST_ERROR`` marker but
     # was registered nowhere — the gate never ran it, the marker was
-    # decoration, the vacuous class exactly the wiring round rejected ("three
+    # decoration, the vacuous class the corpus walk rejects ("three
     # of seven corpus files unwired"). wired and re-derived against the current
-    # signatures (the F1-2 residual slot's door still reds on both checkers
+    # signatures (the overload residual's door still reds on both checkers
     # with the declared rules).
     "wf_gather_negative_types.py",
     # a -> object decl is a static error at the decoration site, both checkers;
@@ -268,6 +269,13 @@ def _ty_errors(probe_rel: str) -> dict[int, set[str]]:
 def main() -> int:
     total_musts = 0
     failures: list[str] = []
+    positive = Path(__file__).parent / "_positive_ctx_probe.py"
+    positive_errors = _pyright_errors(positive)
+    if positive_errors:
+        failures.append(
+            "_positive_ctx_probe.py: the documented StepContext calls must pyright clean; "
+            f"got errors on lines {sorted(positive_errors)}"
+        )
     for corpus_name in _CORPUS:
         probe = Path(__file__).parent / corpus_name
         markers = _must_error_lines(probe.read_text())
@@ -323,7 +331,7 @@ def main() -> int:
     print(
         f"the type gate holds: every MUST_ERROR marker ({total_musts}) reds on "
         f"pyright {PYRIGHT_VERSION} AND ty {TY_VERSION} with its DECLARED rule-ids, "
-        "and no error falls outside the markers"
+        "and no error falls outside the markers; the positive StepContext probe is clean"
     )
     return 0
 

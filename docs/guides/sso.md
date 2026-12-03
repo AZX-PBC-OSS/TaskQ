@@ -10,7 +10,7 @@ behavior described in [admin-ui.md](admin-ui.md).
 
 ## Which one should I use?
 
-| | OIDC (`taskq[oidc]`) | SAML (`taskq[saml]`) |
+| | OIDC (`taskq-py[oidc]`) | SAML (`taskq-py[saml]`) |
 |---|---|---|
 | **Native dependencies** | None (pure Python) | None on common platforms; see [SAML container requirements](#saml-container-requirements) |
 | **Setup complexity** | Lower | Slightly higher (IdP metadata exchange; no container changes needed on common platforms) |
@@ -118,7 +118,7 @@ optional `group_resolver` callable handles this: it receives an
 `/me/memberOf`. To use it, add `Group.Read.All` to `TASKQ_OIDC_SCOPE`.
 
 A reference Graph-API resolver (using `httpx2`) ships as a documented example;
-it is **not** a hard dependency of `taskq[oidc]`:
+it is **not** a hard dependency of `taskq-py[oidc]`:
 
 ```python
 import httpx2

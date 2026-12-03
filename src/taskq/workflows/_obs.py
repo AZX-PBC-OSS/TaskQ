@@ -52,7 +52,7 @@ a per-process ROOT: the vanilla's own cross-process law is
 producer-stamped ids on the job row + a CONSUMER-side link (the
 ``enqueue`` span → the ``process`` span's link), and the wf rows have
 no producer span to stamp otel ids from (the row's ``trace_id`` column
-carries the wf per-record lineage id — a different concept, §18.2), so
+carries the workflow per-record lineage id, a distinct concept), so
 the cross-process correlation is the ``taskq.flow_id`` attribute. No
 traceparent crosses processes — adding one would be new machinery
 (propagator injection into the node INSERT), deliberately out of

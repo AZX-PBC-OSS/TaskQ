@@ -273,7 +273,7 @@ async def resolve_map_index_domain(conn: ConnLike, schema: str) -> int:
 #:
 #: * ``fail_closed`` (the default) — a parent's terminal failure fails the
 #:   join closed: the joined node blocks (``blocking_reason='failed_parent'``
-#:   naming the failed parent), the flow fails (§17.2's cascade), and the
+#:   naming the failed parent), the flow fails via failure cascade, and the
 #:   running peers are peer-cancelled (the record
 #:   ``by='peer_failure', cascade_from=<node>``). The record never shows a
 #:   hanging join.
@@ -692,11 +692,10 @@ class FiredJoin:
 class FinalizeResult:
     applied: bool
     attempt: int | None
-    decremented: tuple[DecrementHit, ...] = ()
     fired: tuple[FiredJoin, ...] = ()
-    #: The one-bit §4.1 result: True only when this terminal's event rule
-    #: crossed the threshold and created the durable promotion intent (the
-    #: direct route's acknowledged post-COMMIT drain trigger).
+    #: True only when this terminal transition crossed the emit-capacity
+    #: threshold and created a durable promotion intent (the direct route's
+    #: post-COMMIT drain trigger).
     intent_created: bool = False
     #: The outcome the terminal CAS actually committed. This can differ from
     #: the caller's requested outcome when an already-cancelled run converts a

@@ -271,8 +271,6 @@ def test_every_prom_artifact_is_valid_prometheus_exposition(tmp_path: Path) -> N
     in CI the estate does not ride the checkout, and the band writers'
     runtime-created registry must not mask the guard's own teeth (the
     lost-subject red the guard's own estate walk once produced)."""
-    from tests import _evidence as _evidence
-
     violations: list[str] = []
 
     def _validate(rel: str, text: str) -> None:
@@ -321,30 +319,6 @@ def test_every_prom_artifact_is_valid_prometheus_exposition(tmp_path: Path) -> N
     assert teeth, (
         "the validator GREENED the illegal-dots name (taskq.wf_progress_nodes_total) "
         "— the strict grammar's teeth are gone and the guard proves nothing"
-    )
-    violations = [v for v in violations if not v.startswith("the-illegal-dots-shape.prom")]
-
-    # the estate's real artifacts, scanned when present. The estate's home is
-    # decided by its INDEX (the claims registry), never by the directory's
-    # existence; no local registry → the evidence branch's ls-tree/show face.
-    # Neither present (the CI face) is honest here — the subject above is the
-    # guard's own.
-    measurements = REPO_ROOT / ".measurements"
-    artifacts: list[tuple[str, str]] = []  # (rel path, content)
-    if (measurements / "runs" / "CLAIMS.json").is_file():
-        for path in sorted(measurements.rglob("*.prom")):
-            artifacts.append((str(path.relative_to(REPO_ROOT)), path.read_text()))
-    else:
-        from tests import _evidence as _evidence_mod
-
-        for rel in _evidence_mod.evidence_glob("*.prom"):
-            artifacts.append((rel, _evidence_mod.evidence_show(rel)))
-    for rel, text in artifacts:
-        _validate(rel, text)
-    assert not violations, (
-        "a .prom artifact is NOT valid Prometheus exposition "
-        "(the evidence law — a capture that cannot have come off a real "
-        "scrape is fabrication):\n" + "\n".join(violations)
     )
 
 

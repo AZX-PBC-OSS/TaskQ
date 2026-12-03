@@ -298,7 +298,6 @@ async def test_bulk_cancel_terminal_removes_the_reservation_key(
     """
     from taskq.backend._cancel_bulk import _cancel_where
     from taskq.backend._protocol import JobFilter
-    from taskq.backend._sql_templates import render as render_backend_sql
 
     flow = JobId(new_uuid())
     graph_node = await _seed_reserved(wf_conn, wf_schema, flow, "source", "pending", width=4)
@@ -306,7 +305,6 @@ async def test_bulk_cancel_terminal_removes_the_reservation_key(
     result, _targets = await _cancel_where(
         wf_pool,
         wf_schema,
-        render_backend_sql(wf_schema),
         JobFilter(actor="wf-node"),
         "the control's cancel",
     )

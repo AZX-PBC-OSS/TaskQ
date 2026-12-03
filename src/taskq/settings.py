@@ -1652,15 +1652,11 @@ class WorkerSettings(TaskQSettings):
         "the reset is this interval, jittered +/-50% per entry so a fleet's resets never "
         "synchronize, armed at the entry's creating claim and never extended by later "
         "claims. Round-robin queues are exempt (cohort fairness is id-order-blind by "
-        "design). Disabled by default on measured evidence: on this codebase's multi-surface "
-        "claim CTE the bound's full-path win is plan-dependent (the spiral's planner "
-        "blindness - dead rows are invisible to every fresh snapshot, so ANALYZE's estimates "
-        "stay healthy while the index rots - keeps the probes on index choices the bound "
-        "cannot position), so the bounded-stranding trade buys no robust end-to-end "
-        "improvement; see tests/perf/test_mvcc_claim_degradation.py for the curves and the "
-        "TaskQClaimLatencyDegraded runbook for the primary fix. Enable it for fleets whose "
-        "shape matches the isolated-surface measurement (single-queue, monotone claim "
-        "streams, fresh statistics).",
+        "design). Disabled by default because the bound's full-path benefit is "
+        "plan-dependent on this codebase's multi-surface claim CTE, so the bounded-stranding "
+        "trade may not buy an end-to-end improvement; see the TaskQClaimLatencyDegraded "
+        "runbook for the primary fix. Enable it only when the fleet's claim plans benefit "
+        "from the candidate bound.",
     )
     dispatch_scope_by_home_queue: bool = Field(
         default=False,
