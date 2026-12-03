@@ -40,7 +40,6 @@ from taskq.connections import (
     DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
     DEFAULT_STATEMENT_CACHE_SIZE,
 )
-from taskq.testing._claims import load_claims, record_claim
 from taskq.workflows import Promise
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.engine import render_workflow_sql
@@ -108,190 +107,25 @@ def runtime_refusal_builder(fn: Callable[[], object]) -> Callable[[], Promise[ob
     return cast("Callable[[], Promise[object]]", fn)
 
 
-def head_sha() -> str:
-    """The head-stamp law: every evidence artifact RECORDS ITS HEAD — the sha
-    the verification (``scripts/verify_evidence_heads.py``) re-runs the artifact
-    against. An unstamped capture is a rumor; a stale one is history, never the
-    live claim."""
-    import subprocess
-
-    out = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=Path(__file__).parent.parent,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    return out.strip()
-
-
-#: The provenance law's version marker — a sink record stamped with this
-#: law carries fully-cited entries (run + capture path + sha256); the
-#: guard verifies every record stamped with it and grandfathered NOTHING
-#: forward: a pre-law record is history, never the live claim.
-REDLOG_LAW = "provenance-1"
-
-
-#: The environment variable that pins the redlog captures' directory.
-#: The battery that records evidence for the measurement estate sets it
-#: to the in-repo path (``.measurements/redlog-captures``) so the
-#: captures are harvested onto the evidence branch together with the
-#: sinks that cite them; unset, the captures go to the system temp dir.
 REDLOG_CAPTURES_DIR_ENV = "TASKQ_REDLG_CAPTURES_DIR"
 
 
 def redlog_captures_root() -> Path:
-    """The directory the redlog drills' capture files are written to.
-
-    Default: ``taskq-redlog-captures-<uid>`` under the system temp dir
-    (``tempfile.gettempdir()``, which honors ``TMPDIR``), created
-    private to the user (0700) — the captures are receipts, and a
-    shared-world-readable temp directory is neither. The path is
-    resolved to its absolute form so a reader in another working
-    directory resolves the same directory. The captures are per-run
-    scratch receipts; writing them into the repository tree left every
-    worktree littered with untracked per-run directories after each
-    pytest run. The explicit pin (``TASKQ_REDLG_CAPTURES_DIR``) moves
-    the root back into the tree for the battery that records evidence
-    for the measurement estate.
-    """
+    """Directory for scratch capture receipts written by workflow pin tests."""
     pinned = os.environ.get(REDLOG_CAPTURES_DIR_ENV)
     if pinned:
         return Path(pinned).resolve()
     return (Path(tempfile.gettempdir()) / f"taskq-redlog-captures-{os.getuid()}").resolve()
 
 
-def _repo_root_containing(start: Path) -> Path | None:
-    """The nearest ancestor of *start* carrying ``pyproject.toml`` or
-    ``.git`` (a file in a worktree). ``None`` when no ancestor does."""
-    for ancestor in (start, *start.parents):
-        if (ancestor / "pyproject.toml").is_file():
-            return ancestor
-        git = ancestor / ".git"
-        if git.exists():
-            return ancestor
-    return None
-
-
-#: The guard's own checkout — the tree carrying this file, resolved
-#: (an unresolved ``__file__`` through a symlinked checkout anchors the
-#: walk at the symlink's view, and a record root resolved to the real
-#: tree escapes it). The trust rule anchors there (never at the record's
-#: or the estate's location): a staged estate (no local
-#: ``.measurements``) lives in the temp dir, where no ancestor carries a
-#: repo marker — anchoring there would find no repository and trust an
-#: in-repo record root again. Anchored at the checkout, the in-repo
-#: refusal holds identically for a staged estate and a local one.
-_REPO_ROOT: Path | None = _repo_root_containing(Path(__file__).resolve())
-
-
-def resolve_redlog_capture(
-    measurements: Path, capture_rel: str, captures_root: str | None = None
-) -> tuple[Path, list[str], list[str]]:
-    """Locate a capture cited by a redlog sink entry.
-
-    Returns ``(capture, homes_searched, refused_roots)``: *capture* is
-    the first existing trusted candidate (the last trusted candidate
-    when none exists, so the missing-file verdict names a home);
-    *homes_searched* names every trusted root; *refused_roots* names
-    the record-declared roots the trust rule rejected.
-
-    TRUST RULE for candidate roots: the estate root being read by
-    the guard, the ``TASKQ_REDLG_CAPTURES_DIR`` pin, and the default
-    temp root are trusted. The record's own captures_root is trusted
-    only when it lies OUTSIDE the guard's own checkout (``_REPO_ROOT``,
-    the tree carrying this file — the anchor is the GUARD's home, never
-    the record's or the estate's, so a staged estate whose temp
-    location carries no repo marker refuses identically): a record is
-    data, and a record pointing its receipts into the checkout under
-    review would let that tree ship the capture that clears its own
-    receipt chain. The estate's own namespace still reaches an in-repo
-    pinned battery's captures (they live under the estate root), and a
-    battery whose captures went to an external directory resolves
-    through its record's root.
-
-    A citation that is absolute or carries ``..`` raises ValueError —
-    as does a candidate that resolves outside the root it was joined
-    to (a symlink planted inside would walk the read out). The caller
-    turns the refusal into its own named violation.
-    """
-    rel_path = Path(capture_rel)
-    if not capture_rel or rel_path.is_absolute() or ".." in rel_path.parts:
-        raise ValueError(
-            f"the cited capture path {capture_rel!r} is not an "
-            "estate-relative path (absolute, empty, or carrying '..'): it "
-            "points outside the estate, and a capture outside the estate "
-            "proves nothing"
-        )
-    rel_under_captures = capture_rel.removeprefix("redlog-captures/")
-
-    candidates: list[tuple[Path, Path]] = []
-    refused_roots: list[str] = []
-    if captures_root:
-        declared = Path(captures_root).resolve()
-        if _REPO_ROOT is not None and declared.is_relative_to(_REPO_ROOT):
-            refused_roots.append(str(declared))
-        else:
-            candidates.append((declared, declared / rel_under_captures))
-    pinned = os.environ.get(REDLOG_CAPTURES_DIR_ENV)
-    if pinned:
-        root = Path(pinned).resolve()
-        candidates.append((root, root / rel_under_captures))
-    estate_root = measurements.resolve()
-    candidates.append((estate_root, measurements / capture_rel))
-    default_root = redlog_captures_root()
-    candidates.append((default_root, default_root / rel_under_captures))
-
-    homes = [str(root) for root, _ in candidates]
-    for root, candidate in candidates:
-        if not candidate.resolve().is_relative_to(root):
-            raise ValueError(
-                f"the cited capture path {capture_rel!r} resolves to "
-                f"{candidate.resolve()} — outside its root {root}: a capture "
-                "outside the estate proves nothing"
-            )
-        if candidate.is_file():
-            return candidate, homes, refused_roots
-    return candidates[-1][1], homes, refused_roots
-
-
 def write_band_artifact(name: str, payload: dict[str, object]) -> Path:
-    """The append-only conversion (the receipts law): a band artifact is
-    a RUN-SCOPED file, never a write_text-in-place name. The rejected
-    defect: every run rewrote the same file whole — two concurrent runs'
-    writes tore each other (the 11 torn rows the ledgers' union found),
-    and a partial run's numbers falsified the recorded band (the newest
-    subset is not the newest measurement). Each run writes
-    ``runs/{stem}-{timestamp}-{token}.json`` — and APPENDS the CLAIM to
-    the registry (``CLAIMS.json``; :func:`record_claim`) — the newest
-    CITED (:func:`latest_band_artifact`) is the record the report reads.
-    The filename convention stays for the humans; the claim lives in the
-    manifest (the machinery never parses the name)."""
+    """Write a run-scoped JSON measurement artifact under ``.measurements/runs``."""
     runs = MEASUREMENTS / "runs"
     runs.mkdir(parents=True, exist_ok=True)
     stem = name.removesuffix(".json")
     path = runs / f"{stem}-{time.strftime('%Y%m%dT%H%M%S')}-{uuid4().hex[:4]}.json"
-    record = dict(payload)
-    # the artifact carries the head it was measured on — the verification
-    # (scripts/verify_evidence_heads.py) re-runs it on its claimed head.
-    record.setdefault("head_sha", head_sha())
-    path.write_text(json.dumps(record, indent=2, default=str))
-    # the manifest is the estate's index — the verifier reads it, never the
-    # filename's run-scoped tail.
-    record_claim(stem=stem, file=path.name, head_sha=str(record["head_sha"]))
+    path.write_text(json.dumps(dict(payload), indent=2, default=str))
     return path
-
-
-def latest_band_artifact(stem: str) -> Path | None:
-    """The newest CITED: the newest run-scoped capture for *stem* (the
-    registry's append-order tail for the stem — the record a report
-    cites). Read off the CLAIMS manifest, never off the filenames."""
-    claims = [c for c in load_claims() if c.get("stem") == stem]
-    for claim in reversed(claims):
-        candidate = MEASUREMENTS / "runs" / claim.get("file", "")
-        if candidate.is_file():
-            return candidate
-    return None
 
 
 # ── the loaded bar (the load-flake band's discipline) ────────────────
@@ -347,41 +181,7 @@ TERMINAL_SQL = "('succeeded','failed','cancelled','crashed','abandoned')"
 
 
 class RedLog:
-    """The red-output sink: a file that gets READ (BUILD-PROTOCOL §2).
-    Every pin's rejected variant appends its observed dragon here; the
-    fixture flushes on teardown.
-
-    The evidence sinks are APPEND-only and RUN-SCOPED — flush()
-    appends one JSONL record (``{"run": …, "entries": [...]}``) and
-    never rewrites the file. The rejected defect: ``write_text``
-    rewrote the WHOLE sink per run, so a PARTIAL run (one pin file
-    re-run in isolation) replaced the corpus with only that subset's
-    entries — a full run's evidence silently deleted, the recorded band
-    numbers falsified by whichever subset ran last. Append-only: a
-    partial run adds its own run-scoped record; history is never
-    truncated. The run id (pid + a token + the timestamp) makes each
-    record attributable.
-
-    Every
-    entry cites a RECEIPT CHAIN — (a) its scenario's run-id, (b) the
-    scenario's captured output FILE PATH, (c) a sha256 of that file. The
-    capture is written at RECORD time (the scenario's own observation,
-    machine-written, in the run's own capture directory);
-    ``scripts/verify_evidence_heads.py`` re-verifies the chain at guard
-    time — a cited capture that is missing or mismatching FAILS the
-    guard. The law REPLACES the syntactic shape rule (the AST
-    literal-only scan): that guard was defeatable twice over (a
-    keyword-form payload skipped inspection; a name-laundered
-    module-level constant walked past it) — the receipt chain inspects
-    the SINK, never the call's shape, and verdicts are by provenance.
-
-    The captures are written outside the repository tree by default
-    (see :func:`redlog_captures_root`) — per-run scratch receipts, not
-    source. A battery recording evidence for the measurement estate
-    pins them into ``.measurements/redlog-captures/`` with
-    ``TASKQ_REDLG_CAPTURES_DIR`` so they are harvested onto the
-    evidence branch together with the sinks that cite them.
-    """
+    """Append-only run-scoped sink for workflow test diagnostics."""
 
     def __init__(self, filename: str) -> None:
         self._filename = filename
@@ -390,11 +190,7 @@ class RedLog:
         self.entries: list[dict[str, str]] = []
 
     def red(self, pin: str, mutation: str, observed: Any) -> None:
-        """Record one rejected red WITH its receipt: the entry carries
-        the run-id, the scenario's captured output file path, and the
-        capture's sha256 — the chain the guard verifies. The capture's
-        payload carries the same identity (the pin and the run), so a
-        cited capture self-identifies with the entry citing it."""
+        """Record one rejected variant entry and write its scratch capture."""
         self._captures_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         capture_dir = self._captures_root / self._run_id
         capture_dir.mkdir(parents=True, exist_ok=True)
@@ -415,10 +211,6 @@ class RedLog:
                 "mutation": mutation,
                 "red": json.dumps(observed, default=str),
                 "run": self._run_id,
-                # The citation names the path under the estate root —
-                # the shape every reader resolves (see
-                # resolve_redlog_capture), wherever the captures'
-                # physical root sits.
                 "capture": f"redlog-captures/{self._run_id}/{sanitized}.json",
                 "sha256": digest,
             }
@@ -429,18 +221,7 @@ class RedLog:
         record = {
             "run": self._run_id,
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "law": REDLOG_LAW,
-            # the sink record carries the head the scenarios ran on (the
-            # receipt chain's fourth link — the run is attributable to a tree,
-            # not just a process).
-            "head_sha": head_sha(),
             "entries": self.entries,
-            # Where this run's cited captures live physically: the
-            # default root is the system temp dir, which a reader can
-            # have under a different tmpdir (or a tmpfs reaper can have
-            # emptied), so the record carries its own — the resolver's
-            # most specific candidate. Absent on records written before
-            # the captures left the repository tree.
             "captures_root": str(self._captures_root),
         }
         with (MEASUREMENTS / self._filename).open("a") as sink:

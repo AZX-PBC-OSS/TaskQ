@@ -828,8 +828,6 @@ async def test_rollup_cost_gate_index_driven(
         "review, never edit it silently"
     )
 
-    # the band is a run-scoped, head-stamped artifact — the in-place write_text
-    # was the torn-write race + the unstamped rumor.
     write_band_artifact(
         "wf-rollup-band.json",
         {

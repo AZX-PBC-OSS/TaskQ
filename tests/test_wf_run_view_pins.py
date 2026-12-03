@@ -65,9 +65,6 @@ The behaviors held:
 * ``tests/typeprobe/wf_gather_negative_types.py`` is a
   ZOMBIE probe: on disk, carrying live MUST_ERROR markers, wired
   nowhere (not in ``_gate.py``'s ``_CORPUS``, so not in the CI gate).
-* the head-stamp law's own verifier
-  (``scripts/verify_evidence_heads.py``) reds on the committed
-  ``.measurements/runs`` at the head (unstamped + stale live claims).
 """
 
 from __future__ import annotations

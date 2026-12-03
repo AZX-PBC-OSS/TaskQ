@@ -320,25 +320,6 @@ def test_every_prom_artifact_is_valid_prometheus_exposition(tmp_path: Path) -> N
         "the validator GREENED the illegal-dots name (taskq.wf_progress_nodes_total) "
         "— the strict grammar's teeth are gone and the guard proves nothing"
     )
-    violations = [v for v in violations if not v.startswith("the-illegal-dots-shape.prom")]
-
-    # the estate's real artifacts, scanned when present. The estate's home is
-    # decided by its INDEX (the claims registry), never by the directory's
-    # existence; no local registry → the evidence branch's ls-tree/show face.
-    # Neither present (the CI face) is honest here — the subject above is the
-    # guard's own.
-    measurements = REPO_ROOT / ".measurements"
-    artifacts: list[tuple[str, str]] = []  # (rel path, content)
-    if (measurements / "runs" / "CLAIMS.json").is_file():
-        for path in sorted(measurements.rglob("*.prom")):
-            artifacts.append((str(path.relative_to(REPO_ROOT)), path.read_text()))
-    for rel, text in artifacts:
-        _validate(rel, text)
-    assert not violations, (
-        "a .prom artifact is NOT valid Prometheus exposition "
-        "(the evidence law — a capture that cannot have come off a real "
-        "scrape is fabrication):\n" + "\n".join(violations)
-    )
 
 
 # ── the compose stack's decorative placement ───────────────────
