@@ -31,7 +31,7 @@ from taskq.worker.deps import WorkerDeps
 class _FakeConn:
     """The deps' connection shell (close/is_closed only).
 
-    FAIL CLOSED (tests/test_suite_hygiene.py's rule): no statement may
+    FAIL CLOSED (the house rule): no statement may
     flow through this double — the loop's statement-bearing paths are
     either intercepted by the backend/registry doubles above or converted
     to the real fixture (tests/test_leader_sweep_wiring_pg.py). A

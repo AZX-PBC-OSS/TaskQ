@@ -227,7 +227,7 @@ class FakeConn:
             return 1  # the watchdog's liveness probe; the value is unread
         raise AssertionError(
             f"FakeConn: no named answer for statement {sql!r} (args {args!r}) - "
-            "the fail-closed rule (tests/test_suite_hygiene.py) forbids a silent "
+            "the fail-closed rule forbids a silent "
             "default: add the statement shape explicitly to this double"
         )
 
@@ -262,7 +262,7 @@ class FakeConn:
             return "SELECT 1"  # the batch's SET LOCAL statement_timeout apply/restore
         raise AssertionError(
             f"FakeConn: no named answer for statement {sql!r} (args {args!r}) - "
-            "the fail-closed rule (tests/test_suite_hygiene.py) forbids a silent "
+            "the fail-closed rule forbids a silent "
             "default: add the statement shape explicitly to this double"
         )
 
@@ -276,17 +276,16 @@ class FakeConn:
             return _ElectionRow(elected_at) if isinstance(elected_at, datetime) else None
         raise AssertionError(
             f"FakeConn: fetchrow has no named answer for statement {sql!r} "
-            "(args {args!r}) - the fail-closed rule "
-            "(tests/test_suite_hygiene.py) forbids a silent default: add the "
-            "statement shape explicitly to this double"
+            f"(args {args!r}) - the fail-closed rule forbids a silent default: "
+            "add the statement shape explicitly to this double"
         )
 
     async def fetch(self, sql: str, *args: object) -> Sequence[object]:
         raise AssertionError(
             f"FakeConn: fetch has no named answer for statement {sql!r} "
             f"(args {args!r}) - the fail-closed rule "
-            "(tests/test_suite_hygiene.py) forbids a silent default: add the "
-            "statement shape explicitly to this double"
+            "forbids a silent default: add the statement shape explicitly to "
+            "this double"
         )
 
     async def close(self) -> None:
@@ -1657,11 +1656,10 @@ class _FakeRecord:
 
 class _FakeConnForPrune(FakeConn):
     """The prune-family double: every statement shape the sweep machinery
-    issues is a NAMED match (fail-closed, the
-    tests/test_suite_hygiene.py rule); an unmatched statement raises
-    AssertionError naming the fragment instead of falling through to a
-    silent default — the fall-through shape is what once let the
-    availability gate's probe eat a scripted batch and made the sweeps
+    issues is a NAMED match (the house fail-closed rule); an unmatched
+    statement raises AssertionError naming the fragment instead of falling
+    through to a silent default — the fall-through shape is what once let
+    the availability gate's probe eat a scripted batch and made the sweeps
     delete 0 of 7."""
 
     def __init__(
@@ -1754,8 +1752,8 @@ class _FakeConnForPrune(FakeConn):
         raise AssertionError(
             f"_FakeConnForPrune: no named answer for statement {sql!r} "
             f"(args {args!r}) - the fail-closed rule "
-            "(tests/test_suite_hygiene.py) forbids a silent default: add the "
-            "statement shape explicitly to this double"
+            "forbids a silent default: add the statement shape explicitly to "
+            "this double"
         )
 
     def _next_scripted_batch(self) -> list[_FakeRecord]:

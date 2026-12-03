@@ -31,7 +31,7 @@ from tests.conftest import _FakePool
 class FakeConn:
     """The heartbeat double.
 
-    FAIL CLOSED (tests/test_suite_hygiene.py's rule): the tick's own
+    FAIL CLOSED (the house rule): the tick's own
     statement shapes are the named answers - the three renewal UPDATEs
     (workers liveness, jobs lock, reservation leases) get the honest
     ``UPDATE 1`` tag ``parse_rowcount`` reads, the two reconcile probes
@@ -59,7 +59,7 @@ class FakeConn:
             return "UPDATE 1"
         raise AssertionError(
             f"FakeConn: no named answer for statement {sql!r} (args {args!r}) - "
-            "the fail-closed rule (tests/test_suite_hygiene.py) forbids a "
+            "the fail-closed rule forbids a "
             "silent default: name the statement shape or fix the wiring"
         )
 
@@ -74,7 +74,7 @@ class FakeConn:
             return []  # nothing held, nothing lost
         raise AssertionError(
             f"FakeConn: no named answer for statement {sql!r} (args {args!r}) - "
-            "the fail-closed rule (tests/test_suite_hygiene.py) forbids a "
+            "the fail-closed rule forbids a "
             "silent default: name the statement shape or fix the wiring"
         )
 

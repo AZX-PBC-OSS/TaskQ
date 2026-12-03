@@ -125,8 +125,8 @@ class _FakeCronConn(FakeConn):
         raise AssertionError(f"unexpected fetchval: {sql}")
 
     async def execute(self, sql: str, *args: object) -> str:
-        """The tick's two batched UPDATE shapes, named (the fail-closed
-        rule, tests/test_suite_hygiene.py): the success branch's
+        """The tick's two batched UPDATE shapes, named (the house
+        fail-closed rule): the success branch's
         last_fired_at stamp and the failure branch's strike UPDATE. Any
         other statement is an unnamed write this double does not model."""
         self.execute_calls.append((sql, args))
