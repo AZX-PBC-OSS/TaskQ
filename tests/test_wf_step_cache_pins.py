@@ -581,7 +581,7 @@ async def test_the_retention_arm_is_registered_with_the_disable_sentinel(
     DEFAULT keeps the arm alive. The setting is the arm's CADENCE, and the
     loop-level contract (first eligible tick runs, then at most once per
     period, never at zero) is pinned behaviourally in
-    ``tests/test_audit_sweep_registry_differential.py``."""
+    ``tests/test_leader_sweeps_coverage.py``."""
     from taskq.settings import WorkerSettings
 
     settings = WorkerSettings.load_from_dict(

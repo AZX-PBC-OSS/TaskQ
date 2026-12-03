@@ -831,7 +831,7 @@ async def sweep_hold_stamps(
     documented reason also lowers this repair's throughput by the same factor.
     Every pin that calls this function directly uses its own default (200);
     the leader's 100 is pinned at the wiring in
-    ``tests/test_audit_sweep_registry_differential.py``."""
+    ``tests/test_leader_sweeps_coverage.py``."""
     async with pool.acquire() as conn:
         rows = await conn.fetch(wsql.hold_stamp_reconcile, batch_size)
     cleared_count = len(rows)

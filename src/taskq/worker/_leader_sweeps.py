@@ -713,7 +713,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         # wider backlog drains over further ticks. An operator who lowers the
         # event-writer batch size for its own documented reason lowers this
         # repair's throughput by the same factor. Pinned at the wiring by
-        # tests/test_audit_sweep_registry_differential.py.
+        # tests/test_leader_sweeps_coverage.py.
         from taskq.workflows._sweep import sweep_hold_stamps
         from taskq.workflows.engine import render_workflow_sql
 
