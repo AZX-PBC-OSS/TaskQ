@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18.7
+    image: postgres:19.0
     container_name: taskq-postgres
     restart: unless-stopped
     environment:
