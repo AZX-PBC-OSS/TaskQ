@@ -114,14 +114,7 @@ async def test_preflight_accepts_the_real_migrated_definitions_exactly(
 async def test_preflight_refuses_a_same_named_non_builtin_column_type(
     pg_dsn: str, target: str
 ) -> None:
-    """A caller schema can define a domain whose catalog name is ``uuid``.
-
-    Capacity and rotation columns must be the built-in types, not merely types
-    with matching names. A domain can add its own constraint (here, refusing
-    one otherwise valid flow/cursor id), so accepting it certifies a schema
-    whose next write can fail after the preflight declared it capable. One
-    target per catalog query keeps each namespace guard deletion-sensitive.
-    """
+    """Capacity and rotation columns must use built-in ``pg_catalog`` types, not a same-named domain."""
     table, column = (
         ("wf_emit_capacity", "flow_id")
         if target == "capacity"

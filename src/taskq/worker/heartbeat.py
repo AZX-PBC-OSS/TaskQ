@@ -476,11 +476,13 @@ def _observe_skipped_renewals(
     The renewal takes ``FOR NO KEY UPDATE ... SKIP LOCKED``, so a row another
     transaction holds is skipped instead of waited for (the waiting shape
     stalled the whole beat into self-isolation). The skip is counted, split by
-    the fact that matters: a skipped row whose remaining lease is under the
-    worst gap to the next beat (``interval + heartbeat_command_timeout``) lapses
-    before any beat can renew it, so the reclaim sweep will hand back a job this
-    worker still holds. A skipped row with a comfortable lease — another
-    writer's short statement, a reclaim mid-flight — is counted without alarm.
+    the fact that matters: a skipped row whose earliest reclaim deadline — its
+    lock lease, or an active per-job ``heartbeat_timeout`` deadline when that
+    is sooner — falls under the worst gap to the next beat (``interval +
+    heartbeat_command_timeout``) lapses before any beat can renew it, so the
+    reclaim sweep will hand back a job this worker still holds. A skipped row
+    with a comfortable deadline — another writer's short statement, a reclaim
+    mid-flight — is counted without alarm.
 
     The counter is recorded on EVERY committed beat, exactly, with each row
     attributed to its own class (the instrument is declared ``unit="{row}"``).
@@ -488,9 +490,9 @@ def _observe_skipped_renewals(
     this beat at risk indefinitely, and one warning per beat is a flood an
     operator learns to ignore.
 
-    ``skipped_min_remaining_s`` is the statement's server-side measurement (a
-    lease-less row reads as already lapsed): the reclaim's own clock, never a
-    client timestamp.
+    ``skipped_min_remaining_s`` is the statement's server-side measurement of
+    the soonest effective deadline (a row with no lease reads as already
+    lapsed): the reclaim's own clock, never a client timestamp.
     """
     if at_risk_skipped:
         record_lease_renewal_skipped(at_risk_skipped, at_risk=True)
@@ -513,8 +515,9 @@ def _observe_skipped_renewals(
             next_beat_gap_s=round(next_beat_gap_s, 3),
             detail=(
                 "a due job-lock lease could not be renewed this beat (the "
-                "row is held by another transaction) and it expires before "
-                "the next beat; the reclaim sweep may hand the job back"
+                "row is held by another transaction) and the row's earliest "
+                "reclaim deadline (lock lease or heartbeat_timeout) passes "
+                "before the next beat; the reclaim sweep may hand the job back"
             ),
         )
     else:
@@ -631,8 +634,9 @@ async def heartbeat_loop(
     )
     # The worst gap between this beat's renewal and the next one (the lease
     # model's own ``worst_beat_gap`` term, see _lease_renewal_threshold): a
-    # renewal the winner set had to SKIP leaves a row whose lease may lapse
-    # before the next beat can renew it, and that is the shape the alarm in
+    # renewal the winner set had to SKIP leaves a row whose earliest reclaim
+    # deadline (lock lease or an active heartbeat_timeout) may pass before the
+    # next beat can renew it, and that is the shape the alarm in
     # _observe_skipped_renewals names.
     renewal_at_risk_gap_s = interval + tick_command_budget
     (

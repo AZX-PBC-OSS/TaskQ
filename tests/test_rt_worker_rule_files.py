@@ -115,6 +115,16 @@ _MVCC_SEVERITIES = {
     "TaskQClaimLatencyDegraded": "warning",
 }
 
+#: The lease-renewal family: a beat stepped over due leases whose earliest
+#: reclaim deadline passes before the next beat (a degradation signal at
+#: warning). Its critical sibling, TaskQRunningLeaseExpired, lives in the
+#: outage family.
+_LEASE_RENEWAL_ALERTS = ("TaskQLeaseRenewalSkipsAtRisk",)
+
+#: Alerts that shipped before the drift pins were derived and were never
+#: enrolled. Named rather than silently tolerated so the exemption cannot grow.
+_PRE_EXISTING_UNBOUND_RUNBOOK_ALERTS = frozenset({"TaskQWorkflowBlockedStuck"})
+
 #: Every runbook-carrying alert, for the checks that apply to both
 #: generations alike.
 _ALL_RUNBOOKED_ALERTS = (
@@ -126,6 +136,7 @@ _ALL_RUNBOOKED_ALERTS = (
     + _CRON_BUDGET_ALERTS
     + _CRON_SKIP_ALERTS
     + _MVCC_ALERTS
+    + _LEASE_RENEWAL_ALERTS
 )
 
 
@@ -793,4 +804,24 @@ def test_ops_md_claimed_rule_count_matches_the_shipped_files() -> None:
             f"{rules_path.name} no longer carries the {claimed} rules ops.md "
             "advertises - correct the count (and the enumeration beside it) "
             "whenever the rule set changes"
+        )
+
+
+def test_every_alert_citing_a_runbook_is_enrolled_in_drift_pins() -> None:
+    """Every alert in both Prometheus rule files that links a runbook anchor
+    must be enrolled in ``_ALL_RUNBOOKED_ALERTS`` so the runbook-anchor and
+    emitted-series drift pins bind it."""
+    for rules_path in (_RULES_YAML, _K8S_RULES_YAML):
+        citing = {
+            str(rule["alert"])
+            for rule in _rules_from(rules_path)
+            if re.search(
+                r"docs/guides/runbooks\.md#[a-z0-9-]+",
+                " ".join(str(value) for value in rule.get("annotations", {}).values()),
+            )
+        }
+        unbound = citing - set(_ALL_RUNBOOKED_ALERTS) - _PRE_EXISTING_UNBOUND_RUNBOOK_ALERTS
+        assert not unbound, (
+            f"{rules_path.name} ships alerts that cite a runbook but are not "
+            f"enrolled in _ALL_RUNBOOKED_ALERTS: {sorted(unbound)}"
         )

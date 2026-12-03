@@ -201,11 +201,12 @@ async def sweep_join_rederive(
     locks are held until the fire arm + outbox rows commit, so the fire's
     re-derivation of the firable set is deterministic.
 
-    Lock-order note: this sweep acquires join rows with
-    ``FOR UPDATE SKIP LOCKED`` so it never blocks on contended rows and
-    cannot form a root/drain lock cycle. The nested root-maintenance call
-    likewise selects roots with ``FOR UPDATE SKIP LOCKED``, deferring
-    contended nodes/roots to a later pass.
+    Lock-order note: join rows and nested root-maintenance roots use
+    ``FOR UPDATE SKIP LOCKED``, and chain-barrier settlement probes the root
+    with ``FOR SHARE SKIP LOCKED``. The only blocking lock is the settle's
+    failed-chain-row ``FOR SHARE`` probe, which serializes with a manual retry's
+    ``FOR NO KEY UPDATE`` without forming a cycle because the root probe never
+    queues behind root-first writers. Contended rows defer to a later pass.
 
     The fired join's reducer body resolves durably — from the registered
     definition of the workflow stamped on the flow root's

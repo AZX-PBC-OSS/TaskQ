@@ -1787,6 +1787,12 @@ async def sweep_expired_locks(
     require_schema(schema)
     validate_positive("batch_size", batch_size)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
+    if claim_lease <= timedelta(0):
+        raise ValueError(
+            f"claim_lease must be a positive duration; got {claim_lease!r}. "
+            "A non-positive deferral would spend the caller-page hold mark "
+            "while leaving the row immediately reclaimable."
+        )
 
     sql = _render_sweep_sql(_SWEEP_1_SQL, schema)
     attempt_sql = _render_sweep_sql(_SWEEP_1_ATTEMPTS_BATCH_SQL, schema)
@@ -1930,10 +1936,12 @@ async def sweep_expired_locks(
             schema=schema,
         )
     # The deferral is its own signal: the row was NOT reclaimed, it was handed
-    # one lease because a caller-owned transaction still holds it. Counting it
-    # beside the reclaims (or not at all) hid a fleet slowly accumulating pages
-    # it cannot renew. It also writes no wake notify: nothing became
-    # dispatchable.
+    # one lease because the caller page that held it has since committed and
+    # left an expired, unrenewed lease behind (a still-open caller transaction
+    # is stepped over by the candidate lock, so its mark is invisible here).
+    # Counting it beside the reclaims (or not at all) hid a fleet slowly
+    # accumulating pages it cannot renew. It also writes no wake notify:
+    # nothing became dispatchable.
     for actor_name, deferred in deferred_counts.items():
         record_caller_page_deferrals(actor=actor_name, count=deferred)
     if deferred_counts:

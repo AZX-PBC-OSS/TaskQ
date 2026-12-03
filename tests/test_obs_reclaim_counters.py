@@ -514,10 +514,8 @@ def deferral_metric_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricRea
     return reader
 
 
-async def _seed_deferral_row(
-    conn: object, schema: str, *, actor: str, held: bool, status: str = "pending"
-) -> UUID:
-    """One expired-lease candidate; *held* stamps the caller-page mark."""
+async def _seed_deferral_row(conn: object, schema: str, *, actor: str, held: bool) -> UUID:
+    """Seed one expired-lease candidate; *held* sets ``wf_caller_emit_hold``."""
     job_id = new_uuid()
     metadata = (
         '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f", "wf_caller_emit_hold": true}'
@@ -545,18 +543,15 @@ async def test_a_deferral_only_pass_counts_and_logs_and_writes_nothing(
     deferral_metric_reader: InMemoryMetricReader,
     pg_dsn: str,
 ) -> None:
-    """A caller-held candidate is DEFERRED, not reclaimed: the sweep returns 0
-    (its ``int`` contract is unchanged), counts the deferral for the row's
-    actor, logs it, and writes no ``job_attempts`` row, no ``job_events`` row
-    and no wake notify — nothing was reclaimed, so nothing woke the fleet.
-    """
+    """A caller-held candidate is deferred, not reclaimed: returns 0, increments
+    the deferral counter, logs ``recovery_reclaim_deferred``, strips the hold
+    mark, and writes no attempts, events, or wake NOTIFY."""
     import asyncpg
     import structlog
 
     from taskq.backend._sweeps import sweep_expired_locks
     from taskq.constants import wake_channel
     from taskq.migrate import apply_pending
-    from taskq.testing.otel import counter_data_points
 
     schema = f"torc_def_{new_base62()}".lower()
     conn = await asyncpg.connect(pg_dsn)
@@ -566,9 +561,6 @@ async def test_a_deferral_only_pass_counts_and_logs_and_writes_nothing(
         await apply_pending(conn, schema=schema)
         job_id = await _seed_deferral_row(conn, schema, actor="builder", held=True)
 
-        # A NOTIFY is only observable to ANOTHER session, so listen for it:
-        # the deferral path must fire no fleet-wide wake (nothing became
-        # dispatchable).
         notified: list[object] = []
         listener_notice = asyncio.Event()
         listener = await asyncpg.connect(pg_dsn)
@@ -585,7 +577,7 @@ async def test_a_deferral_only_pass_counts_and_logs_and_writes_nothing(
                 schema=schema,
             )
 
-        assert swept == 0, f"a deferral-only pass reclaims nothing; got {swept!r}"
+        assert swept == 0, f"expected 0 reclaimed on deferral-only pass; got {swept!r}"
         points = counter_data_points(deferral_metric_reader, "taskq.jobs.caller_page_deferrals")
         assert [(p.value, dict(p.attributes or {})) for p in points] == [
             (1, {"actor": "builder"})
@@ -600,8 +592,7 @@ async def test_a_deferral_only_pass_counts_and_logs_and_writes_nothing(
             job_id,
         )
         assert (int(attempts), int(events)) == (0, 0), (
-            "a deferral grant writes no attempt and no event — the row was "
-            f"never reclaimed (attempts={attempts}, events={events})"
+            f"deferral must write no attempt or event (attempts={attempts}, events={events})"
         )
         assert (
             await conn.fetchval(
@@ -609,13 +600,10 @@ async def test_a_deferral_only_pass_counts_and_logs_and_writes_nothing(
                 job_id,
             )
             is False
-        ), "the grant must spend the mark"
-        # One bounded delivery window: a local server delivers a committed
-        # notification in single-digit milliseconds, so an empty list here is
-        # the wake gate holding, not a slow queue.
+        ), "deferral must spend the hold mark"
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(listener_notice.wait(), timeout=1.0)
-        assert not notified, f"a deferral-only pass fired a wake notify: {notified}"
+        assert not notified, f"deferral-only pass fired a wake notify: {notified}"
     finally:
         if listener is not None:
             await listener.close()

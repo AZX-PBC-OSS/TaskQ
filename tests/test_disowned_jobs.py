@@ -597,9 +597,10 @@ async def test_backend_heartbeat_jobs_skips_the_disowned_rows(
 
 
 @pytest.mark.integration
-async def test_backend_heartbeat_jobs_with_nothing_disowned_renews_every_row(
+async def test_backend_heartbeat_jobs_with_nothing_disowned_renews_every_uncontended_row(
     unbudgeted_heartbeat_backend: Backend,
 ) -> None:
+    """With no contended rows, every held non-disowned row is renewed."""
     worker_id, ids = await _two_running_jobs(unbudgeted_heartbeat_backend)
     assert await unbudgeted_heartbeat_backend.heartbeat_jobs(worker_id, timedelta(seconds=120)) == 2
     assert (

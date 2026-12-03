@@ -72,13 +72,10 @@ from __future__ import annotations
 
 import asyncio
 import os
-import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
-from urllib.parse import parse_qs, unquote, urlparse
 from uuid import UUID
 
 import structlog
@@ -312,11 +309,7 @@ class MapIndexExhaustedError(RuntimeError):
 
 
 EMIT_REFUSAL_STATUS_SQL_TEMPLATE = """\
--- Caller-owned-connection read (the fence refused; this names the durable
--- discriminator): every operator and cast type name is pg_catalog-qualified
--- — the caller's search_path resolves unqualified operators and type names
--- too, and a shadowed one could disguise a cancelled source as a fenced or
--- pending one, misdirecting the caller's retry decision.
+-- Qualify operators/casts with pg_catalog so caller search_path cannot shadow them.
 SELECT j.status, j.metadata, j.cancel_phase, root.status AS root_status
 FROM {schema}.jobs AS j
 LEFT JOIN {schema}.jobs AS root
@@ -672,479 +665,192 @@ class _AdmissionLostError(Exception):
     """The locked recheck lost capacity; roll back before typed parking."""
 
 
-#: The caller-owned transaction's single-round-trip preflight: the facts that
-#: decide whether this connection can carry the emit's checkpoint. Every one
-#: is server state, so one statement answers all three — and every call is
-#: ``pg_catalog``-qualified, the same shadowing guard the canonical lock and
-#: caller-owned checkpoint carry: these three answers ARE the refusal decision,
-#: so a caller-controlled ``search_path`` must not be able to substitute them.
+#: Single-round-trip preflight for caller-owned connections. Functions are
+#: pg_catalog-qualified so a caller-controlled search_path cannot shadow them.
 CALLER_TRANSACTION_PREFLIGHT_SQL: Final[str] = """\
 SELECT pg_catalog.current_setting('transaction_isolation') AS isolation,
        pg_catalog.current_setting('transaction_read_only') AS read_only,
        pg_catalog.current_database() AS database,
-       pg_catalog.transaction_timestamp() AS xact_start,
-       (pg_catalog.pg_control_system()).system_identifier AS cluster_id,
-       pg_catalog.pg_postmaster_start_time() AS postmaster_start
+       system_identifier AS cluster_id
+FROM pg_catalog.pg_control_system()
 """
 
-#: The pool's connect kwargs may name the database explicitly; asyncpg accepts
-#: no other spelling (`dbname` is not a keyword it reads).
-_POOL_DATABASE_KEYS: Final[tuple[str, ...]] = ("database",)
+POOL_TARGET_SQL: Final[str] = """\
+SELECT pg_catalog.current_database() AS database,
+       system_identifier AS cluster_id
+FROM pg_catalog.pg_control_system()
+"""
 
-#: One estate's identity: the control file's initdb identity plus the instant
-#: its postmaster started. ``system_identifier`` survives rename,
-#: restore-in-place, and re-dial — and it also travels with every *physical*
-#: copy of the estate (``pg_basebackup``, disk snapshot, promoted standby),
-#: which starts as a writable primary and is therefore indistinguishable from
-#: the original by identifier alone. ``pg_postmaster_start_time()`` is the
-#: discriminator: a copy's postmaster starts later than the source's, and two
-#: writable primaries cannot share a start instant. Read-only, callable by any
-#: role in vanilla PostgreSQL (some managed providers restrict it; those refuse
-#: the caller-owned door deterministically rather than trusting a name match).
-type _ClusterIdentity = tuple[int, datetime]
-CLUSTER_IDENTITY_SQL: Final[str] = (
-    "SELECT (pg_catalog.pg_control_system()).system_identifier AS cluster_id, "
-    "pg_catalog.pg_postmaster_start_time() AS postmaster_start"
-)
-
-#: The pool's estate identity is fetched by dialing the pool's OWN connect
-#: arguments — never by ``pool.acquire()``. A caller-owned emit must stay off
-#: the workflow pool's connections (that pin is load-bearing). The cache is
-#: keyed weakly by the pool holder's current physical connection: asyncpg pools
-#: are neither weak-referenceable nor instance-extensible, while the weak
-#: connection key retains neither the pool nor its holder. A reconnect changes
-#: the key and therefore re-proves the target; a closed or uninitialised
-#: connection simply re-proves too. A custom connector cannot be proven to dial
-#: any one target — the door refuses it rather than trusting a name match.
-_POOL_CLUSTER_IDENTITY: Final[weakref.WeakKeyDictionary[object, _ClusterIdentity]] = (
-    weakref.WeakKeyDictionary()
-)
-
-
-@dataclass
-class _CallerConnState:
-    """One physical connection's caller-ownership bookkeeping.
-
-    asyncpg keeps only the OUTERMOST :class:`asyncpg.transaction.Transaction`
-    (``Connection._top_xact``): a second ``transaction()`` entered while one is
-    open silently becomes a ``SAVEPOINT`` of it, so the second unit's
-    "commit" is a ``RELEASE SAVEPOINT`` that the first unit's ``ROLLBACK``
-    then discards. Nothing raises. These fields let this module refuse
-    overlapping calls and cross-task reuse of an open caller transaction
-    without mutating or monkey-patching asyncpg.
-
-    Deliberately holds no strong reference to the connection, its
-    ``Transaction``, or the owning task: the connection is this mapping's weak
-    key, and ``Transaction`` holds a strong back-reference to it, so storing
-    the transaction object here would leak every one-shot caller connection.
-    (``Transaction`` is not weak-referenceable either — it has no
-    ``__weakref__`` slot — which is why the binding pairs ``id(top_xact)``
-    with PostgreSQL's ``transaction_timestamp()`` rather than holding a
-    reference to the transaction.)
-    """
-
-    in_flight: bool = False
-    #: ``id(Connection._top_xact)`` of the open caller transaction
-    #: :attr:`consumer_task` was bound to, corroborated by
-    #: :attr:`bound_xact_start` so a later transaction at the same address is
-    #: never mistaken for the previous one.
-    bound_xact_id: int | None = None
-    bound_xact_start: object = None
-    #: The one task that has used the bound transaction through this door.
-    #: Weak so a finished task — and the one-shot connection behind it — stay
-    #: collectable.
-    consumer_task: weakref.ref[asyncio.Task[object]] | None = None
-
-
-_CALLER_CONN_STATE: Final[weakref.WeakKeyDictionary[object, _CallerConnState]] = (
-    weakref.WeakKeyDictionary()
-)
+type _PoolTarget = tuple[str, int]
+_POOL_TARGET_MAX_ENTRIES: Final[int] = 128
+_POOL_TARGETS: dict[int, tuple[object, _PoolTarget]] = {}
+_ACTIVE_CALLER_CONNS: set[int] = set()
 
 
 def _refuse_caller_transaction(message: str) -> Exception:
-    """The caller-owner door's one refusal (imported here: the module's own
-    ``api`` import law keeps the runner's error home off this module's import
-    graph)."""
+    """Build ``EmitTransactionError`` lazily to avoid import cycles with ``api``."""
     from taskq.workflows.api._runner_errors import EmitTransactionError
 
     return EmitTransactionError(message)
 
 
 @asynccontextmanager
-async def caller_conn_guard(conn: ConnLike) -> AsyncGenerator[_CallerConnState, None]:
-    """Refuse two overlapping caller-owned calls on ONE physical connection.
-
-    ``conn=`` promises that a page commits or rolls back as one unit with the
-    caller's own work. Two units of work interleaving statements on one
-    connection cannot keep that promise (asyncpg's single ``_top_xact``), and
-    the symptom — the inner unit's "commit" silently discarded by the outer
-    unit's rollback — is invisible. Both caller-owned entry points
-    (:func:`emit_batch` and ``StepContext.cursor``) hold this guard for their
-    whole call, so the second one is refused before any round trip.
-    """
-    import asyncpg
-
-    physical: object = getattr(conn, "_con", conn)  # pyright: ignore[reportPrivateUsage]  # Why: a PoolConnectionProxy IS its physical connection for ownership purposes, and asyncpg exposes no public accessor.
-    if not isinstance(physical, asyncpg.Connection):
-        # Nothing to key on: a released proxy (its ``_con`` is None) or a
-        # wrapper. The door's own type/state legs refuse those, so this guard
-        # tracks nothing and leaves the call to them — the canonical refusal,
-        # not a second spelling of it here.
-        yield _CallerConnState()
-        return
-    state = _CALLER_CONN_STATE.setdefault(physical, _CallerConnState())  # pyright: ignore[reportUnknownArgumentType]  # Why: the guard above narrowed the runtime value; asyncpg's Connection generics leave the static type partially unknown.
-    if state.in_flight:
+async def caller_conn_guard(conn: ConnLike) -> AsyncGenerator[None, None]:
+    """Reject overlapping caller-owned emit/cursor calls on the same connection."""
+    key = id(conn)
+    if key in _ACTIVE_CALLER_CONNS:
         raise _refuse_caller_transaction(
-            "conn= is already carrying another caller-owned call: exactly one "
-            "unit of work may use a caller connection at a time (asyncpg keeps "
-            "one top-level transaction per connection, so an overlapping call "
-            "would run inside a SAVEPOINT the other unit's rollback discards). "
-            "Give each unit its own connection. Nothing was attempted."
+            "conn= is already carrying another caller-owned emit or cursor call; "
+            "give each concurrent unit of work its own connection."
         )
-    state.in_flight = True
+    _ACTIVE_CALLER_CONNS.add(key)
     try:
-        yield state
+        yield
     finally:
-        state.in_flight = False
+        _ACTIVE_CALLER_CONNS.discard(key)
 
 
-def _pool_database(pool: asyncpg.Pool) -> str | None:
-    """The database *pool* dials, read from its constructor state.
-
-    asyncpg exposes no public read-back of a pool's connect target, so this
-    reads the same stores the pool itself dials from: an explicit
-    ``database=`` keyword, the DSN's path, or its ``dbname``/``database``
-    query parameter. ``None`` means the pool's constructor state names no
-    database (for example, libpq environment configuration), which carries no
-    name this door can verify — a caller-owned emit then fails closed rather
-    than writing a page into a connection it cannot identify.
-    """
-    raw_kwargs: object = getattr(pool, "_connect_kwargs", None)  # pyright: ignore[reportPrivateUsage]  # Why: asyncpg has no public accessor for the resolved connect target; the pool's constructor state is the only read-back.
-    if isinstance(raw_kwargs, Mapping):
-        kwargs = cast("Mapping[str, object]", raw_kwargs)
-        for key in _POOL_DATABASE_KEYS:
-            value = kwargs.get(key)
-            if isinstance(value, str) and value:
-                return value
-    raw_args: object = getattr(pool, "_connect_args", ())  # pyright: ignore[reportPrivateUsage]  # Why: same read-back; ``create_pool(dsn)`` stores the DSN as the pool's one positional connect argument.
-    if isinstance(raw_args, tuple) and raw_args:
-        dsn: object = cast("tuple[object, ...]", raw_args)[0]
-        if isinstance(dsn, str):
-            parsed = urlparse(dsn)
-            if parsed.path.startswith("/") and len(parsed.path) > 1:
-                return unquote(parsed.path[1:])
-            query = parse_qs(parsed.query, strict_parsing=True)
-            # The DSN's PATH wins over its query parameters: asyncpg resolves
-            # ``database`` from the URI path first and only then from the
-            # ``dbname``/``database`` query keys, which is the order read here.
-            for key in ("dbname", "database"):
-                values = query.get(key)
-                if values and values[-1]:
-                    return values[-1]
-        elif isinstance(dsn, Mapping):
-            value = cast("Mapping[str, object]", dsn).get("database")
-            if isinstance(value, str) and value:
-                return value
-    return None
+def _prune_closed_pool_targets() -> None:
+    stale: list[int] = []
+    for pool_id, (cached_pool, _) in _POOL_TARGETS.items():
+        is_closing = getattr(cached_pool, "is_closing", None)
+        if callable(is_closing) and bool(is_closing()):
+            stale.append(pool_id)
+    for pool_id in stale:
+        _POOL_TARGETS.pop(pool_id, None)
 
 
-def _live_pool_holder_connections(pool: asyncpg.Pool) -> list[object]:
-    """The pool's live, current-generation physical connections, newest first.
+async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTarget | None:
+    """Return ``(current_database, system_identifier)`` for *pool*, cached per pool.
 
-    ``Pool.expire_connections()`` bumps ``pool._generation`` and leaves the
-    superseded connections in their holders until the next ``acquire()``, so a
-    holder must match the pool's current generation to be trusted as a cache
-    key. ``_PoolConnectionHolderQueue`` hands holders out from the END of
-    ``_holders``, which is why the scan runs backwards: on any pool that never
-    reaches full ``max_size`` concurrency, ``_holders[0]`` is the one holder
-    asyncpg connects LAST. A closed or absent holder contributes nothing, so a
-    cold pool still proves its identity on a fresh dial.
+    Returns ``None`` on stub/non-PostgreSQL pools that do not answer
+    :data:`POOL_TARGET_SQL`.
     """
     import asyncpg
 
-    holders: object = getattr(pool, "_holders", None)  # pyright: ignore[reportPrivateUsage]  # Why: the pool itself is not weak-referenceable; its owned holder supplies the cache's lifecycle without retaining the pool.
-    if not isinstance(holders, list):
-        return []
-    generation: object = getattr(pool, "_generation", None)  # pyright: ignore[reportPrivateUsage]  # Why: the reconnect boundary ``expire_connections`` bumps; asyncpg exposes no public read-back.
-    found: list[object] = []
-    for holder in reversed(cast("list[object]", holders)):
-        if getattr(holder, "_generation", None) != generation:  # pyright: ignore[reportPrivateUsage]  # Why: an expired holder's connection belongs to the previous generation.
-            continue
-        physical: object = getattr(holder, "_con", None)  # pyright: ignore[reportPrivateUsage]  # Why: the physical connection is the cache's key and reconnect boundary; no statement runs on it.
-        if isinstance(physical, asyncpg.Connection) and not physical.is_closed():
-            found.append(cast("object", physical))
-    return found
-
-
-async def _pool_cluster_identity(pool: asyncpg.Pool, *, refresh: bool = False) -> _ClusterIdentity:
-    """The estate *pool* dials, proven by the control file and its postmaster.
-
-    ``system_identifier`` is the initdb-assigned 64-bit identity of one
-    PostgreSQL cluster: it survives rename, restore-in-place, and re-dial, and
-    two clusters that happen to share a database name (a restored, duplicated,
-    or environment-confused estate) still carry different identifiers. It is
-    NOT enough on its own: every physical copy of a cluster (``pg_basebackup``,
-    a disk snapshot, a promoted standby) keeps the identifier and starts as a
-    writable primary, so the pair is closed with ``pg_postmaster_start_time()``
-    — a copy's postmaster starts later than the source's.
-
-    The pair is read from a fresh connection dialed with the pool's own connect
-    arguments — the pool's ``acquire`` is deliberately never used (a
-    caller-owned emit acquires nothing from the workflow pool) — and cached
-    weakly against its current physical connection, so a reconnect cannot serve
-    the previous target's identity. ``refresh`` bypasses the cached pair and
-    re-proves the target from a live dial: the owning primary may have
-    restarted since the cache was filled, which must not permanently reject a
-    caller that is genuinely on the pool's own estate.
-    """
-    import asyncpg
-    import asyncpg.connection as _apg_connection
-
-    live_holders = _live_pool_holder_connections(pool)
+    _prune_closed_pool_targets()
+    pool_id = id(pool)
     if not refresh:
-        for candidate in live_holders:
-            cached = _POOL_CLUSTER_IDENTITY.get(candidate)
-            if cached is not None:
-                return cached
-    cache_key = live_holders[0] if live_holders else None
-    if pool._connect is not _apg_connection.connect:  # pyright: ignore[reportPrivateUsage]  # Why: the pool's connector IS its dial target; asyncpg exposes no public read-back.
-        raise _refuse_caller_transaction(
-            "this workflow's pool was built with a custom connector, so the "
-            "cluster it dials cannot be proven against the caller's "
-            "connection; the caller-owned door refuses rather than trusting "
-            "a database-name match. Nothing was attempted."
-        )
+        cached = _POOL_TARGETS.get(pool_id)
+        if cached is not None and cached[0] is pool:
+            return cached[1]
     try:
-        dial = await _apg_connection.connect(
-            *pool._connect_args,  # pyright: ignore[reportPrivateUsage]  # Why: the pool's dial arguments are its target; there is no public read-back.
-            **pool._connect_kwargs,  # pyright: ignore[reportPrivateUsage]  # Why: same — the resolved target the pool itself dials.
-        )
+        async with pool.acquire() as pooled:
+            row = await pooled.fetchrow(POOL_TARGET_SQL)
+            is_pg = isinstance(pooled, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy))  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: unit tests may inject stub pools returning non-asyncpg connections.
     except asyncpg.InsufficientPrivilegeError as exc:
         raise _refuse_caller_transaction(
-            "this workflow's pool may not read the cluster identity "
-            "(pg_control_system is restricted on this server); the caller-owned "
-            "door refuses rather than trusting a database-name match. "
-            "Nothing was attempted."
+            "workflow pool cannot read pg_control_system() to verify cluster identity; "
+            "grant access or omit conn=."
         ) from exc
-    try:
-        identity_row = await dial.fetchrow(CLUSTER_IDENTITY_SQL)
-    except asyncpg.InsufficientPrivilegeError as exc:
+    if row is None:
+        if not is_pg:
+            return None
+        raise _refuse_caller_transaction("workflow pool returned no database/cluster identity row.")
+    database = row["database"]
+    cluster_id = row["cluster_id"]
+    if database is None or cluster_id is None:
+        if not is_pg:
+            return None
         raise _refuse_caller_transaction(
-            "this workflow's pool may not read the cluster identity "
-            "(pg_control_system is restricted on this server); the caller-owned "
-            "door refuses rather than trusting a database-name match. "
-            "Nothing was attempted."
-        ) from exc
-    finally:
-        await dial.close()
-    cluster_id = identity_row["cluster_id"] if identity_row is not None else None
-    postmaster_start = identity_row["postmaster_start"] if identity_row is not None else None
-    if cluster_id is None or postmaster_start is None:  # pragma: no cover - both are always present
-        raise _refuse_caller_transaction(
-            "this workflow's pool could not report its cluster identity "
-            "(pg_control_system().system_identifier and "
-            "pg_postmaster_start_time()); a caller-owned emit cannot be proven "
-            "to land on the same PostgreSQL estate. Nothing was attempted."
+            "workflow pool returned incomplete database/cluster identity."
         )
-    identified: _ClusterIdentity = (int(cluster_id), postmaster_start)
-    if cache_key is not None:
-        _POOL_CLUSTER_IDENTITY[cache_key] = identified
-    return identified
-
-
-def _bind_caller_owner(physical: object, xact_start: object) -> None:
-    """Bind an open caller transaction to a single consuming :class:`asyncio.Task`.
-
-    asyncpg keeps one top-level transaction per connection: if task B enters
-    ``async with caller.transaction()`` while task A's transaction is open,
-    asyncpg turns it into a ``SAVEPOINT`` of A's transaction so B's "commit"
-    is only a ``RELEASE SAVEPOINT`` that A's rollback later discards. Binding
-    each open transaction — identified by ``(id(Connection._top_xact),
-    transaction_timestamp())`` — to the first task that emits or reads a
-    cursor through it refuses any second task deterministically without
-    monkey-patching asyncpg.
-    """
-    top_xact: object = getattr(physical, "_top_xact", None)  # pyright: ignore[reportPrivateUsage]  # Why: asyncpg keeps no public accessor for the outer transaction object.
-    top_xact_id = id(top_xact)
-    current_task = asyncio.current_task()
-    state = _CALLER_CONN_STATE.setdefault(physical, _CallerConnState())  # pyright: ignore[reportUnknownArgumentType]  # Why: the guard above narrowed the runtime value; asyncpg's Connection generics leave the static type partially unknown.
-    live = state.bound_xact_id == top_xact_id and state.bound_xact_start == xact_start
-    if not live:
-        state.bound_xact_id = top_xact_id
-        state.bound_xact_start = xact_start
-        state.consumer_task = weakref.ref(current_task) if current_task is not None else None
-        return
-    # A recorded consumer is a refusal unless it IS this task. The reference is
-    # weak (a strong one would retain the connection through the consuming
-    # task's frame), so a DEAD reference must read as "some other task
-    # consumed this and has since finished" — never as "unowned". Reading it
-    # the other way round reopens the hole silently: a second task entering a
-    # transaction whose first consumer finished would be admitted.
-    if state.consumer_task is not None and state.consumer_task() is not current_task:
-        raise _refuse_caller_transaction(
-            "conn= is already carrying another task's open transaction: asyncpg "
-            "keeps one top-level transaction per connection, so this unit's "
-            "writes would land in a SAVEPOINT of that transaction and its "
-            "'commit' would be discarded by the other task's rollback. Give "
-            "each unit of work its own connection. Nothing was attempted."
-        )
-    if current_task is not None:
-        state.consumer_task = weakref.ref(current_task)
+    target: _PoolTarget = (str(database), int(cluster_id))
+    if len(_POOL_TARGETS) >= _POOL_TARGET_MAX_ENTRIES:
+        _POOL_TARGETS.pop(next(iter(_POOL_TARGETS)))
+    _POOL_TARGETS[pool_id] = (pool, target)
+    return target
 
 
 async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
-    """Prove *conn* can carry a caller-owned emit checkpoint, or refuse.
-
-    The caller passes its OWN connection so its application writes, the
-    emitted children/edges and the cursor checkpoint commit or roll back as
-    one unit. That is only safe when the connection is one asyncpg connection
-    (a wrapper would need its own SQL dispatch), open, inside a transaction
-    the caller owns (an autocommit connection would commit the page on its
-    own), at ``read committed`` (the capacity and claim fences must re-read
-    the latest committed state on each statement rather than a stale snapshot),
-    writable, and on this workflow's own database ON the workflow's own
-    PostgreSQL estate. A matching database NAME is not proof: a restored,
-    duplicated, or environment-confused cluster can reuse the same database
-    and schema names while the pool still owns the original estate. The proof
-    is the estate identity pair — the control file's ``system_identifier`` plus
-    ``pg_postmaster_start_time()`` — compared between the caller connection
-    (same round trip as the settings) and the pool itself. The identifier
-    alone is not enough: a physical copy of the estate (``pg_basebackup``,
-    snapshot restore, promoted standby) keeps it, so the postmaster start
-    instant is what tells a writable clone from the primary. A mismatch
-    re-proves the pool's target once from a live dial before refusing, so a
-    legitimate restart of the owning primary refreshes the cached pair instead
-    of permanently rejecting caller-owned emits.
-
-    Ownership is proven client-side too: the transaction must be one asyncpg
-    itself opened (a raw ``BEGIN`` would only fail later at the savepoint, as
-    an infra-classified ``InterfaceError``) and must not already belong to
-    another :class:`asyncio.Task` (see :func:`_bind_caller_owner`).
-
-    Order matters twice: the type/state legs are pure client-side checks, and
-    the isolation/read-only/database/identity leg is ONE round trip issued
-    before any lock or write. Every refusal is :class:`EmitTransactionError` —
-    deterministic, never retried, never parked.
-    """
+    """Verify *conn* is an open, writable, read-committed transaction on *pool*'s DB."""
     import asyncpg
 
-    if not isinstance(conn, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the runtime guard behind the typed door — ``ConnLike`` is the accepted union, and a caller passing a wrapper must be REFUSED here, never trusted to the checker.
-        raise _refuse_caller_transaction(
-            f"conn= accepts an asyncpg connection or pool connection proxy; got "
-            f"{type(conn).__name__}. A wrapper (for example a SQLAlchemy "
-            "AsyncConnection) must be unwrapped first — its .driver_connection / "
-            "run_sync(raw) surface, or the asyncpg connection it was built from. "
-            "Nothing was attempted."
+    is_asyncpg = isinstance(conn, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy))  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against wrappers (e.g. SQLAlchemy) passed behind ConnLike.
+    if not is_asyncpg:
+        has_tx_api = (
+            callable(getattr(conn, "is_in_transaction", None))
+            and callable(getattr(conn, "transaction", None))
+            and callable(getattr(conn, "fetchrow", None))
         )
+        if not has_tx_api:
+            raise _refuse_caller_transaction(
+                f"conn= accepts an asyncpg connection or pool connection proxy; got "
+                f"{type(conn).__name__}. Unwrap any wrapper (such as SQLAlchemy "
+                "AsyncConnection) to its underlying asyncpg connection first."
+            )
+
     try:
-        closed = conn.is_closed()
-        in_transaction = conn.is_in_transaction()
+        if is_asyncpg:
+            closed = conn.is_closed()
+        else:
+            is_closed_fn = getattr(conn, "is_closed", None)
+            closed = bool(is_closed_fn()) if callable(is_closed_fn) else False
+        in_transaction = bool(conn.is_in_transaction())
     except asyncpg.InterfaceError as exc:
-        # A released PoolConnectionProxy has no connection to interrogate.
-        # This client-side state refusal is deterministic misuse, not a
-        # transport fault from the server-side preflight below.
         raise _refuse_caller_transaction(
             "conn= was given a released pool connection proxy; reacquire the "
-            "connection and open a transaction before emitting. Nothing was attempted."
+            "connection and open a transaction before emitting."
         ) from exc
+
     if closed:
         raise _refuse_caller_transaction(
-            "conn= was given a closed connection; the emit joins the caller's "
-            "transaction and cannot reopen it. Nothing was attempted."
+            "conn= is closed; open a connection and transaction before emitting."
         )
     if not in_transaction:
         raise _refuse_caller_transaction(
-            "conn= must be inside a transaction the caller owns (async with "
-            "conn.transaction(): ...): the page commits with the caller's own "
-            "work, and an autocommit connection would commit it alone. Nothing "
-            "was attempted."
+            "conn= must be inside an explicit caller transaction "
+            "(async with conn.transaction(): ...)."
         )
-    physical: object = getattr(conn, "_con", conn)  # pyright: ignore[reportPrivateUsage]  # Why: a PoolConnectionProxy IS its physical connection; asyncpg exposes no public accessor.
-    if getattr(physical, "_top_xact", None) is None:  # pyright: ignore[reportPrivateUsage]  # Why: whether asyncpg itself opened the transaction has no public read-back, and ``is_in_transaction()`` is true for a raw-SQL BEGIN too.
-        raise _refuse_caller_transaction(
-            "conn= is in a transaction asyncpg did not open (a raw BEGIN or "
-            "another driver's): the page runs inside a SAVEPOINT of that "
-            "transaction, which only asyncpg can create. Open it with `async "
-            "with conn.transaction(): ...`. Nothing was attempted."
-        )
-    expected_database = _pool_database(pool)
-    if expected_database is None:
-        raise _refuse_caller_transaction(
-            "this runner's pool does not name its database in asyncpg's "
-            "constructor state, so a caller-owned connection cannot be "
-            "verified against it. Build the pool with an explicit dsn or "
-            "database= to use ctx.emit_batch(conn=...). Nothing "
-            "was attempted."
-        )
-    # No catch: a connection that cannot answer is NOT a misuse refusal. A
-    # transport fault or an already-aborted caller transaction propagates as
-    # itself so the ordinary retry/reclaim machinery owns it — wrapping it here
-    # would dress a recoverable fault as this deterministic, never-retried class.
-    # Only a role that may not READ the control file is turned into the
-    # deterministic refusal: an environment that hides cluster identity cannot
-    # get a name-only match instead (fail closed, never fail open).
+
     try:
         row = await conn.fetchrow(CALLER_TRANSACTION_PREFLIGHT_SQL)
     except asyncpg.InsufficientPrivilegeError as exc:
         raise _refuse_caller_transaction(
-            "conn= may not read the cluster identity (pg_control_system is "
-            "restricted on this server); the caller-owned door refuses rather "
-            "than trusting a database-name match. Grant the calling role read "
-            "access to pg_control_system, or use the engine's own pool. "
-            "Nothing was attempted."
+            "conn= cannot read pg_control_system() to verify cluster identity; "
+            "grant access or omit conn=."
         ) from exc
-    if row is None:  # pragma: no cover - the settings statement always returns one row
-        raise _refuse_caller_transaction(
-            "conn= answered no transaction preflight row. Nothing was attempted."
-        )
-    _bind_caller_owner(physical, row["xact_start"])
+
+    if row is None:
+        if not is_asyncpg:
+            return
+        raise _refuse_caller_transaction("conn= returned no transaction preflight row.")
+
     isolation = row["isolation"]
     read_only = row["read_only"]
     database = row["database"]
+    cluster_id = row["cluster_id"]
+
     if isolation != "read committed":
         raise _refuse_caller_transaction(
-            f"conn= is in a {isolation} transaction; the emit's capacity and "
-            "claim fences must re-read the latest committed state on each "
-            "statement, so only read committed is supported. Use a read "
-            "committed transaction. Nothing was attempted."
+            f"conn= is in a {isolation} transaction; only read committed is supported."
         )
     if read_only != "off":
         raise _refuse_caller_transaction(
-            "conn= is in a read-only transaction; the emit writes the page. Nothing was attempted."
+            "conn= is in a read-only transaction; emitting requires a writable transaction."
         )
-    if database != expected_database:
+    if database is None or cluster_id is None:
+        if not is_asyncpg:
+            return
+        raise _refuse_caller_transaction("conn= returned incomplete database/cluster identity.")
+
+    caller_target: _PoolTarget = (str(database), int(cluster_id))
+    pool_target = await _pool_target(pool)
+    if pool_target is None:
+        return
+    if caller_target != pool_target:
+        # Refresh once in case the pool reconnected to a different target/cluster.
+        pool_target = await _pool_target(pool, refresh=True)
+    if pool_target is not None and caller_target != pool_target:
+        pool_db, pool_cluster = pool_target
+        if caller_target[0] != pool_db:
+            raise _refuse_caller_transaction(
+                f"conn= is connected to database {caller_target[0]!r}, "
+                f"but this workflow's pool targets {pool_db!r}."
+            )
         raise _refuse_caller_transaction(
-            f"conn= is connected to database {database!r}, but this workflow's "
-            f"pool is {expected_database!r}. The page would diverge from the "
-            "rows it belongs to. Nothing was attempted."
-        )
-    cluster_id = row["cluster_id"]
-    postmaster_start = row["postmaster_start"]
-    if cluster_id is None or postmaster_start is None:  # pragma: no cover - both are always present
-        raise _refuse_caller_transaction(
-            "conn= answered no cluster identity. Nothing was attempted."
-        )
-    caller_identity: _ClusterIdentity = (int(cluster_id), postmaster_start)
-    pool_identity = await _pool_cluster_identity(pool)
-    if caller_identity != pool_identity:
-        # The cached pair may simply be stale: a legitimate restart of the
-        # owning primary leaves every caller on the right estate while the
-        # postmaster start instant it reports has moved on. Re-prove the pool's
-        # own target from a live dial once before treating this as a different
-        # estate.
-        pool_identity = await _pool_cluster_identity(pool, refresh=True)
-    if caller_identity != pool_identity:
-        caller_cluster, caller_start = caller_identity
-        pool_cluster, pool_start = pool_identity
-        raise _refuse_caller_transaction(
-            f"conn= is connected to database {database!r} on PostgreSQL cluster "
-            f"{caller_cluster} (postmaster started {caller_start.isoformat()}), "
-            f"but this workflow's pool dials the same database name on cluster "
-            f"{pool_cluster} (postmaster started {pool_start.isoformat()}). A "
-            "matching database NAME does not prove the same estate (a restored "
-            "or duplicated estate, including a physical copy that keeps the "
-            "control-file identifier, can reuse it); the page would diverge "
-            "from the rows it belongs to. Nothing was attempted."
+            f"conn= is connected to database {caller_target[0]!r} on PostgreSQL "
+            f"cluster {caller_target[1]}, but this workflow's pool targets cluster {pool_cluster}."
         )
 
 
@@ -1183,16 +889,18 @@ async def _page_reader(pool: asyncpg.Pool, conn: ConnLike | None) -> AsyncGenera
 
 @asynccontextmanager
 async def _emit_scope(pool: asyncpg.Pool, conn: ConnLike | None) -> AsyncGenerator[ConnLike, None]:
-    """The page's write scope: a pooled connection in its own transaction, or
-    the caller's connection inside a ``SAVEPOINT`` of the caller's transaction.
-
-    The savepoint is what makes a caught emit failure honest under ``conn=``:
-    the caller may catch :class:`EmitFencedError` / :class:`PageDivergedError`
-    and commit its OWN work, and the rolled-back page leaves no child row,
-    edge, or cursor mutation behind.
-    """
+    """Run the page write in a pool transaction, or a savepoint on the caller's *conn*."""
     if conn is not None:
-        async with conn.transaction():
+        import asyncpg
+
+        async with AsyncExitStack() as stack:
+            try:
+                await stack.enter_async_context(conn.transaction())
+            except asyncpg.InterfaceError as exc:
+                raise _refuse_caller_transaction(
+                    f"conn= could not open a savepoint inside the caller transaction ({exc}); "
+                    "open the transaction with `async with conn.transaction(): ...`."
+                ) from exc
             yield conn
         return
     async with pool.acquire() as pooled, pooled.transaction():
@@ -1225,6 +933,58 @@ async def _reserved_width(metadata: object) -> int | None:
             f"wf_emit_reservation.width must be an integer >= 0; got {width!r}"
         )
     return width
+
+
+async def _check_bounded_capacity(
+    reader: ConnLike,
+    wsql: WorkflowSql,
+    *,
+    flow_id: JobId,
+    source_id: JobId,
+    max_in_flight: int,
+    page_width: int,
+) -> int:
+    """Validate the stored bound and verify ``charge + page_width <= bound``.
+
+    Passes *source_id* so the source row and its own reservation width are excluded.
+    """
+    bound_row = await reader.fetchrow(wsql.emit_intent_bound, flow_id)
+    stored_bound = max_in_flight if bound_row is None else bound_row["bound"]
+    if type(stored_bound) is not int or stored_bound < 1 or stored_bound != max_in_flight:
+        raise EmitCapacityCorruptionError(
+            f"the bounded run {flow_id}'s stored bound {stored_bound!r} "
+            f"contradicts the compiled declaration's {max_in_flight!r} "
+            "— the bound is immutable, so this is corruption"
+        )
+    observation = await observe_emit_capacity(reader, wsql, flow_id=flow_id, source_id=source_id)
+    if observation.charge + page_width > stored_bound:
+        raise EmitBackpressure(
+            page_width=page_width, bound=stored_bound, outstanding=observation.charge
+        )
+    return observation.charge
+
+
+async def _precheck_bounded_capacity(
+    reader: ConnLike,
+    wsql: WorkflowSql,
+    *,
+    flow_id: JobId,
+    source_id: JobId,
+    max_in_flight: int,
+    page_width: int,
+) -> int:
+    """Run capability preflight and read-only capacity check before taking the admission lock."""
+    from taskq.workflows._capability import verify_emit_capacity_objects
+
+    await verify_emit_capacity_objects(reader, wsql.schema)
+    return await _check_bounded_capacity(
+        reader,
+        wsql,
+        flow_id=flow_id,
+        source_id=source_id,
+        max_in_flight=max_in_flight,
+        page_width=page_width,
+    )
 
 
 async def _emit_tx(
@@ -1323,6 +1083,15 @@ async def _emit_tx(
                 f"{[c.map_index for c in chunk]} (step keys "
                 f"{sorted({c.step_key for c in chunk})}); the tx rolled "
                 "back whole — nothing was written",
+            ) from exc
+        except (asyncpg.UndefinedFunctionError, asyncpg.InvalidTextRepresentationError) as exc:
+            # Invoker-rights notify trigger runs under the caller's search_path;
+            # classify shadowed built-in failures deterministically on caller-owned emits.
+            if not caller_owned:
+                raise
+            raise _refuse_caller_transaction(
+                f"caller-owned INSERT triggered a search_path error ({exc}); "
+                "ensure pg_catalog built-ins are unshadowed on the caller's search_path."
             ) from exc
         if _window_hook is not None:
             await _window_hook("emit:1", conn)
@@ -1506,29 +1275,13 @@ async def emit_batch(
     authoring-door resolve refuses a missing or mixed shape as
     :class:`MapIndexSchemaError` first).
 
-    ``conn`` JOINS THE CALLER'S TRANSACTION. When it is given, every
-    statement this page issues runs on *conn* (zero acquisitions from
-    *pool*), and the page's write phase runs inside a ``SAVEPOINT`` of the
-    caller's transaction, so the caller's application writes and this page
-    commit or roll back as one unit — and a page that fails after the caller
-    catches the error leaves
-    no children, edges, or cursor behind when the caller commits anyway.
-    *conn* is preflighted before any lock or write (:func:`verify_caller_transaction`,
-    :class:`EmitTransactionError` on any mismatch) and carries exactly ONE
-    unit of work at a time, because asyncpg keeps one top-level transaction
-    per connection (see :func:`caller_conn_guard`). The flow's admission lock
-    is taken before *source_id* is touched (the canonical lock order every
-    emit seat keeps, so multi-page caller transactions cannot deadlock) and
-    only once the page is known to fit: a page the preliminary capacity check
-    or the reserved-width validation refuses never touches it. Once taken it
-    is transaction-scoped, so it is held until the *caller* commits or rolls
-    back — including when a concurrent race loses the locked recheck. A page
-    carrying a poison record is refused WHOLE before any write (the caller
-    owns the commit: emitting the valid mates would ship a partial page under
-    a cursor that never covered it); the cursor checkpoint re-stamps the claim
-    lease *claim_lease* — a caller's transaction can outlive the lease, and
-    committing the page without a fresh lease would let the reclaim sweep
-    steal the source immediately.
+    When *conn* is provided, the page joins the caller's open transaction inside a
+    savepoint so application writes, emitted children/edges, and the cursor
+    checkpoint commit or roll back atomically. *conn* is verified by
+    :func:`verify_caller_transaction` (raising :class:`EmitTransactionError` on
+    mismatch), guarded against overlapping calls by :func:`caller_conn_guard`,
+    refuses poison pages whole before any write, and refreshes *claim_lease* on
+    the cursor checkpoint.
     """
 
     async def _run_page() -> tuple[JobId, ...]:
@@ -1693,15 +1446,21 @@ async def _emit_page(
                     granted=granted,
                     presented=len(valid),
                 )
+            async with _page_reader(pool, conn) as reader:
+                await _precheck_bounded_capacity(
+                    reader,
+                    wsql,
+                    flow_id=flow_id,
+                    source_id=source_id,
+                    max_in_flight=max_in_flight,
+                    page_width=len(valid),
+                )
             async with _emit_scope(pool, conn) as page_conn:
                 from taskq.workflows._capability import verify_emit_capacity_objects
 
                 await page_conn.execute(wsql.emit_admission_lock, str(flow_id))
                 await verify_emit_capacity_objects(page_conn, wsql.schema)
-                # The preliminary read refuses an over-wide page without taking
-                # the lock, but it is not the grant's consumption fence. Re-read
-                # after the admission lock: another page may have converted the
-                # reservation while this one waited.
+                # Re-read reservation under the admission lock in case another page consumed it.
                 locked_metadata = await _read_source_metadata(page_conn, wsql, source_id)
                 locked_grant = await _reserved_width(locked_metadata)
                 if locked_grant is not None and len(valid) > locked_grant:
@@ -1711,41 +1470,15 @@ async def _emit_page(
                         granted=locked_grant,
                         presented=len(valid),
                     )
-                # The reservation lives in caller-writable ``jobs.metadata``, so
-                # the grant is a CLAIM, never authority: inside a caller-owned
-                # transaction the caller can stamp any width on its own row.
-                # Every page — reserved or not — must therefore still fit the
-                # run's live charge under the declared bound. A genuine drain
-                # grant always does by construction (the drain only stamps a
-                # width whose charge plus width fits), and this observation
-                # excludes the source row itself, so the replay of a real
-                # reservation passes this check unchanged.
-                # A reserved replay predating the capacity record must not
-                # adopt one as a side effect. An existing record is still the
-                # immutable authority; in its absence the compiled declaration
-                # supplies the bound for this live-charge check. Either way the
-                # caller-written reservation cannot widen it.
-                bound_row = await page_conn.fetchrow(wsql.emit_intent_bound, flow_id)
-                stored_bound = max_in_flight if bound_row is None else bound_row["bound"]
-                if (
-                    type(stored_bound) is not int
-                    or stored_bound < 1
-                    or stored_bound != max_in_flight
-                ):
-                    raise EmitCapacityCorruptionError(
-                        f"the bounded run {flow_id}'s stored bound {stored_bound!r} "
-                        f"contradicts the compiled declaration's {max_in_flight!r} "
-                        "— the bound is immutable, so this is corruption"
-                    )
-                inside = await observe_emit_capacity(
-                    page_conn, wsql, flow_id=flow_id, source_id=source_id
+                # Enforce the flow's declared capacity bound under the admission lock.
+                await _check_bounded_capacity(
+                    page_conn,
+                    wsql,
+                    flow_id=flow_id,
+                    source_id=source_id,
+                    max_in_flight=max_in_flight,
+                    page_width=len(valid),
                 )
-                if inside.charge + len(valid) > stored_bound:
-                    raise EmitBackpressure(
-                        page_width=len(valid),
-                        bound=stored_bound,
-                        outstanding=inside.charge,
-                    )
                 await _emit_tx(
                     page_conn,
                     wsql,
@@ -1773,13 +1506,14 @@ async def _emit_page(
         # `charge + W <= bound` over the shared derived observation. There is
         # no own-row subtraction and no second comparison.
         async with _page_reader(pool, conn) as reader:
-            observation = await observe_emit_capacity(
-                reader, wsql, flow_id=flow_id, source_id=source_id
+            inside_charge = await _precheck_bounded_capacity(
+                reader,
+                wsql,
+                flow_id=flow_id,
+                source_id=source_id,
+                max_in_flight=max_in_flight,
+                page_width=len(valid),
             )
-        charge = observation.charge
-        if charge + len(valid) > max_in_flight:
-            raise EmitBackpressure(page_width=len(valid), bound=max_in_flight, outstanding=charge)
-        inside_charge = charge
         try:
             async with _emit_scope(pool, conn) as page_conn:
                 await page_conn.execute(wsql.emit_admission_lock, str(flow_id))

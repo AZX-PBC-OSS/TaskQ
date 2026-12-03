@@ -2073,10 +2073,18 @@ class Backend(Protocol):
         *,
         disowned: Collection[UUID] = (),
     ) -> int:
-        """Renew the lock lease of every running job *worker_id* holds,
+        """Renew the lock lease of every running job *worker_id* can lock,
         except the *disowned* ids, rows the worker could not record an
         outcome for, whose leases must lapse for the reclaim sweep. Returns
-        the number of rows renewed."""
+        the number of rows actually renewed.
+
+        The renewal is lock-first and ``SKIP LOCKED``: a held row another
+        transaction currently holds (a caller-owned emit's open transaction,
+        say) is stepped over instead of waited for, so one contended row
+        cannot stall the whole beat. A lower return count under contention
+        therefore means "these rows were locked elsewhere this beat", not
+        "ownership was lost" — the next beat or the committed caller page
+        renews them."""
         ...
 
     async def extend_reservation_leases(

@@ -570,11 +570,13 @@ _caller_page_deferrals = get_meter().create_counter(
     "taskq.jobs.caller_page_deferrals",
     description=(
         "Crashed-reclaim deferrals granted to a caller-held page: the sweep "
-        "found a running row whose lease lapsed while a caller-owned "
-        "emit_batch(..., conn=) transaction still held it, so it granted one "
-        "lease instead of reclaiming. A steady rate here is a fleet carrying "
-        "caller transactions longer than the claim lease - the pages it "
-        "cannot renew - and it is the benign counterpart of "
+        "found an expired running row still carrying the caller page's hold "
+        "mark and granted it one lease instead of reclaiming it. The mark "
+        "only counts AFTER the caller's page commits: while the transaction "
+        "is open its row lock and uncommitted mark are invisible to the "
+        "sweep, which steps over the row. A steady rate here is a fleet "
+        "carrying caller transactions longer than the claim lease - the "
+        "pages it cannot renew - and it is the benign counterpart of "
         "taskq.jobs.reclaimed, which counts the crashes. Labeled by actor, "
         "like the reclaim counter it sits beside."
     ),
@@ -1209,10 +1211,12 @@ _lease_renewal_skipped = get_meter().create_counter(
         "Due job-lock leases a heartbeat beat could not renew because "
         "another transaction held the row (the lock-first renewal's "
         "SKIP LOCKED winner set). One dimension, at_risk (true/false): true "
-        "when the skipped row's remaining lease will lapse before the next "
-        "beat can renew it. A steady rate of at_risk=true means the worker is "
-        "holding jobs whose leases expire under a caller-owned transaction - "
-        "the reclaim sweep will hand them back."
+        "when the row's earliest reclaim deadline - its lock lease, or an "
+        "active per-job heartbeat_timeout when that is sooner - lapses "
+        "before the next beat can renew it. A steady rate of at_risk=true "
+        "means the worker is holding jobs whose reclaim deadline passes "
+        "under a caller-owned transaction - the reclaim sweep will hand "
+        "them back."
     ),
     unit="{row}",
 )
@@ -1222,8 +1226,9 @@ def record_lease_renewal_skipped(skipped: int, *, at_risk: bool) -> None:
     """Count the due leases one beat stepped over (SKIP LOCKED).
 
     Called in heartbeat.py on a beat whose lock-first renewal skipped rows,
-    with the count and whether any skipped lease lapses before the next
-    beat. Respects ``_otel_enabled``, no-op when False.
+    with the separate count for this ``at_risk`` class. A row is at risk when
+    its earliest reclaim deadline (lock lease or active heartbeat_timeout)
+    lapses before the next beat. Respects ``_otel_enabled``, no-op when False.
     """
     if not _otel_enabled:
         return
@@ -2927,10 +2932,10 @@ _sweep_timeouts = get_meter().create_counter(
         "Sweep calls aborted by a deadline or server-side statement cancel, "
         "and gauge-sampler reads that did not complete for ANY reason (the "
         "sampler sweep_names are queue_depth / backlog_detection / "
-        "actor_backlog / reservation_slots / wf_progress / cancel_pending / "
-        "retry_ladder / ratelimit_buckets), labeled by sweep_name. A "
-        "non-zero rate means work is being aborted or going unobserved, "
-        "not completing slowly."
+        "actor_backlog / reservation_slots / wf_progress / chain_barriers / "
+        "cancel_pending / retry_ladder / ratelimit_buckets), labeled by "
+        "sweep_name. A non-zero rate means work is being aborted or going "
+        "unobserved, not completing slowly."
     ),
     unit="1",
 )
@@ -3581,9 +3586,14 @@ get_meter().create_observable_gauge(
         "Chain barriers currently armed (pending, still owing their reserved "
         "dependency, still carrying the chain_barrier marker), sampled by "
         "every worker with the other backlog operands. An exact count: it "
-        "rides the armed-shape partial index, never a capped estimate. A "
-        "value that stops falling while runs are being created is a run "
-        "whose downstream work will never start."
+        "rides the armed-shape partial index, never a capped estimate. Read "
+        "it with taskq.workflows.oldest_armed_barrier_age_seconds and the "
+        "run's own progress: a healthy streaming import keeps barriers armed "
+        "for as long as it runs, with arrivals and completions tracking each "
+        "other, so a high but moving count is work in flight. A count that "
+        "stops falling while no new runs are being created - the oldest age "
+        "climbing and no per-run progress - is the shape whose downstream "
+        "work will never start."
     ),
     unit="{barrier}",
     callbacks=[_observe_chain_barriers_armed],
@@ -3674,12 +3684,15 @@ def update_running_lease_expired_cache(count: int) -> None:
     reclaim honors the row to 'cancelled' either way). One benign cause
     reads exactly like a zombie: a caller-owned emit's long-running open
     transaction holds its source row, so the heartbeat cannot renew it and
-    the reclaim sweep grants it one lease instead of reclaiming
-    (``taskq.jobs.caller_page_deferrals`` moves for the actor). Confirm that
-    shape with ``pg_stat_activity`` before hunting a dead worker. No
-    dimensions: the fleet total is the alertable shape, and the per-job
-    truth (locked_by_worker, lock_expires_at) lives on the row and the
-    admin jobs page, not on a label.
+    the reclaim sweep steps over it while the transaction is open. Once
+    that page COMMITS with an expired, unrenewed lease the sweep grants the
+    row one lease instead of reclaiming it
+    (``taskq.jobs.caller_page_deferrals`` moves for the actor); the
+    deferral is therefore evidence of a hold that already ended. Confirm
+    the live-hold shape with ``pg_stat_activity`` before hunting a dead
+    worker. No dimensions: the fleet total is the alertable shape, and the
+    per-job truth (locked_by_worker, lock_expires_at) lives on the row and
+    the admin jobs page, not on a label.
     """
     global _running_lease_expired_count
     _running_lease_expired_count = count

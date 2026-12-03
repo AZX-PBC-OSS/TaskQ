@@ -171,11 +171,7 @@ def test_child_workflow_no_terminal_error_is_a_top_level_workflow_export() -> No
 
 
 def test_emit_transaction_error_is_a_top_level_workflow_export() -> None:
-    """``EmitTransactionError`` (the caller-owned emit's preflight refusal) is
-    a top-level ``taskq.workflows`` export by the same convention: importable
-    from the root, IDENTICAL to its defining-module class, in ``__all__``, and
-    a ``WorkflowRunError`` — the deterministic family the ladder never
-    retries and the backpressure door never parks."""
+    """``EmitTransactionError`` is re-exported from ``taskq.workflows`` as a ``WorkflowRunError``."""
     import taskq.workflows as wf
     import taskq.workflows.api._runner_errors as runner_errors
     from taskq.workflows import EmitTransactionError, WorkflowRunError
@@ -186,10 +182,7 @@ def test_emit_transaction_error_is_a_top_level_workflow_export() -> None:
 
 
 def test_the_deterministic_ladder_classes_include_emit_transaction_error() -> None:
-    """The class is registered in the one deterministic tuple both the routing
-    predicate and the terminal's record-class helper consume: a caller-owned
-    emit misuse must terminalize the node on its first attempt, never spend
-    the retry budget and never park."""
+    """``EmitTransactionError`` is registered as deterministic so it fails immediately without retry."""
     from taskq.workflows import EmitTransactionError
     from taskq.workflows.api._runner_ladder import (
         _deterministic_classes,  # pyright: ignore[reportPrivateUsage]  # Why: the tuple IS the contract this pin guards.

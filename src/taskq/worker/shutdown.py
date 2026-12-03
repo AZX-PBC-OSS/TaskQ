@@ -54,7 +54,11 @@ from taskq.backend._protocol import Backend, CancelFlag, CancelPhase, JobId
 from taskq.backend._sql import (
     parse_rowcount,  # pyright: ignore[reportPrivateUsage]  # Why: parse_rowcount is the canonical command-tag parser; used identically in worker/cancel.py.
 )
-from taskq.backend._sql_fragments import ATTEMPT_REFUND_SQL, WORKFLOW_NODE_ROW_SQL
+from taskq.backend._sql_fragments import (
+    ATTEMPT_REFUND_SQL,
+    CALLER_EMIT_HOLD_ROW_SQL,
+    WORKFLOW_NODE_ROW_SQL,
+)
 from taskq.constants import (
     require_schema,
 )
@@ -99,6 +103,39 @@ _DRAIN_POOL_ACQUIRE_TIMEOUT_S = 2.0
 #: enough to keep a write that is already answering, far short of the rate the
 #: watchdog's ``os._exit`` and the following phases need.
 _STRAGGLER_JOIN_GRACE_SECONDS = 0.25
+
+#: The DRAINING phase's hand-back (and the producer loop's exit pass): re-pend
+#: this worker's claimed-but-unstarted rows, refunding the claim's attempt.
+#: ``$1`` is the worker id; the exclusion clauses (held claims, disowned ids)
+#: are appended by the caller when it has something to exclude.
+_DRAIN_LOCAL_QUEUE_SQL_TEMPLATE = (
+    "UPDATE \"{schema}\".jobs j SET status='pending', locked_by_worker=NULL, "  # noqa: S608  # Why: {schema} is rendered only after require_schema validates it; asyncpg has no parameter binding for identifiers.
+    # A drain re-pend hands the row back to the fleet, so it routes by the
+    # actor's current assignment from here on (the routing contract in
+    # taskq/backend/_dispatch_sql.py) -- the same re-pend class as
+    # _SWEEP_1_SQL and the isolate template.
+    f"lock_expires_at=NULL, assignment_routed=true, attempt = {ATTEMPT_REFUND_SQL}, "
+    # The caller-held-page mark is an episode fact and never survives the
+    # hand-back: the reclaim would defer to a hold whose transaction is gone.
+    # Only a canonical workflow node can carry the mark, so the strip is
+    # gated -- a vanilla job's caller-owned metadata is not rewritten here.
+    f"metadata = CASE WHEN {CALLER_EMIT_HOLD_ROW_SQL} "
+    "THEN j.metadata - 'wf_caller_emit_hold' ELSE j.metadata END "
+    "WHERE locked_by_worker=$1 AND status='running' AND j.cancel_phase = 0 "
+    # The pre-column workflow cancel rides metadata alone. Keep that node
+    # running for the workflow estate's cancelled-claim recovery; vanilla
+    # rows with coincidental metadata remain on this generic hand-back.
+    f"AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase') "
+    "AND NOT EXISTS ("
+    '    SELECT 1 FROM "{schema}".job_attempts a'
+    "    WHERE a.job_id = j.id AND a.attempt = j.attempt"
+    ")"
+    # The exactly-once refund fence across the two refund writers (the
+    # docstring's conjunct paragraph): a running-and-locked row with a NULL
+    # started_at is the heartbeat reconcile's refunded output, already
+    # refunded once, and the drain must leave it for Sweep 1's reclaim.
+    " AND j.started_at IS NOT NULL"
+)
 
 
 def _orchestration_in_progress(
@@ -180,6 +217,12 @@ async def drain_local_queue_to_pending(
        exactly-once). ``mark_interrupted`` is the deliberate exception: its
     attempt DID start executing, so it keeps the increment.
 
+       The caller-held-page strip: a canonical workflow node handed back here
+       drops ``wf_caller_emit_hold``, an episode fact whose transaction (and
+       whose renewal, the mark's other spender) is gone. The strip is gated on
+       ``CALLER_EMIT_HOLD_ROW_SQL`` because this statement also touches vanilla
+       rows, whose metadata belongs to the caller.
+
        Why the ``started_at IS not NULL`` conjunct: the dispatch claim CTE
        stamps ``started_at = clock_timestamp()`` AT CLAIM
        (backend/_dispatch_sql.py), so every row the drain exists for is
@@ -240,29 +283,7 @@ async def drain_local_queue_to_pending(
     # every rolling deploy spends
     # one retry of every claimed-but-unstarted job's budget. The alias
     # ``j`` is what the shared fragment qualifies on.
-    sql = (
-        f"UPDATE \"{schema}\".jobs j SET status='pending', locked_by_worker=NULL, "  # noqa: S608  # Why: schema validated against _IDENT_RE before interpolation; asyncpg has no parameter binding for identifiers (same rationale as migrate.py).
-        # A drain re-pend hands the row back to the fleet, so it routes
-        # by the actor's current assignment from here on (the routing
-        # contract in taskq/backend/_dispatch_sql.py) -- the same
-        # re-pend class as _SWEEP_1_SQL and the isolate template.
-        f"lock_expires_at=NULL, assignment_routed=true, attempt = {ATTEMPT_REFUND_SQL} "
-        f"WHERE locked_by_worker=$1 AND status='running' AND j.cancel_phase = 0 "
-        # The pre-column workflow cancel rides metadata alone. Keep that node
-        # running for the workflow estate's cancelled-claim recovery; vanilla
-        # rows with coincidental metadata remain on this generic hand-back.
-        f"AND (NOT {WORKFLOW_NODE_ROW_SQL} OR NOT j.metadata ? 'cancel_phase') "
-        "AND NOT EXISTS ("
-        f'    SELECT 1 FROM "{schema}".job_attempts a'
-        "    WHERE a.job_id = j.id AND a.attempt = j.attempt"
-        ")"
-        # The exactly-once refund fence across the two refund writers
-        # (the docstring's conjunct paragraph): a running-and-locked row
-        # with a NULL started_at is the heartbeat reconcile's refunded
-        # output, already refunded once, and the drain must leave it for
-        # Sweep 1's reclaim.
-        " AND j.started_at IS NOT NULL"
-    )
+    sql = _DRAIN_LOCAL_QUEUE_SQL_TEMPLATE.format(schema=schema)
     # The ledger guard (the NOT EXISTS above): the refund's premise - "a
     # claim that never reached an actor bought nothing" - is enforced
     # with data, not just the registry's absence. An attempt row already

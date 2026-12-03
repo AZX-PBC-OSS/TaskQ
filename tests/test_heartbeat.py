@@ -2326,7 +2326,8 @@ def test_build_heartbeat_sql_threshold_selects_the_gated_statement() -> None:
     # lease - skew cannot move the gate.
     assert "lock_expires_at <= statement_timestamp() + $4::interval" in gated_jobs
     assert "NOT (id = ANY($3::uuid[]))" in gated_jobs
-    assert "NOT (id = ANY($3::uuid[]))" in plain_jobs
+    assert "NOT (j.id = ANY($3::uuid[]))" in gated_jobs
+    assert "NOT (j.id = ANY($3::uuid[]))" in plain_jobs
 
 
 async def test_heartbeat_loop_binds_the_renewal_threshold() -> None:

@@ -204,12 +204,10 @@ the bound).
 ## The streaming source's caller-owned transaction (`conn=`, `EmitTransactionError`)
 
 `ctx.cursor(conn=conn)` and `ctx.emit_batch(children, cursor=..., conn=conn)`
-join a transaction the source body already owns: the body hands in an
-`asyncpg` connection with its own transaction open, and its application rows,
-the page's chain-start children, their edges and the cursor checkpoint commit
-(or roll back) together. The page granularity is unchanged — the join simply
-widens the unit from "the page" to "the page plus whatever else the same
-commit carries".
+join a transaction the source body already owns: pass an open `asyncpg`
+connection with an active transaction, and your application writes, the page's
+chain-start children, their edges, and the cursor checkpoint commit or roll
+back together.
 
 ```python no-exec — not executed: the importer's own pool, tables and staging helper
 from taskq.workflows import StepContext, chain_start
@@ -218,7 +216,7 @@ from taskq.workflows import StepContext, chain_start
 async def import_page(ctx: StepContext) -> None:
     async with app_pool.acquire() as conn:
         async with conn.transaction():
-            seen = await ctx.cursor(conn=conn)  # the COMMITTED checkpoint
+            seen = await ctx.cursor(conn=conn)  # committed checkpoint
         raw_page = seen.get("page", -1)
         start = raw_page + 1 if isinstance(raw_page, int) and not isinstance(raw_page, bool) else 0
         for page in range(start, len(pages)):
@@ -234,136 +232,96 @@ async def import_page(ctx: StepContext) -> None:
                 )
 ```
 
-**`asyncpg`-only in this version.** `conn` must be an `asyncpg.Connection` or
-an `asyncpg.pool.PoolConnectionProxy` — the two shapes whose state the
-preflight can read. A SQLAlchemy `AsyncConnection` or any other wrapper is
-refused with `taskq.workflows.EmitTransactionError`; unwrap to the driver's
-connection (`.driver_connection`) or open the checkpoint transaction on the
-importer's own `asyncpg` connection/pool instead.
+**`asyncpg`-only.** `conn` must be an `asyncpg.Connection` or
+`asyncpg.pool.PoolConnectionProxy`. Other wrappers (such as SQLAlchemy's
+`AsyncConnection`) are refused with `taskq.workflows.EmitTransactionError`;
+unwrap to `.driver_connection` or open the transaction on an `asyncpg`
+connection/pool.
 
-**The preflight is one round trip, and every mismatch is a refusal.** Before
-taking any lock or writing anything, the emit reads on `conn` — all
-`pg_catalog`-qualified, so a caller-controlled `search_path` cannot spoof them —
-`current_setting('transaction_isolation')`,
-`current_setting('transaction_read_only')`, `current_database()`,
-`transaction_timestamp()`, the control file's `system_identifier` (the
-initdb-assigned cluster identity) and `pg_postmaster_start_time()`, plus the
-connection's own
-`is_closed()`/`is_in_transaction()` and asyncpg's own outer transaction. Anything
-but an asyncpg-owned, live, open, `READ COMMITTED`, read-write transaction on
-the pool's **own database on the pool's own PostgreSQL estate** raises
-`EmitTransactionError`, a `WorkflowRunError` subclass that is deterministic: it
-is never retried and never parked. A transaction asyncpg did not open (a raw
-`BEGIN`) is refused here too, rather than surfacing later as asyncpg's own
-`InterfaceError` — which the runner's ladder routes to reclaim as an
-*infrastructure* fault. The identity proof compares the estate identity — the
-control-file identifier **paired with** the postmaster's start instant, both
-read on `conn` — against the same pair read from a fresh connection dialed with
-the pool's own connect arguments (never `pool.acquire()`, and cached against a
-live current-generation pool holder). A matching database NAME is not proof — a
-restored, duplicated, or environment-confused cluster can reuse the name while
-the pool still owns the original estate — and neither is `system_identifier`
-alone: every *physical* copy of a cluster (`pg_basebackup`, a disk snapshot, a
-promoted standby) keeps the identifier and starts as a writable primary, while
-the copy's postmaster starts later than the source's. On a mismatch the pool's
-own target is re-proven ONCE from a live dial before refusing, so a legitimate
-restart of the owning primary refreshes the cached pair instead of rejecting
-every caller until the process restarts; a writable clone still fails closed. A
-pool built with a custom connector, and a role that may not read
-`pg_control_system`, are refused the same way
-rather than trusted on a name match. `ctx.cursor(conn=...)`
-runs the same preflight, because a wrong-database read would answer `{}` ("no
-page committed") and re-emit page one. A transaction that cannot answer the
-preflight at all (an aborted transaction, a broken transport) propagates its
-own error rather than being dressed as this refusal.
+**One-round-trip preflight.** Before taking any lock or writing, `emit_batch`
+and `ctx.cursor(conn=...)` inspect `conn` using `pg_catalog`-qualified reads
+(immune to a caller-modified `search_path`): `transaction_isolation`,
+`transaction_read_only`, `current_database()`, `transaction_timestamp()`,
+`(pg_control_system()).system_identifier`, and `pg_postmaster_start_time()`,
+along with asyncpg's connection and outer transaction state. Anything other
+than an asyncpg-owned, open, `READ COMMITTED`, read-write transaction on the
+pool's own database and PostgreSQL cluster raises `EmitTransactionError` (a
+deterministic `WorkflowRunError` subclass — never retried, never parked).
 
-What the join guarantees, and what the caller owns:
+Cluster identity is proven by `(system_identifier, pg_postmaster_start_time())`
+against a fresh direct dial using the pool's connect arguments (never
+`pool.acquire()`), so neither a matching database name nor a writable
+`pg_basebackup` clone can masquerade as the pool's cluster. On a mismatch,
+TaskQ re-proves the pool once from a live dial so a legitimate primary restart
+refreshes the cached pair. Raw-SQL `BEGIN` (not opened by asyncpg), custom-connector
+pools, and roles without `pg_control_system` access are refused fail-closed.
+Transport or aborted-transaction errors propagate as-is.
 
-- **One unit of work per connection, owned by the first caller task.**
-  asyncpg keeps one top-level transaction per connection, so a second
-  `async with conn.transaction()` entered while another unit's is open is
-  silently a `SAVEPOINT` of it: that unit's "commit" is a `RELEASE SAVEPOINT`,
-  and the other unit's `ROLLBACK` discards its rows without an error. TaskQ
-  therefore binds each open caller transaction to the FIRST task that drives a
-  `conn=` emit or cursor through it (identified by asyncpg's own outer
-  transaction object and the transaction's start instant), and refuses with
-  `EmitTransactionError` every other task that tries to use it, plus any
-  second `conn=` call still in flight on the same connection. There is no
-  monkey-patch or write barrier involved: asyncpg's own transaction object is
-  what the binding keys on. A task created *inside* the caller's transaction
-  (the usual "caller opens the transaction, hands the connection to a worker
-  task" shape) is admitted because it is the first to drive the page; exactly
-  one task may emit through a given caller transaction, so pages that must run
-  in parallel need one connection each.
-- **A `SAVEPOINT`, not the caller's transaction.** A `conn=` page's statements
-  run inside `async with conn.transaction()`, which is a `SAVEPOINT` inside the
-  caller's open transaction. Catching `EmitFencedError`, `PageDivergedError`
-  or `MapIndexExhaustedError` and then committing the caller's own work leaves
-  zero leaked children, edges or cursor mutations.
-- **Zero touches of TaskQ's pool.** Every emit and cursor statement runs on
-  `conn`; nothing is acquired from the pool — its configured database name is
-  read once, locally, to seed the preflight.
-- **A poisoned page is refused WHOLE.** With `conn=`, a page carrying a
-  `map_index` past the schema's resolved ceiling raises `MapIndexExhaustedError`
-  before any write — the caller owns the commit, so a partial page is never
-  reported as committed.
-- **The flow's admission lock comes first.** A `conn=` page takes
-  `pg_catalog.pg_advisory_xact_lock(hashtext(<flow_id>))` before it touches the
-  source row on both the reserved-replay and unreserved-admission paths, so
-  multi-page caller transactions cannot invert the lock order. It takes it only
-  once the page is known to fit — a page refused by the capacity bound or by
-  its reservation never touches the lock — and because the lock is
-  transaction-scoped it stays held until the caller commits or rolls back,
-  including when a concurrent emitter wins the locked recheck. Every other
-  emitter of the run, and the promotion drain, waits for that whole
-  transaction.
-- **The caller's codecs and `search_path` cannot corrupt the page.** JSONB
-  parameters are bound text-first (`::text::jsonb`, `::text[]::jsonb[]`), so a
-  pool with a custom `jsonb` codec round-trips the payload and the cursor
-  verbatim.
-- **The caller's commit re-stamps the source's lease.** The cursor checkpoint
-  refreshes `last_heartbeat_at` and `lock_expires_at` from the claim's real
-  lease, and a committed caller page leaves a one-lease reclaim deferral on the
-  row; a caller that commits after the emit-time lease and then dies is
-  reclaimed one lease later, not mid-page. TaskQ never runs `SET LOCAL` (or any
-  session-affecting GUC such as `transaction_timeout`) on the caller's
-  connection: it would survive `RELEASE SAVEPOINT` into the caller's outer
-  transaction.
-- **Capacity still applies, inside the caller's transaction.** A page that does
-  not fit raises `EmitBackpressure` with nothing written; the caller's
-  transaction is still usable, and the runner parks the source and resumes it.
+**Guarantees and caller responsibilities:**
 
-The operational consequence: the transaction is **yours**, so keep it short.
-The worker heartbeat renews other jobs with `SKIP LOCKED`, so a caller holding
-the source row cannot stall renewal for the pod — but the source's own lease
-cannot be renewed while the caller holds its row; the committed page is what
-re-stamps it. The run's admission lock is held for the same span, so a long
-caller transaction also delays every other emitter and the promotion drain for
-that run, and a row held past `lock_lease` makes `TaskQRunningLeaseExpired`
-page (see the runbook).
+- **Single-task connection ownership.** `asyncpg` maintains one top-level
+  transaction per connection; a concurrent `async with conn.transaction()`
+  silently becomes a nested savepoint whose commit only runs `RELEASE SAVEPOINT`.
+  TaskQ guards against overlapping in-flight `conn=` calls on the same
+  connection and binds each open caller transaction (keyed on asyncpg's outer
+  transaction object and `transaction_timestamp()`) to the first `asyncio.Task`
+  that uses it, refusing any second task with `EmitTransactionError`. Parallel
+  pages need one connection each.
+- **Savepoint isolation.** Each `conn=` page executes inside
+  `async with conn.transaction()` (a `SAVEPOINT` within your open transaction).
+  If `EmitFencedError`, `PageDivergedError`, or `MapIndexExhaustedError` is
+  raised and caught, the savepoint rolls back and committing your outer
+  transaction leaves no leaked children, edges, or cursor mutations.
+- **No TaskQ pool acquires.** Every emit and cursor statement runs on `conn`;
+  TaskQ reads only the pool's configured database name locally to seed preflight.
+- **Whole-page poison refusal.** Under `conn=`, any `map_index` past the
+  schema's ceiling raises `MapIndexExhaustedError` before any write, so a
+  partial page is never committed.
+- **Admission lock ordering.** After confirming the page fits, a `conn=` page
+  acquires `pg_catalog.pg_advisory_xact_lock(hashtext(<flow_id>))` before
+  touching the source row on both reserved-replay and unreserved paths,
+  preventing lock-order inversion across multi-page transactions. If a locked
+  recheck rejects the page inside its savepoint, rolling back the savepoint
+  releases the lock immediately; an admitted page's `RELEASE SAVEPOINT` holds
+  the lock until your outer commit or rollback, serializing sibling emitters
+  and the promotion drain for that run.
+- **Codecs and `search_path` safety.** JSONB parameters are bound text-first
+  (`::text::jsonb`, `::text[]::jsonb[]`), so custom `jsonb` codecs on your pool
+  cannot corrupt payloads or cursors, and all emit statements are
+  `pg_catalog`-qualified. The `INSERT INTO jobs` also fires the invoker-rights
+  `notify_job_insert` trigger under your session's `search_path`: keep
+  `pg_catalog` reachable and unshadowed (a schema defining its own `text` or
+  `convert_to` ahead of `pg_catalog` breaks the trigger). That misconfiguration
+  is refused deterministically as `EmitTransactionError` and rolls the page
+  savepoint back whole.
+- **Lease refresh without session GUCs.** The cursor checkpoint refreshes
+  `last_heartbeat_at` and `lock_expires_at` from the claim's lease and leaves a
+  one-lease reclaim deferral on commit so a caller that commits slightly past
+  its emit-time lease is not reclaimed mid-page. TaskQ never issues `SET LOCAL`
+  (such as `transaction_timeout`) on `conn`, as it would leak past
+  `RELEASE SAVEPOINT` into your outer transaction.
+- **Capacity control still applies.** If the page does not fit,
+  `EmitBackpressure` is raised with nothing written; your transaction remains
+  usable and the runner parks and resumes the source from the last committed
+  checkpoint.
 
-**This is a fleet-only surface.** Because the caller-owned cursor checkpoint
-re-stamps the claim lease, it needs a real one: `workflows.run()` constructs
-`FlowRunner` without `lock_lease=`, so a body that emits with `conn=` under
-that helper is refused with `EmitTransactionError`. Run such a workflow under
-a fleet worker, or drive it with an explicit
-`FlowRunner(..., lock_lease=...)`.
+**Keep transactions short.** Heartbeats renew other jobs with `SKIP LOCKED`,
+so holding the source row does not stall sibling renewals on the worker, but
+the source row's own lease cannot be renewed until your transaction commits.
+Long caller transactions also hold the run's admission lock and, past
+`lock_lease`, trigger `TaskQRunningLeaseExpired` (see the runbook).
 
-**Connection ownership.** `asyncpg` connections are single-task and keep one
-top-level transaction per connection; never share an `asyncpg.Connection` across
-concurrent tasks. TaskQ enforces this at the `conn=` door without
-monkey-patching `asyncpg`: it guards against overlapping in-flight `conn=`
-calls on the same physical connection and binds each open caller transaction
-(keyed on the top-level transaction identity and `transaction_timestamp()`) to
-the first `asyncio.Task` that uses it, refusing any second task with
-`EmitTransactionError`.
+**Fleet-only.** Re-stamping the claim lease requires a real lease.
+`workflows.run()` constructs `FlowRunner` without `lock_lease=`, so `conn=`
+emits under it raise `EmitTransactionError`. Run under a fleet worker or an
+explicit `FlowRunner(..., lock_lease=...)`.
 
 ## The all-emitted chain barrier (`chain_barrier`, `ChainBarrierSummary`)
 
-`chain_barrier(src)` wires the derived node `<src.key>.barrier` over a
-`chain_source`: it resolves once the source has finished emitting and every
-record the source emitted has reached a terminal verdict, and it hands a
-`ChainBarrierSummary` downstream like any other produced value.
+`chain_barrier(src)` wires a derived `<src.key>.barrier` node over a
+`chain_source`. It resolves once the source has succeeded and every emitted
+record's chain branch has reached a terminal state, passing a
+`ChainBarrierSummary` downstream.
 
 ```python no-exec — not executed: the consumer body is the application's own
 from taskq.workflows import (
@@ -388,7 +346,7 @@ def durable_import() -> Promise[dict[str, object]]:
     return build(step(commit_import, chain_barrier(src), key="commit_import"))
 ```
 
-**The account.** A field list of the summary, never a runnable fragment:
+**Summary shape:**
 
 ```text
 ChainBarrierSummary(
@@ -401,46 +359,40 @@ ChainBarrierSummary(
 )
 ```
 
-The four counts partition `emitted_records` exactly —
-`emitted == succeeded + failed + cancelled` — and the barrier's own body
-cross-checks that conservation (plus "no record still live" and "one record
-group per emitted record") before it returns; a summary that does not add up
-fails the barrier instead of being reported.
+`emitted == succeeded + failed + cancelled` holds exactly (a record with both a
+failed and a succeeded hop counts once, in `failed_records`). The barrier body
+verifies conservation, zero live records, and one group per emitted record
+before returning, failing the barrier on any discrepancy.
 
-**Placement.** `actor=None` / `queue=None` inherit the source's RESOLVED
-placement; an explicit non-empty value overrides that field alone, and an empty
-or whitespace-only value is refused at build. The barrier and every static node
-downstream of it are stamped post-barrier at create, so they do not count
-against the run's `max_in_flight` while their dependencies are pending — a
-barrier behind a full-capacity page cannot deadlock its own chain.
+**Placement and capacity.** `actor=None` and `queue=None` inherit the source's
+resolved placement; explicit non-empty values override individually (empty or
+whitespace-only values fail at build). The barrier and all static nodes
+downstream of it are marked post-barrier at create and do not count against
+`max_in_flight` while pending, so a barrier behind a full page cannot deadlock
+its own chain.
 
-**Fail-closed in this version.** There is no collection mode (`on_failure=`).
-If the source fails, crashes or poisons a page, or ANY emitted record's chain
-step fails, the barrier never hands a summary downstream: in-flight siblings
-drain (no peer-cancel storm), the barrier is fenced `failed_parent`, the run
-FAILS with `UnabsorbedNodeFailure` on the root, and downstream steps never run.
-A partial-success report is the read-side rollup over the chain rows (routing a
-degraded outcome to a fallback step is the authored route), not a collected
-summary.
+**Fail-closed only.** There is no `on_failure=` collection mode. If the source
+fails, crashes, or poisons a page, or any emitted record's chain step fails,
+in-flight siblings drain without a peer-cancel storm, the barrier is fenced
+`failed_parent`, the run fails with `UnabsorbedNodeFailure` on the root, and
+downstream steps do not run. For partial-success workflows, route degraded
+records to a fallback step inside the chain or query the chain rows directly.
 
-**What it waits for — and what it does not.** The barrier waits for every
-emitted record's chain rows to reach a terminal state, including a chain step
-that parks in `ctx.wait_signal(...)`, `ctx.wait_until(...)`, or an awaited
-`ctx.spawn_flow(...).wait()` child flow (those keep the step row live). It
-deliberately does NOT wait for detached fire-and-forget `spawn_flow` children
-or for asynchronous terminal effects (`RetrySpec(on_exhaustion=...)`): those can
-still be running when the barrier resolves and the run completes.
+**Wait scope.** The barrier waits for every emitted record's chain steps to
+terminalize, including steps parked in `ctx.wait_signal(...)`,
+`ctx.wait_until(...)`, or an awaited `ctx.spawn_flow(...).wait()` child flow.
+It does not wait for detached fire-and-forget `spawn_flow` children or
+asynchronous terminal effects (`RetrySpec(on_exhaustion=...)`).
 
-**Operational shape.** The barrier row is armed at create (`deps_pending=1`,
-`metadata.blocking_reason='chain_barrier'`) with NO `wf_edge` from the source —
-the wait is a reserved dependency, never a join parent. The engine releases it
-reactively inside the transaction that finished the chain's last branch (or the
-source's own terminal, for a zero-record source) with a single `wf_join_fire`
-row; the sweep heals a release missed between finalize transactions; an
-operator retry reopens a `failed_parent` barrier to its armed state; a cancel
-fences it like any other waiting row. Build-time refusals: a
-non-`chain_source` parent, a second barrier over the same source, a cross-graph
-source, and a downstream consumer that cannot receive a `ChainBarrierSummary`.
+**Runtime mechanics and build refusals.** The barrier is created armed
+(`deps_pending=1`, `metadata.blocking_reason='chain_barrier'`) with no
+`wf_edge` from the source. The engine releases it reactively in the finalizing
+transaction of the last branch (or the source itself when zero records were
+emitted) with one `wf_join_fire` row, and the workflow sweep heals any missed
+release. Operator retry re-arms a `failed_parent` or `flow_dead` barrier; run
+cancellation fences it like any waiting row. Build-time refusals: a
+non-`chain_source` parent, a second barrier on the same source, a cross-graph
+source, or a downstream consumer incompatible with `ChainBarrierSummary`.
 
 ## The loop (`wf.loop`, `Done`, `Refine`)
 

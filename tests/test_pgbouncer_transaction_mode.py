@@ -776,7 +776,11 @@ async def test_documented_topology_heartbeat_admin_and_listen_stay_direct(
                 assert len(claimed) == n_jobs, f"claimed {len(claimed)} of {n_jobs}"
 
                 # ── Leg b: the heartbeat renewal path (direct pool) renews
-                #    every lease the claim took.
+                #    every UNCONTENDED lease the claim took. The concurrent
+                #    `_admin_reads()` task is read-only, so it holds no row
+                #    locks and all n_jobs rows stay lockable here; the
+                #    contended-skip shape is pinned separately in
+                #    tests/test_heartbeat_integration.py.
                 renewed = await backend.heartbeat_jobs(worker_id, lease)
                 assert renewed == n_jobs, f"heartbeat renewed {renewed} of {n_jobs} leases"
 

@@ -835,13 +835,7 @@ async def test_the_armed_barrier_gauges_report_an_exact_count_and_oldest_age(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """The armed-barrier backlog must be visible as an exact count plus the
-    OLDEST member's age, from one sample.
-
-    Count alone cannot separate a deep-but-moving backlog from one stuck
-    barrier, and the age alone cannot say how much is waiting; both come from
-    one statement so they never describe two moments.
-    """
+    """Armed-barrier gauges report exact count and oldest ``created_at`` age in one sample."""
     schema = module_pg_schema.schema_name
     await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=120.0)
     await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=5.0)
@@ -849,11 +843,8 @@ async def test_the_armed_barrier_gauges_report_an_exact_count_and_oldest_age(
     ctx = _pg_ctx(clean_pg_conn, schema=schema, is_leader=False)
     armed, oldest_age = await _drive_one_barrier_sample(ctx)
 
-    assert armed == 2, f"the armed-barrier gauge must be an exact count; got {armed!r}"
-    assert oldest_age is not None and 110.0 <= oldest_age <= 140.0, (
-        f"the oldest armed barrier was seeded 120 s ago; got {oldest_age!r} — the "
-        "age must be the OLDEST member's, not the newest or a mean"
-    )
+    assert armed == 2, f"expected 2 armed barriers; got {armed!r}"
+    assert oldest_age is not None and 110.0 <= oldest_age <= 140.0, oldest_age
 
 
 @pytest.mark.integration
@@ -861,26 +852,17 @@ async def test_the_armed_barrier_age_uses_created_at_when_id_order_disagrees(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """UUID order is not the age authority across independently clocked hosts.
-
-    Worker-generated UUIDv7 ids can precede a row whose server-side
-    ``created_at`` is older when workers' clocks disagree (and concurrent
-    inserts can also invert the two orders). The oldest-age gauge must read
-    ``min(created_at)``, not merely the first id's creation stamp.
-    """
+    """Oldest armed-barrier age reads ``min(created_at)`` even when UUID order disagrees."""
     schema = module_pg_schema.schema_name
     newer_id = await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=5.0)
     older_id = await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=120.0)
-    assert newer_id < older_id, "the probe requires id order to disagree with age order"
+    assert newer_id < older_id
 
     ctx = _pg_ctx(clean_pg_conn, schema=schema, is_leader=False)
     armed, oldest_age = await _drive_one_barrier_sample(ctx)
 
     assert armed == 2
-    assert oldest_age is not None and 110.0 <= oldest_age <= 140.0, (
-        "the gauge read the lowest id's 5-second age instead of the oldest "
-        f"created_at's 120-second age: {oldest_age!r}"
-    )
+    assert oldest_age is not None and 110.0 <= oldest_age <= 140.0, oldest_age
 
 
 @pytest.mark.integration
@@ -888,12 +870,11 @@ async def test_the_armed_barrier_gauges_read_zero_for_an_empty_population(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """No armed barrier is a healthy reading of 0, not a missing sample."""
+    """An empty armed-barrier population reports (0, 0.0) rather than omitting the sample."""
     ctx = _pg_ctx(clean_pg_conn, schema=module_pg_schema.schema_name, is_leader=False)
     armed, oldest_age = await _drive_one_barrier_sample(ctx)
 
-    assert armed == 0, f"an empty armed population must read 0; got {armed!r}"
-    assert oldest_age == 0.0, f"an empty armed population has no age; got {oldest_age!r}"
+    assert (armed, oldest_age) == (0, 0.0)
 
 
 @pytest.mark.integration
@@ -901,13 +882,7 @@ async def test_the_armed_barrier_sample_can_use_the_covering_walk_index(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """With the walk index selected, count and MIN(created_at) are index-only.
-
-    A one-row estate may rationally choose a sequential scan, so the probe
-    disables that competing plan rather than mistaking the planner's valid
-    small-table choice for a covering-index failure. Heap-fetch counts depend
-    on visibility-map state and are deliberately not the assertion.
-    """
+    """Count and ``min(created_at)`` are index-only on ``jobs_wf_chain_barrier_walk_idx``."""
     schema = module_pg_schema.schema_name
     await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=120.0)
     await clean_pg_conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
@@ -924,8 +899,7 @@ async def test_the_armed_barrier_sample_can_use_the_covering_walk_index(
 async def test_a_failed_armed_barrier_read_is_counted_and_contained(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A failed barrier read must feed the sampler-failure signal, not kill the
-    tick — and must publish NO sample rather than a healthy-looking zero."""
+    """A failed barrier read records timeout/log without killing the tick or publishing 0."""
     import structlog.testing
 
     class _BarrierReadFails(_ConnStub):

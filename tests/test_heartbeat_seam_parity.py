@@ -9,10 +9,16 @@ The semantic-parity registry
 seams as UNPINNED gaps: "selection of the worker's held slots". This file
 pins them. PG is the production oracle:
 
-* ``heartbeat_jobs`` renews every running row the worker still holds except
-  the ``disowned`` ids, and its count is the number of JOB rows renewed
-  (``UPDATE_JOBS_LOCK_SQL_TEMPLATE``). Duplicate ids in the ``disowned``
-  Collection change nothing: ``not (id = any($3))`` is a set predicate.
+* ``heartbeat_jobs`` renews every currently lockable running row the worker
+  still holds except the ``disowned`` ids, and its count is the number of JOB
+  rows renewed (``UPDATE_JOBS_LOCK_SQL_TEMPLATE``). Parity below holds on
+  UNCONTENDED held rows, which is what this file drives; PG additionally
+  steps over rows a concurrent transaction holds (``FOR NO KEY UPDATE SKIP
+  LOCKED``), a contended shape pinned by
+  ``tests/test_heartbeat_integration.py::
+  test_public_heartbeat_jobs_skips_locked_rows_and_renews_siblings``.
+  Duplicate ids in the ``disowned`` Collection change nothing:
+  ``not (id = any($3))`` is a set predicate.
 * ``extend_reservation_leases`` renews the worker's ``reservation_slots``
   ROWS - pre-allocated by the reservation registry's acquisition, never by
   dispatch (``UPDATE_RESERVATION_LEASES_SQL_TEMPLATE``). Its count is the

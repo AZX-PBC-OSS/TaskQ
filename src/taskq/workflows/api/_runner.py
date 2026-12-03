@@ -624,6 +624,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         #: own transaction commits a page. ``None`` = no lease known (the
         #: direct/dev door that never passes one): a ``conn=`` emit then
         #: refuses loudly instead of inventing a lease.
+        if lock_lease is not None and lock_lease <= timedelta(0):
+            raise ValueError(
+                f"lock_lease must be a positive duration; got {lock_lease!r}. "
+                "The claim stamps lock_expires_at = now() + lock_lease, so a "
+                "zero or negative lease is already expired when the row is "
+                "claimed and the reclaim sweep can hand it to a second worker "
+                "while this one is still running the body."
+            )
         self._lock_lease = lock_lease
 
     # ── lifecycle ────────────────────────────────────────────────────

@@ -104,14 +104,8 @@ _EXPECTED_FLOW_FILTER = "(j.metadata->>'flow_id')::uuid = p_root"
 #: The trigger object's full WHEN clause (C4 item 4's written literal).
 _EXPECTED_TRIGGER_WHEN = "WHEN (OLD.status = 'scheduled' AND NEW.status = 'pending')"
 
-#: The caller-path resolution of the complete predicate (see
-#: ``_PARK_LEGS_CALLER_SAFE`` in ``backend/_sql_fragments.py``): the SAME
-#: seven legs in the same order, every operator reference pinned to
-#: ``pg_catalog`` — the caller-owned connection's ``search_path`` resolves
-#: unqualified operators too, and a shadowed ``@>`` turned a live row into
-#: a zero-width park (the retained admission probe). This is the control's
-#: own written literal for that spelling: never read back from the
-#: renderer.
+#: Written literal for the ``pg_catalog``-qualified park predicate used on
+#: caller-owned connections whose ``search_path`` may shadow operators.
 _EXPECTED_COMPLETE_J_CALLER_SAFE = (
     "j.status OPERATOR(pg_catalog.=) 'scheduled' "
     'AND j.metadata OPERATOR(pg_catalog.@>) \'{"blocking_reason":"backpressure"}\'::pg_catalog.jsonb '
@@ -123,12 +117,6 @@ _EXPECTED_COMPLETE_J_CALLER_SAFE = (
     "AND j.metadata OPERATOR(pg_catalog.?) 'flow_id'"
 )
 
-#: The declared, complete inverse of the caller-path qualification for the
-#: tokens the leaf uses: replacing every qualified operator reference with
-#: its bare spelling MUST reproduce the shared renderer's output exactly
-#: (the structural one-design binding; a leg drift in either spelling
-#: reds). The map is complete because the leaf's vocabulary is exactly
-#: these four operators plus the one literal's ``jsonb`` cast target.
 _CALLER_SAFE_OPERATOR_INVERSE = (
     (" OPERATOR(pg_catalog.=) ", " = "),
     (" OPERATOR(pg_catalog.@>) ", " @> "),
@@ -137,9 +125,6 @@ _CALLER_SAFE_OPERATOR_INVERSE = (
     ("::pg_catalog.jsonb", "::jsonb"),
 )
 
-#: Every operator token the caller-run admission statements must NOT
-#: resolve unqualified (the lexical audit's deny list, applied outside
-#: single-quoted literals).
 _UNQUALIFIED_OPERATOR_TOKENS = (
     " @> ",
     " ? ",
@@ -334,19 +319,7 @@ class TestParkPredicateParity:
 
 
 class TestCallerSafeRendering:
-    """The caller-path resolution of the shared leaf. The caller-owned
-    emit's admission statements (the capacity observation, the park
-    existence probe, the intent CASes) run on a connection whose
-    ``search_path`` the caller controls, and PostgreSQL resolves
-    unqualified OPERATORS through it exactly as it resolves unqualified
-    functions — the retained probe proves a shadowed ``@>`` turns a live
-    row into a zero-width park on a warm capability cache. The caller
-    -safe spelling is bound to the SAME seven-leg design twice: a written
-    qualified literal (this control's own anchoring style) and a
-    structural inverse-map binding to the shared renderer. The frozen
-    migration keeps its unqualified inline forms (it is not an edit
-    target); the caller-safe rendering exists only on the caller-run
-    statements."""
+    """Verify ``pg_catalog``-qualified park predicates and caller-run emit admission SQL."""
 
     def test_caller_safe_predicate_is_the_written_qualified_literal(self) -> None:
         from taskq.backend._sql_fragments import emit_park_predicate_qualified
@@ -355,10 +328,7 @@ class TestCallerSafeRendering:
         assert _canon(rendered) == _canon(_EXPECTED_COMPLETE_J_CALLER_SAFE), rendered
 
     def test_caller_safe_predicate_inverts_to_the_shared_renderer(self) -> None:
-        """De-qualifying the caller-safe rendering reproduces the shared
-        renderer's output EXACTLY — the two spellings are one design at
-        two resolutions, never two predicates (a leg drift in either
-        reds)."""
+        """De-qualifying the caller-safe predicate matches ``emit_park_predicate`` exactly."""
         from taskq.backend._sql_fragments import (
             emit_park_predicate,
             emit_park_predicate_qualified,
@@ -371,12 +341,7 @@ class TestCallerSafeRendering:
         assert _canon(unqualified) == _canon(emit_park_predicate("j")), unqualified
 
     def test_caller_path_statements_qualify_every_operator(self) -> None:
-        """The caller-run admission statements resolve NO unqualified
-        operator or function name: outside single-quoted literals, none
-        of the deny-listed operator tokens may appear, and the
-        ``pg_catalog``-qualified resolutions must be present."""
-        import re
-
+        """Caller-run emit admission statements resolve no unqualified operators."""
         from taskq.workflows._sql import WorkflowSql
 
         wsql = WorkflowSql.build("parity_schema_probe")
@@ -388,11 +353,6 @@ class TestCallerSafeRendering:
             "emit_intent_generation",
         ):
             rendered = getattr(wsql, name)
-            # UPDATE ... SET col = value: the SET assignment's equals is
-            # grammar, never a search_path-resolved operator — mask it
-            # before the token audit (the statements' SET clauses are the
-            # simple one-column-per-assignment form; a second unmasked
-            # ` = ` still reds).
             outside = re.sub(r"'[^']*'", "''", rendered)
             outside = re.sub(r"(SET [a-z_]+) = ", r"\1 __ASSIGN__ ", outside)
             for token in _UNQUALIFIED_OPERATOR_TOKENS:
