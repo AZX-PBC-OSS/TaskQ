@@ -3688,6 +3688,38 @@ adding one is a PR, never a runtime knob. Never add a variant for a file
 that has not actually shipped amended bytes: a variant legitimises a
 checksum forever.
 
+## Planning the `01.00.44` round
+
+The round's twelve files change storage, defaults, and indexes; **none of
+them rewrites row data**. Three lock classes decide the window you run it
+in:
+
+- **Four `ShareUpdateExclusive` reloption files** (`_01`, `_04`, `_05`,
+  `_06`): `ALTER TABLE ... SET (...)` touches catalogue metadata only and
+  does not block ordinary DML. `_04` and `_06` are separate files on
+  purpose: on a TimescaleDB hypertable the setting propagates to every
+  chunk, and that chunk walk must not hold the live tables' locks while it
+  runs.
+- **Six `ACCESS EXCLUSIVE` metadata-only files**: `_03` (server-side
+  `uuidv7()` defaults on the child/workflow tables), `_07`–`_09`
+  (per-column LZ4 TOAST compression; existing rows keep their current
+  representation until the row is next rewritten), `_11` (the transactional
+  archive-index drop), and `_12` (the queue's own default, isolated so the
+  `jobs` lock is never held while queuing for a child table).
+- **Two non-transactional `DROP INDEX CONCURRENTLY` files** (`_02`, `_10`,
+  both carrying the `-- taskq:no-transaction` directive): they take no
+  `ACCESS EXCLUSIVE` lock at all.
+
+Run the `ACCESS EXCLUSIVE` files in a quiet window. The lock each one holds
+is brief, but a *queued* `ACCESS EXCLUSIVE` request stalls every later
+statement on that table behind it — so one long-running transaction turns a
+millisecond of DDL into a queue-wide wait. If a transactional file fails on
+the migration's lock timeout or a deadlock it rolled back whole: drain the
+holder and re-run `taskq migrate up`. The two concurrent drops are re-run
+the same way, and the runner's failure report names any `INVALID` index an
+interrupted attempt left behind; see
+[If a migration goes wrong](#if-a-migration-goes-wrong).
+
 ## Default-on workflow leader sweeps
 
 Two leader-sweep arms switch ON with this upgrade and start acting at

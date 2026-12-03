@@ -16,8 +16,8 @@ consume:
   applies migrations, seeds default data.  Drops the schema on module
   teardown.
 - **module_redis_url**, module-scoped, assigns a unique Redis DB per
-  test module via a monotonic per-process counter (never reused).  FLUSHDB
-  at setup AND again on module teardown.
+  test module via the invocation-wide, file-locked counter every worker
+  shares (never reused).  FLUSHDB at setup AND again on module teardown.
 - **clean_pg_conn**, function-scoped, truncates all tables (FK-safe
   CASCADE) then re-seeds default data within the module's PG schema.
   Returns a clean ``asyncpg.Connection``.

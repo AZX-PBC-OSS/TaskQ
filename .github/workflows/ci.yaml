@@ -213,12 +213,7 @@ jobs:
         include:
           - { python-version: "3.13", scope: full }
     steps:
-      # fetch-depth 0: same reason as the coverage job — history-sensitive
-      # guards walk the branch's commits against the base ref, which a
-      # shallow PR checkout does not provide.
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       # The shared action exports UV_PYTHON for the whole job, so the sync
       # and every uv call in the leg agree on the interpreter by
@@ -419,8 +414,6 @@ jobs:
           - { extra: fastapi, sync: "--extra fastapi" }
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - uses: ./.github/actions/setup-uv-env
         with:
           sync-args: ${{ matrix.sync }} --group dev
@@ -449,8 +442,6 @@ jobs:
           - { pair: "otel and fastapi", select: "otel or (fastapi and not redis)", sync: "--extra otel --extra fastapi" }
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - uses: ./.github/actions/setup-uv-env
         with:
           sync-args: ${{ matrix.sync }} --group dev
@@ -537,17 +528,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 70
     steps:
-      # fetch-depth 0 is REQUIRED: the docs-honesty pins resolve the
-      # evidence ref at collection. The docs-honesty pins resolve
-      # MEASUREMENTS at COLLECTION time from
-      # origin/evidence/taskqflow when no local registry exists; a default
-      # shallow PR checkout fetches only the merge ref, the ref does not
-      # resolve, and the lane dies in collection before a single test runs.
-      # Every leg that collects tests/ with fetch-depth 0 collected the
-      # same module GREEN in the same run.
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       # Defaults are exactly this family's environment: --all-extras --group
       # dev (redis included — the fleet and chaos tests are redis-marked, and
@@ -599,10 +580,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      # fetch-depth 0: full git history for lanes that inspect repo refs.
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       # Node is installed unconditionally: the admin JS tests need it, and a
       # selection edit that starts reaching tests/web_admin must not also have
@@ -702,13 +680,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      # fetch-depth 0: the breaking-change marker guard reads the branch's
-      # own commits against the base (git log <base>..HEAD). A shallow PR
-      # checkout provides neither the base ref nor the stack's history, so
-      # the guard crashes on git exit 128 instead of running.
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - uses: ./.github/actions/setup-uv-env
 
@@ -876,8 +848,9 @@ jobs:
     #
     # The PG 19 suites registered here: `tests/test_pg_capabilities.py`
     # (flag resolution against a live 19.0 server), the workflow catalog
-    # preflight (`tests/test_wf_capability_exact_preflight.py`, whose exact
-    # `pg_get_indexdef` equality is a deparser-format claim),
+    # preflight (`tests/test_wf_capability_exact_preflight.py`, which
+    # validates index/constraint/trigger shapes structurally through
+    # `pg_catalog` rather than by matching `pg_get_indexdef` text),
     # `tests/test_pg19_capabilities.py` (the capability-gated idempotent
     # get-or-create plus the executable PG 19 operations-guide examples: the
     # statements are parsed and executed for real there, which is the only
@@ -964,8 +937,11 @@ jobs:
     # enterprise DSN module puts the live direct-TLS handshake on that patch
     # too, rather than leaving TLS proved only on the floating 18 tag.
     # `tests/test_wf_capability_exact_preflight.py` (the workflow catalog's
-    # exact `pg_get_indexdef` equality) is patch-sensitive deparser output and
-    # lives here too, so a currency patch that changes it reds this lane.
+    # structural shape verification — `pg_index`/`pg_constraint` catalogs for
+    # indexes and constraints, quote-/cast-agnostic expression checks, and the
+    # trigger `WHEN` body read from `pg_get_triggerdef`) is sensitive to
+    # whatever a currency patch changes about catalogue reporting, and lives
+    # here too, so such a patch reds this lane.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -1204,9 +1180,9 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     steps:
-      # fetch-depth 0: the merge-base diff needs the base branch's history,
-      # which a shallow PR checkout does not provide (same reason as the
-      # coverage job).
+      # fetch-depth 0: the merge-base diff needs the base branch's history
+      # (git merge-base + the frozen-migration tree diff), which a shallow
+      # PR checkout does not provide.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0

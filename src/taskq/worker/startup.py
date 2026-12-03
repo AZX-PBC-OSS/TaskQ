@@ -314,14 +314,14 @@ async def sync_actor_config(
 
             stored_metadata: dict[str, object] = loads(stored_row["metadata"])
 
-            capacity_values: dict[str, int | float | None] = {
-                "max_concurrent": stored_row["max_concurrent"],
-                "max_pending": stored_row["max_pending"],
-                "result_ttl": stored_row["result_ttl"],
-            }
+            # One source of truth: the comparison loop walks ``CAPACITY_FIELDS``
+            # and reads the stored side from the same field name, so a field
+            # added to the tuple cannot silently miss its stored value (the
+            # SELECT's projection is the one remaining, deliberate,
+            # dependency).
             for field in CAPACITY_FIELDS:
                 registered_value = getattr(cfg, field)
-                stored_value = capacity_values[field]
+                stored_value = stored_row[field]
                 if capacity_field_diverges(registered_value, stored_value):
                     if (
                         cfg.capacity_owner == CAPACITY_OWNER_CODE

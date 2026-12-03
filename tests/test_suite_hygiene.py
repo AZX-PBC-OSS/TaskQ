@@ -92,6 +92,8 @@ import hashlib
 import itertools
 import os
 import re
+import subprocess
+import sys
 import textwrap
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from pathlib import Path
@@ -1970,60 +1972,104 @@ async def test_soak_stage2_stays_silent_when_residue_honours_cancel() -> None:
     assert honest.cancelled() or honest.done()
 
 
-# ── xdist_group pins: the measured state-affinity map ──────────────────────
-#
-# The five chaos modules share no single xdist_group: one shared group
-# holds all 15 of their tests for a single worker as a convoy under
-# --dist=loadgroup (measured: 62.1-72.6s of wall at -n 2 vs 46.1s
-# split per-module (41 passed both ways). The db-global mechanisms that
-# presumably motivated the shared group are all schema-qualified — the
-# advisory locks go through schema_lock_name(...) on per-test-unique schemas
-# (tc1_ .. tc5_{new_base62()}) and the NOTIFY channels are
-# wake_channel(schema_name) — so each module now pins its own group and the
-# pins below keep it that way.
+@pytest.mark.parametrize("group_source", ["marker", "conftest", "cross_module_marker"])
+def test_xdist_group_marker_preserves_single_worker_affinity(
+    tmp_path: Path, group_source: str
+) -> None:
+    """Explicit and injected groups share a worker, including across modules.
 
-_CHAOS_GROUP_MEMBERS: dict[str, str] = {
-    "test_leader_chaos.py": "chaos_leader",
-    "test_notify_chaos.py": "chaos_notify",
-    "test_ratelimit_reservation_chaos.py": "chaos_ratelimit",
-    "test_attack_livelock_pins.py": "chaos_livelock",
-    "test_health_integration.py": "chaos_health",
-}
-
-
-def test_chaos_modules_carry_per_module_xdist_groups() -> None:
-    """Every xdist_group in each chaos module must be exactly that module's
-    own group — never a resurrected shared ``chaos`` group, never a stranger's
-    name (loadgroup holds a group's tests for one worker: a shared name would
-    re-form the convoy the split removed)."""
-    seen: dict[str, str] = {}
-    for filename, expected in _CHAOS_GROUP_MEMBERS.items():
-        text = (Path(__file__).parent / filename).read_text(encoding="utf-8")
-        groups = set(re.findall(r'xdist_group\(name="([^"]+)"\)', text))
-        assert groups == {expected}, (
-            f"{filename}: expected every xdist_group to be {expected!r} "
-            f"(the per-module chaos split; see the tests/conftest.py docstring "
-            f"for the schema-qualification that makes the split safe), "
-            f"got {sorted(groups)}"
+    This drives the installed pytest/xdist pair in a child session rather than
+    inspecting marker text. Two workers and four distinct parametrized node IDs
+    make ordinary load balancing observable without relying on test duration.
+    The ``conftest`` and ``cross_module_marker`` arms drive the real
+    :func:`tests.conftest.pytest_collection_modifyitems`: dropping its
+    ``tryfirst`` priority splits the injected group, while replacing an
+    explicit marker with the hook's per-module default splits any module pair
+    relying on shared affinity, as the LISTEN channels' ``listen`` group does.
+    """
+    worker_log = tmp_path / "workers.txt"
+    test_module = tmp_path / "test_grouped.py"
+    if group_source == "conftest":
+        group_declaration = "pytestmark = pytest.mark.integration"
+    elif group_source == "cross_module_marker":
+        group_declaration = (
+            'pytestmark = [pytest.mark.integration, pytest.mark.xdist_group("single_worker")]'
         )
-        seen[filename] = expected
-    # The split's whole point: no two chaos modules share a group name.
-    assert len(set(seen.values())) == len(seen), f"two chaos modules share an xdist_group: {seen}"
+    else:
+        group_declaration = 'pytestmark = pytest.mark.xdist_group("single_worker")'
+    if group_source != "marker":
+        (tmp_path / "conftest.py").write_text(
+            textwrap.dedent(
+                """
+                import sys
 
+                sys.path.insert(0, __REPO_ROOT__)
 
-def test_the_listen_group_stays_whole() -> None:
-    """tests/web_admin/test_listen_coverage.py's ``listen`` group is the
-    chaos family's one genuine db-global affinity: fixed LISTEN channel
-    names on the shared pg_dsn, where two workers would receive each other's
-    NOTIFYs (everything else in the family is schema-qualified). It must
-    keep its group — whole and named ``listen``."""
-    text = (Path(__file__).parent / "web_admin" / "test_listen_coverage.py").read_text(
-        encoding="utf-8"
+                from tests.conftest import pytest_collection_modifyitems  # noqa: F401
+                """
+            ).replace("__REPO_ROOT__", repr(str(Path(__file__).resolve().parent.parent))),
+            encoding="utf-8",
+        )
+    module_source = textwrap.dedent(
+        """
+        import os
+        from pathlib import Path
+
+        import pytest
+
+        __GROUP_DECLARATION__
+
+        @pytest.mark.parametrize("case", range(4))
+        def test_grouped(case: int) -> None:
+            worker = os.environ["PYTEST_XDIST_WORKER"]
+            with Path(os.environ["TASKQ_TEST_XDIST_GROUP_LOG"]).open(
+                "a", encoding="utf-8"
+            ) as stream:
+                stream.write(f"{worker}:{Path(__file__).stem}:{case}\\n")
+        """
+    ).replace("__GROUP_DECLARATION__", group_declaration)
+    test_modules = [test_module]
+    if group_source == "cross_module_marker":
+        test_modules.append(tmp_path / "test_grouped_other.py")
+    for module in test_modules:
+        module.write_text(module_source, encoding="utf-8")
+    env = os.environ.copy()
+    env["TASKQ_TEST_XDIST_GROUP_LOG"] = str(worker_log)
+    env["PYTEST_ADDOPTS"] = ""
+
+    result = subprocess.run(  # noqa: S603  # Why: fixed interpreter/flags and a test-owned path; no shell or untrusted input.
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            *(str(module) for module in test_modules),
+            "-n",
+            "2",
+            "--dist=loadgroup",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:randomly",
+            "-q",
+            "--no-header",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
     )
-    groups = re.findall(r'xdist_group\(name="([^"]+)"\)', text)
-    assert groups and set(groups) == {"listen"}, (
-        f"test_listen_coverage.py: the listen group moved, renamed or split: {groups}"
+    assert result.returncode == 0, (
+        f"nested pytest exited {result.returncode}\n"
+        f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
     )
+    records = worker_log.read_text(encoding="utf-8").splitlines()
+    assert len(records) == 4 * len(test_modules), records
+    workers = {record.partition(":")[0] for record in records}
+    assert len(workers) == 1, f"one xdist group was split across workers: {records}"
+    modules = {record.split(":")[1] for record in records}
+    assert modules == {module.stem for module in test_modules}, records
 
 
 # ── Long-running loop drivers go through the lifecycle supervisor ─────────

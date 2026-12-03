@@ -98,6 +98,7 @@ class _RealLoopProbe:
         )
 
 
+@pytest.mark.load_sensitive  # Why: a 0.4s wall-clock sample ratio (parked > busy * 10); under two-worker co-tenancy the sampler thread and the loop compete for a core and the ratio flakes. CI runs the load_sensitive lane serially.
 async def test_idle_loop_reads_parked_through_the_real_watchdog_path() -> None:
     """A genuinely idle loop reads parked through the production read:
     the shape pair matches and the ``_run_once`` timeout local is positive
@@ -113,6 +114,7 @@ async def test_idle_loop_reads_parked_through_the_real_watchdog_path() -> None:
     assert unreadable == 0
 
 
+@pytest.mark.load_sensitive  # Why: a 0.4s wall-clock sample ratio (busy > parked * 2) of a saturating spinner; a co-tenant worker steals the loop thread's core and the ratio flakes. CI runs the load_sensitive lane serially.
 async def test_hot_call_soon_churn_reads_busy_through_the_real_watchdog_path() -> None:
     """The red proof (red on the shape-only classifier): a loop saturated
     by ``call_soon`` churn is 100% busy scheduling callbacks, but its
@@ -158,6 +160,7 @@ async def test_hot_call_soon_churn_reads_busy_through_the_real_watchdog_path() -
     )
 
 
+@pytest.mark.load_sensitive  # Why: counts 2ms-cadence samples across a 0.4s blocked callback; a co-tenant worker starves the off-loop sampler and the sample count flakes. CI runs the load_sensitive lane serially.
 async def test_loop_blocked_inside_a_callback_reads_busy() -> None:
     """A loop blocked inside a callback (the frame is the callback, not
     select) reads busy for the whole block."""

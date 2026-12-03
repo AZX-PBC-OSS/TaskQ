@@ -3386,16 +3386,13 @@ would block on a display question).
   contract), and — when the ring pruned past a reconnecting cursor — a
   NAMED `resync` frame (the partial mode + the state payload): the
   display converges, never a silent empty-success.
-- the run display:
-  `taskq.workflows._progress_read.run_display(pool, wsql, flow_id)` —
+- the run display: `run_display(pool, wsql, flow_id)` —
   the ledger-derived states with the progress inside (the explorer's
-  data contract); `keyed_display(display)` renders it name-first. The
+  data contract); `keyed_display(display)` renders it name-first. Both are
+  public API of the workflows package:
+  `from taskq.workflows import keyed_display, run_display`. The
   `wsql` is the runner's own statement bag (`runner.wsql` — the
-  `FlowRunner` builds it from the schema); the display plumbing is an
-  ENGINE INTERNAL by the package's own surface law, so the import is
-  from its submodule — the documented path
-  (`from taskq.workflows._progress_read import keyed_display,
-  run_display`), never from the root namespace. See
+  `FlowRunner` builds it from the schema). See
   `docs/guides/progress.md`'s executable fence.
 - the gauge: workflow-dimensioned ONLY (the `_other_` collapse) —
   **per-child progress is NEVER a metric label series**; it lives in the

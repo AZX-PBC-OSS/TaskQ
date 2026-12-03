@@ -1,0 +1,293 @@
+"""Doubles and drivers shared by the leader-sweep test modules.
+
+Not a test module: these are the connection/pool/transaction stand-ins, the
+dependency and leader factories, the loop-stop helper, and the stranded-jobs
+driver used by ``test_leader_sweeps_coverage.py``,
+``test_leader_sweep_tick_table.py``, and ``test_stranded_reason_contract.py``.
+They live here so a consumer imports the machinery instead of another test
+module, and so the doubles have one home to change.
+"""
+
+import asyncio
+import contextlib
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+
+from taskq._ids import new_uuid
+from taskq.backend.clock import Clock
+from taskq.settings import WorkerSettings
+from taskq.testing.assertions import wait_for_condition
+from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
+from taskq.worker.deps import WorkerDeps
+from taskq.worker.leader import MaintenanceLeader
+
+__all__ = [
+    "FakeConn",
+    "FakePool",
+    "_WorkflowCapableBackend",
+    "_make_deps",
+    "_make_leader",
+    "_mem_backend",
+    "_run_stranded_loop_collecting",
+    "_stop_loop",
+    "_stranded_row",
+    "_worker_settings",
+]
+
+# ── Test doubles ─────────────────────────────────────────────────────────
+
+
+class _FakeTransaction:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+class FakeConn:
+    """asyncpg.Connection stand-in with configurable fetch/fetchval/execute."""
+
+    def __init__(
+        self,
+        *,
+        fetchval_result: object = None,
+        fetch_rows: list[dict[str, object]] | None = None,
+        fetchrow_result: Mapping[str, object] | None = None,
+        execute_result: str = "DELETE 0",
+        fetch_exc: BaseException | None = None,
+    ) -> None:
+        self._fetchval_result = fetchval_result
+        self._fetch_rows = fetch_rows
+        self._fetchrow_result = fetchrow_result
+        self._execute_result = execute_result
+        self._fetch_exc = fetch_exc
+        self.fetchval_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.fetchrow_calls: list[tuple[str, tuple[object, ...]]] = []
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        self.fetchval_calls.append((sql, args))
+        return self._fetchval_result
+
+    async def execute(self, sql: str, *args: object) -> str:
+        self.execute_calls.append((sql, args))
+        return self._execute_result
+
+    async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+        self.fetch_calls.append((sql, args))
+        if self._fetch_exc is not None:
+            raise self._fetch_exc
+        return self._fetch_rows if self._fetch_rows is not None else []
+
+    async def fetchrow(self, sql: str, *args: object) -> object | None:
+        self.fetchrow_calls.append((sql, args))
+        return self._fetchrow_result
+
+    async def close(self) -> None:
+        pass
+
+    def is_closed(self) -> bool:
+        return False
+
+    def transaction(self) -> _FakeTransaction:
+        return _FakeTransaction()
+
+
+class _WorkflowCapableBackend:
+    """The one capability marker the sampler's workflow gate reads (the other
+    leader arms are not exercised by these loop units)."""
+
+    workflow_sweeps_capable = True
+
+
+class FakePool:
+    """asyncpg.Pool stand-in yielding FakeConn instances."""
+
+    def __init__(self, conn: FakeConn | None = None) -> None:
+        self._fixed_conn = conn
+        self._conns: list[FakeConn] = []
+        self.acquire_count = 0
+
+    @asynccontextmanager
+    async def acquire(self, *, timeout: float | None = None) -> AsyncGenerator[FakeConn, None]:  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+        self.acquire_count += 1
+        if self._fixed_conn is not None:
+            yield self._fixed_conn
+        else:
+            conn = FakeConn()
+            self._conns.append(conn)
+            yield conn
+
+
+# ── Factories ─────────────────────────────────────────────────────────────
+
+
+def _worker_settings(**overrides: str) -> WorkerSettings:
+    data: dict[str, str] = {"TASKQ_PG_DSN": "postgresql://x:x@localhost/x"}
+    for key, value in overrides.items():
+        data[f"TASKQ_{key}"] = value
+    return WorkerSettings.load_from_dict(data, validate=False)
+
+
+def _make_deps(
+    *,
+    dispatcher_pool: FakePool | None = None,
+    worker_pool: FakePool | None = None,
+    is_leader: bool = False,
+    heartbeat_interval: float = 0.5,
+    sweep_interval: float | None = None,
+    pg_is_pooled: bool = False,
+) -> WorkerDeps:
+    overrides: dict[str, str] = {
+        "HEARTBEAT_INTERVAL": str(heartbeat_interval),
+        # 3.0 + the tiny command timeout satisfies the cascade
+        # floor: 4 * (0.5 + 2 * 0.1) = 2.8 <= 3.0.
+        "HEARTBEAT_COMMAND_TIMEOUT": "0.1",
+        "LOCK_LEASE": "3.0",
+        "WATCHDOG_LOOP_LAG_BUDGET": "1.2",
+        "WATCHDOG_LOOP_LAG_WARN_BUDGET": "0.5",
+        "WATCHDOG_CHECK_INTERVAL": "0.25",  # the lag lattice: check < warn (the F6 storm refusal)
+        "MAX_HEARTBEAT_FAILURES": "3",
+        "CANCELLATION_GRACE_PERIOD": "0.0",
+        "CLEANUP_GRACE_PERIOD": "0.0",
+    }
+    if sweep_interval is not None:
+        overrides["SWEEP_INTERVAL"] = str(sweep_interval)
+    if pg_is_pooled:
+        overrides["PG_IS_POOLED"] = "true"
+    settings = _worker_settings(**overrides)
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=dispatcher_pool or FakePool(),  # type: ignore[arg-type]  # Why: FakePool drop-in for asyncpg.Pool in unit tests.
+        heartbeat_pool=worker_pool or FakePool(),  # type: ignore[arg-type]
+        worker_pool=worker_pool or FakePool(),  # type: ignore[arg-type]
+        notify_conn=None,
+        leader_conn=FakeConn(),  # type: ignore[arg-type]
+    )
+    if is_leader:
+        deps.is_leader.set()
+    return deps
+
+
+def _mem_backend() -> InMemoryBackend:
+    """InMemoryBackend wired to the standard FakeClock start time."""
+    return InMemoryBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+
+
+def _make_leader(
+    *,
+    backend: object,
+    deps: WorkerDeps | None = None,
+    clock: Clock | None = None,
+) -> MaintenanceLeader:
+    clk = clock or FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    d = deps or _make_deps()
+    return MaintenanceLeader(d, new_uuid(), backend, clock=clk)  # type: ignore[arg-type]  # Why: backend is a test double satisfying the Backend protocol at runtime.
+
+
+async def _stop_loop(
+    task: asyncio.Task[object], shutdown: asyncio.Event, delay: float = 0.0
+) -> None:
+    """Optionally wait *delay* seconds, set shutdown, cancel, and suppress
+    CancelledError.
+
+    The default is a single deterministic yield: a nonzero default would
+    be a hope-sleep - every caller that needs the loop to have done work
+    first must wait for that work's own observable instead.
+    """
+    await asyncio.sleep(delay)
+    shutdown.set()
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+# ── The stranded-jobs loop driver ─────────────────────────────────────────
+
+
+async def _run_stranded_loop_collecting(
+    rows_sequence: list[list[dict[str, object]]],
+    *,
+    ticks: int,
+) -> tuple[list[dict[str, object]], list[dict[tuple[str, str], int]]]:
+    """Drive the loop over a scripted sequence of query results.
+
+    Row shape mirrors the detector SQL's per-shape breakdown (see
+    ``_stranded_row`` below); the spies collect both strand events, so a
+    test pins which shape warned, not just that something did.
+    """
+    import taskq.worker._leader_sweeps as sweeps_mod
+
+    class _ScriptedConn:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def fetch(self, *_a: object, **_k: object) -> list[dict[str, object]]:
+            idx = min(self.calls, len(rows_sequence) - 1)
+            self.calls += 1
+            return rows_sequence[idx]
+
+    conn = _ScriptedConn()
+    pool = FakePool(conn=conn)  # type: ignore[arg-type]  # Why: structural stand-in for an asyncpg pool.
+    deps = _make_deps(worker_pool=pool, is_leader=True)
+    deps.settings.stranded_jobs_interval = 0.01
+    leader = _make_leader(backend=_mem_backend(), deps=deps)
+
+    warnings: list[dict[str, object]] = []
+    gauge_updates: list[dict[tuple[str, str], int]] = []
+    original_update = sweeps_mod.update_stranded_jobs_cache
+
+    def _spy_warning(event: str, **kwargs: object) -> None:
+        if event in ("stranded-jobs-no-actor-config", "stranded-jobs-unserved-queue"):
+            warnings.append({"event": event, **kwargs})
+
+    def _spy_update(data: Mapping[tuple[str, str], int]) -> None:
+        gauge_updates.append(dict(data))
+
+    sweeps_mod.log.warning = _spy_warning  # type: ignore[method-assign]  # Why: test-only instrumentation.
+    sweeps_mod.update_stranded_jobs_cache = _spy_update  # type: ignore[assignment]  # Why: test-only instrumentation.
+    try:
+        shutdown = asyncio.Event()
+        task = asyncio.create_task(leader._stranded_jobs_loop(shutdown))
+        await wait_for_condition(
+            lambda: len(gauge_updates) >= ticks,
+            description="the stranded-jobs loop must publish the gauge every tick",
+            timeout=10.0,
+        )
+        await _stop_loop(task, shutdown, delay=0.0)
+    finally:
+        del sweeps_mod.log.warning  # type: ignore[method-assign]  # Why: removing the instance attribute restores the lazy proxy's class-level dispatch - re-assigning the saved bound method would pin a stale chain and freeze the proxy against later config swaps (e.g. structlog.testing.capture_logs).
+        sweeps_mod.update_stranded_jobs_cache = original_update  # type: ignore[assignment]
+    return warnings, gauge_updates
+
+
+def _stranded_row(
+    actor: str,
+    cnt: int,
+    *,
+    no_config: int = 0,
+    unserved: int = 0,
+    root_missing: int = 0,
+    stamp_unresolved: int = 0,
+    queues: list[str] | None = None,
+) -> dict[str, object]:
+    """One detector-SQL row: the actor's stranded total plus the
+    per-shape breakdown the warning events key on."""
+    return {
+        "actor": actor,
+        "cnt": cnt,
+        "no_actor_config_cnt": no_config,
+        "unserved_queue_cnt": unserved,
+        "unserved_queues": queues or [],
+        # The third leg's own keys (the detector SQL's new columns): the
+        # two-reason fixtures exercise the dispatch-invisible subset —
+        # root-missing zero by default.
+        "workflow_root_missing_cnt": root_missing,
+        "root_missing_flow_ids": [],
+        "stamp_unresolved_cnt": stamp_unresolved,
+        "stamp_unresolved_flow_ids": [],
+    }

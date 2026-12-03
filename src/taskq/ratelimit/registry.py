@@ -218,6 +218,7 @@ _TOKEN_BUCKET_CONFIG_FIELDS: Final[tuple[str, ...]] = (
     "refill_per_second",
     "backend",
     "ttl",
+    "keyed",
 )
 
 _SLIDING_WINDOW_CONFIG_FIELDS: Final[tuple[str, ...]] = (

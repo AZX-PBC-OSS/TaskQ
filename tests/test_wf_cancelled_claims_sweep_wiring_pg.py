@@ -3,7 +3,7 @@ real rows.
 
 Every other test of the cancel-marked-claim recovery calls
 ``workflows/_sweep.reclaim_cancelled_claims`` DIRECTLY with a hand-seeded row.
-The spec registry's own pins (``tests/test_leader_sweeps_coverage.py``) run
+The spec registry's own pins (``tests/test_leader_sweep_tick_table.py``) run
 the real ``_leader_sweeps._sweep_loop`` with the arm's own call doubled at the
 spec seam, so the arm is admitted, called and returns zero: no candidate row
 ever travels from the registry, through the arm's own statement, into the

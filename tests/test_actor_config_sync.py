@@ -14,7 +14,7 @@ import structlog.types
 
 from taskq._ids import new_base62
 from taskq._json import dumps_str, loads
-from taskq.actor_config import ActorConfig
+from taskq.actor_config import CAPACITY_FIELDS, ActorConfig
 from taskq.exceptions import ActorConfigDriftList
 from taskq.testing.assertions import wait_for_condition
 from taskq.worker.startup import sync_actor_config
@@ -213,6 +213,39 @@ async def test_capacity_divergence_max_concurrent_does_not_raise() -> None:
 
     # upsert still executed; capacity divergence never blocks startup.
     assert len(fake_conn._execute_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_capacity_comparison_follows_capacity_fields_extension(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Every field added to CAPACITY_FIELDS joins the stored-row comparison.
+
+    ``max_attempts`` is an existing carrier and record attribute used here as
+    the added field, so extending the table needs no production schema change.
+    """
+    monkeypatch.setattr(
+        "taskq.worker.startup.CAPACITY_FIELDS",
+        (*CAPACITY_FIELDS, "max_attempts"),
+    )
+    fake_conn = FakeAsyncpgConnection()
+    fake_conn.set_select_rows([_make_record("X", max_attempts=3)])
+
+    await sync_actor_config(
+        fake_conn,  # pyright: ignore[reportArgumentType] Why: FakeAsyncpgConnection is a unit-test double; real asyncpg.Connection subtyping would require protocol-level mocking
+        [ActorConfig(actor="X", max_concurrent=None, queue="default", max_attempts=5)],
+    )
+
+    assert len(fake_conn._execute_calls) == 1
+    override_events = [
+        event
+        for event in structlog_capture
+        if event["event"] == "actor-config-capacity-override" and event["field"] == "max_attempts"
+    ]
+    assert len(override_events) == 1
+    assert override_events[0]["registered"] == 5
+    assert override_events[0]["stored"] == 3
 
 
 # ── Multi-field drift ────────────────────────────────────────────────────────

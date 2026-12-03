@@ -18,14 +18,15 @@ observable behaviour on a real fleet:
    bound must not report success.
 
 Every drive declares an explicit ``xdist_group``: each opens a real two-pod
-fleet against the one shared Postgres container, and under
-``--dist=loadgroup`` the conftest's injected per-module group never reaches
-the scheduler (``xdist`` stamps the group suffix before that hook adds the
-marker), so ``-n 2`` would otherwise run two fleets at once. The schedules
-that keep an overrun inside the inner deadline rather than a ``SIGALRM`` or
-job cancel live in ``pyproject.toml``'s ``pytest-timeout`` marker and
-``.github/workflows/ci.yaml``'s ``slow-suite`` cap; they are configuration,
-not harness behaviour, and are reviewed there.
+fleet against the one shared Postgres container, and ``-n 2`` would
+otherwise run two fleets at once. The conftest hook's injected per-module
+group keeps ``integration`` items of one module together, so these markers
+state the same affinity from the place the constraint lives; the drives do
+not then depend on the tier's default for their own safety.
+The schedules that keep an overrun inside the inner deadline rather than a
+``SIGALRM`` or job cancel live in ``pyproject.toml``'s ``pytest-timeout``
+marker and ``.github/workflows/ci.yaml``'s ``slow-suite`` cap; they are
+configuration, not harness behaviour, and are reviewed there.
 """
 
 from __future__ import annotations

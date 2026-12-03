@@ -1073,7 +1073,12 @@ dev = [
     "opentelemetry-sdk>=1.30.0",
     "pip-audit>=2.10.1",
     "pyright>=1.1.411",
-    "pytest>=9.1.1",
+    # Capped below 9.2: xdist 3.8 (still the newest release) writes the
+    # loadgroup suffix to ``item._nodeid`` while pytest 9.2's ``Node.nodeid``
+    # reads ``self._id``, so no declared ``xdist_group`` reached the scheduler
+    # and every grouped test was split across workers. Lift the cap once an
+    # xdist release reads pytest 9.2's node ID.
+    "pytest>=9.1.1,<9.2.0",
     "pytest-asyncio>=1.4.0",
     "pytest-cov>=7.1.0",
     "pytest-gremlins>=1.9.0",

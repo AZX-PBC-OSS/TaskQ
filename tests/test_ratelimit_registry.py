@@ -404,8 +404,14 @@ def test_rate_limit_config_diff_reports_real_token_bucket_fields() -> None:
     base = TokenBucket(
         "tb", capacity=10.0, refill_per_second=1.0, backend="memory", ttl=timedelta(seconds=30)
     )
+    # ``keyed`` only governs a PG-state bucket's fleet reclaim, so its case
+    # compares two ``backend="postgres"`` declarations.
+    pg_base = TokenBucket(
+        "tb", capacity=10.0, refill_per_second=1.0, backend="postgres", ttl=timedelta(seconds=30)
+    )
     cases = [
         (
+            base,
             TokenBucket(
                 "tb",
                 capacity=20.0,
@@ -416,6 +422,7 @@ def test_rate_limit_config_diff_reports_real_token_bucket_fields() -> None:
             "capacity: 10.0 vs 20.0",
         ),
         (
+            base,
             TokenBucket(
                 "tb",
                 capacity=10.0,
@@ -426,6 +433,7 @@ def test_rate_limit_config_diff_reports_real_token_bucket_fields() -> None:
             "refill_per_second: 1.0 vs 5.0",
         ),
         (
+            base,
             TokenBucket(
                 "tb",
                 capacity=10.0,
@@ -436,17 +444,30 @@ def test_rate_limit_config_diff_reports_real_token_bucket_fields() -> None:
             "backend: 'memory' vs 'postgres'",
         ),
         (
+            base,
             TokenBucket("tb", capacity=10.0, refill_per_second=1.0, backend="memory", ttl=None),
             "ttl:",
         ),
+        (
+            pg_base,
+            TokenBucket(
+                "tb",
+                capacity=10.0,
+                refill_per_second=1.0,
+                backend="postgres",
+                ttl=timedelta(seconds=30),
+                keyed=True,
+            ),
+            "keyed: False vs True",
+        ),
     ]
-    for other, expected in cases:
-        diff = rate_limit_config_diff(base, other)
+    for case_base, other, expected in cases:
+        diff = rate_limit_config_diff(case_base, other)
         assert any(expected in entry for entry in diff), diff
         assert not any("identical" in entry for entry in diff), diff
 
         reg = RateLimitRegistry()
-        reg.register(base)
+        reg.register(case_base)
         with pytest.raises(ValueError, match="rate-limit name already registered") as exc_info:
             reg.register(other)
         assert expected in str(exc_info.value)

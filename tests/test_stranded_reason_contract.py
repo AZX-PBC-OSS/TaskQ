@@ -15,11 +15,8 @@ import taskq.obs._otel as otel_mod
 from taskq.doctor.engine import doctor_report
 from taskq.insights import StrandedActorJobs
 from taskq.obs._otel import StrandedReason, update_stranded_jobs_cache
-from tests.test_doctor_pg_engine import _context, _reads, _stranded
-from tests.test_leader_sweeps_coverage import (
-    _run_stranded_loop_collecting,
-    _stranded_row,
-)
+from tests._doctor_fixtures import _context, _reads, _stranded
+from tests._leader_sweep_fixtures import _run_stranded_loop_collecting, _stranded_row
 
 #: Typed, so a reason dropped from ``StrandedReason`` also fails pyright here.
 CANONICAL_STRANDED_REASONS: Final[tuple[StrandedReason, ...]] = (
