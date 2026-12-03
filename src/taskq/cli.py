@@ -4742,6 +4742,7 @@ async def _flows_status(
             cancelled_parent=row["cancelled_parent"],
             cancelled_step=row["cancelled_step"],
             post_barrier=bool(row["post_barrier"]),
+            post_barrier_keys=tuple(row["post_barrier_keys"] or ()),
             lock_expires_at=row["lock_expires_at"],
             last_heartbeat_at=row["last_heartbeat_at"],
             hold=(

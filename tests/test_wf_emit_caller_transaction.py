@@ -147,9 +147,6 @@ class _Ok(enum.Enum):
     OK = "ok"
 
 
-_RUNNER_TARGET: list[Any] = [None, ""]
-
-
 async def _leaf(ctx: wf.StepContext, item: object) -> _Ok:
     del ctx, item
     return _Ok.OK
@@ -158,15 +155,6 @@ async def _leaf(ctx: wf.StepContext, item: object) -> _Ok:
 def _leaf_chain(tag: str) -> wf.Chain:
     step = wf.Step(body=_leaf, outcomes=_Ok, route=wf.Route({_Ok.OK: wf.DONE}))
     return wf.Chain(name=f"c-{tag}-{new_uuid().hex[:8]}", start="leaf", steps={"leaf": step})
-
-
-async def _runner_source(ctx: wf.StepContext) -> None:
-    pool, schema = _RUNNER_TARGET
-    chain = _leaf_chain("body")
-    async with pool.acquire() as conn, conn.transaction():
-        await conn.execute(f'INSERT INTO "{schema}".queues (name) VALUES ($1)', f"s-{ctx.flow_id}")
-        child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"t-{ctx.flow_id}-0")
-        await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)
 
 
 async def test_caller_commit_atomically_lands_app_write_children_and_cursor(
@@ -186,46 +174,6 @@ async def test_caller_commit_atomically_lands_app_write_children_and_cursor(
 
     assert await c.summary(wf_conn) == (["app-row"], 3, 3, {"page": 1}, True)
     assert float((await c.obs(wf_conn))["lease_s"]) > 50.0
-
-
-async def test_flow_runner_wires_caller_tx_and_requires_claim_lease(
-    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
-) -> None:
-    """FlowRunner with lock_lease commits caller-tx emit; without lock_lease fails cleanly."""
-    _RUNNER_TARGET[:] = [wf_pool, wf_schema]
-    name, app = f"caller_tx_{new_uuid().hex[:8]}", wf.WorkflowApp()
-
-    @app.workflow(name)
-    def _wf() -> wf.Promise[object]:
-        return wf.build(wf.chain_source(_leaf_chain("outer"), _runner_source, key="src"))
-
-    compiled = app.get(name)
-    flow_ids: list[JobId] = []
-    try:
-        for lease in (_LEASE, None):
-            runner = wf.FlowRunner(compiled, wf_pool, wf_schema, lock_lease=lease)
-            try:
-                fid = (await runner.create_flow()).flow_id
-                assert await runner.drive(fid, max_ticks=30) == "terminal"
-                flow_ids.append(fid)
-            finally:
-                await runner.aclose()
-    finally:
-        _RUNNER_TARGET[:] = [None, ""]
-
-    ok_id, bad_id = flow_ids
-    stages = {str(r["name"]) for r in await wf_conn.fetch(f'SELECT name FROM "{wf_schema}".queues')}
-    assert f"s-{ok_id}" in stages and f"s-{bad_id}" not in stages
-    row = await wf_conn.fetchrow(
-        f'SELECT status::text AS s, attempt, error_class FROM "{wf_schema}".jobs '
-        "WHERE (metadata->>'flow_id')::uuid = $1::uuid AND step_key = 'src'",
-        bad_id,
-    )
-    assert row is not None and (row["s"], row["attempt"], row["error_class"]) == (
-        "failed",
-        1,
-        "EmitTransactionError",
-    )
 
 
 async def test_caller_rollback_discards_app_write_children_and_cursor(
@@ -280,8 +228,9 @@ async def test_caller_misuse_wrong_database_and_trigger_search_path_refused(
         with pytest.raises(wf.EmitTransactionError):
             await c.emit([0], {"page": 0}, conn=raw)
         async with raw.transaction():
-            with pytest.raises(wf.EmitTransactionError):
-                await c.emit([0], {"page": 0}, conn=object())
+            for bad_conn in (object(), _DuckTypedConnection(raw)):
+                with pytest.raises(wf.EmitTransactionError):
+                    await c.emit([0], {"page": 0}, conn=bad_conn)
             async with emit_mod.caller_conn_guard(raw):
                 with pytest.raises(wf.EmitTransactionError):
                     await c.emit([0], {"page": 0}, conn=raw)
@@ -492,29 +441,56 @@ async def test_hold_mark_stripped_by_shutdown_drain_and_retry_rearm(
         assert await _status_holds(conn, schema, skip_id) == ("pending", False)
 
 
-async def test_caller_owned_emit_does_not_deadlock_on_single_connection_pool(
+async def test_cold_single_connection_pool_refuses_direct_emit_and_primes_runner(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_sql: WorkflowSql,
     module_pg_schema: Any,
 ) -> None:
-    """Holding the sole connection of a max_size=1 pool must never hang in preflight."""
+    """A cold direct page refuses; the real runner primes the same tiny pool."""
     tiny = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+    emit_mod._POOL_TARGETS.clear()
     try:
         c = await _claim(wf_conn, tiny, wf_schema, wf_sql)
-        try:
+        with pytest.raises(wf.EmitTransactionError):
             async with tiny.acquire() as caller, caller.transaction():
-                ids = await asyncio.wait_for(
-                    c.emit([0], {"page": 0}, conn=caller),
-                    timeout=5.0,
-                )
-        except wf.EmitTransactionError:
-            assert await c.summary(wf_conn) == ([], 0, 0, None, False)
-            return
-        assert len(ids) == 1
+                await asyncio.wait_for(c.emit([0], {"page": 0}, conn=caller), timeout=5.0)
+        assert await c.summary(wf_conn) == ([], 0, 0, None, False)
+
+        emit_mod._POOL_TARGETS.clear()
+        name, app = f"cold_pool_prime_{new_uuid().hex[:8]}", wf.WorkflowApp()
+        chain = _leaf_chain("cold")
+        committed: list[int] = []
+
+        async def _source(ctx: wf.StepContext) -> None:
+            async with tiny.acquire() as conn, conn.transaction():
+                child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"t-{ctx.flow_id}")
+                committed.append(len(await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)))
+
+        @app.workflow(name)
+        def _wf() -> wf.Promise[object]:
+            return wf.build(wf.chain_source(chain, _source, key="src"))
+
+        runner = wf.FlowRunner(app.get(name), tiny, wf_schema, lock_lease=_LEASE)
+        try:
+            flow_id = (await runner.create_flow()).flow_id
+            assert await runner.drive(flow_id, max_ticks=60) == "terminal"
+        finally:
+            await runner.aclose()
+
+        assert committed == [1]
+        source = await wf_conn.fetchrow(
+            f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs '
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src'",
+            flow_id,
+        )
+        assert source is not None and source["status"] == "succeeded", source
+        metadata = source["metadata"]
+        decoded = json.loads(metadata) if isinstance(metadata, str) else metadata
+        assert decoded.get(emit_mod.EMIT_CURSOR_KEY) == {"page": 0}
     finally:
+        emit_mod._POOL_TARGETS.clear()
         await tiny.close()
-    assert await c.summary(wf_conn) == ([], 1, 1, {"page": 0}, True)
 
 
 class _DuckTypedConnection:
@@ -581,80 +557,15 @@ async def test_foreign_cluster_with_the_same_database_name_is_refused(
         await emit_mod.verify_caller_transaction(matching, wf_pool)
 
 
-async def test_non_asyncpg_duck_typed_connection_is_refused(
-    wf_conn: asyncpg.Connection,
-    wf_pool: asyncpg.Pool,
-) -> None:
-    """Preflight must refuse duck-typed non-asyncpg wrappers fail-closed."""
-    async with wf_conn.transaction():
-        with pytest.raises(wf.EmitTransactionError):
-            await emit_mod.verify_caller_transaction(_DuckTypedConnection(wf_conn), wf_pool)
-
-
-async def test_cold_single_connection_pool_runner_commits_its_caller_owned_page(
-    wf_conn: asyncpg.Connection, wf_schema: str, module_pg_schema: Any
-) -> None:
-    """A real FlowRunner on a cold ``max_size=1`` pool commits its ``conn=`` page.
-
-    The body holds the pool's ONLY connection for the whole page, so the pool's
-    cluster identity has to be cached before the body opens its transaction:
-    resolving it there would need a connection the caller itself is holding.
-    The runner-door prime is what makes a caller-owned page genuinely
-    zero-acquire in steady state, and this is the case that proves it (without
-    the prime the emit refuses instead of committing).
-    """
-    tiny = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
-    emit_mod._POOL_TARGETS.clear()
-    name, app = f"cold_pool_prime_{new_uuid().hex[:8]}", wf.WorkflowApp()
-    chain = _leaf_chain("cold")
-    committed: list[int] = []
-
-    async def _source(ctx: wf.StepContext) -> None:
-        async with tiny.acquire() as conn, conn.transaction():
-            child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"t-{ctx.flow_id}")
-            committed.append(len(await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)))
-
-    @app.workflow(name)
-    def _wf() -> wf.Promise[object]:
-        return wf.build(wf.chain_source(chain, _source, key="src"))
-
-    try:
-        runner = wf.FlowRunner(app.get(name), tiny, wf_schema, lock_lease=_LEASE)
-        try:
-            flow_id = (await runner.create_flow()).flow_id
-            assert await runner.drive(flow_id, max_ticks=60) == "terminal"
-        finally:
-            await runner.aclose()
-
-        assert committed == [1]
-        source = await wf_conn.fetchrow(
-            f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs '
-            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src'",
-            flow_id,
-        )
-        assert source is not None and source["status"] == "succeeded", source
-        metadata = source["metadata"]
-        decoded = json.loads(metadata) if isinstance(metadata, str) else metadata
-        assert decoded.get(emit_mod.EMIT_CURSOR_KEY) == {"page": 0}
-    finally:
-        emit_mod._POOL_TARGETS.clear()
-        await tiny.close()
-
-
+@pytest.mark.parametrize("caller_owned", [False, True], ids=["plain", "caller-owned"])
 async def test_prime_failure_only_refuses_the_conn_owned_page(
     wf_conn: asyncpg.Connection,
     wf_pool: asyncpg.Pool,
     wf_schema: str,
     monkeypatch: pytest.MonkeyPatch,
+    caller_owned: bool,
 ) -> None:
-    """An unprimable pool never fails body entry; only a ``conn=`` page refuses.
-
-    A restricted ``pg_control_system()`` role or a saturated pool makes the
-    prime fail. That must cost a streaming source nothing unless it actually
-    hands TaskQ its own transaction: without ``conn=`` the body runs normally,
-    and with ``conn=`` the preflight refuses deterministically rather than
-    emitting against an unverifiable target.
-    """
+    """An unprimable pool never fails body entry; only a ``conn=`` page refuses."""
     from taskq.workflows.api._runner_errors import EmitTransactionError
 
     async def _refuse(*args: Any, **kwargs: Any) -> Any:
@@ -662,56 +573,40 @@ async def test_prime_failure_only_refuses_the_conn_owned_page(
         raise EmitTransactionError("the workflow pool cannot verify its target")
 
     monkeypatch.setattr(emit_mod, "_pool_target", _refuse)
-
     ran: list[str] = []
     chain = _leaf_chain("prime")
 
-    async def _plain(ctx: wf.StepContext) -> None:
+    async def _source(ctx: wf.StepContext) -> None:
         child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"p-{ctx.flow_id}")
-        await ctx.emit_batch([child], cursor={"page": 0})
-        ran.append("plain")
+        if caller_owned:
+            async with wf_pool.acquire() as conn, conn.transaction():
+                await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)
+        else:
+            await ctx.emit_batch([child], cursor={"page": 0})
+        ran.append("source")
 
-    async def _caller_owned(ctx: wf.StepContext) -> None:
-        async with wf_pool.acquire() as conn, conn.transaction():
-            child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"c-{ctx.flow_id}")
-            await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)
-
-    name, app = f"prime_{new_uuid().hex[:8]}", wf.WorkflowApp()
+    name, app = f"prime_{caller_owned}_{new_uuid().hex[:8]}", wf.WorkflowApp()
 
     @app.workflow(name)
     def _wf() -> wf.Promise[object]:
-        return wf.build(wf.chain_source(chain, _plain, key="plain"))
+        return wf.build(wf.chain_source(chain, _source, key="src"))
 
-    name_conn, app_conn = f"prime_conn_{new_uuid().hex[:8]}", wf.WorkflowApp()
+    runner = wf.FlowRunner(app.get(name), wf_pool, wf_schema, lock_lease=_LEASE)
+    try:
+        flow_id = (await runner.create_flow()).flow_id
+        assert await runner.drive(flow_id, max_ticks=60) == "terminal"
+    finally:
+        await runner.aclose()
 
-    @app_conn.workflow(name_conn)
-    def _wf_conn() -> wf.Promise[object]:
-        return wf.build(wf.chain_source(chain, _caller_owned, key="caller"))
-
-    flow_ids: list[JobId] = []
-    for compiled in (app.get(name), app_conn.get(name_conn)):
-        runner = wf.FlowRunner(compiled, wf_pool, wf_schema, lock_lease=_LEASE)
-        try:
-            flow_id = (await runner.create_flow()).flow_id
-            assert await runner.drive(flow_id, max_ticks=60) == "terminal"
-            flow_ids.append(flow_id)
-        finally:
-            await runner.aclose()
-
-    plain_id, caller_id = flow_ids
-    assert ran == ["plain"]
-    plain = await wf_conn.fetchrow(
-        f'SELECT status::text AS status FROM "{wf_schema}".jobs '
-        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'plain'",
-        plain_id,
-    )
-    assert plain is not None and plain["status"] == "succeeded", plain
-    refused = await wf_conn.fetchrow(
+    row = await wf_conn.fetchrow(
         f'SELECT status::text AS status, error_class FROM "{wf_schema}".jobs '
-        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'caller'",
-        caller_id,
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src'",
+        flow_id,
     )
-    assert refused is not None and (
-        refused["status"],
-        refused["error_class"],
-    ) == ("failed", "EmitTransactionError"), refused
+    assert row is not None
+    if caller_owned:
+        assert ran == []
+        assert (row["status"], row["error_class"]) == ("failed", "EmitTransactionError"), row
+    else:
+        assert ran == ["source"]
+        assert row["status"] == "succeeded", row

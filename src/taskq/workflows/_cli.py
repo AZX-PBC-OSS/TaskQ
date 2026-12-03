@@ -102,6 +102,8 @@ class FlowNodeRow:
     #: failed side is the barrier's chain step, re-openable) apart from an
     #: ordinary join whose root died.
     post_barrier: bool = False
+    #: Barrier step keys this downstream row waits on (metadata.wf_post_barrier).
+    post_barrier_keys: tuple[str, ...] = ()
 
     def view(self) -> NodeView:
         """The derivation's input — the one CONVERSION (no second
@@ -168,11 +170,9 @@ def stuck_lines(
     state. ``None`` keeps the terminal-root reading (the stamp's own meaning
     when the caller cannot see the root).
 
-    *retryable_steps* are the run's ``status = 'failed'`` step keys — the rows
-    ``taskq flows retry`` can actually re-open. They let a post-barrier
-    ``flow_dead`` row name the command that recovers it instead of prescribing
-    a hand ``UPDATE``: retrying the failed chain step re-arms the barrier and
-    returns this row to its ordinary join wait.
+    *retryable_steps* are the ``status = 'failed'`` step keys that own this
+    row's barrier. Retrying one re-arms that barrier and returns its downstream
+    ``flow_dead`` row to join wait; an unrelated failed sibling cannot do so.
 
     the BLOCKED-before-JOIN-WAIT ORDER (the false-remedy defect's
     the remedy's own fix): a row whose parent ALREADY finalized as a failure
@@ -760,14 +760,29 @@ def format_flow_status(
     # convention): a 1000-child map's 3 failures name themselves; a
     # 500-child stuck map would otherwise flood the operator's terminal —
     # the remainder is counted, never silently dropped.
-    # The verb re-opens status='failed' rows only, so those are the ones a
-    # remedy may name.
-    retryable_steps = sorted({n.step_key for n in nodes if n.status == "failed"})
-    stuck = [
-        line
+    # Only the failed_step stamped on a row's fenced barrier can reopen its
+    # failed_parent fence; a run-wide failed sibling is not a remedy.
+    failed_steps = {n.step_key for n in nodes if n.status == "failed"}
+    retryable_steps = sorted(failed_steps)
+    referenced_barriers = {key for n in nodes for key in n.post_barrier_keys}
+    barrier_owners = {
+        n.step_key: n.failed_step
         for n in nodes
-        for line in stuck_lines(n, run_id, root_status=root_status, retryable_steps=retryable_steps)
-    ]
+        if n.step_key in referenced_barriers
+        and n.failed_step is not None
+        and n.failed_step in failed_steps
+    }
+    stuck: list[str] = []
+    for n in nodes:
+        node_retryable = retryable_steps
+        if n.post_barrier and referenced_barriers:
+            owner_keys = n.post_barrier_keys or (n.step_key,)
+            node_retryable = sorted(
+                {barrier_owners[key] for key in owner_keys if key in barrier_owners}
+            )
+        stuck.extend(
+            stuck_lines(n, run_id, root_status=root_status, retryable_steps=node_retryable)
+        )
     stuck_cap = 12
     lines.extend(stuck[:stuck_cap])
     if len(stuck) > stuck_cap:

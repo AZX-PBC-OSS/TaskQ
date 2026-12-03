@@ -673,10 +673,10 @@ async def audit_schema(pg_dsn: str) -> Any:
         await conn.close()
 
 
-async def test_sweep_1_snap_is_index_bounded(audit_schema: Any, pg_dsn: str) -> None:
-    """Sweep 1's snap must seek jobs_running_lock_expires_idx with the
-    expiry range as an Index Cond (statement_timestamp() is STABLE; the
-    old clock_timestamp() bound filtered a whole-table seq walk)."""
+async def test_sweep_1_arms_and_deferral_grant_are_index_bounded(
+    audit_schema: Any, pg_dsn: str
+) -> None:
+    """Each sweep-1 candidate arm rides its own partial index, never Seq Scan."""
     schema, _ = audit_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -693,75 +693,34 @@ async def test_sweep_1_snap_is_index_bounded(audit_schema: Any, pg_dsn: str) -> 
             "jobs_running_lock_expires_idx",
             "(lock_expires_at < statement_timestamp())",
         )
-        assert "Seq Scan on jobs" not in plan, plan
-    finally:
-        await conn.close()
-
-
-async def test_sweep_1_heartbeat_arm_is_index_bounded(audit_schema: Any, pg_dsn: str) -> None:
-    """Sweep 1's heartbeat arm (the per-job ``heartbeat_timeout``
-    disjunct) must seek jobs_running_heartbeat_deadline_idx - partial on
-    ``status='running' and heartbeat_timeout IS not NULL`` - with
-    ``last_heartbeat_at < statement_timestamp()`` as an Index Cond.
-
-    The row-exact deadline (``last_heartbeat_at + heartbeat_timeout``)
-    cannot be an index condition (the bound is row-dependent, and
-    timestamptz+interval is STABLE so no expression index exists), so
-    the arm's necessary condition - a heartbeat at all in the past - is
-    stated explicitly to give the partial index its range bound, and the
-    ORDER BY last_heartbeat_at pins the scan to that index's key order
-    (the ORDER-BY-pins-the-scan rule the sibling sweeps follow). Without
-    the index the or's second arm degrades every sweep tick to a filter
-    over the whole running set - the exact whole-table-walk class this
-    audit family exists to prevent."""
-    schema, _ = audit_schema
-    conn = await asyncpg.connect(pg_dsn)
-    try:
-        plan = await _explain(
-            conn,
-            _SWEEP_1_SQL.format(schema=schema),
-            timedelta(seconds=30),
-            timedelta(seconds=10),
-            100,
-            DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
-        )
+        # The row-exact heartbeat deadline is row-dependent; the partial
+        # index's necessary past-heartbeat range is the indexable condition.
         _assert_index_scan_with_cond(
             plan,
             "jobs_running_heartbeat_deadline_idx",
             "(last_heartbeat_at < statement_timestamp())",
         )
         assert "Seq Scan on jobs" not in plan, plan
-    finally:
-        await conn.close()
 
-
-async def test_sweep_1_deferral_grant_is_index_bounded(audit_schema: Any, pg_dsn: str) -> None:
-    """The caller-held deferral grant has its own bounded candidate windows:
-    each arm rides its own partial index and neither scans ``jobs``.
-
-    The grant is a separate statement precisely so a wave of marked rows can
-    never fill the reclaim arms' window; that only helps if each arm is its own
-    index-ordered window, which these two pins assert per scan node."""
-    schema, _ = audit_schema
-    conn = await asyncpg.connect(pg_dsn)
-    try:
-        plan = await _explain(
+        # The separate deferral statement gets the same per-scan audit: a
+        # marked wave cannot fill either reclaim arm's bounded window.
+        deferral_plan = await _explain(
             conn,
             _SWEEP_1_DEFERRAL_SQL.format(schema=schema),
             100,
             DEFAULT_CLAIM_LEASE.total_seconds(),
         )
         _assert_index_scan_with_cond(
-            plan,
+            deferral_plan,
             "jobs_running_lock_expires_idx",
             "(lock_expires_at < statement_timestamp())",
         )
         _assert_index_scan_with_cond(
-            plan,
+            deferral_plan,
             "jobs_running_heartbeat_deadline_idx",
             "(last_heartbeat_at < statement_timestamp())",
         )
-        assert "Seq Scan on jobs" not in plan, plan
+        assert "Seq Scan on jobs" not in deferral_plan, deferral_plan
     finally:
         await conn.close()
 

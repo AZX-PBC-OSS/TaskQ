@@ -92,15 +92,14 @@ class Report(BaseModel):
 # ── B2's both-fit arm: the ambiguity refusal + the discriminator door ──
 
 
-async def test_ambiguous_payload_refused_unless_the_gate_discriminates(
-    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+@pytest.mark.parametrize("discriminated", [False, True], ids=["refused", "discriminated"])
+async def test_both_fit_payload_requires_an_explicit_discriminator(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    discriminated: bool,
 ) -> None:
-    """A payload fitting MORE than one declared model is the typed
-    refusal (narrowing by declaration order is the rejected
-    mis-narrowing) — UNLESS the wait site declared an explicit
-    discriminator, whose pick resolves the union. The both-fit shape:
-    two all-optional models — the empty object fits both (every field
-    defaulted)."""
+    """An all-optional union refuses ambiguity unless its gate declares a pick."""
 
     class Alpha(BaseModel):
         x: int = 1
@@ -110,63 +109,19 @@ async def test_ambiguous_payload_refused_unless_the_gate_discriminates(
 
     received: list[Any] = []
 
-    async def discriminated_body(ctx: StepContext, params: Ingest) -> Any:
-        answer = await ctx.wait_signal(
-            (Alpha, Beta),
-            timeout_s=120.0,
-            discriminator=lambda p: Beta,
-        )
-        received.append(answer)
-        return answer
-
-    app2 = WorkflowApp()
-
-    @app2.workflow("a3cure_discriminated_flow")
-    def discriminated() -> Promise[object]:
-        return build(
-            step(
-                discriminated_body,
-                Ingest(doc_id="d1"),
-                key="review",
-                gates=(GateDecl(name="Alpha", payload_models=(Alpha, Beta), timeout_s=120.0),),
-            )
-        )
-
-    runner = FlowRunner(app2.get("a3cure_discriminated_flow"), wf_pool, wf_schema)
-    flow_id = (await runner.create_flow()).flow_id
-    await runner.drive(flow_id, until="held")
-    client = HitlClient(wf_pool, schema=wf_schema)
-    holds = await client.list(run=flow_id)
-    assert len(holds) == 1
-    # {} fits both Alpha and Beta → the discriminator picks Beta.
-    result = await client.resolve(holds[0].hold_id, {})
-    assert result.status == "delivered", result
-    await runner.drive(flow_id, max_ticks=30)
-    assert received and type(received[0]) is Beta, (
-        f"the discriminator's pick did not resolve the union: "
-        f"{type(received[0]).__name__ if received else 'none'}"
-    )
-
-
-async def test_both_fit_without_discriminator_is_refused_hold_survives(
-    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
-) -> None:
-    """The both-FIT refusal: no discriminator → the delivery is refused
-    (the typed ambiguity error names the fitting models), the hold
-    SURVIVES (nothing consumed), and the refusal is AUDITED."""
-
-    class Alpha(BaseModel):
-        x: int = 1
-
-    class Beta(BaseModel):
-        y: int = 2
-
     async def hold_body(ctx: StepContext, params: Ingest) -> Any:
+        if discriminated:
+            answer = await ctx.wait_signal(
+                (Alpha, Beta), timeout_s=120.0, discriminator=lambda payload: Beta
+            )
+            received.append(answer)
+            return answer
         return await ctx.wait_signal((Alpha, Beta), timeout_s=120.0)
 
     app = WorkflowApp()
+    name = f"a3cure_ambiguous_{discriminated}"
 
-    @app.workflow("a3cure_ambiguous_flow")
+    @app.workflow(name)
     def ambiguous() -> Promise[object]:
         return build(
             step(
@@ -177,23 +132,22 @@ async def test_both_fit_without_discriminator_is_refused_hold_survives(
             )
         )
 
-    runner = FlowRunner(app.get("a3cure_ambiguous_flow"), wf_pool, wf_schema)
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
     flow_id = (await runner.create_flow()).flow_id
     await runner.drive(flow_id, until="held")
     client = HitlClient(wf_pool, schema=wf_schema)
     holds = await client.list(run=flow_id)
     assert len(holds) == 1
-    # {} fits both (all-optional) — refused without a discriminator.
     result = await client.resolve(holds[0].hold_id, {})
-    assert result.status == "refused", (
-        f"the both-fit payload was {result.status!r} — narrowing by "
-        "declaration order is the rejected mis-narrowing; the ambiguous "
-        "delivery must be refused"
-    )
-    assert "Alpha" in (result.reason or "") and "Beta" in (result.reason or ""), (
-        f"the refusal does not NAME the ambiguity: {result.reason!r} — the operator sees why"
-    )
-    # still held, still listable, still resolvable.
+
+    if discriminated:
+        assert result.status == "delivered", result
+        await runner.drive(flow_id, max_ticks=30)
+        assert received and type(received[0]) is Beta, received
+        return
+
+    assert result.status == "refused", result
+    assert "Alpha" in (result.reason or "") and "Beta" in (result.reason or ""), result.reason
     holds_after = await client.list(run=flow_id)
     assert len(holds_after) == 1 and holds_after[0].hold_id == holds[0].hold_id
     ok = await client.resolve(holds[0].hold_id, {"x": 9})  # fits Alpha only
@@ -567,11 +521,12 @@ async def test_exit_terminal_succeeds_and_marks_the_downstream_skipped(
     )
     # skipped with the record.
     skipped = await wf_conn.fetchrow(
-        f'SELECT status, result FROM "{wf_schema}".jobs '
+        f'SELECT status, result, deps_pending FROM "{wf_schema}".jobs '
         "WHERE step_key = 'tail' AND (metadata->>'flow_id')::uuid = $1",
         flow_id,
     )
     assert skipped is not None and skipped["status"] == "succeeded"
+    assert skipped["deps_pending"] == 0, skipped
     assert "skipped" in (skipped["result"] or "") and "exit_from" in (skipped["result"] or ""), (
         f"the downstream node's record does not name the skip: {skipped['result']!r}"
     )
@@ -640,12 +595,6 @@ async def test_retry_node_rearms_a_failed_node_the_ladder_continues(
     )
     assert audit == 1
     # a node not terminal-failed is refused.
-    node_row = await wf_conn.fetchval(
-        f"SELECT status FROM \"{wf_schema}\".jobs WHERE step_key = 'lonely' "
-        "AND (metadata->>'flow_id')::uuid = $1",
-        flow_id,
-    )
-    del node_row
     node_id = await wf_conn.fetchval(
         f"SELECT id FROM \"{wf_schema}\".jobs WHERE step_key = 'lonely' "
         "AND (metadata->>'flow_id')::uuid = $1",
@@ -978,57 +927,21 @@ def test_default_escalation_body_is_registered_once_per_workflow() -> None:
     assert definition3.bodies[ESCALATION_STEP_KEY] is default_escalation_body
 
 
-async def test_exit_skipped_descendant_clears_owed_dependency_counter(
-    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
-) -> None:
-    """An ordinary descendant skipped by an early Exit must owe zero dependencies."""
-
-    async def head(ctx: StepContext, params: Ingest) -> Report:
-        return Report(n=1)
-
-    async def early_exit(ctx: StepContext, report: Report) -> Exit[Report]:
-        return Exit(Report(n=42))
-
-    async def tail(ctx: StepContext, carried: object) -> Report:
-        return Report(n=7)
-
-    app = WorkflowApp()
-
-    @app.workflow("exit_skipped_deps_zero")
-    def _flow() -> Promise[object]:
-        a = step(head, Ingest(doc_id="d1"), key="a")
-        b = step(early_exit, a, key="b")
-        return build(step(tail, b, key="tail"))
-
-    runner = FlowRunner(app.get("exit_skipped_deps_zero"), wf_pool, wf_schema)
-    flow_id = (await runner.create_flow()).flow_id
-    assert await runner.drive(flow_id) == "terminal"
-
-    skipped = await wf_conn.fetchrow(
-        f'SELECT status::text AS status, deps_pending, metadata FROM "{wf_schema}".jobs '
-        "WHERE step_key = 'tail' AND (metadata->>'flow_id')::uuid = $1",
-        flow_id,
-    )
-    assert skipped is not None and skipped["status"] == "succeeded"
-    assert skipped["deps_pending"] == 0, (
-        f"exit-skipped descendant retained deps_pending={skipped['deps_pending']} "
-        f"(metadata={skipped['metadata']!r})"
-    )
-
-
-async def test_resumed_exit_skipped_branch_runs_without_join_rederive_sweep(
+@pytest.mark.parametrize("shape", ["single", "multi", "transitive"])
+async def test_exit_skipped_branches_rearm_without_join_rederive_sweep(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
     monkeypatch: pytest.MonkeyPatch,
+    shape: str,
 ) -> None:
-    """Retrying a sibling branch must re-arm an exit-skipped branch into a claimable row
-    even when `sweep_join_rederive` does not run."""
+    """Retry re-arms each exit-skipped graph with its exact owed dependencies."""
     import taskq.workflows._sweep as sweep_mod
     from taskq.workflows import sink
 
     ran: list[str] = []
-    attempts: list[int] = []
+    doomed_attempts: list[int] = []
+    doomed_done = False
 
     async def head(ctx: StepContext, params: Ingest) -> Report:
         return Report(n=1)
@@ -1040,150 +953,12 @@ async def test_resumed_exit_skipped_branch_runs_without_join_rederive_sweep(
         ran.append("tail")
         return Report(n=7)
 
-    async def fails_once(ctx: StepContext, report: Report) -> Report:
-        attempts.append(1)
-        if len(attempts) == 1:
-            raise RuntimeError("transient branch failure")
-        return Report(n=2)
-
-    app = WorkflowApp()
-
-    @app.workflow("exit_skipped_resume_no_sweep")
-    def _flow() -> Promise[object]:
-        a = step(head, Ingest(doc_id="d1"), key="a")
-        b = step(early_exit, a, key="b")
-        t = step(tail, b, key="tail")
-        sink(step(fails_once, a, key="doomed", max_attempts=1))
-        return build(t)
-
-    runner = FlowRunner(app.get("exit_skipped_resume_no_sweep"), wf_pool, wf_schema)
-    flow_id = (await runner.create_flow()).flow_id
-    assert await runner.drive(flow_id) == "terminal"
-    assert ran == []
-
-    assert await runner.retry_node(flow_id, "doomed", principal="op-1", reason="resume") is True
-
-    async def _no_sweep(*args: Any, **kwargs: Any) -> Any:
-        return None
-
-    monkeypatch.setattr(sweep_mod, "sweep_join_rederive", _no_sweep)
-    await runner.drive(flow_id, max_ticks=40)
-
-    after = await wf_conn.fetchrow(
-        f'SELECT status::text AS status, deps_pending, metadata FROM "{wf_schema}".jobs '
-        "WHERE step_key = 'tail' AND (metadata->>'flow_id')::uuid = $1",
-        flow_id,
-    )
-    assert ran == ["tail"], (
-        f"re-armed exit-skipped branch wedged without join-rederive sweep: {dict(after) if after else None}"
-    )
-
-
-async def test_multi_parent_join_still_owes_the_retried_sibling_after_exit_skip(
-    wf_conn: asyncpg.Connection,
-    wf_schema: str,
-    wf_pool: asyncpg.Pool,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A skipped join over two parents must keep owing the sibling that is retried.
-
-    ``b(Exit) + doomed(failed) -> tail``: the exit skip resolves ``tail`` to a
-    terminal state, but retrying ``doomed`` must re-arm it owing exactly one
-    dependency - zeroing the counter at skip time would let it fire before
-    ``doomed`` completes, which is the premature-fire defect the recompute
-    exists to avoid.
-    """
-    import taskq.workflows._sweep as sweep_mod
-    from taskq.workflows import sink
-
-    ran: list[str] = []
-    doomed_attempts: list[int] = []
-
-    async def head(ctx: StepContext, params: Ingest) -> Report:
-        return Report(n=1)
-
-    async def early_exit(ctx: StepContext, report: Report) -> Exit[Report]:
-        return Exit(Report(n=42))
-
-    async def doomed(ctx: StepContext, report: Report) -> Report:
-        doomed_attempts.append(1)
-        if len(doomed_attempts) == 1:
-            raise RuntimeError("sibling branch failure")
-        return Report(n=2)
-
-    async def tail(ctx: StepContext, from_b: object, from_doomed: Report) -> Report:
+    async def join(ctx: StepContext, from_b: object, from_doomed: Report) -> Report:
+        # A deterministic gate, not an ordering assumption between branches:
+        # entering the join before doomed returns is itself the defect.
+        assert doomed_done, "the multi-parent join fired before doomed completed"
         ran.append("tail")
         return Report(n=7)
-
-    app = WorkflowApp()
-
-    @app.workflow("exit_skip_multi_parent_join")
-    def _flow() -> Promise[object]:
-        a = step(head, Ingest(doc_id="d1"), key="a")
-        b = step(early_exit, a, key="b")
-        d = step(doomed, a, key="doomed", max_attempts=1)
-        sink(d)
-        return build(step(tail, b, d, key="tail"))
-
-    runner = FlowRunner(app.get("exit_skip_multi_parent_join"), wf_pool, wf_schema)
-    flow_id = (await runner.create_flow()).flow_id
-    assert await runner.drive(flow_id) == "terminal"
-    assert ran == []
-
-    async def _row() -> dict[str, Any]:
-        row = await wf_conn.fetchrow(
-            f'SELECT status::text AS status, deps_pending, metadata FROM "{wf_schema}".jobs '
-            "WHERE step_key = 'tail' AND (metadata->>'flow_id')::uuid = $1",
-            flow_id,
-        )
-        assert row is not None
-        metadata = row["metadata"]
-        return {
-            "status": row["status"],
-            "deps_pending": row["deps_pending"],
-            "metadata": json.loads(metadata) if isinstance(metadata, str) else metadata,
-        }
-
-    at_rest = await _row()
-    assert at_rest["status"] == "succeeded", at_rest
-
-    assert await runner.retry_node(flow_id, "doomed", principal="op-1", reason="resume") is True
-    rearmed = await _row()
-    assert rearmed["status"] == "pending", rearmed
-    assert rearmed["deps_pending"] == 1, rearmed
-    assert rearmed["metadata"].get("blocking_reason") == "join", rearmed
-
-    async def _no_sweep(*args: Any, **kwargs: Any) -> Any:
-        return None
-
-    monkeypatch.setattr(sweep_mod, "sweep_join_rederive", _no_sweep)
-    await runner.drive(flow_id, max_ticks=40)
-    assert ran == ["tail"], ran
-
-
-async def test_transitive_skipped_chain_rearms_in_dependency_order(
-    wf_conn: asyncpg.Connection,
-    wf_schema: str,
-    wf_pool: asyncpg.Pool,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``b(Exit) -> c -> d``: the skip owes nothing, and the re-arm owes only ``c``.
-
-    Both descendants rest at zero after the exit skip. Retrying a sibling then
-    re-arms both in the one statement: ``c`` (its only parent ``b`` is
-    terminal) owes nothing and runs, ``d`` owes ``c`` and must wait for it.
-    """
-    import taskq.workflows._sweep as sweep_mod
-    from taskq.workflows import sink
-
-    ran: list[str] = []
-    doomed_attempts: list[int] = []
-
-    async def head(ctx: StepContext, params: Ingest) -> Report:
-        return Report(n=1)
-
-    async def early_exit(ctx: StepContext, report: Report) -> Exit[Report]:
-        return Exit(Report(n=42))
 
     async def middle(ctx: StepContext, carried: object) -> Report:
         ran.append("c")
@@ -1194,23 +969,33 @@ async def test_transitive_skipped_chain_rearms_in_dependency_order(
         return Report(n=4)
 
     async def doomed(ctx: StepContext, report: Report) -> Report:
+        nonlocal doomed_done
         doomed_attempts.append(1)
         if len(doomed_attempts) == 1:
             raise RuntimeError("sibling branch failure")
+        doomed_done = True
         return Report(n=2)
 
     app = WorkflowApp()
 
-    @app.workflow("exit_skip_transitive_chain")
+    @app.workflow(f"exit_skip_rearm_{shape}")
     def _flow() -> Promise[object]:
         a = step(head, Ingest(doc_id="d1"), key="a")
         b = step(early_exit, a, key="b")
+        if shape == "single":
+            result = step(tail, b, key="tail")
+            sink(step(doomed, a, key="doomed", max_attempts=1))
+            return build(result)
+        if shape == "multi":
+            sibling = step(doomed, a, key="doomed", max_attempts=1)
+            sink(sibling)
+            return build(step(join, b, sibling, key="tail"))
         c = step(middle, b, key="c")
-        d = step(last, c, key="d")
+        result = step(last, c, key="d")
         sink(step(doomed, a, key="doomed", max_attempts=1))
-        return build(d)
+        return build(result)
 
-    runner = FlowRunner(app.get("exit_skip_transitive_chain"), wf_pool, wf_schema)
+    runner = FlowRunner(app.get(f"exit_skip_rearm_{shape}"), wf_pool, wf_schema)
     flow_id = (await runner.create_flow()).flow_id
     assert await runner.drive(flow_id) == "terminal"
     assert ran == []
@@ -1232,25 +1017,34 @@ async def test_transitive_skipped_chain_rearms_in_dependency_order(
         return out
 
     at_rest = await _rows()
-    for key in ("c", "d"):
+    for key in ("c", "d") if shape == "transitive" else ("tail",):
         assert at_rest[key]["status"] == "succeeded", at_rest
-        assert at_rest[key]["deps_pending"] == 0, at_rest
+        assert at_rest[key]["deps_pending"] == (1 if shape == "multi" else 0), at_rest
 
     assert await runner.retry_node(flow_id, "doomed", principal="op-1", reason="resume") is True
     rearmed = await _rows()
-    assert rearmed["c"]["status"] == "pending", rearmed
-    assert rearmed["c"]["deps_pending"] == 0, rearmed
-    assert "blocking_reason" not in rearmed["c"]["metadata"], rearmed
-    assert rearmed["d"]["status"] == "pending", rearmed
-    assert rearmed["d"]["deps_pending"] == 1, rearmed
-    assert rearmed["d"]["metadata"].get("blocking_reason") == "join", rearmed
+    if shape == "transitive":
+        assert rearmed["c"]["status"] == "pending", rearmed
+        assert rearmed["c"]["deps_pending"] == 0, rearmed
+        assert "blocking_reason" not in rearmed["c"]["metadata"], rearmed
+        assert rearmed["d"]["status"] == "pending", rearmed
+        assert rearmed["d"]["deps_pending"] == 1, rearmed
+        assert rearmed["d"]["metadata"].get("blocking_reason") == "join", rearmed
+    else:
+        expected_deps = 1 if shape == "multi" else 0
+        assert rearmed["tail"]["status"] == "pending", rearmed
+        assert rearmed["tail"]["deps_pending"] == expected_deps, rearmed
+        if expected_deps:
+            assert rearmed["tail"]["metadata"].get("blocking_reason") == "join", rearmed
+            assert ran == [] and not doomed_done
 
     async def _no_sweep(*args: Any, **kwargs: Any) -> Any:
         return None
 
     monkeypatch.setattr(sweep_mod, "sweep_join_rederive", _no_sweep)
     await runner.drive(flow_id, max_ticks=40)
-    assert ran == ["c", "d"], ran
+    expected_ran = ["c", "d"] if shape == "transitive" else ["tail"]
+    assert ran == expected_ran, ran
 
 
 _ = asyncpg  # the pins drive through the runner (the pool fixtures carry the import's shape)

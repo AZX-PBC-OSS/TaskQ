@@ -140,14 +140,20 @@ def _summary(row: dict[str, Any]) -> dict[str, Any]:
     return row["result"]["value"]
 
 
-async def _tick_leaves(
-    runner: FlowRunner, flow_id: JobId, count: int, conn: asyncpg.Connection, schema: str
+async def _tick_nodes(
+    runner: FlowRunner,
+    flow_id: JobId,
+    count: int,
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    key: str = "leaf",
 ) -> None:
     for _ in range(100):
-        if len(_by(await _rows(conn, schema, flow_id), "leaf")) == count:
+        if len(_by(await _rows(conn, schema, flow_id), key)) == count:
             return
         await runner.tick(flow_id)
-    raise AssertionError(f"expected {count} leaf rows")
+    raise AssertionError(f"expected {count} {key} rows")
 
 
 async def test_branching_chain_arms_and_settles_barrier_exactly_once(
@@ -184,6 +190,17 @@ async def test_branching_chain_arms_and_settles_barrier_exactly_once(
     assert (armed["status"], armed["deps_pending"]) == ("pending", 1)
     assert armed["metadata"]["blocking_reason"] == "chain_barrier"
 
+    # The armed barrier and its downstream consumer are exactly two blocked
+    # nodes for THIS workflow; other fixture rows cannot inflate the gauge.
+    from taskq.workflows._sql_status import WORKFLOW_PROGRESS_SQL
+
+    blocked = await wf_conn.fetchval(
+        f"SELECT count FROM ({WORKFLOW_PROGRESS_SQL.format(schema=wf_schema)}) progress "
+        "WHERE workflow = $1 AND state = 'blocked'",
+        "barrier_branch",
+    )
+    assert blocked == 2, blocked
+
     assert await runner.drive(flow_id, tick=0.0, max_ticks=200) == "terminal"
     rows = await _rows(wf_conn, wf_schema, flow_id)
     barrier = _by(rows, _BARRIER)[0]
@@ -201,6 +218,30 @@ async def test_branching_chain_arms_and_settles_barrier_exactly_once(
     }
     assert _by(rows, "__flow__")[0]["status"] == "succeeded"
 
+    # A second flow over the same branching chain loses record 40_000's screen
+    # row while its enrich row survives: conservation must fail closed.
+    conservation = _runner(
+        "conservation_flow", chain, _source(chain, [recs[0], recs[2]]), wf_pool, wf_schema
+    )
+    lost_flow = (await conservation.create_flow()).flow_id
+    await _tick_nodes(conservation, lost_flow, 2, wf_conn, wf_schema, key="enrich")
+    deleted = await wf_conn.execute(
+        f'DELETE FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'screen' AND map_index = 40000",
+        lost_flow,
+    )
+    assert deleted == "DELETE 1"
+    assert await conservation.drive(lost_flow, tick=0.0, max_ticks=200) == "terminal"
+    lost_rows = await _rows(wf_conn, wf_schema, lost_flow)
+    lost_barrier = _by(lost_rows, _BARRIER)[0]
+    assert (lost_barrier["status"], lost_barrier["error_class"]) == (
+        "failed",
+        "ChainBarrierConservationError",
+    ), lost_barrier
+    assert _by(lost_rows, "__flow__")[0]["status"] == "failed"
+    lost_commit = _by(lost_rows, _COMMIT)[0]
+    assert (lost_commit["status"], lost_commit["result"]) == ("pending", None)
+
 
 async def test_concurrent_leaves_and_epq_fence_race_settle_once(
     wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
@@ -210,7 +251,7 @@ async def test_concurrent_leaves_and_epq_fence_race_settle_once(
         "barrier_race", chain, _source(chain, [{"index": 0}, {"index": 1}]), wf_pool, wf_schema
     )
     flow_id = (await runner.create_flow()).flow_id
-    await _tick_leaves(runner, flow_id, 2, wf_conn, wf_schema)
+    await _tick_nodes(runner, flow_id, 2, wf_conn, wf_schema)
     leaves = [r for r in await runner._claimable(flow_id) if r["step_key"] == "leaf"]  # pyright: ignore[reportPrivateUsage]
     assert len(leaves) == 2
     await asyncio.gather(*(runner._run_node(flow_id, r, run_priority=None) for r in leaves))  # pyright: ignore[reportPrivateUsage]
@@ -291,17 +332,19 @@ async def test_zero_record_source_settles_barrier_with_empty_summary(
     }
 
 
-async def test_failed_chain_step_fences_barrier_without_hanging_or_firing(
+async def test_failed_chain_step_fences_then_operator_retry_reopens_barrier(
     wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
 ) -> None:
+    poisoned = {"index": 1}
+
     async def boom(ctx: StepContext, item: object) -> _Outcome:
-        if isinstance(item, dict) and int(item["index"]) == 1:
+        if isinstance(item, dict) and item == poisoned:
             raise RuntimeError("poison record")
         return _Outcome.OK
 
     chain = _chain("barrier-fail", body=boom, policy=_ONE_SHOT)
     runner = _runner(
-        "barrier_fail", chain, _source(chain, [{"index": 0}, {"index": 1}]), wf_pool, wf_schema
+        "barrier_fail", chain, _source(chain, [{"index": 0}, poisoned]), wf_pool, wf_schema
     )
     flow_id = (await runner.create_flow()).flow_id
     assert await runner.drive(flow_id, tick=0.0, max_ticks=200) == "terminal"
@@ -318,25 +361,6 @@ async def test_failed_chain_step_fences_barrier_without_hanging_or_firing(
     assert _by(rows, _COMMIT)[0]["status"] == "pending"
     assert _by(rows, "__flow__")[0]["status"] == "failed"
 
-
-async def test_operator_retry_reopens_fenced_barrier_and_completes_run(
-    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
-) -> None:
-    poisoned = {"index": 1}
-
-    async def flaky(ctx: StepContext, item: object) -> _Outcome:
-        if isinstance(item, dict) and item == poisoned:
-            raise RuntimeError("transient error")
-        return _Outcome.OK
-
-    chain = _chain("barrier-retry", body=flaky, policy=_ONE_SHOT)
-    runner = _runner(
-        "barrier_retry", chain, _source(chain, [{"index": 0}, poisoned]), wf_pool, wf_schema
-    )
-    flow_id = (await runner.create_flow()).flow_id
-    assert await runner.drive(flow_id, tick=0.0, max_ticks=200) == "terminal"
-    assert _by(await _rows(wf_conn, wf_schema, flow_id), "__flow__")[0]["status"] == "failed"
-
     poisoned.clear()
     assert (
         await retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="leaf") == 1
@@ -348,8 +372,8 @@ async def test_operator_retry_reopens_fenced_barrier_and_completes_run(
     assert await runner.drive(flow_id, tick=0.0, max_ticks=200) == "terminal"
     rows = await _rows(wf_conn, wf_schema, flow_id)
     assert await _fires(wf_conn, wf_schema, _by(rows, _BARRIER)[0]["id"]) == 1
-    s = _summary(_by(rows, _COMMIT)[0])
-    assert (s["emitted_records"], s["succeeded_records"]) == (2, 2)
+    summary = _summary(_by(rows, _COMMIT)[0])
+    assert (summary["emitted_records"], summary["succeeded_records"]) == (2, 2)
     assert _by(rows, "__flow__")[0]["status"] == "succeeded"
 
 
@@ -398,7 +422,7 @@ async def test_healer_sweep_settles_eligible_barrier_after_missed_inline_settle(
     chain = _chain("barrier-healer")
     runner = _runner("barrier_healer", chain, _source(chain, [{"index": 0}]), wf_pool, wf_schema)
     flow_id = (await runner.create_flow()).flow_id
-    await _tick_leaves(runner, flow_id, 1, wf_conn, wf_schema)
+    await _tick_nodes(runner, flow_id, 1, wf_conn, wf_schema)
 
     orig_tx2 = engine_module._run_tx2  # pyright: ignore[reportPrivateUsage]
 
@@ -535,110 +559,3 @@ def test_the_conservation_refusal_is_public_and_lands_deterministically() -> Non
     from taskq.workflows.api._runner_ladder import _deterministic_classes  # pyright: ignore[reportPrivateUsage]  # Why: the registration IS the contract under test.
 
     assert ChainBarrierConservationError in _deterministic_classes()
-
-
-async def test_a_chain_whose_rows_do_not_reconcile_fails_the_barrier_closed(
-    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
-) -> None:
-    """A lost chain row fails the barrier closed instead of handing downstream a
-    partial accounting it would commit."""
-    chain = Chain(
-        name="conservation-chain",
-        start="screen",
-        steps={
-            "screen": Step(
-                body=_ok_leaf,
-                outcomes=_Outcome,
-                route=Route({_Outcome.OK: "enrich", _Outcome.SPARSE: DONE}),
-                policy=_ONE_SHOT,
-            ),
-            "enrich": Step(
-                body=_ok_leaf,
-                outcomes=_Outcome,
-                route=Route({_Outcome.OK: DONE, _Outcome.SPARSE: DONE}),
-                policy=_ONE_SHOT,
-            ),
-        },
-    )
-
-    async def src(ctx: StepContext) -> None:
-        await ctx.emit_batch(
-            [chain_start(chain, {"index": i}, map_index=i, trace_id=f"c-{i}") for i in (0, 1)],
-            cursor={"page": 0},
-        )
-
-    app = WorkflowApp()
-
-    @app.workflow("conservation_flow")
-    def flow() -> Promise[dict[str, object]]:
-        return build(step(_commit, chain_barrier(chain_source(chain, src, key="src")), key=_COMMIT))
-
-    runner = FlowRunner(app.get("conservation_flow"), wf_pool, wf_schema)
-    flow_id = (await runner.create_flow()).flow_id
-    for _ in range(60):
-        await runner.tick(flow_id)
-        if len(_by(await _rows(wf_conn, wf_schema, flow_id), "enrich")) == 2:
-            break
-    else:
-        raise AssertionError("the screen rows never forked their enrich rows")
-
-    # Record 0's SCREEN row is gone while its enrich row survives: the source's
-    # emitted total and the barrier's record groups now disagree.
-    deleted = await wf_conn.execute(
-        f'DELETE FROM "{wf_schema}".jobs '
-        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'screen' AND map_index = 0",
-        flow_id,
-    )
-    assert deleted == "DELETE 1"
-
-    assert await runner.drive(flow_id, tick=0.0, max_ticks=200) == "terminal"
-    rows = await _rows(wf_conn, wf_schema, flow_id)
-    barrier = _by(rows, _BARRIER)[0]
-    assert (barrier["status"], barrier["error_class"]) == (
-        "failed",
-        "ChainBarrierConservationError",
-    ), barrier
-    assert _by(rows, "__flow__")[0]["status"] == "failed"
-    assert (_by(rows, _COMMIT)[0]["status"], _by(rows, _COMMIT)[0]["result"]) == ("pending", None)
-
-
-async def test_a_draining_barrier_and_the_node_behind_it_are_counted_blocked(
-    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
-) -> None:
-    """The alert's operand still sees a healthy draining barrier as blocked work.
-
-    ``TaskQWorkflowBlockedStuck``'s progress gate only suppresses the PAGE, never
-    the gauge: an armed barrier and the node waiting behind it must keep counting
-    under ``state="blocked"`` so a barrier that genuinely stops moving is visible.
-    """
-    from taskq.workflows._sql_status import WORKFLOW_PROGRESS_SQL
-
-    chain = _chain("barrier-blocked-state")
-    runner = _runner(
-        "barrier_blocked_state", chain, _source(chain, [{"index": 0}]), wf_pool, wf_schema
-    )
-    flow_id = (await runner.create_flow()).flow_id
-
-    armed = False
-    rows = await _rows(wf_conn, wf_schema, flow_id)
-    for _ in range(50):
-        await runner.tick(flow_id)
-        rows = await _rows(wf_conn, wf_schema, flow_id)
-        barrier = _by(rows, _BARRIER)
-        leaf = _by(rows, "leaf")
-        if (
-            barrier
-            and barrier[0]["metadata"].get("blocking_reason") == "chain_barrier"
-            and barrier[0]["deps_pending"] >= 1
-            and leaf
-            and leaf[0]["status"] == "pending"
-        ):
-            armed = True
-            break
-    assert armed, [(r["step_key"], r["status"], r["metadata"]) for r in rows]
-
-    states = {
-        str(row["state"]): int(row["count"])
-        for row in await wf_conn.fetch(WORKFLOW_PROGRESS_SQL.format(schema=wf_schema))
-    }
-    assert states.get("blocked", 0) >= 2, states

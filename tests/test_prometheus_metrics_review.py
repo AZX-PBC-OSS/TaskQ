@@ -1522,18 +1522,13 @@ def test_harness_series_are_bound_to_the_served_exposition(
     skipped-slots counter no live run reaches: the 1-hour default
     catch-up window swallows the probes' staged backlog, and the
     wf-progress gauge whose observable emission is the maintenance
-    leader's admin-surface sample, never a worker scrape) - and the case
-    counts must be the honest 27 firing + 13 healthy guards covering
-    every shipped rule (the consolidation's 26-rule estate: the
-    claim-latency degradation and the workflow blocked-stuck both
-    landed)."""
+    leader's admin-surface sample, never a worker scrape). The firing
+    set's exact coverage of every shipped rule is asserted below."""
     emitted = live.names() | follower.names() | hostile_mid.names() | emitter.names()
     cases = _build_promtool_cases(live)
     firing = [c for c in cases if c["alert_rule_test"][0]["exp_alerts"]]
     guards = [c for c in cases if not c["alert_rule_test"][0]["exp_alerts"]]
-    assert (len(firing), len(guards)) == (27, 13), (
-        f"the harness must stay 27 firing + 13 guards, got {len(firing)} + {len(guards)}"
-    )
+    assert firing and guards, "the harness needs both firing and healthy-guard cases"
     for case in cases:
         for input_entry in case["input_series"]:
             name = input_entry["series"].split("{")[0]

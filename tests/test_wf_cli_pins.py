@@ -16,6 +16,7 @@ import sys
 import types
 from asyncio import to_thread
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -647,23 +648,39 @@ def test_post_barrier_flow_dead_advice_matches_whether_retry_can_apply() -> None
     )
     assert "taskq flows retry" not in plain, plain
 
-
-def test_flow_status_deduplicates_retryable_step_keys() -> None:
-    """Failed map/chain rows share a step key; the remedy names that key once."""
+    # Failed map rows share a key; the remedy deduplicates that key and names
+    # only the failed step stamped on this downstream row's fenced barrier.
+    barrier = FlowNodeRow(
+        step_key="src.barrier",
+        status="pending",
+        blocking_reason="failed_parent",
+        failed_step="leaf",
+        post_barrier=True,
+    )
+    commit = replace(row, post_barrier_keys=("src.barrier",))
     nodes = [
         FlowNodeRow(step_key="leaf", status="failed"),
         FlowNodeRow(step_key="leaf", status="failed"),
-        FlowNodeRow(
-            step_key="commit", status="pending", blocking_reason="flow_dead", post_barrier=True
-        ),
+        FlowNodeRow(step_key="unrelated", status="failed"),
+        barrier,
+        commit,
     ]
-
     lines = format_flow_status(run_id="r-9", workflow="import", root_status="failed", nodes=nodes)
     remedy = next(
         line for line in lines if "remedy: taskq flows retry" in line and "<step>" in line
     )
     assert "run: leaf (" in remedy, remedy
-    assert "leaf, leaf" not in remedy, remedy
+    assert "leaf, leaf" not in remedy and "unrelated" not in remedy, remedy
+
+    # Without a failed owner, no run-wide failed sibling makes retry applicable.
+    orphan = replace(barrier, blocking_reason="flow_dead", failed_step=None)
+    lines = format_flow_status(
+        run_id="r-9", workflow="import", root_status="failed", nodes=[nodes[2], orphan, commit]
+    )
+    commit_idx = next(i for i, line in enumerate(lines) if "commit: BLOCKED" in line)
+    commit_section = "\n".join(lines[commit_idx:])
+    assert "taskq flows retry" not in commit_section, commit_section
+    assert "new run_key" in commit_section, commit_section
 
 
 def test_stuck_lines_name_the_undeadlined_hold() -> None:
@@ -964,6 +981,7 @@ async def test_flows_status_prescribes_retry_for_recoverable_post_barrier_flow_d
     post-barrier `flow_dead` row that retry recovers."""
     import enum
     import json
+    from typing import NoReturn
 
     from taskq.retry import RetryPolicy
     from taskq.workflows import (
@@ -992,6 +1010,9 @@ async def test_flows_status_prescribes_retry_for_recoverable_post_barrier_flow_d
     async def _commit(ctx: StepContext, summary: ChainBarrierSummary) -> dict[str, object]:
         return summary.model_dump()
 
+    async def _unrelated_failure(ctx: StepContext) -> NoReturn:
+        raise RuntimeError("an independent branch failed too")
+
     chain = Chain(
         name="cli-post-barrier-flow-dead",
         start="leaf",
@@ -1019,7 +1040,10 @@ async def test_flows_status_prescribes_retry_for_recoverable_post_barrier_flow_d
     @app_obj.workflow("cli_post_barrier_flow_dead")
     def _flow() -> Promise[dict[str, object]]:
         src = chain_source(chain, _src, key="src")
-        return build(step(_commit, chain_barrier(src), key="commit"))
+        return build(
+            step(_commit, chain_barrier(src), key="commit"),
+            step(_unrelated_failure, key="unrelated", max_attempts=1),
+        )
 
     flow_runner = FlowRunner(app_obj.get("cli_post_barrier_flow_dead"), wf_pool, wf_schema)
     flow_id = (await flow_runner.create_flow()).flow_id
@@ -1042,9 +1066,9 @@ async def test_flows_status_prescribes_retry_for_recoverable_post_barrier_flow_d
         }
 
     before = await _rows_by_key()
-    assert before["__flow__"]["status"] == "failed"
     assert before["src.barrier"]["metadata"]["blocking_reason"] == "failed_parent"
-    assert before["commit"]["metadata"]["blocking_reason"] == "flow_dead"
+    assert before["src.barrier"]["metadata"]["failed_step"] == "leaf"
+    assert before["unrelated"]["status"] == "failed"
 
     cli_result = await to_thread(runner.invoke, app, ["flows", "status", str(flow_id)])
     assert cli_result.exit_code == 0, cli_result.output
@@ -1055,13 +1079,13 @@ async def test_flows_status_prescribes_retry_for_recoverable_post_barrier_flow_d
         await retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="leaf") == 1
     )
     after = await _rows_by_key()
-    assert after["__flow__"]["status"] == "running"
-    assert after["src.barrier"]["metadata"]["blocking_reason"] == "chain_barrier"
-    assert after["commit"]["metadata"]["blocking_reason"] == "join"
+    assert after["unrelated"]["status"] == "failed"
 
     commit_idx = output.find("commit: BLOCKED — flow_dead")
     assert commit_idx != -1, output
     barrier_idx = output.find("src.barrier:", commit_idx)
     commit_section = output[commit_idx:barrier_idx] if barrier_idx != -1 else output[commit_idx:]
     assert "taskq flows retry" in commit_section, commit_section
+    assert "status='failed' step(s) on this run: leaf" in commit_section, commit_section
+    assert "unrelated" not in commit_section, commit_section
     assert "hand UPDATE" not in commit_section, commit_section

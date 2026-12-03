@@ -56,16 +56,18 @@ async def _escalation_event_count(conn: asyncpg.Connection, schema: str, job_id:
     return int(count or 0)
 
 
-class _FailingController:
-    """Stands in for a tick whose second job's write blows up the transaction."""
+class _TickController:
+    """One deterministic tick, optionally failing its in-transaction write."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, fails: bool = False) -> None:
+        self.fails = fails
         self.in_tx_entered = asyncio.Event()
         self.post_tx_calls = 0
 
     async def run_in_tx(self, conn: asyncpg.Connection) -> None:
         self.in_tx_entered.set()
-        raise asyncpg.PostgresConnectionError("second job's phase-2 write failed")
+        if self.fails:
+            raise asyncpg.PostgresConnectionError("second job's phase-2 write failed")
 
     async def run_post_tx(self) -> None:
         self.post_tx_calls += 1
@@ -108,28 +110,19 @@ async def unbudgeted_heartbeat_pool(clean_jobs_app: JobsApp) -> AsyncIterator[Jo
         await unbudgeted.close()
 
 
-class _HealthyController:
-    """Control: a controller whose tick commits normally."""
-
-    def __init__(self) -> None:
-        self.in_tx_entered = asyncio.Event()
-        self.post_tx_calls = 0
-
-    async def run_in_tx(self, conn: asyncpg.Connection) -> None:
-        self.in_tx_entered.set()
-
-    async def run_post_tx(self) -> None:
-        self.post_tx_calls += 1
-
-
-async def _one_tick(deps: object, controller: _FailingController | _HealthyController) -> None:
+async def _one_tick(
+    deps: object,
+    controller: _TickController,
+    *,
+    worker_id: UUID | None = None,
+) -> None:
     """Drive heartbeat_loop through exactly one tick with *controller*."""
     deps.settings.heartbeat_interval = 0.05  # pyright: ignore[reportAttributeAccessIssue]  # Why: WorkerDeps carries the loaded WorkerSettings; shortening the interval keeps the test fast
     shutdown = asyncio.Event()
     task = asyncio.create_task(
         heartbeat_loop(
             deps,  # pyright: ignore[reportArgumentType]  # Why: real WorkerDeps from the clean_jobs_app fixture, typed as object here to keep the helper signature short
-            new_uuid(),
+            worker_id or new_uuid(),
             shutdown,
             cancel_controller=controller,  # pyright: ignore[reportArgumentType]  # Why: structural CancelController stub
         )
@@ -141,17 +134,10 @@ async def _one_tick(deps: object, controller: _FailingController | _HealthyContr
         await asyncio.wait_for(task, timeout=10.0)
 
 
-async def test_run_post_tx_runs_even_when_the_tick_transaction_fails(
-    clean_jobs_app: JobsApp,
-) -> None:
-    """Phase-3 work queued before the error must still be drained."""
-    controller = _FailingController()
-    await _one_tick(clean_jobs_app.deps, controller)
-    assert controller.post_tx_calls >= 1, "run_post_tx was skipped on a failing tick"
-
-
-async def test_run_post_tx_runs_on_a_healthy_tick(clean_jobs_app: JobsApp) -> None:
-    controller = _HealthyController()
+@pytest.mark.parametrize("fails", [False, True], ids=["healthy", "failing"])
+async def test_run_post_tx_runs_after_every_tick(clean_jobs_app: JobsApp, fails: bool) -> None:
+    """Phase-3 work drains after both committed and rolled-back ticks."""
+    controller = _TickController(fails=fails)
     await _one_tick(clean_jobs_app.deps, controller)
     assert controller.post_tx_calls >= 1
 
@@ -290,14 +276,14 @@ async def test_failed_abandon_keeps_the_job_registered_for_a_retry(
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_rolled_back_heartbeat_tick_publishes_no_lease_renewal_skip_telemetry(
+@pytest.mark.parametrize("committed", [False, True], ids=["rolled-back", "committed"])
+async def test_lease_renewal_skip_telemetry_follows_the_tick_commit(
     unbudgeted_heartbeat_pool: JobsApp,
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
+    committed: bool,
 ) -> None:
-    """When a heartbeat tick's transaction rolls back after the lock-first
-    renewal skipped a held row, neither the ``lease_renewal_skipped`` counter
-    nor the ``heartbeat-lease-renewal-skipped`` warning may be emitted."""
+    """A skipped row publishes exactly one at-risk warning only after commit."""
     from datetime import timedelta
 
     import structlog.testing
@@ -318,11 +304,9 @@ async def test_rolled_back_heartbeat_tick_publishes_no_lease_renewal_skip_teleme
 
     deps = unbudgeted_heartbeat_pool.deps
     schema = module_pg_schema.schema_name
-    deps.settings.heartbeat_interval = 0.05
     deps.settings.lock_lease = 2.0
     deps.settings.heartbeat_command_timeout = 1.0
     deps.settings.max_heartbeat_failures = 1
-
     async with deps.worker_pool.acquire() as setup_conn:
         worker_id, job_id = await create_workered_running_job(
             setup_conn,
@@ -334,109 +318,29 @@ async def test_rolled_back_heartbeat_tick_publishes_no_lease_renewal_skip_teleme
     tx = blocker.transaction()
     await tx.start()
     try:
-        # Hold the row's write lock so the renewal's SKIP LOCKED steps over it.
+        # Hold the row's write lock so renewal's SKIP LOCKED steps over it.
         await blocker.execute(
             f'UPDATE "{schema}".jobs SET metadata = metadata WHERE id = $1',  # noqa: S608
             job_id,
         )
-        failing = _FailingController()
-        shutdown = asyncio.Event()
+        controller = _TickController(fails=not committed)
         with structlog.testing.capture_logs() as logs:
-            hb_task = asyncio.create_task(
-                heartbeat_loop(deps, worker_id, shutdown, cancel_controller=failing)
-            )
-            await asyncio.wait_for(failing.in_tx_entered.wait(), timeout=10.0)
-            shutdown.set()
-            await asyncio.wait_for(hb_task, timeout=10.0)
+            await _one_tick(deps, controller, worker_id=worker_id)
     finally:
         await tx.rollback()
         await blocker.close()
 
-    assert deps.heartbeat_failures >= 1, "the tick did not fail and roll back as arranged"
     points = counter_data_points(reader, "taskq.heartbeat.lease_renewal_skipped")
     skip_logs = [entry for entry in logs if entry.get("event") == "heartbeat-lease-renewal-skipped"]
-    assert points == [], (
-        "a rolled-back heartbeat tick published lease_renewal_skipped counter points: "
-        f"{[(p.value, dict(p.attributes or {})) for p in points]}"
-    )
-    assert skip_logs == [], (
-        f"a rolled-back heartbeat tick logged heartbeat-lease-renewal-skipped: {skip_logs}"
-    )
+    if not committed:
+        assert deps.heartbeat_failures >= 1, "the tick did not fail and roll back as arranged"
+        assert points == [], f"a rolled-back tick published counter points: {points}"
+        assert skip_logs == [], f"a rolled-back tick logged a skip: {skip_logs}"
+        return
 
-
-async def test_a_committed_beat_counts_the_row_it_skipped_as_at_risk(
-    unbudgeted_heartbeat_pool: JobsApp,
-    module_pg_schema: ModulePgSchema,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The committed-beat half of the same contract: the skip is COUNTED, once
-    per row, under the ``at_risk`` label when its deadline lapses before the
-    next beat can renew it.
-    """
-    from datetime import timedelta
-
-    import structlog.testing
-    from opentelemetry.sdk.metrics import MeterProvider
-    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-
-    import taskq.obs._otel as otel_mod
-    from taskq.testing.otel import counter_data_points
-
-    reader = InMemoryMetricReader()
-    provider = MeterProvider(metric_readers=[reader])
-    meter = provider.get_meter("heartbeat-committed-skip")
-    monkeypatch.setattr(
-        otel_mod,
-        "_lease_renewal_skipped",
-        meter.create_counter("taskq.heartbeat.lease_renewal_skipped", unit="{row}"),
-    )
-
-    deps = unbudgeted_heartbeat_pool.deps
-    schema = module_pg_schema.schema_name
-    deps.settings.heartbeat_interval = 0.05
-    deps.settings.lock_lease = 2.0
-    deps.settings.heartbeat_command_timeout = 1.0
-    deps.settings.max_heartbeat_failures = 1
-
-    async with deps.worker_pool.acquire() as setup_conn:
-        worker_id, job_id = await create_workered_running_job(
-            setup_conn,
-            schema,
-            lock_expires_at=datetime.now(UTC) + timedelta(seconds=0.1),
-        )
-
-    blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
-    tx = blocker.transaction()
-    await tx.start()
-    try:
-        # Hold the row's write lock so the renewal's SKIP LOCKED steps over it.
-        await blocker.execute(
-            f'UPDATE "{schema}".jobs SET metadata = metadata WHERE id = $1',  # noqa: S608
-            job_id,
-        )
-        shutdown = asyncio.Event()
-
-        class _SingleTickController:
-            async def run_in_tx(self, conn: asyncpg.Connection) -> None:
-                del conn
-
-            async def run_post_tx(self) -> None:
-                shutdown.set()
-
-        with structlog.testing.capture_logs() as logs:
-            hb_task = asyncio.create_task(
-                heartbeat_loop(deps, worker_id, shutdown, cancel_controller=_SingleTickController())
-            )
-            await asyncio.wait_for(hb_task, timeout=10.0)
-    finally:
-        await tx.rollback()
-        await blocker.close()
-
-    points = counter_data_points(reader, "taskq.heartbeat.lease_renewal_skipped")
     assert points, "a committed beat that skipped a held row recorded no skip at all"
-    attributed = [dict(p.attributes or {}) for p in points]
+    attributed = [dict(point.attributes or {}) for point in points]
     assert all(attrs.get("at_risk") == "true" for attrs in attributed), attributed
-    assert sum(p.value for p in points) == 1.0, points
-    skip_logs = [entry for entry in logs if entry.get("event") == "heartbeat-lease-renewal-skipped"]
+    assert sum(point.value for point in points) == 1.0, points
     assert skip_logs, "the committed skip was counted but never logged"
     assert skip_logs[0]["skipped_at_risk"] == 1

@@ -2764,6 +2764,26 @@ class TestReclaimExpiredLocksInstance:
             f"the production reclaim door did not bind its configured 120s lease: {remaining}s"
         )
 
+        # A pre-lock_lease settings object follows the same door with the default.
+        from dataclasses import replace
+
+        class _PreLockLeaseSettings:
+            def __init__(self, inner: Any) -> None:
+                object.__setattr__(self, "_inner", inner)
+
+            def __getattr__(self, name: str) -> Any:
+                if name == "lock_lease":
+                    raise AttributeError(name)
+                return getattr(self._inner, name)
+
+        legacy = PostgresBackend(
+            replace(deps, settings=_PreLockLeaseSettings(deps.settings)),
+            clock=SystemClock(),
+            cancellation_grace_period=_CANCEL_GRACE,
+            cleanup_grace_period=_CLEANUP_GRACE,
+        )
+        assert await legacy.reclaim_expired_locks(_CANCEL_GRACE, _CLEANUP_GRACE) == 0
+
     async def test_valid_lock_not_affected(self, clean_jobs_app: JobsApp) -> None:
         """Running job with lock_expires_at in the future is not affected."""
         deps = clean_jobs_app.deps
@@ -2795,29 +2815,3 @@ class TestReclaimExpiredLocksInstance:
         assert row is not None
         assert row["status"] == "running"
         assert row["locked_by_worker"] == worker_id
-
-    async def test_reclaim_expired_locks_falls_back_when_settings_predates_lock_lease(
-        self, clean_jobs_app: JobsApp
-    ) -> None:
-        """A BackendSettings stand-in without `lock_lease` must fall back to the default lease."""
-        from dataclasses import replace
-
-        class _PreLockLeaseSettings:
-            def __init__(self, inner: Any) -> None:
-                object.__setattr__(self, "_inner", inner)
-
-            def __getattr__(self, name: str) -> Any:
-                if name == "lock_lease":
-                    raise AttributeError(name)
-                return getattr(self._inner, name)
-
-        deps = clean_jobs_app.deps
-        shimmed = replace(deps, settings=_PreLockLeaseSettings(deps.settings))
-        backend = PostgresBackend(
-            shimmed,
-            clock=SystemClock(),
-            cancellation_grace_period=_CANCEL_GRACE,
-            cleanup_grace_period=_CLEANUP_GRACE,
-        )
-        reclaimed = await backend.reclaim_expired_locks(_CANCEL_GRACE, _CLEANUP_GRACE)
-        assert reclaimed == 0

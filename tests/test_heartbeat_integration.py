@@ -1146,9 +1146,11 @@ async def test_skip_locked_renewal_steps_over_caller_held_row(
     """SKIP LOCKED renewal skips a caller-held row, renews its sibling, and reports skipped count."""
     from taskq._ids import new_uuid
     from taskq.backend._sql import build_heartbeat_sql
+    from taskq.backend.clock import SystemClock
+    from taskq.backend.postgres import PostgresBackend
     from taskq.worker.heartbeat import _lease_renewal_threshold
 
-    stack, _deps, schema, obs_conn = await _setup_fast(module_pg_schema)
+    stack, deps, schema, obs_conn = await _setup_fast(module_pg_schema)
     blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
     try:
         lease = timedelta(seconds=3.0)
@@ -1156,6 +1158,12 @@ async def test_skip_locked_renewal_steps_over_caller_held_row(
         _, gated_sql, _ = build_heartbeat_sql(schema, renewal_threshold=threshold)
         worker_id = new_uuid()
         await create_worker(obs_conn, schema, worker_id)
+        backend = PostgresBackend(
+            deps,
+            clock=SystemClock(),
+            cancellation_grace_period=timedelta(0),
+            cleanup_grace_period=timedelta(0),
+        )
         expires = datetime.now(UTC) + timedelta(seconds=0.3)
         blocked_id = await create_running_job(
             obs_conn, schema, worker_id, lock_expires_at=expires, with_events=False
@@ -1191,9 +1199,58 @@ async def test_skip_locked_renewal_steps_over_caller_held_row(
             )
             assert free_rem > 2.0
 
+            # The public backend door uses the same SKIP LOCKED behavior.
+            renewed = await asyncio.wait_for(
+                backend.heartbeat_jobs(worker_id, timedelta(seconds=120.0)), timeout=5.0
+            )
+            assert renewed == 1
+            remaining_sql = (
+                "SELECT EXTRACT(epoch FROM (lock_expires_at - clock_timestamp()))::float8 "
+                f'FROM "{schema}".jobs WHERE id = $1'
+            )
+            assert float(await obs_conn.fetchval(remaining_sql, free_id)) > 60.0
+            assert float(await obs_conn.fetchval(remaining_sql, blocked_id)) < 20.0
+
         after = await obs_conn.fetchrow(gated_sql, worker_id, lease, [], threshold, _AT_RISK_GAP_S)
         assert after is not None and int(after["skipped_count"]) == 0
         assert int(after["renewed_count"]) >= 1
+
+        # Fresh worker, same live stack: at-risk classification uses the
+        # earliest of lease and heartbeat deadline, with exact safe/at-risk counts.
+        lease, next_gap = timedelta(seconds=60.0), 12.0
+        threshold = _lease_renewal_threshold(lease, 10.0, 3, 2.0)
+        _, gated_sql, _ = build_heartbeat_sql(schema, renewal_threshold=threshold)
+        worker_id = new_uuid()
+        await create_worker(obs_conn, schema, worker_id)
+        now = datetime.now(UTC)
+        job_ids: list[UUID] = []
+        for hb_s, age_s in ((2, 10.0), (0, 10.0), (-1, 10.0), (2, None)):
+            jid = await create_running_job(
+                obs_conn,
+                schema,
+                worker_id,
+                lock_expires_at=now + timedelta(seconds=120.0),
+                with_events=False,
+            )
+            await obs_conn.execute(
+                f'UPDATE "{schema}".jobs SET heartbeat_timeout = $2, last_heartbeat_at = $3 '
+                "WHERE id = $1",
+                jid,
+                timedelta(seconds=hb_s),
+                None if age_s is None else now - timedelta(seconds=age_s),
+            )
+            job_ids.append(jid)
+        async with blocker.transaction():
+            for jid in job_ids:
+                await _hold_job_row(blocker, schema, jid)
+            renewal = await obs_conn.fetchrow(gated_sql, worker_id, lease, [], threshold, next_gap)
+        assert renewal is not None
+        assert (
+            int(renewal["skipped_count"]),
+            int(renewal["skipped_at_risk_count"]),
+            int(renewal["skipped_safe_count"]),
+        ) == (4, 1, 3)
+        assert float(renewal["skipped_min_remaining_s"]) <= next_gap
     finally:
         await blocker.close()
         await stack.aclose()
@@ -1750,95 +1807,6 @@ async def test_a_cancel_fenced_row_is_abandoned_after_the_window_closed(
             await heartbeat
     finally:
         await obs_conn.close()
-
-
-async def test_public_heartbeat_jobs_skips_locked_rows_and_renews_siblings(
-    clean_jobs_app: JobsApp,
-) -> None:
-    """``PostgresBackend.heartbeat_jobs`` uses SKIP LOCKED and returns exact renewed count."""
-    from taskq._ids import new_uuid
-
-    deps = clean_jobs_app.deps
-    schema = deps.settings.schema_name
-    dsn = str(deps.settings.pg_dsn_direct)
-    obs_conn, blocker = await asyncpg.connect(dsn), await asyncpg.connect(dsn)
-    try:
-        worker_id = new_uuid()
-        await create_worker(obs_conn, schema, worker_id)
-        exp = datetime.now(UTC) + timedelta(seconds=10.0)
-        held_job = await create_running_job(
-            obs_conn, schema, worker_id, lock_expires_at=exp, with_events=False
-        )
-        free_job = await create_running_job(
-            obs_conn, schema, worker_id, lock_expires_at=exp, with_events=False
-        )
-        async with blocker.transaction():
-            await _hold_job_row(blocker, schema, held_job)
-            renewed = await asyncio.wait_for(
-                clean_jobs_app.backend.heartbeat_jobs(worker_id, timedelta(seconds=120.0)),
-                timeout=5.0,
-            )
-            assert renewed == 1
-            rem_q = (
-                "SELECT EXTRACT(epoch FROM (lock_expires_at - clock_timestamp()))::float8 "
-                f'FROM "{schema}".jobs WHERE id = $1'
-            )
-            assert float(await obs_conn.fetchval(rem_q, free_job)) > 60.0
-            assert float(await obs_conn.fetchval(rem_q, held_job)) < 20.0
-    finally:
-        await blocker.close()
-        await obs_conn.close()
-
-
-async def test_skipped_rows_at_risk_classification_uses_earliest_reclaim_deadline(
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    """At-risk classification uses LEAST(lease_remaining, heartbeat_timeout_remaining)."""
-    from taskq._ids import new_uuid
-    from taskq.backend._sql import build_heartbeat_sql
-    from taskq.worker.heartbeat import _lease_renewal_threshold
-
-    schema = module_pg_schema.schema_name
-    lease, next_gap = timedelta(seconds=60.0), 12.0
-    threshold = _lease_renewal_threshold(lease, 10.0, 3, 2.0)
-    _, gated_sql, _ = build_heartbeat_sql(schema, renewal_threshold=threshold)
-    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
-    blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
-    try:
-        worker_id = new_uuid()
-        await create_worker(conn, schema, worker_id)
-        now = datetime.now(UTC)
-        job_ids: list[UUID] = []
-        for hb_s, age_s in ((2, 10.0), (0, 10.0), (-1, 10.0), (2, None)):
-            jid = await create_running_job(
-                conn,
-                schema,
-                worker_id,
-                lock_expires_at=now + timedelta(seconds=120.0),
-                with_events=False,
-            )
-            await conn.execute(
-                f'UPDATE "{schema}".jobs SET heartbeat_timeout = $2, last_heartbeat_at = $3 '
-                "WHERE id = $1",
-                jid,
-                timedelta(seconds=hb_s),
-                None if age_s is None else now - timedelta(seconds=age_s),
-            )
-            job_ids.append(jid)
-        async with blocker.transaction():
-            for jid in job_ids:
-                await _hold_job_row(blocker, schema, jid)
-            renewal = await conn.fetchrow(gated_sql, worker_id, lease, [], threshold, next_gap)
-        assert renewal is not None
-        assert (
-            int(renewal["skipped_count"]),
-            int(renewal["skipped_at_risk_count"]),
-            int(renewal["skipped_safe_count"]),
-        ) == (4, 1, 3)
-        assert float(renewal["skipped_min_remaining_s"]) <= next_gap
-    finally:
-        await blocker.close()
-        await conn.close()
 
 
 async def test_cancel_escalation_skips_caller_held_row_lock(

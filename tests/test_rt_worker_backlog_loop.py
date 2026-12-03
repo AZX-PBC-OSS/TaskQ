@@ -594,20 +594,54 @@ async def test_oldest_due_age_and_by_status_against_real_schema(
     schema = module_pg_schema.schema_name
 
     now = datetime.now(UTC)
-    await _seed_job(
+    due_id = await _seed_job(
         clean_pg_conn, schema, status="scheduled", scheduled_at=now - timedelta(seconds=30)
     )
     await _seed_job(
         clean_pg_conn, schema, status="scheduled", scheduled_at=now + timedelta(hours=1)
     )
     await _seed_job(clean_pg_conn, schema, status="pending", scheduled_at=now)
+    worker = new_uuid()
+    await _seed_running_job(
+        clean_pg_conn,
+        schema,
+        locked_by_worker=worker,
+        lock_expires_at=now - timedelta(seconds=60),
+        actor="resize_image",
+        started_at=now - timedelta(seconds=90),
+    )
+    await _seed_running_job(
+        clean_pg_conn,
+        schema,
+        locked_by_worker=worker,
+        lock_expires_at=now + timedelta(seconds=60),
+        actor="resize_image",
+        started_at=now,
+    )
+    await _seed_running_job(
+        clean_pg_conn,
+        schema,
+        locked_by_worker=None,
+        lock_expires_at=None,
+        actor="send_email",
+        started_at=now,
+    )
+    await _seed_running_job(
+        clean_pg_conn,
+        schema,
+        locked_by_worker=worker,
+        lock_expires_at=now - timedelta(seconds=60),
+        cancel_phase=1,
+        actor="cancelling",
+        started_at=now,
+    )
 
     ctx = _pg_ctx(clean_pg_conn, schema=module_pg_schema.schema_name, is_leader=False)
 
-    by_status, oldest_due, _expired_lease = await _drive_one_sample(ctx)
+    by_status, oldest_due, expired_lease = await _drive_one_sample(ctx)
 
     assert by_status is not None, "the sampler never ran against the real schema"
-    assert by_status == {"scheduled": 2, "pending": 1}, (
+    assert by_status == {"scheduled": 2, "pending": 1, "running": 4}, (
         "the by-status cache must carry every status present - a merged or "
         f"partial split is the promotion-stall invisibility in a new shape: {by_status}"
     )
@@ -616,168 +650,26 @@ async def test_oldest_due_age_and_by_status_against_real_schema(
         "the age must be the seconds since the OLDEST DUE job, ignoring "
         "future-scheduled rows"
     )
-
-
-@pytest.mark.integration
-async def test_oldest_due_age_zero_when_nothing_due(
-    clean_pg_conn: asyncpg.Connection,
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    """Nothing due (only future-scheduled rows): the gauge must read 0.0 -
-    the healthy promotion state - not the future rows' negative age and
-    not a missing sample."""
-    schema = module_pg_schema.schema_name
-
-    now = datetime.now(UTC)
-    await _seed_job(
-        clean_pg_conn, schema, status="scheduled", scheduled_at=now + timedelta(hours=1)
-    )
-
-    ctx = _pg_ctx(clean_pg_conn, schema=module_pg_schema.schema_name, is_leader=False)
-
-    _by_status, oldest_due, _expired_lease = await _drive_one_sample(ctx)
-
-    assert oldest_due == 0.0, f"nothing is due; the gauge must read 0.0, got {oldest_due!r}"
-
-
-@pytest.mark.integration
-async def test_running_lease_expired_counts_only_expired_running_jobs(
-    clean_pg_conn: asyncpg.Connection,
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    """The zombie-running shape is visible: the expired-lease count covers
-    exactly the running rows whose lease is past and that carry no cancel
-    in flight, not future leases, not pending rows, not running rows that
-    hold no lease, and not cancelling rows (the reclaim sweep deliberately
-    waits out the cancel grace ladder for those, so an expired lease
-    mid-cancel is the protocol working, never a zombie the alert should
-    page on).
-
-    A healthy fleet drives this gauge to zero (the reclaim sweep reclaims
-    expired leases within a tick or two of expiry), so a SUSTAINED
-    non-zero reading - the alert this gauge feeds - means reclaim is not
-    draining: work is claimed and stuck while health probes stay green.
-    """
-    schema = module_pg_schema.schema_name
-
-    now = datetime.now(UTC)
-    worker = new_uuid()
-    # One zombie: running, lease 60 s in the past.
-    await _seed_running_job(
-        clean_pg_conn,
-        schema,
-        locked_by_worker=worker,
-        lock_expires_at=now - timedelta(seconds=60),
-    )
-    # Not zombies: a running row with a live future lease…
-    await _seed_running_job(
-        clean_pg_conn,
-        schema,
-        locked_by_worker=worker,
-        lock_expires_at=now + timedelta(seconds=60),
-    )
-    # …a running row holding no lease at all (NULL never satisfies the
-    # bound)…
-    await _seed_running_job(clean_pg_conn, schema, locked_by_worker=None, lock_expires_at=None)
-    # …a running row past its lease but mid-cancel (cancel_phase = 1: the
-    # reclaim sweep's grace ladder owns this row, so the carve-out, not the
-    # lease bound, must exclude it)…
-    await _seed_running_job(
-        clean_pg_conn,
-        schema,
-        locked_by_worker=worker,
-        lock_expires_at=now - timedelta(seconds=60),
-        cancel_phase=1,
-    )
-    # …and a pending row whose lock columns are set (a raced write) -
-    # status, not the columns, gates the zombie shape.
-    await _seed_job(clean_pg_conn, schema, status="pending", scheduled_at=now)
-
-    ctx = _pg_ctx(clean_pg_conn, schema=module_pg_schema.schema_name, is_leader=False)
-
-    _by_status, _oldest_due, expired_lease = await _drive_one_sample(ctx)
-
     assert expired_lease == 1, (
-        f"exactly one running row carries a past lease with no cancel in "
-        f"flight; the gauge read {expired_lease!r} - the zombie-running "
-        "predicate is status='running' AND lock_expires_at < now AND "
-        "cancel_phase = 0, nothing broader and nothing narrower"
+        "only the past-lease running row without cancel in flight is a zombie: "
+        f"got {expired_lease!r}"
     )
-
-
-async def test_running_jobs_are_counted_per_actor(
-    clean_pg_conn: asyncpg.Connection,
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    """taskq.jobs.running is an exact per-actor count of the running
-    population - the capacity view beside the per-process active_jobs
-    gauge: which actors hold the fleet's slots while pending work waits.
-    Pending rows are not in it, and an actor with nothing running is
-    absent rather than reported as 0."""
-    schema = module_pg_schema.schema_name
-    now = datetime.now(UTC)
-    worker = new_uuid()
-    for _ in range(2):
-        await _seed_running_job(
-            clean_pg_conn,
-            schema,
-            locked_by_worker=worker,
-            lock_expires_at=now + timedelta(seconds=60),
-            actor="resize_image",
-        )
-    await _seed_running_job(
-        clean_pg_conn,
-        schema,
-        locked_by_worker=worker,
-        lock_expires_at=now + timedelta(seconds=60),
-        actor="send_email",
-    )
-    await _seed_job(clean_pg_conn, schema, status="pending", scheduled_at=now)
-
-    ctx = _pg_ctx(clean_pg_conn, schema=schema, is_leader=False)
-    running, _ages = await _drive_one_running_sample(ctx)
-
-    assert running == {"resize_image": 2, "send_email": 1}
-
-
-async def test_oldest_running_age_is_per_actor_from_started_at(
-    clean_pg_conn: asyncpg.Connection,
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    """taskq.jobs.oldest_running_age_seconds is the age of each actor's
-    oldest running attempt, measured from started_at by the server clock -
-    the series that shows an attempt outliving what the actor normally
-    takes when nothing (no start_to_close) will end it. An actor with a
-    fresh attempt reads near 0; an actor whose oldest attempt started 90 s
-    ago reads about 90 even though it also has a fresh one."""
-    schema = module_pg_schema.schema_name
-    now = datetime.now(UTC)
-    worker = new_uuid()
-    for started in (now - timedelta(seconds=90), now):
-        await _seed_running_job(
-            clean_pg_conn,
-            schema,
-            locked_by_worker=worker,
-            lock_expires_at=now + timedelta(seconds=60),
-            actor="resize_image",
-            started_at=started,
-        )
-    await _seed_running_job(
-        clean_pg_conn,
-        schema,
-        locked_by_worker=worker,
-        lock_expires_at=now + timedelta(seconds=60),
-        actor="send_email",
-        started_at=now,
-    )
-
-    ctx = _pg_ctx(clean_pg_conn, schema=schema, is_leader=False)
     running, ages = await _drive_one_running_sample(ctx)
-
-    assert running == {"resize_image": 2, "send_email": 1}
-    assert ages is not None and set(ages) == {"resize_image", "send_email"}
+    assert running == {"resize_image": 2, "send_email": 1, "cancelling": 1}
+    assert ages is not None and set(ages) == set(running)
     assert 85.0 <= ages["resize_image"] <= 100.0, ages
     assert 0.0 <= ages["send_email"] <= 10.0, ages
+    assert 0.0 <= ages["cancelling"] <= 10.0, ages
+
+    # Move the only due row into the future: the same real statement reports
+    # an honest healthy zero, not a negative age or an omitted sample.
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".jobs SET scheduled_at = $2 WHERE id = $1',  # noqa: S608  # Why: fixture schema identifier; values are bound.
+        due_id,
+        now + timedelta(hours=2),
+    )
+    _by_status, oldest_due, _expired_lease = await _drive_one_sample(ctx)
+    assert oldest_due == 0.0, oldest_due
 
 
 # ── the armed chain-barrier gauges ───────────────────────────────────────
@@ -835,64 +727,27 @@ async def test_the_armed_barrier_gauges_report_an_exact_count_and_oldest_age(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """Armed-barrier gauges report exact count and oldest ``created_at`` age in one sample."""
+    """Armed-barrier gauges report an empty zero, then exact count and oldest age."""
     schema = module_pg_schema.schema_name
-    await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=120.0)
-    await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=5.0)
-
     ctx = _pg_ctx(clean_pg_conn, schema=schema, is_leader=False)
+    assert await _drive_one_barrier_sample(ctx) == (0, 0.0)
+
+    newer_id = await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=5.0)
+    older_id = await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=120.0)
+    assert newer_id < older_id  # min(created_at), never UUID/id order, owns the age
+
     armed, oldest_age = await _drive_one_barrier_sample(ctx)
 
     assert armed == 2, f"expected 2 armed barriers; got {armed!r}"
     assert oldest_age is not None and 110.0 <= oldest_age <= 140.0, oldest_age
 
-
-@pytest.mark.integration
-async def test_the_armed_barrier_age_uses_created_at_when_id_order_disagrees(
-    clean_pg_conn: asyncpg.Connection,
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    """Oldest armed-barrier age reads ``min(created_at)`` even when UUID order disagrees."""
-    schema = module_pg_schema.schema_name
-    newer_id = await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=5.0)
-    older_id = await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=120.0)
-    assert newer_id < older_id
-
-    ctx = _pg_ctx(clean_pg_conn, schema=schema, is_leader=False)
-    armed, oldest_age = await _drive_one_barrier_sample(ctx)
-
-    assert armed == 2
-    assert oldest_age is not None and 110.0 <= oldest_age <= 140.0, oldest_age
-
-
-@pytest.mark.integration
-async def test_the_armed_barrier_gauges_read_zero_for_an_empty_population(
-    clean_pg_conn: asyncpg.Connection,
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    """An empty armed-barrier population reports (0, 0.0) rather than omitting the sample."""
-    ctx = _pg_ctx(clean_pg_conn, schema=module_pg_schema.schema_name, is_leader=False)
-    armed, oldest_age = await _drive_one_barrier_sample(ctx)
-
-    assert (armed, oldest_age) == (0, 0.0)
-
-
-@pytest.mark.integration
-async def test_the_armed_barrier_sample_can_use_the_covering_walk_index(
-    clean_pg_conn: asyncpg.Connection,
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    """Count and ``min(created_at)`` are index-only on ``jobs_wf_chain_barrier_walk_idx``."""
-    schema = module_pg_schema.schema_name
-    await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=120.0)
+    # The same rows prove the sampler's count/min read is index-only.
     await clean_pg_conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
-    query = _leader_sweeps._QUERY_CHAIN_BARRIERS_ARMED_SQL_TEMPLATE.format(schema=schema)  # pyright: ignore[reportPrivateUsage]  # Why: the production sampler's access path is the contract under test.
-
+    query = _leader_sweeps._QUERY_CHAIN_BARRIERS_ARMED_SQL_TEMPLATE.format(schema=schema)  # pyright: ignore[reportPrivateUsage]
     async with clean_pg_conn.transaction():
         await clean_pg_conn.execute("SET LOCAL enable_seqscan = off")
         rows = await clean_pg_conn.fetch(f"EXPLAIN (ANALYZE) {query}")
     plan = "\n".join(str(row["QUERY PLAN"]) for row in rows)
-
     assert "Index Only Scan using jobs_wf_chain_barrier_walk_idx" in plan, plan
 
 

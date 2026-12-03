@@ -503,6 +503,9 @@ SELECT j.id, j.step_key, j.map_index, j.status, j.deps_pending, j.parent_id,
        -- from an ordinary join whose root died.
        (j.metadata ? 'wf_post_barrier' OR j.metadata ? 'wf_barrier_source')
            AS post_barrier,
+       CASE WHEN jsonb_typeof(j.metadata->'wf_post_barrier') = 'array'
+            THEN ARRAY(SELECT jsonb_array_elements_text(j.metadata->'wf_post_barrier'))
+            ELSE '{}'::text[] END AS post_barrier_keys,
        j.lock_expires_at, j.last_heartbeat_at,
        j.code_version,
        """

@@ -517,43 +517,43 @@ def deferral_metric_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricRea
     return reader
 
 
-async def _seed_deferral_row(conn: object, schema: str, *, actor: str, held: bool) -> UUID:
-    """Seed one expired-lease candidate; *held* sets ``wf_caller_emit_hold``."""
+async def _seed_deferral_row(
+    conn: object, schema: str, *, actor: str, expired_s: float = 10.0
+) -> UUID:
+    """Seed one expired-lease candidate carrying ``wf_caller_emit_hold``."""
     job_id = new_uuid()
-    metadata = (
-        '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f", "wf_caller_emit_hold": true}'
-        if held
-        else '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f"}'
-    )
+    metadata = '{"flow_id": "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f", "wf_caller_emit_hold": true}'
     await conn.execute(  # type: ignore[attr-defined]  # Why: the helper takes the fixture's asyncpg connection.
         f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier, rendered only after apply_pending created it.
         "(id, actor, queue, payload, status, max_attempts, retry_kind, attempt, "
         " scheduled_at, locked_by_worker, lock_expires_at, started_at, step_key, "
         " deps_pending, metadata, fairness_key) "
         "VALUES ($1, $2, 'default', '{}'::jsonb, 'running', 3, 'transient', 1, "
-        " clock_timestamp(), NULL, clock_timestamp() - interval '10 seconds', "
-        " clock_timestamp() - interval '30 seconds', 'source', 0, $3::jsonb, $4)",
+        " clock_timestamp(), NULL, "
+        " clock_timestamp() - make_interval(secs => $4::double precision), "
+        " clock_timestamp() - interval '30 seconds', 'source', 0, $3::jsonb, $5)",
         job_id,
         actor,
         metadata,
+        expired_s,
         "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f",
     )
     return job_id
 
 
 @pytest.mark.integration
-async def test_a_deferral_only_pass_counts_and_logs_and_writes_nothing(
+async def test_deferral_writes_nothing_and_does_not_starve_reclaimable_backlog(
     deferral_metric_reader: InMemoryMetricReader,
     pg_dsn: str,
 ) -> None:
-    """A caller-held candidate is deferred, not reclaimed: returns 0, increments
-    the deferral counter, logs ``recovery_reclaim_deferred``, strips the hold
-    mark, and writes no attempts, events, or wake NOTIFY."""
+    """A held row defers without writes; the next bounded pass reclaims its peer."""
+    import json
+
     import asyncpg
     import structlog
 
     from taskq.backend._sweeps import sweep_expired_locks
-    from taskq.constants import wake_channel
+    from taskq.constants import DEFAULT_CLAIM_LEASE, wake_channel
     from taskq.migrate import apply_pending
 
     schema = f"torc_def_{new_base62()}".lower()
@@ -562,7 +562,7 @@ async def test_a_deferral_only_pass_counts_and_logs_and_writes_nothing(
     try:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await apply_pending(conn, schema=schema)
-        job_id = await _seed_deferral_row(conn, schema, actor="builder", held=True)
+        expired_id = await _seed_deferral_row(conn, schema, actor="builder")
 
         notified: list[object] = []
         listener_notice = asyncio.Event()
@@ -587,79 +587,35 @@ async def test_a_deferral_only_pass_counts_and_logs_and_writes_nothing(
         ], points
         assert any(entry["event"] == "recovery_reclaim_deferred" for entry in logs), logs
         attempts = await conn.fetchval(
-            f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1',  # noqa: S608  # Why: schema is the fixture identifier created above.
-            job_id,
+            f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1',  # noqa: S608
+            expired_id,
         )
         events = await conn.fetchval(
-            f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1',  # noqa: S608  # Why: see above.
-            job_id,
+            f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1',  # noqa: S608
+            expired_id,
         )
         assert (int(attempts), int(events)) == (0, 0), (
             f"deferral must write no attempt or event (attempts={attempts}, events={events})"
         )
         assert (
             await conn.fetchval(
-                f"SELECT metadata ? 'wf_caller_emit_hold' FROM \"{schema}\".jobs WHERE id = $1",  # noqa: S608  # Why: see above.
-                job_id,
+                f"SELECT metadata ? 'wf_caller_emit_hold' FROM \"{schema}\".jobs WHERE id = $1",  # noqa: S608
+                expired_id,
             )
             is False
         ), "deferral must spend the hold mark"
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(listener_notice.wait(), timeout=1.0)
         assert not notified, f"deferral-only pass fired a wake notify: {notified}"
-    finally:
-        if listener is not None:
-            await listener.close()
-        await conn.close()
 
-
-@pytest.mark.integration
-async def test_deferral_only_pass_does_not_report_zero_over_reclaimable_backlog(
-    pg_dsn: str,
-) -> None:
-    """A deferral-filled batch window must not return 0 while leaving an expired row running."""
-    import json
-
-    import asyncpg
-
-    from taskq.backend._sweeps import sweep_expired_locks
-    from taskq.constants import DEFAULT_CLAIM_LEASE
-    from taskq.migrate import apply_pending
-
-    schema = f"torc_defwin_{new_base62()}".lower()
-    conn = await asyncpg.connect(pg_dsn)
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(conn, schema=schema)
-
-        async def _seed_expired(*, expired_s: float, marked: bool) -> UUID:
-            job_id = new_uuid()
-            flow_id = new_uuid()
-            metadata = (
-                json.dumps({"flow_id": str(flow_id), "wf_caller_emit_hold": True})
-                if marked
-                else "{}"
-            )
-            await conn.execute(
-                f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: fixture schema identifier created above.
-                "(id, actor, queue, payload, status, max_attempts, retry_kind, attempt, "
-                " scheduled_at, locked_by_worker, lock_expires_at, started_at, step_key, "
-                " deps_pending, metadata, fairness_key) "
-                "VALUES ($1, 'builder', 'default', '{}'::jsonb, 'running', 3, 'transient', 1, "
-                " clock_timestamp(), NULL, "
-                " clock_timestamp() - make_interval(secs => $4::double precision), "
-                " clock_timestamp() - interval '30 seconds', $5, 0, $2::jsonb, $3)",
-                job_id,
-                metadata,
-                str(flow_id) if marked else None,
-                expired_s,
-                "source" if marked else None,
-            )
-            return job_id
-
-        marked_id = await _seed_expired(expired_s=100.0, marked=True)
-        expired_id = await _seed_expired(expired_s=10.0, marked=False)
-
+        # Deferral renewed the first row's lease; re-expire that now-unmarked
+        # row as backlog. A newly marked row fills the one-row candidate window.
+        await conn.execute(
+            f"UPDATE \"{schema}\".jobs SET lock_expires_at = clock_timestamp() - interval '10 seconds' "  # noqa: S608  # Why: fixture-created schema identifier; the job id is bound.
+            "WHERE id = $1",
+            expired_id,
+        )
+        marked_id = await _seed_deferral_row(conn, schema, actor="builder", expired_s=100.0)
         swept = await sweep_expired_locks(
             conn,  # type: ignore[arg-type]  # Why: asyncpg.Connection satisfies ConnLike.
             _GRACE,
@@ -667,9 +623,8 @@ async def test_deferral_only_pass_does_not_report_zero_over_reclaimable_backlog(
             schema=schema,
             batch_size=1,
         )
-
         marked_row = await conn.fetchrow(
-            f"SELECT status::text AS status, metadata, "  # noqa: S608  # Why: fixture schema identifier created above.
+            f"SELECT status::text AS status, metadata, "  # noqa: S608
             "EXTRACT(epoch FROM (lock_expires_at - clock_timestamp())) AS remaining_s "
             f'FROM "{schema}".jobs WHERE id = $1',
             marked_id,
@@ -687,13 +642,13 @@ async def test_deferral_only_pass_does_not_report_zero_over_reclaimable_backlog(
             < float(marked_row["remaining_s"])
             <= DEFAULT_CLAIM_LEASE.total_seconds() + 1.0
         )
-
         behind_status = await conn.fetchval(
-            f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture schema identifier created above.
+            f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # noqa: S608
             expired_id,
         )
-        assert swept != 0 or behind_status != "running", (
-            "deferral-only pass returned 0 while leaving an expired unmarked row running"
-        )
+        assert swept == 1, swept
+        assert behind_status == "pending", behind_status
     finally:
+        if listener is not None:
+            await listener.close()
         await conn.close()
