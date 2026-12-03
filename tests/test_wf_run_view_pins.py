@@ -68,10 +68,6 @@ The behaviors held:
 * the head-stamp law's own verifier
   (``scripts/verify_evidence_heads.py``) reds on the committed
   ``.measurements/runs`` at the head (unstamped + stale live claims).
-* ``perf-evidence-workflows-streaming.md``'s emit paragraph
-  cites "max 10.4\u201314.5 ms across the five captured runs"; the capture
-  ``t20-streaming-bands-20261008-052519.json`` carries max 20.569 —
-  the cited range does not cover the evidence.
 """
 
 from __future__ import annotations

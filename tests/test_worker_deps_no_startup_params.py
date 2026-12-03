@@ -7,8 +7,8 @@ parameter: jit``) fails every connect through it: with a single
 pools (``init_size=1``) never come up. The dispatcher pool carried
 ``server_settings={"jit": "off"}`` for exactly that reason's opposite: a
 JIT guard whose measured win had already moved into the statement itself
-(perf-evidence-dispatch.md: the depth oracle passes with JIT enabled on
-a plain connection), leaving the startup parameter pure pooler hazard.
+(the depth oracle passes with JIT enabled on a plain connection), leaving
+the startup parameter pure pooler hazard.
 The guard remains available server-side without any startup packet
 (``ALTER ROLE ... SET jit = off`` / ``?options=-c jit=off``, see
 docs/guides/ops.md §"Database performance knobs").

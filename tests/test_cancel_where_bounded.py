@@ -1564,11 +1564,11 @@ async def test_partial_drain_progress_is_durable_and_a_rerun_resumes(
 # layer 2b: the fixpoint rounds. Mid-drain re-pends behind the
 # keyset cursor, and their termination/cost bound.
 #
-# The keyset cursor that keeps each batch cheap (perf-evidence-bulk-cancel.md)
-# has a blind spot no single pair of passes can close: a matching running row
-# rescheduled mid-drain (crash reclaim → pending, denial snooze → scheduled,
-# shutdown interrupt → pending, consumer retry → scheduled/pending) lands at
-# an id the pending arm's cursor has already passed, and the running arm,
+# The keyset cursor that keeps each batch cheap has a blind spot no single
+# pair of passes can close: a matching running row rescheduled mid-drain
+# (crash reclaim → pending, denial snooze → scheduled, shutdown interrupt →
+# pending, consumer retry → scheduled/pending) lands at an id the pending
+# arm's cursor has already passed, and the running arm,
 # strictly after it, matching only `running AND cancel_phase = 0`, cannot
 # see the re-pended row either.  The pre-rounds drain returned normally with
 # such a row uncancelled, contradicting the "cancels every matching job"

@@ -118,10 +118,12 @@ Nothing here is new law; this page collects the operational invariants.
       `InvalidCachedStatementError` — transient by design, the pool
       re-prepares next tick.
       → [deployment.md](deployment.md#migrations-under-a-running-fleet-what-rides-what-must-wait), [ops.md](ops.md)
-- [ ] **The workflow migrations are ADDITIVE** — no `post_` phase ships
-      for v1; a workflow DDL file declares its lock class in its
-      header (the obligations the loader verifies).
-      → [workflows.md — the schema's own law](workflows.md)
+- [ ] **Workflow schema DDL lands in the pre phase; the fairness-cohort
+      backstop is the post-phase exception.** Each workflow DDL file
+      declares its lock class in its header. Apply
+      `01.00.37_01_post_wf_fairness_cohort_check` only after every worker
+      runs the release that stamps the cohort.
+      → [upgrading.md — the fairness-cohort deploy procedure](upgrading.md#workflow-rows-carry-a-fairness-cohort)
 
 ## The durability story (what you can promise your users)
 

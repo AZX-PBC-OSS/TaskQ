@@ -10,10 +10,9 @@ regression raises even the best round).
 The p99 gate this file once ran (p99 ≤ 50ms) was a lottery, not a gate: it
 failed at 53.88ms on a loaded CI runner with p50 at 20ms - runner noise
 failed it, and a gate that random-fails trains people to ignore it. p95 and
-p99 are still measured and printed for the perf-evidence record
-(``perf-evidence-dispatch.md``), but they are recorded, never gated. The
-structural regressions that matter (the JIT-compile-per-round trap, the
-estimate cascade, a Seq-Scan plan at depth) are pinned exactly and
+p99 are still measured and printed for the record, but they are recorded,
+never gated. The structural regressions that matter (the JIT-compile-per-round
+trap, the estimate cascade, a Seq-Scan plan at depth) are pinned exactly and
 deterministically by the dispatch plan oracles
 (``tests/test_dispatch_*_bound.py``); this benchmark guards the wall-clock
 class, not the plan shape.
@@ -68,7 +67,7 @@ async def test_dispatch_cte_latency_at_10k_pending(
     pre-populates ``actor_config`` with ``max_concurrent=10``, then runs
     the strict-FIFO dispatch CTE in 5 independent rounds (10 warm-up +
     50 measured iterations each). Gate: the best round's p50 stays within
-    the budget; p95/p99 are recorded for the perf-evidence record.
+    the budget; p95/p99 are recorded, never gated.
     """
     deps, backend = jobs_app
 
@@ -157,7 +156,7 @@ async def test_dispatch_cte_latency_at_10k_pending(
     print(f"  Gate: best-round p50 ({best_p50_ms:.2f}ms) ≤ {P50_BUDGET_MS}ms")
     print(
         f"  Recorded, not gated: worst-round p50={worst_p50_ms:.2f}ms, "
-        f"p99 range {min(round_p99_ms):.2f}-{max(round_p99_ms):.2f}ms → perf-evidence-dispatch.md"
+        f"p99 range {min(round_p99_ms):.2f}-{max(round_p99_ms):.2f}ms"
     )
     print("──")
 

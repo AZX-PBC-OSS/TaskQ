@@ -95,10 +95,7 @@ tracked the naive arm's (2.96 vs 3.53, 2.97 vs 2.80, 3.69 vs 3.85) -
 the bound's win is plan-dependent on this codebase's multi-surface
 claim CTE (the spiral's planner-blindness keeps the probes on index
 choices the scalar bound cannot position), which is WHY the cursor
-ships OPT-IN (the settings default is 0). The PR body carries the
-numbers; the isolated-surface measurement (the inner probe alone,
-brandur's original shape: 615 -> 182 buffers at 20k dead) lives in the
-perf-evidence record."""
+ships OPT-IN (the settings default is 0)."""
 
 
 def _percentile(data: list[float], pct: float) -> float:
@@ -165,9 +162,9 @@ async def test_cursor_claim_degrades_less_than_naive_under_pinned_mvcc_horizon(
     jobs_app: tuple[WorkerDeps, PostgresBackend],
 ) -> None:
     """A/B the real claim statements + the shipped candidates probe on a
-    MVCC-pinned, claim-bloated table. Prints both arms' curves for
-    perf-evidence-mvcc-horizon.md; gates the spiral reproduction and the
-    cursor's measured surface, relatively."""
+    MVCC-pinned, claim-bloated table. Prints both arms' curves for the
+    record; gates the spiral reproduction and the cursor's measured surface,
+    relatively."""
     deps, backend = jobs_app
     import asyncpg
 

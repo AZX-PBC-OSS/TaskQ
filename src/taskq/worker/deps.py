@@ -133,8 +133,8 @@ _drain_tasks: set[asyncio.Task[None]] = set()
 # autocommit (one atomic UPDATE ... RETURNING), so there is no transaction
 # for a SET LOCAL to scope to. The measured win never needed the guard
 # anyway: the dispatch statement's estimate cascade is fixed at the source
-# (perf-evidence-dispatch.md: the depth oracle passes with jit enabled on
-# a plain connection), and that oracle
+# (the depth oracle passes with jit enabled on a plain connection), and
+# that oracle
 # (tests/test_dispatch_backlog_depth_bound.py) keeps re-proving it. The
 # slot pool's inherited ``search_path``/``role`` (worker/_bootstrap.py) are
 # the deliberate exception: they are session state a loop-scope connection

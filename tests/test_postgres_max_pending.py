@@ -133,9 +133,9 @@ async def test_count_query_uses_partial_index(
     a real regression here shows up deterministically as a Seq Scan or
     a lost partial-index entry, both pinned by the plan asserts below;
     the sub-ms execution time of one statement on a shared runner is
-    OS / IO-scheduler noise, so it is recorded for the perf-evidence
-    record and never gated (the house pattern from the dispatch
-    benchmark rewrite - never a bare single-shot millisecond gate).
+    OS / IO-scheduler noise, so it is recorded, never gated (the house
+    pattern from the dispatch benchmark rewrite - never a bare
+    single-shot millisecond gate).
     """
     deps, _ = clean_jobs_app
     schema = deps.settings.schema_name

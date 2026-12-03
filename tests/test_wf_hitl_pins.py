@@ -667,8 +667,7 @@ async def test_hold_to_resume_latency_band(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
     """G11c (the third unpinned workflow band — the band is SET from this
-    measurement, then pinned in perf-evidence-workflows.md): send_signal
-    commit → the row claimable."""
+    measurement): send_signal commit → the row claimable."""
     import time
 
     async def hold_body(ctx: StepContext, params: Ingest) -> Any:

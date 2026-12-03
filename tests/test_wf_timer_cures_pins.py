@@ -776,7 +776,11 @@ def test_the_naive_datetime_law_is_documented_at_the_api_face(
     )
     assert "never re-bases" in doc, "the docstring must name the DB's never-re-bases law"
     guide = (Path(__file__).parent.parent / "docs" / "guides" / "workflows.md").read_text()
-    section = " ".join(guide.split("## §4b", 1)[1].split("## §5", 1)[0].split())
+    section = " ".join(
+        guide.split("## The durable timer: the clock is a resolver", 1)[1]
+        .split("## Progress: the nodes report", 1)[0]
+        .split()
+    )
     assert "interpreted as UTC" in section, (
         "the guide's timer section does not carry the naive-datetime law"
     )

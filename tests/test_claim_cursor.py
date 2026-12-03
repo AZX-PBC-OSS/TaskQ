@@ -263,8 +263,8 @@ def test_the_shipped_default_reset_is_the_documented_constant() -> None:
     SETTINGS default is 0 - the opt-in posture: the A/B harness measured
     the cursor's full-path win as plan-dependent on this codebase's
     multi-surface claim CTE, so the bounded-stranding trade ships off
-    (see the settings field's description and the perf-evidence record);
-    the mechanism stays at brandur's cadence for the fleets that opt in."""
+    (see the settings field's description); the mechanism stays at
+    brandur's cadence for the fleets that opt in."""
     assert CLAIM_CURSOR_RESET_SECONDS == 60.0
     clock = _ManualClock()
     cursor = ClaimCursor(clock=clock, jitter=lambda: 1.0)

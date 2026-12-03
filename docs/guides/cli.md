@@ -1502,5 +1502,3 @@ taskq wf cache evict [--address-prefix PREFIX] [--flow RUN_ID] [--step STEP_KEY]
 | `--yes` | `false` | Execute the `DELETE`. Without `--yes`, runs as a dry run only. |
 
 At least one selector (`--address-prefix`, `--flow`, `--step`, or `--all`) is required; invoking `taskq wf cache evict` with no selector exits `1` rather than deleting the table. Combining multiple non-`--all` selectors intersects them (`AND`). Exits `1` if `--flow` is not a valid UUID, if `--step` matches no `wf_cache_hit` receipts, or if the workflow tables have not been migrated yet.
-
-

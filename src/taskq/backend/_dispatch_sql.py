@@ -123,8 +123,7 @@ The geometry below pins each stage to the round's own constants:
   correlated root-blind count is ~93 % and is what arms JIT, at ~19 000
   roots-only or ~32 000 beside a 100k-row backlog, while the
   subtraction's per-round price is ~2.1x at 1 000 live roots and
-  ~3.1-3.5x at 10 000 — measured in
-  docs/design/sql-hotpath-followups.md), never a fleet-wide
+  ~3.1-3.5x at 10 000), never a fleet-wide
   materialization per round and never a
   per-claimed-row recount (O(oversample x cap^2) per round: measured 28/648/2550/10100
   running-index rows at caps 5/25/50/100, ~cap/2 after this CTE).
@@ -140,7 +139,7 @@ The geometry below pins each stage to the round's own constants:
   not rely on estimates at all: they are structural (correlated
   laterals, ORDER BY + LIMIT probes, the one-shot id array), which is
   why this CTE family must never return to subquery LIMITs: the v1
-  experiment in docs/design/sql-hotpath-followups.md under-dispatched
+  experiment under-dispatched
   (2 rows instead of 50) under ``plan_cache_mode = force_generic_plan``
   with them.
 
@@ -320,8 +319,7 @@ logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 # ahead of the routable rows is therefore visited and discarded on every
 # round, and the statement's row work is proportional to that held backlog,
 # not to the round's bound. That is the accepted trade of issue #748 (the
-# fence is what stops a stamped row being re-claimed), priced in
-# perf-evidence-dispatch.md and measured by
+# fence is what stops a stamped row being re-claimed), measured by
 # tests/test_dispatch_fence_hold_backlog_depth.py; the depth contract holds
 # for the population the depth oracles seed (vanilla and routable rows).
 # Rendered per alias by _wf_dispatch_fence; the tokens are substituted in
@@ -382,8 +380,7 @@ _WF_DISPATCH_FENCE_TEMPLATE = """\
               -- ANDed outside the terminal-flow group, so it fences a stamped
               -- escalation row too while its stamp stands. The leg is not
               -- indexable (a Filter after a heap visit) — the accepted
-              -- per-round cost on a standing held backlog, priced in
-              -- perf-evidence-dispatch.md.
+              -- per-round cost on a standing held backlog.
               AND NOT __WF_ALIAS__.metadata ? 'hold'
               AND (SELECT wf_exec.capable FROM wf_exec_capable wf_exec)
               -- THE ROOT-EXISTENCE LEG (fail-closed): the fence requires
@@ -656,8 +653,8 @@ rr_tail_keys AS (
 -- live roots and ~3.1-3.5x at 10 000; the arm itself is ~1 % of the
 -- claim's estimate, and the pre-existing root-blind count (~93 %) is what
 -- arms jit_above_cost, at ~19 000 roots-only or ~32 000 beside a
--- 100k-row pending backlog. The considered-and-declined index lever and
--- the measurement table are in docs/design/sql-hotpath-followups.md.
+-- 100k-row pending backlog. The alternative index lever was considered
+-- and declined on these numbers.
 --
 -- MATERIALIZED is the fence: referenced three times, an inlined CTE
 -- would re-run the counts at every reference site, re-creating the
@@ -695,8 +692,7 @@ capped_running AS MATERIALIZED (
                    -- table. The pre-existing correlated root-blind count is what
                    -- arms jit_above_cost: ~19k roots-only, ~32k with a 100k-row
                    -- pending backlog. Per-round price: ~2.1x at 1k roots,
-                   -- ~3.1-3.5x at 10k
-                   -- (docs/design/sql-hotpath-followups.md has the table).
+                   -- ~3.1-3.5x at 10k.
                    - CASE WHEN live.actor = 'wf'
                           THEN (SELECT count(*) FROM "{schema}".jobs rf
                                 WHERE rf.actor = 'wf'
