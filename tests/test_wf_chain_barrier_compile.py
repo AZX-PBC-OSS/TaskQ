@@ -37,6 +37,7 @@ from taskq.workflows import (
     chain_barrier,
     chain_source,
     chain_start,
+    gather,
     sink,
     step,
 )
@@ -390,9 +391,9 @@ async def test_the_create_arms_the_barrier_and_stamps_its_downstream_family(
     assert by_key["src.barrier"]["status"] == "pending"
     assert by_key["src.barrier"]["deps_pending"] == 1
     assert barrier_meta["blocking_reason"] == "chain_barrier"
-    assert barrier_meta["wf_post_barrier"] is True
+    assert barrier_meta["wf_post_barrier"] == ["src.barrier"]
     commit_meta = _metadata(by_key["commit"]["metadata"])
-    assert commit_meta["wf_post_barrier"] is True
+    assert commit_meta["wf_post_barrier"] == ["src.barrier"]
     # the barrier -> downstream edge is an ORDINARY join arm, not another
     # barrier: the downstream row carries the standard join-wait stamp.
     assert by_key["commit"]["deps_pending"] == 1
@@ -488,7 +489,7 @@ async def test_a_full_width_page_drains_beside_the_barrier_and_its_transitive_fa
     assert by_key["src"]["status"] == "succeeded"
     assert by_key["src.barrier"]["status"] == "pending"
     assert by_key["src.barrier"]["deps_pending"] == 1
-    assert _metadata(by_key["after"]["metadata"])["wf_post_barrier"] is True
+    assert _metadata(by_key["after"]["metadata"])["wf_post_barrier"] == ["src.barrier"]
 
     # And the same run then drains: the records run, the barrier releases, and
     # the post-barrier consumer executes.
@@ -514,11 +515,11 @@ async def test_a_full_width_page_drains_beside_the_barrier_and_its_transitive_fa
 async def test_the_capacity_observation_exempts_only_post_barrier_dependency_waits(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_sql: Any
 ) -> None:
-    """A pending post-barrier row waiting on its dependency is not charged
-    against the run's live capacity; an ordinary join-wait row IS charged, and
-    a post-barrier row whose dependency resolved is live work and is charged
-    too. The exemption is exactly ``pending AND deps_pending > 0 AND
-    wf_post_barrier``."""
+    """A pending post-barrier row waiting on ITS OWN barrier's dependency is
+    not charged against the run's live capacity; an ordinary join-wait row IS
+    charged, and a post-barrier row whose dependency resolved is live work and
+    is charged too. The exemption is exactly ``pending AND deps_pending > 0 AND
+    wf_post_barrier CONTAINS an armed barrier's step key``."""
     from taskq._ids import new_uuid
 
     flow = new_uuid()
@@ -543,9 +544,13 @@ async def test_the_capacity_observation_exempts_only_post_barrier_dependency_wai
             str(flow),
         )
 
-    await seed("src.barrier", 1, {"blocking_reason": "chain_barrier", "wf_post_barrier": True})
+    await seed(
+        "src.barrier",
+        1,
+        {"blocking_reason": "chain_barrier", "wf_post_barrier": ["src.barrier"]},
+    )
     await seed("join", 1, {"blocking_reason": "join"})
-    await seed("post_barrier_ready", 0, {"wf_post_barrier": True})
+    await seed("post_barrier_ready", 0, {"wf_post_barrier": ["src.barrier"]})
 
     observation = await observe_emit_capacity(wf_conn, wf_sql, flow_id=flow)
     # the armed barrier and the ready post-barrier row are exempt/ready; the
@@ -561,6 +566,74 @@ async def test_the_capacity_observation_exempts_only_post_barrier_dependency_wai
     )
     released = await observe_emit_capacity(wf_conn, wf_sql, flow_id=flow)
     assert released.live_rows == 3, released
+
+
+@pytest.mark.integration
+async def test_a_fanin_behind_two_barriers_stays_exempt_until_both_release(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: Any
+) -> None:
+    """A shared downstream wait names BOTH owning barriers.
+
+    Releasing one sibling must not re-charge a fan-in that still cannot run:
+    its owning-key list keeps it exempt through the other armed barrier. Once
+    both release, the same row is ordinary live work and joins the charge.
+    """
+    app = WorkflowApp()
+    left_chain = Chain(
+        name="barrier-shared-left",
+        start="left-leaf",
+        steps={"left-leaf": Step(body=_leaf, outcomes=_Outcome, route=Route({_Outcome.OK: DONE}))},
+    )
+    right_chain = Chain(
+        name="barrier-shared-right",
+        start="right-leaf",
+        steps={"right-leaf": Step(body=_leaf, outcomes=_Outcome, route=Route({_Outcome.OK: DONE}))},
+    )
+
+    @app.workflow("barrier_shared_fanin", max_in_flight=2)
+    def build_flow() -> Promise[list[ChainBarrierSummary]]:
+        left = chain_barrier(chain_source(left_chain, _source_body, key="left"))
+        right = chain_barrier(chain_source(right_chain, _source_body, key="right"))
+        return build(gather([left, right]))
+
+    compiled = app.get("barrier_shared_fanin")
+    flow_id = (await FlowRunner(compiled, wf_pool, wf_schema).create_flow()).flow_id
+    gather_key = next(key for key, node in compiled.nodes.items() if node.kind == "gather")
+    rows = await wf_conn.fetch(
+        f'SELECT step_key, metadata FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    metadata = {row["step_key"]: _metadata(row["metadata"]) for row in rows}
+    owners = ["left.barrier", "right.barrier"]
+    assert metadata[gather_key]["wf_post_barrier"] == owners, metadata[gather_key]
+
+    async def release(barrier: str, *, remaining_dependencies: int) -> None:
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET deps_pending = 0, '
+            "metadata = metadata - 'blocking_reason' "
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = $2",
+            flow_id,
+            barrier,
+        )
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET deps_pending = $3 '
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = $2",
+            flow_id,
+            gather_key,
+            remaining_dependencies,
+        )
+
+    # Two live sources are charged; both armed barriers and their shared wait
+    # are exempt. Releasing only the left barrier adds exactly that barrier.
+    assert (await observe_emit_capacity(wf_conn, wf_sql, flow_id=flow_id)).live_rows == 2
+    await release("left.barrier", remaining_dependencies=1)
+    assert (await observe_emit_capacity(wf_conn, wf_sql, flow_id=flow_id)).live_rows == 3
+
+    # With neither owner armed, the released barriers and their now-ready
+    # fan-in all count beside the sources.
+    await release("right.barrier", remaining_dependencies=0)
+    assert (await observe_emit_capacity(wf_conn, wf_sql, flow_id=flow_id)).live_rows == 5
 
 
 # ── the migration ─────────────────────────────────────────────────────────
@@ -648,3 +721,147 @@ async def test_the_barrier_indexes_apply_on_top_of_the_previous_train(pg_dsn: st
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()
+
+
+@pytest.mark.integration
+async def test_released_barrier_downstream_family_is_charged_beside_armed_sibling_barrier(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+) -> None:
+    """In a two-barrier workflow, releasing barrier A makes A's pending
+    downstream family ordinary live capacity charge even while unrelated
+    sibling barrier B remains armed."""
+    from taskq.workflows.engine import render_workflow_sql
+
+    class _Gate(BaseModel):
+        verdict: str
+
+    async def _leaf_a(ctx: StepContext, item: object) -> _Outcome:
+        del ctx, item
+        return _Outcome.OK
+
+    async def _hold_b(ctx: StepContext, item: object) -> _Outcome:
+        del item
+        await ctx.wait_signal(_Gate, timeout_s=None)
+        return _Outcome.OK
+
+    chain_a = Chain(
+        name="capacity-scope-a",
+        start="leaf-a",
+        steps={"leaf-a": Step(body=_leaf_a, outcomes=_Outcome, route=Route({_Outcome.OK: DONE}))},
+    )
+    chain_b = Chain(
+        name="capacity-scope-b",
+        start="hold-b",
+        steps={"hold-b": Step(body=_hold_b, outcomes=_Outcome, route=Route({_Outcome.OK: DONE}))},
+    )
+
+    async def _emit_a(ctx: StepContext) -> None:
+        await ctx.emit_batch(
+            [chain_start(chain_a, {"index": 0}, map_index=0, trace_id="a-0")],
+            cursor={"page": 0},
+        )
+
+    async def _emit_b(ctx: StepContext) -> None:
+        await ctx.emit_batch(
+            [chain_start(chain_b, {"index": 0}, map_index=0, trace_id="b-0")],
+            cursor={"page": 0},
+        )
+
+    async def _commit_a(ctx: StepContext, summary: ChainBarrierSummary) -> dict[str, object]:
+        del ctx
+        return {"drained": summary.emitted_records}
+
+    async def _after_a(ctx: StepContext, upstream: dict[str, object]) -> dict[str, object]:
+        del ctx
+        return {"tail": upstream}
+
+    app = WorkflowApp()
+
+    @app.workflow("two_barrier_scoped_capacity_flow", max_in_flight=8)
+    def flow() -> Promise[dict[str, object]]:
+        src_a = chain_source(chain_a, _emit_a, key="srcA")
+        barrier_a = chain_barrier(src_a)
+        commit_a = step(_commit_a, barrier_a, key="commitA")
+        after_a = step(_after_a, commit_a, key="afterA")
+
+        src_b = chain_source(chain_b, _emit_b, key="srcB")
+        sink(chain_barrier(src_b))
+        return build(after_a)
+
+    runner = FlowRunner(app.get("two_barrier_scoped_capacity_flow"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, until="held", max_ticks=400) == "held"
+
+    wsql = render_workflow_sql(wf_schema)
+    rows = await wf_conn.fetch(
+        f'SELECT step_key, status, deps_pending, metadata FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key <> '__flow__' ORDER BY id",
+        flow_id,
+    )
+    by_key = {
+        row["step_key"]: {**dict(row), "metadata": json.loads(row["metadata"] or "{}")}
+        for row in rows
+    }
+
+    # Barrier A released (deps_pending=0, marker stripped); barrier B stays armed.
+    assert by_key["srcA.barrier"]["status"] == "pending"
+    assert int(by_key["srcA.barrier"]["deps_pending"]) == 0
+    assert "blocking_reason" not in by_key["srcA.barrier"]["metadata"]
+    assert by_key["srcB.barrier"]["status"] == "pending"
+    assert int(by_key["srcB.barrier"]["deps_pending"]) == 1
+    assert by_key["srcB.barrier"]["metadata"]["blocking_reason"] == "chain_barrier"
+    assert by_key["commitA"]["status"] == "pending" and int(by_key["commitA"]["deps_pending"]) == 1
+    assert by_key["afterA"]["status"] == "pending" and int(by_key["afterA"]["deps_pending"]) == 1
+
+    live_non_root = sum(1 for row in rows if row["status"] in ("pending", "scheduled", "running"))
+    armed = [
+        key
+        for key, row in by_key.items()
+        if row["status"] == "pending"
+        and int(row["deps_pending"]) > 0
+        and (row["metadata"] or {}).get("blocking_reason") == "chain_barrier"
+    ]
+    assert armed == ["srcB.barrier"], armed
+
+    observation = await observe_emit_capacity(wf_conn, wsql, flow_id=flow_id)
+    assert observation.live_rows == live_non_root - len(armed), (
+        "released barrier A's pending downstream family (commitA, afterA) was "
+        f"exempted by sibling armed barrier B: live_rows={observation.live_rows}, "
+        f"expected={live_non_root - len(armed)} "
+        f"(live_non_root={live_non_root}, armed={armed})"
+    )
+
+
+def test_barrier_migration_header_matches_index_build_count_and_static_index_scope() -> None:
+    """The barrier migration's header must state the real build count (4) and
+    must not claim ``jobs_wf_static_step_idx`` is kept tiny by
+    ``map_index IS NULL`` (it indexes every retained static workflow node)."""
+    import re
+
+    by_name = {migration.filename: migration for migration in migrate_mod.discover()}
+    rendered = by_name[BARRIER_MIGRATION].render("taskq")
+    builds = [
+        statement for statement in split_statements(rendered) if "CREATE INDEX" in statement.upper()
+    ]
+    bullets = [line for line in rendered.splitlines() if line.lstrip().startswith("-- * jobs_wf_")]
+
+    count_words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
+    match = re.search(
+        r"\b(one|two|three|four|five|six)\b(?:\s+[a-z-]+){0,2}\s+partial indexes\b",
+        rendered,
+        re.IGNORECASE,
+    )
+    assert match is not None, (
+        "the barrier migration header must state how many partial indexes the file builds"
+    )
+    claimed = count_words[match.group(1).lower()]
+    assert claimed == len(builds) == len(bullets), (
+        f"migration header claims {claimed} partial indexes, but file builds "
+        f"{len(builds)} and documents {len(bullets)}"
+    )
+    assert "keeps it tiny" not in rendered.lower(), (
+        "jobs_wf_static_step_idx indexes every retained static workflow node and "
+        "must not be described as kept tiny by map_index IS NULL"
+    )

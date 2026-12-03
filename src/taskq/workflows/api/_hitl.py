@@ -375,7 +375,11 @@ UPDATE {schema}.jobs
 SET status = 'pending',
     locked_by_worker = NULL,
     lock_expires_at = NULL,
-    metadata = metadata || $2::jsonb,
+    -- The node is parking into a hold: the claim that carried the
+    -- caller-held-page mark is ending, so the mark goes with it (its only
+    -- spenders are the holder's next renewal and the reclaim's one-lease
+    -- grant, neither of which can see this episode again).
+    metadata = (metadata - 'wf_caller_emit_hold') || $2::jsonb,
     scheduled_at = COALESCE($3::timestamptz, scheduled_at),
     budget_paused = CASE WHEN metadata @> '{"kind": "loop"}'::jsonb THEN true ELSE budget_paused END
 WHERE id = $1

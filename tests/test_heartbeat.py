@@ -79,7 +79,13 @@ class FakeConn:
             and "UPDATE" in normalized
             and "SKIP LOCKED" in normalized
         ):
-            return {"renewed_count": 1, "skipped_count": 0, "skipped_min_remaining_s": None}
+            return {
+                "renewed_count": 1,
+                "skipped_count": 0,
+                "skipped_at_risk_count": 0,
+                "skipped_safe_count": 0,
+                "skipped_min_remaining_s": None,
+            }
         raise AssertionError(
             f"FakeConn: no named answer for statement {sql!r} (args {args!r}) - "
             "the fail-closed rule (tests/test_suite_hygiene.py) forbids a "
@@ -2370,7 +2376,13 @@ class _SlowConn(FakeConn):
         if self._fail_on is not None and len(self.statement_calls) == self._fail_on:
             raise asyncpg.PostgresSyntaxError("boom")
         await asyncio.sleep(self._per_statement)
-        return {"renewed_count": 1, "skipped_count": 0, "skipped_min_remaining_s": None}
+        return {
+            "renewed_count": 1,
+            "skipped_count": 0,
+            "skipped_at_risk_count": 0,
+            "skipped_safe_count": 0,
+            "skipped_min_remaining_s": None,
+        }
 
     async def execute(self, sql: str, *args: object) -> str:
         self.statement_calls.append((sql, args))

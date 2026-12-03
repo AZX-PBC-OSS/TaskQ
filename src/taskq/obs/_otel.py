@@ -3540,11 +3540,11 @@ _scheduled_horizon_gauge = get_meter().create_observable_gauge(
 )
 
 
-_chain_barriers_armed: int = 0
-_oldest_armed_barrier_age_s: float = 0.0
+_chain_barriers_armed: int | None = None
+_oldest_armed_barrier_age_s: float | None = None
 
 
-def update_chain_barriers_armed_cache(count: int, oldest_age_s: float) -> None:
+def update_chain_barriers_armed_cache(count: int | None, oldest_age_s: float | None) -> None:
     """Record the armed chain-barrier population and its oldest member's age.
 
     Both operands come from ONE statement in the backlog detector's tick, so
@@ -3554,6 +3554,11 @@ def update_chain_barriers_armed_cache(count: int, oldest_age_s: float) -> None:
     count plateaus during exactly the stall these gauges exist to expose.
     ``oldest_age_s`` is 0.0 for an empty population (no armed barrier has an
     age), matching the twin convention the other backlog operands use.
+
+    ``None`` means the sample could not be read. Both gauges then yield no data
+    point, so the series goes stale instead of exporting a healthy-looking
+    zero during the incident that broke the read (the same
+    empty-not-zero discipline ``taskq.jobs.cancel_pending`` follows).
     """
     global _chain_barriers_armed, _oldest_armed_barrier_age_s
     _chain_barriers_armed = count
@@ -3561,11 +3566,13 @@ def update_chain_barriers_armed_cache(count: int, oldest_age_s: float) -> None:
 
 
 def _observe_chain_barriers_armed(options: CallbackOptions) -> Iterable[Observation]:
-    yield Observation(_chain_barriers_armed)
+    if _chain_barriers_armed is not None:
+        yield Observation(_chain_barriers_armed)
 
 
 def _observe_oldest_armed_barrier_age(options: CallbackOptions) -> Iterable[Observation]:
-    yield Observation(_oldest_armed_barrier_age_s)
+    if _oldest_armed_barrier_age_s is not None:
+        yield Observation(_oldest_armed_barrier_age_s)
 
 
 get_meter().create_observable_gauge(
@@ -3588,7 +3595,10 @@ get_meter().create_observable_gauge(
         "Age of the OLDEST armed chain barrier (now - created_at). Paired "
         "with taskq.workflows.chain_barriers_armed from the same sample, so "
         "a deep-but-moving backlog and a single stuck barrier are "
-        "distinguishable: only the stuck one keeps this age climbing."
+        "distinguishable: a healthy long-running streaming import also "
+        "keeps this climbing while it is armed, so read it against the "
+        "armed count and the run's own progress rather than as a fault on "
+        "its own. A failed sample yields no data point instead of a zero."
     ),
     unit="s",
     callbacks=[_observe_oldest_armed_barrier_age],

@@ -732,14 +732,16 @@ WF_POST_BARRIER_KEY: Final[str] = "wf_post_barrier"
 #: exists to drift: every counted leg derives from these real rows.
 #:
 #: ``is_barrier_wait`` is the ONE exemption from the live charge: a pending
-#: row behind an armed chain barrier, waiting on its reserved dependency, is
+#: row behind an ARMED chain barrier, waiting on its reserved dependency, is
 #: not consuming the chain's materialization capacity — it cannot run until
 #: the barrier fires, and charging it would wedge the barrier when the page
-#: width equals the bound. The create stamps ``wf_post_barrier`` on the
-#: barrier and every static node downstream of it, so only that family is
-#: exempt; every ordinary join-wait row stays charged (the generic join
-#: contract is unchanged). A post-barrier row whose dependencies have
-#: resolved (``deps_pending = 0``) is live work and is charged.
+#: width equals the bound. The create stamps ``wf_post_barrier`` with the step
+#: keys of the barriers each downstream node waits behind, so the exemption is
+#: BARRIER-scoped: releasing one barrier re-charges its own downstream family
+#: even while an unrelated sibling barrier is still armed. A row behind two
+#: barriers names both and stays exempt until the last of them releases. A
+#: post-barrier row whose dependencies have resolved (``deps_pending = 0``) is
+#: live work and is charged.
 #:
 #: This observation runs on the CALLER-OWNED connection too (the bounded
 #: emit's admission), so every operator it resolves — the shared park
@@ -754,6 +756,8 @@ WF_POST_BARRIER_KEY: Final[str] = "wf_post_barrier"
 WF_EMIT_CAPACITY_OBSERVATION_SQL = (
     "WITH observed AS MATERIALIZED (\n"
     "    SELECT\n"
+    "        j.step_key AS step_key,\n"
+    "        j.metadata OPERATOR(pg_catalog.->) '" + WF_POST_BARRIER_KEY + "' AS post_barrier,\n"
     "        (" + _wf_emit_park_predicate_qualified("j") + ") AS is_park,\n"
     "        (j.status OPERATOR(pg_catalog.=) 'pending'\n"
     "         AND j.deps_pending OPERATOR(pg_catalog.>) 0\n"
@@ -779,14 +783,18 @@ WF_EMIT_CAPACITY_OBSERVATION_SQL = (
     "      AND ($2::pg_catalog.uuid IS NULL"
     " OR j.id OPERATOR(pg_catalog.<>) $2::pg_catalog.uuid)\n"
     ")\n"
-    "SELECT pg_catalog.count(*) FILTER (WHERE NOT is_park AND NOT (\n"
-    "           is_barrier_wait\n"
-    "           AND EXISTS (SELECT 1 FROM observed WHERE is_armed_barrier)\n"
+    "SELECT pg_catalog.count(*) FILTER (WHERE NOT o.is_park AND NOT (\n"
+    "           o.is_barrier_wait\n"
+    "           AND pg_catalog.jsonb_typeof(o.post_barrier)"
+    " OPERATOR(pg_catalog.=) 'array'\n"
+    "           AND EXISTS (SELECT 1 FROM observed AS ob\n"
+    "                       WHERE ob.is_armed_barrier\n"
+    "                         AND o.post_barrier OPERATOR(pg_catalog.?) ob.step_key)\n"
     "       )) AS live_rows,\n"
-    "       coalesce(pg_catalog.sum(reservation_width), 0)::pg_catalog.int8"
+    "       coalesce(pg_catalog.sum(o.reservation_width), 0)::pg_catalog.int8"
     " AS reservations,\n"
-    "       pg_catalog.min(park_width) FILTER (WHERE is_park) AS min_waiting_width\n"
-    "FROM observed\n"
+    "       pg_catalog.min(o.park_width) FILTER (WHERE o.is_park) AS min_waiting_width\n"
+    "FROM observed AS o\n"
 )
 
 #: The per-terminal exact-marker existence probe (the event rule's step 1):
@@ -1092,8 +1100,13 @@ WITH params AS (
         attempt = 0,
         assignment_routed = true,
         -- A park strips any stale reservation key: no reservation is valid
-        -- on an exact park (the derived observation's own invariant).
-        metadata = (j.metadata - 'wf_emit_reservation') || jsonb_build_object(
+        -- on an exact park (the derived observation's own invariant). The
+        -- caller-held-page mark goes with it: the page it was frozen at is
+        -- being handed back to the pool, and the mark's spenders (the holder's
+        -- renewal, the reclaim's one-lease grant) must never see a hold whose
+        -- emit already parked.
+        metadata = (j.metadata - 'wf_emit_reservation' - 'wf_caller_emit_hold')
+            || jsonb_build_object(
             'blocking_reason', 'backpressure',
             'wf_source_logical_attempt', (SELECT logical_attempt FROM params),
             'wf_deferral', jsonb_build_object(
@@ -1844,8 +1857,10 @@ deferred AS (
                             ELSE j.snooze_count + 1 END,
         -- THE DEFERRAL STAMP (the run page's visibility — see the block
         -- comment): the signal + the budget face + the disposition's own
-        -- post-attempt ordinal, one derived write.
-        metadata = j.metadata || jsonb_build_object(
+        -- post-attempt ordinal, one derived write. The caller-held-page mark
+        -- is an episode fact of the claim being closed, so it never rides
+        -- into the deferred episode.
+        metadata = (j.metadata - 'wf_caller_emit_hold') || jsonb_build_object(
             'wf_deferral',
             jsonb_build_object(
                 'signal', (SELECT signal_name FROM params),

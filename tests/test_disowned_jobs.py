@@ -310,7 +310,13 @@ class _RecordingConn:
             f"_RecordingConn models the lock-renewal statement only; got {sql[:120]!r}"
         )
         self.fetchrow_calls.append((sql, args))
-        return {"renewed_count": 1, "skipped_count": 0, "skipped_min_remaining_s": None}
+        return {
+            "renewed_count": 1,
+            "skipped_count": 0,
+            "skipped_at_risk_count": 0,
+            "skipped_safe_count": 0,
+            "skipped_min_remaining_s": None,
+        }
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         self.fetch_calls.append((sql, args))
@@ -423,9 +429,9 @@ async def test_heartbeat_excludes_disowned_jobs_from_lease_renewal() -> None:
     renewals = _lease_renewals(conn)
     assert len(renewals) == 1
     sql, args = renewals[0]
-    # $4 is the renewal threshold the loop binds since the gated
-    # renewal: (worker_id, lease, disowned, threshold).
-    assert len(args) == 4 and list(cast(list[UUID], args[2])) == [disowned], (
+    # The loop binds the gated renewal's whole shape since the at-risk split:
+    # (worker_id, lease, disowned, threshold, at_risk_gap_s).
+    assert len(args) == 5 and list(cast(list[UUID], args[2])) == [disowned], (
         f"the lease renewal ran with {args!r}: the disowned ids are not bound, so "
         "the statement still renews every row this worker holds"
     )

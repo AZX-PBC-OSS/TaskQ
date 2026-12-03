@@ -55,6 +55,10 @@ from taskq.workflows._capability import WORKER_BOOT_WORKFLOW_SCHEMA
 pytestmark = pytest.mark.integration
 
 _HEARTBEAT_INTERVAL = 0.5
+# The worst gap between a beat's renewal and the next one (interval + the
+# tick's command budget), which the gated statement binds as $5 to split its
+# skipped rows into at-risk and safe counts.
+_AT_RISK_GAP_S = _HEARTBEAT_INTERVAL + 0.1
 # 3.0 >= the cascade floor 2.8 at the factory defaults (h=0.5, c=0.1);
 # the renewal threshold (2.8) then sits just under the lease, so a crafted
 # row renews on its first beat and every beat after.
@@ -924,6 +928,7 @@ async def test_threshold_gated_renewal_selects_rows_by_remaining_lease(
                 lease,
                 [disowned_id],
                 threshold,
+                _AT_RISK_GAP_S,
             )
             assert renewal is not None
             assert int(renewal["renewed_count"]) == 4, (
@@ -1222,7 +1227,9 @@ async def test_the_lock_first_renewal_steps_over_a_caller_held_row(
             await tx.start()
             await _hold_job_row(blocker, schema, blocked_id)
 
-            renewal = await obs_conn.fetchrow(gated_sql, worker_id, lease, [], threshold)
+            renewal = await obs_conn.fetchrow(
+                gated_sql, worker_id, lease, [], threshold, _AT_RISK_GAP_S
+            )
             assert renewal is not None
             assert int(renewal["renewed_count"]) == 1, dict(renewal)
             assert int(renewal["skipped_count"]) == 1, (
@@ -1276,7 +1283,9 @@ async def test_the_lock_first_renewal_steps_over_a_caller_held_row(
         finally:
             await blocker.close()
 
-        renewed = await obs_conn.fetchrow(gated_sql, worker_id, lease, [], threshold)
+        renewed = await obs_conn.fetchrow(
+            gated_sql, worker_id, lease, [], threshold, _AT_RISK_GAP_S
+        )
         assert renewed is not None
         assert int(renewed["skipped_count"]) == 0, dict(renewed)
         assert int(renewed["renewed_count"]) >= 1, dict(renewed)
@@ -1993,3 +2002,274 @@ async def test_a_cancel_fenced_row_is_abandoned_after_the_window_closed(
             await heartbeat
     finally:
         await obs_conn.close()
+
+
+async def test_heartbeat_renewal_counts_at_risk_and_safe_skipped_rows_separately(
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When one heartbeat beat skips both an at-risk row (remaining lease <=
+    next-beat gap) and a safe row (comfortable remaining lease), the
+    ``taskq.heartbeat.lease_renewal_skipped`` counter must attribute each row
+    individually rather than classifying every skipped row from the beat's
+    minimum remaining lease."""
+    from datetime import UTC
+
+    from taskq._ids import new_uuid
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.testing.otel import counter_data_points
+    from taskq.testing.pg import create_running_job, create_worker
+
+    reader = _patch_skipped_renewal_counter(monkeypatch)
+    stack, deps, schema, obs_conn = await _setup_fast(module_pg_schema)
+    shutdown = asyncio.Event()
+    task: asyncio.Task[None] | None = None
+    try:
+        worker_id = new_uuid()
+        await create_worker(obs_conn, schema, worker_id)
+        now = datetime.now(UTC)
+        # Row A: remaining lease (~0.2s) <= next_beat_gap_s -> at_risk=True.
+        at_risk_job = await create_running_job(
+            obs_conn,
+            schema,
+            worker_id,
+            lock_expires_at=now + timedelta(seconds=0.2),
+            with_events=False,
+        )
+        # Row B: heartbeat_timeout keeps it in the `due` set on every beat,
+        # while its remaining lease (120s) is far above next_beat_gap_s -> at_risk=False.
+        safe_job = await create_running_job(
+            obs_conn,
+            schema,
+            worker_id,
+            lock_expires_at=now + timedelta(seconds=120.0),
+            with_events=False,
+        )
+        await obs_conn.execute(
+            f'UPDATE "{schema}".jobs SET heartbeat_timeout = $2 WHERE id = $1',
+            safe_job,
+            timedelta(seconds=60.0),
+        )
+
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        tx = blocker.transaction()
+        await tx.start()
+        try:
+            await _hold_job_row(blocker, schema, at_risk_job)
+            await _hold_job_row(blocker, schema, safe_job)
+
+            task = asyncio.create_task(
+                heartbeat_loop(deps, worker_id, shutdown),
+                name="heartbeat-mixed-skip-split",
+            )
+            with structlog.testing.capture_logs() as captured:
+                await wait_for_condition(
+                    lambda: any(
+                        entry.get("event") == "heartbeat-tick-success" for entry in captured
+                    ),
+                    description="at least one committed heartbeat beat over the two held rows",
+                    timeout=20.0,
+                )
+            shutdown.set()
+            await asyncio.wait_for(task, timeout=10.0)
+            task = None
+        finally:
+            await tx.rollback()
+            await blocker.close()
+
+        points = counter_data_points(reader, "taskq.heartbeat.lease_renewal_skipped")
+        by_risk: dict[str, int] = {}
+        for point in points:
+            flag = str(dict(point.attributes or {}).get("at_risk"))
+            by_risk[flag] = by_risk.get(flag, 0) + int(point.value)
+
+        assert by_risk.get("true", 0) >= 1 and by_risk.get("false", 0) >= 1, (
+            "mixed skipped beat (1 at-risk row + 1 safe row) must attribute "
+            f"each row separately; got {by_risk!r}"
+        )
+        assert by_risk["true"] == by_risk["false"], (
+            "each committed beat skipped 1 at-risk row and 1 safe row, so "
+            f"both counts must match; got {by_risk!r}"
+        )
+    finally:
+        if task is not None:
+            shutdown.set()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(task, timeout=10.0)
+        await obs_conn.close()
+        await stack.aclose()
+
+
+async def test_consecutive_at_risk_skip_beats_do_not_warn_unboundedly(
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated at-risk skipped beats during a sustained caller hold must keep
+    incrementing the counter on every beat without emitting an unbounded
+    ``heartbeat-lease-renewal-skipped`` WARNING on every single beat."""
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.testing.otel import counter_data_points
+
+    reader = _patch_skipped_renewal_counter(monkeypatch)
+    stack, deps, schema, obs_conn = await _setup_fast(module_pg_schema)
+    shutdown = asyncio.Event()
+    task: asyncio.Task[None] | None = None
+    try:
+        worker_id, blocked_id, _free_id = await _seed_worker_with_two_due_jobs(
+            obs_conn, schema, lease_s=0.3
+        )
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        tx = blocker.transaction()
+        await tx.start()
+        try:
+            await _hold_job_row(blocker, schema, blocked_id)
+            task = asyncio.create_task(
+                heartbeat_loop(deps, worker_id, shutdown),
+                name="heartbeat-skip-warning-throttle",
+            )
+            with structlog.testing.capture_logs() as captured:
+                await wait_for_condition(
+                    lambda: (
+                        sum(
+                            1
+                            for entry in captured
+                            if entry.get("event") == "heartbeat-tick-success"
+                        )
+                        >= 5
+                    ),
+                    description="five committed beats while the at-risk row stays held",
+                    timeout=20.0,
+                )
+            shutdown.set()
+            await asyncio.wait_for(task, timeout=10.0)
+            task = None
+        finally:
+            await tx.rollback()
+            await blocker.close()
+
+        ticks = sum(1 for entry in captured if entry.get("event") == "heartbeat-tick-success")
+        warnings = [
+            entry for entry in captured if entry.get("event") == "heartbeat-lease-renewal-skipped"
+        ]
+        points = counter_data_points(reader, "taskq.heartbeat.lease_renewal_skipped")
+        at_risk_total = sum(
+            int(p.value) for p in points if str(dict(p.attributes or {}).get("at_risk")) == "true"
+        )
+        assert at_risk_total >= ticks, (
+            f"the counter must still count every committed beat: total={at_risk_total}, ticks={ticks}"
+        )
+        assert 1 <= len(warnings) < ticks, (
+            "sustained caller hold emitted a WARNING on every single heartbeat "
+            f"beat ({len(warnings)} warnings across {ticks} ticks); expected "
+            "transition-gated or throttled warning cadence"
+        )
+    finally:
+        if task is not None:
+            shutdown.set()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(task, timeout=10.0)
+        await obs_conn.close()
+        await stack.aclose()
+
+
+async def test_an_idle_recovery_rearms_the_at_risk_warning_for_the_next_hold(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """An idle committed beat is recovery too: the next hold warns on onset.
+
+    The warning throttle must not survive a period in which the worker owed no
+    job DML at all. Otherwise a second, unrelated caller hold beginning within
+    the reminder interval is silently treated as a continuation of the first.
+    """
+    stack, deps, schema, obs_conn = await _setup_fast(module_pg_schema)
+    shutdown = asyncio.Event()
+    task: asyncio.Task[None] | None = None
+    blocker: asyncpg.Connection | None = None
+    try:
+        worker_id, first_held, _free_id = await _seed_worker_with_two_due_jobs(
+            obs_conn, schema, lease_s=0.3
+        )
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        first_tx = blocker.transaction()
+        await first_tx.start()
+        await _hold_job_row(blocker, schema, first_held)
+
+        with structlog.testing.capture_logs() as captured:
+            task = asyncio.create_task(
+                heartbeat_loop(deps, worker_id, shutdown),
+                name="heartbeat-skip-warning-recovery",
+            )
+            await wait_for_condition(
+                lambda: any(
+                    entry.get("event") == "heartbeat-lease-renewal-skipped" for entry in captured
+                ),
+                description="the first held row's onset warning",
+                timeout=20.0,
+            )
+            await first_tx.rollback()
+            # The warning gate is the subject here, not JobDmlWindow's aging.
+            # Settle its already-swept activity through its own transition so
+            # the next committed beat is the idle recovery this test needs.
+            deps.job_dml_window.settle(0.0, swept_at=time.monotonic())
+
+            # Let the loop reach a committed beat that owes no job statement.
+            # That is observable recovery, not a fixed sleep between holds.
+            await wait_for_condition(
+                lambda: (
+                    task.done()
+                    or any(
+                        entry.get("event") == "heartbeat-tick-success"
+                        and entry.get("job_dml_skipped") is True
+                        for entry in captured
+                    )
+                ),
+                description="an idle committed heartbeat after the first hold recovered",
+                timeout=20.0,
+            )
+            if task.done():
+                await task
+            before_second_hold = len(captured)
+
+            second_held = await create_running_job(
+                obs_conn,
+                schema,
+                worker_id,
+                lock_expires_at=datetime.now(UTC) + timedelta(seconds=0.2),
+                with_events=False,
+            )
+            second_tx = blocker.transaction()
+            await second_tx.start()
+            await _hold_job_row(blocker, schema, second_held)
+            deps.job_dml_window.note()
+
+            await wait_for_condition(
+                lambda: any(
+                    entry.get("event")
+                    in (
+                        "heartbeat-lease-renewal-skipped",
+                        "heartbeat-lease-renewal-skipped-benign",
+                    )
+                    and int(entry.get("skipped_at_risk", 0)) > 0
+                    for entry in captured[before_second_hold:]
+                ),
+                description="the second held row's first committed at-risk beat",
+                timeout=20.0,
+            )
+            await second_tx.rollback()
+
+        warnings = [
+            entry for entry in captured if entry.get("event") == "heartbeat-lease-renewal-skipped"
+        ]
+        assert len(warnings) == 2, (
+            "a committed idle beat must reset the onset gate; the unrelated "
+            f"second hold produced no warning of its own: {warnings!r}"
+        )
+    finally:
+        if task is not None:
+            shutdown.set()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(task, timeout=10.0)
+        if blocker is not None:
+            await blocker.close()
+        await obs_conn.close()
+        await stack.aclose()

@@ -1925,11 +1925,11 @@ async def test_a_racing_fence_waiting_on_a_committed_fence_does_not_overwrite_or
 ) -> None:
     """EPQ on the ``fenced`` UPDATE must re-prove the armed marker.
 
-    When a reactive ``failed_parent`` fence commits while a healer ``flow_dead``
-    settle is waiting on the barrier row lock, the waiting settle must see that
+    When a reactive ``failed_parent`` fence commits while another settle is
+    waiting on the barrier row lock, the waiting settle must see that
     the row is no longer armed — leaving the ``failed_parent`` stamp intact and
-    reporting zero fences instead of overwriting it with ``flow_dead`` and
-    double-counting the settlement counter.
+    reporting zero fences instead of overwriting it and double-counting the
+    settlement counter.
     """
     from taskq.testing.assertions import wait_for_condition
     from taskq.workflows._barrier import settle_chain_barriers, stamp_failed_chain_barrier
@@ -1939,7 +1939,7 @@ async def test_a_racing_fence_waiting_on_a_committed_fence_does_not_overwrite_or
         wf_schema,
         root="failed",
         source="succeeded",
-        leaves=["running"],
+        leaves=["failed"],
     )
     wsql = render_workflow_sql(wf_schema)
     flow_id = JobId(
@@ -1948,7 +1948,13 @@ async def test_a_racing_fence_waiting_on_a_committed_fence_does_not_overwrite_or
             barrier_id,
         )
     )
-    failed_leaf_id = JobId(new_uuid())
+    failed_leaf_id = JobId(
+        await wf_conn.fetchval(
+            f'SELECT id FROM "{wf_schema}".jobs '
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'leaf'",
+            flow_id,
+        )
+    )
 
     async with wf_pool.acquire() as fencer, wf_pool.acquire() as healer:
         fencer_tx = fencer.transaction()
@@ -2319,6 +2325,13 @@ async def test_the_release_probe_and_healer_are_index_served_under_held_oldest_x
     ``jobs_wf_chain_barrier_idx``, the drain tail rides
     ``jobs_wf_active_step_idx``, and no plan walks ``jobs`` sequentially.
 
+    The settle is pinned to the ARMED population rather than to one of its two
+    indexes: ``jobs_wf_chain_barrier_idx`` (flow-scoped) and
+    ``jobs_wf_chain_barrier_walk_idx`` (id-ordered) hold the same rows, so which
+    one the planner prices first is cost, never coverage — the property that
+    keeps the settle off a sequential walk (and off the dead live-step
+    entries) is the armed predicate itself.
+
     VERBOSE is load-bearing: a plain EXPLAIN prints the relation UNQUALIFIED
     (``Seq Scan on jobs``, whatever the search_path), so the qualified
     ``{schema}.jobs`` assertions below could never fail without it."""
@@ -2432,7 +2445,15 @@ async def test_the_release_probe_and_healer_are_index_served_under_held_oldest_x
             ("settle", settle_plan),
         ):
             assert f"Seq Scan on {wf_schema}.jobs" not in plan, f"{name} plan walks jobs: {plan}"
-        assert "jobs_wf_chain_barrier_idx" in settle_plan, settle_plan
+        assert (
+            "jobs_wf_chain_barrier_idx" in settle_plan
+            or "jobs_wf_chain_barrier_walk_idx" in settle_plan
+        ), (
+            "the settle must probe jobs through an armed partial index (the "
+            "flow-scoped idx or the id-ordered walk index: the same population, "
+            "and which one the planner prices first is cost, never coverage): "
+            f"{settle_plan}"
+        )
         assert "Index Scan Backward using jobs_wf_active_step_idx" in settle_plan, (
             "the drain tail must seek from the newest row of each chain step key "
             "(the backward scan), not walk the run's dead history first:\n" + settle_plan
@@ -2625,12 +2646,20 @@ async def test_every_settle_outcome_is_counted_apart_by_outcome_and_seat(
 
     from taskq.testing.otel import counter_data_points
     from taskq.workflows._barrier import (
+        BarrierSettle,
+        record_chain_barrier_settlements,
         release_ready_chain_barriers,
         stamp_failed_chain_barrier,
         sweep_chain_barriers,
     )
 
     wsql = render_workflow_sql(wf_schema)
+
+    def _publish(settle: BarrierSettle) -> None:
+        # The settle itself only reports; its counter and log line are published
+        # by the seat's post-commit boundary. There is no transaction to commit
+        # here, so this test plays that boundary explicitly.
+        record_chain_barrier_settlements(settle, schema=wf_schema)
 
     async def _flow_of(barrier_id: JobId) -> JobId:
         return JobId(
@@ -2647,6 +2676,7 @@ async def test_every_settle_outcome_is_counted_apart_by_outcome_and_seat(
         )
         released = await release_ready_chain_barriers(wf_conn, wsql, flow_id=await _flow_of(ready))
         assert released.released == 1
+        _publish(released)
 
         # 2. healer release: the same shape, healed by the sweep arm.
         ready_healed = await _seed_barrier_disposition(
@@ -2654,6 +2684,7 @@ async def test_every_settle_outcome_is_counted_apart_by_outcome_and_seat(
         )
         healed = await sweep_chain_barriers(wf_conn, wsql, batch_size=50)
         assert healed.released == 1
+        _publish(healed)
 
         # 3. failed_parent fence, reactive seat: the chain's source failed and
         #    the finalize that recorded it stamped the barrier.
@@ -2661,20 +2692,28 @@ async def test_every_settle_outcome_is_counted_apart_by_outcome_and_seat(
             wf_conn, wf_schema, root="running", source="failed", leaves=["pending"]
         )
         failing_flow = await _flow_of(failing)
-        await stamp_failed_chain_barrier(
+        failed_source_id = JobId(
+            await wf_conn.fetchval(
+                f'SELECT id FROM "{wf_schema}".jobs '
+                "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src'",
+                failing_flow,
+            )
+        )
+        fenced = await stamp_failed_chain_barrier(
             wf_conn,
             wsql,
             flow_id=failing_flow,
             step_key="src",
-            failed_node_id=JobId(new_uuid()),
+            failed_node_id=failed_source_id,
         )
+        _publish(fenced)
 
         # 4. flow_dead fence, healer seat: the run terminalized underneath an
         #    armed barrier and only the sweep is left to notice.
         dead = await _seed_barrier_disposition(
             wf_conn, wf_schema, root="failed", source="succeeded", leaves=["running"]
         )
-        await sweep_chain_barriers(wf_conn, wsql, batch_size=50)
+        _publish(await sweep_chain_barriers(wf_conn, wsql, batch_size=50))
     _ = dead, ready_healed
 
     counted = {
@@ -2701,3 +2740,89 @@ async def test_every_settle_outcome_is_counted_apart_by_outcome_and_seat(
         ("failed_parent", "reactive"),
         ("flow_dead", "healer"),
     }, logged
+
+
+@pytest.mark.integration
+async def test_barrier_settlement_logs_identify_schema_run_and_barrier(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+) -> None:
+    """``wf.chain_barrier_settled`` logs must carry the schema and bounded
+    barrier/run identifiers so operators can correlate a release or fence to
+    its estate and run."""
+    import structlog.testing
+
+    from taskq.workflows._sweep import sweep_join_rederive
+
+    wsql = render_workflow_sql(wf_schema)
+
+    async def _flow_of(barrier_id: JobId) -> JobId:
+        return JobId(
+            await wf_conn.fetchval(
+                f"SELECT (metadata->>'flow_id')::uuid FROM \"{wf_schema}\".jobs WHERE id = $1",
+                barrier_id,
+            )
+        )
+
+    ready_barrier = await _seed_barrier_disposition(
+        wf_conn, wf_schema, root="running", source="succeeded", leaves=["succeeded"]
+    )
+    ready_flow = await _flow_of(ready_barrier)
+
+    dead_barrier = await _seed_barrier_disposition(
+        wf_conn, wf_schema, root="failed", source="succeeded", leaves=["running"]
+    )
+    dead_flow = await _flow_of(dead_barrier)
+
+    with structlog.testing.capture_logs() as logs:
+        await sweep_join_rederive(wf_pool, wsql, batch_size=50)
+
+    by_outcome = {
+        entry["outcome"]: entry for entry in logs if entry["event"] == "wf.chain_barrier_settled"
+    }
+    assert "released" in by_outcome and "flow_dead" in by_outcome, by_outcome
+
+    for outcome, expected_barrier, expected_flow in (
+        ("released", str(ready_barrier), str(ready_flow)),
+        ("flow_dead", str(dead_barrier), str(dead_flow)),
+    ):
+        entry = by_outcome[outcome]
+        assert entry.get("schema") == wf_schema, (
+            f"wf.chain_barrier_settled ({outcome}) omitted schema={wf_schema!r}: {entry}"
+        )
+        serialized = repr(entry)
+        assert expected_barrier in serialized, (
+            f"wf.chain_barrier_settled ({outcome}) omitted barrier id {expected_barrier}: {entry}"
+        )
+        assert expected_flow in serialized, (
+            f"wf.chain_barrier_settled ({outcome}) omitted run id {expected_flow}: {entry}"
+        )
+
+
+def test_flow_status_does_not_claim_terminal_root_for_flow_dead_row_on_running_run() -> None:
+    """When a run's root is ``running`` (not terminal), ``format_flow_status``
+    must not emit the false claim that the root is ALREADY TERMINAL for a
+    retained ``flow_dead`` row."""
+    from taskq.workflows._cli import FlowNodeRow, format_flow_status
+
+    rendered = "\n".join(
+        format_flow_status(
+            run_id="run-1",
+            workflow="import_flow",
+            root_status="running",
+            nodes=[
+                FlowNodeRow(
+                    step_key="src.barrier",
+                    status="pending",
+                    deps_pending=1,
+                    blocking_reason="flow_dead",
+                )
+            ],
+        )
+    )
+    assert "flow_dead" in rendered, rendered
+    assert "ALREADY TERMINAL" not in rendered, (
+        "format_flow_status falsely claimed the root is ALREADY TERMINAL even "
+        f"though status='running':\n{rendered}"
+    )

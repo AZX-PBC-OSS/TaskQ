@@ -279,8 +279,9 @@ groups:
             gauge sampler's read did not complete. The sweep_name label
             says which: sweep names are aborted batches; the sampler names
             (queue_depth, backlog_detection, actor_backlog,
-            reservation_slots, wf_progress, cancel_pending, retry_ladder,
-            ratelimit_buckets) are reads that did not happen for ANY
+            reservation_slots, wf_progress, chain_barriers, cancel_pending,
+            retry_ladder, ratelimit_buckets) are reads that did not happen for
+            ANY
             reason, counted every failure because a dead sampler's gauges
             go stale or absent while nothing else names the loss — the
             per-actor backlog read dying, for instance, resolves
@@ -496,16 +497,20 @@ groups:
             reason (metadata.blocking_reason: 'join' waiting on parents,
             'orphan_parent' a misnamed child, 'failed_parent' a parent's
             failure terminal (the fail-closed resolution on a non-absorbing
-            edge, or the terminal-flow fence's parent attribution), 'flow_dead' a join
-            whose run root terminalized before it fired, 'body_unavailable'
-            a fired join whose body never resolved — that last is a
-            deployment defect: the workflow's definitions are not imported
-            in every worker process). A join over a CANCELLED parent is not
-            a retained block: the sweep terminalizes it
+            edge, or the terminal-flow fence's parent attribution),
+            'chain_barrier' an armed barrier waiting for its chain source
+            to finish emitting and for every emitted record's branch to
+            reach a terminal state — healthy while the chain drains, a
+            stall once it stops moving, 'flow_dead' a join whose run root
+            terminalized before it fired, 'body_unavailable' a fired join
+            whose body never resolved — that last is a deployment defect:
+            the workflow's definitions are not imported in every worker
+            process). A join over a CANCELLED parent is not a retained
+            block: the sweep terminalizes it
             (error_class='CancelledByCancelledParent', the parent named in
-            metadata.cancelled_parent); once other live work finishes the run
-            converges to 'cancelled', unless an unabsorbed failure makes it
-            'failed'. A fired 'join' or 'body_unavailable' row
+            metadata.cancelled_parent); once other live work finishes the
+            run converges to 'cancelled', unless an unabsorbed failure
+            makes it 'failed'. A fired 'join' or 'body_unavailable' row
             derives state="pending" unless the same row is also held
             (metadata ? 'hold'), which is a block in its own right and
             makes the row unclaimable. Operators should override the

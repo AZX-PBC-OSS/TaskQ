@@ -1514,3 +1514,74 @@ async def test_isolate_self_refuses_a_schema_that_is_not_an_identifier() -> None
         mp.setattr(apg, "connect", _no_connect)
         with pytest.raises(ValueError, match="invalid schema identifier"):
             await isolate_self(deps, new_uuid(), asyncio.Event())
+
+
+@pytest.mark.integration
+async def test_isolate_repend_strips_caller_emit_hold_from_workflow_nodes_only(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The walk-away re-pend must strip ``wf_caller_emit_hold`` from canonical
+    workflow nodes so a stale mark cannot buy an unearned reclaim deferral in
+    the next episode, while leaving caller-owned metadata on vanilla jobs
+    untouched."""
+    from taskq.constants import DEFAULT_MAX_RETRY_BACKOFF
+
+    schema = module_pg_schema.schema_name
+    worker_id = new_uuid()
+    await create_worker(clean_pg_conn, schema, worker_id)
+    flow_id = new_uuid()
+    wf_job = await create_running_job(
+        clean_pg_conn,
+        schema,
+        worker_id,
+        attempt=1,
+        max_attempts=3,
+    )
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".jobs '
+        "SET step_key = $2, fairness_key = $3, metadata = $4::jsonb WHERE id = $1",
+        wf_job,
+        "src",
+        str(flow_id),
+        json.dumps({"flow_id": str(flow_id), "wf_caller_emit_hold": True}),
+    )
+    vanilla_job = await create_running_job(
+        clean_pg_conn,
+        schema,
+        worker_id,
+        attempt=1,
+        max_attempts=3,
+    )
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".jobs SET metadata = $2::jsonb WHERE id = $1',
+        vanilla_job,
+        json.dumps({"wf_caller_emit_hold": True}),
+    )
+
+    await clean_pg_conn.execute(
+        _ISOLATE_JOBS_SQL_TEMPLATE.format(schema=schema),
+        [wf_job, vanilla_job],
+        worker_id,
+        DEFAULT_MAX_RETRY_BACKOFF.total_seconds(),
+    )
+
+    wf_row = await clean_pg_conn.fetchrow(
+        f'SELECT status::text AS status, metadata FROM "{schema}".jobs WHERE id = $1',
+        wf_job,
+    )
+    vanilla_row = await clean_pg_conn.fetchrow(
+        f'SELECT status::text AS status, metadata FROM "{schema}".jobs WHERE id = $1',
+        vanilla_job,
+    )
+    assert wf_row is not None and vanilla_row is not None
+    wf_meta = json.loads(wf_row["metadata"])
+    vanilla_meta = json.loads(vanilla_row["metadata"])
+    assert wf_row["status"] == "pending", wf_row
+    assert vanilla_row["status"] == "pending", vanilla_row
+    assert "wf_caller_emit_hold" not in wf_meta, (
+        f"isolate re-pend carried wf_caller_emit_hold into next episode: {wf_meta}"
+    )
+    assert vanilla_meta.get("wf_caller_emit_hold") is True, (
+        f"isolate re-pend mutated vanilla caller-owned metadata: {vanilla_meta}"
+    )

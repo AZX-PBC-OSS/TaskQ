@@ -110,6 +110,48 @@ async def test_preflight_accepts_the_real_migrated_definitions_exactly(
         await conn.close()
 
 
+@pytest.mark.parametrize("target", ["capacity", "rotation"])
+async def test_preflight_refuses_a_same_named_non_builtin_column_type(
+    pg_dsn: str, target: str
+) -> None:
+    """A caller schema can define a domain whose catalog name is ``uuid``.
+
+    Capacity and rotation columns must be the built-in types, not merely types
+    with matching names. A domain can add its own constraint (here, refusing
+    one otherwise valid flow/cursor id), so accepting it certifies a schema
+    whose next write can fail after the preflight declared it capable. One
+    target per catalog query keeps each namespace guard deletion-sensitive.
+    """
+    table, column = (
+        ("wf_emit_capacity", "flow_id")
+        if target == "capacity"
+        else ("wf_emit_intent_rotation", "after_flow_id")
+    )
+    schema = f"cap4_same_named_domain_{target}"
+    decoy = f"cap4_same_named_domain_types_{target}"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _fresh_migrated(conn, schema)
+        await conn.execute(f'CREATE SCHEMA "{decoy}"')
+        await conn.execute(
+            f'CREATE DOMAIN "{decoy}".uuid AS pg_catalog.uuid '
+            "CHECK (VALUE <> '11111111-1111-1111-1111-111111111111'::pg_catalog.uuid)"
+        )
+        await conn.execute(
+            f'ALTER TABLE "{schema}".{table} '
+            f'ALTER COLUMN {column} TYPE "{decoy}".uuid '
+            f'USING {column}::pg_catalog.uuid::"{decoy}".uuid'
+        )
+        reset_emit_capability_cache(schema)
+        with pytest.raises(WorkflowWorkerCapabilityError, match=rf"{table}\.{column}"):
+            await verify_emit_capacity_objects(conn, schema)
+    finally:
+        reset_emit_capability_cache(schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
+        await conn.close()
+
+
 async def test_preflight_refuses_a_wrong_same_name_arbiter(pg_dsn: str) -> None:
     """A five-expression arbiter that carries every arbiter NAME but
     drops ``claim_epoch``'s unique enforcement (a COALESCE-wrapped

@@ -89,6 +89,10 @@ pytestmark = pytest.mark.integration
 #: fell back to the default fails the observed-lease bound below.
 _LEASE = timedelta(seconds=90)
 
+#: The gated renewal's at-risk split gap (interval + the tick's command budget),
+#: which the statement binds as ``$5``.
+_AT_RISK_GAP_S = 10.5
+
 
 # ── observation helpers ─────────────────────────────────────────────────
 
@@ -1396,10 +1400,11 @@ async def test_the_holders_next_renewal_spends_the_mark(
             )
         assert await _holds(wf_conn, wf_schema, source_id) is True
         _, renewal_sql, _ = build_heartbeat_sql(wf_schema, renewal_threshold=threshold)
-        # The threshold-gated spelling binds the gate as $4, and its gate is
-        # real: a comfortable lease is not renewed (so a gate-wide threshold
-        # is what makes the row due, exactly as the loop's own settings do).
-        gate = () if threshold is None else (threshold,)
+        # The threshold-gated spelling binds the gate as $4 and the at-risk
+        # split gap as $5, and its gate is real: a comfortable lease is not
+        # renewed (so a gate-wide threshold is what makes the row due, exactly
+        # as the loop's own settings do).
+        gate = (threshold, _AT_RISK_GAP_S) if threshold is not None else ()
         await wf_conn.execute(renewal_sql, worker, _LEASE, [], *gate)
         assert await _holds(wf_conn, wf_schema, source_id) is False, (
             f"the renewal (renewal_threshold={threshold!r}) left the mark behind"
@@ -1443,7 +1448,7 @@ async def test_vanilla_hold_named_metadata_survives_heartbeat(
     if threshold is None:
         assert await wf_conn.execute(renewal_sql, worker, _LEASE, []) == "UPDATE 1"
     else:
-        renewal = await wf_conn.fetchrow(renewal_sql, worker, _LEASE, [], threshold)
+        renewal = await wf_conn.fetchrow(renewal_sql, worker, _LEASE, [], threshold, _AT_RISK_GAP_S)
         assert renewal is not None and int(renewal["renewed_count"]) == 1
 
     raw = await wf_conn.fetchval(f'SELECT metadata FROM "{wf_schema}".jobs WHERE id = $1', job_id)

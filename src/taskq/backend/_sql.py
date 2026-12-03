@@ -484,10 +484,11 @@ UPDATE_JOBS_LOCK_SQL_TEMPLATE = (
 # ``heartbeat_command_timeout``, the tick failed, and
 # ``max_heartbeat_failures`` beats later the worker isolated itself and
 # handed back every other job it held. A skipped row's facts are reported
-# by the statement itself (``skipped_count``, ``skipped_min_remaining_s``)
-# so the loop can warn and count when the skipped lease is about to lapse
-# before the next beat can renew it; the row keeps its old stamps and the
-# next beat - or the committed emit's own lease refresh - owns it.
+# by the statement itself (``skipped_count``, ``skipped_min_remaining_s``,
+# ``skipped_at_risk_count``, ``skipped_safe_count``) so the loop can warn
+# and count per row when a skipped lease is about to lapse before the next
+# beat can renew it; the row keeps its old stamps and the next beat - or
+# the committed emit's own lease refresh - owns it.
 UPDATE_JOBS_LOCK_RENEWAL_SQL_TEMPLATE = """\
 WITH due AS MATERIALIZED (
     SELECT id FROM "{schema}".jobs
@@ -536,9 +537,17 @@ WITH due AS MATERIALIZED (
 )
 SELECT (SELECT count(*) FROM renewed) AS renewed_count,
        (SELECT count(*) FROM skipped) AS skipped_count,
-       (SELECT min(remaining_s) FROM skipped) AS skipped_min_remaining_s""".replace(
-    "{caller_emit_hold}", CALLER_EMIT_HOLD_ROW_SQL
-)
+       (SELECT min(remaining_s) FROM skipped) AS skipped_min_remaining_s,
+       -- The skipped set split by the one fact that separates an operator's
+       -- alarm from ordinary row contention: does the lease lapse before the
+       -- next beat can renew it? ``$5`` is that gap (interval + the tick's
+       -- command budget). Both sides are counted, so the metric's
+       -- ``at_risk`` attribute is a per-ROW fact rather than one beat-level
+       -- label applied to every skipped row.
+       (SELECT count(*) FROM skipped WHERE remaining_s <= $5::double precision)
+           AS skipped_at_risk_count,
+       (SELECT count(*) FROM skipped WHERE remaining_s > $5::double precision)
+           AS skipped_safe_count""".replace("{caller_emit_hold}", CALLER_EMIT_HOLD_ROW_SQL)
 # Only worker-leased rows are renewed: a non-worker-leased hold (job_id set,
 # held_by_worker_id and lease_expires_at alike NULL) carries no lease by
 # design, and stamping one onto it would hand expiry - the abandonment signal
@@ -569,7 +578,10 @@ def build_heartbeat_sql(
     lease-renewal then only renews rows whose remaining lease is at or
     under the threshold (or that carry a per-job ``heartbeat_timeout``,
     whose beats must stay fresh for the reclaim sweep's heartbeat arm ,
-    see UPDATE_JOBS_LOCK_RENEWAL_SQL_TEMPLATE). ``None``, the default ,
+    see UPDATE_JOBS_LOCK_RENEWAL_SQL_TEMPLATE). The same statement's
+    ``$5`` is the worst gap to the next beat, which splits the skipped
+    rows into the ones whose lease may lapse first (``at_risk``) and the
+    ones that will be renewed in time. ``None``, the default ,
     keeps the unconditional renewal every existing caller and test of
     this helper binds, renewing every held row on every call.
 

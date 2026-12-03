@@ -30,6 +30,7 @@ from typing import Final
 
 __all__ = [
     "BLOCKING_REASON_CHAIN_BARRIER",
+    "CHAIN_BARRIER_LOCK_CANDIDATES_SQL",
     "CHAIN_BARRIER_RELEASE_PROBE_SQL",
     "CHAIN_BARRIER_SETTLE_SQL",
     "CHAIN_BARRIER_SUMMARY_SQL",
@@ -157,10 +158,19 @@ def _probe_joins(flow: str, source_key: str, step_keys: str) -> str:
     """
     return (
         "-- The run root: live exactly while it is 'running'. A PK probe per\n"  # noqa: S608  # Why: same composition from module constants; every value is $N-bound.
-        "-- barrier; the root's row lock is never taken here (a barrier's own\n"
-        "-- resolution must never queue behind the run's canonical root\n"
-        "-- order).\n"
-        "LEFT JOIN {schema}.jobs root ON root.id = " + flow + "\n"
+        "-- barrier, taken FOR SHARE SKIP LOCKED. The lock is what makes the\n"
+        "-- fact non-stale: a reopen of this root serializes with it, so the\n"
+        "-- settle below cannot fence a run an operator already resumed.\n"
+        "-- SKIP LOCKED is what keeps a barrier's resolution off the run's\n"
+        "-- canonical root-first order: a root another seat holds is that\n"
+        "-- seat's to settle, so this one leaves the barrier armed instead of\n"
+        "-- queueing behind it (and never deadlocks against it).\n"
+        "LEFT JOIN LATERAL (\n"
+        "    SELECT r.status\n"
+        "    FROM {schema}.jobs r\n"
+        "    WHERE r.id = " + flow + "\n"
+        "    FOR SHARE SKIP LOCKED\n"
+        ") root ON true\n"
         "-- The source row: its terminal verdict is the streaming gate. A\n"
         "-- ``chain_source`` is a STATIC graph node, so ``map_index IS NULL`` is\n"
         "-- what proves ``jobs_wf_static_step_idx`` — the partial index that\n"
@@ -352,6 +362,37 @@ SELECT (SELECT COALESCE(array_agg(v.id ORDER BY v.id), '{}'::uuid[]) FROM visite
 )
 
 
+#: The settle's FIRST statement, in the same transaction: lock the candidate
+#: barrier rows before the settle reads the run root.
+#:
+#: A statement's snapshot is frozen when it starts, so a settle that read the
+#: root FIRST and then queued on a barrier row would decide from a dead root a
+#: manual retry had already reopened — and the retry, committed by then, gets
+#: no second chance to re-arm the fence. Taking the barrier locks first makes
+#: the settle's own statement start on a snapshot that already contains every
+#: write which queued ahead of it: a retry committed meanwhile is visible as
+#: the running root, so the fence is never written. ``$1`` is the caller's
+#: candidate id array; a candidate released while this waited no longer
+#: matches ``_armed`` and drops out of the returned set, so the settle below
+#: never operates on a row another seat already resolved.
+#:
+#: This deliberately inverts the canonical root-first order, and cannot cycle:
+#: the settle's own root read takes ``FOR SHARE SKIP LOCKED`` (``_probe_joins``),
+#: so it never queues behind the root a finalizer or a retry holds — it leaves
+#: that barrier armed to the seat holding it.
+CHAIN_BARRIER_LOCK_CANDIDATES_SQL = (
+    """\
+SELECT j.id
+FROM {schema}.jobs j
+WHERE j.id = ANY($1::uuid[])
+  AND """
+    + _armed("j")
+    + """
+ORDER BY j.id
+FOR UPDATE
+"""
+)
+
 #: The settle: one statement decides each candidate barrier's resolution from
 #: the rows as they stand and writes it — the release (with its fire row), the
 #: fail-closed fence, or the dead-flow fence. Nothing is written for a barrier
@@ -450,15 +491,42 @@ fenced AS (
     + """
     -- The REASON rides the RETURNING so the two fence classes are counted
     -- apart: a chain that failed and a run that died are different operator
-    -- stories, and folding them into one integer hid both.
-    RETURNING CASE WHEN f.failed_id IS NOT NULL THEN 'failed_parent' ELSE 'flow_dead' END AS reason
+    -- stories, and folding them into one integer hid both. The row and flow
+    -- ids ride it too, so the post-commit report can name which barrier of
+    -- which run was fenced.
+    RETURNING CASE WHEN f.failed_id IS NOT NULL THEN 'failed_parent' ELSE 'flow_dead' END AS outcome,
+              j.id AS id,
+              (j.metadata->>'flow_id')::uuid AS flow_id
+),
+settled AS (
+    -- One row per settled barrier, tagged by outcome: both arms report through
+    -- the same shape so the summary is a set of FILTER aggregates rather than
+    -- one correlated subquery per column.
+    SELECT 'released'::text AS outcome, r.id, r.flow_id, r.queue
+    FROM released r
+    UNION ALL
+    SELECT f.outcome, f.id, f.flow_id, NULL::text
+    FROM fenced f
 )
-SELECT (SELECT count(*)::int FROM released) AS released,
-       (SELECT COALESCE(array_agg(DISTINCT r.queue), '{}'::text[]) FROM released r)
-           AS released_queues,
-       (SELECT count(*)::int FROM fenced WHERE reason = 'failed_parent')
-           AS fenced_failed_parent,
-       (SELECT count(*)::int FROM fenced WHERE reason = 'flow_dead') AS fenced_flow_dead
+SELECT count(*) FILTER (WHERE s.outcome = 'released')::int AS released,
+       COALESCE(array_agg(DISTINCT s.queue) FILTER (WHERE s.outcome = 'released'),
+                '{}'::text[]) AS released_queues,
+       count(*) FILTER (WHERE s.outcome = 'failed_parent')::int AS fenced_failed_parent,
+       count(*) FILTER (WHERE s.outcome = 'flow_dead')::int AS fenced_flow_dead,
+       COALESCE(array_agg(s.id ORDER BY s.id)
+                    FILTER (WHERE s.outcome = 'released'), '{}'::uuid[]) AS released_ids,
+       COALESCE(array_agg(DISTINCT s.flow_id)
+                    FILTER (WHERE s.outcome = 'released'), '{}'::uuid[]) AS released_flow_ids,
+       COALESCE(array_agg(s.id ORDER BY s.id)
+                    FILTER (WHERE s.outcome = 'failed_parent'), '{}'::uuid[]) AS failed_parent_ids,
+       COALESCE(array_agg(DISTINCT s.flow_id)
+                    FILTER (WHERE s.outcome = 'failed_parent'), '{}'::uuid[])
+           AS failed_parent_flow_ids,
+       COALESCE(array_agg(s.id ORDER BY s.id)
+                    FILTER (WHERE s.outcome = 'flow_dead'), '{}'::uuid[]) AS flow_dead_ids,
+       COALESCE(array_agg(DISTINCT s.flow_id)
+                    FILTER (WHERE s.outcome = 'flow_dead'), '{}'::uuid[]) AS flow_dead_flow_ids
+FROM settled s
 """
 )
 
@@ -471,6 +539,21 @@ SELECT (SELECT count(*)::int FROM released) AS released,
 #: failed row id.
 STAMP_FAILED_CHAIN_BARRIER_SQL = (
     """\
+WITH failed AS (
+    -- Serialize with this terminal's manual retry. If the retry wins first,
+    -- EPQ drops the now-pending row from this set and the old finalize fences
+    -- nothing; if this read wins, the retry waits and then re-arms the fence.
+    SELECT f.id
+    FROM {schema}.jobs f
+    WHERE f.id = $3::uuid
+      AND (f.metadata->>'flow_id')::uuid = $1::uuid
+      AND f.metadata ? 'flow_id'
+      AND f.step_key = $2::text
+      AND f.status IN """  # noqa: S608  # Why: the schema token is validated at render; the status set is fixed module vocabulary and every caller value is $N-bound.
+    + _FAILED_TERMINAL_SQL
+    + """
+    FOR SHARE
+)
 UPDATE {schema}.jobs j
 SET metadata = j.metadata || jsonb_build_object(
         'blocking_reason', 'failed_parent',
@@ -491,6 +574,7 @@ WHERE """
     + WF_BARRIER_STEPS_KEY
     + """') ? ($2::text)
   )
+  AND EXISTS (SELECT 1 FROM failed)
 RETURNING j.id
 """
 )

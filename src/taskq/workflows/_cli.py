@@ -58,6 +58,13 @@ __all__ = [
 #: counted among the nodes (the rollup's own clause spells it).
 FLOW_ROOT_STEP_KEY: Final[str] = "__flow__"
 
+#: The statuses a ``flow_dead`` fence can truthfully describe. Outside this set
+#: the root is live, so the stamp is a leftover from a fence a later retry
+#: outlived, and the CLI must say so instead of claiming the run is over.
+_TERMINAL_ROOT_STATUSES: Final[frozenset[str]] = frozenset(
+    {"succeeded", "failed", "cancelled", "crashed", "abandoned"}
+)
+
 
 @dataclass(frozen=True, slots=True)
 class FlowNodeRow:
@@ -142,10 +149,17 @@ def _bounded_line(text: object, limit: int = 120) -> str:
     return cleaned[: limit - len(suffix)] + suffix
 
 
-def stuck_lines(node: FlowNodeRow, run_id: str) -> list[str]:
+def stuck_lines(node: FlowNodeRow, run_id: str, *, root_status: str | None = None) -> list[str]:
     """What this node is waiting
     on and the one command that answers it. A live (non-stuck) node
     yields an empty list — a running row is not a finding.
+
+    *root_status* is the run root row's cached status when the caller has it.
+    A ``flow_dead`` stamp only means "the run is over" when the root really is
+    terminal; on a live root it is a stale fence, and telling the operator the
+    root is ALREADY TERMINAL would send them to a remedy for a different
+    state. ``None`` keeps the terminal-root reading (the stamp's own meaning
+    when the caller cannot see the root).
 
     the BLOCKED-before-JOIN-WAIT ORDER (the false-remedy defect's
     the remedy's own fix): a row whose parent ALREADY finalized as a failure
@@ -210,6 +224,24 @@ def stuck_lines(node: FlowNodeRow, run_id: str) -> list[str]:
             # the terminal root without touching a node row, and there is no
             # failed upstream node to retry. Say what is true — the root is
             # already terminal and no shipped verb clears the retained row.
+            if root_status is not None and root_status not in _TERMINAL_ROOT_STATUSES:
+                # The fence is STALE: a manual retry reopened the root to
+                # 'running', but this row is outside that retry's re-arm set
+                # (an unrelated branch's join, not a chain barrier). Telling
+                # the operator the run is over would be false.
+                return [
+                    f"  {node.step_key}: BLOCKED — flow_dead "
+                    "(source: the row's metadata.blocking_reason stamp): a "
+                    f"STALE dead-flow fence — the run's root is {root_status!r}, "
+                    "not terminal, so this row's flow_dead stamp outlived the "
+                    "fence that wrote it; the join is not waiting on anything "
+                    "that can clear it and no shipped CLI verb clears it",
+                    "       remedy: no shipped CLI verb clears a retained "
+                    "flow_dead row on a live run; after confirming the "
+                    "upstream work is not still running, repair the row "
+                    "directly (a hand UPDATE restoring its blocking_reason), "
+                    "or leave it — it keeps the run's alert open either way",
+                ]
             return [
                 f"  {node.step_key}: BLOCKED — flow_dead "
                 "(source: the row's metadata.blocking_reason stamp): the "
@@ -673,7 +705,7 @@ def format_flow_status(
     # convention): a 1000-child map's 3 failures name themselves; a
     # 500-child stuck map would otherwise flood the operator's terminal —
     # the remainder is counted, never silently dropped.
-    stuck = [line for n in nodes for line in stuck_lines(n, run_id)]
+    stuck = [line for n in nodes for line in stuck_lines(n, run_id, root_status=root_status)]
     stuck_cap = 12
     lines.extend(stuck[:stuck_cap])
     if len(stuck) > stuck_cap:

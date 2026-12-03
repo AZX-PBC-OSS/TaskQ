@@ -144,7 +144,13 @@ class _ScriptedConn:
             raise asyncpg.PostgresConnectionError("chaos: mid-tick command lost")
         if self._stall:
             await asyncio.sleep(30)
-        return {"renewed_count": 1, "skipped_count": 0, "skipped_min_remaining_s": None}
+        return {
+            "renewed_count": 1,
+            "skipped_count": 0,
+            "skipped_at_risk_count": 0,
+            "skipped_safe_count": 0,
+            "skipped_min_remaining_s": None,
+        }
 
     async def fetch(self, _sql: str, *_args: object) -> list[dict[str, object]]:
         if self._stall:

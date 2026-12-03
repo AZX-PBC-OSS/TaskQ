@@ -2868,12 +2868,16 @@ async def _backlog_detection_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
                 scheduled_horizon: float | None = await conn.fetchval(scheduled_horizon_sql)
                 # Isolated like the per-actor reads: an armed-barrier sample
                 # that fails must not cost the tick its fleet-wide operands.
-                # The empty fallback zeroes both series (an unreadable armed
-                # population is "nothing measured", never a stale plateau).
+                # A failed read publishes NO sample (`None`), never a healthy-
+                # looking zero: zero-on-failure would claim "no armed barriers"
+                # during exactly the incident that broke the read, and the
+                # gauges would go quiet at the moment they matter.
                 try:
                     armed_row = await conn.fetchrow(chain_barriers_armed_sql)
-                    chain_barriers_armed = int(armed_row["armed"] or 0) if armed_row else 0
-                    oldest_armed_age = (
+                    chain_barriers_armed: int | None = (
+                        int(armed_row["armed"] or 0) if armed_row else 0
+                    )
+                    oldest_armed_age: float | None = (
                         float(armed_row["oldest_age_s"])
                         if armed_row and armed_row["oldest_age_s"] is not None
                         else 0.0
@@ -2882,8 +2886,8 @@ async def _backlog_detection_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
                     _sampler_read_failed(
                         ctx, "chain_barriers", "chain-barriers-sampling-failed", exc
                     )
-                    chain_barriers_armed = 0
-                    oldest_armed_age = 0.0
+                    chain_barriers_armed = None
+                    oldest_armed_age = None
                 # Isolated like the per-actor backlog read below, and for the
                 # same reason: a grouped per-actor read that fails must not
                 # cost the tick its fleet-wide samples. The empty fallback

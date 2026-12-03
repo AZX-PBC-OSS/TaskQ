@@ -924,7 +924,8 @@ async def test_the_armed_barrier_sample_can_use_the_covering_walk_index(
 async def test_a_failed_armed_barrier_read_is_counted_and_contained(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A failed barrier read must feed the sampler-failure signal, not kill the tick."""
+    """A failed barrier read must feed the sampler-failure signal, not kill the
+    tick — and must publish NO sample rather than a healthy-looking zero."""
     import structlog.testing
 
     class _BarrierReadFails(_ConnStub):
@@ -940,7 +941,7 @@ async def test_a_failed_armed_barrier_read_is_counted_and_contained(
     with structlog.testing.capture_logs() as captured:
         armed, oldest_age = await _drive_one_barrier_sample(ctx)
 
-    assert (armed, oldest_age) == (0, 0)
+    assert (armed, oldest_age) == (None, None)
     assert timeouts == ["chain_barriers"]
     assert any(entry.get("event") == "chain-barriers-sampling-failed" for entry in captured), (
         captured

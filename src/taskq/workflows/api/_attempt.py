@@ -153,7 +153,7 @@ repended AS (
         locked_by_worker = NULL,
         lock_expires_at = NULL,
         scheduled_at = now() + ((SELECT backoff_s FROM params) * interval '1 second'),
-        metadata = j.metadata
+        metadata = (j.metadata - 'wf_caller_emit_hold')
             || jsonb_build_object('wf_repend', h.history)
             || CASE WHEN h.folded_count > 0 OR j.metadata ? 'wf_repend_folded'
                     THEN jsonb_build_object('wf_repend_folded', h.folded_count)

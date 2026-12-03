@@ -57,6 +57,7 @@ _DECOY_TYPE_NAMES = (
     "int8",
     "float8",
     "bool",
+    "regclass",
 )
 
 _DECOY_SEARCH_PATH = f'SET LOCAL search_path TO "{_DECOY_SCHEMA}", public, pg_catalog'
@@ -188,6 +189,7 @@ async def test_an_unqualified_cast_target_resolves_to_the_callers_decoy_type(
     # Codecs are resolved once per connection; warm them before the decoy path.
     await wf_conn.fetchval("SELECT $1::pg_catalog.uuid[]", [identifier])
     await wf_conn.fetchval("SELECT $1::pg_catalog.timestamptz", stamp)
+    await wf_conn.fetchval("SELECT $1::pg_catalog.regclass", f'"{_DECOY_SCHEMA}".text')
     try:
         async with wf_conn.transaction():
             await wf_conn.execute(_DECOY_SEARCH_PATH)
@@ -197,6 +199,7 @@ async def test_an_unqualified_cast_target_resolves_to_the_callers_decoy_type(
                 ("SELECT '{}'::jsonb", ()),
                 ("SELECT $1::uuid[]", ([identifier],)),
                 ("SELECT $1::timestamptz", (stamp,)),
+                ("SELECT $1::regclass", (f'"{_DECOY_SCHEMA}".text',)),
             )
             for statement, args in unqualified:
                 with pytest.raises(asyncpg.PostgresError) as caught:
@@ -217,6 +220,7 @@ async def test_an_unqualified_cast_target_resolves_to_the_callers_decoy_type(
                 ("SELECT '{}'::pg_catalog.jsonb", ()),
                 ("SELECT $1::pg_catalog.uuid[]", ([identifier],)),
                 ("SELECT $1::pg_catalog.timestamptz", (stamp,)),
+                ("SELECT $1::pg_catalog.regclass", (f'"{_DECOY_SCHEMA}".text',)),
             )
             for statement, args in qualified:
                 async with wf_conn.transaction():
@@ -346,3 +350,93 @@ async def test_a_capacity_refused_caller_page_and_a_stale_claim_refusal_hold_und
         )
         == 1
     ), "a refused page must write nothing"
+
+
+async def test_verify_emit_capacity_objects_ignores_decoy_catalog_tables(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+) -> None:
+    """``verify_emit_capacity_objects`` must resolve catalog relations from
+    ``pg_catalog`` rather than trusting bare ``pg_attribute``/``pg_constraint``/
+    ``pg_proc``/``pg_namespace``/``pg_trigger`` names on a caller-controlled
+    ``search_path``."""
+    from taskq.workflows._capability import (
+        reset_emit_capability_cache,
+        verify_emit_capacity_objects,
+    )
+
+    decoy = f"tq_cat_decoy_{wf_schema}"
+    await wf_conn.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
+    await wf_conn.execute(f'CREATE SCHEMA "{decoy}"')
+    # Shadow catalog relations with empty decoy tables: bare FROM pg_attribute
+    # resolves here before pg_catalog and falsely fails capability verification
+    # (or lets a forged table spoof missing objects).
+    await wf_conn.execute(
+        f'CREATE TABLE "{decoy}".pg_attribute '
+        "(attrelid oid, attname name, atttypid oid, atttypmod int, "
+        "attnotnull bool, attisdropped bool, attnum smallint)"
+    )
+    caller = await asyncpg.connect(wf_pool._connect_args[0])  # pyright: ignore[reportPrivateUsage]  # Why: the caller owns its own connection on the pool's target; the pool is never acquired.
+    try:
+        reset_emit_capability_cache(wf_schema)
+        async with caller.transaction():
+            await caller.execute(f'SET LOCAL search_path TO "{decoy}", pg_catalog')
+            await verify_emit_capacity_objects(caller, wf_schema)
+    finally:
+        await caller.close()
+        await wf_conn.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
+        reset_emit_capability_cache(wf_schema)
+
+
+async def test_capability_catalog_sql_ignores_decoy_operators(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+) -> None:
+    """Catalog predicates must pin their operators as well as their relations.
+
+    A caller schema can shadow the ``sql_identifier = text`` operator used by
+    the five-carrier read or the ``text || text`` operator used to name the
+    capability objects. The first hides every real carrier; the second points
+    the object probes at a missing name. Both must stay pinned to pg_catalog.
+    """
+    from taskq.workflows._capability import (
+        reset_emit_capability_cache,
+        verify_emit_capacity_objects,
+    )
+
+    decoy = f"tq_operator_decoy_{wf_schema}"
+    await wf_conn.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
+    await wf_conn.execute(f'CREATE SCHEMA "{decoy}"')
+    await wf_conn.execute(
+        f'CREATE FUNCTION "{decoy}".hide_schema('
+        "information_schema.sql_identifier, pg_catalog.text) "
+        "RETURNS pg_catalog.bool LANGUAGE sql IMMUTABLE AS 'SELECT false'"
+    )
+    await wf_conn.execute(
+        f'CREATE OPERATOR "{decoy}".= ('
+        "LEFTARG = information_schema.sql_identifier, "
+        "RIGHTARG = pg_catalog.text, "
+        f'FUNCTION = "{decoy}".hide_schema)'
+    )
+    await wf_conn.execute(
+        f'CREATE FUNCTION "{decoy}".spoof_concat(pg_catalog.text, pg_catalog.text) '
+        "RETURNS pg_catalog.text LANGUAGE sql IMMUTABLE AS "
+        "'SELECT ''missing''::pg_catalog.text'"
+    )
+    await wf_conn.execute(
+        f'CREATE OPERATOR "{decoy}".|| ('
+        "LEFTARG = pg_catalog.text, RIGHTARG = pg_catalog.text, "
+        f'FUNCTION = "{decoy}".spoof_concat)'
+    )
+    caller = await asyncpg.connect(wf_pool._connect_args[0])  # pyright: ignore[reportPrivateUsage]  # Why: the caller owns its connection on the pool's target; no workflow-pool acquisition is involved.
+    try:
+        reset_emit_capability_cache(wf_schema)
+        async with caller.transaction():
+            await caller.execute(f'SET LOCAL search_path TO "{decoy}", pg_catalog')
+            await verify_emit_capacity_objects(caller, wf_schema)
+    finally:
+        await caller.close()
+        await wf_conn.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
+        reset_emit_capability_cache(wf_schema)

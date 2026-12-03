@@ -148,7 +148,6 @@ from taskq.workflows.api._graph import (
 )
 from taskq.workflows.api._hints import body_hints, ctx_input_reads, inner_fn, own_source
 from taskq.workflows.api._reflect import CallableMemo
-from taskq.workflows.chain import ChainBarrierSummary
 from taskq.workflows.definitions import MAX_FAN_IN_PER_JOIN
 
 if TYPE_CHECKING:
@@ -571,13 +570,10 @@ def _rule_consumer_compat(compiled: CompiledWorkflow) -> list[WorkflowValidation
             # directions was the probed hole: a consumer's ``list[Other]``
             # param under a join of ``Report`` sources crossed unvalidated. The
             # shape is derived here; no sources → no shape → the skip is
-            # honest.
-            if parent.kind == "chain_barrier":
-                # the barrier has no body either, but its produced shape is
-                # NOT derived from parents: it always hands the drained
-                # chain's summary downstream.
-                produced = ChainBarrierSummary
-            elif parent.body is None:
+            # honest. A ``chain_barrier`` is not bodyless: its body is typed
+            # ``-> ChainBarrierSummary``, so the ordinary body-hints arm below
+            # covers it.
+            if parent.body is None:
                 produced = _join_produced_shape(compiled, parent)
             else:
                 produced = body_hints(parent.body).get("return")
@@ -612,7 +608,7 @@ def _rule_consumer_compat(compiled: CompiledWorkflow) -> list[WorkflowValidation
                 (elem,) = get_args(param)
                 if not (isinstance(elem, type) and issubclass(elem, BaseModel)):
                     continue  # list[non-model] — the codec's TypeAdapter owns it
-                if parent.body is not None or parent.kind == "chain_barrier":
+                if parent.body is not None:
                     diagnostics.append(
                         WorkflowValidationError(
                             "E5-incompatible-consumer",

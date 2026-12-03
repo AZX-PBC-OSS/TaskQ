@@ -247,21 +247,30 @@ taking any lock or writing anything, the emit reads on `conn` — all
 `current_setting('transaction_isolation')`,
 `current_setting('transaction_read_only')`, `current_database()`,
 `transaction_timestamp()`, the control file's `system_identifier` (the
-initdb-assigned cluster identity), plus the connection's own
+initdb-assigned cluster identity) and `pg_postmaster_start_time()`, plus the
+connection's own
 `is_closed()`/`is_in_transaction()` and asyncpg's own outer transaction. Anything
 but an asyncpg-owned, live, open, `READ COMMITTED`, read-write transaction on
-the pool's **own database on the pool's own PostgreSQL cluster** raises
+the pool's **own database on the pool's own PostgreSQL estate** raises
 `EmitTransactionError`, a `WorkflowRunError` subclass that is deterministic: it
 is never retried and never parked. A transaction asyncpg did not open (a raw
 `BEGIN`) is refused here too, rather than surfacing later as asyncpg's own
 `InterfaceError` — which the runner's ladder routes to reclaim as an
-*infrastructure* fault. The identity proof compares the control-file identifier
-read on `conn` against the one read from a fresh connection dialed with the
-pool's own connect arguments (never `pool.acquire()`, and cached against a live
-current-generation pool holder): a matching database NAME is not proof — a
+*infrastructure* fault. The identity proof compares the estate identity — the
+control-file identifier **paired with** the postmaster's start instant, both
+read on `conn` — against the same pair read from a fresh connection dialed with
+the pool's own connect arguments (never `pool.acquire()`, and cached against a
+live current-generation pool holder). A matching database NAME is not proof — a
 restored, duplicated, or environment-confused cluster can reuse the name while
-the pool still owns the original estate. A pool built with a custom connector,
-and a role that may not read `pg_control_system`, are refused the same way
+the pool still owns the original estate — and neither is `system_identifier`
+alone: every *physical* copy of a cluster (`pg_basebackup`, a disk snapshot, a
+promoted standby) keeps the identifier and starts as a writable primary, while
+the copy's postmaster starts later than the source's. On a mismatch the pool's
+own target is re-proven ONCE from a live dial before refusing, so a legitimate
+restart of the owning primary refreshes the cached pair instead of rejecting
+every caller until the process restarts; a writable clone still fails closed. A
+pool built with a custom connector, and a role that may not read
+`pg_control_system`, are refused the same way
 rather than trusted on a name match. `ctx.cursor(conn=...)`
 runs the same preflight, because a wrong-database read would answer `{}` ("no
 page committed") and re-emit page one. A transaction that cannot answer the
@@ -270,21 +279,22 @@ own error rather than being dressed as this refusal.
 
 What the join guarantees, and what the caller owns:
 
-- **One unit of work per connection, owned by the context that opened it.**
+- **One unit of work per connection, owned by the first caller task.**
   asyncpg keeps one top-level transaction per connection, so a second
   `async with conn.transaction()` entered while another unit's is open is
   silently a `SAVEPOINT` of it: that unit's "commit" is a `RELEASE SAVEPOINT`,
   and the other unit's `ROLLBACK` discards its rows without an error. TaskQ
-  therefore records who opens each top-level transaction (it observes
-  asyncpg's transaction start, so the opener is known even before the first
-  TaskQ call) and refuses with `EmitTransactionError` when the calling task is
-  not part of that unit — a sibling task created before the transaction
-  opened, a second task using an already-consumed transaction, or another
-  in-flight `conn=` call on the same connection. A task created *inside* the
-  caller's transaction (the usual "caller opens the transaction, hands the
-  connection to a worker task" shape) is part of the unit and is admitted;
-  exactly one task may emit through a given caller transaction, so pages that
-  must run in parallel need one connection each.
+  therefore binds each open caller transaction to the FIRST task that drives a
+  `conn=` emit or cursor through it (identified by asyncpg's own outer
+  transaction object and the transaction's start instant), and refuses with
+  `EmitTransactionError` every other task that tries to use it, plus any
+  second `conn=` call still in flight on the same connection. There is no
+  monkey-patch or write barrier involved: asyncpg's own transaction object is
+  what the binding keys on. A task created *inside* the caller's transaction
+  (the usual "caller opens the transaction, hands the connection to a worker
+  task" shape) is admitted because it is the first to drive the page; exactly
+  one task may emit through a given caller transaction, so pages that must run
+  in parallel need one connection each.
 - **A `SAVEPOINT`, not the caller's transaction.** A `conn=` page's statements
   run inside `async with conn.transaction()`, which is a `SAVEPOINT` inside the
   caller's open transaction. Catching `EmitFencedError`, `PageDivergedError`

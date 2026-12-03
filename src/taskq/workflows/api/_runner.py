@@ -337,29 +337,36 @@ def _first_declared(*levels: timedelta | None) -> timedelta | None:
     return None
 
 
-def _post_barrier_nodes(nodes: Mapping[str, NodeDecl]) -> frozenset[str]:
-    """Every node that lives behind a declared chain barrier: each barrier
-    and every node reachable downstream from it.
+def _post_barrier_nodes(nodes: Mapping[str, NodeDecl]) -> dict[str, list[str]]:
+    """Every node that lives behind a declared chain barrier, mapped to the
+    sorted step keys of the barriers it waits behind.
 
     The create stamps ``wf_post_barrier`` on this family so the emit-capacity
     observation exempts their dependency waits: an armed barrier behind a
     full-capacity page must not charge against the very budget its own chain
-    needs to drain. Reachability is graph-directional (parent links), the same
-    edges the static insert writes.
+    needs to drain. The stamp is BARRIER-SCOPED, not run-scoped: a node that
+    waits behind two barriers names both, and a node behind a released barrier
+    is charged again as soon as THAT barrier is released, even while an
+    unrelated sibling barrier is still armed. Reachability is graph-directional
+    (parent links), the same edges the static insert writes, so each barrier
+    contributes its own downstream family.
     """
     children: dict[str, list[str]] = {}
     for key, node in nodes.items():
         for parent in node.parents:
             children.setdefault(parent, []).append(key)
-    behind: set[str] = set()
-    stack = [key for key, node in nodes.items() if node.kind == "chain_barrier"]
-    while stack:
-        key = stack.pop()
-        if key in behind:
-            continue
-        behind.add(key)
-        stack.extend(children.get(key, ()))
-    return frozenset(behind)
+    owners: dict[str, set[str]] = {}
+    for barrier in sorted(key for key, node in nodes.items() if node.kind == "chain_barrier"):
+        stack = [barrier]
+        seen: set[str] = set()
+        while stack:
+            key = stack.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            owners.setdefault(key, set()).add(barrier)
+            stack.extend(children.get(key, ()))
+    return {key: sorted(value) for key, value in owners.items()}
 
 
 def _barrier_step_keys(compiled: CompiledWorkflow, barrier: NodeDecl) -> list[str]:
@@ -1047,10 +1054,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 row_meta["wf_source_logical_attempt"] = 1
             if key in post_barrier:
                 # The emit-capacity exemption's marker: the family behind a
-                # barrier is stamped so only its pending dependency waits are
+                # barrier is stamped with the barrier keys it waits behind, so
+                # only the still-armed barrier's own downstream waits are
                 # exempt from the live charge (see
                 # ``WF_EMIT_CAPACITY_OBSERVATION_SQL``).
-                row_meta[WF_POST_BARRIER_KEY] = True
+                row_meta[WF_POST_BARRIER_KEY] = post_barrier[key]
             barrier_dependency = node.kind == "chain_barrier"
             if barrier_dependency:
                 # The barrier's dependency is RESERVED, not an edge: it must

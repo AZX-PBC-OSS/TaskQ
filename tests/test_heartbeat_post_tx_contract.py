@@ -288,3 +288,77 @@ async def test_failed_abandon_keeps_the_job_registered_for_a_retry(
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_rolled_back_heartbeat_tick_publishes_no_lease_renewal_skip_telemetry(
+    unbudgeted_heartbeat_pool: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a heartbeat tick's transaction rolls back after the lock-first
+    renewal skipped a held row, neither the ``lease_renewal_skipped`` counter
+    nor the ``heartbeat-lease-renewal-skipped`` warning may be emitted."""
+    from datetime import timedelta
+
+    import structlog.testing
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    import taskq.obs._otel as otel_mod
+    from taskq.testing.otel import counter_data_points
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    meter = provider.get_meter("heartbeat-post-tx-skip")
+    monkeypatch.setattr(
+        otel_mod,
+        "_lease_renewal_skipped",
+        meter.create_counter("taskq.heartbeat.lease_renewal_skipped", unit="{row}"),
+    )
+
+    deps = unbudgeted_heartbeat_pool.deps
+    schema = module_pg_schema.schema_name
+    deps.settings.heartbeat_interval = 0.05
+    deps.settings.lock_lease = 2.0
+    deps.settings.heartbeat_command_timeout = 1.0
+    deps.settings.max_heartbeat_failures = 1
+
+    async with deps.worker_pool.acquire() as setup_conn:
+        worker_id, job_id = await create_workered_running_job(
+            setup_conn,
+            schema,
+            lock_expires_at=datetime.now(UTC) + timedelta(seconds=0.1),
+        )
+
+    blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+    tx = blocker.transaction()
+    await tx.start()
+    try:
+        # Hold the row's write lock so the renewal's SKIP LOCKED steps over it.
+        await blocker.execute(
+            f'UPDATE "{schema}".jobs SET metadata = metadata WHERE id = $1',  # noqa: S608
+            job_id,
+        )
+        failing = _FailingController()
+        shutdown = asyncio.Event()
+        with structlog.testing.capture_logs() as logs:
+            hb_task = asyncio.create_task(
+                heartbeat_loop(deps, worker_id, shutdown, cancel_controller=failing)
+            )
+            await asyncio.wait_for(failing.in_tx_entered.wait(), timeout=10.0)
+            shutdown.set()
+            await asyncio.wait_for(hb_task, timeout=10.0)
+    finally:
+        await tx.rollback()
+        await blocker.close()
+
+    assert deps.heartbeat_failures >= 1, "the tick did not fail and roll back as arranged"
+    points = counter_data_points(reader, "taskq.heartbeat.lease_renewal_skipped")
+    skip_logs = [entry for entry in logs if entry.get("event") == "heartbeat-lease-renewal-skipped"]
+    assert points == [], (
+        "a rolled-back heartbeat tick published lease_renewal_skipped counter points: "
+        f"{[(p.value, dict(p.attributes or {})) for p in points]}"
+    )
+    assert skip_logs == [], (
+        f"a rolled-back heartbeat tick logged heartbeat-lease-renewal-skipped: {skip_logs}"
+    )

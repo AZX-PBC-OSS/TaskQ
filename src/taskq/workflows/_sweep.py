@@ -363,6 +363,13 @@ async def sweep_join_rederive(
                 error_class=WORKFLOW_NOT_DRAINING_CLASS,
                 fenced=int(maintain["not_draining_fenced"]),
             )
+    # STRICTLY POST-COMMIT: the healer's settle wrote inside the pass's
+    # transaction, and that pass can still roll back (a raising reducer body
+    # rolls the whole re-derive back), so its counters and log lines are
+    # published only now that the commit has returned.
+    from taskq.workflows._barrier import record_chain_barrier_settlements
+
+    record_chain_barrier_settlements(barrier_settle, schema=wsql.schema)
     return SweepResult(
         blocked=summary["blocked"],
         blocked_required=summary["blocked_required"],

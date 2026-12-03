@@ -4,8 +4,8 @@
 --
 -- WHY. A chain barrier arms on a pending row that waits for its streaming
 -- source to finish emitting and for every emitted record's chain branch to
--- reach a terminal state. Three tiny partial indexes serve the whole barrier
--- life cycle:
+-- reach a terminal state. Four partial indexes serve the whole barrier life
+-- cycle:
 --
 -- * jobs_wf_chain_barrier_idx finds a run's ARMED barriers from the jobs
 --   side: the reactive probe after a chain branch finalizes. The population
@@ -41,9 +41,12 @@
 --   ((flow uuid, status)) cannot order by id. Without this index the
 --   backward ORDER BY id DESC LIMIT 1 falls to a backward walk of
 --   jobs_pkey, discarding every newer estate row per candidate barrier. The
---   map_index IS NULL clause is what keeps it tiny: a chain_source is always
---   a static graph node, so every emitted chain and map child is excluded by
---   construction.
+--   map_index IS NULL clause is an index-only access path, never a size
+--   claim: a chain_source is always a static graph node, so emitted chain and
+--   map children (map_index NOT NULL) are excluded by construction — but
+--   every retained static workflow node of every run (roots, ordinary steps,
+--   barriers) is in the index, so it grows with run history like the rest of
+--   the estate.
 --
 -- LOCK SCOPE. Plain CREATE INDEX inside the runner's per-file transaction:
 -- each build takes a SHARE lock on "jobs" (reads proceed, writes queue for

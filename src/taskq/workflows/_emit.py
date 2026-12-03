@@ -76,6 +76,7 @@ import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from urllib.parse import parse_qs, unquote, urlparse
 from uuid import UUID
@@ -682,28 +683,42 @@ SELECT pg_catalog.current_setting('transaction_isolation') AS isolation,
        pg_catalog.current_setting('transaction_read_only') AS read_only,
        pg_catalog.current_database() AS database,
        pg_catalog.transaction_timestamp() AS xact_start,
-       (pg_catalog.pg_control_system()).system_identifier AS cluster_id
+       (pg_catalog.pg_control_system()).system_identifier AS cluster_id,
+       pg_catalog.pg_postmaster_start_time() AS postmaster_start
 """
 
 #: The pool's connect kwargs may name the database explicitly; asyncpg accepts
 #: no other spelling (`dbname` is not a keyword it reads).
 _POOL_DATABASE_KEYS: Final[tuple[str, ...]] = ("database",)
 
-#: The control file's initdb identity — read-only, callable by any role in
-#: vanilla PostgreSQL (some managed providers restrict it; those refuse the
-#: caller-owned door deterministically rather than trusting a name match).
-CLUSTER_IDENTITY_SQL: Final[str] = "SELECT (pg_catalog.pg_control_system()).system_identifier"
+#: One estate's identity: the control file's initdb identity plus the instant
+#: its postmaster started. ``system_identifier`` survives rename,
+#: restore-in-place, and re-dial — and it also travels with every *physical*
+#: copy of the estate (``pg_basebackup``, disk snapshot, promoted standby),
+#: which starts as a writable primary and is therefore indistinguishable from
+#: the original by identifier alone. ``pg_postmaster_start_time()`` is the
+#: discriminator: a copy's postmaster starts later than the source's, and two
+#: writable primaries cannot share a start instant. Read-only, callable by any
+#: role in vanilla PostgreSQL (some managed providers restrict it; those refuse
+#: the caller-owned door deterministically rather than trusting a name match).
+type _ClusterIdentity = tuple[int, datetime]
+CLUSTER_IDENTITY_SQL: Final[str] = (
+    "SELECT (pg_catalog.pg_control_system()).system_identifier AS cluster_id, "
+    "pg_catalog.pg_postmaster_start_time() AS postmaster_start"
+)
 
-#: The pool's control-file identity is fetched by dialing the pool's OWN
-#: connect arguments — never by ``pool.acquire()``. A caller-owned emit must
-#: stay off the workflow pool's connections (that pin is load-bearing). The
-#: cache is keyed weakly by the pool holder's current physical connection:
-#: asyncpg pools are neither weak-referenceable nor instance-extensible, while
-#: the weak connection key retains neither the pool nor its holder. A reconnect
-#: changes the key and therefore re-proves the target; a closed or uninitialised
+#: The pool's estate identity is fetched by dialing the pool's OWN connect
+#: arguments — never by ``pool.acquire()``. A caller-owned emit must stay off
+#: the workflow pool's connections (that pin is load-bearing). The cache is
+#: keyed weakly by the pool holder's current physical connection: asyncpg pools
+#: are neither weak-referenceable nor instance-extensible, while the weak
+#: connection key retains neither the pool nor its holder. A reconnect changes
+#: the key and therefore re-proves the target; a closed or uninitialised
 #: connection simply re-proves too. A custom connector cannot be proven to dial
 #: any one target — the door refuses it rather than trusting a name match.
-_POOL_CLUSTER_IDENTITY: Final[weakref.WeakKeyDictionary[object, int]] = weakref.WeakKeyDictionary()
+_POOL_CLUSTER_IDENTITY: Final[weakref.WeakKeyDictionary[object, _ClusterIdentity]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 @dataclass
@@ -819,7 +834,9 @@ def _pool_database(pool: asyncpg.Pool) -> str | None:
             if parsed.path.startswith("/") and len(parsed.path) > 1:
                 return unquote(parsed.path[1:])
             query = parse_qs(parsed.query, strict_parsing=True)
-            # asyncpg gives ``dbname`` precedence when both are present.
+            # The DSN's PATH wins over its query parameters: asyncpg resolves
+            # ``database`` from the URI path first and only then from the
+            # ``dbname``/``database`` query keys, which is the order read here.
             for key in ("dbname", "database"):
                 values = query.get(key)
                 if values and values[-1]:
@@ -859,27 +876,36 @@ def _live_pool_holder_connections(pool: asyncpg.Pool) -> list[object]:
     return found
 
 
-async def _pool_cluster_identity(pool: asyncpg.Pool) -> int:
-    """The cluster *pool* dials, proven by the control file, not by name.
+async def _pool_cluster_identity(pool: asyncpg.Pool, *, refresh: bool = False) -> _ClusterIdentity:
+    """The estate *pool* dials, proven by the control file and its postmaster.
 
     ``system_identifier`` is the initdb-assigned 64-bit identity of one
-    PostgreSQL cluster: it survives rename, restore-in-place, and re-dial,
-    and two clusters that happen to share a database name (a restored,
-    duplicated, or environment-confused estate) still carry different
-    identifiers. The value is read from a fresh connection dialed with the
-    pool's own connect arguments — the pool's ``acquire`` is deliberately
-    never used (a caller-owned emit acquires nothing from the workflow
-    pool) — and cached weakly against its current physical connection, so a
-    reconnect cannot serve the previous target's identity.
+    PostgreSQL cluster: it survives rename, restore-in-place, and re-dial, and
+    two clusters that happen to share a database name (a restored, duplicated,
+    or environment-confused estate) still carry different identifiers. It is
+    NOT enough on its own: every physical copy of a cluster (``pg_basebackup``,
+    a disk snapshot, a promoted standby) keeps the identifier and starts as a
+    writable primary, so the pair is closed with ``pg_postmaster_start_time()``
+    — a copy's postmaster starts later than the source's.
+
+    The pair is read from a fresh connection dialed with the pool's own connect
+    arguments — the pool's ``acquire`` is deliberately never used (a
+    caller-owned emit acquires nothing from the workflow pool) — and cached
+    weakly against its current physical connection, so a reconnect cannot serve
+    the previous target's identity. ``refresh`` bypasses the cached pair and
+    re-proves the target from a live dial: the owning primary may have
+    restarted since the cache was filled, which must not permanently reject a
+    caller that is genuinely on the pool's own estate.
     """
     import asyncpg
     import asyncpg.connection as _apg_connection
 
     live_holders = _live_pool_holder_connections(pool)
-    for candidate in live_holders:
-        cached = _POOL_CLUSTER_IDENTITY.get(candidate)
-        if cached is not None:
-            return cached
+    if not refresh:
+        for candidate in live_holders:
+            cached = _POOL_CLUSTER_IDENTITY.get(candidate)
+            if cached is not None:
+                return cached
     cache_key = live_holders[0] if live_holders else None
     if pool._connect is not _apg_connection.connect:  # pyright: ignore[reportPrivateUsage]  # Why: the pool's connector IS its dial target; asyncpg exposes no public read-back.
         raise _refuse_caller_transaction(
@@ -901,7 +927,7 @@ async def _pool_cluster_identity(pool: asyncpg.Pool) -> int:
             "Nothing was attempted."
         ) from exc
     try:
-        identity = await dial.fetchval(CLUSTER_IDENTITY_SQL)
+        identity_row = await dial.fetchrow(CLUSTER_IDENTITY_SQL)
     except asyncpg.InsufficientPrivilegeError as exc:
         raise _refuse_caller_transaction(
             "this workflow's pool may not read the cluster identity "
@@ -911,14 +937,16 @@ async def _pool_cluster_identity(pool: asyncpg.Pool) -> int:
         ) from exc
     finally:
         await dial.close()
-    if identity is None:  # pragma: no cover - pg_control_system always returns one row
+    cluster_id = identity_row["cluster_id"] if identity_row is not None else None
+    postmaster_start = identity_row["postmaster_start"] if identity_row is not None else None
+    if cluster_id is None or postmaster_start is None:  # pragma: no cover - both are always present
         raise _refuse_caller_transaction(
             "this workflow's pool could not report its cluster identity "
-            "(pg_control_system().system_identifier); a caller-owned emit "
-            "cannot be proven to land on the same PostgreSQL cluster. "
-            "Nothing was attempted."
+            "(pg_control_system().system_identifier and "
+            "pg_postmaster_start_time()); a caller-owned emit cannot be proven "
+            "to land on the same PostgreSQL estate. Nothing was attempted."
         )
-    identified = int(identity)
+    identified: _ClusterIdentity = (int(cluster_id), postmaster_start)
     if cache_key is not None:
         _POOL_CLUSTER_IDENTITY[cache_key] = identified
     return identified
@@ -975,12 +1003,18 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
     own), at ``read committed`` (the capacity and claim fences must re-read
     the latest committed state on each statement rather than a stale snapshot),
     writable, and on this workflow's own database ON the workflow's own
-    PostgreSQL cluster. A matching database NAME is not proof: a restored,
+    PostgreSQL estate. A matching database NAME is not proof: a restored,
     duplicated, or environment-confused cluster can reuse the same database
     and schema names while the pool still owns the original estate. The proof
-    is the control file's ``system_identifier`` — the initdb-assigned cluster
-    identity — compared between the caller connection (same round trip as the
-    settings) and the pool itself.
+    is the estate identity pair — the control file's ``system_identifier`` plus
+    ``pg_postmaster_start_time()`` — compared between the caller connection
+    (same round trip as the settings) and the pool itself. The identifier
+    alone is not enough: a physical copy of the estate (``pg_basebackup``,
+    snapshot restore, promoted standby) keeps it, so the postmaster start
+    instant is what tells a writable clone from the primary. A mismatch
+    re-proves the pool's target once from a live dial before refusing, so a
+    legitimate restart of the owning primary refreshes the cached pair instead
+    of permanently rejecting caller-owned emits.
 
     Ownership is proven client-side too: the transaction must be one asyncpg
     itself opened (a raw ``BEGIN`` would only fail later at the savepoint, as
@@ -1085,19 +1119,32 @@ async def verify_caller_transaction(conn: ConnLike, pool: asyncpg.Pool) -> None:
             "rows it belongs to. Nothing was attempted."
         )
     cluster_id = row["cluster_id"]
-    if cluster_id is None:  # pragma: no cover - pg_control_system always returns one row
+    postmaster_start = row["postmaster_start"]
+    if cluster_id is None or postmaster_start is None:  # pragma: no cover - both are always present
         raise _refuse_caller_transaction(
             "conn= answered no cluster identity. Nothing was attempted."
         )
+    caller_identity: _ClusterIdentity = (int(cluster_id), postmaster_start)
     pool_identity = await _pool_cluster_identity(pool)
-    if int(cluster_id) != pool_identity:
+    if caller_identity != pool_identity:
+        # The cached pair may simply be stale: a legitimate restart of the
+        # owning primary leaves every caller on the right estate while the
+        # postmaster start instant it reports has moved on. Re-prove the pool's
+        # own target from a live dial once before treating this as a different
+        # estate.
+        pool_identity = await _pool_cluster_identity(pool, refresh=True)
+    if caller_identity != pool_identity:
+        caller_cluster, caller_start = caller_identity
+        pool_cluster, pool_start = pool_identity
         raise _refuse_caller_transaction(
             f"conn= is connected to database {database!r} on PostgreSQL cluster "
-            f"{int(cluster_id)}, but this workflow's pool dials the same database "
-            f"name on cluster {pool_identity}. A matching database NAME does not "
-            "prove the same cluster (a restored or duplicated estate can reuse "
-            "it); the page would diverge from the rows it belongs to. Nothing "
-            "was attempted."
+            f"{caller_cluster} (postmaster started {caller_start.isoformat()}), "
+            f"but this workflow's pool dials the same database name on cluster "
+            f"{pool_cluster} (postmaster started {pool_start.isoformat()}). A "
+            "matching database NAME does not prove the same estate (a restored "
+            "or duplicated estate, including a physical copy that keeps the "
+            "control-file identifier, can reuse it); the page would diverge "
+            "from the rows it belongs to. Nothing was attempted."
         )
 
 
@@ -1657,25 +1704,47 @@ async def _emit_page(
                 # reservation while this one waited.
                 locked_metadata = await _read_source_metadata(page_conn, wsql, source_id)
                 locked_grant = await _reserved_width(locked_metadata)
-                if locked_grant is None:
-                    stored_bound = await ensure_emit_capacity(
-                        page_conn, wsql, flow_id=flow_id, bound=max_in_flight
-                    )
-                    inside = await observe_emit_capacity(
-                        page_conn, wsql, flow_id=flow_id, source_id=source_id
-                    )
-                    if inside.charge + len(valid) > stored_bound:
-                        raise EmitBackpressure(
-                            page_width=len(valid),
-                            bound=stored_bound,
-                            outstanding=inside.charge,
-                        )
-                elif len(valid) > locked_grant:
+                if locked_grant is not None and len(valid) > locked_grant:
                     raise EmitReservationExceededError(
                         flow_id=flow_id,
                         source_id=source_id,
                         granted=locked_grant,
                         presented=len(valid),
+                    )
+                # The reservation lives in caller-writable ``jobs.metadata``, so
+                # the grant is a CLAIM, never authority: inside a caller-owned
+                # transaction the caller can stamp any width on its own row.
+                # Every page — reserved or not — must therefore still fit the
+                # run's live charge under the declared bound. A genuine drain
+                # grant always does by construction (the drain only stamps a
+                # width whose charge plus width fits), and this observation
+                # excludes the source row itself, so the replay of a real
+                # reservation passes this check unchanged.
+                # A reserved replay predating the capacity record must not
+                # adopt one as a side effect. An existing record is still the
+                # immutable authority; in its absence the compiled declaration
+                # supplies the bound for this live-charge check. Either way the
+                # caller-written reservation cannot widen it.
+                bound_row = await page_conn.fetchrow(wsql.emit_intent_bound, flow_id)
+                stored_bound = max_in_flight if bound_row is None else bound_row["bound"]
+                if (
+                    type(stored_bound) is not int
+                    or stored_bound < 1
+                    or stored_bound != max_in_flight
+                ):
+                    raise EmitCapacityCorruptionError(
+                        f"the bounded run {flow_id}'s stored bound {stored_bound!r} "
+                        f"contradicts the compiled declaration's {max_in_flight!r} "
+                        "— the bound is immutable, so this is corruption"
+                    )
+                inside = await observe_emit_capacity(
+                    page_conn, wsql, flow_id=flow_id, source_id=source_id
+                )
+                if inside.charge + len(valid) > stored_bound:
+                    raise EmitBackpressure(
+                        page_width=len(valid),
+                        bound=stored_bound,
+                        outstanding=inside.charge,
                     )
                 await _emit_tx(
                     page_conn,

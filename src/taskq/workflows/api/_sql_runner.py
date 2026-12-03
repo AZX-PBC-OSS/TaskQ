@@ -229,6 +229,9 @@ repended AS (
     UPDATE {schema}.jobs j
     SET status = 'scheduled',
         locked_by_worker = NULL,
+        -- The caller-held-page mark is an episode fact of the claim this
+        -- deadline is closing; it never survives into the next episode.
+        metadata = j.metadata - 'wf_caller_emit_hold',
         scheduled_at = now() + ((SELECT backoff_s FROM params) * interval '1 second')
     WHERE j.id = (SELECT job_id FROM params)
       AND j.status = 'running'
@@ -772,6 +775,18 @@ RETURNING j.id, ("""
 #: keys on) rather than the join-wait sentinel. The caller's recursive closure
 #: includes the barrier's key-based wait relation and every ordinary descendant;
 #: both failure and dead-flow stamps belong to the episode being reopened.
+#:
+#: A run's armed chain barrier can also be fenced ``flow_dead`` by an UNRELATED
+#: branch: when some other branch terminalizes the root, the settle stamps every
+#: still-armed barrier dead because it sees a dead root. That barrier is outside
+#: the retried node's descendant closure — the barrier waits on its source by
+#: key, not by an edge of the failed branch — so a closure-only predicate would
+#: reopen the root to ``running`` while leaving the barrier fenced ``flow_dead``
+#: forever: every settle seat and the root-maintenance pass keys on the armed
+#: marker, so nothing would ever release it again and the run would wedge on a
+#: pending row that no seat owns. The second leg re-arms exactly those barriers,
+#: and only those: a ``failed_parent`` fence outside ``$2`` is a real chain
+#: failure that this retry does not reopen.
 RETRY_REOPEN_CLOSURE_SQL_TEMPLATE = (
     """
 UPDATE {schema}.jobs j
@@ -789,8 +804,21 @@ WHERE (j.metadata->>'flow_id')::uuid = $1
   AND j.metadata ? 'flow_id'
   AND j.step_key IS NOT NULL
   AND j.status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
-  AND j.metadata->>'blocking_reason' IN ('failed_parent', 'flow_dead')
-  AND j.step_key = ANY($2)
+  AND (
+        (
+          j.metadata->>'blocking_reason' IN ('failed_parent', 'flow_dead')
+          AND j.step_key = ANY($2)
+        )
+        -- The flow-scoped leg of the barrier arm: a dead-flowed barrier of this
+        -- run is re-armed alongside the retried branch, whether or not the
+        -- closure reaches it.
+        OR (
+          j.metadata ? '"""
+    + WF_BARRIER_SOURCE_KEY
+    + """'
+          AND j.metadata->>'blocking_reason' = 'flow_dead'
+        )
+      )
 """
 )
 

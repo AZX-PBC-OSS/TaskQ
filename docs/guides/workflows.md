@@ -2753,13 +2753,20 @@ importer's own `asyncpg` connection/pool).
 any lock or write, the emit reads on `conn` — `pg_catalog`-qualified, so a
 caller-controlled `search_path` cannot spoof it — the transaction's isolation
 level, its read-only flag, `current_database()`, the transaction's start
-stamp and `(pg_control_system()).system_identifier`, plus the connection's
+stamp, `(pg_control_system()).system_identifier` and
+`pg_postmaster_start_time()`, plus the connection's
 own closed/in-transaction state. Anything but an asyncpg-owned, live, open,
 `READ COMMITTED`, read-write transaction on the pool's OWN database and its
-OWN PostgreSQL cluster raises `EmitTransactionError` (a `WorkflowRunError`
+OWN PostgreSQL estate raises `EmitTransactionError` (a `WorkflowRunError`
 subclass; deterministic — never retried, never parked). A matching database
-NAME is not proof — the cluster identity comes from the control file, so a
-restored or duplicated estate cannot pass itself off as the pool's. Three
+NAME is not proof, and the control-file identifier alone is not either: every
+physical copy of a cluster keeps it, so the proof is the identifier paired
+with the postmaster's start instant — a copy's postmaster starts later than
+the source's, so a restored or duplicated estate cannot pass itself off as
+the pool's even when it is a writable `pg_basebackup` clone. A mismatch
+re-proves the pool's own target once from a live dial before refusing, so a
+legitimate restart of the owning primary refreshes the cached pair instead of
+rejecting every caller until the process restarts. Three
 environments are refused rather than trusted: a raw-SQL `BEGIN` (asyncpg did
 not open that transaction, so the page's savepoint cannot exist), a pool
 built with a custom connector (its dial target cannot be proven), and a

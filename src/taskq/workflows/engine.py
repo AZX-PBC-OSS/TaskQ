@@ -74,7 +74,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import asyncpg
 import structlog
@@ -115,6 +115,9 @@ from taskq.workflows._types import (
     resolve_map_index_domain,
     validate_map_index_identity,
 )
+
+if TYPE_CHECKING:
+    from taskq.workflows._barrier import BarrierSettle
 
 __all__ = [
     "DISPATCH_EXCLUSION_CLAUSE",
@@ -695,6 +698,7 @@ async def _run_tx2(
     error_message: str | None = None,
     error_traceback: str | None = None,
     notify_targets: list[dict[str, Any]] | None = None,
+    barrier_settles: list[BarrierSettle] | None = None,
     skip_fan_in: bool = False,
     chain_barrier_probe: bool = False,
 ) -> tuple[tuple[DecrementHit, ...], tuple[FiredJoin, ...]]:
@@ -786,7 +790,11 @@ async def _run_tx2(
             # The armed barrier's own settle, in this terminal's transaction:
             # the release (or the fail-closed fence) commits with the terminal
             # that made it decidable, so no later reader sees a drained chain
-            # beside a still-armed barrier.
+            # beside a still-armed barrier. The report travels back to the
+            # caller, which publishes its telemetry only after the commit —
+            # this transaction can still roll back (the deadlock retry is the
+            # common case), and a settlement that never committed must leave
+            # no counter behind.
             from taskq.workflows._barrier import (
                 release_ready_chain_barriers,
                 stamp_failed_chain_barrier,
@@ -794,7 +802,7 @@ async def _run_tx2(
 
             if outcome in ("failed", "crashed", "abandoned"):
                 assert step_key is not None  # _run_tx2's rows always name their node
-                await stamp_failed_chain_barrier(
+                settle = await stamp_failed_chain_barrier(
                     conn,
                     wsql,
                     flow_id=flow_id,
@@ -802,7 +810,11 @@ async def _run_tx2(
                     failed_node_id=parent_id,
                 )
             elif outcome == "succeeded":
-                await release_ready_chain_barriers(conn, wsql, flow_id=flow_id)
+                settle = await release_ready_chain_barriers(conn, wsql, flow_id=flow_id)
+            else:
+                settle = None
+            if settle is not None and barrier_settles is not None:
+                barrier_settles.append(settle)
         return hits, tuple(fired)
 
 
@@ -1156,12 +1168,16 @@ async def finalize_node(
     committed_outcome = tx1.outcome
     assert committed_outcome is not None  # every applied tx1 returns its committed verdict
     notify_targets: list[dict[str, Any]] = []
+    settles: list[BarrierSettle] = []
 
     async def _tx2() -> tuple[tuple[DecrementHit, ...], tuple[FiredJoin, ...]]:
         # The attempt's own notify list: a `_deadlock_retry` attempt that rolls
         # back must discard what its rolled-back cascade reported, so the list
-        # is copied into the post-commit holder only on a clean return.
+        # is copied into the post-commit holder only on a clean return. The
+        # barrier settlement report follows the same rule: a rolled-back tx2
+        # settled nothing, so its telemetry must never be published.
         attempt_targets: list[dict[str, Any]] = []
+        attempt_settles: list[BarrierSettle] = []
         async with pool.acquire() as conn:
             result = await _run_tx2(
                 conn,
@@ -1176,6 +1192,7 @@ async def finalize_node(
                 error_message=error_message,
                 error_traceback=error_traceback,
                 notify_targets=attempt_targets,
+                barrier_settles=attempt_settles,
                 skip_fan_in=skip_fan_in,
                 # A run that declares a chain barrier settles it here — but
                 # only a node that forked nothing: an intermediate hop of a
@@ -1186,9 +1203,16 @@ async def finalize_node(
                 chain_barrier_probe=tx1.chain_barrier and fork is None,
             )
         notify_targets[:] = attempt_targets
+        settles[:] = attempt_settles
         return result
 
     _, fired = await _deadlock_retry(_tx2)
+    if settles:
+        # Publish settlement counters/logs strictly after tx2 commits.
+        from taskq.workflows._barrier import record_chain_barrier_settlements
+
+        for settle in settles:
+            record_chain_barrier_settlements(settle, schema=wsql.schema)
     if notify_targets:
         # STRICTLY POST-COMMIT: the peers the cascade marked cooperatively are
         # still running, and this is the wake-up that tells their workers the

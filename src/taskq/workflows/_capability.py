@@ -815,13 +815,15 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
         "workflows. No body, child, cursor, or park write was made."
     )
 
-    # 2. wf_step_ledger.claim_epoch column (pg_attribute).
+    # 2. wf_step_ledger.claim_epoch column (pg_catalog.pg_attribute).
     epoch_col = await conn.fetchval(
-        """SELECT 1 FROM pg_attribute a
-           JOIN pg_class t ON t.oid = a.attrelid
-           JOIN pg_namespace n ON n.oid = t.relnamespace
-           WHERE n.nspname = $1 AND t.relname = 'wf_step_ledger'
-             AND a.attname = 'claim_epoch' AND NOT a.attisdropped""",
+        """SELECT 1 FROM pg_catalog.pg_attribute a
+           JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) a.attrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.relnamespace
+           WHERE n.nspname OPERATOR(pg_catalog.=) $1
+             AND t.relname OPERATOR(pg_catalog.=) 'wf_step_ledger'
+             AND a.attname OPERATOR(pg_catalog.=) 'claim_epoch'
+             AND NOT a.attisdropped""",
         schema,
     )
     if epoch_col is None:
@@ -836,22 +838,26 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
             remedy=arbiter_remedy,
         )
 
-    # 4. wf_emit_capacity columns, NOT NULL flags, CHECK constraints, and PRIMARY KEY.
+    # 4. wf_emit_capacity columns (via pg_type.typname so shadowed search_path
+    #    types cannot alter format_type), NOT NULL flags, CHECKs, and PK.
     cols = await conn.fetch(
-        """SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) AS t, a.attnotnull
+        """SELECT a.attname, ty.typname AS t, a.attnotnull
            FROM pg_catalog.pg_attribute a
-           JOIN pg_catalog.pg_class t ON t.oid = a.attrelid
-           JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
-           WHERE n.nspname = $1 AND t.relname = 'wf_emit_capacity'
-             AND NOT a.attisdropped AND a.attnum > 0""",
+           JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) a.attrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.relnamespace
+           JOIN pg_catalog.pg_type ty ON ty.oid OPERATOR(pg_catalog.=) a.atttypid
+             AND ty.typnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace
+           WHERE n.nspname OPERATOR(pg_catalog.=) $1
+             AND t.relname OPERATOR(pg_catalog.=) 'wf_emit_capacity'
+             AND NOT a.attisdropped AND a.attnum OPERATOR(pg_catalog.>) 0""",
         schema,
     )
     col_types = {r["attname"]: (r["t"], r["attnotnull"]) for r in cols}
     for name, want in (
         ("flow_id", "uuid"),
-        ("bound", "integer"),
-        ("wake_generation", "bigint"),
-        ("handled_generation", "bigint"),
+        ("bound", "int4"),
+        ("wake_generation", "int8"),
+        ("handled_generation", "int8"),
     ):
         got = col_types.get(name)
         if got is None or got[0] != want or not got[1]:
@@ -866,16 +872,19 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
 
     # 5. wf_emit_intent_rotation columns, CHECK constraint, PRIMARY KEY, and singleton row.
     rotation_cols = await conn.fetch(
-        """SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) AS t, a.attnotnull
+        """SELECT a.attname, ty.typname AS t, a.attnotnull
            FROM pg_catalog.pg_attribute a
-           JOIN pg_catalog.pg_class t ON t.oid = a.attrelid
-           JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
-           WHERE n.nspname = $1 AND t.relname = 'wf_emit_intent_rotation'
-             AND NOT a.attisdropped AND a.attnum > 0""",
+           JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) a.attrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.relnamespace
+           JOIN pg_catalog.pg_type ty ON ty.oid OPERATOR(pg_catalog.=) a.atttypid
+             AND ty.typnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace
+           WHERE n.nspname OPERATOR(pg_catalog.=) $1
+             AND t.relname OPERATOR(pg_catalog.=) 'wf_emit_intent_rotation'
+             AND NOT a.attisdropped AND a.attnum OPERATOR(pg_catalog.>) 0""",
         schema,
     )
     rotation_types = {r["attname"]: (r["t"], r["attnotnull"]) for r in rotation_cols}
-    for name, want in (("id", "boolean"), ("after_flow_id", "uuid")):
+    for name, want in (("id", "bool"), ("after_flow_id", "uuid")):
         got = rotation_types.get(name)
         if got is None or got[0] != want or not got[1]:
             raise _capability_refusal(
