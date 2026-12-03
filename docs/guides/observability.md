@@ -1095,11 +1095,14 @@ telemetry backend is configured. Before it does, TaskQ drops Postgres
 `DETAIL:` lines and masks credentials in the text. The masks run in
 linear time over the message: URI userinfo and password-family query
 parameters, libpq keyword/value connection strings, OAuth token names,
-JWTs, presigned-URL signatures, `Bearer`/`Token`/`Basic` scheme values
-(the `Authorization:` header form and the bare header value alike -- a bare
-scheme value masks only at 16+ characters and when it carries a digit, so
-prose like `token rate-limiting-algorithm` survives), and
-the high-precision vendor secret families -- AWS keys, Slack and Stripe
+JWTs, presigned-URL signatures, and `Bearer`/`Token`/`Basic` scheme values.
+The `tors>=0.19.1` `auth_headers` rule covers both the `Authorization:` header
+form and the bare header value; a bare scheme value masks only at 16+
+characters and when it carries a digit, so prose like
+`token rate-limiting-algorithm` survives. TaskQ keeps a tors `CompiledRedactor`
+backstop for OAuth values containing JSON backslash escapes, which the general
+`oauth_tokens` rule does not yet consume whole. The high-precision vendor
+secret families include AWS keys, Slack and Stripe
 tokens, GitHub tokens, PEM key blocks, and the rest of the
 recognized families. A vendor secret writes as a short correlation token
 (`AKIA~d46f248e6407`) so log lines stay joinable across services without

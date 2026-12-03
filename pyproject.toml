@@ -39,8 +39,8 @@ dependencies = [
     "orjson>=3.11.9",
     "pydantic>=2.13.4",
     "structlog>=26.1.0",
-    # First-party Rust text/redaction toolkit (AZX PBC). >=0.19.0 provides
-    # `scrub_log_text` (with `pg_detail_lines`, `uri_userinfo`,
+    # First-party Rust text/redaction toolkit (AZX PBC). >=0.19.1 provides
+    # `scrub_log_text` (with `pg_detail_lines`, `uri_userinfo`, `auth_headers`,
     # `oauth_tokens`, `jwt_tokens`, `presigned_url_sigs`,
     # `uri_query_creds_extended`, `libpq_conninfo_creds`), `scrub_secrets`
     # (13 vendor families plus truncated PEM keys), `CompiledRedactor`,
@@ -50,7 +50,7 @@ dependencies = [
     # `tors` owns its Rust benchmarks and complexity/scaling suite
     # (`tors/benches/`, `test_scaling_pins.py`, `test_gil_release.py`);
     # TaskQ owns behavioral and correctness parity only.
-    "tors>=0.19.0",
+    "tors>=0.19.1",
     "typer>=0.27.0",
     "uuid-utils>=1.0.0",
 ]

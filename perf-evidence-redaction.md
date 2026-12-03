@@ -87,9 +87,11 @@ time bound — not a structural proof; see the headroom figures below).
 ### Results
 
 The first table is the historical record from the Python-regex implementation
-that `tors>=0.19.0` replaced. The second is the same shapes measured on the
-current implementation (the Rust passes do the scanning; the two bounded bearer
-regexes only run when a scheme word is present).
+that `tors>=0.19.0` replaced. The second is the same shapes measured on that
+`tors>=0.19.0` implementation (the Rust passes did the scanning; the two bounded
+bearer regexes only ran when a scheme word was present). `tors>=0.19.1` moves
+those scheme scans into Rust too; these figures remain historical measurements,
+not a re-benchmark of 0.19.1.
 
 | shape | frames | text size | time (pre-`tors`, Python regexes) |
 |---|---|---|---|
