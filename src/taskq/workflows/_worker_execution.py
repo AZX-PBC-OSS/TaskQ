@@ -64,7 +64,7 @@ from taskq.context import CancelOrigin
 from taskq.exceptions import settlement_stage_of, tag_settlement_stage
 from taskq.obs import get_logger
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
-from taskq.ratelimit.registry import RateLimitRegistry
+from taskq.ratelimit.registry import RateLimitRegistry, rate_limit_config_diff
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.workflows._policy import FiniteReservationCohort, iter_reservation_declaration_sites
 from taskq.workflows._sql_claim import current_claim_join
@@ -964,34 +964,6 @@ def project_workflow_actor_configs() -> list[ActorConfig]:
 # ── the boot's rate-limit collection (the admission terms) ────────────────────────────
 
 
-#: The rate-limit buckets' config fields the duplicate-name law compares
-#: (the ``_same_config`` surface's union — ``TokenBucket``:
-#: capacity/refill_per_second/backend/ttl; ``SlidingWindow``:
-#: limit/window/backend/style/ttl; ``name`` is the registry's key, equal
-#: by construction). The collect's conflict refusal names these — never
-#: a raw ``__slots__`` repr (the reservation face's own fix, mirrored:
-#: the default repr is an address, not a diagnosis).
-_RATE_LIMIT_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
-    {"capacity", "refill_per_second", "limit", "window", "backend", "style", "ttl"}
-)
-
-
-def _rate_limit_config_diff(existing: object, declared: object) -> str:
-    """The differing config fields' render (the reservation face's
-    ``_reservation_config_diff`` shape, mirrored for the rate-limit
-    buckets — the field names WITH their values, never an ``object at
-    0x…`` dump). A kind mismatch (a TokenBucket against a SlidingWindow
-    of one name) is itself the first differing field."""
-    if type(existing) is not type(declared):
-        return f"kind: {type(existing).__name__} vs {type(declared).__name__}"
-    differing = [
-        f"{field}: {getattr(existing, field, None)!r} vs {getattr(declared, field, None)!r}"
-        for field in sorted(_RATE_LIMIT_CONFIG_FIELDS)
-        if getattr(existing, field, None) != getattr(declared, field, None)
-    ]
-    return "; ".join(differing)
-
-
 def _iter_live_recorded_workflows() -> Iterator[tuple[str, str, CompiledWorkflow | None]]:
     """Yield ``(app_face, name, compiled)`` for every workflow declared on
     live imported apps (:func:`iter_imported_apps`), resolving each through
@@ -1124,7 +1096,7 @@ def collect_workflow_rate_limits(registry: RateLimitRegistry) -> tuple[list[str]
                     except KeyError:
                         existing = None
                     where = (
-                        _rate_limit_config_diff(existing, entry)
+                        "; ".join(rate_limit_config_diff(existing, entry))
                         if existing is not None
                         else f"the registry refused it ({exc})"
                     )

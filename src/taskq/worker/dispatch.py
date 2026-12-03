@@ -33,7 +33,6 @@ from taskq._di.scopes import (
     LoopScope,
     ProcessScope,
     ThreadScope,
-    _unwrap_provider_system_exit,  # pyright: ignore[reportPrivateUsage]  # Why: the single unwrapping point for the provider-SystemExit carrier lives beside the conversion in taskq._di.scopes; the dispatch failure handler is the only consumer.
     build_actor_scope,
 )
 from taskq._shield import (
@@ -45,8 +44,10 @@ from taskq.backend._protocol import Backend, ConnLike, JobRow
 from taskq.backend.clock import Clock
 from taskq.batch import apply_batch_terminal_outcome
 from taskq.client._enqueuer import SubJobEnqueuer
+from taskq.connections import unwrap_physical_conn
 from taskq.constants import DEFAULT_MAX_RETRY_BACKOFF
 from taskq.context import JobContext
+from taskq.exceptions import SystemExitCarrierError, unwrap_system_exit
 from taskq.obs import (
     ConsumedOutcome,
     ErrorReporter,
@@ -77,7 +78,6 @@ from taskq.worker._consumer import (
 from taskq.worker._handlers import (
     _TERMINAL_WRITE_INFRA_EXCEPTIONS,  # pyright: ignore[reportPrivateUsage]  # Why: dispatch_one_job's direct-call path for _handle_generic_exception needs the same infra guard as _run_terminal_path to prevent false terminal Redis publishes and exception mislabeling.
     AttemptOutcome,
-    _ActorSystemExitAttemptError,  # pyright: ignore[reportPrivateUsage]  # Why: the sync-actor thread boundary raises the typed SystemExit carrier (see _run_sync_actor_tracked's docstring); _dispatch_exception unwraps it at the attempt boundary.
     _disown_job,  # pyright: ignore[reportPrivateUsage]  # Why: same rationale as _TERMINAL_WRITE_INFRA_EXCEPTIONS above.
     _handle_generic_exception,  # pyright: ignore[reportPrivateUsage]  # Why: _handle_generic_exception implements the same exception→retry/fail routing as consume_one_job's inner handlers; dispatch_one_job needs it for di-resolution failures that escape consume_one_job's own try/except.
     _log_terminal_write_failed,  # pyright: ignore[reportPrivateUsage]  # Why: same rationale as _TERMINAL_WRITE_INFRA_EXCEPTIONS above.
@@ -168,7 +168,7 @@ async def _run_sync_actor_tracked(
         except SystemExit as exc:
             # The record holds the carrier, so the rescue never re-raises
             # the raw pair into a task.
-            carrier = _ActorSystemExitAttemptError(exc)
+            carrier = SystemExitCarrierError(exc, source="actor")
             ctx._record_actor_body_outcome(None, carrier)
             raise carrier from exc
         except BaseException as exc:
@@ -418,10 +418,15 @@ async def _ensure_registered_init_on_slot_conn(
     # __weakref__, the physical Connection is weakref-able): a released
     # and reacquired proxy re-keys to the same physical connection, a
     # fresh one starts unmarked.
-    physical = getattr(conn, "_con", conn)
-    trackable = physical is not None
-    if trackable and physical in _SLOT_CONN_INIT_APPLIED:
-        return
+    physical = unwrap_physical_conn(conn)
+    try:
+        already_applied = physical in _SLOT_CONN_INIT_APPLIED
+    except TypeError:
+        trackable = False
+    else:
+        if already_applied:
+            return
+        trackable = True
     target = cast(asyncpg.Connection, conn)
     try:
         await asyncio.wait_for(hook(target), timeout=acquire_timeout)
@@ -917,7 +922,7 @@ async def dispatch_one_job(
                     # sys.exit): the failure handler must record the
                     # factory's own exception, never the carrier's name (a
                     # false audit trail).
-                    exc = _unwrap_provider_system_exit(exc)
+                    exc = unwrap_system_exit(exc)
                     handler_log = bind_job_context(
                         dispatch_log,
                         job_id=job.id,

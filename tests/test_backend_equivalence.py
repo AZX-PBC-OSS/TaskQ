@@ -2478,7 +2478,6 @@ async def test_cancel_where_rejects_invalid_schema_identifier() -> None:
         await _cancel_where(
             None,  # type: ignore[arg-type]  # Why: validation must precede pool use
             "0bad;DROP TABLE jobs",
-            None,  # type: ignore[arg-type]  # Why: validation must precede sql templates use
             JobFilter(),
             None,
         )

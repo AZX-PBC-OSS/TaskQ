@@ -27,14 +27,19 @@ owners for the wait bound:
 """
 
 import asyncio
+from typing import Final
 
 from taskq.backend._protocol import ConnLike
 
 __all__ = [
+    "ADVISORY_UNLOCK_SQL",
     "DEADLINE_ERRORS",
     "DEFAULT_ADVISORY_LOCK_CLIENT_BACKSTOP_SLACK_S",
     "acquire_advisory_xact_lock_bounded",
 ]
+
+#: Session-level advisory unlock matching TaskQ's ``hashtextextended($1, 0)`` key convention.
+ADVISORY_UNLOCK_SQL: Final[str] = "SELECT pg_advisory_unlock(hashtextextended($1, 0))"
 
 
 def __getattr__(name: str) -> tuple[type[BaseException], ...]:

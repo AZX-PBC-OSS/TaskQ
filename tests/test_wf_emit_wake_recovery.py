@@ -1256,9 +1256,18 @@ async def test_waiter_probe_populated_cap_uses_partial_index(
     finally:
         # This module shares its migrated schema across tests; the negative
         # control must not leave later bounded-emit operations without it.
-        from taskq.workflows._capability import _PARK_IDX_INDEXDEF  # pyright: ignore[reportPrivateUsage]  # Why: restore the exact definition the production preflight requires after this negative control.
-
-        await wf_conn.execute(_PARK_IDX_INDEXDEF.replace("{schema}", f'"{wf_schema}"'))
+        await wf_conn.execute(
+            f'CREATE INDEX jobs_wf_emit_park_idx ON "{wf_schema}".jobs USING btree '
+            "((((metadata ->> 'flow_id'::text))::uuid), created_at, id) "
+            f"WHERE ((status = 'scheduled'::\"{wf_schema}\".job_status) "
+            'AND (metadata @> \'{"blocking_reason": "backpressure"}\'::jsonb) '
+            'AND (metadata @> \'{"wf_deferral": {"signal": "EmitBackpressure", '
+            '"attempt": 0, "consume_budget": false}}\'::jsonb) '
+            'AND (metadata @> \'{"wf_emit_backpressure": {"version": 1}}\'::jsonb) '
+            "AND (step_key IS NOT NULL) "
+            "AND (step_key <> '__flow__'::text) "
+            "AND (metadata ? 'flow_id'::text))"
+        )
     print(
         "EXPLAIN ANALYZE populated waiter WITHOUT the index (the red direction): "
         + json.dumps(degraded, default=str, sort_keys=True)

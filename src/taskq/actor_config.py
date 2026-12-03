@@ -26,6 +26,7 @@ of silently doing nothing after first boot.
 CAPACITY_OWNER_OPERATOR: Final[CapacityOwner] = "operator"
 CAPACITY_OWNER_CODE: Final[CapacityOwner] = "code"
 _CAPACITY_OWNERS: Final[tuple[str, ...]] = (CAPACITY_OWNER_OPERATOR, CAPACITY_OWNER_CODE)
+CAPACITY_FIELDS: Final[tuple[str, ...]] = ("max_concurrent", "max_pending", "result_ttl")
 
 
 def validate_capacity_owner(value: object, what: str) -> None:

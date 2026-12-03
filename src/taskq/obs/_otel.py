@@ -3791,17 +3791,11 @@ production) can never grow the label set."""
 
 _SSE_TOPIC_OVERFLOW: str = "_other_"
 
-_SSE_PROGRESS_TOPIC: str = "progress-stream"
-
 
 def _bounded_sse_topic(topic: str) -> str:
     """Return *topic*, or the fixed overflow label when it is outside
     the closed vocabulary. See the note above ``_SSE_TOPICS``."""
     return topic if topic in _SSE_TOPICS else _SSE_TOPIC_OVERFLOW
-
-
-"""The progress stream's single family key (the same constant
-``web/progress.py`` passes ``acquire_sse_slot``)."""
 
 
 def _sse_cache_rebind(

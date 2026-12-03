@@ -71,7 +71,6 @@ generation pin greps this package).
 from __future__ import annotations
 
 import asyncio
-import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -83,6 +82,7 @@ import structlog
 from taskq._ids import new_uuid
 from taskq._json import loads as _json_loads
 from taskq.backend._protocol import ConnLike, ErrorInfo, JobId
+from taskq.backend._txn_gucs import deadlock_backoff_seconds
 from taskq.backend.statemachine import assert_valid_transition
 from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE
 from taskq.obs import get_logger
@@ -251,7 +251,9 @@ async def _deadlock_retry[T](coro_factory: Callable[[], Awaitable[T]]) -> T:
                 raise DeadlockRetriesExhaustedError(
                     f"deadlock retry budget exhausted after {_DEADLOCK_RETRIES + 1} attempts"
                 ) from None
-            await asyncio.sleep(_DEADLOCK_BACKOFF_BASE_S * (2**attempt) * (0.5 + random.random()))
+            await asyncio.sleep(
+                deadlock_backoff_seconds(attempt, base=_DEADLOCK_BACKOFF_BASE_S, jitter=None)
+            )
     raise AssertionError("unreachable: the retry loop returns or raises")  # pragma: no cover
 
 

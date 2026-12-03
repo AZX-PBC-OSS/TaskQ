@@ -196,7 +196,6 @@ async def test_short_batch_under_epq_contention_does_not_abandon_the_match_set_t
             _cancel_where(
                 module_pg_pool,
                 schema,
-                render(schema),
                 JobFilter(tags=("bulk",)),
                 "offboard",
                 batch_size=_BATCH,

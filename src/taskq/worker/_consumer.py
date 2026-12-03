@@ -71,6 +71,7 @@ from taskq.exceptions import (
     RetryAfter,
     Snooze,
     SubEnqueueError,
+    SystemExitCarrierError,
 )
 from taskq.obs import (
     ErrorReporter,
@@ -108,7 +109,6 @@ from taskq.worker._handlers import (
     _TERMINAL_WRITE_BUDGET,  # pyright: ignore[reportPrivateUsage]  # Why: the release write's own bounded budget sizes the reserve the interrupted-actor exit park must leave before the shutdown deadline (see _interrupted_actor_hold).
     _TERMINAL_WRITE_INFRA_EXCEPTIONS,
     AttemptOutcome,
-    _ActorSystemExitAttemptError,
     _AttemptFencedOut,
     _disown_job,
     _dispatch_exception,
@@ -2207,7 +2207,7 @@ async def _enforce_start_to_close(
             # _run_sync_actor_tracked._thread_body apply at their task
             # boundaries). _dispatch_exception unwraps the carrier, so the
             # row records the actor's own SystemExit.
-            carrier = _ActorSystemExitAttemptError(exc)
+            carrier = SystemExitCarrierError(exc, source="actor")
             ctx._record_actor_body_outcome(None, carrier)
             raise carrier from exc
         except BaseException as exc:
@@ -2626,7 +2626,7 @@ async def _consume_transactional(
         try:
             return await _run_actor_in_tx()
         except SystemExit as exc:
-            raise _ActorSystemExitAttemptError(exc) from exc
+            raise SystemExitCarrierError(exc, source="actor") from exc
 
     tx_task: asyncio.Task[object] = asyncio.create_task(_run_actor_in_tx_tracked())
     try:

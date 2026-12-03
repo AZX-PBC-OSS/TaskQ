@@ -226,7 +226,6 @@ async def test_mid_drain_claim_lands_in_cooperative_cancel_and_finisher_is_untou
         _cancel_where(
             pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
             schema,
-            render(schema),
             JobFilter(tags=("bulk",)),
             "offboard",
             batch_size=100,
@@ -334,7 +333,6 @@ async def test_no_match_filter_writes_nothing_and_issues_only_the_two_driving_st
     result, notify_targets = await _cancel_where(
         pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("matches-nothing",)),
         "offboard",
         batch_size=100,
@@ -384,7 +382,6 @@ async def test_no_match_actor_filter_is_equally_minimal(
     result, notify_targets = await _cancel_where(
         pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(actor="ghost_actor_never_registered"),
         None,
         batch_size=100,
@@ -429,7 +426,6 @@ async def test_notify_targets_accumulate_exactly_once_across_running_batches(
     result, notify_targets = await _cancel_where(
         module_pg_pool,
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
         batch_size=100,

@@ -280,21 +280,36 @@ def _reservation_config_diff(a: ConcurrencyReservation, b: ConcurrencyReservatio
     return differing
 
 
-def _rate_limit_config_diff(
+_TOKEN_BUCKET_CONFIG_FIELDS: Final[tuple[str, ...]] = (
+    "capacity",
+    "refill_per_second",
+    "backend",
+    "ttl",
+)
+
+_SLIDING_WINDOW_CONFIG_FIELDS: Final[tuple[str, ...]] = (
+    "limit",
+    "window",
+    "backend",
+    "style",
+    "ttl",
+)
+
+
+def rate_limit_config_diff(
     a: "TokenBucket | SlidingWindow", b: "TokenBucket | SlidingWindow"
 ) -> list[str]:
-    """The FIELD NAMES (with their values) the two rate-limit primitives
-    differ on — the reservation face's own rule (mirrored here):
-    the refusal names the field, never a values-only repr dump (the
-    default repr is an address, not a diagnosis)."""
-    differing: list[str] = []
+    """Return ``"field: a_val vs b_val"`` entries for each differing config field."""
     if type(a) is not type(b):
-        differing.append(f"type: {type(a).__name__} vs {type(b).__name__}")
-        return differing
-    for field_name in ("capacity", "refill_per_sec", "window", "burst", "schema"):
-        a_val = getattr(a, field_name, None)
-        b_val = getattr(b, field_name, None)
-        if a_val is not None and b_val is not None and a_val != b_val:
+        return [f"type: {type(a).__name__} vs {type(b).__name__}"]
+    fields = (
+        _TOKEN_BUCKET_CONFIG_FIELDS if isinstance(a, TokenBucket) else _SLIDING_WINDOW_CONFIG_FIELDS
+    )
+    differing: list[str] = []
+    for field_name in fields:
+        a_val = getattr(a, field_name)
+        b_val = getattr(b, field_name)
+        if a_val != b_val:
             differing.append(f"{field_name}: {a_val!r} vs {b_val!r}")
     return differing or ["config fields are identical (a state or identity difference)"]
 
@@ -528,7 +543,7 @@ class RateLimitRegistry:
                 return
             raise ValueError(
                 f"rate-limit name already registered with a different config: "
-                f"{name!r} ({'; '.join(_rate_limit_config_diff(existing, primitive))}), "
+                f"{name!r} ({'; '.join(rate_limit_config_diff(existing, primitive))})"
             )
         self._rate_limits[name] = primitive
         logger.debug(

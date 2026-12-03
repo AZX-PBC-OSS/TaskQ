@@ -24,7 +24,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Concatenate, Final, cast, get_args, get_origin, overload
+from typing import TYPE_CHECKING, Any, Concatenate, cast, get_args, get_origin, overload
 
 from pydantic import BaseModel
 
@@ -389,12 +389,6 @@ def _refuse_skipped_fan_out_source(source_node: object, *, what: str) -> None:
         "fan out (the empty join fires immediately with the honest []), "
         "or move skip= onto a step that does not fork."
     )
-
-
-#: the handle's term fields (the capacity surface the ``@app.actor``
-#: handle carries — the surface's axes; the ``capacity_owner="code"`` opt-in is
-#: the fourth).
-_HANDLE_TERM_FIELDS: Final = ("max_concurrent", "reservations", "result_ttl", "capacity_owner")
 
 
 def _capped_handle_of(body: object) -> WorkflowActor | None:

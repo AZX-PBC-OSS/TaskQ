@@ -170,13 +170,11 @@ async def test_two_concurrent_cancel_drains_cancel_exactly_once(
     pool_a = await _open_second_pool(module_pg_schema.pg_dsn)
     pool_b = await _open_second_pool(module_pg_schema.pg_dsn)
     barrier = asyncio.Barrier(2)
-    sql = render(schema)
 
     async def one_drain(pool: asyncpg.Pool) -> tuple[int, int]:
         result, _notify = await _cancel_where(
             pool,
             schema,
-            sql,
             JobFilter(tags=(_TAG,)),
             "offboard",
             batch_size=_BATCH,

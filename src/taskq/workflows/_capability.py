@@ -10,12 +10,17 @@ operator override.
 
 from __future__ import annotations
 
+import json
+import re
 import weakref
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 import asyncpg
 
 from taskq.backend._protocol import JobId
+from taskq.connections import unwrap_physical_conn
 from taskq.constants import SMALLINT_MAX
 from taskq.workflows.api._runner_errors import WorkflowRunError
 
@@ -180,7 +185,7 @@ def _scope_verdicts(conn: object) -> dict[str, str] | None:
     a future version stops exposing that connection, the proxy is simply not
     cached: every call re-verifies, which is slower and never wrong.
     """
-    scope = getattr(conn, "_con", None) or conn
+    scope = unwrap_physical_conn(conn)
     try:
         return _EMIT_OBJECTS_OK.setdefault(scope, {})
     except TypeError:  # a non-weak-referenceable scope is recomputed, never stored
@@ -214,95 +219,174 @@ def note_emit_carrier_width(schema: str, width: str) -> None:
             verdicts.pop(schema, None)
 
 
-#: Every ``pg_get_indexdef`` / ``pg_get_constraintdef`` constant below is
-#: PostgreSQL's own rendering of the migrated ``01.00.42_01`` object set —
-#: measured on 18.6/18.7, and re-checked byte-for-byte on 19.0: the three index
-#: definitions, every constraint body, and both tables' column types dump
-#: identically on 18.7 and 19.0. So the full-equality comparison needs no
-#: per-version normalization; a future major that changes ``ruleutils.c``'s
-#: output reds the preflight's positive arm rather than silently accepting a
-#: wrong object under the same name.
-#:
-#: Exact definition of the folded arbiter index (checked via
-#: ``pg_get_indexdef`` during catalog preflight): the five-expression
-#: claim arbiter over a ``smallint`` identity, written in PostgreSQL's own
-#: ``pg_get_indexdef`` output format (measured on PostgreSQL 18.6) with only
-#: the schema token substituted. The comparison normalizes whitespace and
-#: quote characters on both sides and requires FULL equality — a five-name
-#: substring check accepted a wrong five-expression arbiter whose claim then
-#: failed 42P10.
-_LEDGER_ARBITER_INDEXDEF: Final[str] = (
-    "CREATE UNIQUE INDEX wf_step_ledger_claim_uniq ON {schema}.wf_step_ledger "
-    "USING btree (flow_id, step_key, COALESCE((map_index)::integer, '-1'::integer), "
-    "attempt, claim_epoch)"
+# ── Structured pg_catalog inspection for 01.00.42_01 emit-capacity objects ─────
+#
+# Preflight validates indexes and constraints structurally via pg_catalog
+# (pg_index, pg_class, pg_am, pg_attribute, pg_constraint, pg_namespace) and
+# quote-/cast-agnostic expression checks rather than exact pg_get_indexdef() /
+# pg_get_constraintdef() string equality, so PostgreSQL ruleutils.c formatting
+# differences across versions or search_path states cannot break preflight.
+
+_SQL_STRING_LITERAL_RE: Final[re.Pattern[str]] = re.compile(r"'(?:''|[^'])*'")
+_SQL_TYPE_CAST_RE: Final[re.Pattern[str]] = re.compile(
+    r'::(?:(?:"[^"]+"|[a-zA-Z_][a-zA-Z0-9_]*)\.)?(?:"[^"]+"|[a-zA-Z_][a-zA-Z0-9_]*)'
+)
+_COALESCE_MAP_INDEX_RE: Final[re.Pattern[str]] = re.compile(r"coalesce\s+map_index\s*,\s*'?-\s*1'?")
+_JSONB_CONTAINS_RE: Final[re.Pattern[str]] = re.compile(r"^metadata\s+@>\s+'((?:''|[^'])*)'$")
+
+
+def _normalize_sql_expr(expr: str) -> str:
+    """Normalize a ``pg_get_expr`` fragment outside single-quoted string literals.
+
+    Strips PostgreSQL type casts (``::text``, ``::"schema".job_status``,
+    ``::integer``, ``::bigint``, ``::jsonb``, ``::uuid``), identifier double
+    quotes, and grouping parentheses outside string literals, lowercases SQL
+    tokens outside string literals, and collapses whitespace.
+    """
+    parts: list[str] = []
+    pos = 0
+    for match in _SQL_STRING_LITERAL_RE.finditer(expr):
+        if match.start() > pos:
+            parts.append(_normalize_sql_non_literal(expr[pos : match.start()]))
+        parts.append(match.group(0))
+        pos = match.end()
+    if pos < len(expr):
+        parts.append(_normalize_sql_non_literal(expr[pos:]))
+    collapsed = " ".join("".join(parts).split())
+    return collapsed.replace(" ,", ",")
+
+
+def _normalize_sql_non_literal(chunk: str) -> str:
+    cleaned = _SQL_TYPE_CAST_RE.sub("", chunk)
+    cleaned = cleaned.replace('"', "").replace("(", " ").replace(")", " ")
+    return cleaned.lower()
+
+
+def _split_and_clauses(expr: str) -> list[str]:
+    """Split a normalized conjunction on ``AND`` outside single-quoted literals."""
+    clauses: list[str] = []
+    buf: list[str] = []
+    pos = 0
+    and_re = re.compile(r"\band\b", re.IGNORECASE)
+    for match in _SQL_STRING_LITERAL_RE.finditer(expr):
+        seg = expr[pos : match.start()]
+        pieces = and_re.split(seg)
+        if len(pieces) > 1:
+            buf.append(pieces[0])
+            clauses.append("".join(buf).strip())
+            for mid in pieces[1:-1]:
+                clauses.append(mid.strip())
+            buf = [pieces[-1]]
+        else:
+            buf.append(seg)
+        buf.append(match.group(0))
+        pos = match.end()
+    tail = expr[pos:]
+    pieces = and_re.split(tail)
+    if len(pieces) > 1:
+        buf.append(pieces[0])
+        clauses.append("".join(buf).strip())
+        for mid in pieces[1:-1]:
+            clauses.append(mid.strip())
+        buf = [pieces[-1]]
+    else:
+        buf.append(tail)
+    final = "".join(buf).strip()
+    if final:
+        clauses.append(final)
+    return clauses
+
+
+def _canonical_park_clause(raw_clause: str) -> str:
+    norm = _normalize_sql_expr(raw_clause)
+    if norm == "step_key != '__flow__'":
+        return "step_key <> '__flow__'"
+    m = _JSONB_CONTAINS_RE.match(norm)
+    if m is not None:
+        raw_json = m.group(1).replace("''", "'")
+        try:
+            parsed: object = json.loads(raw_json)
+        except ValueError:
+            return norm
+        return "metadata @> " + json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+    return norm
+
+
+_EXPECTED_PARK_PREDICATE_CLAUSES: Final[frozenset[str]] = frozenset(
+    _canonical_park_clause(clause)
+    for clause in (
+        "status = 'scheduled'",
+        'metadata @> \'{"blocking_reason": "backpressure"}\'',
+        'metadata @> \'{"wf_deferral": {"signal": "EmitBackpressure", '
+        '"attempt": 0, "consume_budget": false}}\'',
+        'metadata @> \'{"wf_emit_backpressure": {"version": 1}}\'',
+        "step_key IS NOT NULL",
+        "step_key <> '__flow__'",
+        "metadata ? 'flow_id'",
+    )
 )
 
-#: The same arbiter over a widened (``bigint``) identity. PostgreSQL preserves
-#: the OLD int4 coercion in the stored index expression across ``ALTER TYPE``,
-#: so the POST migration drops and recreates the arbiter; this is the exact
-#: recreated rendering (measured on PostgreSQL 18.7). A bigint column carrying
-#: the smallint rendering is the botched-widening state whose claim fails 42P10.
-_LEDGER_ARBITER_INDEXDEF_BIGINT: Final[str] = (
-    "CREATE UNIQUE INDEX wf_step_ledger_claim_uniq ON {schema}.wf_step_ledger "
-    "USING btree (flow_id, step_key, COALESCE(map_index, ('-1'::integer)::bigint), "
-    "attempt, claim_epoch)"
+
+@dataclass(frozen=True, slots=True)
+class _IndexSpec:
+    table_name: str
+    access_method: str
+    is_unique: bool
+    is_valid: bool
+    num_atts: int
+    num_key_atts: int
+    is_partial: bool
+    key_cols: tuple[str | None, ...]
+    key_types: tuple[str, ...]
+    expr_sql: str | None
+    pred_sql: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ConstraintSpec:
+    contype: str
+    is_validated: bool
+    cols: tuple[str, ...]
+    expr_sql: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _RequiredCheck:
+    name: str
+    cols: frozenset[str]
+    label: str
+    matches: Callable[[str], bool]
+
+
+_CAPACITY_CHECKS: Final[tuple[_RequiredCheck, ...]] = (
+    _RequiredCheck(
+        name="wf_emit_capacity_bound_positive",
+        cols=frozenset({"bound"}),
+        label="CHECK (bound > 0)",
+        matches=lambda norm: norm in {"bound > 0", "0 < bound"},
+    ),
+    _RequiredCheck(
+        name="wf_emit_capacity_generations_monotonic",
+        cols=frozenset({"wake_generation", "handled_generation"}),
+        label="CHECK (wake_generation >= handled_generation)",
+        matches=lambda norm: (
+            norm
+            in {
+                "wake_generation >= handled_generation",
+                "handled_generation <= wake_generation",
+            }
+        ),
+    ),
 )
 
-#: The exact-park partial index's REQUIRED definition (the probe, candidate,
-#: and marker-sweep statements' own index) — PostgreSQL's own
-#: ``pg_get_indexdef`` output format, full-equality compared. A substring
-#: check accepted a same-name wrong index whose probe then planned a Seq
-#: Scan on jobs.
-_PARK_IDX_INDEXDEF: Final[str] = (
-    "CREATE INDEX jobs_wf_emit_park_idx ON {schema}.jobs USING btree "
-    "((((metadata ->> 'flow_id'::text))::uuid), created_at, id) "
-    "WHERE ((status = 'scheduled'::{schema}.job_status) "
-    'AND (metadata @> \'{"blocking_reason": "backpressure"}\'::jsonb) '
-    'AND (metadata @> \'{"wf_deferral": {"signal": "EmitBackpressure", '
-    '"attempt": 0, "consume_budget": false}}\'::jsonb) '
-    'AND (metadata @> \'{"wf_emit_backpressure": {"version": 1}}\'::jsonb) '
-    "AND (step_key IS NOT NULL) "
-    "AND (step_key <> '__flow__'::text) "
-    "AND (metadata ? 'flow_id'::text))"
+_ROTATION_CHECKS: Final[tuple[_RequiredCheck, ...]] = (
+    _RequiredCheck(
+        name="wf_emit_intent_rotation_singleton",
+        cols=frozenset({"id"}),
+        label="CHECK (id)",
+        matches=lambda norm: norm in {"id", "id = true", "true = id", "id is true"},
+    ),
 )
-
-#: The pending-generation partial index's REQUIRED definition (PostgreSQL's
-#: own ``pg_get_indexdef`` output format, full-equality compared).
-_PENDING_IDX_INDEXDEF: Final[str] = (
-    "CREATE INDEX wf_emit_capacity_pending_idx ON {schema}.wf_emit_capacity "
-    "USING btree (flow_id) WHERE (wake_generation > handled_generation)"
-)
-
-#: The capacity table's REQUIRED CHECK constraints — (name, the exact
-#: ``pg_get_constraintdef`` body as PostgreSQL renders it, measured on
-#: PostgreSQL 18.6/18.7). Each is validated by NAME, contype, and FULL
-#: normalized-body equality: the previous COUNT of CHECK constraints
-#: accepted a same-name ``CHECK (true)`` pair — dropped and recreated
-#: under their original names — whose loss then admitted ``bound = 0``
-#: and ``wake_generation < handled_generation`` rows on real
-#: PostgreSQL.
-_CAPACITY_CHECKS: Final[tuple[tuple[str, str], ...]] = (
-    ("wf_emit_capacity_bound_positive", "CHECK (bound > 0)"),
-    ("wf_emit_capacity_generations_monotonic", "CHECK (wake_generation >= handled_generation)"),
-)
-
-#: The rotation singleton's REQUIRED CHECK — the migration's own
-#: singleton invariant: a row may exist only with ``id`` true. Validated
-#: with the same name + body rigour (a same-name ``CHECK (true)``
-#: admits a second ``id = false`` row beside the singleton).
-_ROTATION_CHECKS: Final[tuple[tuple[str, str], ...]] = (
-    ("wf_emit_intent_rotation_singleton", "CHECK (id)"),
-)
-
-
-def _normalized_constraintdef(text: str) -> str:
-    """The constraint comparison's normal form: whitespace runs collapsed
-    and quote/parenthesis characters removed. Parenthesisation in a
-    deparsed constraint body is grouping, never semantics (PostgreSQL
-    renders ``CHECK (bound > 0)`` as ``CHECK ((bound > 0))``), and
-    identifiers are quoted only when the name requires it — the index
-    definitions' own normal form extended to the parens."""
-    return " ".join("".join(char for char in text if char not in '()"').split())
 
 
 def _contype(raw: object) -> str:
@@ -314,99 +398,216 @@ def _contype(raw: object) -> str:
     return str(raw)
 
 
+async def _fetch_index_spec(conn: ConnLike, schema: str, index_name: str) -> _IndexSpec | None:
+    row = await conn.fetchrow(
+        """SELECT t.relname AS table_name,
+                  am.amname AS access_method,
+                  i.indisunique AS is_unique,
+                  i.indisvalid AS is_valid,
+                  i.indnatts AS num_atts,
+                  i.indnkeyatts AS num_key_atts,
+                  i.indpred IS NOT NULL AS is_partial,
+                  pg_get_expr(i.indexprs, i.indrelid) AS expr_sql,
+                  pg_get_expr(i.indpred, i.indrelid) AS pred_sql,
+                  (
+                      SELECT array_agg(ta.attname ORDER BY k.ord)
+                      FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                      LEFT JOIN pg_attribute ta
+                          ON ta.attrelid = i.indrelid AND ta.attnum = k.attnum
+                  ) AS key_cols,
+                  (
+                      SELECT array_agg(format_type(ia.atttypid, ia.atttypmod) ORDER BY k.ord)
+                      FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                      JOIN pg_attribute ia
+                          ON ia.attrelid = i.indexrelid AND ia.attnum = k.ord
+                  ) AS key_types
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indexrelid
+           JOIN pg_class t ON t.oid = i.indrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_am am ON am.oid = c.relam
+           WHERE n.nspname = $1 AND c.relname = $2""",
+        schema,
+        index_name,
+    )
+    if row is None:
+        return None
+    raw_cols = row["key_cols"] or ()
+    raw_types = row["key_types"] or ()
+    return _IndexSpec(
+        table_name=str(row["table_name"]),
+        access_method=str(row["access_method"]),
+        is_unique=bool(row["is_unique"]),
+        is_valid=bool(row["is_valid"]),
+        num_atts=int(row["num_atts"]),
+        num_key_atts=int(row["num_key_atts"]),
+        is_partial=bool(row["is_partial"]),
+        key_cols=tuple(None if col is None else str(col) for col in raw_cols),
+        key_types=tuple(str(t) for t in raw_types),
+        expr_sql=None if row["expr_sql"] is None else str(row["expr_sql"]),
+        pred_sql=None if row["pred_sql"] is None else str(row["pred_sql"]),
+    )
+
+
+async def _fetch_table_constraints(
+    conn: ConnLike, schema: str, table_name: str
+) -> dict[str, _ConstraintSpec]:
+    rows = await conn.fetch(
+        """SELECT c.conname AS name,
+                  c.contype::text AS contype,
+                  c.convalidated AS is_validated,
+                  (
+                      SELECT array_agg(a.attname ORDER BY k.ord)
+                      FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+                      JOIN pg_attribute a
+                          ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+                  ) AS cols,
+                  pg_get_expr(c.conbin, c.conrelid) AS expr_sql
+           FROM pg_constraint c
+           JOIN pg_class t ON t.oid = c.conrelid
+           JOIN pg_namespace n ON n.oid = t.relnamespace
+           WHERE n.nspname = $1 AND t.relname = $2""",
+        schema,
+        table_name,
+    )
+    return {
+        str(r["name"]): _ConstraintSpec(
+            contype=_contype(r["contype"]),
+            is_validated=bool(r["is_validated"]),
+            cols=tuple(str(col) for col in (r["cols"] or ())),
+            expr_sql=None if r["expr_sql"] is None else str(r["expr_sql"]),
+        )
+        for r in rows
+    }
+
+
 def _missing_check_constraint(
-    present: dict[str, tuple[str, str | None]],
-    required: tuple[tuple[str, str], ...],
+    present: dict[str, _ConstraintSpec],
+    required: tuple[_RequiredCheck, ...],
     table: str,
 ) -> str | None:
-    """The required CHECK constraints' refusal detail, or ``None`` when
-    every one exists under its own name with its own body.
-
-    Fail-closed on every wrong shape: a MISSING name, a name reused by
-    a non-CHECK constraint (a UNIQUE/PK shadow — PostgreSQL only
-    requires constraint-name uniqueness per table, so a dropped CHECK's
-    name is free), a NULL/empty (unparseable) definition, or a
-    same-name WRONG body is a refusal, never a pass. EXTRA constraints
-    are allowed: an additional CHECK can only restrict writes further —
-    the migration's own named set is what the preflight owes."""
-    for name, body in required:
-        entry = present.get(name)
-        if entry is None:
-            return f"{table} lacks its {name} CHECK constraint"
-        contype, definition = entry
-        if contype != "c":
-            return f"{table}.{name} is not a CHECK constraint (contype {contype!r})"
-        if definition is None or not definition.strip():
-            return f"{table}.{name}'s definition is unparseable (NULL or empty)"
-        if _normalized_constraintdef(definition) != _normalized_constraintdef(body):
-            return f"{table}.{name} is not the required {body} — the catalog carries {definition!r}"
+    """Return the first missing/invalid CHECK constraint detail, or ``None``."""
+    for check in required:
+        spec = present.get(check.name)
+        if spec is None:
+            return f"{table} lacks its {check.name} CHECK constraint"
+        if spec.contype != "c":
+            return f"{table}.{check.name} is not a CHECK constraint (contype {spec.contype!r})"
+        if not spec.is_validated:
+            return f"{table}.{check.name} is not validated"
+        if spec.expr_sql is None or not spec.expr_sql.strip():
+            return f"{table}.{check.name}'s definition is unparseable (NULL or empty)"
+        if frozenset(spec.cols) != check.cols or not check.matches(
+            _normalize_sql_expr(spec.expr_sql)
+        ):
+            return (
+                f"{table}.{check.name} is not the required {check.label} "
+                f"— the catalog carries {spec.expr_sql!r}"
+            )
     return None
 
 
 def _missing_primary_key(
-    present: dict[str, tuple[str, str | None]],
+    present: dict[str, _ConstraintSpec],
     columns: tuple[str, ...],
     table: str,
 ) -> str | None:
-    """The table's PRIMARY KEY refusal detail, or ``None`` when the PK
-    is exactly over *columns* (the migration's own identity invariant —
-    the capacity row's at-most-one-per-flow law, the rotation's
-    singleton law)."""
-    want = _normalized_constraintdef("PRIMARY KEY (" + ", ".join(columns) + ")")
-    for _name, (contype, definition) in present.items():
-        if contype != "p":
+    """Return the PRIMARY KEY refusal detail, or ``None`` when the PK matches *columns*."""
+    for spec in present.values():
+        if spec.contype != "p":
             continue
-        if definition is not None and _normalized_constraintdef(definition) == want:
+        if spec.cols == columns:
             return None
-        return f"{table}'s PRIMARY KEY is not {want} (the catalog carries {definition!r})"
+        return (
+            f"{table}'s PRIMARY KEY is not ({', '.join(columns)}) "
+            f"(the catalog carries ({', '.join(spec.cols)}))"
+        )
     return f"{table} lacks its PRIMARY KEY over ({', '.join(columns)})"
 
 
-def _normalized_indexdef(text: str) -> str:
-    """The exact-definition comparison's normal form: whitespace runs
-    collapsed to single spaces and quote characters removed (PostgreSQL
-    quotes identifiers only when the schema's name requires it; the
-    declared constants carry the generic quoted shape)."""
-    return " ".join(text.replace('"', "").split())
+def _is_valid_arbiter_index(spec: _IndexSpec | None, *, width: str) -> bool:
+    """Verify ``wf_step_ledger_claim_uniq`` structure and carrier-width expression type."""
+    if spec is None:
+        return False
+    expected_expr_type = "integer" if width == "smallint" else "bigint"
+    if (
+        spec.table_name != "wf_step_ledger"
+        or spec.access_method != "btree"
+        or not spec.is_unique
+        or not spec.is_valid
+        or spec.is_partial
+        or spec.num_atts != 5
+        or spec.num_key_atts != 5
+        or spec.key_cols != ("flow_id", "step_key", None, "attempt", "claim_epoch")
+        or len(spec.key_types) != 5
+        or spec.key_types[2] != expected_expr_type
+        or spec.expr_sql is None
+    ):
+        return False
+    return _COALESCE_MAP_INDEX_RE.fullmatch(_normalize_sql_expr(spec.expr_sql)) is not None
 
 
-def _expected_park_indexdef(schema: str, *, status_type_visible: bool) -> str:
-    """The exact-park partial index's expected ``pg_get_indexdef`` text for
-    *schema*.
+def _is_valid_pending_index(spec: _IndexSpec | None) -> bool:
+    """Verify ``wf_emit_capacity_pending_idx`` structure and partial predicate."""
+    if (
+        spec is None
+        or spec.table_name != "wf_emit_capacity"
+        or spec.access_method != "btree"
+        or spec.is_unique
+        or not spec.is_valid
+        or not spec.is_partial
+        or spec.num_atts != 1
+        or spec.num_key_atts != 1
+        or spec.key_cols != ("flow_id",)
+        or spec.pred_sql is None
+    ):
+        return False
+    return _normalize_sql_expr(spec.pred_sql) in {
+        "wake_generation > handled_generation",
+        "handled_generation < wake_generation",
+    }
 
-    PostgreSQL's ``ruleutils.c`` renders the ``jobs.status`` enum cast
-    unqualified (``'scheduled'::job_status``) whenever ``"{schema}".job_status``
-    is visible on the connection's ``search_path`` (``pg_type_is_visible``) —
-    including a stock ``TASKQ_SCHEMA_NAME=public`` install on the default
-    ``"$user", public`` path — and schema-qualified otherwise. The table
-    target ``ON {schema}.jobs`` is always schema-qualified by
-    ``pg_get_indexdef`` regardless of ``search_path``.
-    """
-    status_type = "job_status" if status_type_visible else f'"{schema}".job_status'
-    return _PARK_IDX_INDEXDEF.replace("{schema}.job_status", status_type).replace(
-        "{schema}", f'"{schema}"'
-    )
+
+def _is_valid_park_index(spec: _IndexSpec | None) -> bool:
+    """Verify ``jobs_wf_emit_park_idx`` structure, key expression, and partial predicate."""
+    if (
+        spec is None
+        or spec.table_name != "jobs"
+        or spec.access_method != "btree"
+        or spec.is_unique
+        or not spec.is_valid
+        or not spec.is_partial
+        or spec.num_atts != 3
+        or spec.num_key_atts != 3
+        or spec.key_cols != (None, "created_at", "id")
+        or len(spec.key_types) != 3
+        or spec.key_types[0] != "uuid"
+        or spec.expr_sql is None
+        or spec.pred_sql is None
+    ):
+        return False
+    if _normalize_sql_expr(spec.expr_sql) != "metadata ->> 'flow_id'":
+        return False
+    clauses = _split_and_clauses(spec.pred_sql)
+    if len(clauses) != len(_EXPECTED_PARK_PREDICATE_CLAUSES):
+        return False
+    return frozenset(_canonical_park_clause(c) for c in clauses) == _EXPECTED_PARK_PREDICATE_CLAUSES
 
 
 async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
-    """Whole-object-set catalog preflight for bounded emit capacity (fail-closed;
-    object-set checks are cached per connection scope and schema).
+    """Whole-object-set catalog preflight for ``01.00.42_01`` emit-capacity objects.
 
-    New bounded-emit code refuses before a body, child, cursor, or park
-    write when the schema lacks ANY part of the post-fold ``01.00.42_01``
-    object set. The checks inspect the relevant ``pg_attribute`` /
-    ``pg_constraint`` / ``pg_index`` / ``pg_proc`` / ``pg_trigger`` facts
-    and ``pg_get_indexdef`` text: mere ledger-key presence or
-    ``to_regclass`` presence of one object is insufficient. Ordinary
-    unbounded behavior never runs this and pays nothing.
+    Fail-closed; verified verdicts are cached per connection scope and schema.
+    Inspects structured ``pg_catalog`` metadata (``pg_attribute``,
+    ``pg_constraint``, ``pg_index``, ``pg_class``, ``pg_am``, ``pg_proc``,
+    ``pg_trigger``) rather than relying on exact ``pg_get_indexdef`` /
+    ``pg_get_constraintdef`` DDL text equality.
 
     A schema already verified at the irreversible terminal ``bigint`` width
-    is served straight from the cache, so per-step terminals and per-page
-    emits pay no catalog read. A schema still in the transitional pre-POST
-    ``smallint`` state revalidates the five-carrier width with one catalog
-    read per call before its cached verdict is consulted: that read is the
-    only live width check that can drop a low-only bounded worker's stale
-    pre-POST OK after a widening or a partial widening."""
+    is served straight from the cache. A schema still in the transitional
+    pre-POST ``smallint`` state revalidates the five-carrier width with one
+    catalog read per call before its cached verdict is consulted.
+    """
     verdicts = _scope_verdicts(conn)
     if verdicts is not None and verdicts.get(schema) == _TERMINAL_CARRIER_WIDTH:
         return
@@ -416,10 +617,6 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
     try:
         domain = await resolve_map_index_domain(conn, schema)
     except MapIndexSchemaError as exc:
-        # A missing, NOT NULL, unsupported, or mixed-width carrier set is the
-        # same capability refusal as a missing object: never let the resolver's
-        # raw schema error escape the bounded-emit door, and never keep a
-        # stale verdict the mixed schema has invalidated.
         reset_emit_capability_cache(schema)
         raise WorkflowWorkerCapabilityError(
             f"{exc}. No body, child, cursor, or park write was made.",
@@ -443,11 +640,7 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
             required_worker_schema=None,
         )
 
-    # 1. the identity carrier's width (already resolved by the entry
-    #    revalidation): the claim arbiter's required rendering depends on it.
-    arbiter_template = (
-        _LEDGER_ARBITER_INDEXDEF if width == "smallint" else _LEDGER_ARBITER_INDEXDEF_BIGINT
-    )
+    # 1. Carrier width already resolved above; select arbiter remedy if widened.
     arbiter_remedy = (
         None
         if width == "smallint"
@@ -456,46 +649,36 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
         "workflows. No body, child, cursor, or park write was made."
     )
 
-    # 2. the ledger claim_epoch column (pg_attribute).
+    # 2. wf_step_ledger.claim_epoch column (pg_attribute).
     epoch_col = await conn.fetchval(
-        """SELECT 1 FROM pg_attribute
-           WHERE attrelid = ($1 || '.wf_step_ledger')::regclass
-             AND attname = 'claim_epoch' AND NOT attisdropped""",
-        f'"{schema}"',
+        """SELECT 1 FROM pg_attribute a
+           JOIN pg_class t ON t.oid = a.attrelid
+           JOIN pg_namespace n ON n.oid = t.relnamespace
+           WHERE n.nspname = $1 AND t.relname = 'wf_step_ledger'
+             AND a.attname = 'claim_epoch' AND NOT a.attisdropped""",
+        schema,
     )
     if epoch_col is None:
         raise _fail("wf_step_ledger.claim_epoch is missing")
 
-    # 3. the five-expression arbiter (pg_get_indexdef, EXACT definition
-    # equality — D4: a five-NAME substring check accepted a wrong
-    # five-expression arbiter whose claim then failed 42P10). The rendering is
-    # width-matched: a smallint column must carry the int4-cast expression and
-    # a bigint column the recreated int8 expression.
-    arbiter = await conn.fetchval(
-        "SELECT pg_get_indexdef(($1 || '.wf_step_ledger_claim_uniq')::regclass)", f'"{schema}"'
-    )
-    if arbiter is None or _normalized_indexdef(arbiter) != _normalized_indexdef(
-        arbiter_template.replace("{schema}", f'"{schema}"')
-    ):
+    # 3. Five-expression claim arbiter index (pg_index + pg_attribute).
+    arbiter_spec = await _fetch_index_spec(conn, schema, "wf_step_ledger_claim_uniq")
+    if not _is_valid_arbiter_index(arbiter_spec, width=width):
         raise _fail(
             "wf_step_ledger_claim_uniq is not the exact five-expression claim_epoch "
             f"arbiter for the {width} identity",
             remedy=arbiter_remedy,
         )
 
-    # 4. wf_emit_capacity's typed columns, NOT NULL flags, PRIMARY KEY,
-    #    and its own two CHECK constraints — each CHECK validated by
-    #    NAME, contype, and EXACT normalized body (D4's equality law):
-    #    a COUNT of CHECK constraints accepted a same-name CHECK (true)
-    #    pair — or a UNIQUE constraint reusing a dropped constraint's
-    #    name — whose loss then admitted bound=0 and
-    #    wake_generation < handled_generation rows on real PostgreSQL.
+    # 4. wf_emit_capacity columns, NOT NULL flags, CHECK constraints, and PRIMARY KEY.
     cols = await conn.fetch(
-        """SELECT attname, format_type(atttypid, atttypmod) AS t, attnotnull
-           FROM pg_attribute
-           WHERE attrelid = ($1 || '.wf_emit_capacity')::regclass
-             AND NOT attisdropped AND attnum > 0""",
-        f'"{schema}"',
+        """SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS t, a.attnotnull
+           FROM pg_attribute a
+           JOIN pg_class t ON t.oid = a.attrelid
+           JOIN pg_namespace n ON n.oid = t.relnamespace
+           WHERE n.nspname = $1 AND t.relname = 'wf_emit_capacity'
+             AND NOT a.attisdropped AND a.attnum > 0""",
+        schema,
     )
     col_types = {r["attname"]: (r["t"], r["attnotnull"]) for r in cols}
     for name, want in (
@@ -507,50 +690,30 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
         got = col_types.get(name)
         if got is None or got[0] != want or not got[1]:
             raise _fail(f"wf_emit_capacity.{name} is missing, mistyped, or nullable")
-    capacity_constraints = {
-        r["conname"]: (_contype(r["contype"]), r["def"])
-        for r in await conn.fetch(
-            """SELECT conname, contype, pg_get_constraintdef(oid) AS def
-               FROM pg_constraint
-               WHERE conrelid = ($1 || '.wf_emit_capacity')::regclass""",
-            f'"{schema}"',
-        )
-    }
+    capacity_constraints = await _fetch_table_constraints(conn, schema, "wf_emit_capacity")
     checks = _missing_check_constraint(capacity_constraints, _CAPACITY_CHECKS, "wf_emit_capacity")
     if checks is not None:
         raise _fail(checks)
-    # The capacity row's identity invariant: the flow_id PRIMARY KEY
-    # enforces at most one drain intent per flow.
     pk = _missing_primary_key(capacity_constraints, ("flow_id",), "wf_emit_capacity")
     if pk is not None:
         raise _fail(pk)
 
-    # 5. the rotation singleton's WHOLE shape — its typed columns, its
-    #    id PRIMARY KEY, and its own CHECK (id), each validated with the
-    #    same name+body rigour (a same-name CHECK (true) would admit a
-    #    second id=false row beside the singleton) — then the singleton
-    #    row itself.
+    # 5. wf_emit_intent_rotation columns, CHECK constraint, PRIMARY KEY, and singleton row.
     rotation_cols = await conn.fetch(
-        """SELECT attname, format_type(atttypid, atttypmod) AS t, attnotnull
-           FROM pg_attribute
-           WHERE attrelid = ($1 || '.wf_emit_intent_rotation')::regclass
-             AND NOT attisdropped AND attnum > 0""",
-        f'"{schema}"',
+        """SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS t, a.attnotnull
+           FROM pg_attribute a
+           JOIN pg_class t ON t.oid = a.attrelid
+           JOIN pg_namespace n ON n.oid = t.relnamespace
+           WHERE n.nspname = $1 AND t.relname = 'wf_emit_intent_rotation'
+             AND NOT a.attisdropped AND a.attnum > 0""",
+        schema,
     )
     rotation_types = {r["attname"]: (r["t"], r["attnotnull"]) for r in rotation_cols}
     for name, want in (("id", "boolean"), ("after_flow_id", "uuid")):
         got = rotation_types.get(name)
         if got is None or got[0] != want or not got[1]:
             raise _fail(f"wf_emit_intent_rotation.{name} is missing, mistyped, or nullable")
-    rotation_constraints = {
-        r["conname"]: (_contype(r["contype"]), r["def"])
-        for r in await conn.fetch(
-            """SELECT conname, contype, pg_get_constraintdef(oid) AS def
-               FROM pg_constraint
-               WHERE conrelid = ($1 || '.wf_emit_intent_rotation')::regclass""",
-            f'"{schema}"',
-        )
-    }
+    rotation_constraints = await _fetch_table_constraints(conn, schema, "wf_emit_intent_rotation")
     checks = _missing_check_constraint(
         rotation_constraints, _ROTATION_CHECKS, "wf_emit_intent_rotation"
     )
@@ -565,17 +728,12 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
     if rotation is None:
         raise _fail("wf_emit_intent_rotation's singleton row is missing")
 
-    # 6. the pending-generation index (EXACT definition equality — D4).
-    pending = await conn.fetchval(
-        "SELECT pg_get_indexdef(($1 || '.wf_emit_capacity_pending_idx')::regclass)",
-        f'"{schema}"',
-    )
-    if pending is None or _normalized_indexdef(pending) != _normalized_indexdef(
-        _PENDING_IDX_INDEXDEF.replace("{schema}", f'"{schema}"')
-    ):
+    # 6. Pending-generation partial index (pg_index + pg_attribute).
+    pending_spec = await _fetch_index_spec(conn, schema, "wf_emit_capacity_pending_idx")
+    if not _is_valid_pending_index(pending_spec):
         raise _fail("wf_emit_capacity_pending_idx is not the exact pending-generation index")
 
-    # 7. the guard function (pg_proc) and trigger (pg_trigger).
+    # 7. Guard function (pg_proc) and trigger (pg_trigger).
     fn = await conn.fetchval(
         """SELECT 1 FROM pg_proc p
            JOIN pg_namespace n ON n.oid = p.pronamespace
@@ -585,35 +743,19 @@ async def verify_emit_capacity_objects(conn: ConnLike, schema: str) -> None:
     if fn is None:
         raise _fail("the wf_emit_park_guard function is missing")
     trig = await conn.fetchval(
-        """SELECT 1 FROM pg_trigger
-           WHERE tgrelid = ($1 || '.jobs')::regclass
-             AND tgname = 'wf_emit_park_guard' AND NOT tgisinternal""",
-        f'"{schema}"',
+        """SELECT 1 FROM pg_trigger tg
+           JOIN pg_class t ON t.oid = tg.tgrelid
+           JOIN pg_namespace n ON n.oid = t.relnamespace
+           WHERE n.nspname = $1 AND t.relname = 'jobs'
+             AND tg.tgname = 'wf_emit_park_guard' AND NOT tg.tgisinternal""",
+        schema,
     )
     if trig is None:
         raise _fail("the wf_emit_park_guard trigger is missing on jobs")
 
-    # 8. the exact-park partial index (EXACT definition equality via
-    # pg_get_indexdef — D4: the substring check accepted a same-name
-    # wrong index whose probe then planned a Seq Scan on jobs). Read
-    # pg_type_is_visible in the same query so the comparison matches
-    # PostgreSQL's own search_path-dependent enum cast qualification
-    # without mutating the caller's session or transaction search_path.
-    park_row = await conn.fetchrow(
-        """SELECT pg_get_indexdef(to_regclass($1 || '.jobs_wf_emit_park_idx')) AS indexdef,
-                  pg_type_is_visible(to_regtype($1 || '.job_status')) AS status_visible""",
-        f'"{schema}"',
-    )
-    park_idx = park_row["indexdef"] if park_row is not None else None
-    status_visible = park_row["status_visible"] if park_row is not None else None
-    if (
-        park_idx is None
-        or status_visible is None
-        or _normalized_indexdef(park_idx)
-        != _normalized_indexdef(
-            _expected_park_indexdef(schema, status_type_visible=bool(status_visible))
-        )
-    ):
+    # 8. Exact-park partial index (pg_index + pg_attribute).
+    park_spec = await _fetch_index_spec(conn, schema, "jobs_wf_emit_park_idx")
+    if not _is_valid_park_index(park_spec):
         raise _fail("jobs_wf_emit_park_idx is not the exact-park partial index definition")
 
     if verdicts is not None:

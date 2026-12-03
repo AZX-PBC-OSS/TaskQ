@@ -21,9 +21,7 @@ from typing import (
 import structlog
 
 from taskq._di._shadow import shadow_derived_providers
-from taskq._di._utils import (
-    _origin_is_job_context,  # pyright: ignore[reportPrivateUsage], internal helper shared within _di package; the _di prefix itself signals package-level privacy
-)
+from taskq._di._utils import origin_is_job_context
 from taskq._di._validate import (
     _emit_redundant_override_warnings,  # pyright: ignore[reportPrivateUsage], internal helper shared within _di package; the _di prefix itself signals package-level privacy
     run_validation,
@@ -331,7 +329,7 @@ def _collect_dep_edges(
         if annotation is None:
             continue
 
-        if _origin_is_job_context(annotation) or param_name == "payload":
+        if origin_is_job_context(annotation) or param_name == "payload":
             continue
 
         unwrapped_type: type | None = None

@@ -1607,3 +1607,27 @@ def settlement_stage_of(exc: BaseException) -> str | None:
     """
     stage = getattr(exc, _SETTLEMENT_STAGE_ATTR, None)
     return stage if isinstance(stage, str) else None
+
+
+class SystemExitCarrierError(Exception):
+    """Typed carrier for a ``SystemExit`` crossing an asyncio task boundary.
+
+    CPython's ``Task.__step`` re-raises ``(KeyboardInterrupt, SystemExit)``
+    bare past the loop's exception handler, crashing the event loop before
+    awaiting handlers can observe the failure. Wrapping ``SystemExit`` in an
+    ordinary ``Exception`` lets it cross task/executor boundaries cleanly;
+    the owning handler unwraps it via :func:`unwrap_system_exit` so logs and
+    persisted failure records name the original ``SystemExit``.
+    """
+
+    def __init__(self, original: SystemExit, *, source: str = "callable") -> None:
+        self.original = original
+        super().__init__(f"{source} raised SystemExit: {original.code!r}")
+
+
+def unwrap_system_exit(exc: BaseException) -> BaseException:
+    """Return the wrapped ``SystemExit`` for a :class:`SystemExitCarrierError`,
+    or *exc* unchanged otherwise."""
+    if isinstance(exc, SystemExitCarrierError):
+        return exc.original
+    return exc

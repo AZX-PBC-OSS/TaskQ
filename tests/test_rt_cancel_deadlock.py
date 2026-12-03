@@ -208,7 +208,6 @@ async def test_real_deadlock_mid_drain_retries_cleanly_with_no_phantoms(
             _cancel_where(
                 pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
                 schema,
-                render(schema),
                 JobFilter(tags=("bulk",)),
                 "offboard",
                 batch_size=100,

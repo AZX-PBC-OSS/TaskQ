@@ -47,7 +47,6 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Annotated, Any, Final, cast
 
 import asyncpg
@@ -81,6 +80,7 @@ from taskq.web.admin._wf_rows import (
     NOT_INSTALLED,
     RunView,
     fetch_run_view,
+    iso_timestamp,
     run_state_json,
 )
 
@@ -457,10 +457,6 @@ def _cache_hit_of(raw: object) -> dict[str, object] | None:
             return None
         return cast("dict[str, object]", decoded) if isinstance(decoded, dict) else None
     return None
-
-
-def _iso(value: Any) -> str | None:
-    return value.isoformat() if isinstance(value, datetime) else None
 
 
 #: The panel's display cap (chars): error_message / error_traceback /
@@ -1289,7 +1285,7 @@ def register_actions(router: APIRouter) -> None:
             "timeline": [
                 dict(r)
                 | {
-                    "created_at": _iso(r["created_at"]),
+                    "created_at": iso_timestamp(r["created_at"]),
                     # The panel's display cap covers the ledger's own
                     # error field (the attempt rows' error_message
                     # rides the same read-side bound as the job
@@ -1309,9 +1305,9 @@ def register_actions(router: APIRouter) -> None:
             # _node_io_view; never a raw dump of a suppressed capture,
             # and the pruned-history arm names retention's prune).
             "io": _node_io_view(node, capture_row, capture_pruned=capture_pruned),
-            "created_at": _iso(node["created_at"]),
-            "started_at": _iso(node["started_at"]),
-            "finished_at": _iso(node["finished_at"]),
+            "created_at": iso_timestamp(node["created_at"]),
+            "started_at": iso_timestamp(node["started_at"]),
+            "finished_at": iso_timestamp(node["finished_at"]),
         }
 
     @router.get("/api/runs/{run_id}/stream")

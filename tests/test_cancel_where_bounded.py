@@ -346,7 +346,6 @@ async def test_bulk_cancel_does_not_update_the_whole_backlog_in_one_transaction(
     result, _notify = await _cancel_where(
         pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
     )
@@ -397,7 +396,6 @@ async def test_bulk_cancel_event_writes_are_bounded_per_transaction(
     result, _notify = await _cancel_where(
         pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
     )
@@ -453,7 +451,6 @@ async def test_bulk_cancel_does_not_issue_one_round_trip_per_row(
     result, _notify = await _cancel_where(
         pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
     )
@@ -492,7 +489,6 @@ async def test_bulk_cancel_of_running_jobs_is_also_bounded(
     result, notify_targets = await _cancel_where(
         pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
     )
@@ -548,7 +544,6 @@ async def test_pins_every_matching_job_reaches_cancelled_and_others_are_untouche
     result, _notify = await _cancel_where(
         _CountingPool(module_pg_pool),  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
     )
@@ -624,7 +619,6 @@ async def test_pins_state_change_from_state_is_each_jobs_actual_previous_status(
     result, _notify = await _cancel_where(
         _CountingPool(module_pg_pool),  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
     )
@@ -703,7 +697,6 @@ async def test_pins_event_occurred_at_is_per_row_and_co_monotonic_with_id(
     result, _notify = await _cancel_where(
         _CountingPool(module_pg_pool),  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
     )
@@ -787,7 +780,6 @@ async def test_pins_running_jobs_get_cooperative_cancel_not_terminal_status(
     result, notify_targets = await _cancel_where(
         _CountingPool(module_pg_pool),  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
     )
@@ -857,7 +849,6 @@ async def test_pins_rerunning_the_bulk_cancel_is_idempotent(
     first, _n1 = await _cancel_where(
         _CountingPool(module_pg_pool),  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
     )
@@ -873,7 +864,6 @@ async def test_pins_rerunning_the_bulk_cancel_is_idempotent(
     second, _n2 = await _cancel_where(
         _CountingPool(module_pg_pool),  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
     )
@@ -928,7 +918,6 @@ async def test_pins_returned_count_equals_the_number_actually_cancelled(
     result, _notify = await _cancel_where(
         _CountingPool(module_pg_pool),  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         None,
     )
@@ -1122,7 +1111,6 @@ async def test_drain_batch_cost_does_not_grow_as_the_backlog_is_cancelled(
     await _cancel_where(
         recording,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("probe-only",)),
         None,
         batch_size=batch_size,
@@ -1214,7 +1202,6 @@ async def test_drain_batch_cost_is_independent_of_non_matching_backlog(
         await _cancel_where(
             recording,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
             schema,
-            render(schema),
             JobFilter(tags=("probe-only",)),
             None,
             batch_size=batch_size,
@@ -1313,7 +1300,6 @@ async def test_running_arm_drain_batch_cost_does_not_grow_as_requests_accumulate
     await _cancel_where(
         recording,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("probe-only",)),
         None,
         batch_size=batch_size,
@@ -1398,7 +1384,6 @@ async def test_running_arm_drain_batch_cost_is_independent_of_non_matching_backl
         await _cancel_where(
             recording,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
             schema,
-            render(schema),
             JobFilter(tags=("probe-only",)),
             None,
             batch_size=batch_size,
@@ -1515,7 +1500,6 @@ async def test_partial_drain_progress_is_durable_and_a_rerun_resumes(
         await _cancel_where(
             interrupted,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
             schema,
-            render(schema),
             JobFilter(tags=("tenant-acme",)),
             None,
             batch_size=batch_size,
@@ -1539,7 +1523,6 @@ async def test_partial_drain_progress_is_durable_and_a_rerun_resumes(
     result, _notify = await _cancel_where(
         module_pg_pool,
         schema,
-        render(schema),
         JobFilter(tags=("tenant-acme",)),
         None,
         batch_size=batch_size,
@@ -1768,7 +1751,6 @@ async def test_repend_behind_the_cursor_is_caught_by_the_next_round(
     result, _notify = await _cancel_where(
         pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("midflight",)),
         "offboard",
         batch_size=batch_size,
@@ -1868,7 +1850,6 @@ async def test_cancel_in_flight_reclaimed_mid_drain_is_terminal_cancelled(
     result, _notify = await _cancel_where(
         pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("midflight",)),
         "offboard",
         batch_size=batch_size,
@@ -1934,7 +1915,6 @@ async def test_drain_rounds_terminate_at_the_first_empty_round(
     result, _notify = await _cancel_where(
         pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("quiescent",)),
         None,
         batch_size=2,
@@ -1982,7 +1962,6 @@ async def test_drain_rounds_are_hard_capped_under_sustained_repend_churn(
     result, _notify = await _cancel_where(
         pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() is used.
         schema,
-        render(schema),
         JobFilter(tags=("churny",)),
         None,
         batch_size=2,

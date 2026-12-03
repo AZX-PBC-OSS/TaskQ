@@ -75,8 +75,6 @@ from taskq._di.registry import ProviderRegistry
 from taskq._di.scope import Scope
 from taskq._di.scopes import (
     ScopeContainer,
-    _ProviderSystemExitError,
-    _unwrap_provider_system_exit,
     make_resolver,
 )
 from taskq._ids import new_uuid
@@ -85,6 +83,7 @@ from taskq._scope import LifecycleDetectionWarning
 from taskq.actor import ActorRef
 from taskq.auth import ReloadSchedule
 from taskq.cron import resolve_payload
+from taskq.exceptions import SystemExitCarrierError, unwrap_system_exit
 from taskq.retry import (
     JobRetryState,
     Retry,
@@ -504,14 +503,14 @@ async def test_provider_sync_callable_systemexit_is_carried() -> None:
         resolver=make_resolver(ProviderRegistry(), {}),
     )
 
-    with pytest.raises(_ProviderSystemExitError) as exc_info:
+    with pytest.raises(SystemExitCarrierError) as exc_info:
         await container.get_or_create(_TransDep, registry.get(_TransDep))
 
     assert isinstance(exc_info.value.original, SystemExit)
     assert exc_info.value.original.code == "boom"
-    assert _unwrap_provider_system_exit(exc_info.value) is exc_info.value.original
+    assert unwrap_system_exit(exc_info.value) is exc_info.value.original
     non_carrier = RuntimeError("x")
-    assert _unwrap_provider_system_exit(non_carrier) is non_carrier
+    assert unwrap_system_exit(non_carrier) is non_carrier
 
 
 async def test_provider_sync_generator_systemexit_from_the_thread_is_carried() -> None:
@@ -529,7 +528,7 @@ async def test_provider_sync_generator_systemexit_from_the_thread_is_carried() -
         resolver=make_resolver(ProviderRegistry(), {}),
     )
 
-    with pytest.raises(_ProviderSystemExitError) as exc_info:
+    with pytest.raises(SystemExitCarrierError) as exc_info:
         await container.get_or_create(_TransDep, registry.get(_TransDep))
 
     assert isinstance(exc_info.value.original, SystemExit)

@@ -25,6 +25,7 @@ from taskq.web.admin.auth._session import (
     SessionManager,
     _logout_route,
     create_auth_dependency,
+    error_redirect,
     warn_if_no_group_allowlist,
 )
 
@@ -126,10 +127,6 @@ def _request_data(request: Request, post_data: dict[str, str] | None = None) -> 
     if post_data is not None:
         data["post_data"] = post_data
     return data
-
-
-def _error_redirect(base_path: str) -> RedirectResponse:
-    return RedirectResponse(url=f"{base_path}?error=authentication+failed", status_code=302)
 
 
 def _request_serializer(secret: str) -> Any:
@@ -531,7 +528,7 @@ def create_saml_auth(config: SAMLAuthConfig, *, base_path: str = "") -> AuthBund
             return response
         except Exception:
             logger.exception("saml-login-error")
-            return _error_redirect(base_path)
+            return error_redirect(base_path)
 
     @router.get("/metadata")
     async def metadata(request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
@@ -699,7 +696,7 @@ def create_saml_auth(config: SAMLAuthConfig, *, base_path: str = "") -> AuthBund
             return response
         except Exception:
             logger.exception("saml-callback-error")
-            resp = _error_redirect(base_path)
+            resp = error_redirect(base_path)
             _clear_request_cookie(resp, config.secure_cookie, callback_path)
             return resp
 

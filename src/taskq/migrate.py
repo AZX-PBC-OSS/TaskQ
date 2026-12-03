@@ -79,6 +79,7 @@ from typing import Literal, TypeAlias
 import asyncpg
 import structlog
 
+from taskq._advisory import ADVISORY_UNLOCK_SQL
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq.backend._pg_capabilities import (
     PgCapabilities,
@@ -1258,7 +1259,6 @@ def migration_lock_name(schema: str) -> str:
 
 
 _MIGRATION_LOCK_SQL = "SELECT pg_advisory_lock(hashtextextended($1, 0))"
-_MIGRATION_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtextextended($1, 0))"
 
 #: Bound on how long to wait for another process's migration lock.
 #:
@@ -1664,7 +1664,7 @@ async def _migration_advisory_lock_with_capabilities(
         # call that never returns; a dead PG wedges the unlock indefinitely.
         with contextlib.suppress(Exception):
             await asyncio.wait_for(
-                conn.execute(_MIGRATION_UNLOCK_SQL, lock_name),
+                conn.execute(ADVISORY_UNLOCK_SQL, lock_name),
                 timeout=CLOSE_TIMEOUT_SECS,
             )
 

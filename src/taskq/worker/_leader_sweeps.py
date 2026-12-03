@@ -21,6 +21,7 @@ import asyncpg
 import croniter as cr
 import structlog
 
+from taskq._advisory import ADVISORY_UNLOCK_SQL
 from taskq.backend._protocol import ConnLike
 from taskq.backend._sql_fragments import (
     RECLAIM_CANCEL_LADDER_SQL,
@@ -1786,11 +1787,6 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         await _sleep_interruptible(shutdown, ctx.deps.settings.sweep_interval)
 
 
-#: The session-level advisory lock unlock for the cron-driven maintenance
-#: loops (prune / archive-expiry), the hashtextextended key convention
-#: their ``pg_try_advisory_lock`` acquires use.
-_ADVISORY_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtextextended($1, 0))"
-
 #: The connection-gone family of the transient set. An unlock failing this
 #: way resolved itself: the session died and took its session-scoped locks
 #: with it, so nothing is stranded, unlike a cancel or client-side
@@ -1863,7 +1859,7 @@ async def _release_session_lock(conn: ConnLike, lock_name: str, *, kind: str) ->
     a DIFFERENT lock name or an unfamiliar key in the same warning is.
     """
     try:
-        await conn.execute(_ADVISORY_UNLOCK_SQL, lock_name)
+        await conn.execute(ADVISORY_UNLOCK_SQL, lock_name)
     except TRANSIENT_PG_ERRORS as exc:
         log.warning(
             "advisory-unlock-attempt-failed",
@@ -1873,7 +1869,7 @@ async def _release_session_lock(conn: ConnLike, lock_name: str, *, kind: str) ->
         )
     for _ in range(_RELEASE_DRAIN_ROUNDS):
         try:
-            released = await conn.fetchval(_ADVISORY_UNLOCK_SQL, lock_name)
+            released = await conn.fetchval(ADVISORY_UNLOCK_SQL, lock_name)
         except _SESSION_GONE_ERRORS:
             log.warning(
                 "advisory-unlock-session-gone",

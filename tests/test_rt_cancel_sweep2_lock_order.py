@@ -311,7 +311,6 @@ async def test_deadline_sweep_and_bulk_cancel_under_inverted_row_orders_both_com
         _cancel_where(
             module_pg_pool,
             schema,
-            render(schema),
             JobFilter(tags=(tag,)),
             "offboard",
             batch_size=_BATCH,
@@ -365,7 +364,6 @@ async def test_the_drain_releases_its_batch_locks_so_the_sweep_always_gets_a_win
         _cancel_where(
             pool,  # type: ignore[arg-type]  # Why: duck-typed pool; only acquire() and release() are used.
             schema,
-            render(schema),
             JobFilter(tags=(tag,)),
             "offboard",
             batch_size=_BATCH,

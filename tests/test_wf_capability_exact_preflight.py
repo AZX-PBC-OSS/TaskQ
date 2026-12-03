@@ -578,7 +578,7 @@ _CAPABILITY_CATALOG_READS: tuple[str, ...] = (
     "information_schema.columns",
     "pg_attribute",
     "pg_constraint",
-    "pg_get_indexdef",
+    "pg_index",
     "pg_proc",
     "pg_trigger",
 )

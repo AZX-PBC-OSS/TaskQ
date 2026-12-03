@@ -42,6 +42,7 @@ __all__ = [
     "RunNode",
     "RunView",
     "fetch_run_view",
+    "iso_timestamp",
     "rows_mermaid",
     "run_state_json",
     "status_class",
@@ -338,7 +339,7 @@ def _normalize_hold(row: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _iso(value: Any) -> str | None:
+def iso_timestamp(value: object) -> str | None:
     return value.isoformat() if isinstance(value, datetime) else None
 
 
@@ -531,7 +532,7 @@ def _run_view_from_rows(
                 parents=tuple(sorted(set(parents_of.get(step_key, [])) - collapsed_keys)),
                 map_child=is_map_child,
                 attempt=int(r["attempt"] or 0),
-                scheduled_at=_iso(r["scheduled_at"]),
+                scheduled_at=iso_timestamp(r["scheduled_at"]),
                 snooze_count=int(r["snooze_count"] or 0),
                 # a corrupted stamp reads None (the label is a display, never
                 # load-bearing).
@@ -542,7 +543,7 @@ def _run_view_from_rows(
                 # (the pins' seeds — a row dict predating the column reads
                 # None, the absent face).
                 start_to_close_s=_start_to_close_seconds(r.get("start_to_close")),
-                started_at=_iso(r.get("started_at")),
+                started_at=iso_timestamp(r.get("started_at")),
                 # the remaining is the read's own clock_timestamp() computation
                 # — the label never measures the DB-written instant against the
                 # app clock. A row dict predating the column reads None (the
@@ -558,9 +559,9 @@ def _run_view_from_rows(
         run_id=str(root["id"]),
         workflow=root["workflow"] or root["actor"],
         root_status=root["status"],
-        created_at=_iso(root["created_at"]),
-        finished_at=_iso(root["finished_at"]),
-        cancel_requested_at=_iso(root["cancel_requested_at"]),
+        created_at=iso_timestamp(root["created_at"]),
+        finished_at=iso_timestamp(root["finished_at"]),
+        cancel_requested_at=iso_timestamp(root["cancel_requested_at"]),
         error_class=_truncate_error_text(root["error_class"]),
         error_message=_truncate_error_text(root["error_message"]),
         nodes=nodes,

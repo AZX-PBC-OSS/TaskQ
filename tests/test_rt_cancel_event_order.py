@@ -83,7 +83,6 @@ async def test_occurred_at_is_non_decreasing_across_batch_boundaries(
     result, _notify = await _cancel_where(
         module_pg_pool,
         schema,
-        render(schema),
         JobFilter(tags=("bulk",)),
         "offboard",
     )

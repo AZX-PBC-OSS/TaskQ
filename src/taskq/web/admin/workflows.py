@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from datetime import datetime
 from typing import Any, Final, cast
 
 import asyncpg
@@ -56,6 +55,7 @@ from taskq.web.admin._wf_rows import (
     NOT_INSTALLED,
     RunView,
     fetch_run_view,
+    iso_timestamp,
     rows_mermaid,
     run_state_json,
     status_class,
@@ -127,10 +127,6 @@ _RUN_EVENTS_SQL = (
     "OR detail->>'run_id' = $1 "
     "ORDER BY id DESC LIMIT 50"
 )
-
-
-def _iso(value: Any) -> str | None:
-    return value.isoformat() if isinstance(value, datetime) else None
 
 
 def _json_of(raw: object) -> object:
@@ -270,13 +266,13 @@ def register(router: APIRouter) -> None:
                 "id": str(r["id"]),
                 "workflow": r["workflow"] or r["actor"],
                 "root_status": r["status"],
-                "created_at": _iso(r["created_at"]),
+                "created_at": iso_timestamp(r["created_at"]),
                 # the badge's inputs — a run with no sitting deferral reads
                 # all-None/0 (the defined absent face). A parked-only run's
                 # next_fire is None (a park has no timer): the badge names
                 # the parked marker instead of rendering a NULL fire time.
                 "deferring": int(r["deferring"] or 0),
-                "next_fire": _iso(r["next_fire"]),
+                "next_fire": iso_timestamp(r["next_fire"]),
                 "parked": int(r["parked"] or 0),
                 "snooze_count": int(r["snooze_count"] or 0),
             }
@@ -441,7 +437,7 @@ def register(router: APIRouter) -> None:
             events=[
                 dict(e)
                 | {
-                    "occurred_at": _iso(e["occurred_at"]),
+                    "occurred_at": iso_timestamp(e["occurred_at"]),
                     # The refusal's fact is the row's own content: the
                     # detail's jsonb (asyncpg hands it as str without a
                     # codec) parses here so the template can render what

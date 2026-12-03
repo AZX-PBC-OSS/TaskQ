@@ -8,7 +8,7 @@ import asyncpg
 import structlog
 
 from taskq._json import dumps_jsonb_str, loads
-from taskq.actor_config import CAPACITY_OWNER_CODE, ActorConfig
+from taskq.actor_config import CAPACITY_FIELDS, CAPACITY_OWNER_CODE, ActorConfig
 from taskq.backend._protocol import ConnLike
 from taskq.constants import (
     require_schema,
@@ -140,8 +140,6 @@ _UPSERT_CODE_OWNED_CAPACITY_SQL = _ACTOR_CONFIG_UPSERT_BODY_SQL.replace(
 # literal: the disagreement is real drift to surface. The check is written
 # out explicitly below rather than joined to this tuple so that
 # difference stays visible at the comparison site.
-_CAPACITY_FIELDS = ("max_concurrent", "max_pending", "result_ttl")
-
 # Fields where a stored/registered mismatch indicates a real correctness
 # bug rather than a deliberate operator override, no operator surface can
 # move them, so any mismatch is one, and therefore still raises unless
@@ -321,7 +319,7 @@ async def sync_actor_config(
                 "max_pending": stored_row["max_pending"],
                 "result_ttl": stored_row["result_ttl"],
             }
-            for field in _CAPACITY_FIELDS:
+            for field in CAPACITY_FIELDS:
                 registered_value = getattr(cfg, field)
                 stored_value = capacity_values[field]
                 if capacity_field_diverges(registered_value, stored_value):
