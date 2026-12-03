@@ -1411,6 +1411,8 @@ def _stranded_row(
     *,
     no_config: int = 0,
     unserved: int = 0,
+    root_missing: int = 0,
+    stamp_unresolved: int = 0,
     queues: list[str] | None = None,
 ) -> dict[str, object]:
     """One detector-SQL row: the actor's stranded total plus the
@@ -1424,9 +1426,9 @@ def _stranded_row(
         # The third leg's own keys (the detector SQL's new columns): the
         # two-reason fixtures exercise the dispatch-invisible subset —
         # root-missing zero by default.
-        "workflow_root_missing_cnt": 0,
+        "workflow_root_missing_cnt": root_missing,
         "root_missing_flow_ids": [],
-        "stamp_unresolved_cnt": 0,
+        "stamp_unresolved_cnt": stamp_unresolved,
         "stamp_unresolved_flow_ids": [],
     }
 
