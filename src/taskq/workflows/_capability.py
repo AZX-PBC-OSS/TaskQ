@@ -436,26 +436,32 @@ async def _fetch_index_spec(conn: ConnLike, schema: str, index_name: str) -> _In
                   i.indnatts AS num_atts,
                   i.indnkeyatts AS num_key_atts,
                   i.indpred IS NOT NULL AS is_partial,
-                  pg_get_expr(i.indexprs, i.indrelid) AS expr_sql,
-                  pg_get_expr(i.indpred, i.indrelid) AS pred_sql,
+                  pg_catalog.pg_get_expr(i.indexprs, i.indrelid) AS expr_sql,
+                  pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS pred_sql,
                   (
-                      SELECT array_agg(ta.attname ORDER BY k.ord)
-                      FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
-                      LEFT JOIN pg_attribute ta
-                          ON ta.attrelid = i.indrelid AND ta.attnum = k.attnum
+                      SELECT pg_catalog.array_agg(ta.attname ORDER BY k.ord)
+                      FROM pg_catalog.unnest(i.indkey::pg_catalog.int2[]) WITH ORDINALITY AS k(attnum, ord)
+                      LEFT JOIN pg_catalog.pg_attribute ta
+                          ON ta.attrelid OPERATOR(pg_catalog.=) i.indrelid
+                         AND ta.attnum OPERATOR(pg_catalog.=) k.attnum
                   ) AS key_cols,
                   (
-                      SELECT array_agg(format_type(ia.atttypid, ia.atttypmod) ORDER BY k.ord)
-                      FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
-                      JOIN pg_attribute ia
-                          ON ia.attrelid = i.indexrelid AND ia.attnum = k.ord
+                      SELECT pg_catalog.array_agg(ty.typname ORDER BY k.ord)
+                      FROM pg_catalog.unnest(i.indkey::pg_catalog.int2[]) WITH ORDINALITY AS k(attnum, ord)
+                      JOIN pg_catalog.pg_attribute ia
+                          ON ia.attrelid OPERATOR(pg_catalog.=) i.indexrelid
+                         AND ia.attnum OPERATOR(pg_catalog.=) k.ord
+                      LEFT JOIN pg_catalog.pg_type ty
+                          ON ty.oid OPERATOR(pg_catalog.=) ia.atttypid
+                         AND ty.typnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace
                   ) AS key_types
-           FROM pg_index i
-           JOIN pg_class c ON c.oid = i.indexrelid
-           JOIN pg_class t ON t.oid = i.indrelid
-           JOIN pg_namespace n ON n.oid = c.relnamespace
-           JOIN pg_am am ON am.oid = c.relam
-           WHERE n.nspname = $1 AND c.relname = $2""",
+           FROM pg_catalog.pg_index i
+           JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indexrelid
+           JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) i.indrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+           JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) c.relam
+           WHERE n.nspname OPERATOR(pg_catalog.=) $1
+             AND c.relname OPERATOR(pg_catalog.=) $2""",
         schema,
         index_name,
     )
@@ -472,7 +478,7 @@ async def _fetch_index_spec(conn: ConnLike, schema: str, index_name: str) -> _In
         num_key_atts=int(row["num_key_atts"]),
         is_partial=bool(row["is_partial"]),
         key_cols=tuple(None if col is None else str(col) for col in raw_cols),
-        key_types=tuple(str(t) for t in raw_types),
+        key_types=tuple("" if t is None else str(t) for t in raw_types),
         expr_sql=None if row["expr_sql"] is None else str(row["expr_sql"]),
         pred_sql=None if row["pred_sql"] is None else str(row["pred_sql"]),
     )
@@ -483,20 +489,22 @@ async def _fetch_table_constraints(
 ) -> dict[str, _ConstraintSpec]:
     rows = await conn.fetch(
         """SELECT c.conname AS name,
-                  c.contype::text AS contype,
+                  c.contype::pg_catalog.text AS contype,
                   c.convalidated AS is_validated,
                   c.condeferrable AS is_deferrable,
                   (
-                      SELECT array_agg(a.attname ORDER BY k.ord)
-                      FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
-                      JOIN pg_attribute a
-                          ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+                      SELECT pg_catalog.array_agg(a.attname ORDER BY k.ord)
+                      FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+                      JOIN pg_catalog.pg_attribute a
+                          ON a.attrelid OPERATOR(pg_catalog.=) c.conrelid
+                         AND a.attnum OPERATOR(pg_catalog.=) k.attnum
                   ) AS cols,
-                  pg_get_expr(c.conbin, c.conrelid) AS expr_sql
-           FROM pg_constraint c
-           JOIN pg_class t ON t.oid = c.conrelid
-           JOIN pg_namespace n ON n.oid = t.relnamespace
-           WHERE n.nspname = $1 AND t.relname = $2""",
+                  pg_catalog.pg_get_expr(c.conbin, c.conrelid) AS expr_sql
+           FROM pg_catalog.pg_constraint c
+           JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) c.conrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.relnamespace
+           WHERE n.nspname OPERATOR(pg_catalog.=) $1
+             AND t.relname OPERATOR(pg_catalog.=) $2""",
         schema,
         table_name,
     )
@@ -562,7 +570,7 @@ def _is_valid_arbiter_index(spec: _IndexSpec | None, *, width: str) -> bool:
     """Verify ``wf_step_ledger_claim_uniq`` structure and carrier-width expression type."""
     if spec is None:
         return False
-    expected_expr_type = "integer" if width == "smallint" else "bigint"
+    expected_expr_type = "int4" if width == "smallint" else "int8"
     if (
         spec.table_name != "wf_step_ledger"
         or spec.access_method != "btree"
@@ -656,25 +664,31 @@ async def _fetch_trigger_spec(
     false "trigger missing" refusal.
     """
     row = await conn.fetchrow(
-        """SELECT tg.tgenabled::text AS tgenabled,
+        """SELECT tg.tgenabled::pg_catalog.text AS tgenabled,
                   tg.tgtype AS tgtype,
-                  pg_get_triggerdef(tg.oid) AS triggerdef,
+                  pg_catalog.pg_get_triggerdef(tg.oid) AS triggerdef,
                   (
-                      SELECT array_agg(a.attname ORDER BY k.ord)
-                      FROM unnest(tg.tgattr::int2[]) WITH ORDINALITY AS k(attnum, ord)
-                      JOIN pg_attribute a
-                          ON a.attrelid = tg.tgrelid AND a.attnum = k.attnum
+                      SELECT pg_catalog.array_agg(a.attname ORDER BY k.ord)
+                      FROM pg_catalog.unnest(tg.tgattr::pg_catalog.int2[]) WITH ORDINALITY AS k(attnum, ord)
+                      JOIN pg_catalog.pg_attribute a
+                          ON a.attrelid OPERATOR(pg_catalog.=) tg.tgrelid
+                         AND a.attnum OPERATOR(pg_catalog.=) k.attnum
                   ) AS cols,
                   pn.nspname AS fn_schema,
                   p.proname AS fn_name,
                   p.pronargs AS fn_nargs,
-                  format_type(p.prorettype, NULL) AS fn_rettype
-           FROM pg_trigger tg
-           JOIN pg_class t ON t.oid = tg.tgrelid
-           JOIN pg_namespace n ON n.oid = t.relnamespace
-           JOIN pg_proc p ON p.oid = tg.tgfoid
-           JOIN pg_namespace pn ON pn.oid = p.pronamespace
-           WHERE n.nspname = $1 AND t.relname = $2 AND tg.tgname = $3
+                  rt.typname AS fn_rettype
+           FROM pg_catalog.pg_trigger tg
+           JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) tg.tgrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.relnamespace
+           JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) tg.tgfoid
+           JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) p.pronamespace
+           LEFT JOIN pg_catalog.pg_type rt
+               ON rt.oid OPERATOR(pg_catalog.=) p.prorettype
+              AND rt.typnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace
+           WHERE n.nspname OPERATOR(pg_catalog.=) $1
+             AND t.relname OPERATOR(pg_catalog.=) $2
+             AND tg.tgname OPERATOR(pg_catalog.=) $3
              AND NOT tg.tgisinternal""",
         schema,
         table_name,
@@ -690,7 +704,7 @@ async def _fetch_trigger_spec(
         fn_schema=str(row["fn_schema"]),
         fn_name=str(row["fn_name"]),
         fn_nargs=int(row["fn_nargs"]),
-        fn_rettype=str(row["fn_rettype"]),
+        fn_rettype="" if row["fn_rettype"] is None else str(row["fn_rettype"]),
     )
 
 

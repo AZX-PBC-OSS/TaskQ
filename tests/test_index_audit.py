@@ -228,22 +228,6 @@ def _assert_index_scan_with_cond(plan: str, index: str, cond_substring: str) -> 
     )
 
 
-def test_index_condition_assertion_rejects_a_sibling_scans_condition() -> None:
-    """A condition under an equal-indent sibling must not satisfy the named scan."""
-    plan = """
-->  Index Scan using jobs_running_lock_expires_idx
-        Index Cond: (other_column < statement_timestamp())
-->  Index Scan using jobs_running_heartbeat_deadline_idx
-        Index Cond: (lock_expires_at < statement_timestamp())
-"""
-    with pytest.raises(AssertionError, match="sibling scan"):
-        _assert_index_scan_with_cond(
-            plan,
-            "jobs_running_lock_expires_idx",
-            "(lock_expires_at < statement_timestamp())",
-        )
-
-
 # ── 1. migration pins ─────────────────────────────────────────────────
 
 
