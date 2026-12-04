@@ -1220,10 +1220,10 @@ async def heartbeat_loop(
         # took. A fixed post-tick sleep instead makes the cadence
         # tick_duration + interval, and a tick may legitimately run for
         # nearly a whole interval, the pool acquire above is bounded at
-        # exactly that. A tick that overruns the interval waits zero and
-        # re-enters immediately, which is the correct urgency, it is
-        # already late, and cannot become a hot loop, because the next
-        # tick's own pool acquire is bounded at the interval and paces it.
+        # exactly that. A tick that overruns the interval waits zero
+        # wall-clock time and re-enters after one cooperative yield: it is
+        # already late, but a synchronously failing pool must not run the
+        # whole failure cascade in one event-loop turn.
         #
         # A failed tick is not a beat, so it does not get the inter-beat
         # wait either. Sleeping the full remaining interval after a tick
@@ -1239,9 +1239,9 @@ async def heartbeat_loop(
         # by what the cadence still owes, so an overrun tick still waits
         # zero), then re-enters. The next tick after a successful
         # recovery beat resumes the normal anchored cadence. The retry
-        # cannot hammer: each failure pays the bounded backoff again,
-        # and the per-tick pool acquire (bounded at the interval) paces
-        # every tick that does run. The ledger counts the blip exactly
+        # cannot starve the event loop: each fast failure pays the bounded
+        # backoff again, and an overrun failure yields once before
+        # re-entering. The ledger counts the blip exactly
         # once - the failed tick incremented the counter, its prompt
         # retry succeeds and resets it - so one transient failure never
         # consumes the isolate budget, and repeated failures still
@@ -1285,6 +1285,14 @@ async def heartbeat_loop(
             else:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(shutdown.wait(), timeout=remaining)
+        elif not shutdown.is_set():
+            # An overrun tick waits zero wall-clock time; yield once so it
+            # still cooperates. Without this, a pool that fails or hangs up
+            # synchronously lets the loop burn the whole failed-beat cascade
+            # (acquire -> tick -> counter flip -> isolate) inside one
+            # event-loop turn, starving shutdown, cancel wakes, readiness
+            # probes, and any task waiting on the tick's side effects.
+            await asyncio.sleep(0)
 
 
 _SELECT_RUNNING_JOBS_SQL_TEMPLATE = (

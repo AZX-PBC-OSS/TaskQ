@@ -6,7 +6,7 @@ import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, timedelta
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID
 
 import asyncpg
@@ -155,7 +155,7 @@ class FakePool:
     async def acquire(self, *, timeout: float | None = None) -> AsyncGenerator[FakeConn, None]:  # noqa: ASYNC109 # Why: asyncpg.Pool.acquire signature takes `timeout: float | None`; FakePool mirrors the real signature for drop-in compatibility.
         self.acquire_count += 1
         if self._fail_acquire_with is not None:
-            raise self._fail_acquire_with
+            _raise_fresh(self._fail_acquire_with)
         conn = FakeConn()
         if self._fail_execute_with is not None:
             conn.execute = self._failing_execute  # type: ignore[method-assign] # Why: overriding FakeConn.execute to inject failure for the acquire-connection path.
@@ -163,7 +163,8 @@ class FakePool:
         yield conn
 
     async def _failing_execute(self, *args: object) -> str:
-        raise self._fail_execute_with  # type: ignore[misc] # Why: fail_execute_with is guaranteed non-None in this path; accessed only when set.
+        assert self._fail_execute_with is not None
+        _raise_fresh(self._fail_execute_with)
 
     @property
     def execute_calls(self) -> list[tuple[str, tuple[object, ...]]]:
@@ -183,6 +184,20 @@ class FakePool:
         if self._conn is None:
             return []
         return self._conn.statement_calls
+
+
+def _raise_fresh(error: BaseException) -> NoReturn:
+    """Raise a new instance of *error*'s type carrying the same message.
+
+    The doubles below hold one exception instance so a test can name its
+    failure once. Re-raising that stored object appends to its
+    ``__traceback__`` on every tick, and the unexpected-error arm's
+    ``logger.exception`` then renders every earlier occurrence's frames: under
+    a loaded CI runner that cost alone pushed a single failed tick past the
+    heartbeat interval. A real pool raises a new instance per call, so the
+    doubles do the same.
+    """
+    raise type(error)(*error.args)
 
 
 class _RecordingController:
@@ -205,7 +220,7 @@ class _ErrorController:
         self._exc = exc
 
     async def run_in_tx(self, conn: object) -> None:
-        raise self._exc
+        _raise_fresh(self._exc)
 
     async def run_post_tx(self) -> None:
         pass
@@ -317,11 +332,10 @@ async def _run_tick(
 
 @pytest.fixture(autouse=True)
 def _restore_heartbeat_module_globals() -> Any:  # pyright: ignore[reportUnusedFunction] # Why: autouse pytest fixture - consumed implicitly by the test runner, not by direct call.
-    """Snapshot and restore module-level globals on
-    ``taskq.worker.heartbeat`` after every test. Tests in this file patch
-    ``isolate_self``, ``_tick_duration.record`` and
-    ``update_heartbeat_consecutive_failures`` to observe loop behavior;
-    without this fixture those patches leak into other test files (notably
+    """Restore module-level globals on ``taskq.worker.heartbeat`` after
+    every test. Metric and update hooks return to their saved values;
+    ``isolate_self`` returns to the imported production entry point so a
+    test double cannot leak into other files (notably
     ``tests/test_heartbeat_chaos.py``) and cause flaky cross-file failures.
 
     Why an autouse fixture instead of monkeypatch on every callsite: the
@@ -333,7 +347,6 @@ def _restore_heartbeat_module_globals() -> Any:  # pyright: ignore[reportUnusedF
     import taskq.obs._otel as otel_mod
     import taskq.worker.heartbeat as hb_mod
 
-    saved_isolate = hb_mod.isolate_self
     saved_record = hb_mod._tick_duration.record  # type: ignore[reportPrivateUsage]
     saved_update = hb_mod.update_heartbeat_consecutive_failures
     saved_miss = hb_mod.record_heartbeat_miss
@@ -341,11 +354,41 @@ def _restore_heartbeat_module_globals() -> Any:  # pyright: ignore[reportUnusedF
     try:
         yield
     finally:
-        hb_mod.isolate_self = saved_isolate  # type: ignore[method-assign]
+        hb_mod.isolate_self = isolate_self  # type: ignore[method-assign]
         hb_mod._tick_duration.record = saved_record  # type: ignore[method-assign,reportPrivateUsage]
         hb_mod.update_heartbeat_consecutive_failures = saved_update
         hb_mod.record_heartbeat_miss = saved_miss
         otel_mod._heartbeat_consecutive_failures_count = saved_hb_count
+
+
+@pytest.fixture(autouse=True)
+def _isolate_self_never_opens_a_socket() -> Any:  # pyright: ignore[reportUnusedFunction] # Why: autouse fixture - consumed implicitly by the runner.
+    """Keep every test in this module off the real isolation path.
+
+    These tests run against fake pools on the placeholder DSN
+    ``postgresql://x:x@localhost/x``. A test that unexpectedly reaches the
+    isolation threshold would otherwise block in a real ``asyncpg.connect``
+    against that DSN, so the default here parks the loop instead. Tests that
+    exercise isolation install their own recorder after this fixture runs and
+    win, so their contract is still exercised; every other test parks here
+    without touching the network.
+
+    Replace ``isolate_self`` by direct assignment (the idiom used here), never
+    via ``monkeypatch.setattr``: monkeypatch's undo runs after autouse fixture
+    teardown and would re-install this double into later test modules. Both
+    autouse fixtures restore the imported ``isolate_self`` so a replaced entry
+    point cannot outlive the test that installed it.
+    """
+    import taskq.worker.heartbeat as hb_mod
+
+    async def _park(deps: WorkerDeps, worker_id: UUID, shutdown: asyncio.Event) -> None:
+        shutdown.set()
+
+    hb_mod.isolate_self = _park  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        hb_mod.isolate_self = isolate_self  # type: ignore[method-assign]
 
 
 async def _patch_tick_duration(record_to: Any) -> None:
@@ -374,8 +417,10 @@ async def _wait_for_heartbeat_failures(
     - the loop calls it immediately after every counter flip (the
     in-tx hook-failure increment, the transient-failure increment, and
     the success-path reset), so signalling from inside the wrapper
-    fires in the same event-loop turn as the flip and the waiting test
-    resumes before the loop can start its next tick. A wait on the
+    fires in the same event-loop turn as the flip. ``heartbeat_loop``
+    then yields once before its next tick even when the inter-tick wait
+    is zero (an overrun tick), so the waiting test always resumes first.
+    A wait on the
     exact count therefore can never observe the counter advancing past
     the target. (The tick-duration histogram hook is not usable here:
     on the transient-failure path it records before the increment, so
@@ -383,9 +428,9 @@ async def _wait_for_heartbeat_failures(
     ``for _ in range(50)``-style poll loop samples the counter every
     50 ms and can miss the window under scheduler
     starvation - letting the counter run past an exact target (breaking
-    the ``== n`` asserts) or even past the isolation threshold, which
-    would run the REAL ``isolate_self`` (a live ``asyncpg.connect`` to
-    a fake DSN) inside a test file that promises "no PG required".
+    the ``== n`` asserts) or even past the isolation threshold before the
+    test can stop it. The autouse isolation guard keeps that regression off
+    the network; the cooperative yield preserves the exact-count window.
 
     Must be armed before the tick that reaches the target can complete:
     call it before starting the loop task, or synchronously after a
@@ -458,9 +503,8 @@ async def test_failure_counter_increments_on_connection_error() -> None:
     task = asyncio.create_task(heartbeat_loop(deps, new_uuid(), shutdown))
     # Event-driven wait on the exact observable: fires on the tick that
     # reaches 2 failures, before the loop can run further ticks - which,
-    # under the starvation a poll loop tolerates, could reach the
-    # isolation threshold and run the real isolate_self against the
-    # fake DSN.
+    # under the starvation a poll loop tolerates, could reach the isolation
+    # threshold before shutdown. The autouse guard keeps that path offline.
     await _wait_for_heartbeat_failures(deps, at_least=2)
     assert deps.heartbeat_failures >= 2
     shutdown.set()
@@ -534,11 +578,11 @@ class _ReapedWorkerConn(FakeConn):
             self.repair_attempts += 1
             self.execute_calls.append((sql, args))
             if self.repair_error is not None:
-                raise self.repair_error
+                _raise_fresh(self.repair_error)
             return "INSERT 0 1"
         if self.later_error is not None:
             self.execute_calls.append((sql, args))
-            raise self.later_error
+            _raise_fresh(self.later_error)
         return await super().execute(sql, *args)
 
 
@@ -718,7 +762,7 @@ class _OneShotFastFailPool(FakePool):
         self.acquire_count += 1
         if not self._blipped:
             self._blipped = True
-            raise self._blip_exc
+            _raise_fresh(self._blip_exc)
         conn = FakeConn()
         self._conn = conn
         yield conn
@@ -1043,6 +1087,42 @@ async def test_unexpected_failure_counter_resets_after_success() -> None:
     await task
 
 
+async def test_unexpected_failure_counter_resets_after_success_under_tick_overrun(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deterministic pin for the tick-ahead race in
+    ``test_unexpected_failure_counter_resets_after_success``: when CI
+    scheduling stalls push failure ticks 2 and 3 past ``heartbeat_interval``
+    (driving ``remaining == 0.0`` so the loop skips its inter-tick sleep), a
+    free-running unbounded failing pool races through failures 3 and 4 into
+    ``isolate_self`` before the test coroutine can swap in the healthy pool."""
+    import taskq.worker.heartbeat as hb_mod
+    from tests._ns_patch import patch_ns
+
+    real_monotonic = time.monotonic
+    stall_offset = 0.0
+
+    def _stalling_monotonic() -> float:
+        return real_monotonic() + stall_offset
+
+    prev_update = hb_mod.update_heartbeat_consecutive_failures
+
+    def _stall_on_failure_ticks(worker_id: str, count: int) -> None:
+        nonlocal stall_offset
+        prev_update(worker_id, count)
+        if count in (2, 3):
+            stall_offset += 0.6
+
+    async def _fake_isolate(deps: WorkerDeps, worker_id: UUID, shutdown: asyncio.Event) -> None:
+        shutdown.set()
+
+    patch_ns(monkeypatch, hb_mod, "time", monotonic=_stalling_monotonic)
+    hb_mod.update_heartbeat_consecutive_failures = _stall_on_failure_ticks
+    hb_mod.isolate_self = _fake_isolate  # type: ignore[method-assign] # Why: restored by the autouse fixtures.
+
+    await test_unexpected_failure_counter_resets_after_success()
+
+
 # ── TRANSIENT_PG_ERRORS membership is the load-bearing classification ──
 #
 # Since the two tick-failure arms share one ledger, membership in
@@ -1176,8 +1256,8 @@ async def test_soft_warning_at_half_max_failures() -> None:
         task = asyncio.create_task(heartbeat_loop(deps, new_uuid(), shutdown))
         # Third failure ⇒ the second (soft-warning) tick already
         # completed - the warning either fired once there or never will.
-        # Shutdown before tick 4 so the real isolate_self (max=4 →
-        # isolate at 5) can never run against this fake DSN.
+        # Shutdown before tick 4 so the loop cannot advance into isolation
+        # before the counter/log assertions (max=4 → isolate at 5).
         await _wait_for_heartbeat_failures(deps, at_least=3)
         shutdown.set()
         await task
@@ -1211,9 +1291,8 @@ async def test_no_soft_warning_when_threshold_is_zero() -> None:
     with patch.object(hb_mod, "logger", mock_log):
         task = asyncio.create_task(heartbeat_loop(deps, new_uuid(), shutdown))
         # Fires on the first failure; the shutdown that follows lands
-        # before the second tick, so the real isolate_self (max=1 →
-        # isolate at 2, one mere interval away) can never run against
-        # this fake DSN - the tightest isolation margin in the file.
+        # before the second tick, so the loop cannot advance into isolation
+        # (max=1 → isolate at 2) before the no-warning assertion.
         await _wait_for_heartbeat_failures(deps, at_least=1)
         shutdown.set()
         await task

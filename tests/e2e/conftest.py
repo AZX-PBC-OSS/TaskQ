@@ -32,6 +32,7 @@ import pytest
 import pytest_asyncio
 
 from taskq._ids import new_uuid
+from taskq.settings import WorkerSettings
 from taskq.testing._shared_containers import (
     _pg_max_wal_size,
     _validated_pg_image,
@@ -439,6 +440,62 @@ def _next_redis_db() -> int:
     return db
 
 
+def build_e2e_worker_env(
+    *,
+    pg_dsn: str,
+    redis_url: str,
+    schema_name: str,
+    queues: str = "e2e",
+    **overrides: str,
+) -> dict[str, str]:
+    """The e2e tier's single worker-env builder, validated before use.
+
+    The heartbeat command budget is 0.5 s, not the 0.1 s the fast in-process
+    tier uses (``taskq.testing.settings``): e2e includes disk-backed
+    containerised Postgres under CI CPU contention, where a 0.1 s budget can
+    time out on healthy six-round-trip ticks and self-isolate a healthy
+    worker. The lease keeps the settings validator's cascade floor
+    satisfied (``max(0.5, 0.5) + 4 * (0.5 + 0.5) = 4.5 <= 8.0``); 8.0 rather
+    than 3.0 because the lease is also the loop-stall budget - a transient
+    stall longer than it lets the leader sweep reclaim a live attempt
+    mid-run.
+
+    *overrides* replace individual ``TASKQ_*`` keys; a bare field name is
+    upper-cased and prefixed. The result is validated through
+    ``WorkerSettings`` here, so an incoherent timing override fails at
+    fixture construction instead of inside a container.
+    """
+    env = {
+        "TASKQ_PG_DSN": pg_dsn,
+        "TASKQ_REDIS_URL": redis_url,
+        "TASKQ_SCHEMA_NAME": schema_name,
+        "TASKQ_QUEUES": queues,
+        # worker_main never migrates - only the CLI consumes
+        # TASKQ_MIGRATE_ON_START, so it is inert on this entry path. The
+        # caller migrates before container start; the env var is only
+        # defensive.
+        "TASKQ_MIGRATE_ON_START": "false",
+        "TASKQ_ENVIRONMENT": "dev",
+        "TASKQ_HEARTBEAT_INTERVAL": "0.5",
+        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.5",
+        "TASKQ_LOCK_LEASE": "8.0",
+        # Watchdog off by default: only the watchdog modules arm it, and they
+        # override this plus a coherent lag budget.
+        "TASKQ_WATCHDOG_ENABLED": "false",
+        "TASKQ_CANCELLATION_GRACE_PERIOD": "1.0",
+        "TASKQ_CLEANUP_GRACE_PERIOD": "1.0",
+        "TASKQ_TERMINATION_GRACE_PERIOD": "15.0",
+        "TASKQ_SWEEP_INTERVAL": "2.0",
+        "TASKQ_QUEUE_DEPTH_INTERVAL": "2.0",
+        "TASKQ_RESERVATION_SLOTS_INTERVAL": "2.0",
+        "TASKQ_STRANDED_JOBS_INTERVAL": "2.0",
+    }
+    for key, value in overrides.items():
+        env[key if key.startswith("TASKQ_") else f"TASKQ_{key.upper()}"] = value
+    WorkerSettings.load_from_dict(env)
+    return env
+
+
 def _e2e_schema_name(request: pytest.FixtureRequest) -> str:
     """Unique, lowercase per-module schema name (``te_`` + 10-char hash of
     xdist worker id + module name), mirroring
@@ -500,74 +557,15 @@ async def e2e_schema(
 
     await asyncio.to_thread(_flushdb, f"{e2e_dragonfly.host_url}/{redis_db}")
 
-    # Timing knobs: shortened so tests stay fast while preserving the
-    # validated invariants - lock_lease (8.0) >= 4 * heartbeat_interval
-    # (2.0); cancellation (1.0) + cleanup (1.0) grace < min(lock_lease,
-    # termination_grace - 5) - except the lease, widened from 3.0 for
-    # stall margin (see the knob comment below).
-    worker_env = {
-        "TASKQ_PG_DSN": e2e_pg.network_dsn,
-        "TASKQ_REDIS_URL": f"{e2e_dragonfly.network_url}/{redis_db}",
-        "TASKQ_SCHEMA_NAME": schema,
-        "TASKQ_QUEUES": "e2e",
-        # worker_main never migrates - only the CLI consumes
-        # TASKQ_MIGRATE_ON_START, so it is inert on this entry path. The
-        # conftest migrates before container start (e2e_schema above); the
-        # env var is set only defensively.
-        "TASKQ_MIGRATE_ON_START": "false",
-        "TASKQ_ENVIRONMENT": "dev",
-        "TASKQ_HEARTBEAT_INTERVAL": "0.5",
-        # The command budget rides at 0.5, a chosen value that keeps
-        # the cascade floor satisfied for this lease: max(0.5, 0.5)
-        # + 4 * (0.5 + 0.5) = 4.5 <= 8.0 (the settings validator
-        # enforces lease >= max(heartbeat_interval,
-        # heartbeat_command_timeout) + (max_heartbeat_failures + 1) *
-        # (heartbeat_interval + heartbeat_command_timeout); the floor
-        # would admit a budget up to 1.5, 0.5 is simply where this
-        # fleet parks it). An earlier 0.1 budget made every
-        # failed-beat cascade cheap: in the 2026-09-20 CI full-tier
-        # reproduction of the drain-test flake, a replacement worker
-        # booted into a loaded runner, exceeded the 0.1 s budget on 4
-        # consecutive ticks (~2 s of scheduling lag across the tick's
-        # begin-to-COMMIT round trips), and self-isolated: isolate_self
-        # cancelled its in-flight job mid-sleep, the row at attempt ==
-        # max_attempts terminalised through the isolate template's
-        # MaxAttemptsExceeded arm, and no worker was left to re-run it,
-        # so the finished effect never landed. 0.5 gives the tick's
-        # five-statement sequence 5x the scheduling headroom before a
-        # beat even counts as failed.
-        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.5",
-        # 8 s, widened from 3.0 for the same reason test_pg_restart_chaos
-        # widened its own module-local lease to 10 s: the lease is the
-        # loop-stall budget for in-flight jobs. Every 0.5 s heartbeat tick
-        # re-records lock_expires_at = now + lease for running jobs, and
-        # the leader sweep (2 s interval) reclaims any running job whose
-        # lock expired - so a transient worker-loop stall longer than the
-        # lease (full-tier Docker load) reclaims the live attempt mid-run.
-        # At 3.0 s that burned test_sigkill_crash_recovery to retry
-        # exhaustion in a loaded full-tier run (2026-09-03, passing in
-        # isolation). 8 s matches the lease the watchdog modules already
-        # run (test_loop_blocker / test_shutdown_watchdog, with their own
-        # coherent lag budgets) and gives a loaded-but-healthy loop 2.7x
-        # the old stall budget, while shifting the one lease-sensitive
-        # timeline - crash_recovery's reclaim-after-kill, which waits out
-        # the lease - by only +5 s (its 120 s budget absorbs that with
-        # ~1.6x margin; see its module docstring).
-        "TASKQ_LOCK_LEASE": "8.0",
-        # Watchdog off for the default e2e fleet: no e2e test outside
-        # test_loop_blocker / test_shutdown_watchdog exercises a detector.
-        # (The 8 s lease could now host a coherent lag budget - those two
-        # tests prove exactly that - but arming the watchdog fleet-wide
-        # would add an isolation path no default-fleet test asserts on.)
-        "TASKQ_WATCHDOG_ENABLED": "false",
-        "TASKQ_CANCELLATION_GRACE_PERIOD": "1.0",
-        "TASKQ_CLEANUP_GRACE_PERIOD": "1.0",
-        "TASKQ_TERMINATION_GRACE_PERIOD": "15.0",
-        "TASKQ_SWEEP_INTERVAL": "2.0",
-        "TASKQ_QUEUE_DEPTH_INTERVAL": "2.0",
-        "TASKQ_RESERVATION_SLOTS_INTERVAL": "2.0",
-        "TASKQ_STRANDED_JOBS_INTERVAL": "2.0",
-    }
+    # Timing knobs come from build_e2e_worker_env: shortened so tests stay
+    # fast while preserving the validated invariants (the cascade floor and
+    # the watchdog lattice), and sized for disk-backed Postgres under CI
+    # load.
+    worker_env = build_e2e_worker_env(
+        pg_dsn=e2e_pg.network_dsn,
+        redis_url=f"{e2e_dragonfly.network_url}/{redis_db}",
+        schema_name=schema,
+    )
 
     yield E2ESchema(
         schema_name=schema,

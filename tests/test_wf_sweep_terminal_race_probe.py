@@ -26,7 +26,9 @@ Three properties, each of which a serial seed cannot establish:
 from __future__ import annotations
 
 import asyncio
-from typing import Literal
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Any, Literal
 
 import asyncpg
 import pytest
@@ -35,7 +37,7 @@ from taskq.backend._protocol import JobId
 from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED
 from taskq.workflows._reducers import forget_flow_reducers, register_flow_reducers
 from taskq.workflows._sql import WorkflowSql
-from taskq.workflows._sweep import sweep_join_rederive
+from taskq.workflows._sweep import SweepResult, sweep_join_rederive
 from taskq.workflows.engine import _run_tx1, _run_tx2
 from tests._wf_fixtures import fire_count, node_state, seed_flow, seed_join, seed_running_node
 
@@ -208,6 +210,73 @@ async def test_cancelled_parent_never_fires_across_sibling_tx2_window(
     assert await fire_count(wf_conn, wf_schema, join_id) == 0
 
 
+async def _run_overlapping_cancelled_parent_passes(
+    pool: Any,
+    conn: asyncpg.Connection,
+    schema: str,
+    wsql: WorkflowSql,
+) -> tuple[SweepResult, SweepResult, SweepResult, SweepResult]:
+    """Race two passes over one unreachable join, then settle with two more.
+
+    Returns ``(first, second, settled, quiescent)``. The interleaving-
+    agnostic contract is asserted here: the join resolves exactly once, the
+    root terminalizes exactly once across the concurrent passes and the
+    follow-up pass, and the last pass reports no work. The root deferral is
+    legitimate (``WORKFLOW_ROOT_MAINTAIN_SQL`` takes ``FOR UPDATE SKIP
+    LOCKED`` so a contended root is skipped rather than blocking), so the
+    callers pin only the shape of the deferral they drive.
+    """
+    flow_id = await seed_flow(conn, schema)
+    cancelled = await seed_running_node(conn, schema, flow_id, step_key="cancelled")
+    join_id = await seed_join(conn, schema, flow_id, step_key="join", deps=1)
+    await _seed_policy_edge(conn, schema, join_id, cancelled, flow_id, policy="fail_closed")
+    await conn.execute(
+        f"UPDATE \"{schema}\".jobs SET status = 'cancelled', "
+        "finished_at = clock_timestamp(), "
+        "locked_by_worker = NULL, lock_expires_at = NULL WHERE id = $1",
+        cancelled,
+    )
+
+    first, second = await asyncio.gather(
+        sweep_join_rederive(pool, wsql),
+        sweep_join_rederive(pool, wsql),
+    )
+
+    assert first.cancelled_parent + second.cancelled_parent == 1, (first, second)
+    state = await node_state(conn, schema, join_id)
+    assert state["status"] == "cancelled", state
+    assert state["metadata"].get("cancelled_parent") == str(cancelled), state
+    transitions = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".job_events '
+        "WHERE job_id = $1 AND kind = 'state_change' "
+        "AND detail->>'from_state' = 'pending' "
+        "AND detail->>'to_state' = 'cancelled'",
+        join_id,
+    )
+    assert transitions == 1
+
+    settled = await sweep_join_rederive(pool, wsql)
+    assert settled.cancelled_parent == 0, settled
+    assert first.roots_updated + second.roots_updated + settled.roots_updated == 1, (
+        first,
+        second,
+        settled,
+    )
+    root = await conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{schema}".jobs WHERE id = $1',
+        flow_id,
+    )
+    assert root is not None
+    assert root["status"] == "cancelled", dict(root)
+    assert root["error_class"] == CANCEL_ORIGIN_PARENT_CANCELLED, dict(root)
+    assert CANCEL_ORIGIN_PARENT_CANCELLED in (root["error_message"] or ""), dict(root)
+
+    quiescent = await sweep_join_rederive(pool, wsql)
+    assert quiescent.cancelled_parent == 0, quiescent
+    assert quiescent.roots_updated == 0, quiescent
+    return first, second, settled, quiescent
+
+
 async def test_overlapping_cancelled_parent_passes_terminalize_once(
     wf_pool: asyncpg.Pool[asyncpg.Record],
     wf_conn: asyncpg.Connection,
@@ -218,50 +287,126 @@ async def test_overlapping_cancelled_parent_passes_terminalize_once(
 
     The row lock must make the loser defer or observe the committed terminal;
     the join's audit timeline and the root's graph-origin marker must agree
-    with that single resolution, and a later pass must report no more work.
-    This pins the concurrent-call outcome without claiming the scheduler
-    forced a particular interleaving: either loser path must be equivalent.
+    with that single resolution; the settle pass finishes any deferred root
+    maintenance and the quiet pass reports no more work. This pins the
+    concurrent-call outcome without claiming the
+    scheduler forced a particular interleaving: either loser path must be
+    equivalent.
     """
-    flow_id = await seed_flow(wf_conn, wf_schema)
-    cancelled = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="cancelled")
-    join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="join", deps=1)
-    await _seed_policy_edge(wf_conn, wf_schema, join_id, cancelled, flow_id, policy="fail_closed")
-    await wf_conn.execute(
-        f"UPDATE \"{wf_schema}\".jobs SET status = 'cancelled', "
-        "finished_at = clock_timestamp(), "
-        "locked_by_worker = NULL, lock_expires_at = NULL WHERE id = $1",
-        cancelled,
+    first, second, _settled, _quiescent = await _run_overlapping_cancelled_parent_passes(
+        wf_pool, wf_conn, wf_schema, wf_sql
     )
+    # Either concurrent pass may own the root terminalization; the helper
+    # pins that exactly one of the three passes did.
+    assert first.roots_updated + second.roots_updated in (0, 1), (first, second)
 
-    first, second = await asyncio.gather(
-        sweep_join_rederive(wf_pool, wf_sql),
-        sweep_join_rederive(wf_pool, wf_sql),
-    )
 
-    assert first.cancelled_parent + second.cancelled_parent == 1, (first, second)
-    state = await node_state(wf_conn, wf_schema, join_id)
-    assert state["status"] == "cancelled", state
-    assert state["metadata"].get("cancelled_parent") == str(cancelled), state
-    transitions = await wf_conn.fetchval(
-        f'SELECT count(*) FROM "{wf_schema}".job_events '
-        "WHERE job_id = $1 AND kind = 'state_change' "
-        "AND detail->>'from_state' = 'pending' "
-        "AND detail->>'to_state' = 'cancelled'",
-        join_id,
-    )
-    assert transitions == 1
-    root = await wf_conn.fetchrow(
-        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs WHERE id = $1',
-        flow_id,
-    )
-    assert root is not None
-    assert root["status"] == "cancelled", dict(root)
-    assert root["error_class"] == CANCEL_ORIGIN_PARENT_CANCELLED, dict(root)
-    assert CANCEL_ORIGIN_PARENT_CANCELLED in (root["error_message"] or ""), dict(root)
+class _RootLockDeferralConn:
+    """Thin proxy around a real asyncpg connection that deterministically
+    interleaves two overlapping ``sweep_join_rederive`` passes at the
+    ``WORKFLOW_ROOT_MAINTAIN_SQL`` boundary."""
 
-    settled = await sweep_join_rederive(wf_pool, wf_sql)
-    assert settled.cancelled_parent == 0, settled
-    assert settled.roots_updated == 0, settled
+    def __init__(
+        self,
+        conn: asyncpg.Connection,
+        *,
+        pass_index: int,
+        wsql: WorkflowSql,
+        first_rederived: asyncio.Event,
+        second_holding_root: asyncio.Event,
+        first_maintained: asyncio.Event,
+    ) -> None:
+        self._conn = conn
+        self._pass_index = pass_index
+        self._wsql = wsql
+        self._first_rederived = first_rederived
+        self._second_holding_root = second_holding_root
+        self._first_maintained = first_maintained
+
+    async def fetchrow(self, query: str, *args: object, **kwargs: Any) -> asyncpg.Record | None:
+        if self._pass_index == 0:
+            if query == self._wsql.rederive_sweep:
+                try:
+                    return await self._conn.fetchrow(query, *args, **kwargs)
+                finally:
+                    self._first_rederived.set()
+            if query == self._wsql.workflow_root_maintain:
+                await asyncio.wait_for(self._second_holding_root.wait(), timeout=_PASS_WAIT_S)
+                try:
+                    return await self._conn.fetchrow(query, *args, **kwargs)
+                finally:
+                    self._first_maintained.set()
+        elif self._pass_index == 1:
+            if query == self._wsql.rederive_sweep:
+                await asyncio.wait_for(self._first_rederived.wait(), timeout=_PASS_WAIT_S)
+                return await self._conn.fetchrow(query, *args, **kwargs)
+            if query == self._wsql.workflow_root_maintain:
+                try:
+                    row = await self._conn.fetchrow(query, *args, **kwargs)
+                finally:
+                    self._second_holding_root.set()
+                await asyncio.wait_for(self._first_maintained.wait(), timeout=_PASS_WAIT_S)
+                return row
+        return await self._conn.fetchrow(query, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+class _RootLockDeferralPool:
+    """Pool wrapper forcing the documented ``FOR UPDATE SKIP LOCKED`` root
+    deferral interleaving between the first two overlapping sweep passes."""
+
+    def __init__(self, pool: asyncpg.Pool[asyncpg.Record], wsql: WorkflowSql) -> None:
+        self._pool = pool
+        self._wsql = wsql
+        self._next_pass = 0
+        self._first_rederived = asyncio.Event()
+        self._second_holding_root = asyncio.Event()
+        self._first_maintained = asyncio.Event()
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncGenerator[Any, None]:
+        pass_index = self._next_pass
+        self._next_pass += 1
+        async with self._pool.acquire() as conn:
+            if pass_index < 2:
+                yield _RootLockDeferralConn(
+                    conn,
+                    pass_index=pass_index,
+                    wsql=self._wsql,
+                    first_rederived=self._first_rederived,
+                    second_holding_root=self._second_holding_root,
+                    first_maintained=self._first_maintained,
+                )
+            else:
+                yield conn
+
+
+async def test_overlapping_cancelled_parent_passes_handle_deferred_root_maintenance(
+    wf_pool: asyncpg.Pool[asyncpg.Record],
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Deterministic pin for the ``FOR UPDATE SKIP LOCKED`` root-deferral
+    interleaving: when pass 2 skips the locked join and holds the root row
+    lock while pass 1 runs ``WORKFLOW_ROOT_MAINTAIN_SQL``, both concurrent
+    passes skip the root and the follow-up pass terminalizes it exactly once.
+
+    Asserts the deferral explicitly so a gate that stops matching the SQL
+    shows up as a failed deferral assertion instead of a green pass, and so
+    deleting the ``SKIP LOCKED`` deferral (making pass 1 wait for the held
+    root) deadlocks into the pass timeout and goes red.
+    """
+    gated_pool = _RootLockDeferralPool(wf_pool, wf_sql)
+    first, second, settled, quiescent = await _run_overlapping_cancelled_parent_passes(
+        gated_pool, wf_conn, wf_schema, wf_sql
+    )
+    assert first.roots_updated == 0, first
+    assert second.roots_updated == 0, second
+    assert settled.roots_updated == 1, settled
+    assert quiescent.roots_updated == 0, quiescent
 
 
 async def test_a_contended_join_defers_the_block_and_stamps_it_once(
