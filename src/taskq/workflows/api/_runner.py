@@ -60,7 +60,7 @@ from pydantic import BaseModel
 from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
-from taskq.backend._protocol import ConnLike, JobId
+from taskq.backend._protocol import ConnLike, JobId, JobStatus
 from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT
 from taskq.exceptions import RetryAfter, Snooze
 from taskq.obs import get_logger, safe_start_span
@@ -69,6 +69,7 @@ from taskq.workflows._admission import (
     DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS,
     admit_active_run,
     adopt_committed_run,
+    read_named_run,
     resolve_max_active_runs,
 )
 from taskq.workflows._cache import CachedStep
@@ -126,6 +127,15 @@ from taskq.workflows._types import (
     NodeSpec,
     _jsonb,
     _row_metadata,
+)
+from taskq.workflows._unique_for import (
+    DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS,
+    WorkflowUniqueForNoIdentityWarner,
+    acquire_unique_for_lock,
+    find_run_within_window,
+    resolve_unique_for_window,
+    resolve_unique_states,
+    validate_identity_key,
 )
 from taskq.workflows.api._app import CompiledWorkflow
 from taskq.workflows.api._ctx import StepContext, build_step_context
@@ -654,6 +664,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 "while this one is still running the body."
             )
         self._lock_lease = lock_lease
+        #: The windowed-dedupe pairing's warn-once state (one per runner, never
+        #: module-global): a ``unique_for`` without an ``identity_key`` enforces
+        #: nothing, and the caller is told once per runner.
+        self._unique_for_warner = WorkflowUniqueForNoIdentityWarner()
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -698,6 +712,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         priority: int | None = None,
         max_active_runs: int | None = None,
         max_active_runs_lock_timeout_ms: float = DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS,
+        identity_key: str | None = None,
+        unique_for: timedelta | None = None,
+        unique_states: tuple[JobStatus, ...] | None = None,
+        unique_for_lock_timeout_ms: float = DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS,
         _required_worker_schema: int | None = None,
     ) -> RunClaim:
         """Create the run: the flow root (its payload CARRIES the input) + every
@@ -771,6 +789,37 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
          expiry raises :class:`~taskq.exceptions.MaxActiveRunsLockTimeoutError`.
          Both refusals are ``BackpressureError`` subclasses, counted on
          ``taskq.backpressure.errors``.
+
+         *identity_key* names the business entity this run belongs to — the
+         durable identity a ``unique_for`` window dedupes on (stored on the
+         root's ``jobs.identity_key``). ``None`` = no identity declared.
+
+         *unique_for* is the windowed-dedupe window for this create, overriding
+         the workflow's ``unique_for=`` declaration (either direction — the
+         window is this create's own question, not a workflow-wide invariant).
+         With an *identity_key* the create serializes on the identity's
+         advisory lock, re-checks an explicit run key, then asks for the newest
+         run of that identity created inside the window in *unique_states*
+         (default: the workflow's declaration, itself ``DEFAULT_UNIQUE_STATES``).
+         A match returns that run as
+         ``RunClaim(created=False, dedup_reason="unique_for")`` WITHOUT taking
+         the capacity lock, so a dedupe hit is never refused by a full
+         ``max_active_runs`` window; a miss proceeds to capacity and creates.
+         An explicit *run_key* ALWAYS outranks the window: when both match, the
+         run key's run is returned (``dedup_reason="run_key"``); when it names an
+         interrupted create (a pending nodeless root) the retry completes that
+         root and the window is not consulted.
+         *unique_for_lock_timeout_ms* bounds the wait for the identity lock and
+         expiry raises :class:`~taskq.exceptions.UniqueForLockTimeoutError` —
+         deliberately not a ``BackpressureError`` and not counted as backpressure,
+         because identity contention is not a capacity signal; the retry usually
+         dedupes against the winner.
+
+         A window without an *identity_key* enforces nothing: it warns once per
+         runner (``workflow_unique_for_ignored``) and the create proceeds exactly
+         as an undeclared workflow would. That includes a workflow-declared window
+         reached through ``ctx.spawn_flow``, which names its child run by a
+         deterministic spawn key and carries no identity.
 
          the PER-CALL PRIORITY OVERRIDE (the priority surface — the
          run's ordering law): *priority* is the run's explicit override —
@@ -850,6 +899,32 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             max_active_runs,
             workflow=self.compiled.name,
         )
+        effective_unique_for = resolve_unique_for_window(
+            self.compiled.unique_for,
+            unique_for,
+            workflow=self.compiled.name,
+        )
+        effective_unique_states = resolve_unique_states(
+            self.compiled.unique_states,
+            unique_states,
+            workflow=self.compiled.name,
+        )
+        if identity_key is not None:
+            identity_key = validate_identity_key(
+                identity_key, what=f"the run of {self.compiled.name!r}'s identity_key"
+            )
+        # The windowed-dedupe arm's parameters, or ``None`` when the pairing is
+        # incomplete. A declared window without an identity is the documented
+        # no-op (the vanilla single-flight rule): warn once, then create exactly
+        # as an undeclared workflow would.
+        window_dedupe: tuple[str, timedelta] | None = None
+        if effective_unique_for is not None:
+            if identity_key is None:
+                self._unique_for_warner.maybe_warn(
+                    workflow=self.compiled.name, unique_for=effective_unique_for
+                )
+            else:
+                window_dedupe = (identity_key, effective_unique_for)
         run_scope = run_idempotency_scope(self.compiled.name)
         if run_reservation_names:
             root_metadata_extra = {
@@ -865,13 +940,15 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             root_metadata_extra = {**(root_metadata_extra or {}), WF_CHAIN_BARRIER_KEY: True}
         try:
             async with self.pool.acquire() as conn, conn.transaction():
-                # The admission window: a capped workflow serializes its
-                # producers on one advisory lock for the rest of this
-                # transaction. An explicit run key whose committed run exists
-                # is adopted BEFORE the lock (webhook retry storms take zero
-                # locks); the post-lock re-check inside admit_active_run makes
-                # the decision authoritative against concurrent producers.
-                if effective_max_active_runs is not None and run_key is not None:
+                # The admission window: a capped or identity-deduped workflow
+                # serializes its producers on advisory locks for the rest of this
+                # transaction. An explicit run key whose committed run exists is
+                # adopted BEFORE any lock (webhook retry storms take zero locks);
+                # the post-lock re-checks below make the decision authoritative
+                # against concurrent producers.
+                if (
+                    effective_max_active_runs is not None or window_dedupe is not None
+                ) and run_key is not None:
                     adopted = await adopt_committed_run(
                         conn,
                         self.wsql,
@@ -883,6 +960,58 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                             adopted, _required_worker_schema, run_key
                         )
                         return adopted
+                if window_dedupe is not None:
+                    # Lock order, global and fixed: the identity lock FIRST, the
+                    # workflow's capacity lock second (below). Every producer
+                    # takes them in this order, so no cycle can form.
+                    identity, window = window_dedupe
+                    await acquire_unique_for_lock(
+                        conn,
+                        schema=self.schema,
+                        workflow=self.compiled.name,
+                        identity_key=identity,
+                        timeout_ms=unique_for_lock_timeout_ms,
+                    )
+                    named: RunClaim | None = None
+                    if run_key is not None:
+                        # The authoritative run-key re-check: an explicit run key
+                        # ALWAYS outranks the window when it names a run, and the
+                        # lock-free read above may predate a concurrent create's
+                        # commit.
+                        named = await read_named_run(
+                            conn,
+                            self.wsql,
+                            scope=run_scope,
+                            run_key=run_key,
+                        )
+                        if named is not None and named.status != "pending":
+                            self._refuse_claim_capability_drift(
+                                named, _required_worker_schema, run_key
+                            )
+                            return named
+                    if named is None:
+                        # No run owns the explicit key, so the window may answer.
+                        # A pending named root skips this branch: this retry's own
+                        # insert completes that interrupted create rather than
+                        # stranding its key on an orphan the reaper can only fail.
+                        existing = await find_run_within_window(
+                            conn,
+                            self.wsql,
+                            workflow=self.compiled.name,
+                            scope=run_scope,
+                            identity_key=identity,
+                            states=effective_unique_states,
+                            window=window,
+                        )
+                        if existing is not None:
+                            # A dedupe hit never consumes capacity, so it returns
+                            # before the cap lock is ever requested. No capability
+                            # floor check: a run key NAMES one run whose immutable
+                            # floor must match the replay, while the window names
+                            # whichever incarnation already owns the identity —
+                            # returning it is the dedupe, not a claim about this
+                            # create's own floor.
+                            return existing
                 if effective_max_active_runs is not None:
                     admitted = await admit_active_run(
                         conn,
@@ -904,6 +1033,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     run_key,
                     root_metadata_extra,
                     required_worker_schema=_required_worker_schema,
+                    identity_key=identity_key,
                 )
                 self._refuse_claim_capability_drift(claim, _required_worker_schema, run_key)
                 complete = claim.created
@@ -1030,6 +1160,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         root_metadata_extra: dict[str, object] | None = None,
         *,
         required_worker_schema: int | None = None,
+        identity_key: str | None = None,
     ) -> RunClaim:
         key = run_key or f"flow:{new_uuid()}"
         entry_payload: dict[str, object] = {INPUT_KEY: encode_data_arg(input)}
@@ -1040,6 +1171,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             run_key=key,
             extra_metadata=root_metadata_extra,
             required_worker_schema=required_worker_schema,
+            identity_key=identity_key,
         )
 
     async def _insert_static_nodes(

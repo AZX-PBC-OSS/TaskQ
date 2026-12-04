@@ -36,6 +36,7 @@ from taskq.actor_config import (
     CapacityOwner,
     validate_capacity_owner,
 )
+from taskq.backend._protocol import DEFAULT_UNIQUE_STATES, JobStatus
 from taskq.constants import check_max_attempts_domain, check_priority_domain
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.workflows._emit import EMIT_MAX_IN_FLIGHT_DEFAULT
@@ -284,6 +285,16 @@ class CompiledWorkflow:
     #: default) = unbounded, the shipped behaviour for a workflow that declares
     #: no cap. A create may tighten it per call, never raise it.
     max_active_runs: int | None = None
+    #: The workflow's declared dedupe window (``unique_for``): a create that
+    #: carries an ``identity_key`` is deduplicated against any run of this
+    #: workflow for that identity created inside the window. ``None`` (the
+    #: default) = no window declared, so an ``identity_key`` is stored but never
+    #: matched. A create may override it per call.
+    unique_for: timedelta | None = None
+    #: The run states the declared window matches (``unique_states``); the
+    #: default folds ``succeeded`` in, so a completed run keeps its identity for
+    #: the rest of the window.
+    unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES
 
     def node_keys(self) -> list[str]:
         """The compiled node keys (the wiring's census)."""
@@ -588,6 +599,8 @@ class WorkflowApp:
         max_in_flight: int | None = EMIT_MAX_IN_FLIGHT_DEFAULT,
         run_reservations: Sequence[PolicyReservation] | None = None,
         max_active_runs: int | None = None,
+        unique_for: timedelta | None = None,
+        unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES,
     ) -> Callable[[Callable[[], Promise[R]]], Callable[[], Promise[R]]]:
         """``@app.workflow(name, actor=…, queue=…, capture=…, redact=…,
         max_in_flight=…)`` — the per-workflow declaration (the
@@ -662,6 +675,18 @@ class WorkflowApp:
         :class:`~taskq.exceptions.MaxActiveRunsExceededError` (a
         ``BackpressureError``), which a parent step can turn into
         ``Snooze`` instead of spending retry budget.
+
+        ``unique_for=`` declares this workflow's dedupe window: a create
+        carrying an ``identity_key`` returns the existing run of the same
+        identity when one was created inside the window, instead of
+        creating a burst of duplicates. ``None`` is the undeclared default.
+        ``unique_states=`` is the set of run states the window matches
+        (default ``DEFAULT_UNIQUE_STATES``: ``pending``, ``scheduled``,
+        ``running`` and ``succeeded`` — a completed run keeps its identity
+        for the rest of the window). A window without an ``identity_key``
+        is a documented no-op that warns once per runner, exactly as in the
+        vanilla enqueue. A positive ``timedelta`` is required, and
+        ``unique_states`` must be a non-empty tuple of known job statuses.
         """
         # The placement's declaration-site guard: the placement
         # names a real actor and a real queue — a non-str (or empty)
@@ -696,6 +721,7 @@ class WorkflowApp:
             )
         from taskq.workflows._admission import validate_max_active_runs
         from taskq.workflows._policy import validate_reservation_declarations
+        from taskq.workflows._unique_for import validate_unique_for, validate_unique_states
 
         declared_run_reservations = validate_reservation_declarations(
             run_reservations, what=f"the workflow {name!r}'s run_reservations"
@@ -704,6 +730,9 @@ class WorkflowApp:
             validate_max_active_runs(
                 max_active_runs, what=f"the workflow {name!r}'s max_active_runs"
             )
+        if unique_for is not None:
+            validate_unique_for(unique_for, what=f"the workflow {name!r}'s unique_for")
+        validate_unique_states(unique_states, what=f"the workflow {name!r}'s unique_states")
 
         def decorate(build_fn: Callable[[], Promise[R]]) -> Callable[[], Promise[R]]:
             self._workflows[name] = build_fn
@@ -714,6 +743,8 @@ class WorkflowApp:
             build_fn.__wf_queue__ = queue  # type: ignore[attr-defined]
             build_fn.__wf_run_reservations__ = declared_run_reservations  # type: ignore[attr-defined]  # Why: the declaration rides the build fn as data, like every other policy face — the compile reads it.
             build_fn.__wf_max_active_runs__ = max_active_runs  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
+            build_fn.__wf_unique_for__ = unique_for  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
+            build_fn.__wf_unique_states__ = unique_states  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
             return build_fn
 
         return decorate
@@ -816,6 +847,8 @@ class WorkflowApp:
             def_queue=graph.declared_queue or "default",
             run_reservations=getattr(build_fn, "__wf_run_reservations__", ()),
             max_active_runs=getattr(build_fn, "__wf_max_active_runs__", None),
+            unique_for=getattr(build_fn, "__wf_unique_for__", None),
+            unique_states=getattr(build_fn, "__wf_unique_states__", DEFAULT_UNIQUE_STATES),
         )
 
     def _known_queues(self) -> frozenset[str]:

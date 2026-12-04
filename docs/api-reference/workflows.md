@@ -467,8 +467,15 @@ a terminal flow's claim still admits). `on_exhausted="fail"`
 terminal-fails the flow and enqueues NOTHING.
 
 The workflow declaration: `@app.workflow(name, *, capture="none" |
-"errors-only" | "all" = "errors-only", redact=None, run_reservations=None)`
-— §10.3's policies per workflow. `run_reservations=` declares buckets the
+"errors-only" | "all" = "errors-only", redact=None, run_reservations=None,
+max_active_runs=None, unique_for=None, unique_states=("pending",
+"scheduled", "running", "succeeded"))`
+— §10.3's policies per workflow, plus the two producer edges:
+`max_active_runs=` caps how many non-terminal runs of the workflow may exist
+at once (`None` = unbounded, `0` refuses every fresh run), and
+`unique_for=`/`unique_states=` declare the windowed-dedupe terms a create's
+`identity_key=` dedupes against (a window without an `identity_key` is a
+warned no-op; see `create_flow` below). `run_reservations=` declares buckets the
 whole RUN holds instead of one claimed node (a bucket name, a
 `ConcurrencyReservation`, a `KeyedReservationRef` resolved from the run's
 input, or a `FiniteReservationCohort`): `create_flow` resolves them once
@@ -642,7 +649,10 @@ execution refuses them.
 the test/demo driver:
 
 - `create_flow(*, input=None, key=None, run_key=None,
-  root_metadata_extra=None, priority=None) → RunClaim` — the run carries
+  root_metadata_extra=None, priority=None, max_active_runs=None,
+  max_active_runs_lock_timeout_ms=5000.0, identity_key=None,
+  unique_for=None, unique_states=None, unique_for_lock_timeout_ms=5000.0)
+  → RunClaim` — the run carries
   its INPUT on the root row (cut #7: cross-flow data never dies in a
   Python closure); bodies read `ctx.input`. `root_metadata_extra=` is
   extra keys stamped onto the root row's metadata in the SAME create
@@ -655,6 +665,24 @@ the test/demo driver:
   precedence: this override > the step's declaration > the actor's
   declaration > the column default `0`. The claim reports `created`
   (vs an existing run over the same `run_key`).
+
+  `max_active_runs=` tightens (never raises) the workflow's declared
+  non-terminal-run cap for this one create; a fresh run at the cap raises
+  `MaxActiveRunsExceededError`, a lock-wait expiry
+  `MaxActiveRunsLockTimeoutError` (both `BackpressureError` subclasses, both
+  counted on `taskq.backpressure.errors`). `identity_key=` names the business
+  entity the run belongs to, `unique_for=` is the dedupe window for this
+  create (overriding the workflow's declaration), and `unique_states=` is the
+  set of run states the window matches (default: `pending`, `scheduled`,
+  `running`, `succeeded`). With both an
+  `identity_key` and a window, a run of that identity created inside the
+  window is returned instead of a second one being created —
+  `RunClaim(created=False, dedup_reason="unique_for")`, never refused by a
+  full `max_active_runs` window because it consumes no capacity. An explicit
+  `run_key` always outranks the window when it names a run
+  (`dedup_reason="run_key"`) and does not pre-empt it when it does not. A
+  window without an `identity_key` is a documented no-op that warns once per
+  runner (`workflow_unique_for_ignored`), exactly as the vanilla enqueue does.
 - `drive(flow_id, *, until="held" | "terminal", tick, max_ticks, execute=True) →
   str` — the driver (cut #10): no consumer hand-rolls a dispatch-poll
   loop; the drive is BOUNDED (`max_ticks` — a hang is a defect with no
@@ -684,7 +712,9 @@ ID-ADDRESSED doors that need no `FlowRunner` in hand):
 
 - `run(flow, pool, schema, *, input=None, key=None, run_key=None,
   until="terminal", max_ticks=5000, execute=True, deps=None,
-  deps_factory=None, deps_teardown=None, priority=None, cancel_state=None,
+  deps_factory=None, deps_teardown=None, priority=None, max_active_runs=None,
+  max_active_runs_lock_timeout_ms=5000.0, identity_key=None, unique_for=None,
+  unique_states=None, unique_for_lock_timeout_ms=5000.0, cancel_state=None,
   prefer_sql=None) →
   WorkflowRunResult` — the ONE-CALL door: create the run (*key* is the
   run key; `run_key=` rides as the alias), drive it to `until`, and return

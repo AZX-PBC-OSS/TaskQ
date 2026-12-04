@@ -46,6 +46,7 @@ __all__ = [
     "admit_active_run",
     "adopt_committed_run",
     "max_active_runs_lock_key",
+    "read_named_run",
     "resolve_max_active_runs",
     "validate_max_active_runs",
 ]
@@ -116,6 +117,27 @@ def max_active_runs_lock_key(schema: str, workflow: str) -> str:
     return f"taskq:wf:max_active_runs:{schema}:{workflow}"
 
 
+async def read_named_run(
+    conn: ConnLike,
+    wsql: WorkflowSql,
+    *,
+    scope: str,
+    run_key: str,
+) -> RunClaim | None:
+    """The run an explicit run key names, as a claim, or ``None`` when it
+    names nothing.
+
+    A returned claim whose status is ``pending`` is the interrupted-create
+    signature: the root committed without its node pass, so it is not a run
+    yet — the caller's retry completes it (and the insert path, not this read,
+    is where that happens).
+    """
+    row = await conn.fetchrow(wsql.flow_run_read, scope, run_key)
+    if row is None:
+        return None
+    return _named_run_claim(row)
+
+
 async def adopt_committed_run(
     conn: ConnLike,
     wsql: WorkflowSql,
@@ -133,15 +155,15 @@ async def adopt_committed_run(
     whose node pass never committed), and the caller's retry must complete
     its node rows instead of returning it nodeless.
     """
-    row = await conn.fetchrow(wsql.flow_run_read, scope, run_key)
-    if row is None or str(row["status"]) == "pending":
+    claim = await read_named_run(conn, wsql, scope=scope, run_key=run_key)
+    if claim is None or claim.status == "pending":
         return None
-    return _adopted_claim(row)
+    return claim
 
 
-def _adopted_claim(row: Any) -> RunClaim:
-    """The claim a committed, non-pending root named by an explicit run key
-    hands back to its replay."""
+def _named_run_claim(row: Any) -> RunClaim:
+    """The claim a root named by an explicit run key hands back to its
+    replay."""
     return RunClaim(
         flow_id=JobId(row["id"]),
         created=False,
@@ -198,7 +220,7 @@ async def admit_active_run(
                 # refusing it at the cap would strand the key on an orphan
                 # the reaper can only fail.
                 return None
-            return _adopted_claim(row)
+            return _named_run_claim(row)
     active_runs = int(await conn.fetchval(wsql.flow_active_run_count, scope) or 0)
     if active_runs >= cap:
         record_backpressure_error(workflow, kind="max_active_runs")

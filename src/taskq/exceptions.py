@@ -325,7 +325,13 @@ class MaxActiveRunsLockTimeoutError(BackpressureError):
 
 class UniqueForLockTimeoutError(TaskQError):
     """Raised when the advisory-lock wait bounding a ``unique_for``
-    enqueue's preflight-then-insert exceeded its budget.
+    single-flight check exceeded its budget.
+
+    Two surfaces share it because the situation is one situation: a vanilla
+    ``unique_for`` enqueue's preflight-then-insert, and a workflow run create
+    carrying ``identity_key`` + ``unique_for``. In both, the contention scope
+    is a single logical entity's identity, the dedup answer could not be
+    determined in time, and nothing was written.
 
     Distinct from :class:`MaxPendingLockTimeoutError` on purpose. That
     error is a :class:`BackpressureError`: the caller's own load filled
@@ -336,24 +342,24 @@ class UniqueForLockTimeoutError(TaskQError):
     determined in time: the contention scope is a single logical
     entity's identity (a same-key stampede, or a black-holed holder the
     server has not yet reaped), nothing about capacity is wrong, and the
-    correct response is to RETRY the same ENQUEUE, by then the winner's
+    correct response is to RETRY the same operation, by then the winner's
     row is typically committed and the preflight returns it as a dedup
     hit, which is the very outcome the wait existed to produce.
     Deliberately not a :class:`BackpressureError` so handlers that react
     to backpressure by shedding load or logging queue counts cannot
-    misreact, and deliberately not recorded against the
-    ``taskq.backpressure.errors`` counter (identity-key contention is
-    not a capacity signal; the ``unique-for-lock-timeout`` log event
-    carries the observability instead).
+    misreact. The vanilla enqueue records ``kind=unique_for_lock_timeout``
+    separately from its capacity kinds; the workflow create emits its own
+    ``workflow_unique_for_lock_timeout`` warning without recording
+    backpressure.
 
     ``identity_key`` names the contended entity. ``timeout_ms`` is the
-    budget that expired. This enqueue wrote nothing: on a pool-owned
-    transaction the loser's transaction rolled back before any write; on
-    a caller-owned transaction (``enqueue_with_conn`` /
+    budget that expired. The dedupe attempt inserted nothing. On a
+    pool-owned transaction the loser's transaction rolled back before any
+    write; on a caller-owned vanilla transaction (``enqueue_with_conn`` /
     ``TaskQ.with_conn``) the savepoint the bounded acquire used rolled
     back, the transaction remains usable, and durability of anything the
     CALLER wrote alongside is the caller's decision, not this error's
-    claim to make.
+    claim to make. A workflow create owns its create transaction.
     """
 
     def __init__(self, actor: str, identity_key: str, timeout_ms: float) -> None:
@@ -361,11 +367,12 @@ class UniqueForLockTimeoutError(TaskQError):
         self.identity_key = identity_key
         self.timeout_ms = timeout_ms
         super().__init__(
-            f"unique_for enqueue for actor {actor!r} identity_key {identity_key!r} "
-            f"could not acquire the single-flight advisory lock within {timeout_ms:g} ms "
-            "of contention, so the dedup check did not run and nothing was inserted. "
-            "Retry the same enqueue: once the holder's row is visible, the retry "
-            "typically dedupes against it."
+            f"unique_for deduplication for actor or workflow {actor!r} "
+            f"identity_key {identity_key!r} could not acquire the single-flight "
+            f"advisory lock within {timeout_ms:g} ms of contention, so the dedup "
+            "check did not run and nothing was inserted. Retry the same enqueue or "
+            "workflow create: once the holder's row is visible, the retry typically "
+            "dedupes against it."
         )
 
 

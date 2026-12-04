@@ -28,8 +28,6 @@ from __future__ import annotations
 import asyncio
 import enum
 import json
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, cast
 
@@ -70,7 +68,7 @@ from taskq.workflows._sql_barrier import WF_BARRIER_SOURCE_KEY, WF_BARRIER_STEPS
 from taskq.workflows.api._sql_runner import CLAIMABLE_NODES_SQL_TEMPLATE, render_sql
 from taskq.workflows.chain import DONE, Route
 from taskq.workflows.ledger import insert_flow_run, run_idempotency_scope
-from tests._wf_fixtures import FlowStandIn, StatementRecordingPool
+from tests._wf_fixtures import FlowStandIn, StatementRecordingPool, hold_advisory_lock
 
 pytestmark = pytest.mark.integration
 
@@ -105,20 +103,6 @@ def _spy_backpressure(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
 
     monkeypatch.setattr(admission_mod, "record_backpressure_error", _record)
     return recorded
-
-
-@asynccontextmanager
-async def _hold_admission_lock(
-    pool: asyncpg.Pool, schema: str, workflow: str
-) -> AsyncGenerator[None]:
-    """Hold a workflow's admission lock in another transaction (the
-    contention the bounded wait exists for)."""
-    async with pool.acquire() as holder, holder.transaction():
-        await holder.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-            max_active_runs_lock_key(schema, workflow),
-        )
-        yield
 
 
 def _meta(row: asyncpg.Record | dict[str, Any]) -> dict[str, Any]:
@@ -408,7 +392,7 @@ async def test_expired_admission_lock_budget_raises_typed_backpressure(
     runner = FlowRunner(_leaf_app(name, max_active_runs=2).get(name), wf_pool, wf_schema)
     recorded = _spy_backpressure(monkeypatch)
 
-    async with _hold_admission_lock(wf_pool, wf_schema, name):
+    async with hold_advisory_lock(wf_pool, max_active_runs_lock_key(wf_schema, name)):
         with pytest.raises(MaxActiveRunsLockTimeoutError) as exc_info:
             await runner.create_flow(run_key="budget:loser", max_active_runs_lock_timeout_ms=100.0)
         error = exc_info.value
@@ -438,7 +422,7 @@ async def test_explicit_run_key_replay_is_lock_free_under_saturation(
             original.flow_id,
         )
 
-    async with _hold_admission_lock(wf_pool, wf_schema, name):
+    async with hold_advisory_lock(wf_pool, max_active_runs_lock_key(wf_schema, name)):
         # The control: a FRESH run under the held lock cannot reach the count.
         with pytest.raises(MaxActiveRunsLockTimeoutError):
             await runner.create_flow(run_key="replay:fresh", max_active_runs_lock_timeout_ms=100.0)

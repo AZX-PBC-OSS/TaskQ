@@ -806,6 +806,20 @@ class StatementRecordingPool:
             yield _RecordingConn()
 
 
+@asynccontextmanager
+async def hold_advisory_lock(pool: asyncpg.Pool, lock_key: str) -> AsyncGenerator[None]:
+    """Hold one transaction-scoped advisory lock from another transaction —
+    the contention a bounded acquire exists to survive. The holder holds a
+    real pool connection for the whole block, so it must not be nested behind
+    the producers it blocks on the same pool."""
+    async with pool.acquire() as holder, holder.transaction():
+        await holder.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            lock_key,
+        )
+        yield
+
+
 async def expire_holds(
     conn: asyncpg.Connection, schema: str, flow_id: JobId, *, timer_only: bool = True
 ) -> None:
