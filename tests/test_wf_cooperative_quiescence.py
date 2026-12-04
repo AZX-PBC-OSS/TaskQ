@@ -1574,8 +1574,6 @@ async def test_a_rearmed_peer_cancelled_row_runs_a_fresh_episode(
     wf_schema: str,
     wf_pool: asyncpg.Pool,
     wf_sql: WorkflowSql,
-    module_pg_pool: asyncpg.Pool,
-    module_pg_schema: ModulePgSchema,
 ) -> None:
     """Re-arming a cooperatively cancelled row starts a fresh episode: the
     phase mark, the request stamp and the peer cause are all cleared, so the
@@ -1649,30 +1647,17 @@ async def test_a_rearmed_peer_cancelled_row_runs_a_fresh_episode(
     assert marked_meta.get("cancel_phase") == "cooperative", marked_meta
     assert "peer_cancel" in marked_meta, marked_meta
 
-    # The manual re-arm (the generic job retry an operator holds for a
-    # cancelled row) starts a fresh episode.
-    settings = WorkerSettings.load_from_dict(
-        {
-            "TASKQ_PG_DSN": module_pg_schema.pg_dsn,
-            "TASKQ_SCHEMA_NAME": wf_schema,
-        },
-        validate=False,
+    # A directly staged re-pend of the cancelled node starts a fresh episode:
+    # the prior episode's terminal fields and cancel marks belong to the episode
+    # that ended. The generic retry no longer writes this graph-node shape.
+    changed = await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET status = $$pending$$, cancel_phase = 0, '
+        "cancel_requested_at = NULL, error_class = NULL, "
+        "error_message = NULL, error_traceback = NULL, finished_at = NULL, "
+        "metadata = metadata - 'cancel_phase' - 'peer_cancel' WHERE id = $1",
+        called_peer,
     )
-    deps = WorkerDeps(
-        settings=settings,
-        dispatcher_pool=module_pg_pool,
-        heartbeat_pool=module_pg_pool,
-        worker_pool=module_pg_pool,
-        notify_conn=None,
-        leader_conn=None,
-    )
-    backend = PostgresBackend(
-        deps=deps,  # type: ignore[arg-type]  # Why: WorkerDeps is the BackendDeps the runtime uses.
-        clock=SystemClock(),
-        cancellation_grace_period=timedelta(seconds=30),
-        cleanup_grace_period=timedelta(seconds=30),
-    )
-    assert await backend.retry_job(called_peer) is True
+    assert changed == "UPDATE 1"
 
     rearmed = await wf_conn.fetchrow(
         f"""SELECT status::text AS status, cancel_phase, cancel_requested_at, metadata

@@ -884,6 +884,8 @@ taskq job retry JOB_ID
 
 Every terminal status is a valid source: `failed`, `crashed`, `cancelled`, and also `succeeded` (a re-run after a bad deploy - the status records what the actor returned, never that its side effects were right) and `abandoned`. A `pending`, `scheduled`, or `running` job is refused: re-pending a row while an attempt is live can execute the job twice concurrently, and a job that is already queued has nothing to put back.
 
+**A workflow row is refused, not re-pended.** A graph node (a `step_key` under a `flow_id`) or the run's `__flow__` root raises `WorkflowRetryRequiredError` naming the run and, for a `failed` node in a non-cancelled run, `taskq flows retry <run_id> <node_key>`. Other terminal node states, cancelled runs, and roots require a new run. Nothing is written — the root stays terminal and the node keeps its status and ledger row. `wf_after_terminal_effect` leaves, `loop.escalation` rows, and vanilla jobs with a coincidental `flow_id` are re-pended as usual.
+
 The attempt counter is **not** reset: the re-pended job climbs to fresh attempt numbers, and `max_attempts` rises to at least `attempt + 1` so at least one fresh execution is possible.
 
 **Exit codes:**
@@ -891,7 +893,7 @@ The attempt counter is **not** reset: the re-pended job climbs to fresh attempt 
 | Code | Condition |
 |---|---|
 | `0` | Job re-pended (prints the read-back status, `pending`) |
-| `1` | Invalid job id, no job with that id, the job is not in a terminal state, or it left a terminal state between the pre-check and the write (a concurrent claim won the race; no rows changed) |
+| `1` | Invalid job id, no job with that id, the job is not in a terminal state, it left a terminal state between the pre-check and the write (a concurrent claim won the race; no rows changed), or it is a workflow graph node / `__flow__` root (`WorkflowRetryRequiredError` — for a failed node in a non-cancelled run use `taskq flows retry <run_id> <node_key>`; other terminal node states, cancelled runs, and roots require a new run) |
 
 ---
 

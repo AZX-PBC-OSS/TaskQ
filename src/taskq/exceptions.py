@@ -1127,6 +1127,47 @@ class WorkflowCancellationRequiredError(TaskQError):
         )
 
 
+class WorkflowRetryRequiredError(TaskQError):
+    """A generic retry was aimed at a workflow graph row or a flow root.
+
+    ``flow_id`` is the run that owns the row — the root row's own id for a
+    ``__flow__`` root, the owning run otherwise. A root's ``step_key`` is
+    ``"__flow__"``: the root is not a retryable node, and a generic re-pend
+    would leave an unclaimable pending root behind, so the message names the
+    node retry and the new-run route instead.
+    """
+
+    def __init__(
+        self,
+        job_id: UUID,
+        step_key: str | None,
+        flow_id: str,
+    ) -> None:
+        self.job_id = job_id
+        self.step_key = step_key
+        self.flow_id = flow_id
+        if step_key == "__flow__":
+            super().__init__(
+                f"job {job_id} is the flow root of workflow run {flow_id}; the run "
+                "root is not a retryable node, and a generic job retry would leave "
+                "it pending and unclaimable. For a failed node in a non-cancelled "
+                f"run, use retry_workflow_node(flow_id={flow_id!r}, node_key=...) or "
+                f"`taskq flows retry {flow_id} <node_key>` (or retry it from the "
+                "run page in the admin UI), or start a new run. Other terminal node "
+                "states and cancelled runs also require a new run"
+            )
+            return
+        super().__init__(
+            f"job {job_id} is step {step_key!r} of workflow run {flow_id}; workflow "
+            "rows are not re-armed by a generic job retry. For a failed node in a "
+            f"non-cancelled run, call retry_workflow_node(flow_id={flow_id!r}, "
+            f"node_key={step_key!r}) or run "
+            f"`taskq flows retry {flow_id} {step_key}`, or retry the node from the "
+            "run page in the admin UI. Other terminal node states and cancelled runs "
+            "require a new run"
+        )
+
+
 class PgCapabilityProbeError(TaskQError):
     """The server answered the capability probe with a non-integer server_version_num."""
 

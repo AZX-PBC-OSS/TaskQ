@@ -45,7 +45,6 @@ from taskq.backend._dispatch_sql import (
     dispatch_batch,
 )
 from taskq.backend._protocol import JobId, JobRow
-from taskq.backend._sql_templates import render
 from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
 from taskq.worker._leader_shared import (
     _ARCHIVE_CANDIDATE_SQL,
@@ -941,7 +940,7 @@ async def test_archive_write_rechecks_the_root_hold_at_lock_time(
     must keep its run's root.
 
     The candidate window evaluates the root hold once; the write statement
-    locks the batch and re-checks it. A concurrent ``retry_job`` that turns a
+    locks the batch and re-checks it. A concurrent operator re-pend that turns a
     terminal child back into a pending one inside that window must drop the
     root out of the batch instead of re-creating the rootless state the fence
     set exists to refuse.
@@ -957,7 +956,7 @@ async def test_archive_write_rechecks_the_root_hold_at_lock_time(
         wf_schema,
         flow_id=flow_id,
         step_key="work",
-        status="succeeded",
+        status="failed",
     )
     await wf_conn.execute(
         f"UPDATE \"{wf_schema}\".jobs SET finished_at = now() - interval '40 days' WHERE id = $1",
@@ -966,7 +965,6 @@ async def test_archive_write_rechecks_the_root_hold_at_lock_time(
 
     candidate_sql = _ARCHIVE_CANDIDATE_SQL.format(schema=wf_schema)
     write_sql = _ARCHIVE_CTE_SQL.format(schema=wf_schema)
-    retry_sql = render(wf_schema).retry_job
     retention = timedelta(days=30)
 
     async with wf_pool.acquire() as prune_conn, prune_conn.transaction():
@@ -975,10 +973,15 @@ async def test_archive_write_rechecks_the_root_hold_at_lock_time(
         assert flow_id in ids, "fixture: the eligible root must be a candidate"
 
         # The concurrent writer commits INSIDE the window: a real re-pend of a
-        # terminal node of the same run.
+        # terminal node of the same run, the shape the workflow node retry's CAS
+        # writes (the generic retry refuses a graph node).
         async with wf_pool.acquire() as writer_conn:
-            repended = await writer_conn.fetchrow(retry_sql, child)
-        assert repended is not None, "fixture: retry_job must re-pend the terminal child"
+            repended = await writer_conn.fetchval(
+                f'UPDATE "{wf_schema}".jobs SET status = $$pending$$, finished_at = NULL '
+                "WHERE id = $1 AND status = 'failed' RETURNING id",
+                child,
+            )
+        assert repended is not None, "fixture: the operator re-pend must re-pend the child"
 
         await prune_conn.fetch(write_sql, "failed", timedelta(days=365), ids, retention)
 

@@ -18,7 +18,10 @@ from jinja2 import Environment
 from taskq._text import truncate_with_dropped_count
 from taskq.backend._cursor import CursorValue, JobOrdering, SortColumn
 from taskq.backend._protocol import Backend, JobId
-from taskq.backend._sql_fragments import workflow_cancel_excluded_row
+from taskq.backend._sql_fragments import (
+    workflow_cancel_excluded_row,
+    workflow_retry_excluded_row,
+)
 from taskq.exceptions import WorkflowCancellationRequiredError
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
@@ -934,6 +937,15 @@ def register(router: APIRouter) -> None:
             job_dict.get("step_key"),  # pyright: ignore[reportUnknownArgumentType]  # Why: SELECT * projection, its shape is the row's own.
             metadata_map,
         )
+        # A workflow row is also re-run as a node, never generically: the same
+        # row set (minus the loop escalation row) is withheld from the Retry
+        # form so the page never offers a POST the backend refuses. The retry
+        # partition is a subset of the cancel one, so the run link computed
+        # below is present whenever this is true.
+        workflow_retry_required = workflow_retry_excluded_row(
+            job_dict.get("step_key"),  # pyright: ignore[reportUnknownArgumentType]  # Why: SELECT * projection, its shape is the row's own.
+            metadata_map,
+        )
         workflow_run_id: str | None = None
         if workflow_node:
             metadata_flow_id = metadata_map.get("flow_id") if metadata_map is not None else None
@@ -972,6 +984,7 @@ def register(router: APIRouter) -> None:
             backend_configured=backend is not None,
             error_text=error_text,
             workflow_cancel_required=workflow_node,
+            workflow_retry_required=workflow_retry_required,
             workflow_run_id=workflow_run_id,
             # realtime.js is this page's transport in every mode (the
             # script block below: the stream in real-time mode, the state

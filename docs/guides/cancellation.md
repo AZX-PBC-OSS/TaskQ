@@ -81,6 +81,26 @@ Two shapes that look like workflow rows stay generic on purpose:
 the graph) and vanilla jobs whose free-form `metadata` happens to carry a
 `flow_id` with no `step_key`. Both are cancelled by these surfaces as usual.
 
+### Workflow rows are retried as a run's node, never generically
+
+`retry_job()` (the admin UI's Retry button, `taskq job retry`,
+`JobHandle`-independent `TaskQ.retry_job`) refuses a workflow graph node and the
+`__flow__` root with `WorkflowRetryRequiredError`, writing nothing. The
+refusal names the run and the verb that owns the re-arm; for a root it says
+the root is not a retryable node and a new run is the route:
+
+- `retry_workflow_node(flow_id=..., node_key=...)` / `taskq flows retry
+  <run_id> <node_key>` re-arms a `failed` node under the root lock, then
+  reopens its blocked closure, clears the `failed_parent` stamps, settles the
+  prior epoch and advances `run_epoch`. A generic re-pend does none of that.
+- A new run (`create_flow` / the admin run page) is the route for the root,
+  other terminal node states, and cancelled runs.
+
+Three shapes stay generically retryable: `wf_after_terminal_effect` leaves,
+`loop.escalation` rows (both admitted by the dispatch root-existence fence
+under a terminal run), and vanilla jobs whose metadata happens to carry a
+`flow_id` with no `step_key`.
+
 ---
 
 ## 3. The three-phase cancellation protocol

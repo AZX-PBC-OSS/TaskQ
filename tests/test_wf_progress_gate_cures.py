@@ -32,7 +32,6 @@ The contracts, each pinned per class:
 from __future__ import annotations
 
 import json
-from datetime import timedelta
 from typing import Any
 
 import asyncpg
@@ -41,11 +40,7 @@ from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
-from taskq.backend.clock import SystemClock
-from taskq.backend.postgres import PostgresBackend
 from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE
-from taskq.settings import WorkerSettings
-from taskq.worker.deps import WorkerDeps
 from taskq.workflows import FlowRunner, Promise, StepContext, WorkflowApp, build, step
 from taskq.workflows._progress import (
     PROGRESS_RING_BOUND,
@@ -544,19 +539,18 @@ async def test_cancel_fenced_ladder_projects_the_committed_terminal(
     assert payload["error_class"] == expected_class
 
 
-async def test_cancel_fenced_ladder_captures_class_before_an_operator_retry(
+async def test_cancel_fenced_ladder_captures_class_before_a_direct_re_pend(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: Any,
     wf_sql: Any,
-    module_pg_schema: Any,
-    module_pg_pool: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The cancel-fenced projection must capture its class in the terminal
-    transaction. A generic operator retry may legally re-arm the cancelled row
-    before projection; a post-commit re-read would then observe the fresh
-    episode's NULL class and publish the wrong origin.
+    transaction. A directly staged re-pend of the cancelled row lands before
+    projection; a post-commit re-read would then observe the fresh episode's
+    NULL class and publish the wrong origin. Generic retry no longer writes this
+    graph-node shape, so the interleaving is staged explicitly.
     """
     import taskq.workflows.api._runner_ladder as ladder_mod
 
@@ -573,53 +567,41 @@ async def test_cancel_fenced_ladder_captures_class_before_an_operator_retry(
             }
         ),
     )
-    settings = WorkerSettings.load_from_dict(
-        {
-            "TASKQ_PG_DSN": module_pg_schema.pg_dsn,
-            "TASKQ_SCHEMA_NAME": wf_schema,
-        },
-        validate=False,
-    )
-    deps = WorkerDeps(
-        settings=settings,
-        dispatcher_pool=module_pg_pool,
-        heartbeat_pool=module_pg_pool,
-        worker_pool=module_pg_pool,
-        notify_conn=None,
-        leader_conn=None,
-    )
-    backend = PostgresBackend(
-        deps=deps,  # type: ignore[arg-type]  # Why: WorkerDeps is the BackendDeps the runtime uses.
-        clock=SystemClock(),
-        cancellation_grace_period=timedelta(seconds=30),
-        cleanup_grace_period=timedelta(seconds=30),
-    )
-    retried = False
+    repended = False
 
-    async def retry_once() -> None:
-        nonlocal retried
-        if not retried:
-            retried = True
-            assert await backend.retry_job(claim.job_id) is True
+    async def re_pend_once() -> None:
+        nonlocal repended
+        if not repended:
+            repended = True
+            # Stage a re-pended cancelled row: pending, with the prior episode's
+            # terminal fields and cancel marks cleared.
+            changed = await wf_conn.execute(
+                f'UPDATE "{wf_schema}".jobs SET status = $$pending$$, cancel_phase = 0, '
+                "cancel_requested_at = NULL, error_class = NULL, "
+                "error_message = NULL, error_traceback = NULL, finished_at = NULL, "
+                "metadata = metadata - 'cancel_phase' - 'peer_cancel' WHERE id = $1",
+                claim.job_id,
+            )
+            assert changed == "UPDATE 1"
 
-    # Both implementations experience the same legal retry before projection:
+    # Both implementations experience the same staged re-pend before projection:
     # the old post-commit read is the first seam; the fixed captured-class path
     # reaches the projection seam instead.
     real_read = ladder_mod.wf_conn_fetchval
 
-    async def retry_then_read(*args: Any, **kwargs: Any) -> Any:
+    async def re_pend_then_read(*args: Any, **kwargs: Any) -> Any:
         if "SELECT error_class FROM" in str(args[2]):
-            await retry_once()
+            await re_pend_once()
         return await real_read(*args, **kwargs)
 
     real_project = runner._project_auto  # pyright: ignore[reportPrivateUsage]  # Why: the race is placed immediately before the observable projection.
 
-    async def retry_then_project(*args: Any, **kwargs: Any) -> Any:
-        await retry_once()
+    async def re_pend_then_project(*args: Any, **kwargs: Any) -> Any:
+        await re_pend_once()
         return await real_project(*args, **kwargs)
 
-    monkeypatch.setattr(ladder_mod, "wf_conn_fetchval", retry_then_read)
-    monkeypatch.setattr(runner, "_project_auto", retry_then_project)
+    monkeypatch.setattr(ladder_mod, "wf_conn_fetchval", re_pend_then_read)
+    monkeypatch.setattr(runner, "_project_auto", re_pend_then_project)
     outcome = await runner._ladder_or_fail(
         flow_id,
         row,
@@ -632,7 +614,7 @@ async def test_cancel_fenced_ladder_captures_class_before_an_operator_retry(
     )  # pyright: ignore[reportPrivateUsage]
 
     assert outcome == "cancelled"
-    assert retried, "the proving interleaving never ran the operator retry"
+    assert repended, "the proving interleaving never ran the direct re-pend"
     projected = await wf_conn.fetchval(
         f'SELECT payload FROM "{wf_schema}".wf_node_stream '
         "WHERE node_id = $1 AND kind = 'wf.node.terminal'",

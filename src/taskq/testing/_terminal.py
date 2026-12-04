@@ -761,6 +761,12 @@ async def _mark_abandoned(
 #: would make this twin drop caller-owned metadata PG preserves — the same
 #: vanilla-estate asymmetry documented at ``_sweeps._reclaim_expired_locks``.
 #: Workflow-node stripping is exercised against ``PostgresBackend`` only.
+#:
+#: The same missing column is why this twin has no workflow ownership refusal:
+#: PG's ``retry_job`` raises ``WorkflowRetryRequiredError`` for a graph node or
+#: ``__flow__`` root, but a ``JobRow`` cannot carry the ``step_key``/``flow_id``
+#: shape that identifies one, so every row reachable here is legitimately
+#: vanilla.
 _RETRY_JOB_EPISODE_METADATA_KEYS: Final[frozenset[str]] = frozenset(
     {
         "wf_emit_reservation",

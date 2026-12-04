@@ -213,6 +213,10 @@ class Backend(Protocol):
     async def poll_cancel_flags(self, worker_id: UUID) -> list[CancelFlag]: ...
 
     # Admin operations
+    # retry_job refuses a workflow graph node or `__flow__` root with
+    # WorkflowRetryRequiredError. Failed nodes in non-cancelled runs use
+    # retry_workflow_node; other terminal states, cancelled runs, and roots
+    # require a new run.
     async def retry_job(self, job_id: JobId) -> bool: ...
 
     # Scheduling / sweeps: no `now` parameter; the backend's own clock
@@ -338,7 +342,10 @@ column holds it: `result`'s `dict[str, object] | None` type describes
 the actor contract, not a runtime guarantee for direct `result_bytes`
 callers, so a read path must not assume a dict. All of this validation
 precedes the fencing write, so a misuse or an unstorable value raises
-loudly whatever the job's state.
+loudly whatever the job's state. `retry_job` now refuses workflow graph nodes
+and `__flow__` roots with `WorkflowRetryRequiredError`: an older implementation
+would silently re-pend them without the workflow root lock, closure reopen, or
+run-epoch advance, so this existing-member change also folds into v3.
 
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical
@@ -354,8 +361,12 @@ not that the result was right, and `abandoned` means a deploy interrupted the
 job. A `running` job is refused, because re-pending a row while an attempt is
 live races that attempt's terminal write and the job could execute twice; a
 `pending` or `scheduled` job is refused because it is already queued to run.
-Returns `True` if the job was retried, `False` otherwise. The admin UI exposes
-this via the `POST /jobs/{job_id}/retry` endpoint.
+A workflow graph node or `__flow__` root raises `WorkflowRetryRequiredError`
+without writing. The workflow node retry accepts only a `failed` node in a
+non-cancelled run; other terminal node states, cancelled runs, and roots require
+a new run. Returns `True` if the job was retried, `False` for an ordinary
+non-retryable or missing row. The admin UI exposes this via the `POST /jobs/{job_id}/retry`
+endpoint.
 
 `subscribe_cancel_wake` is the cancel-signal analogue of `subscribe_wake`: it
 yields an `asyncio.Event` that is set whenever a cancel NOTIFY arrives, allowing
@@ -998,6 +1009,23 @@ around its `wf_step_ledger` claim strands its dependents, and stamping
 `cancel_phase` on a node or root that no workflow cancel controller watches
 leaves a request nothing acts on. Runs are cancelled as runs
 (`cancel_workflow_run`, `taskq flows cancel`, `POST /api/runs/<id>/cancel`).
+
+**The generic RETRY verb follows the same partition, minus one carve-out.**
+`retry_job` refuses a graph node and a `__flow__` root
+(`WORKFLOW_RETRY_EXCLUDED_ROW_SQL`, derived from the cancel fragment), raising
+`WorkflowRetryRequiredError` with the run and the node retry
+(`retry_workflow_node`, `taskq flows retry <run_id> <node_key>`, the admin run
+page) named; a root additionally says a new run is the route. That node retry
+accepts only `failed` nodes in non-cancelled runs, so other terminal node states
+and cancelled runs require a new run too. Re-pending a graph node generically
+skips the root lock, the closure/barrier reopen, the
+`failed_parent` clear, the prior-epoch settlement and the run-epoch advance,
+so the node comes back pending while its run still counts it settled — or the
+dispatch root-existence fence refuses it forever. The `loop.escalation` row is
+the one shape the retry partition does not take from cancel: the dispatch
+fence admits it under a terminal run, so a generic re-pend cannot strand it,
+and the node retry treats it as non-ordinary. `wf_after_terminal_effect`
+leaves and vanilla rows stay generically retryable.
 
 The phases above only ever advance on the lock-holding worker. If that worker
 dies mid-protocol, Sweep 1 (`reclaim_expired_locks`) eventually reclaims the job

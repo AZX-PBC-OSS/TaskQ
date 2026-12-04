@@ -176,6 +176,10 @@ __all__ = [
 #     a pre-v3 implementation lacks the method, and the consumer's
 #     shutdown routing would otherwise raise AttributeError mid-cancel
 #     (loud, not silent), so it folds into the unreleased v3.
+#     retry_job now refuses workflow graph nodes and __flow__ roots with
+#     WorkflowRetryRequiredError. An older implementation silently re-pends
+#     those rows without the workflow root lock, closure reopen, or run-epoch
+#     advance, so this existing-member contract change folds into v3 too.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
@@ -2533,10 +2537,26 @@ class Backend(Protocol):
         budget gates for at least one fresh execution while a
         mid-budget re-run keeps its remaining budget.
 
+        Workflow rows are not the generic verb's to re-arm. A workflow graph
+        node or ``__flow__`` root raises
+        :class:`~taskq.exceptions.WorkflowRetryRequiredError`, whose message
+        names the run and the verb that owns it
+        (:func:`taskq.workflows.retry_workflow_node` / ``taskq flows retry``),
+        and a ``__flow__`` root additionally says the root is not a retryable
+        node and a new run is the route. The workflow door re-arms only a
+        ``failed`` node in a non-cancelled run; other terminal node states and
+        cancelled runs require a new run too. The refusal is raised before any
+        write, so the root and node keep their status, and the node keeps its
+        ledger row and its dependents' stamps. A
+        ``wf_after_terminal_effect`` leaf, a ``loop.escalation`` row, and a
+        vanilla job carrying a coincidental ``metadata.flow_id`` are ordinary
+        matches and are retried here.
+
         Returns ``True`` if the job was retried, ``False`` if it was not
-        in a retryable state, or the smallint-bound ceiling cannot rise
-        past the spent attempt, in which case the row stays terminal
-        rather than re-pending a job whose next claim would overflow.
+        in a retryable state, the smallint-bound ceiling cannot rise
+        past the spent attempt, or the job id does not exist, in which
+        case the row stays terminal rather than re-pending a job whose
+        next claim would overflow.
         """
         ...
 

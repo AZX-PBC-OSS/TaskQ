@@ -706,7 +706,7 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
 
 **How to remediate.**
 
-1. One actor, one `error_class`: fix that actor or its dependency; failed rows can be retried with `taskq job retry`, the embedded admin UI's Retry button, or `backend.retry_job()` once the cause is fixed (the standalone `taskq ui serve`'s Retry button answers 503 — no Backend there; see [admin-ui.md](admin-ui.md#starting-the-ui)).
+1. One actor, one `error_class`: fix that actor or its dependency; failed rows can be retried with `taskq job retry`, the embedded admin UI's Retry button, or `backend.retry_job()` once the cause is fixed (the standalone `taskq ui serve`'s Retry button answers 503 — no Backend there; see [admin-ui.md](admin-ui.md#starting-the-ui)). A workflow graph node is not a `taskq job retry` target: re-arm a failed node in a non-cancelled run with `taskq flows retry <run_id> <node_key>` (other terminal node states, cancelled runs, and a `__flow__` root need a new run).
 2. `DeadlineExceeded` dominating: widen `schedule_to_close` (or the retry `base`/`cap`) for the actor; see [ops.md: Timeouts](ops.md#2-timeouts-start_to_close-and-schedule_to_close).
 3. Many actors at once: a shared dependency (database, downstream API); check `TaskQRetryRateHigh` and `TaskQDispatchLatencyHigh` first; the terminal share is the tail end of the same incident once budgets run out.
 
@@ -1164,7 +1164,10 @@ top to bottom.
    `abandoned`) is refused with "nothing re-opened: node … is not a
    re-armable terminal … , unknown to run …, or is the run's own root", and
    `taskq job retry` refuses a running job — retrying a live row would
-   double-run it. A `running` row under a dead lease is
+   double-run it — and refuses any workflow graph node or `__flow__` root
+   outright (`WorkflowRetryRequiredError`; the flows retry verb is for the
+   terminal-failed child described below, not every terminal state). A
+   `running` row under a dead lease is
    step 2's patient, not a retry target. A terminal-FAILED child (the
    ladder spent) is the retry verbs' customer; a `crashed`/`abandoned` one
    is not (re-run under a new `run_key`).

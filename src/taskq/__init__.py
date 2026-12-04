@@ -123,6 +123,7 @@ from taskq.exceptions import (
     UnsupportedPostgresVersionError,
     WorkerOwnershipMismatch,
     WorkflowCancellationRequiredError,
+    WorkflowRetryRequiredError,
 )
 from taskq.obs import ErrorReporter, NullErrorReporter
 from taskq.progress import ProgressEvent
@@ -263,6 +264,7 @@ __all__ = [
     "WorkerOwnershipMismatch",
     "WorkerSettings",
     "WorkflowCancellationRequiredError",
+    "WorkflowRetryRequiredError",
     "__version__",
     "actor",
     "apply_batch_terminal_outcome",

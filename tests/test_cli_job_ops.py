@@ -318,6 +318,41 @@ def test_retry_unknown_job_is_a_clean_not_found(monkeypatch: pytest.MonkeyPatch)
     assert fake.retry_calls == []
 
 
+def test_retry_of_a_workflow_node_prints_the_run_guidance_and_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow row's generic retry is refused with its owning verb named.
+
+    The backend raises ``WorkflowRetryRequiredError``; the CLI must print the
+    refusal's own guidance (it names the run and the node retry verb) on stderr
+    and exit non-zero, so a scripted retry never reads the refusal as success.
+    """
+    from taskq.exceptions import WorkflowRetryRequiredError
+
+    class _RefusingTaskQ(_FakeTaskQ):
+        async def retry_job(self, job_id: UUID) -> bool:
+            raise WorkflowRetryRequiredError(
+                job_id=job_id, step_key="source", flow_id="0199f19a-7c10-7000-8000-1f"
+            )
+
+    fake = _RefusingTaskQ(rows=[SimpleNamespace(status="failed")])
+    _patch_ops_client(monkeypatch, fake)
+
+    result = runner.invoke(app, ["job", "retry", str(_JOB_ID)])
+
+    assert result.exit_code == 1, f"stdout: {result.stdout}"
+    stderr = plain_cli_output(result.stderr)
+    assert "0199f19a-7c10-7000-8000-1f" in stderr, (
+        f"the refusal must name the run that owns the node: {stderr!r}"
+    )
+    assert "taskq flows retry" in stderr, (
+        f"the refusal must name the verb that owns the row: {stderr!r}"
+    )
+    assert result.exception is None or isinstance(result.exception, SystemExit), (
+        f"the refusal must not surface as a traceback: {result.exception!r}"
+    )
+
+
 # ── job cancel-where ───────────────────────────────────────────────────
 
 

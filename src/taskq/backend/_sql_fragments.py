@@ -19,7 +19,7 @@ imports these constants at module level, so nothing here may reach
 from collections.abc import Mapping
 from typing import Final
 
-from taskq.constants import MIN_DEFERRAL_INTERVAL
+from taskq.constants import MIN_DEFERRAL_INTERVAL, WF_LOOP_ESCALATION_STEP_KEY
 
 __all__ = [
     "ATTEMPT_REFUND_SQL",
@@ -34,11 +34,13 @@ __all__ = [
     "RECLAIM_CANCEL_LADDER_SQL",
     "WORKFLOW_CANCEL_EXCLUDED_ROW_SQL",
     "WORKFLOW_NODE_ROW_SQL",
+    "WORKFLOW_RETRY_EXCLUDED_ROW_SQL",
     "double_braces",
     "emit_park_marker_core",
     "emit_park_predicate",
     "emit_park_predicate_qualified",
     "workflow_cancel_excluded_row",
+    "workflow_retry_excluded_row",
 ]
 
 #: A workflow NODE, not merely a row whose free-form metadata mentions a flow.
@@ -93,6 +95,34 @@ WORKFLOW_CANCEL_EXCLUDED_ROW_SQL: Final[str] = (
     " AND (step_key = '__flow__'"
     f" OR ({WORKFLOW_NODE_ROW_SQL}"
     " AND NOT metadata ? 'wf_after_terminal_effect')))"
+)
+
+#: The ownership partition for a generic RETRY: every row the cancel
+#: partition reserves for the workflow door, EXCEPT the loop escalation row.
+#:
+#: Re-pending a workflow graph node or a ``__flow__`` root is the corruption
+#: the workflow retry door exists to prevent: it skips the root ``FOR UPDATE``
+#: serialization, the descendant/barrier closure reopen, the ``failed_parent``
+#: stamp clear, the prior-epoch settlement, and the ``run_epoch`` advance, so
+#: the row comes back pending while the run it belongs to still considers it
+#: settled (or the dispatch root-existence fence refuses it forever).
+#:
+#: The loop escalation row is the deliberate carve-out, and the reason is the
+#: dispatch fence: ``_dispatch_sql``'s root-existence leg admits an escalation
+#: row under a TERMINAL run, so re-pending it is not the pending-node-under-a-
+#: dead-root wedge, and ``retry_workflow_node`` treats it as a non-ordinary
+#: member (its own work, not the run's). ``wf_after_terminal_effect`` leaves
+#: are outside the cancel partition for the same reason and stay retryable
+#: here, as does a vanilla row whose metadata happens to carry ``flow_id``.
+#:
+#: Derived from :data:`WORKFLOW_CANCEL_EXCLUDED_ROW_SQL` rather than re-spelt,
+#: so the retry partition can only ever be a subset of the cancel partition.
+#: ``IS DISTINCT FROM`` (not ``<>``) keeps the fragment two-valued on a NULL
+#: ``step_key``; the cancel fragment already made every row decidable, so the
+#: conjunction needs no second ``step_key IS NOT NULL`` guard.
+WORKFLOW_RETRY_EXCLUDED_ROW_SQL: Final[str] = (
+    f"({WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}"
+    f" AND step_key IS DISTINCT FROM '{WF_LOOP_ESCALATION_STEP_KEY}')"
 )
 
 #: The cancellation protocol's grace-ladder threshold: the instant before
@@ -371,6 +401,29 @@ def workflow_cancel_excluded_row(
     if metadata is None or "flow_id" not in metadata:
         return False
     return "wf_after_terminal_effect" not in metadata
+
+
+def workflow_retry_excluded_row(
+    step_key: str | None, metadata: Mapping[str, object] | None
+) -> bool:
+    """The Python projection of :data:`WORKFLOW_RETRY_EXCLUDED_ROW_SQL`.
+
+    Pinned equal to the SQL fragment in real PostgreSQL by
+    ``tests/test_wf_generic_retry_ownership_partition.py`` over every row shape
+    either side can see. The only reason the Python spelling exists: the admin
+    job page reads the row through ``SELECT *`` and must decide *before*
+    rendering whether to offer the generic retry form, and a second round trip
+    only to ask the database that question would be a TOCTOU window on the page
+    instead of an answer.
+
+    Derived from :func:`workflow_cancel_excluded_row` so the two partitions
+    cannot drift into disagreeing about which rows are graph-owned: a retry
+    excludes exactly what a cancel excludes, minus the loop escalation row.
+    """
+    if not workflow_cancel_excluded_row(step_key, metadata):
+        return False
+    # A cancel-excluded row always carries a non-null step_key.
+    return step_key != WF_LOOP_ESCALATION_STEP_KEY
 
 
 def double_braces(text: str) -> str:

@@ -114,6 +114,7 @@ from taskq.exceptions import (
     EmptyFilterError,
     UnsupportedPostgresVersionError,
     WorkflowCancellationRequiredError,
+    WorkflowRetryRequiredError,
 )
 from taskq.insights import (
     INSIGHTS_WINDOWS,
@@ -3773,8 +3774,10 @@ async def _job_cancel(settings: TaskQSettings, job_id: str, reason: str | None) 
 def job_retry(
     job_id: Annotated[str, typer.Argument(help="Job id (UUID).")],
 ) -> None:
-    """Re-pend a resting job (every terminal status, including `succeeded`
-    and `abandoned`). The attempt counter is not reset."""
+    """Re-pend a resting generic job (every terminal status, including
+    `succeeded` and `abandoned`). Failed workflow graph nodes in non-cancelled
+    runs use `taskq flows retry`; other terminal graph nodes, cancelled runs,
+    and roots require a new run. The attempt counter is not reset."""
     settings = TaskQSettings.load()
     asyncio.run(_job_retry(settings, job_id))
 
@@ -3807,8 +3810,15 @@ async def _job_retry(settings: TaskQSettings, job_id: str) -> None:
         # The read above is only a pre-check: the write's own guard is the
         # arbiter (the admin route's wording). False means the row left a
         # retryable state between the two reads, or the attempt ceiling
-        # cannot rise, so the write applied to nothing.
-        retried = await tq.retry_job(JobId(parsed))
+        # cannot rise, so the write applied to nothing. A workflow graph node
+        # or `__flow__` root is a refusal with an owner: print the refusal's
+        # own guidance (it names the run and the verb) and exit non-zero, so a
+        # scripted retry cannot read the refusal as done.
+        try:
+            retried = await tq.retry_job(JobId(parsed))
+        except WorkflowRetryRequiredError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
         if not retried:
             typer.echo(
                 f"job {parsed} is not in a retryable state (it left a terminal status "
