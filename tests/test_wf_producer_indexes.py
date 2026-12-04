@@ -41,6 +41,7 @@ import pytest_asyncio
 from taskq import migrate as migrate_mod
 from taskq._ids import new_base62, new_uuid
 from taskq.workflows._sql import WorkflowSql
+from tests._pg_visibility import vacuum_until_all_visible
 
 pytestmark = pytest.mark.integration
 
@@ -335,10 +336,9 @@ async def test_active_run_count_reads_only_live_roots_through_the_index(
     await _seed_rows(conn, schema, 30, _SHAPES[_LIVE_ROOT], scope="workflow-run:other-workflow")
     await _seed_rows(conn, schema, 1000, _SHAPES[_VANILLA], label="vanilla")
     await _seed_rows(conn, schema, 1000, _SHAPES[_STEP_NODE], label="step")
-    # FREEZE marks every page all-visible so the index-only scan's heap-fetch
-    # count reflects the covering index rather than when the visibility map
-    # last caught up.
-    await conn.execute(f'VACUUM (FREEZE, ANALYZE) "{schema}".jobs')
+    # Complete the visibility map so the index-only scan's heap-fetch count
+    # reflects the covering index rather than concurrent snapshot lag.
+    await vacuum_until_all_visible(conn, schema, "jobs")
 
     active = await conn.fetchval(wsql.flow_active_run_count, target_scope)
     assert active == 90, f"the admission count missed live roots for one workflow: {active}"
@@ -387,7 +387,7 @@ async def test_unique_for_preflight_pushes_the_window_into_the_index_cond(
         )
     await _seed_rows(conn, schema, 1000, _SHAPES[_VANILLA], label="vanilla")
     await _seed_rows(conn, schema, 1000, _SHAPES[_STEP_NODE], label="step")
-    await conn.execute(f'VACUUM (FREEZE, ANALYZE) "{schema}".jobs')
+    await vacuum_until_all_visible(conn, schema, "jobs")
 
     window = timedelta(minutes=15)
     states = ["pending", "scheduled", "running", "succeeded"]
