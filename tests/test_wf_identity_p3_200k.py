@@ -26,6 +26,7 @@ from decimal import Decimal
 import asyncpg
 import pytest
 
+from taskq._close import CLOSE_TIMEOUT_SECS, close_pool_bounded
 from taskq._ids import new_base62
 from taskq.backend._protocol import JobId
 from taskq.workflows import (
@@ -50,10 +51,9 @@ _RECORDS = 200_000
 _PAGE = 1000
 
 #: The proof's own orchestration deadline. 200 pages at the issue's slowest
-#: reported CI page rate (11.1 s/page; see ``_MEASURED_SLOWEST_PAGE_SECONDS`` in
-#: ``tests/test_wf_identity_p3_200k_harness.py``) project linearly to ~2,220 s,
-#: and the page rate is bounded only from below, so this budget clears that
-#: projection by ~22%.
+#: reported CI page rate (11.1 s/page) project linearly to ~2,220 s, and the
+#: page rate is bounded only from below, so this budget clears that projection
+#: by ~22%.
 _INNER_TIMEOUT_S = 2700.0
 #: ``pytest-timeout`` spans bootstrap, orchestration, post-flight verification,
 #: and schema teardown as one window while the inner deadline wraps
@@ -68,8 +68,6 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
     previous_log_disable = logging.root.manager.disable
     logging.disable(logging.INFO)
     schema = "idp3scale_" + new_base62(8, precision="random").lower()
-    control = await asyncpg.connect(pg_dsn)
-    pool: asyncpg.Pool | None = None
     fleet_resources = AsyncExitStack()
     body_calls = 0
     source_calls = 0
@@ -84,20 +82,28 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
                 settings_overrides={"log_level": "WARNING"},
             )
         )
-        # The generic fleet helper creates bare worker rows; production workers
-        # that import workflows register this persisted dispatch capability.
-        await control.execute(
-            f'UPDATE "{schema}".workers SET metadata = metadata || $2::jsonb '
-            "WHERE id = ANY($1::uuid[])",
-            [pod.worker_id for pod in fleet.pods],
-            '{"workflow_execution":true}',
-        )
         pool = await asyncpg.create_pool(
             pg_dsn,
             min_size=1,
             max_size=4,
             statement_cache_size=512,
             max_cached_statement_lifetime=3600.0,
+        )
+        # Registered on the same stack that owns open_fleet so LIFO teardown
+        # closes the pool (bounded; terminating a connection wedged
+        # mid-prepare on timeout) strictly before open_fleet drops the
+        # schema — no pool connection can hold a schema lock across the DROP.
+        fleet_resources.push_async_callback(
+            close_pool_bounded, pool, "wf-identity-p3", CLOSE_TIMEOUT_SECS
+        )
+
+        # The generic fleet helper creates bare worker rows; production workers
+        # that import workflows register this persisted dispatch capability.
+        await pool.execute(
+            f'UPDATE "{schema}".workers SET metadata = metadata || $2::jsonb '
+            "WHERE id = ANY($1::uuid[])",
+            [pod.worker_id for pod in fleet.pods],
+            '{"workflow_execution":true}',
         )
 
         # Route keys are enum members; a one-outcome local enum is sufficient.
@@ -219,7 +225,7 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
 
         async def orchestrate() -> None:
             while True:
-                status = await control.fetchval(
+                status = await pool.fetchval(
                     f'SELECT status FROM "{schema}".jobs WHERE id = $1', flow
                 )
                 if status == "succeeded":
@@ -240,7 +246,7 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
             stop.set()
         elapsed_s = (time.perf_counter_ns() - started) / 1e9
 
-        record_facts = await control.fetchrow(
+        record_facts = await pool.fetchrow(
             f"SELECT count(*)::bigint AS rows, count(DISTINCT map_index)::bigint AS identities, "
             "count(DISTINCT trace_id)::bigint AS traces, "
             "count(DISTINCT idempotency_key)::bigint AS keys, "
@@ -264,7 +270,7 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
         assert record_facts["nonterminal"] == 0
         assert record_facts["errors"] == 0
 
-        ledger_facts = await control.fetchrow(
+        ledger_facts = await pool.fetchrow(
             f"SELECT count(*)::bigint AS rows, count(DISTINCT job_id)::bigint AS jobs, "
             "count(*) FILTER (WHERE status <> 'succeeded')::bigint AS nonterminal, "
             "count(*) FILTER (WHERE attempt <> 1)::bigint AS unexpected_attempt "
@@ -276,7 +282,7 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
         assert int(ledger_facts["jobs"]) == record_count
         assert ledger_facts["nonterminal"] == 0
         assert ledger_facts["unexpected_attempt"] == 0
-        duplicate_identities = await control.fetchval(
+        duplicate_identities = await pool.fetchval(
             f'SELECT count(*) FROM (SELECT map_index FROM "{schema}".wf_step_ledger '
             "WHERE flow_id = $1 AND step_key = 'record' GROUP BY map_index "
             "HAVING count(*) <> 1) AS duplicates",
@@ -285,7 +291,7 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
         assert duplicate_identities == 0
         assert (
             int(
-                await control.fetchval(
+                await pool.fetchval(
                     f'SELECT count(*) FROM "{schema}".wf_edge WHERE flow_id = $1', flow
                 )
                 or 0
@@ -295,10 +301,10 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
         assert body_calls == record_count
         assert maximum_logical_attempt == 1
 
-        roots = await control.fetchrow(
+        roots = await pool.fetchrow(
             f'SELECT status, attempt FROM "{schema}".jobs WHERE id = $1', flow
         )
-        source = await control.fetchrow(
+        source = await pool.fetchrow(
             f'SELECT status, metadata, attempt FROM "{schema}".jobs '
             "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'source'",
             flow,
@@ -313,7 +319,7 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
         # attempt's 'awaited' record survives beside the resumed attempt's
         # terminal — so the read asserts the ordered history, the latest row
         # terminal-succeeded at the same physical attempt.
-        source_ledger = await control.fetch(
+        source_ledger = await pool.fetch(
             f'SELECT status, attempt, claim_epoch FROM "{schema}".wf_step_ledger '
             "WHERE flow_id = $1 AND step_key = 'source' "
             "ORDER BY claim_epoch, id",
@@ -337,13 +343,13 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
                 f"the shipped default bound never refused a page: {record_count} records "
                 f"emitted in one source attempt (source_calls={source_calls})"
             )
-        failed_sources = await control.fetchval(
+        failed_sources = await pool.fetchval(
             f'SELECT count(*) FROM "{schema}".wf_step_ledger '
             "WHERE flow_id = $1 AND step_key = 'source' AND status = 'failed'",
             flow,
         )
         assert failed_sources == 0
-        root_terminal_events = await control.fetchval(
+        root_terminal_events = await pool.fetchval(
             f'SELECT count(*) FROM "{schema}".job_events '
             "WHERE job_id = $1 AND kind = 'state_change' "
             "AND detail->>'to_state' = 'succeeded'",
@@ -353,7 +359,7 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
 
         storage = {
             table: int(
-                await control.fetchval("SELECT pg_total_relation_size($1)", f'"{schema}"."{table}"')
+                await pool.fetchval("SELECT pg_total_relation_size($1)", f'"{schema}"."{table}"')
                 or 0
             )
             for table in ("jobs", "wf_edge", "wf_step_ledger", "wf_outbox", "wf_signals")
@@ -376,18 +382,20 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
             "root_terminal_events": root_terminal_events,
             "driver": "two production-configured worker pods sharing real dispatch claims and run_fleet_claimed_step; not a two-process soak",
             "python": sys.version,
-            "postgres": await control.fetchval("SELECT version()"),
-            "server_version_num": await control.fetchval("SHOW server_version_num"),
+            "postgres": await pool.fetchval("SELECT version()"),
+            "server_version_num": await pool.fetchval("SHOW server_version_num"),
         }
         print("P3_IDENTITY_SCALE_FACTS=" + json.dumps(facts, default=str))
         return facts
     finally:
-        if pool is not None:
-            await pool.close()
-        await fleet_resources.aclose()
-        await control.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await control.close()
-        logging.disable(previous_log_disable)
+        try:
+            # LIFO: the fleet stack closes the pool first (bounded, so a
+            # connection wedged mid-prepare is terminated, not waited on)
+            # before open_fleet drops the schema, so no connection can hold
+            # a schema lock across the DROP.
+            await fleet_resources.aclose()
+        finally:
+            logging.disable(previous_log_disable)
 
 
 @pytest.mark.timeout(_OUTER_TIMEOUT_S)

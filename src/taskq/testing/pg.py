@@ -21,12 +21,14 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_ACTORS",
+    "SCHEMA_DROP_TIMEOUT_SECS",
     "JobTriple",
     "RowVisitCounter",
     "create_pending_job",
     "create_running_job",
     "create_worker",
     "create_workered_running_job",
+    "drop_schema_bounded",
     "get_job_triple",
     "install_row_visit_counter",
     "parse_detail",
@@ -317,6 +319,39 @@ async def seed_actors(
         "ON CONFLICT (actor) DO NOTHING",
         list(target),
     )
+
+
+#: Command budget for a fixture teardown schema drop. Generous for a loaded CI
+#: runner, yet far below the suite's 300s pytest-timeout SIGALRM, so a leaked
+#: schema lock fails fast and loudly instead of hanging teardown. It bounds the
+#: DROP alone: the connect keeps asyncpg's own default, like every other
+#: ``asyncpg.connect`` in this layer, so a test that shrinks this to prove the
+#: command bound cannot also shrink the connect into the dns/connect band.
+SCHEMA_DROP_TIMEOUT_SECS: float = 30.0
+
+
+async def drop_schema_bounded(dsn: str, schema: str) -> None:
+    """Drop a test schema (``CASCADE``) on a dedicated connection, bounded.
+
+    Shared-fixture teardown drops the schema on its own connection after the
+    fixture's pools have closed. If a leaked connection still holds a lock
+    (the failure mode behind the 300s self-deadlock hang this helper exists
+    to prevent), an unbounded ``DROP SCHEMA ... CASCADE`` would park teardown
+    until pytest-timeout's SIGALRM corrupts xdist unwinding; the command
+    timeout surfaces the leaked lock as a prompt, loud error instead. A
+    timeout is deliberately not swallowed; the connection is closed via
+    :func:`taskq._close.close_conn_bounded` either way.
+    """
+    import asyncpg
+
+    from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
+
+    require_schema(schema)
+    conn = await asyncpg.connect(dsn, command_timeout=SCHEMA_DROP_TIMEOUT_SECS)
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    finally:
+        await close_conn_bounded(conn, schema, CLOSE_TIMEOUT_SECS)
 
 
 async def reset_schema(

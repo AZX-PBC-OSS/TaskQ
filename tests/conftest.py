@@ -116,6 +116,7 @@ from taskq.testing.pg import (
     create_running_job,
     create_worker,
     create_workered_running_job,
+    drop_schema_bounded,
     get_job_triple,
     parse_detail,
     reset_schema,
@@ -1676,13 +1677,9 @@ async def module_pg_schema(
     yield ModulePgSchema(schema_name=schema_name, pg_dsn=pg_dsn)
 
     try:
-        conn = await asyncpg.connect(pg_dsn)
+        await drop_schema_bounded(pg_dsn, schema_name)
     except asyncpg.InvalidCatalogNameError:
         return
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
-    finally:
-        await conn.close()
 
 
 @pytest.fixture
