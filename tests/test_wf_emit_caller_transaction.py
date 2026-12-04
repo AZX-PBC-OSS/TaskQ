@@ -328,11 +328,17 @@ async def test_caller_misuse_wrong_database_and_trigger_search_path_refused(
         await other.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
         await other.close()
 
-    # Trigger search_path failure on INSERT raises EmitTransactionError cleanly.
+    # Trigger search_path failure on INSERT (e.g. a caller-installed or legacy
+    # invoker-rights trigger whose unqualified built-in is shadowed) raises
+    # EmitTransactionError cleanly without leaking locks.
     trig = f"trig_{new_uuid().hex[:8]}"
     await wf_conn.execute(
         f'CREATE SCHEMA "{trig}"; '
-        f'CREATE FUNCTION "{trig}".convert_to(text, text) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$'
+        f'CREATE FUNCTION "{trig}".convert_to(text, text) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$; '
+        f'CREATE FUNCTION "{trig}".unqualified_trigger() RETURNS trigger LANGUAGE plpgsql AS $$ '
+        "BEGIN PERFORM sha224(convert_to(TG_TABLE_SCHEMA::text, 'UTF8')); RETURN NEW; END $$; "
+        f'CREATE TRIGGER "{trig}_insert" AFTER INSERT ON "{wf_schema}".jobs '
+        f'FOR EACH ROW EXECUTE FUNCTION "{trig}".unqualified_trigger()'
     )
     caller = await asyncpg.connect(module_pg_schema.pg_dsn)
     try:
@@ -343,7 +349,10 @@ async def test_caller_misuse_wrong_database_and_trigger_search_path_refused(
             assert await _locks(caller) == 0
     finally:
         await caller.close()
-        await wf_conn.execute(f'DROP SCHEMA IF EXISTS "{trig}" CASCADE')
+        await wf_conn.execute(
+            f'DROP TRIGGER IF EXISTS "{trig}_insert" ON "{wf_schema}".jobs; '
+            f'DROP SCHEMA IF EXISTS "{trig}" CASCADE'
+        )
 
     assert await c.summary(wf_conn) == ([], 0, 0, None, False)
 
