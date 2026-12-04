@@ -1108,12 +1108,17 @@ telemetry backend is configured. Before it does, TaskQ drops Postgres
 linear time over the message: URI userinfo and password-family query
 parameters, libpq keyword/value connection strings, OAuth token names,
 JWTs, presigned-URL signatures, and `Bearer`/`Token`/`Basic` scheme values.
-The `tors>=0.19.1` `auth_headers` rule covers both the `Authorization:` header
+The `tors>=0.22.0` `auth_headers` rule covers both the `Authorization:` header
 form and the bare header value; a bare scheme value masks only at 16+
 characters and when it carries a digit, so prose like
-`token rate-limiting-algorithm` survives. TaskQ keeps a tors `CompiledRedactor`
-backstop for OAuth values containing JSON backslash escapes, which the general
-`oauth_tokens` rule does not yet consume whole. The high-precision vendor
+`token rate-limiting-algorithm` survives. The `oauth_tokens` rule consumes
+backslash-escaped values whole, and `scrub_log_text` runs to a bounded fixed
+point in one call, so a credential an earlier mask exposes (a query password
+hiding a userinfo form behind it) is masked without TaskQ reapplying the
+scrub. TaskQ masks URI userinfo in its own pass first, because the `DETAIL:`
+drop can otherwise delete the `@host` that userinfo anchors on, and it masks
+the unanchored `aws_secret_access_key` shapes (`name=value`, a JSON body, a
+repr) that the query-anchored rule does not reach. The high-precision vendor
 secret families include AWS keys, Slack and Stripe
 tokens, GitHub tokens, PEM key blocks, and the rest of the
 recognized families. A vendor secret writes as a short correlation token

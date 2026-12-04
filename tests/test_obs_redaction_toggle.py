@@ -245,6 +245,11 @@ def test_uri_credentials_are_masked_even_when_redaction_is_disabled(
             "GET /credentials?aws_secret_access_key=Zq7_wJ8mP2xLk9ZhR4tN rejected",
             "Zq7_wJ8mP2xLk9ZhR4tN",
         ),
+        (
+            "unanchored-aws-secret",
+            "SDK config: aws_secret_access_key=Zq7_wJ8mP2xLk9ZhR4tN",
+            "Zq7_wJ8mP2xLk9ZhR4tN",
+        ),
     ],
     ids=[
         "bearer",
@@ -256,6 +261,7 @@ def test_uri_credentials_are_masked_even_when_redaction_is_disabled(
         "query-api-key",
         "query-client-secret",
         "query-aws-secret",
+        "unanchored-aws-secret",
     ],
 )
 def test_credential_masks_survive_the_toggle(

@@ -19,6 +19,7 @@ identifiers.
 from __future__ import annotations
 
 import ast
+import json
 import re
 
 import asyncpg
@@ -267,6 +268,28 @@ def test_uri_with_userinfo_and_query_param_password_masks_both() -> None:
     assert "hunter2" not in safe
     assert "Zaq12edx" not in safe
     assert safe == "postgresql://taskq:***@db.internal:5432/taskq?password=***"
+
+
+def test_escaped_detail_run_cannot_swallow_the_userinfo_password() -> None:
+    """A repr-flattened DETAIL run inside a URI password must not leak it.
+
+    The canonical chain drops the DETAIL run through the ``@host`` the
+    userinfo rule anchors on, leaving ``pg://u:p`` -- the password intact and
+    the host gone. Userinfo therefore runs as its own stage before the DETAIL
+    drop; this pins the whole public result, escaped newline included.
+    """
+    from taskq.obs._redact_exc import mask_credentials
+
+    assert mask_credentials("pg://u:p\\nDETAIL:x@h')") == "pg://u:***@h')"
+
+
+def test_nested_credentials_reach_the_fixed_point_in_one_call() -> None:
+    """Masking an empty-username URI's query password exposes the userinfo
+    form behind it; ``scrub_log_text``'s bounded fixed point masks both in the
+    single call, so no caller reapplies the scrub."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    assert mask_credentials("x://u?pwd=a/b&:pw@h") == "x://u?pwd=***&:***@h"
 
 
 def test_message_is_length_bounded_and_reports_what_it_dropped() -> None:
@@ -2054,6 +2077,8 @@ def test_quoted_bearer_header_forms_are_masked(raw: str) -> None:
         f"grant_type=refresh_token&refresh_token={_OPAQUE}",
         f"token store dump: access_token: {_OPAQUE}",
         f'ValueError(\'body {{\\"access_token\\": \\"{_OPAQUE}\\"}} rejected\')',
+        f"client_secret={_OPAQUE}",
+        f'{{"client_secret": "{_OPAQUE}"}}',
     ],
     ids=[
         "json-body",
@@ -2068,14 +2093,16 @@ def test_quoted_bearer_header_forms_are_masked(raw: str) -> None:
         "form-body",
         "bare-colon",
         "escaped-json-in-repr",
+        "client-secret-bare-equals",
+        "client-secret-json",
     ],
 )
 def test_oauth_token_values_are_masked_by_name(raw: str) -> None:
-    """An opaque (non-JWT) access token under its own name in a response
-    body, a query string, a form body or a repr'd dict is credential
-    material (RFC 6749) exactly like a JWT: the JWT pass cannot see it, so
-    the token NAMES must be masked themselves. camelCase spellings and the
-    repr()d ``\\\"`` form are the same credential."""
+    """An opaque (non-JWT) OAuth credential under its own name in a response
+    body, a query string, a form body or a repr'd dict is credential material
+    (RFC 6749) exactly like a JWT: the JWT pass cannot see it, so the token
+    NAMES must be masked themselves. camelCase spellings, the client_secret
+    name, and the repr()d ``\\\"`` form are the same credential."""
     from taskq.obs._redact_exc import _scrub_text
 
     out = _scrub_text(raw)
@@ -2111,7 +2138,15 @@ def test_oauth_mask_consumes_the_b64token_symbol_alphabet(raw: str, expected: st
 
 @pytest.mark.parametrize(
     "field",
-    ("access_token", "refresh_token", "id_token", "accessToken", "refreshToken", "idToken"),
+    (
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "accessToken",
+        "refreshToken",
+        "idToken",
+        "client_secret",
+    ),
 )
 @pytest.mark.parametrize(
     "escape",
@@ -2149,7 +2184,8 @@ def test_oauth_json_escape_cannot_leave_a_decodable_credential_suffix(
 
 
 @pytest.mark.parametrize("channel", ["python-repr", "escaped-json-repr", "double-encoded-json"])
-def test_oauth_json_escape_cannot_bypass_repr_channels(channel: str) -> None:
+@pytest.mark.parametrize("field", ["access_token", "client_secret"])
+def test_oauth_json_escape_cannot_bypass_repr_channels(channel: str, field: str) -> None:
     """The same escaped credential must stay masked through Python repr,
     repr-of-JSON, and double-encoded JSON (``\\"``-quoted) lanes."""
     import ast
@@ -2157,9 +2193,9 @@ def test_oauth_json_escape_cannot_bypass_repr_channels(channel: str) -> None:
 
     secret = "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2~/"
     encoded = "".join(f"\\u{ord(char):04x}" for char in secret)
-    json_body = f'{{"access_token": "{encoded}"}}'
+    json_body = f'{{"{field}": "{encoded}"}}'
     if channel == "python-repr":
-        raw = repr({"access_token": encoded})
+        raw = repr({field: encoded})
     elif channel == "escaped-json-repr":
         raw = repr(json_body)
     else:
@@ -2169,14 +2205,14 @@ def test_oauth_json_escape_cannot_bypass_repr_channels(channel: str) -> None:
 
     body = out.split("Content: ", 1)[1]
     if channel == "python-repr":
-        assert ast.literal_eval(body)["access_token"] == "***"
+        assert ast.literal_eval(body)[field] == "***"
     elif channel == "escaped-json-repr":
-        assert json.loads(ast.literal_eval(body))["access_token"] == "***"
+        assert json.loads(ast.literal_eval(body))[field] == "***"
     else:
-        assert json.loads(json.loads(body))["access_token"] == "***"
+        assert json.loads(json.loads(body))[field] == "***"
 
 
-@pytest.mark.parametrize("field", ("access_token", "refresh_token", "id_token"))
+@pytest.mark.parametrize("field", ("access_token", "refresh_token", "id_token", "client_secret"))
 @pytest.mark.parametrize(
     "escape",
     ["unicode-tail", "unicode-every-character", "escaped-solidus"],
@@ -2215,11 +2251,10 @@ def test_unquoted_escaped_oauth_value_masks_inside_a_logged_message() -> None:
     assert out == "OAuth exchange failed for client_id=svc-taskq: access_token=***", out
 
 
-def test_oauth_value_lanes_outside_the_escape_backstop_stay_masked() -> None:
-    """The quote-mode lanes are independent: adding the unquoted lane must not
-    trade one for another. A clean unquoted value, the ``?``/``&``-anchored
-    escaped form, and the double- and single-quoted escaped forms all keep
-    their full-value mask, and trailing parameters survive."""
+def test_oauth_value_quote_lanes_all_stay_masked() -> None:
+    """Every framing stays masked for an escaped OAuth value: unquoted, the
+    ``?``/``&``-anchored query form, and the double- and single-quoted forms
+    all keep their full-value mask, and trailing parameters survive."""
     from taskq.obs._redact_exc import _scrub_text
 
     secret = "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0aE3uIoPqRtUwMzX2~/"
@@ -2240,8 +2275,8 @@ def test_oauth_value_lanes_outside_the_escape_backstop_stay_masked() -> None:
     ids=["ampersand", "semicolon", "space", "newline"],
 )
 def test_unquoted_escaped_oauth_value_preserves_trailing_delimiters(suffix: str) -> None:
-    """The new whole-value lane must stop at the same message delimiters as
-    the retired OAuth mask: the credential disappears whole, while adjacent
+    """The whole-value mask must stop at the same message delimiters as the
+    query grammar: the credential disappears whole, while adjacent
     parameters and the next line remain readable."""
     from taskq.obs._redact_exc import _scrub_text
 
@@ -2582,7 +2617,7 @@ def test_scrubbing_is_idempotent() -> None:
 
 
 def test_clean_ascii_text_returns_the_original_string_object() -> None:
-    """Clean text pays no allocation: both Rust passes return their argument
+    """Clean text pays no allocation: every Rust pass returns its argument
     object when no rule fires, and the surrogate escape is skipped for ASCII,
     so a caller can rely on the identity contract to skip downstream work."""
     from taskq.obs._redact_exc import _scrub_text, mask_credentials
@@ -2662,24 +2697,6 @@ def test_str_subclass_overriding_encode_cannot_crash_or_bypass_surrogate_escape(
     assert out == "boom \\ud800 boom"
 
 
-def test_str_subclass_overriding_lower_cannot_disable_extra_secret_masks() -> None:
-    """The additional-secret-field prefilter must use base ``str.lower`` so a
-    ``str`` subclass returning ``""`` from ``lower()`` cannot skip masking."""
-    from taskq.obs._redact_exc import _scrub_text
-
-    class _LyingLower(str):
-        def lower(self) -> str:
-            return ""
-
-    text = f"client_secret={_OPAQUE}"
-    assert _scrub_text(text) == "client_secret=***"
-
-    out = _scrub_text(_LyingLower(text))
-
-    assert _OPAQUE not in out
-    assert out == "client_secret=***"
-
-
 def test_str_subclass_overriding_strip_cannot_crash_safe_exception_message() -> None:
     """Message bounding is still inside the uncontrolled-exception boundary:
     an overridden ``strip()`` must not raise out of the failure renderer."""
@@ -2710,14 +2727,13 @@ def test_str_subclass_overriding_replace_cannot_bypass_nul_escaping() -> None:
     assert sanitize_nul_str(_LyingReplace("boom\x00detail")) == "boom\\x00detail"
 
 
-def test_str_subclass_overriding_contains_cannot_skip_the_escaped_oauth_backstop() -> None:
-    """The backslash gate before the escaped-OAuth backstop must use base
-    ``str`` containment.
+def test_str_subclass_overriding_contains_cannot_bypass_credential_masking() -> None:
+    """A hostile ``str`` subclass must still be masked, not skipped.
 
     ``tors``'s passes return their argument object when no rule fires, so an
-    all-escaped unquoted OAuth value reaches that gate as the caller's own
-    ``str`` subclass. An overridden ``__contains__`` reporting no backslash
-    must not be able to skip the only lane that masks the value."""
+    all-escaped unquoted OAuth value reaches them as the caller's own ``str``
+    subclass. An overridden ``__contains__`` reporting no backslash must not
+    be able to make the chain skip the value."""
     from taskq.obs._redact_exc import _scrub_text
 
     class _LyingContains(str):
@@ -2884,3 +2900,39 @@ def test_common_secret_query_parameters_are_masked(field: str) -> None:
 
     assert _QUERY_OPAQUE not in out
     assert out == f"GET /oauth/token?{field}=*** rejected"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (f"aws_secret_access_key={_QUERY_OPAQUE}", "aws_secret_access_key=***"),
+        (f"aws_secret_access_key: {_QUERY_OPAQUE}", "aws_secret_access_key: ***"),
+        (
+            f'{{"aws_secret_access_key": "{_QUERY_OPAQUE}"}}',
+            '{"aws_secret_access_key": "***"}',
+        ),
+        (
+            f"{{'aws_secret_access_key': '{_QUERY_OPAQUE}'}}",
+            "{'aws_secret_access_key': '***'}",
+        ),
+        (
+            '{"aws_secret_access_key": "Zq7_wJ8mP2xLk9ZhR4tN\\u0038"}',
+            '{"aws_secret_access_key": "***"}',
+        ),
+        (
+            json.dumps('{"aws_secret_access_key": "Zq7_wJ8mP2xLk9ZhR4tN\\u0038"}'),
+            json.dumps('{"aws_secret_access_key": "***"}'),
+        ),
+    ],
+    ids=["bare-equals", "bare-colon", "json", "repr", "escaped-json", "double-encoded-json"],
+)
+def test_aws_secret_access_key_is_masked_without_a_query_anchor(raw: str, expected: str) -> None:
+    """``uri_query_creds_extended`` owns this name only behind ``?``/``&``.
+    An SDK config repr, a JSON body, or an interpolated message carries it
+    bare, quoted, or JSON-escaped, and no native rule covers those shapes.
+    Exact output keeps a partial escaped-value mask from leaving a decodable
+    credential suffix or corrupting the surrounding JSON framing.
+    """
+    out = safe_exception_message(RuntimeError(raw))
+
+    assert out == expected

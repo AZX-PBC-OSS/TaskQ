@@ -1944,3 +1944,37 @@ def test_refusal_message_omits_a_fabricated_rebuilt_count() -> None:
     )
     assert "rebuilt" not in message, message
     assert "expected 200 items" in message, message
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("parse failed:\x9b31m colour\x9b0m", "parse failed: 31m colour 0m"),
+        ("step \u202eevil\u202c done", "step evil done"),
+        ("run a\u2028b\u2029c", "run a b c"),
+        ("timeout\u202fexceeded", "timeout exceeded"),
+        ("zero\u200bwidth", "zero width"),
+        ("boom \ud800 boom", "boom boom"),
+    ],
+    ids=[
+        "c1-csi",
+        "bidi-override",
+        "line-separators",
+        "narrow-no-break-space",
+        "zero-width-space",
+        "lone-surrogate",
+    ],
+)
+def test_bounded_line_strips_nonprintable_controls(raw: str, expected: str) -> None:
+    """A DB- or workflow-sourced line may carry C1, bidi, line/paragraph
+    separators, non-ASCII spaces, or a lone surrogate. ``_bounded_line``
+    renders it as one printable line: each character that would move the
+    terminal cursor, reorder the visible text, or break a UTF-8 encoder
+    collapses to a space (the surrogate neutralizes and collapses with its
+    neighbours), while the readable text survives."""
+    from taskq.workflows._cli import _bounded_line
+
+    rendered = _bounded_line(raw)
+
+    assert rendered == expected
+    assert rendered.isprintable()

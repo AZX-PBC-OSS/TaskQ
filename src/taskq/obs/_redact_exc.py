@@ -147,70 +147,31 @@ _TORS_LOG_RULES_CREDS_ONLY: Final[tuple[LogRuleName, ...]] = tuple(
     rule for rule in _TORS_LOG_RULES_WITH_DETAIL if rule != "pg_detail_lines"
 )
 
-_OAUTH_FIELD_NAMES: Final[tuple[str, ...]] = (
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "accessToken",
-    "refreshToken",
-    "idToken",
-)
-#: Credential names the extended query rule does not cover. They share the
-#: OAuth lanes' quote-preserving masks, but their presence must arm that pass
-#: even when the value contains no backslash.
-_EXTRA_SECRET_FIELD_NAMES: Final[tuple[str, ...]] = (
-    "client_secret",
-    "aws_secret_access_key",
-)
-_KEYED_CREDENTIAL_FIELD_NAMES: Final[tuple[str, ...]] = (
-    *_OAUTH_FIELD_NAMES,
-    *_EXTRA_SECRET_FIELD_NAMES,
-)
+#: The URI userinfo rule, run as its own stage before the canonical log chain.
+#: ``pg_detail_lines`` deletes a repr-flattened ``\nDETAIL:`` run through the
+#: end of the line, which can swallow the ``@host`` a userinfo password needs
+#: to anchor on; masking userinfo first keeps the credential from surviving as
+#: ``pg://u:p`` (an ordering leak). The canonical chain still runs the rule.
+_URI_USERINFO_STAGE: Final[tuple[LogRuleName, ...]] = ("uri_userinfo",)
 
-#: OAuth values can contain JSON backslash escapes. The general log grammar
-#: treats a backslash as a value delimiter, so an escaped value is masked only
-#: up to its first escape (leaving a decodable suffix) or skipped entirely (an
-#: all-escaped value), and this compiled backstop consumes the whole value.
-#: One lane per quote mode, because each quoted replacement restores that
-#: lane's quote framing to keep masked JSON valid, while the unquoted lane --
-#: a message interpolated as ``f"access_token={value}"``, with no ``?``/``&``
-#: anchor for ``uri_query_creds_extended`` and no quote for the other three --
-#: gets the bare mask. The quote modes are disjoint, so the lanes are
-#: independent of their order.
-_OAUTH_ESCAPED_VALUE_REDACTOR: Final[CompiledRedactor] = CompiledRedactor(
+#: The one credential name upstream covers only behind a query anchor:
+#: ``uri_query_creds_extended`` owns ``aws_secret_access_key`` as
+#: ``?aws_secret_access_key=``, but an SDK config repr, a JSON body, or an
+#: interpolated message carries it bare, quoted, or JSON-escaped, and no
+#: native rule consumes those shapes. ``oauth_tokens`` owns the
+#: OAuth/OpenID names (``client_secret`` included) in every shape, so this is
+#: the only name TaskQ widens beyond upstream's rules. The quote modes are
+#: disjoint and 0.22.0's replacement preserves the lane's framing, so one
+#: rule masks every shape without corrupting quoted text.
+_AWS_SECRET_ACCESS_KEY_REDACTOR: Final[CompiledRedactor] = CompiledRedactor(
     [
         Rule.kv(
-            "oauth_double",
-            _KEYED_CREDENTIAL_FIELD_NAMES,
+            "aws_secret_access_key",
+            ("aws_secret_access_key",),
             anchors=(),
             allow_spaces=True,
-            quote_modes=("double",),
-            replace='"***"',
-        ),
-        Rule.kv(
-            "oauth_single",
-            _KEYED_CREDENTIAL_FIELD_NAMES,
-            anchors=(),
-            allow_spaces=True,
-            quote_modes=("single",),
-            replace="'***'",
-        ),
-        Rule.kv(
-            "oauth_json_escaped",
-            _KEYED_CREDENTIAL_FIELD_NAMES,
-            anchors=(),
-            allow_spaces=True,
-            quote_modes=("json_escaped",),
-            replace=r"\"***\"",
-        ),
-        Rule.kv(
-            "oauth_unquoted",
-            _KEYED_CREDENTIAL_FIELD_NAMES,
-            anchors=(),
-            allow_spaces=True,
-            quote_modes=("unquoted",),
-            replace="***",
-        ),
+            quote_modes=("double", "single", "json_escaped", "unquoted"),
+        )
     ]
 )
 
@@ -253,38 +214,39 @@ def _scrub_text(text: str) -> str:
     Each stage is the identity on text it has nothing to do with, so clean
     text comes back as the caller's own object:
 
-    1. Lone surrogates are escaped -- Rust's string borrow rejects them.
-       ASCII needs no check; other valid Unicode is probed with a strict
-       UTF-8 encode, so only text that really carries a surrogate pays for
-       an escaped replacement string.
+    1. Lone surrogates are escaped -- TaskQ's ``\\udcff`` diagnostic form,
+       and defense in depth ahead of ``tors``'s surrogate-total argument
+       boundary. ASCII needs no check; other valid Unicode is probed with a
+       strict UTF-8 encode, so only text that really carries a surrogate
+       pays for an escaped replacement string.
     2. ``tors.scrub_secrets`` rewrites vendor secret-key material (AWS,
        Slack, Stripe, GitHub, PEM blocks and the other major-service
        grammars, truncated PEM keys included) into ``<head>~<12-hex>``
        correlation tokens.
-    3. ``tors.scrub_log_text`` drops Postgres DETAIL lines -- the
-       ``_redaction_enabled`` toggle's only effect -- and masks URI/libpq
-       credentials, authorization scheme values, OAuth token fields,
-       ``eyJ``-led JWTs and presigned-URL signatures.
+    3. ``tors.scrub_log_text`` masks URI userinfo on its own first, because
+       the canonical pass's DETAIL deletion can eat the ``@host`` its
+       password needs to anchor on.
+    4. One ``Rule.kv`` lane masks ``aws_secret_access_key`` in the unanchored
+       shapes no native rule covers -- see
+       :data:`_AWS_SECRET_ACCESS_KEY_REDACTOR`.
+    5. The canonical ``tors.scrub_log_text`` chain drops Postgres DETAIL lines
+       -- the ``_redaction_enabled`` toggle's only effect -- and masks
+       URI/libpq credentials, authorization scheme values, OAuth token fields
+       (backslash-escaped values included), ``eyJ``-led JWTs and
+       presigned-URL signatures. It runs to its own bounded fixed point, so
+       the value returned is fully redacted and needs no reapplication.
 
-    A compiled ``kv`` backstop then consumes OAuth values containing backslash
-    escapes -- quoted and unquoted alike, preserving each lane's quote framing.
-    tors 0.19.1's general OAuth rule still treats those escapes as value
-    delimiters, so this lane remains necessary. It runs when a backslash
-    remains after the log pass, or when one of the additional credential names
-    that ``uri_query_creds_extended`` does not cover is present.
-
-    Both Rust passes run on every call -- they are linear scans that return
-    their argument unchanged when nothing matches (~1 us on a clean line). A
-    Python trigger list used to gate the secret pass; it was deleted on
-    purpose, because a hand-maintained list of vendor prefixes silently blinds
-    the scrub to every family ``tors`` adds.
+    All four Rust passes run on every call -- they are linear scans that
+    return their argument unchanged when nothing matches (~1 us on a clean
+    line). A Python trigger list used to gate the secret pass; it was deleted
+    on purpose, because a hand-maintained list of vendor prefixes silently
+    blinds the scrub to every family ``tors`` adds.
     """
     original = text
     # Why base "str" dispatch on every gate below: a CPython ``__str__`` may
     # return a ``str`` SUBCLASS, and an actor's exception class is the actor
-    # author's code, so an overridden ``isascii``/``encode``/``lower`` could
-    # skip the surrogate escape (raising out of the failure path) or the
-    # additional secret-field mask (shipping the credential). The gates decide
+    # author's code, so an overridden ``isascii``/``encode`` could skip the
+    # surrogate escape and raise out of the failure path. The gates decide
     # what the text IS, so they read it as a plain ``str``.
     if not str.isascii(text):
         try:
@@ -292,15 +254,12 @@ def _scrub_text(text: str) -> str:
         except UnicodeEncodeError:
             text = sanitize_surrogates(text)
     text = scrub_secrets(text, rules=_TORS_SECRET_RULES)
-    lowered = str.lower(text)
+    text = scrub_log_text(text, _URI_USERINFO_STAGE)
+    text = _AWS_SECRET_ACCESS_KEY_REDACTOR.scrub(text)
     scrubbed = scrub_log_text(
         text,
         rules=_TORS_LOG_RULES_WITH_DETAIL if _redaction_enabled else _TORS_LOG_RULES_CREDS_ONLY,
     )
-    if str.__contains__(scrubbed, "\\") or any(
-        name in lowered for name in _EXTRA_SECRET_FIELD_NAMES
-    ):
-        scrubbed = _OAUTH_ESCAPED_VALUE_REDACTOR.scrub(scrubbed)
     # Restore the caller's object when every pass is a no-op. Base str equality
     # is deliberate: a subclass's overridden __eq__ must not be able to vote
     # changed (and possibly still secret-bearing) text back in.
@@ -313,7 +272,8 @@ def mask_credentials(text: str) -> str:
     Runs surrogate sanitization, vendor-secret scrubbing (``tors.scrub_secrets``),
     and ``tors.scrub_log_text`` (URI userinfo, extended URI query credentials,
     libpq conninfo passwords, authorization scheme values, OAuth token fields,
-    JWTs, presigned-URL signatures), plus the escaped-OAuth backstop.
+    JWTs, presigned-URL signatures), plus the unanchored
+    ``aws_secret_access_key`` name upstream leaves to its query-anchored rule.
     Note: lone UTF-16 surrogates are backslash-escaped before crossing into
     Rust, so callers checking ``masked != raw`` must treat that as "modified by
     sanitization or credential masking".
