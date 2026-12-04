@@ -209,6 +209,11 @@ class RunClaim:
     #: The root's immutable internal guard, read back at the run-key arbiter so
     #: initial node creation inherits the stored value rather than a Python echo.
     required_worker_schema: int | None = None
+    #: Why this caller received an existing run instead of a new one, when the
+    #: create resolved that reason without re-deriving it: an explicit run key
+    #: matched (``"run_key"``), or the windowed ``unique_for`` preflight did
+    #: (``"unique_for"``). ``None`` on every created claim.
+    dedup_reason: Literal["run_key", "unique_for"] | None = None
 
     @property
     def kind(self) -> RunClaimKind:
@@ -509,11 +514,12 @@ async def insert_flow_run(
     run_key: str,
     extra_metadata: dict[str, object] | None = None,
     required_worker_schema: int | None = None,
+    identity_key: str | None = None,
 ) -> RunClaim:
     """The RUN-KEY claim: the flow's root row inserted under the
     ``workflow-run:<flow name>`` scope with the caller's key — the composite
     arbiter is the rememberer. A conflict returns the EXISTING run's id +
-    status.
+    status with ``dedup_reason="run_key"``.
 
     *entry* is the flow definition's registered shape (the API; the
     TYPED door — :class:`FlowEntry`, the protocol the negative probes
@@ -524,6 +530,17 @@ async def insert_flow_run(
     insert (the child flow's provenance
     stamps — the child root's parent pointers land in the create's one
     transaction; ``None`` = the shipped shape byte-identical).
+    *identity_key* is the run's dedupe identity (the caller's
+    ``identity_key=``), stored on the existing ``jobs.identity_key``
+    column so the ``unique_for`` preflight can find this run; ``None`` =
+    no identity declared (the shipped shape).
+
+    This is the raw arbiter seam, not the producer's door: a workflow's
+    ``max_active_runs`` admission is enforced by
+    :meth:`FlowRunner.create_flow` (which serializes the count and this
+    insert in one transaction), so a direct caller of this function bypasses
+    the cap. Producers use ``create_flow`` / ``workflows.run`` /
+    ``ctx.spawn_flow``.
     """
     if required_worker_schema is not None:
         validate_required_worker_schema(required_worker_schema)
@@ -552,6 +569,7 @@ async def insert_flow_run(
         scope,
         run_key,
         required_worker_schema,
+        identity_key,
     )
     for _ in range(2):
         inserted = await wsql.claim_flow_run(conn, claim_params)
@@ -565,6 +583,7 @@ async def insert_flow_run(
                 created=not inserted["existed"],
                 status=inserted["status"],
                 required_worker_schema=inserted["required_worker_schema"],
+                dedup_reason="run_key" if inserted["existed"] else None,
             )
 
         # Conflict path on PG 18 DO NOTHING: read back the conflicting row. If a
@@ -577,6 +596,7 @@ async def insert_flow_run(
                 created=False,
                 status=existing["status"],
                 required_worker_schema=existing["required_worker_schema"],
+                dedup_reason="run_key",
             )
     raise RuntimeError(
         f"flow run claim conflicted on ({scope!r}, {run_key!r}) but the conflicting "

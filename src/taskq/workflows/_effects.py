@@ -8,7 +8,7 @@ write completes once only when its dedupe marker and effects share one DB tx.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from taskq._ids import new_uuid
 from taskq._sql_render import render
@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
 TERMINAL_EFFECT_SUFFIX = ".__on_exhaustion"
 TERMINAL_EFFECT_METADATA = "wf_after_terminal_effect"
+WF_ON_TERMINAL_KEY: Final[str] = "wf_on_terminal"
+WF_ON_TERMINAL_PENDING_KEY: Final[str] = "wf_on_terminal_pending"
 
 
 @dataclass(frozen=True, slots=True)

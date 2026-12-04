@@ -34,6 +34,7 @@ from opentelemetry.trace import SpanKind
 from taskq.backend._protocol import JobId
 from taskq.exceptions import SchemaNotMigratedError
 from taskq.obs import safe_start_span
+from taskq.workflows._admission import DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS
 from taskq.workflows._obs import (
     record_run_started,
     record_run_terminal,
@@ -86,6 +87,8 @@ async def run(
     deps_factory: Callable[..., object] | None = None,
     deps_teardown: Callable[[object], object] | None = None,
     priority: int | None = None,
+    max_active_runs: int | None = None,
+    max_active_runs_lock_timeout_ms: float = DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS,
     cancel_state: CancelCarrier | None = None,
     prefer_sql: bool | None = None,
 ) -> WorkflowRunResult:
@@ -134,6 +137,13 @@ async def run(
     :mod:`taskq.workflows.api._ctx_cancel`): pass a ``CancelState`` to
     signal the bodies this call drives, or leave it ``None`` and every
     context carries a fresh unset event at ``CancelOrigin.NONE``.
+
+    *max_active_runs* tightens the workflow's declared run cap for this
+    one run (it can never raise it — that is a ``ValueError``), and
+    *max_active_runs_lock_timeout_ms* bounds the wait for the workflow's
+    admission lock. A fresh run refused at the cap raises
+    :class:`~taskq.exceptions.MaxActiveRunsExceededError` before any body
+    executes; see :meth:`FlowRunner.create_flow`.
 
     *prefer_sql* declares whether *pool* reaches a transaction-mode pooler.
     ``None`` (default) keeps the PG 18 floor render safe behind a pooler;
@@ -187,7 +197,13 @@ async def run(
             new_root=True,
         ) as run_span:
             try:
-                claim = await runner.create_flow(input=input, run_key=key, priority=priority)
+                claim = await runner.create_flow(
+                    input=input,
+                    run_key=key,
+                    priority=priority,
+                    max_active_runs=max_active_runs,
+                    max_active_runs_lock_timeout_ms=max_active_runs_lock_timeout_ms,
+                )
             except asyncpg.exceptions.UndefinedTableError as exc:
                 # The first contact's translation: an unmigrated schema
                 # raises the client arm's typed SchemaNotMigratedError, which

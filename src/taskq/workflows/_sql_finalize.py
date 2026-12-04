@@ -526,6 +526,29 @@ INSERT INTO {schema}.jobs
 VALUES ($1, $2, $3, $4::jsonb, 0, $5, $6, $7, $8::bigint, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
 """
 
+# The static create's set-based node insert: the same row shape as
+# NODE_INSERT_SQL, one round trip for every non-fork-spawned node. The
+# per-edge counter and metadata updates the old node-at-a-time pass ran are
+# computed by the caller and ride these rows directly (deps_pending, the
+# ``blocking_reason='join'`` stamp and ``reserved_parents``), so the create
+# costs two statements on a graph of any width. parent_id / map_index /
+# trace_id / attempt are omitted: every static node binds their column
+# defaults, exactly as the single-row insert did.
+STATIC_NODES_INSERT_SQL = """\
+INSERT INTO {schema}.jobs
+    (id, actor, queue, payload, max_attempts, retry_kind, step_key,
+     deps_pending, metadata, idempotency_scope, idempotency_key, priority,
+     start_to_close, fairness_key, required_worker_schema,
+     retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter)
+SELECT * FROM unnest(
+    $1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::smallint[],
+    $6::text[], $7::text[], $8::smallint[], $9::jsonb[], $10::text[],
+    $11::text[], $12::smallint[], $13::interval[], $14::text[], $15::integer[],
+    $16::double precision[], $17::double precision[], $18::text[],
+    $19::double precision[]
+)
+"""
+
 
 # The fork's child INSERT: parallel-array binds (one statement per chunk —
 # never one round trip per child, the 1000-child fan-out tx band's shape).

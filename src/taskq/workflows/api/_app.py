@@ -279,6 +279,11 @@ class CompiledWorkflow:
     #: once from the run's input and stamps them on the root. Empty = no
     #: run-scoped exclusion declared (the ordinary workflow).
     run_reservations: tuple[PolicyReservation, ...] = ()
+    #: The workflow's run-level admission cap (``max_active_runs``): how many
+    #: non-terminal runs of this workflow may exist at once. ``None`` (the
+    #: default) = unbounded, the shipped behaviour for a workflow that declares
+    #: no cap. A create may tighten it per call, never raise it.
+    max_active_runs: int | None = None
 
     def node_keys(self) -> list[str]:
         """The compiled node keys (the wiring's census)."""
@@ -582,6 +587,7 @@ class WorkflowApp:
         redact: Callable[[dict[str, object]], dict[str, object]] | None = None,
         max_in_flight: int | None = EMIT_MAX_IN_FLIGHT_DEFAULT,
         run_reservations: Sequence[PolicyReservation] | None = None,
+        max_active_runs: int | None = None,
     ) -> Callable[[Callable[[], Promise[R]]], Callable[[], Promise[R]]]:
         """``@app.workflow(name, actor=…, queue=…, capture=…, redact=…,
         max_in_flight=…)`` — the per-workflow declaration (the
@@ -646,6 +652,16 @@ class WorkflowApp:
         signature. The signal channel is the app's own method:
         :meth:`channel` (the declared gates' registry) — one name, one
         surface.
+
+        ``max_active_runs=`` bounds how many NON-TERMINAL runs of this
+        workflow may exist at once (``pending``, ``scheduled`` and
+        ``running`` — a HITL-held or backpressure-parked run still holds its
+        slot). ``None`` is the unbounded default; ``0`` refuses every fresh
+        run. A run whose ``run_key``/child-spawn key already exists is
+        adopted without consuming capacity. A fresh over-cap create raises
+        :class:`~taskq.exceptions.MaxActiveRunsExceededError` (a
+        ``BackpressureError``), which a parent step can turn into
+        ``Snooze`` instead of spending retry budget.
         """
         # The placement's declaration-site guard: the placement
         # names a real actor and a real queue — a non-str (or empty)
@@ -678,11 +694,16 @@ class WorkflowApp:
             raise ValueError(
                 f"capture_policy={resolved_capture!r} is not one of 'none'/'errors-only'/'all'"
             )
+        from taskq.workflows._admission import validate_max_active_runs
         from taskq.workflows._policy import validate_reservation_declarations
 
         declared_run_reservations = validate_reservation_declarations(
             run_reservations, what=f"the workflow {name!r}'s run_reservations"
         )
+        if max_active_runs is not None:
+            validate_max_active_runs(
+                max_active_runs, what=f"the workflow {name!r}'s max_active_runs"
+            )
 
         def decorate(build_fn: Callable[[], Promise[R]]) -> Callable[[], Promise[R]]:
             self._workflows[name] = build_fn
@@ -692,6 +713,7 @@ class WorkflowApp:
             build_fn.__wf_actor__ = actor  # type: ignore[attr-defined]
             build_fn.__wf_queue__ = queue  # type: ignore[attr-defined]
             build_fn.__wf_run_reservations__ = declared_run_reservations  # type: ignore[attr-defined]  # Why: the declaration rides the build fn as data, like every other policy face — the compile reads it.
+            build_fn.__wf_max_active_runs__ = max_active_runs  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
             return build_fn
 
         return decorate
@@ -793,6 +815,7 @@ class WorkflowApp:
             def_actor=graph.declared_actor or "workflow",
             def_queue=graph.declared_queue or "default",
             run_reservations=getattr(build_fn, "__wf_run_reservations__", ()),
+            max_active_runs=getattr(build_fn, "__wf_max_active_runs__", None),
         )
 
     def _known_queues(self) -> frozenset[str]:

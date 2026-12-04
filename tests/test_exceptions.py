@@ -15,6 +15,8 @@ from taskq.exceptions import (
     BackpressureError,
     DependencyCycle,
     DIError,
+    MaxActiveRunsExceededError,
+    MaxActiveRunsLockTimeoutError,
     MaxPendingExceededError,
     MissingProvider,
     PayloadValidationError,
@@ -355,6 +357,41 @@ def test_max_pending_exceeded_error_has_snooze_hint() -> None:
         "instead of letting it reach the retry classifier"
     )
     assert "snooze" in exc.hint.lower()
+
+
+# ── workflow active-run admission exceptions ────────────────────────────────
+
+
+def test_max_active_runs_exceeded_carries_the_observed_window() -> None:
+    """The workflow cap refusal names the workflow, the count it saw under
+    the admission lock, and the effective cap — and stays a
+    ``BackpressureError`` so shared backpressure handlers keep working."""
+    exc = MaxActiveRunsExceededError("nightly", active_runs=5, max_active_runs=5)
+    assert isinstance(exc, BackpressureError)
+    assert (exc.workflow, exc.active_runs, exc.max_active_runs) == ("nightly", 5, 5)
+    # BackpressureError's own fields stay coherent for handlers that read them.
+    assert (exc.actor, exc.pending, exc.max_pending) == ("nightly", 5, 5)
+    assert "5 active runs" in str(exc) and "max_active_runs=5" in str(exc)
+    assert "snooze" in exc.hint.lower()
+
+
+def test_max_active_runs_lock_timeout_is_backpressure_and_carries_the_budget() -> None:
+    """An admission-lock budget expiry is distinct from a full cap (no count
+    was taken) but rides the same ``BackpressureError`` family with its own
+    typed budget."""
+    exc = MaxActiveRunsLockTimeoutError("nightly", timeout_ms=100.0)
+    assert isinstance(exc, BackpressureError)
+    assert not isinstance(exc, MaxActiveRunsExceededError)
+    assert (exc.workflow, exc.timeout_ms) == ("nightly", 100.0)
+    assert (exc.pending, exc.max_pending) == (0, None)
+    assert "100 ms" in str(exc)
+
+
+def test_workflow_admission_errors_are_importable_from_taskq() -> None:
+    """Both admission errors are top-level ``taskq`` re-exports (the
+    exception surface docs and HTTP 503 mappings import them there)."""
+    assert taskq.MaxActiveRunsExceededError is MaxActiveRunsExceededError
+    assert taskq.MaxActiveRunsLockTimeoutError is MaxActiveRunsLockTimeoutError
 
 
 # ── DIError exception surface ────────────────────────────────────────────────

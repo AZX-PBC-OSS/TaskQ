@@ -258,6 +258,71 @@ class MaxPendingLockTimeoutError(BackpressureError):
         )
 
 
+class MaxActiveRunsExceededError(BackpressureError):
+    """Raised when a workflow's declared ``max_active_runs`` cap is full.
+
+    A workflow root cap bounds every non-terminal run of that workflow
+    (``pending``, ``scheduled``, ``running``) — including HITL-held and
+    backpressure-parked runs, which is why the cap cannot reuse the
+    vanilla ``max_pending`` semantics (that count excludes ``running``).
+    The refusal is backpressure, not failure: the caller decides to retry
+    later or shed load, and a parent step adopting a child flow turns it
+    into a ``Snooze`` instead of spending retry budget.
+
+    ``workflow`` names the workflow whose cap was reached (the registered
+    name, bounded cardinality), ``active_runs`` is the count observed
+    under the admission lock, and ``max_active_runs`` is the effective
+    cap (the declared value, or the caller's tighter per-call override).
+    """
+
+    hint = (
+        "Inside a workflow body, prefer `raise Snooze(delay)` over letting this "
+        "reach the retry classifier: a full active-run window is backpressure, "
+        "not a failure, and a Snooze defers without spending the job's retry budget."
+    )
+
+    def __init__(self, workflow: str, active_runs: int, max_active_runs: int) -> None:
+        self.workflow = workflow
+        self.active_runs = active_runs
+        self.max_active_runs = max_active_runs
+        super().__init__(workflow, pending=active_runs, max_pending=max_active_runs)
+        self.args = (
+            f"backpressure: workflow {workflow!r} already has {active_runs} active "
+            f"runs (max_active_runs={max_active_runs}); no fresh run was created. "
+            "Retry later or shed load.",
+        )
+
+
+class MaxActiveRunsLockTimeoutError(BackpressureError):
+    """Raised when the advisory-lock wait bounding a workflow's
+    active-run admission exceeded its budget.
+
+    Distinct from :class:`MaxActiveRunsExceededError`: the cap was never
+    observed — this create lost the race to even run the count, waiting
+    behind other producers of the same workflow on its
+    ``taskq:wf:max_active_runs:<schema>:<workflow>`` lock until the budget
+    expired. The caller's correct response is the same as for a cap
+    rejection (retry later, or shed load), so this is raised from the
+    same :class:`BackpressureError` family and recorded against the same
+    ``taskq.backpressure.errors`` counter
+    (``kind="max_active_runs_lock_timeout"``).
+
+    ``workflow`` names the contended workflow. ``timeout_ms`` is the
+    budget that expired.
+    """
+
+    def __init__(self, workflow: str, timeout_ms: float) -> None:
+        self.workflow = workflow
+        self.timeout_ms = timeout_ms
+        super().__init__(workflow, pending=0, max_pending=None)
+        self.args = (
+            f"backpressure: a fresh run of workflow {workflow!r} could not acquire "
+            f"the active-run admission lock within {timeout_ms:g} ms of contention "
+            "(the cap check was not reached). Retry later or shed load, exactly "
+            "as for MaxActiveRunsExceededError.",
+        )
+
+
 class UniqueForLockTimeoutError(TaskQError):
     """Raised when the advisory-lock wait bounding a ``unique_for``
     enqueue's preflight-then-insert exceeded its budget.

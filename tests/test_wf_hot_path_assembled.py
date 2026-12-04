@@ -46,8 +46,7 @@ import asyncio
 import contextlib
 import enum
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, cast
@@ -100,6 +99,7 @@ from taskq.workflows.api._hitl import (
 )
 from taskq.workflows.chain import DONE, Route, chain_start
 from taskq.workflows.engine import render_workflow_sql
+from tests._wf_fixtures import StatementRecordingPool
 
 pytestmark = pytest.mark.integration
 
@@ -313,51 +313,6 @@ def _is_carrier_catalog_read(sql: str) -> bool:
     return sql.strip() == _MAP_INDEX_SCHEMA_SQL.strip()
 
 
-class _RecordingPool:
-    """A recording proxy over the REAL worker pool (count, never answer).
-
-    Every ``acquire`` delegates to the real pool and every statement the
-    connections run is captured (the real connection executes it). The
-    door, the idle waiter and the progress emitters all run through this
-    proxy, so the counted round trips are the assembled path's own.
-    """
-
-    def __init__(self, pool: asyncpg.Pool) -> None:
-        self._pool = pool
-        self.scoped_statements: list[tuple[int, str]] = []
-
-    @asynccontextmanager
-    async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
-        recorder = self
-        async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]  # Why: asyncpg.Pool.acquire's kwargs forwarded verbatim.
-            scope = id(getattr(conn, "_con", None) or conn)
-
-            def _record(sql: str) -> None:
-                recorder.scoped_statements.append((scope, sql))
-
-            class _RecordingConn:
-                async def fetch(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql)
-                    return await conn.fetch(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
-
-                async def fetchval(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql)
-                    return await conn.fetchval(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
-
-                async def fetchrow(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql)
-                    return await conn.fetchrow(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
-
-                async def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql)
-                    return await conn.execute(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
-
-                def __getattr__(self, name: str) -> object:
-                    return getattr(conn, name)
-
-            yield _RecordingConn()
-
-
 # ── the worker composition (the production bootstrap, in-process) ───────
 
 
@@ -373,7 +328,7 @@ class _WorkerRig:
     settings: WorkerSettings
     worker_id: UUID
     enqueuer: SubJobEnqueuer
-    recording_pool: _RecordingPool
+    recording_pool: StatementRecordingPool
     wf_sql: WorkflowSql
 
     @property
@@ -434,7 +389,7 @@ async def worker_rig(
         heartbeat_stop = asyncio.Event()
         heartbeat = asyncio.create_task(heartbeat_loop(deps, worker_id, heartbeat_stop))
 
-        recording = _RecordingPool(deps.worker_pool)
+        recording = StatementRecordingPool(deps.worker_pool)
         deps.worker_pool = recording  # type: ignore[assignment]  # Why: the door reads deps.worker_pool live; the proxy is the same pool with statement recording.
 
         # Clear this schema across every connection scope: a prior module's

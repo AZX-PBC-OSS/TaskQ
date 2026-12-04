@@ -408,12 +408,14 @@ _backpressure_errors = get_meter().create_counter(
     "taskq.backpressure.errors",
     description=(
         "Synchronous backpressure signals raised at enqueue. "
-        "Attributes: actor (registered actor name, bounded cardinality), "
-        "kind ('max_pending' | 'max_pending_lock_timeout' | "
-        "'unique_for_lock_timeout' | 'idempotency_lock_timeout'). The "
-        "lock-timeout kinds count identity-serialization refusals beside "
-        "their typed errors, never a capacity signal, so an alert keyed "
-        "on the capacity kinds is not tripped by them."
+        "Attributes: actor (registered actor name, bounded cardinality; the "
+        "workflow name for workflow-run admission), kind ('max_pending' | "
+        "'max_pending_lock_timeout' | 'unique_for_lock_timeout' | "
+        "'idempotency_lock_timeout' | 'max_active_runs' | "
+        "'max_active_runs_lock_timeout'). The unique_for/idempotency "
+        "lock-timeout kinds count identity serialization, not capacity; the "
+        "max_pending/max_active_runs lock-timeout kinds count bounded "
+        "admission waits beside their typed errors."
     ),
 )
 
@@ -424,9 +426,10 @@ def record_backpressure_error(actor: str, *, kind: str = "max_pending") -> None:
     Unconditional (not gated by ``_otel_enabled``): backpressure errors are
     safety-critical signals that must be counted even when OTel is disabled,
     so operators always have visibility into enqueue rejections. ``kind``
-    is the bounded enum named on the counter: the two capacity kinds, and
-    the two identity-serialization lock-timeout kinds that count their
-    refusals beside the typed errors' warning logs.
+    is the bounded enum named on the counter: the two capacity kinds, the
+    two identity-serialization lock-timeout kinds that count their
+    refusals beside the typed errors' warning logs, and the two
+    workflow active-run admission kinds.
     """
     try:
         _backpressure_errors.add(1, {"actor": actor, "kind": kind})

@@ -189,3 +189,33 @@ def test_the_deterministic_ladder_classes_include_emit_transaction_error() -> No
     )
 
     assert EmitTransactionError in _deterministic_classes()
+
+
+def test_max_active_runs_exceeded_error_is_a_top_level_workflow_export() -> None:
+    """``MaxActiveRunsExceededError`` is a top-level ``taskq.workflows`` export
+    by the sibling error classes' convention: the workflow guide teaches the
+    run-cap refusal to the author who must catch it, so the package surface
+    carries the class. Importable from the root, IDENTICAL to its
+    defining-module class, in ``__all__``, and a ``BackpressureError``
+    subclass so shared backpressure handlers keep working."""
+    import taskq.exceptions as exceptions
+    import taskq.workflows as wf
+    from taskq.workflows import MaxActiveRunsExceededError
+
+    assert "MaxActiveRunsExceededError" in wf.__all__
+    assert MaxActiveRunsExceededError is exceptions.MaxActiveRunsExceededError
+    assert issubclass(MaxActiveRunsExceededError, exceptions.BackpressureError)
+
+
+def test_max_active_runs_lock_timeout_error_is_a_top_level_workflow_export() -> None:
+    """``MaxActiveRunsLockTimeoutError`` follows the same convention: the
+    admission-lock refusal is catchable from the package root, identical to
+    its defining-module class, in ``__all__``, and a ``BackpressureError``
+    (a saturated lock and a full cap share the caller's response)."""
+    import taskq.exceptions as exceptions
+    import taskq.workflows as wf
+    from taskq.workflows import MaxActiveRunsLockTimeoutError
+
+    assert "MaxActiveRunsLockTimeoutError" in wf.__all__
+    assert MaxActiveRunsLockTimeoutError is exceptions.MaxActiveRunsLockTimeoutError
+    assert issubclass(MaxActiveRunsLockTimeoutError, exceptions.BackpressureError)

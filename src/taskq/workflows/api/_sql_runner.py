@@ -328,11 +328,6 @@ WHERE e.child_id = $1
 ORDER BY p.id
 """
 
-NODE_BY_STEP_KEY_SQL_TEMPLATE = """
-SELECT id FROM {schema}.jobs WHERE step_key = $1
-  AND (metadata->>'flow_id')::uuid = $2
-"""
-
 #: The streaming source's checkpointed cursor read: the key is the
 #: bound EMIT_CURSOR_KEY constant — never an f-string SQL (the S608 rule);
 #: the row is the source's own. Both operators are pinned to pg_catalog:
@@ -341,56 +336,6 @@ SELECT id FROM {schema}.jobs WHERE step_key = $1
 SOURCE_CURSOR_SQL_TEMPLATE = """
 SELECT metadata OPERATOR(pg_catalog.->) $2 FROM {schema}.jobs
 WHERE id OPERATOR(pg_catalog.=) $1
-"""
-
-EDGE_INSERT_SQL_TEMPLATE = """
-INSERT INTO {schema}.wf_edge (child_id, parent_id, flow_id, failure_policy)
-VALUES ($1, $2, $3, $4)
-"""
-
-INCREMENT_DEPS_SQL_TEMPLATE = """
-UPDATE {schema}.jobs
-SET deps_pending = deps_pending + 1,
-    -- THE JOIN-WAIT MARK (the engine's own law, obeyed on the static
-    -- create path too — the false-remedy defect's root):
-    -- "a JOINED node is born in join-wait: metadata carries
-    -- blocking_reason='join'" (insert_node's contract). The static
-    -- node pass inserted bare metadata and bumped the counter without
-    -- the stamp, so the failed-parent cascade AND the sweep's re-derive
-    -- (both keyed on the stamp) never saw the row — it stranded in
-    -- deps_pending=1 with NO reason: the join never fired, the flow
-    -- never terminalized, and the status read told the operator the
-    -- join was waiting on parents that had ALREADY finalized.
-    metadata = metadata || '{"blocking_reason": "join"}'::jsonb
-WHERE id = $1
-"""
-
-# The static consumer's fork-join reservation: the counter carries the dep the
-# fork will write (the edge row does not exist yet), and ``reserved_parents``
-# records WHICH parent the reservation belongs to. The sweep re-derives the
-# counter from the edge ledger, so without that record it cannot tell a
-# reserved dep from a drifted counter and fires the consumer before the fork.
-RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE = """
-UPDATE {schema}.jobs
-SET deps_pending = deps_pending + 1,
-    metadata = jsonb_set(
-        metadata || '{"blocking_reason": "join"}'::jsonb,
-        '{reserved_parents}',
-        CASE
-            WHEN jsonb_typeof(metadata->'reserved_parents') = 'array'
-            THEN metadata->'reserved_parents'
-            ELSE '[]'::jsonb
-        END || to_jsonb($2::text),
-        true
-    )
-WHERE id = $1
-  AND NOT (
-      CASE
-          WHEN jsonb_typeof(metadata->'reserved_parents') = 'array'
-          THEN metadata->'reserved_parents'
-          ELSE '[]'::jsonb
-      END @> jsonb_build_array($2::text)
-  )
 """
 
 CLAIMABLE_NODES_SQL_TEMPLATE = _render_fence_tokens(
