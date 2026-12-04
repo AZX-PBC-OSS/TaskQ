@@ -476,8 +476,8 @@ at once (`None` = unbounded, `0` refuses every fresh run), and
 `unique_for=`/`unique_states=` declare the windowed-dedupe terms a create's
 `identity_key=` dedupes against (a window without an `identity_key` is a
 warned no-op; see `create_flow` below). The three producer edges' access paths
-are the `01.00.46` pre-migration indexes
-([upgrade guide](../guides/upgrading.md#workflow-producer-edge-indexes-build-under-a-write-blocking-lock-010046));
+are among the `01.00.46` pre-migration indexes
+([upgrade guide](../guides/upgrading.md#workflow-indexes-build-under-a-write-blocking-lock-010046));
 the creates answer correctly without them and scan more.
 `run_reservations=` declares buckets the
 whole RUN holds instead of one claimed node (a bucket name, a
@@ -698,7 +698,9 @@ resolve from the declaration alone, so a payload-keyed rate limit or
 reservation is refused (`WorkflowPolicyError`, compile rule
 `E25-run-terminal-effect`). A workflow declaring one stamps
 `required_worker_schema = 4` on its run, so a pre-4 worker refuses the claim
-instead of running a hook it cannot settle; the fleet-first rollout is the
+instead of running a hook it cannot settle. Direct in-process execution
+(`drive(execute=True)` or `run(execute=True)`) refuses the guarded run too; use
+capable fleet workers. The fleet-first rollout is the
 [upgrade guide's schema-4 section](../guides/upgrading.md#run-level-terminal-hook-workflow-schema-4).
 Retention holds a terminal root whose marker is still set, preserving the
 root's identity and binding template until the durable intent exists. Node rows

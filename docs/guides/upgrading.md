@@ -430,9 +430,9 @@ rolls back entirely and leaves nothing to report — so this inventory read, not
 the migrate output, is what proves the estate is ready on a fleet that
 pre-built its indexes by hand.
 
-## Workflow producer-edge indexes build under a write-blocking lock (01.00.46)
+## Workflow indexes build under a write-blocking lock (01.00.46)
 
-`01.00.46_01` through `01.00.46_03` (pre) build three partial indexes on
+`01.00.46_01` through `01.00.46_04` (pre) build four partial indexes on
 `jobs`, one per file, each scoped to the workflow root rows only
 (`step_key = '__flow__'`), so vanilla jobs and workflow step/map/chain nodes
 carry zero entries and zero write amplification:
@@ -442,12 +442,13 @@ carry zero entries and zero write amplification:
 | `01.00.46_01_pre_wf_active_roots_scope_index.sql` | `jobs_wf_active_roots_scope_idx` on `(idempotency_scope)` WHERE the root is active | the `max_active_runs` admission count, taken under the workflow's advisory lock on the producer's hot path |
 | `01.00.46_02_pre_wf_root_identity_index.sql` | `jobs_wf_root_identity_idx` on `(idempotency_scope, identity_key, created_at DESC, id)` INCLUDE `(status, required_worker_schema)` | the `unique_for` window preflight (the window becomes an index range condition) |
 | `01.00.46_03_pre_wf_on_terminal_pending_index.sql` | `jobs_wf_on_terminal_pending_idx` on `(finished_at, id)` WHERE the root is terminal and its hook is unsettled | the `on_terminal` settlement backstop and the retention hold-back |
+| `01.00.46_04_pre_wf_on_terminal_pending_status_index.sql` | `jobs_wf_on_terminal_pending_status_idx` on `(status, finished_at, id)` over that same unsettled population | the per-status slices of the hook-backlog gauges every worker samples |
 
-The three are pure additions over existing columns: no `ALTER TABLE`, no row
+The four are pure additions over existing columns: no `ALTER TABLE`, no row
 rewrite, no data backfill. Each file holds nothing but its own build, so
 exactly one `CREATE INDEX` runs per migration transaction and holds a `SHARE`
 lock on `jobs` — blocking every `INSERT`/`UPDATE`/`DELETE` (the whole worker
-fleet) for that one build, never for the sum of three.
+fleet) for that one build, never for the sum of four.
 
 On a large `jobs` table, pre-build them concurrently so the migration finds
 them already present and each file becomes a no-op:
@@ -467,6 +468,11 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_on_terminal_pending_idx
     WHERE step_key = '__flow__'
       AND status IN ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned')
       AND metadata @> '{"wf_on_terminal_pending":true}'::jsonb;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_on_terminal_pending_status_idx
+    ON "{schema}".jobs (status, finished_at, id)
+    WHERE step_key = '__flow__'
+      AND status IN ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned')
+      AND metadata @> '{"wf_on_terminal_pending":true}'::jsonb;
 ```
 
 `CREATE INDEX IF NOT EXISTS` matches by NAME only, so an interrupted
@@ -481,7 +487,8 @@ JOIN pg_class c ON c.oid = i.indexrelid
 WHERE c.relname IN (
     'jobs_wf_active_roots_scope_idx',
     'jobs_wf_root_identity_idx',
-    'jobs_wf_on_terminal_pending_idx'
+    'jobs_wf_on_terminal_pending_idx',
+    'jobs_wf_on_terminal_pending_status_idx'
 );
 ```
 
@@ -492,7 +499,7 @@ definitionally different index before the migration runs.
 
 `on_terminal=` — a workflow's run-level terminal hook — requires **no table
 alteration**: the hook reuses `wf_outbox`, the run-epoch column and the
-existing terminal-effect arbiter, and the release only adds the three
+existing terminal-effect arbiter, and the release only adds the four
 `01.00.46` indexes above. What changes is the WORKER AND LEADER CONTRACT:
 
 - a run that declares a hook stamps `required_worker_schema = 4` on its root
@@ -504,8 +511,9 @@ existing terminal-effect arbiter, and the release only adds the three
   leader running this release or later.
 
 Therefore the rollout is **two-stage, fleet first**. Apply the `01.00.46` pre
-migrations before either stage (they are additive and safe on a running fleet,
-per the lock profile above).
+migrations before either stage. They are additive, but each ordinary build
+blocks writes on `jobs`; on a large or live table, use the concurrent pre-build
+path above rather than treating the migration as non-blocking.
 
 1. **Deploy schema-4-capable workers AND leaders everywhere** — every process
    that can claim a workflow row and every process that can be elected the

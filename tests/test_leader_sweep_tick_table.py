@@ -66,7 +66,7 @@ _DRAINED_SWEEPS = frozenset(
 #: `wf_join_fire_retention`, `wf_step_ledger_retention`,
 #: `wf_signals_retention`, `wf_node_progress_retention`) default to a
 #: `timedelta(0)` period, so the runner's zero-means-off gate skips them.
-#: A new arm appended to the table belongs at the end of this list.
+#: Keep this list in the production table's execution order.
 _WORKFLOW_SWEEP_ARMS: tuple[str, ...] = (
     "wf_join_rederive",
     "wf_terminal_hook_settle",

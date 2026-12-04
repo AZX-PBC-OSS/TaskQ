@@ -1,9 +1,10 @@
 # ruff: noqa: S608  # Why: every f-string SQL below interpolates only this module's own throwaway schema identifier (built from new_base62, validated by the migration runner's _IDENT_RE) or renders a production statement constant; all values are $n-bound.
-"""The producer-edge indexes (01.00.46_01.._03): definitions, population, and
-plan pins for the two statements they serve.
+"""The workflow root indexes (01.00.46_01.._04): definitions, population, and
+plan pins for the statements they serve.
 
-Three partial B-tree indexes ship for the workflow producer edge and must stay
-root-only, because their writers are on the create hot path:
+Four partial B-tree indexes ship over the workflow root population and must
+stay root-only: every one of them is written on the create/terminal edge, on
+rows the producer or the run's own terminal write already touches.
 
 * ``jobs_wf_active_roots_scope_idx`` — the bounded-admission count
   (``FLOW_ACTIVE_RUN_COUNT_SQL``).
@@ -13,6 +14,10 @@ root-only, because their writers are on the create hot path:
 * ``jobs_wf_on_terminal_pending_idx`` — the unsettled terminal-hook root probe
   (its consumer ships with the terminal-hook settlement, and the index is empty
   until a run declares one).
+* ``jobs_wf_on_terminal_pending_status_idx`` — that same population keyed by
+  terminal status, which is how the hook-backlog sampler reads it one status
+  at a time (``_QUERY_TERMINAL_HOOKS_BACKLOG_SQL_TEMPLATE``); without the
+  status leading key the per-status slice is a status scan of settled history.
 
 The population pins prove the partial predicates do their job by watching the
 index size: a bulk of rows the predicate must exclude leaves the index at its
@@ -42,6 +47,7 @@ pytestmark = pytest.mark.integration
 _ACTIVE_INDEX = "jobs_wf_active_roots_scope_idx"
 _IDENTITY_INDEX = "jobs_wf_root_identity_idx"
 _TERMINAL_INDEX = "jobs_wf_on_terminal_pending_idx"
+_TERMINAL_STATUS_INDEX = "jobs_wf_on_terminal_pending_status_idx"
 
 _VANILLA = "vanilla"
 _STEP_NODE = "step_node"
@@ -162,7 +168,7 @@ async def _index_facts(conn: asyncpg.Connection, schema: str) -> dict[str, dict[
         WHERE n.nspname = $1 AND c.relname = ANY($2::text[])
         """,
         schema,
-        [_ACTIVE_INDEX, _IDENTITY_INDEX, _TERMINAL_INDEX],
+        [_ACTIVE_INDEX, _IDENTITY_INDEX, _TERMINAL_INDEX, _TERMINAL_STATUS_INDEX],
     )
     return {str(row["name"]): dict(row) for row in rows}
 
@@ -212,7 +218,12 @@ async def test_producer_indexes_are_valid_root_scoped_partials(
     conn, schema = producer_index_schema
     facts = await _index_facts(conn, schema)
 
-    assert set(facts) == {_ACTIVE_INDEX, _IDENTITY_INDEX, _TERMINAL_INDEX}
+    assert set(facts) == {
+        _ACTIVE_INDEX,
+        _IDENTITY_INDEX,
+        _TERMINAL_INDEX,
+        _TERMINAL_STATUS_INDEX,
+    }
     for name, fact in facts.items():
         assert fact["is_valid"], f"{name} is not a valid index"
         assert fact["is_ready"], f"{name} is not ready"
@@ -241,6 +252,17 @@ async def test_producer_indexes_are_valid_root_scoped_partials(
     for terminal_status in ("succeeded", "failed", "cancelled", "crashed", "abandoned"):
         assert f"'{terminal_status}'::" in terminal_predicate, terminal_predicate
 
+    # The same population keyed by status: the sampler's per-status slice needs
+    # the status equality AND the (finished_at, id) order in the key itself. An
+    # unrelated definition here silently returns the sampler to a status scan
+    # of the settled history.
+    terminal_status = facts[_TERMINAL_STATUS_INDEX]
+    assert "USING btree (status, finished_at, id)" in terminal_status["definition"]
+    assert str(terminal_status["predicate"]) == str(terminal_predicate), (
+        "the two unsettled-hook indexes must hold the same population: "
+        f"{terminal_status['predicate']} vs {terminal_predicate}"
+    )
+
 
 @pytest.mark.parametrize(
     ("index_name", "nonmatching", "matching"),
@@ -262,6 +284,12 @@ async def test_producer_indexes_are_valid_root_scoped_partials(
             (_VANILLA, _STEP_NODE, _TERMINAL_ROOT, _MARKED_LIVE_ROOT),
             _MARKED_TERMINAL_ROOT,
             id="terminal-pending-excludes-unmarked-terminal-and-marked-live-roots",
+        ),
+        pytest.param(
+            _TERMINAL_STATUS_INDEX,
+            (_VANILLA, _STEP_NODE, _TERMINAL_ROOT, _MARKED_LIVE_ROOT),
+            _MARKED_TERMINAL_ROOT,
+            id="terminal-pending-status-excludes-unmarked-terminal-and-marked-live-roots",
         ),
     ],
 )

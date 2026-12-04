@@ -28,10 +28,13 @@ from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.settings import WorkerSettings
 from taskq.worker.run import register_worker
 from taskq.workflows import (
+    ExecutionPolicy,
     FlowRunner,
     Promise,
     Refine,
+    RunTerminalEvent,
     StepContext,
+    TerminalEffect,
     WorkflowApp,
     build,
     loop,
@@ -40,6 +43,7 @@ from taskq.workflows import (
 from taskq.workflows._childflow import (
     _ANCESTOR_CHAIN_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: regression pin on malformed jsonb ancestor stamps.
 )
+from taskq.workflows._effects import RUN_TERMINAL_EFFECT_STEP_KEY
 from taskq.workflows._run_reservations import (
     _reclaim_dead_run_slots_on,  # pyright: ignore[reportPrivateUsage]  # Why: exercised directly under SET LOCAL enable_indexscan = off.
     acquire_run_reservations,
@@ -133,7 +137,11 @@ async def _seed_running_node(
 
 
 def _guarded_app(
-    name: str, buckets: tuple[str, ...], *, nodes: tuple[str, ...] = ("leaf",)
+    name: str,
+    buckets: tuple[str, ...],
+    *,
+    nodes: tuple[str, ...] = ("leaf",),
+    on_terminal: TerminalEffect | None = None,
 ) -> WorkflowApp:
     """A workflow whose whole run is strictly exclusive on *buckets*, wired as
     a linear chain over *nodes* (one or two plain leaves)."""
@@ -147,7 +155,7 @@ def _guarded_app(
     async def follower(ctx: StepContext, previous: _LeafOut) -> _LeafOut:
         return _LeafOut()
 
-    @app.workflow(name, run_reservations=buckets)  # pyright: ignore[reportArgumentType]  # Why: a tuple of bucket names is the declaration; the ignore only silences the object-typed helper.
+    @app.workflow(name, run_reservations=buckets, on_terminal=on_terminal)  # pyright: ignore[reportArgumentType]  # Why: a tuple of bucket names is the declaration; the ignore only silences the object-typed helper.
     def flow() -> Promise[object]:
         head = step(leaf, key=nodes[0])
         if len(nodes) == 1:
@@ -610,6 +618,68 @@ async def test_finalising_the_last_node_frees_the_seat_and_terminalises_the_root
             "every hold column reads NULL once the seat is free — a surviving "
             "acquired_at is the hold-age display's stale lie"
         )
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket)
+
+
+async def test_a_hooked_run_frees_its_reservation_and_delivers_its_hook(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
+) -> None:
+    """The shared eager finish preserves both run-scoped obligations.
+
+    A hooked, reservation-guarded run must not trade one guarantee for the
+    other: its last ordinary node releases the run seat and writes/drains the
+    terminal intent through the same production claim tail.
+    """
+    suffix = _suffix()
+    bucket = f"eager-hook-{suffix}"
+    name = f"run_reservation_eager_hook_{suffix}"
+    received: list[RunTerminalEvent] = []
+
+    async def on_terminal(ctx: StepContext, event: RunTerminalEvent) -> None:
+        received.append(event)
+
+    app = _guarded_app(
+        name,
+        (bucket,),
+        on_terminal=TerminalEffect(
+            body=on_terminal,
+            policy=ExecutionPolicy(actor="wf", queue="default"),
+        ),
+    )
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    worker_id = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+    await _seed_actor_config(wf_conn, wf_schema)
+    try:
+        await acquire_run_reservations(
+            wf_pool, _wsql(wf_schema), flow_id=claim.flow_id, buckets=[_bucket(wf_schema, bucket)]
+        )
+
+        assert (
+            await _run_node_as_fleet(wf_pool, wf_schema, app.get(name), claim.flow_id, worker_id)
+            == "succeeded"
+        )
+        assert await _root_status(wf_conn, wf_schema, claim.flow_id) == "succeeded"
+        assert await _run_shape(wf_conn, wf_schema, claim.flow_id) == [], (
+            "the hooked run's last node did not release its reservation"
+        )
+        intents = await wf_conn.fetch(
+            f'SELECT delivered FROM "{wf_schema}".wf_outbox '  # noqa: S608
+            "WHERE flow_id = $1 AND consumer_step_key = $2",
+            claim.flow_id,
+            RUN_TERMINAL_EFFECT_STEP_KEY,
+        )
+        assert len(intents) == 1 and intents[0]["delivered"] is True
+
+        assert (
+            await _run_node_as_fleet(wf_pool, wf_schema, app.get(name), claim.flow_id, worker_id)
+            == "succeeded"
+        )
+        assert len(received) == 1
+        assert received[0].flow_id == claim.flow_id
+        assert received[0].outcome == "succeeded"
+        assert received[0].run_epoch == 1
     finally:
         await _drop_buckets(wf_conn, wf_schema, bucket)
 

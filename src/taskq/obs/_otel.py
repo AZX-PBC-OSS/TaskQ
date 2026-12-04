@@ -3668,7 +3668,7 @@ get_meter().create_observable_gauge(
         "Terminal runs whose on_terminal hook has not yet written its durable "
         "outbox intent, by the run's terminal status. Each status is exact below "
         "1000 and reads 1000 at or above that cap (a lower bound), sampled "
-        "through jobs_wf_root_retention_idx so a settlement "
+        "through jobs_wf_on_terminal_pending_status_idx so a settlement "
         "outage cannot make every worker scan the whole backlog. The companion "
         "oldest-age gauge remains exact. A steady non-zero depth is a "
         "healthy pipeline (arrivals and settlements tracking each other); a "
@@ -3680,7 +3680,7 @@ get_meter().create_observable_gauge(
         "which comes from the same sample. A failed sample yields no data "
         "point instead of a zero."
     ),
-    unit="{hook}",
+    unit="1",
     callbacks=[_observe_terminal_hooks_pending],
 )
 

@@ -299,11 +299,12 @@ async def release_run_slots_if_drained(
     a run that declared ``on_terminal`` — the three declarations whose finishing
     must not wait for the leader's next tick.
 
-    A store or transport failure here is reported and swallowed: the run's
-    terminal has already committed, its hook's durable backstop is the leader's
-    settlement arm, so a transient fault must not turn a committed node terminal
-    into a worker-level error. A programming error is NOT swallowed — it would
-    otherwise hide behind a warning forever while the seat leaked.
+    A store or transport failure here is reported and swallowed: the node's
+    terminal has already committed, and any uncommitted root/seat/hook work rolls
+    back atomically. The leader's maintenance, reclaim, and settlement arms are
+    the durable backstops, so a transient fault must not turn a committed node
+    terminal into a worker-level error. A programming error is NOT swallowed —
+    it would otherwise hide behind a warning forever while the seat leaked.
     """
     from taskq.workflows._effects import (
         deliver_settled_terminal_intents,

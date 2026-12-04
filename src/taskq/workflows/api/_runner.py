@@ -36,9 +36,9 @@ Module map:
 * ``_runner`` (this module) — driving loop: create, dispatch,
   finalize-success, args/codec resolution, cancel, and reads.
 
-The public surface is UNCHANGED (a pure structural refactor): the same
-``FlowRunner``/``StepContext``/``WorkflowRunError`` importable from here,
-the same methods, the same rows.
+The public surface re-exports ``FlowRunner``/``StepContext``/
+``WorkflowRunError`` from here; the concern modules keep the implementation
+split readable without creating a second execution semantics.
 """
 
 from __future__ import annotations

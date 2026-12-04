@@ -1652,7 +1652,9 @@ cannot name a bucket from a declaration with no payload, so it is refused at the
 declaration door (`WorkflowPolicyError`) and re-proved at compile
 (`E25-run-terminal-effect`). A workflow declaring a hook stamps
 `required_worker_schema = 4` on its runs, so a pre-4 worker never claims a run
-whose hook it cannot settle; the two-stage rollout is in
+whose hook it cannot settle. Direct in-process execution (`drive(execute=True)`
+or `run(execute=True)`) refuses the guarded run too; use capable fleet workers.
+The two-stage rollout is in
 [Upgrading](upgrading.md#run-level-terminal-hook-workflow-schema-4).
 Retention holds a terminal root whose hook has not been settled yet, preserving
 the root's identity and binding template until the durable intent exists. It

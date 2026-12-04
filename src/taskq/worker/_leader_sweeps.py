@@ -2702,40 +2702,38 @@ _QUERY_CHAIN_BARRIERS_ARMED_SQL_TEMPLATE = (
 )
 # The run-level terminal hook backlog: per-status depth and the oldest age,
 # from ONE bounded statement so both operands describe the same instant. Each
-# status contributes its oldest SAMPLE_CAP rows through the root-retention
-# index's (status, finished_at) ordering; the
-# global oldest is still exact because it is necessarily in its own status's
-# sample. A capped depth is a lower bound, never an under-count, while the age
-# keeps growing even after every status reaches the cap. Bounding the samples
-# matters most during a settlement outage: the gauge must not make every worker
-# scan the growing backlog it exists to expose.
+# status contributes its oldest SAMPLE_CAP rows through
+# ``jobs_wf_on_terminal_pending_status_idx``'s (status, finished_at, id)
+# ordering, so a slice visits unsettled roots only; the global oldest is still
+# exact because it is necessarily in its own status's sample. A capped depth is
+# a lower bound, never an under-count, while the age keeps growing even after
+# every status reaches the cap. Bounding the samples matters most during a
+# settlement outage: the gauge must not make every worker scan the growing
+# backlog it exists to expose, nor the settled history behind it.
 _TERMINAL_HOOK_BACKLOG_SAMPLE_CAP: Final[int] = 1000
-
-
-def _terminal_hook_status_sample_sql(status: str) -> str:
-    """One literal-status, index-ordered slice of the bounded backlog sample."""
-    return (
-        "(SELECT '" + status + '\'::"{schema}".job_status AS status, j.finished_at\n'
-        'FROM "{schema}".jobs j\n'
-        "WHERE j.step_key = '__flow__'\n"
-        "  AND j.status = '"
-        + status
-        + '\'::"{schema}".job_status\n'
-        # The marker is the settlement writer's own key (``taskq.constants``).
-        + "  AND j.metadata->>'"
-        + WF_ON_TERMINAL_PENDING_KEY
-        + "' = 'true'\n"
-        "ORDER BY j.finished_at, j.id\n"
-        f"LIMIT {_TERMINAL_HOOK_BACKLOG_SAMPLE_CAP})"
-    )
 
 
 _QUERY_TERMINAL_HOOKS_BACKLOG_SQL_TEMPLATE = (
     "WITH status_samples AS (\n"  # noqa: S608  # Why: interpolations are the validated schema identifier, fixed terminal-status literals, and the module-level integer sample cap; every other value is database-owned.
-    + " UNION ALL ".join(
-        _terminal_hook_status_sample_sql(status) for status in sorted(TERMINAL_STATUSES)
-    )
-    + ")\n"
+    "SELECT s.status, sample.finished_at\n"
+    "FROM (VALUES "
+    + ", ".join(f"('{status}'::\"{{schema}}\".job_status)" for status in sorted(TERMINAL_STATUSES))
+    + ") AS s(status)\n"
+    "CROSS JOIN LATERAL (\n"
+    'SELECT j.finished_at FROM "{schema}".jobs j\n'
+    "WHERE j.step_key = '__flow__'\n"
+    "  AND j.status = s.status\n"
+    # The marker is the settlement writer's own key (``taskq.constants``),
+    # tested in the containment form that IS the pending indexes' predicate —
+    # an ``->>`` comparison matches neither, so the planner cannot prove the
+    # partial index and falls back to a status scan of settled history.
+    "  AND j.metadata @> '{{\"" + WF_ON_TERMINAL_PENDING_KEY + "\": true}}'::jsonb\n"
+    # The outer status is a variable to the planner, so the status-led index
+    # supplies this ordering and the LIMIT cannot walk another status first.
+    "ORDER BY j.status, j.finished_at, j.id\n"
+    f"LIMIT {_TERMINAL_HOOK_BACKLOG_SAMPLE_CAP}\n"
+    ") sample\n"
+    ")\n"
     "SELECT status::text AS status, count(*)::int AS pending,\n"
     "       EXTRACT(EPOCH FROM (clock_timestamp() - min(finished_at)))::float8 AS oldest_age_s\n"
     "FROM status_samples\n"

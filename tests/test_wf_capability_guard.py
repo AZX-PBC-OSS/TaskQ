@@ -588,9 +588,10 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # the child/workflow tables, 12 for the queue alone); 45_01..45_04
         # each add one of the chain barrier's four index-only access paths, a
         # single build per file so no second table's work waits behind a
-        # transactional index build; 46_01..46_03 each add one producer-edge
-        # access path (the active-run count, the windowed-dedupe preflight, and
-        # the unsettled terminal-hook probe) over the root population only.
+        # transactional index build; 46_01..46_04 each add one producer-edge
+        # access path (the active-run count, the windowed-dedupe preflight, the
+        # unsettled terminal-hook probe, and that population keyed by status
+        # for the backlog sampler) over the root population only.
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
@@ -617,6 +618,7 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.46_01:pre",
             "01.00.46_02:pre",
             "01.00.46_03:pre",
+            "01.00.46_04:pre",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608

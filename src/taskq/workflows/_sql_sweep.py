@@ -875,8 +875,8 @@ __released_run_slots__-- The caller reads TWO scalars in one round trip: the tru
 -- RETURNING f.id here handed the caller the FIRST reaped row's UUID, and
 -- ``int(uuid)`` converts the 128-bit identity into a garbage row-count — a
 -- hash fragment — straight into ``taskq.sweep.rows``'s sample) and the
--- reaped ids, so the caller can settle each run's level hook in this same
--- transaction.
+-- reaped ids, so the caller can settle each run's run-level terminal hook in
+-- this same transaction.
 SELECT count(*)::int AS reaped,
        COALESCE(array_agg(id), '{}'::uuid[]) AS reaped_ids
 FROM reaped

@@ -15,6 +15,9 @@
 -- (status, finished_at) key set; predicating on metadata at its scan site would
 -- defeat its index-only property.
 --
+-- 01.00.46_04_pre keys this same population (status, finished_at, id) for the
+-- backlog gauges' per-status slices; this index stays the global due-order walk.
+--
 -- LOCK SCOPE. Plain CREATE INDEX inside the runner's per-file transaction: the
 -- build takes a SHARE lock on "jobs" held to COMMIT, one build per file. No
 -- ALTER TABLE. Re-running the file is idempotent (IF NOT EXISTS). On a very

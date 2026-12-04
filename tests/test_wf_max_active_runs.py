@@ -295,6 +295,7 @@ async def test_capped_retry_completes_an_interrupted_create(
         wf_conn, runner.wsql, entry=FlowStandIn(name), run_key="orphan:retry"
     )
     assert orphan.created and await _active_roots(wf_conn, wf_schema, name) == 1
+    assert await _root_status(wf_conn, wf_schema, orphan.flow_id) == "pending"
 
     replay = await runner.create_flow(run_key="orphan:retry")
     assert replay.flow_id == orphan.flow_id
