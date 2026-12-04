@@ -9,7 +9,7 @@ rows (flattening for ``gather`` and failing closed if parent detail rows are
 missing), rather than silently handing callers the 64 KiB prefix.
 
 The same fail-closed contract covers rows with no durable value at all — a
-result the retention sweep nulled, or one an operator retry re-pended — the
+result the retention sweep nulled, or one a direct re-pend staged — the
 codec's malformed-row doors (a non-list prefix, a marker that is not a positive
 int, a non-object result, an over-count), the one-level flatten's empty-list
 boundary, and the per-read memo that keeps a shared truncated subtree to one
@@ -26,7 +26,6 @@ import pytest
 from pydantic import BaseModel, RootModel
 
 from taskq.backend._protocol import JobId
-from taskq.backend._sql_templates import render as render_backend_sql
 from taskq.backend.postgres import PostgresBackend
 from taskq.workflows import (
     ChildCancelled,
@@ -977,8 +976,9 @@ async def _child_handle(
 
 
 async def _re_pend_first_item(wf_pool: asyncpg.Pool, wf_schema: str, flow_id: JobId) -> None:
-    """The row shape ``Backend.retry_job`` writes for an operator re-run:
-    ``status='pending'``, ``result=NULL``, ``result_expires_at=NULL``."""
+    """Directly stage a re-pended parent: ``status='pending'``, ``result=NULL``,
+    ``result_expires_at=NULL``. Generic retry no longer writes this graph-node
+    shape; the workflow node retry owns a failed node's re-arm."""
     async with wf_pool.acquire() as conn:
         await conn.execute(
             render_sql(
@@ -1081,68 +1081,6 @@ async def test_parent_result_expired_flag_is_never_null(
             )
     finally:
         await _un_re_pend_first_item(wf_pool, wf_schema, flow_id)
-
-
-@pytest.mark.integration
-async def test_re_pended_parent_through_the_retry_verb_fails_closed(
-    wf_pool: asyncpg.Pool,
-    wf_schema: str,
-) -> None:
-    """The same shape through the production writer: ``Backend.retry_job``.
-
-    The retry verb is a documented operator action with no workflow-row
-    exclusion, so its row shape must fail closed at the read rather than
-    fabricate an item in a declared ``list[...]``.
-    """
-    app = WorkflowApp()
-
-    @app.workflow("pin_retry_verb_map_join")
-    def wf_def() -> Promise[object]:
-        return build(map_source(step(_emit_indices, _RangeIn(), key="src"), _expand_item))
-
-    runner = FlowRunner(app.get("pin_retry_verb_map_join"), wf_pool, wf_schema)
-    claim = await runner.create_flow()
-    assert await runner.drive(claim.flow_id, until="terminal", max_ticks=4000) == "terminal"
-    await _assert_row_truncated(wf_pool, wf_schema, claim.flow_id, "src.join", _TOTAL_ITEMS)
-
-    item_sql = render_sql(
-        "SELECT id FROM {schema}.jobs WHERE (metadata->>'flow_id')::uuid = $1 "
-        "AND step_key = 'src.item' AND map_index = 0",
-        wf_schema,
-    )
-    async with wf_pool.acquire() as conn:
-        item_id = await conn.fetchval(item_sql, claim.flow_id)
-    assert item_id is not None, "the map item row is missing"
-
-    async with wf_pool.acquire() as conn:
-        retried = await conn.fetchrow(render_backend_sql(wf_schema).retry_job, item_id)
-    assert retried is not None, "retry_job refused the terminal item row"
-    try:
-        async with wf_pool.acquire() as conn:
-            repended = await conn.fetchrow(
-                render_sql(
-                    "SELECT id, status, result, result_expires_at FROM {schema}.jobs WHERE id = $1",
-                    wf_schema,
-                ),
-                item_id,
-            )
-        assert repended is not None
-        assert repended["status"] == "pending", dict(repended)
-        assert repended["result"] is None and repended["result_expires_at"] is None, dict(repended)
-        with pytest.raises(WorkflowResultDetailUnavailableError, match="result TTL has expired"):
-            await runner.result(claim.flow_id)
-    finally:
-        # The re-pended row is this pin's own staged state; the shared
-        # fixture's status-truth teardown owns the invariant that a flow
-        # reporting 'succeeded' holds no live row.
-        async with wf_pool.acquire() as conn:
-            await conn.execute(
-                render_sql("DELETE FROM {schema}.wf_edge WHERE parent_id = $1", wf_schema),
-                item_id,
-            )
-            await conn.execute(
-                render_sql("DELETE FROM {schema}.jobs WHERE id = $1", wf_schema), item_id
-            )
 
 
 @pytest.mark.integration

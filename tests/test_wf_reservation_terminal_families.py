@@ -8,11 +8,12 @@ sweep, the early-Exit skip, the fail-closed cascade's peer cancel, the
 bulk cancel, the batch abort, the force actor deregistration)
 terminalized WITHOUT removing ``wf_emit_reservation`` — a terminal row
 kept charging its width against the run's derived capacity forever —
-and the manual re-arm (``retry_job``) re-pended a terminal row WITH its
-key (the derived observation then reported the stale width as live
-reservation charge), while a cancelled exact park re-armed to a pending
-row still carrying the full park marker was unclaimable by the real
-node claim and uncountable by the real claimable-nodes read — the
+and the manual re-arm — the generic ``retry_job`` for an exempt leaf, the
+``retry_workflow_node`` CAS for a graph node — re-pended a terminal row
+WITH its key (the derived observation then reported the stale width as
+live reservation charge), while a cancelled exact park re-armed to a
+pending row still carrying the full park marker was unclaimable by the
+real node claim and uncountable by the real claimable-nodes read — the
 operator's Retry reporting success and leaving a permanently stuck row.
 
 Contract §2.4: every terminal family removes the key in the winning
@@ -190,11 +191,12 @@ async def test_peer_cancel_terminal_removes_the_reservation_key(
 async def test_manual_rearm_strips_key_and_park_marker_and_restores_claimability(
     wf_conn: asyncpg.Connection, wf_schema: str
 ) -> None:
-    """The manual re-arm (retry_job) strips the reservation key AND the
-    park marker family, restoring an ORDINARY claimable live row — the
-    cancelled exact park is claimable by the real node claim and counted
-    by the real claimable-nodes read (the pre-fix behavior: claim None,
-    claimable 0, forever)."""
+    """The manual re-arm strips the reservation key AND the park marker family,
+    restoring an ordinary claimable live row on the workflow rows the generic
+    retry still owns (the exempt post-terminal leaves) — the cancelled exact
+    park is claimable by the real node claim and counted by the real
+    claimable-nodes read (the pre-fix behavior: claim None, claimable 0,
+    forever)."""
     from taskq.backend._sql_templates import render as render_backend_sql
     from taskq.workflows.api._sql_runner import (
         CLAIMABLE_NODES_SQL_TEMPLATE,
@@ -205,13 +207,17 @@ async def test_manual_rearm_strips_key_and_park_marker_and_restores_claimability
     wsql = _wsql(wf_schema)
     backend_sql = render_backend_sql(wf_schema)
 
-    # ── arm 1: a FAILED reserved row re-armed → ordinary pending, no key ──
+    # ── arm 1: a FAILED reserved exempt leaf re-armed → pending, no key ──
     flow = JobId(new_uuid())
     await _seed_flow_root(wf_conn, wf_schema, flow)
     job = await _seed_reserved(wf_conn, wf_schema, flow, "source", "pending", width=7)
+    # The generic retry owns exempt obligations only: a graph node is re-armed
+    # by the workflow retry door, so this row is the post-terminal leaf shape.
     await wf_conn.execute(
-        f"UPDATE \"{wf_schema}\".jobs SET status = 'failed', "
-        "finished_at = clock_timestamp() WHERE id = $1",
+        f'UPDATE "{wf_schema}".jobs SET status = $$failed$$, '
+        "finished_at = clock_timestamp(), "
+        "metadata = metadata || '{\"wf_after_terminal_effect\": true}'::jsonb "
+        "WHERE id = $1",
         job,
     )
     retried = await wf_conn.fetchrow(backend_sql.retry_job, job)
@@ -223,15 +229,16 @@ async def test_manual_rearm_strips_key_and_park_marker_and_restores_claimability
     assert "wf_emit_reservation" not in _meta(row["metadata"]), row
     obs = await wf_conn.fetchrow(wsql.emit_capacity_observation, flow, None)
     assert obs is not None and (int(obs["live_rows"]), int(obs["reservations"])) == (1, 0), (
-        "the re-armed row is an ordinary live row: charge 1, no reservation"
+        "the re-armed row is a live row: charge 1, no reservation"
     )
 
-    # ── arm 2: a CANCELLED EXACT PARK re-armed → claimable pending ──
+    # ── arm 2: a CANCELLED EXACT PARK (exempt leaf) re-armed → claimable pending ──
     flow2 = JobId(new_uuid())
     await _seed_flow_root(wf_conn, wf_schema, flow2)
     park = JobId(new_uuid())
     park_meta = {
         "flow_id": str(flow2),
+        "wf_after_terminal_effect": True,
         "blocking_reason": "backpressure",
         "emit_cursor": {"page": 0},
         "wf_deferral": {"signal": "EmitBackpressure", "consume_budget": False, "attempt": 0},
@@ -273,9 +280,6 @@ async def test_manual_rearm_strips_key_and_park_marker_and_restores_claimability
     ):
         assert banned not in meta2, (banned, meta2)
 
-    # THE CLAIMABILITY: the real node claim claims the re-armed row (the
-    # claim's own RETURNING pair proves the claim happened); the real
-    # claimable-nodes read counts it.
     # THE CLAIMABILITY: the real claimable-nodes read counts the re-armed
     # row, and the real node claim claims it (the claim's own RETURNING
     # pair proves the claim happened).

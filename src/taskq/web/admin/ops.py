@@ -29,7 +29,11 @@ from taskq.cron import (
     compute_next_fire_after,
     resolve_payload,
 )
-from taskq.exceptions import BackpressureError, SingletonCollisionError
+from taskq.exceptions import (
+    BackpressureError,
+    SingletonCollisionError,
+    WorkflowRetryRequiredError,
+)
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.web._pool import BoundedPool
@@ -705,8 +709,14 @@ def register(router: APIRouter) -> None:
         # arbiter. A False means the row left a retryable state between the
         # two (a concurrent claim or transition won the race), or the spent
         # attempt sits at the smallint ceiling, so the write applied to
-        # nothing and the operator must hear conflict, not success.
-        retried = await backend.retry_job(JobId(job_id))
+        # nothing and the operator must hear conflict, not success. A workflow
+        # graph node or `__flow__` root is a refusal with an owner: the
+        # backend names the run and the retry door, and the route reports it
+        # as the same conflict rather than a generic busy-row 409.
+        try:
+            retried = await backend.retry_job(JobId(job_id))
+        except WorkflowRetryRequiredError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
         if not retried:
             raise HTTPException(status_code=409, detail="Job is not in a retryable state")
 

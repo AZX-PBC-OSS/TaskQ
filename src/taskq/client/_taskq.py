@@ -1447,13 +1447,24 @@ class TaskQ:
         every terminal status is a valid source (an operator re-run is
         "run this again", including after a success), non-terminal
         statuses are refused, and the attempt counter is not reset.
+
+        Workflow rows are re-armed as a run's node, never generically: a
+        workflow graph node or ``__flow__`` root raises
+        :class:`~taskq.exceptions.WorkflowRetryRequiredError` without writing
+        anything, naming the run and the workflow retry door it belongs to.
+        That door re-arms only a ``failed`` node in a non-cancelled run; other
+        terminal node states, cancelled runs, and roots require a new run.
+        ``wf_after_terminal_effect`` leaves, ``loop.escalation`` rows, and
+        vanilla jobs carrying a coincidental ``metadata.flow_id`` are retried
+        here like any other row.
+
         Returns ``False`` when the job was not in a retryable state, the
         spent attempt sits at the smallint ceiling, **or the job id does
-        not exist** — the three cases are indistinguishable here by
-        design (the operation is a single conditional UPDATE); when a
-        ``False`` could mean a typo'd id rather than a busy job, check
-        existence first with :meth:`get`. The same conflict surfaces as
-        a 409 on the admin route.
+        not exist** — those cases are indistinguishable here by design
+        (the operation is a single conditional UPDATE); when a ``False``
+        could mean a typo'd id rather than a busy job, check existence
+        first with :meth:`get`. The same conflict surfaces as a 409 on the
+        admin route.
         """
         return await self._require_open().backend.retry_job(job_id)
 

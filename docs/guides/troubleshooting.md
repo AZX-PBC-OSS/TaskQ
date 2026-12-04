@@ -243,7 +243,7 @@ Check container/OS logs for OOM kills or SIGKILL on the worker host.
 ### Fix
 
 - **OOM kills:** increase the container memory limit or reduce `TASKQ_MAX_CONCURRENCY`.
-- **Retry crashed jobs:** use `taskq job retry`, the embedded admin UI's Retry button (`TASKQ_ADMIN_ACTIONS_ENABLED=true`; the standalone `taskq ui serve`'s button answers 503 — no Backend there), or `backend.retry_job()`.
+- **Retry crashed jobs:** use `taskq job retry`, the embedded admin UI's Retry button (`TASKQ_ADMIN_ACTIONS_ENABLED=true`; the standalone `taskq ui serve`'s button answers 503 — no Backend there), or `backend.retry_job()`. A workflow graph node or `__flow__` root is not this verb's: it raises `WorkflowRetryRequiredError`. A crashed node is not re-armable (`taskq flows retry` / `retry_workflow_node` accepts only `failed` nodes), so start a new run; a root requires a new run too.
 - **Prevent recurrence:** set `retry_kind="transient"` with appropriate `max_attempts` so the sweep re-pends instead of crashing. The reclaim sweep is **leader-only** (it runs in the leader's sweep loop, every `TASKQ_SWEEP_INTERVAL`); its SQL keeps `FOR UPDATE SKIP LOCKED` so it stays row-safe if a sweep is ever run concurrently, e.g. two leaders of the same schema during a rolling deploy across the advisory-lock rename.
 
 ---
@@ -283,7 +283,7 @@ Check whether the actor suppresses `asyncio.CancelledError`: a `try/except async
 - **Always re-raise `asyncio.CancelledError`:** never swallow it. Let it propagate so the consumer can call `mark_cancelled`.
 - **Check cancellation boundaries:** ensure the actor observes `ctx.cancellation_requested` at natural loop boundaries. For single long `await` calls, use `ctx.cancel_event.wait()`.
 - **Increase grace periods:** if the actor needs more cleanup time, raise `TASKQ_CANCELLATION_GRACE_PERIOD` and `TASKQ_CLEANUP_GRACE_PERIOD`. Constraints: `cancellation + cleanup < lock_lease` and `< termination_grace_period - 5.0`.
-- **Re-running an abandoned job:** `abandoned` jobs: an operator cancel the actor did not honour within the cancellation and cleanup grace periods, so the worker gave up on the attempt (not a worker restart: that releases the job as `pending`/`scheduled`, see below), can be retried via `backend.retry_job()` or the admin UI's Retry button, the same as `failed`, `crashed`, `cancelled`, and `succeeded` jobs. Only a `running` job (a live attempt) or one already queued as `pending`/`scheduled` is refused.
+- **Re-running an abandoned job:** `abandoned` jobs: an operator cancel the actor did not honour within the cancellation and cleanup grace periods, so the worker gave up on the attempt (not a worker restart: that releases the job as `pending`/`scheduled`, see below), can be retried via `backend.retry_job()` or the admin UI's Retry button, the same as `failed`, `crashed`, `cancelled`, and `succeeded` jobs. A `running` job (a live attempt), one already queued as `pending`/`scheduled`, and a workflow graph node or `__flow__` root are refused. An abandoned workflow node is not re-armable (`retry_workflow_node` / `taskq flows retry` accepts only `failed` nodes), so start a new run; a root requires a new run too.
 
 ### Shutdown never lands here: read `interrupt_count` instead
 

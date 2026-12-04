@@ -33,7 +33,7 @@ ways. Mixing them up is the most common integration bug:
 | `TaskQ.get` / `get_row` | returns `None` (jobs table first, then the archive tier) |
 | `TaskQ.cancel` / `JobHandle.cancel` | raises `KeyError` carrying the job id — a typo'd id and a pruned job are indistinguishable |
 | `TaskQ.stream` | raises `KeyError` at the opening read **and** if the row is pruned mid-stream (it cannot fabricate the promised terminal event) |
-| `TaskQ.retry_job` | returns `False` — a nonexistent id, a non-terminal status, and the attempt-ceiling conflict are all the same `False` by design |
+| `TaskQ.retry_job` | returns `False` — a nonexistent id, a non-terminal status, and the attempt-ceiling conflict are all the same `False` by design. A workflow graph node or `__flow__` root is not this verb's and raises `WorkflowRetryRequiredError`. `retry_workflow_node` re-arms only a `failed` node in a non-cancelled run; other terminal node states, cancelled runs, and roots require a new run |
 | `wait_for_batch` (foreign/typo'd batch id) | raises `EmptyBatchError` ("is empty or unknown to this client") — pass `on_empty="ok"` when an empty batch is legitimate |
 
 `enqueue` performs **no actor-registration check**: a ref whose actor no

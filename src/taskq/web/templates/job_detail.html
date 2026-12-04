@@ -69,6 +69,25 @@
             {% endif %}
             {% endif %}
             {% if job.status in terminal_statuses and not is_archived %}
+            {% if workflow_retry_required %}
+            {# A workflow row is re-run as a node, never by the generic verb:
+               the retry route refuses these rows, so offering the form would
+               be a dead button. A root has no node retry — a new run is the
+               route — while a graph node names the verb that re-arms it. #}
+            <div class="text-sm text-slate-600 dark:text-slate-400 max-w-xs text-right">
+                This job is {% if job.step_key == '__flow__' %}the root of{% else %}part of{% endif %}
+                workflow run
+                <a href="{{ base_path }}/workflows/{{ workflow_run_id }}"
+                   class="text-blue-600 dark:text-blue-400 hover:underline">{{ workflow_run_id }}</a>.
+                {% if job.step_key == '__flow__' %}
+                A run root is not retried as a node — start a new run instead.
+                {% else %}
+                For a failed node in a non-cancelled run, re-run it with
+                <code>taskq flows retry {{ workflow_run_id }} {{ job.step_key }}</code>.
+                Other terminal node states and cancelled runs require a new run.
+                {% endif %}
+            </div>
+            {% else %}
             <form method="post" action="{{ base_path }}/jobs/{{ job.id }}/retry" class="inline">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <button type="submit"
@@ -77,6 +96,7 @@
                     Retry Job
                 </button>
             </form>
+            {% endif %}
             {% endif %}
             {% endif %}
         </div>

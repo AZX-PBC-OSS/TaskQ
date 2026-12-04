@@ -209,7 +209,7 @@ from taskq.constants import (
     require_schema,
     wake_channel,
 )
-from taskq.exceptions import WorkflowCancellationRequiredError
+from taskq.exceptions import WorkflowCancellationRequiredError, WorkflowRetryRequiredError
 from taskq.obs import (
     get_logger,
     log_cancel_phase_change,
@@ -1120,6 +1120,18 @@ class PostgresBackend:
             async with conn.transaction():
                 rec = await conn.fetchrow(self._sql.retry_job, job_id)
                 if rec is None:
+                    # The guarded UPDATE matched nothing. A row the workflow
+                    # ownership partition reserves is a refusal with an owner,
+                    # not the historical indistinguishable ``False``: classify
+                    # it on the same connection and transaction the empty write
+                    # used (the happy path stays a single statement).
+                    refusal = await conn.fetchrow(self._sql.retry_refusal_diagnostic, job_id)
+                    if refusal is not None and refusal["is_workflow_excluded"]:
+                        raise WorkflowRetryRequiredError(
+                            job_id=job_id,
+                            step_key=refusal["step_key"],
+                            flow_id=refusal["flow_ref"],
+                        )
                     return False
                 await conn.execute(
                     self._sql.wake_notify,

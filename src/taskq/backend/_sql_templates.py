@@ -42,6 +42,7 @@ from taskq.backend._sql_fragments import (
     PROGRESS_MERGE_SQL,
     WORKFLOW_CANCEL_EXCLUDED_ROW_SQL,
     WORKFLOW_NODE_ROW_SQL,
+    WORKFLOW_RETRY_EXCLUDED_ROW_SQL,
 )
 from taskq.constants import (
     BUDGET_EXHAUSTED_MESSAGE,
@@ -278,6 +279,11 @@ class SqlTemplates:
 
     # ── Admin operations ───────────────────────────────────────────
     retry_job: str
+    # The cold diagnostic the retry's empty result runs: it classifies the row
+    # the guarded UPDATE refused, so the backend can raise the workflow
+    # refusal instead of the indistinguishable ``False``. Never on the happy
+    # path (the retry stays one statement plus one wake notify).
+    retry_refusal_diagnostic: str
 
     # ── COPY FROM column lists ─────────────────────────────────────
     copy_enqueue_columns: tuple[str, ...]
@@ -2347,6 +2353,16 @@ WITH retried AS (
             - 'wf_not_draining'
             - 'cancel_phase' - 'peer_cancel'
     WHERE id = $1
+      -- THE OWNERSHIP PARTITION: a workflow graph node or `__flow__` root is
+      -- the workflow retry door's to re-arm. A generic re-pend here would skip
+      -- the root FOR UPDATE serialization, the closure/barrier reopen, the
+      -- failed_parent clear, the prior-epoch settlement, and the run_epoch
+      -- advance -- so the node comes back pending while its run still counts
+      -- it settled, or the dispatch root-existence fence refuses it forever.
+      -- The loop escalation row stays generic (its dispatch exemption is
+      -- inside the root-existence fence), as do wf_after_terminal_effect
+      -- leaves and vanilla rows carrying a coincidental metadata.flow_id.
+      AND NOT {WORKFLOW_RETRY_EXCLUDED_ROW_SQL}
       -- An operator re-run is "run this again", so every state a job can
       -- come to rest in is a valid source, including 'succeeded' (the
       -- replay path after a bad deploy: the status records that the actor
@@ -2378,6 +2394,18 @@ reopened AS (
     RETURNING id
 )
 SELECT id, batch_id, EXISTS (SELECT 1 FROM reopened) AS reopened_batch FROM retried""",
+            # The retry's cold diagnostic: runs ONLY when the guarded UPDATE
+            # matched no row, on the same connection and transaction, so the
+            # classification stays beside the write arbiter without another
+            # checkout. It projects the partition rather than re-deciding it in
+            # Python, the same shape cancel_request's template takes; ``flow_ref``
+            # falls back to the root's own id for a ``__flow__`` root carrying no
+            # metadata link.
+            retry_refusal_diagnostic=f"""\
+SELECT step_key,
+       COALESCE(metadata->>'flow_id', id::text) AS flow_ref,
+       {WORKFLOW_RETRY_EXCLUDED_ROW_SQL} AS is_workflow_excluded
+FROM "{s}".jobs WHERE id = $1""",
             # ── COPY FROM column lists ─────────────────────────────────
             copy_enqueue_columns=COPY_ENQUEUE_COLUMNS,
             supports_on_conflict_do_select=False,

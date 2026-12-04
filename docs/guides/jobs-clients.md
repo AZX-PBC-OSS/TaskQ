@@ -127,6 +127,14 @@ the raw client does not carry: the lifecycle (`open()` / `close()`),
 shows `tq.some_method(...)`, the call works on both faces unless it is
 one of those.
 
+`tq.retry_job(job_id)` re-pends a terminal vanilla job. A workflow graph node or
+the run's `__flow__` root raises `WorkflowRetryRequiredError` naming the run and
+the retry door that owns it (`retry_workflow_node` / `taskq flows retry <run_id>
+<node_key>`). That door re-arms only a `failed` node in a non-cancelled run;
+other terminal node states, cancelled runs, and roots require a new run.
+`wf_after_terminal_effect` leaves, `loop.escalation` rows, and vanilla jobs with
+a coincidental `metadata.flow_id` are re-pended as usual.
+
 ---
 
 ## `JobsClient`

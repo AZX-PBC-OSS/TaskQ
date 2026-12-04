@@ -1688,18 +1688,30 @@ async def _seed_mark(
     job_id: object,
     *,
     workflow_node: bool,
+    after_terminal: bool = False,
 ) -> None:
     """Stamp ``wf_caller_emit_hold`` on *job_id*, as the canonical workflow
-    node shape when *workflow_node* (the gate every spender reads)."""
+    node shape when *workflow_node* (the gate every spender reads).
+
+    ``after_terminal`` seeds the same node as an exempt
+    ``wf_after_terminal_effect`` leaf, one of the two workflow shapes the
+    generic retry still reaches (the other is ``loop.escalation``).
+    """
     if workflow_node:
+        metadata: dict[str, object] = {
+            "flow_id": _WORKFLOW_FLOW_ID,
+            "step_key": "source",
+            "wf_caller_emit_hold": True,
+        }
+        if after_terminal:
+            metadata["wf_after_terminal_effect"] = True
         await conn.execute(
             f'UPDATE "{schema}".jobs SET step_key = $2, fairness_key = $3, '
             "metadata = metadata || $4::jsonb WHERE id = $1",
             job_id,
             "source",
             _WORKFLOW_FLOW_ID,
-            f'{{"flow_id": "{_WORKFLOW_FLOW_ID}", "step_key": "source", '
-            '"wf_caller_emit_hold": true}',
+            json.dumps(metadata),
         )
     else:
         await conn.execute(
@@ -1751,16 +1763,23 @@ class TestCallerPageMarkEpisodeExits:
         assert node_meta["step_key"] == "source", node_meta
         assert vanilla_meta == {"app_key": "kept", "wf_caller_emit_hold": True}, vanilla_meta
 
-    async def test_retry_job_spends_the_mark_on_a_workflow_node_only(
+    async def test_retry_job_spends_the_mark_on_an_after_terminal_leaf_only(
         self, clean_jobs_app: JobsApp
     ) -> None:
+        """The generic retry's strip reaches the exempt workflow leaf, never vanilla.
+
+        A graph node is refused by the ownership partition, while an exempt
+        ``wf_after_terminal_effect`` leaf still re-arms here. Its stale
+        caller-held-page mark is spent by that re-pend, while a vanilla job
+        (whose metadata belongs to the application) keeps the coincidental key.
+        """
         deps = clean_jobs_app.deps
         backend = clean_jobs_app.backend
         schema = deps.settings.schema_name
 
         async with deps.worker_pool.acquire() as conn:
             _, node_id, vanilla_id = await _seed_running_pair(conn, schema)
-            await _seed_mark(conn, schema, node_id, workflow_node=True)
+            await _seed_mark(conn, schema, node_id, workflow_node=True, after_terminal=True)
             await _seed_mark(conn, schema, vanilla_id, workflow_node=False)
             # An operator re-runs a row that came to rest in a terminal state;
             # the mark's strip rides that re-pend.
