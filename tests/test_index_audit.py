@@ -213,7 +213,11 @@ def _assert_index_scan_with_cond(plan: str, index: str, cond_substring: str) -> 
     by that scan."""
     lines = plan.splitlines()
     for position, line in enumerate(lines):
-        if f"Index Scan using {index}" not in line and f"Bitmap Index Scan on {index}" not in line:
+        if (
+            f"Index Scan using {index}" not in line
+            and f"Index Only Scan using {index}" not in line
+            and f"Bitmap Index Scan on {index}" not in line
+        ):
             continue
         indent = len(line) - len(line.lstrip())
         for follow in lines[position + 1 :]:
@@ -1082,6 +1086,39 @@ _ARCHIVE_RETENTION = timedelta(days=365)
 _DRAINED_STATUS = "succeeded"
 _BACKLOG_STATUS = "failed"
 _PREPARE_WARMUPS = 5
+#: The columns ``_terminal_rows`` supplies; the rest of a terminal row is
+#: defaulted and no pin reads it.
+_TERMINAL_JOBS_COLS = (
+    "id",
+    "actor",
+    "queue",
+    "payload",
+    "status",
+    "finished_at",
+    "max_attempts",
+    "retry_kind",
+)
+
+
+def _terminal_rows(
+    status: str, d_from: int, d_to: int, n: int, *, now: datetime
+) -> list[tuple[UUID | str | datetime | int, ...]]:
+    """*n* terminal ``test_actor`` rows whose ``finished_at`` spreads evenly
+    over the *d_from*..*d_to*-days-ago window - inside the default retention
+    for the drained steady state, outside it for the eligible backlog."""
+    return [
+        (
+            new_uuid(),
+            "test_actor",
+            "default",
+            '{"v": 1}',
+            status,
+            now - timedelta(days=d_from + (d_to - d_from) * i // max(n - 1, 1)),
+            3,
+            "transient",
+        )
+        for i in range(n)
+    ]
 
 
 def _assert_index_cond_line(plan: str, index: str, *cond_substrings: str) -> None:
@@ -1145,45 +1182,17 @@ async def prune_audit_schema(pg_dsn: str) -> Any:
         await conn.execute("SET synchronous_commit = on")
 
         now = datetime.now(UTC)
-        jobs_cols = [
-            "id",
-            "actor",
-            "queue",
-            "payload",
-            "status",
-            "finished_at",
-            "max_attempts",
-            "retry_kind",
-        ]
-
-        def terminal(
-            status: str, d_from: int, d_to: int, n: int
-        ) -> list[tuple[UUID | str | datetime | int, ...]]:
-            return [
-                (
-                    new_uuid(),
-                    "test_actor",
-                    "default",
-                    '{"v": 1}',
-                    status,
-                    now - timedelta(days=d_from + (d_to - d_from) * i // max(n - 1, 1)),
-                    3,
-                    "transient",
-                )
-                for i in range(n)
-            ]
-
         await conn.copy_records_to_table(
             "jobs",
             schema_name=schema,
-            columns=jobs_cols,
-            records=terminal(_DRAINED_STATUS, 1, 29, 40_000),
+            columns=_TERMINAL_JOBS_COLS,
+            records=_terminal_rows(_DRAINED_STATUS, 1, 29, 40_000, now=now),
         )
         await conn.copy_records_to_table(
             "jobs",
             schema_name=schema,
-            columns=jobs_cols,
-            records=terminal(_BACKLOG_STATUS, 31, 90, 30_000),
+            columns=_TERMINAL_JOBS_COLS,
+            records=_terminal_rows(_BACKLOG_STATUS, 31, 90, 30_000, now=now),
         )
         running = [
             (
@@ -1464,31 +1473,31 @@ async def test_archive_candidate_vanilla_rows_skip_root_hold_subplans(
         await conn.close()
 
 
-async def test_archive_candidate_root_hook_hold_uses_pending_index(
-    prune_audit_schema: Any, pg_dsn: str
-) -> None:
-    """The run-level terminal hook's hold must ride the unsettled-root partial
-    index, never a ``metadata`` predicate on the outer retention scan.
+async def _assert_hook_hold_uses_partial_index(schema: str, pg_dsn: str) -> None:
+    """Pin the run-level terminal hook's hold plan in *schema*.
 
-    The leg is an uncorrelated ``IN`` set like the undelivered-intent leg: one
-    hashed subplan over ``jobs_wf_on_terminal_pending_idx`` per statement, and
-    the outer root window stays a ``jobs_wf_root_retention_idx`` index-only scan.
-    A correlated rewrite (or a predicate moved onto the outer scan) would turn
-    every candidate root into a heap re-read of its own metadata - the exact
+    The leg must ride one hashed uncorrelated SubPlan over ``jobs wf_hook``,
+    served by an ``Index Only Scan`` on one of the two unsettled-terminal-hook
+    partial indexes (``jobs_wf_on_terminal_pending_idx`` or
+    ``jobs_wf_on_terminal_pending_status_idx`` -- identical partial predicates,
+    both covering ``id``, so either is a valid path), and the outer root window
+    must stay a ``jobs_wf_root_retention_idx`` index-only scan. A correlated
+    rewrite (or a predicate moved onto the outer scan) would turn every
+    candidate root into a heap re-read of its own metadata - the exact
     regression this leg exists to avoid.
     """
-    schema = prune_audit_schema
     conn = await asyncpg.connect(pg_dsn)
     tx = conn.transaction()
     await tx.start()
     try:
-        # A handful of unsettled hooked roots, so the leg's subplan really runs.
+        # A handful of unsettled hooked roots (backlog status, past retention),
+        # so the leg's subplan really executes as a hashed set.
         await conn.execute(
             f'INSERT INTO "{schema}".jobs '
             "(id, actor, queue, payload, status, finished_at, max_attempts, retry_kind, "
             "step_key, metadata, idempotency_scope, idempotency_key) "
             "SELECT gen_random_uuid(), 'hook_actor', 'default', '{}', "
-            "'succeeded', now() - interval '40 days', 3, 'transient', '__flow__', "
+            f"'{_BACKLOG_STATUS}', now() - interval '40 days', 3, 'transient', '__flow__', "
             "jsonb_build_object('flow_id', gen_random_uuid()::text, 'workflow', 'w', "
             f"'{WF_ON_TERMINAL_PENDING_KEY}', true), "
             "'workflow-run', gen_random_uuid()::text "
@@ -1506,12 +1515,107 @@ async def test_archive_candidate_root_hook_hold_uses_pending_index(
             "the run-level hook's hold became a correlated per-root probe instead "
             f"of one hashed set (SubPlan {subplan_id}):\n{plan}"
         )
-        assert "Index Only Scan using jobs_wf_on_terminal_pending_idx on jobs wf_hook" in plan, (
-            "the hook hold left its partial index:\n" + plan
+        hook_scan = next(line for line in plan.splitlines() if "on jobs wf_hook" in line)
+        assert "never executed" not in hook_scan, (
+            "the hooked-root fixture no longer exercises execution of the "
+            f"hook-hold subplan:\n{plan}"
         )
-        _assert_index_cond(plan, "jobs_wf_root_retention_idx", "finished_at")
+        assert any(
+            f"Index Only Scan using {index} on jobs wf_hook" in plan
+            for index in (
+                "jobs_wf_on_terminal_pending_idx",
+                "jobs_wf_on_terminal_pending_status_idx",
+            )
+        ), "the hook hold left its partial index:\n" + plan
+        assert "Index Only Scan using jobs_wf_root_retention_idx on jobs r" in plan, (
+            "the held-root window left its index-only root scan:\n" + plan
+        )
+        _assert_index_scan_with_cond(plan, "jobs_wf_root_retention_idx", "finished_at")
     finally:
         await tx.rollback()
+        await conn.close()
+
+
+async def test_archive_candidate_root_hook_hold_uses_pending_index(
+    prune_audit_schema: Any, pg_dsn: str
+) -> None:
+    """The run-level terminal hook's hold must ride the unsettled-root partial
+    index, never a ``metadata`` predicate on the outer retention scan.
+
+    The leg is an uncorrelated ``IN`` set like the undelivered-intent leg: one
+    hashed subplan over ``jobs wf_hook`` per statement, served by an
+    ``Index Only Scan`` on either unsettled-terminal-hook partial index (both
+    share the identical partial predicate and cover ``id``), and the outer
+    root window stays a ``jobs_wf_root_retention_idx`` index-only scan.
+    """
+    await _assert_hook_hold_uses_partial_index(prune_audit_schema, pg_dsn)
+
+
+async def test_archive_candidate_root_hook_hold_accepts_status_pending_index_tiebreak(
+    pg_dsn: str,
+) -> None:
+    """With ``jobs_wf_on_terminal_pending_idx`` dropped, the hook hold must
+    still ride ``jobs_wf_on_terminal_pending_status_idx`` as an ``Index Only
+    Scan``.
+
+    The two unsettled-terminal-hook partial indexes share the exact same
+    partial predicate and both cover ``id``, so the pin above accepts either.
+    Dropping the (finished_at, id) one in this throwaway schema forces the
+    status-index branch deterministically - no reliance on PostgreSQL's
+    undocumented cost-tie behaviour - proving the shared pin genuinely accepts
+    it. Dropping a live index is safe here: migration ledger checksums hash the
+    rendered migration SQL, not live DDL.
+    """
+    schema = f"hook_tiebreak_{new_base62()}".lower()
+    assert _IDENT_RE.match(schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+        await conn.execute("SET synchronous_commit = on")
+
+        # A small but non-empty terminal corpus: with an empty ``jobs`` the
+        # planner has no stats and collapses the whole statement to Seq Scans
+        # (measured), so the index-only shapes these pins assert need real rows
+        # and a vacuumed visibility map, exactly as ``prune_audit_schema`` does.
+        now = datetime.now(UTC)
+        await conn.copy_records_to_table(
+            "jobs",
+            schema_name=schema,
+            columns=_TERMINAL_JOBS_COLS,
+            records=_terminal_rows(_DRAINED_STATUS, 1, 29, 500, now=now),
+        )
+        await conn.copy_records_to_table(
+            "jobs",
+            schema_name=schema,
+            columns=_TERMINAL_JOBS_COLS,
+            records=_terminal_rows(_BACKLOG_STATUS, 31, 90, 500, now=now),
+        )
+        # Only the (status, finished_at, id) partial index remains, so the pin
+        # below can only pass via the status-index branch.
+        await conn.execute(f'DROP INDEX "{schema}".jobs_wf_on_terminal_pending_idx')
+        # Same visibility-map + ANALYZE discipline as ``prune_audit_schema``:
+        # COPY-loaded pages need visibility bits set for ``Index Only Scan``
+        # to be priced honestly (and Heap Fetches to stay 0).
+        await vacuum_until_all_visible(conn, schema, "jobs")
+
+        plan = await _explain(
+            conn,
+            _ARCHIVE_CANDIDATE_SQL.format(schema=schema),
+            _BACKLOG_STATUS,
+            _RETENTION,
+            _BATCH,
+        )
+        assert (
+            "Index Only Scan using jobs_wf_on_terminal_pending_status_idx on jobs wf_hook" in plan
+        ), (
+            "with jobs_wf_on_terminal_pending_idx dropped, the hook hold must "
+            f"still ride the status partial index:\n{plan}"
+        )
+
+        await _assert_hook_hold_uses_partial_index(schema, pg_dsn)
+    finally:
+        await _drop_schema(conn, schema)
         await conn.close()
 
 

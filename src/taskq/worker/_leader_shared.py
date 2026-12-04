@@ -549,7 +549,9 @@ def _workflow_root_hold_cte(retention_param: str) -> str:
     # settled yet carries live evidence -- the event it owes, and the root's own
     # template to build it from -- so archiving it first would lose the hook
     # entirely. Uncorrelated on purpose, like the outbox leg beside it: a hashed
-    # set off the tiny partial ``jobs_wf_on_terminal_pending_idx``, never a
+    # set off a tiny partial unsettled-hook index -- either
+    # ``jobs_wf_on_terminal_pending_idx`` or ``jobs_wf_on_terminal_pending_status_idx``
+    # (identical partial predicates, both covering ``id``), never a
     # ``metadata`` predicate on the outer ``jobs_wf_root_retention_idx`` scan.
     # Settlement strips the flag, which releases the root.
     hook_hold_sql = (
