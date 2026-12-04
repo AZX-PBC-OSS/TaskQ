@@ -40,11 +40,11 @@ async def _finalizer_actor(_payload: _FinalizerPayload) -> None:
     pass
 
 
-def _make_item(value: int = 0) -> EnqueueItem:
+def _make_item(value: int = 0) -> EnqueueItem[None]:
     return EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=value))
 
 
-def _make_finalizer(batch_id: UUID) -> EnqueueItem:
+def _make_finalizer(batch_id: UUID) -> EnqueueItem[None]:
     return EnqueueItem(
         actor_ref=_finalizer_actor,
         payload=_FinalizerPayload(batch_id_str=str(batch_id)),
@@ -119,7 +119,7 @@ class TestFacadeEnqueueBatchStreaming:
     async def test_facade_enqueue_batch_streaming(self) -> None:
         tq, mock_jobs = _make_mock_taskq()
 
-        def gen() -> Iterator[EnqueueItem]:
+        def gen() -> Iterator[EnqueueItem[None]]:
             yield _make_item(0)
             yield _make_item(1)
 

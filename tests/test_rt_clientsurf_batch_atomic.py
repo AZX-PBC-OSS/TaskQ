@@ -138,7 +138,7 @@ async def tcs_app(pg_dsn: str) -> AsyncIterator[_TcsApp]:
                 await conn.close()
 
 
-def _member(payload_value: int = 0, **kwargs: Any) -> EnqueueItem:
+def _member(payload_value: int = 0, **kwargs: Any) -> EnqueueItem[None]:
     return EnqueueItem(actor_ref=_plain_member, payload=_Payload(value=payload_value), **kwargs)
 
 

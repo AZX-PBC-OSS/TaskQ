@@ -45,7 +45,7 @@ def _make_backend() -> InMemoryBackend:
     return InMemoryBackend(clock=FakeClock(start=_CLOCK_START))
 
 
-def _make_item(value: int = 0) -> EnqueueItem:
+def _make_item(value: int = 0) -> EnqueueItem[None]:
     return EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=value))
 
 

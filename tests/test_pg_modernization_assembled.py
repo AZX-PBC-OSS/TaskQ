@@ -496,7 +496,7 @@ async def test_enqueue_dispatch_retry_and_cancel_round_trip(
         )
 
 
-def _batch_item(n: int) -> EnqueueItem:
+def _batch_item(n: int) -> EnqueueItem[None]:
     return EnqueueItem(actor_ref=_ASSEMBLED_ACTOR, payload=_Payload(value=n))
 
 

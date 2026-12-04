@@ -2185,7 +2185,7 @@ fields relevant to batch queries: `queue`, `active` (status terminality),
 
 ### `enqueue_batch_streaming`
 
-Accepts an `Iterable[EnqueueItem]` (including generators) and inserts in
+Accepts an `Iterable[EnqueueItem[R]]` (including generators) and inserts in
 chunks of `chunk_size` (1-1000). All items share the same `batch_id`. When
 `failure_policy` or `finalizer` is set and no caller-owned `connection` is
 provided, the entire operation is delegated to

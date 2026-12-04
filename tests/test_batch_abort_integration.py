@@ -44,7 +44,7 @@ def _make_client(backend: InMemoryBackend) -> JobsClient:
     return JobsClient(backend=backend, clock=FakeClock(start=_START))
 
 
-def _make_item(value: int = 0) -> EnqueueItem:
+def _make_item(value: int = 0) -> EnqueueItem[None]:
     return EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=value))
 
 

@@ -67,11 +67,11 @@ def _make_client(backend: InMemoryBackend, *, clock: FakeClock | None = None) ->
     return JobsClient(backend=backend, clock=clock or FakeClock(start=_START))
 
 
-def _make_child_item() -> EnqueueItem:
+def _make_child_item() -> EnqueueItem[None]:
     return EnqueueItem(actor_ref=_child_actor, payload=_ChildPayload())
 
 
-def _make_finalizer_item(batch_id: UUID) -> EnqueueItem:
+def _make_finalizer_item(batch_id: UUID) -> EnqueueItem[None]:
     return EnqueueItem(
         actor_ref=_finalizer_actor,
         payload=_FinalizerPayload(batch_id=str(batch_id)),

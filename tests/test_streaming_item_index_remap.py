@@ -79,7 +79,7 @@ def _stored_for(backend: InMemoryBackend, actor_name: str) -> int:
     return sum(1 for row in backend._jobs.values() if row.actor == actor_name)  # pyright: ignore[reportPrivateUsage]  # Why: test-only observation of the partial-commit surface - the durable committed prefix the caller must not blindly retry
 
 
-def _text_items(count: int, *, bad_at: int | None = None) -> Iterable[EnqueueItem]:
+def _text_items(count: int, *, bad_at: int | None = None) -> Iterable[EnqueueItem[None]]:
     """A ``count``-item stream whose item ``bad_at`` (if given) carries a
     NUL byte in its payload - valid to pydantic, rejected by the shared
     jsonb NUL guard at the backend's batch preflight."""
@@ -122,7 +122,7 @@ async def test_pydantic_failure_on_later_chunk_names_stream_global_index() -> No
     backend = _make_backend()
     client = _make_client(backend)
 
-    def _stream() -> Iterable[EnqueueItem]:
+    def _stream() -> Iterable[EnqueueItem[None]]:
         for i in range(6):
             payload: BaseModel = _ForeignPayload() if i == 4 else _TextPayload(text=f"value-{i}")
             yield EnqueueItem(actor_ref=_nul_target, payload=payload)  # type: ignore[arg-type]  # Why: the wrong-model instance is the defect under test - build_enqueue_args must reject it
@@ -145,7 +145,7 @@ async def test_cap_refusal_on_later_chunk_names_stream_global_indices() -> None:
 
     await backend.enqueue(build_enqueue_args(_cap_capped, _TextPayload(text="seed"), max_pending=1))
 
-    def _stream() -> Iterable[EnqueueItem]:
+    def _stream() -> Iterable[EnqueueItem[None]]:
         yield EnqueueItem(actor_ref=_cap_healthy, payload=_TextPayload(text="0"))
         yield EnqueueItem(actor_ref=_cap_healthy, payload=_TextPayload(text="1"))
         yield EnqueueItem(actor_ref=_cap_capped, payload=_TextPayload(text="2"))

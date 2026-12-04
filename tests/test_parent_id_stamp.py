@@ -130,7 +130,7 @@ async def test_batch_streaming_arm_stamps_items() -> None:
     client = _make_client(backend)
     parent_id = new_job_id()
 
-    def _stream() -> Iterator[EnqueueItem[_Payload, _Result]]:
+    def _stream() -> Iterator[EnqueueItem[_Result]]:
         for _ in range(3):
             yield EnqueueItem(actor_ref=_make_actor_ref(), payload=_Payload())
 
