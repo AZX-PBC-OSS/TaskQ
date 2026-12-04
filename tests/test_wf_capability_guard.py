@@ -591,7 +591,9 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # transactional index build; 46_01..46_04 each add one producer-edge
         # access path (the active-run count, the windowed-dedupe preflight, the
         # unsettled terminal-hook probe, and that population keyed by status
-        # for the backlog sampler) over the root population only.
+        # for the backlog sampler) over the root population only; 47_01
+        # replaces the insert-wake function so an unclaimable pending row
+        # (deps_pending > 0, or the __flow__ root) notifies nobody.
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
@@ -619,6 +621,7 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.46_02:pre",
             "01.00.46_03:pre",
             "01.00.46_04:pre",
+            "01.00.47_01:pre",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608
