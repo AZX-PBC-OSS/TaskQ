@@ -150,12 +150,22 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;]*[a-zA-Z]|\][^\x07\x1b]*(?:\x07|\x
 
 
 def _bounded_line(text: object, limit: int = 120) -> str:
-    """Strip ANSI CSI/OSC escapes and control characters, collapse whitespace, and cap length."""
+    """Strip ANSI CSI/OSC escapes and nonprintable characters, collapse whitespace, and cap length.
+
+    ``strip_controls(mode="nonprintable")`` collapses C0/DEL, C1
+    (``U+0080-U+009F``), line/paragraph separators, bidi/format controls, and
+    non-ASCII spaces -- a DB-sourced or workflow-authored string can carry any
+    of them into a terminal line -- and neutralizes a lone surrogate to
+    ``U+FFFD`` (collapsed by the same pass) instead of letting it reach a
+    UTF-8 renderer.
+    """
     if text is None:
         return ""
     from tors import strip_controls
 
-    cleaned = " ".join(strip_controls(_ANSI_ESCAPE_RE.sub("", str(text))).split())
+    cleaned = " ".join(
+        strip_controls(_ANSI_ESCAPE_RE.sub("", str(text)), mode="nonprintable").split()
+    )
     if len(cleaned) <= limit:
         return cleaned
     remaining = len(cleaned) - limit
