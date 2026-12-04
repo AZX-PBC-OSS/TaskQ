@@ -89,6 +89,7 @@ from taskq.worker._leader_sweeps import (
     _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: same - the zombie-running gauge's exact statement.
 )
 from taskq.worker.cron_loop import cron_due_sql
+from tests._pg_visibility import vacuum_until_all_visible
 
 pytestmark = pytest.mark.integration
 
@@ -648,7 +649,7 @@ async def audit_schema(pg_dsn: str) -> Any:
         # partial index. The sibling tables keep bare ANALYZE: their
         # pins assert Index Cond seeks whose chosen plans do not depend
         # on the visibility map.
-        await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+        await vacuum_until_all_visible(conn, schema, "jobs")
         for table in ("cron_schedules", "job_attempts", "workers"):
             await conn.execute(f'ANALYZE "{schema}".{table}')
         yield schema, stale_worker
@@ -1136,6 +1137,11 @@ async def prune_audit_schema(pg_dsn: str) -> Any:
     try:
         await _drop_schema(conn, schema)
         await migrate_mod.apply_pending(conn, schema=schema)
+        # Durable commits, as in ``audit_schema`` above: an async commit's
+        # records are not WAL-flushed when the client is acknowledged, and
+        # VACUUM cannot set the hint bits that make the COPY-loaded pages
+        # all-visible until they are.
+        await conn.execute("SET synchronous_commit = on")
 
         now = datetime.now(UTC)
         jobs_cols = [
@@ -1283,7 +1289,7 @@ async def prune_audit_schema(pg_dsn: str) -> Any:
         # archive candidate's index-only shape (the plan choice then flips
         # on nothing but the seed's noise). The sibling tables keep bare
         # ANALYZE: their pins do not depend on the visibility map.
-        await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+        await vacuum_until_all_visible(conn, schema, "jobs")
         for table in ("jobs_archive", "job_attempts"):
             await conn.execute(f'ANALYZE "{schema}".{table}')
         yield schema
@@ -2091,7 +2097,7 @@ async def move_drain_schema(pg_dsn: str) -> Any:
             records=neighbors,
         )
 
-        await conn.execute("VACUUM ANALYZE " + f'"{schema}".jobs')
+        await vacuum_until_all_visible(conn, schema, "jobs")
         return schema
     finally:
         await conn.close()
@@ -2197,6 +2203,11 @@ async def _make_event_schema(conn: asyncpg.Connection, schema: str, *, outbox_ro
     path to everything and the plan stops resembling production."""
     await _drop_schema(conn, schema)
     await migrate_mod.apply_pending(conn, schema=schema)
+    # Durable commits, as in ``audit_schema`` above: an async commit's
+    # records are not WAL-flushed when the client is acknowledged, and
+    # VACUUM cannot set the hint bits that make the COPY-loaded pages
+    # all-visible until they are.
+    await conn.execute("SET synchronous_commit = on")
 
     job_ids = [new_uuid() for _ in range(_EV_JOBS)]
     await conn.copy_records_to_table(
@@ -2236,7 +2247,7 @@ async def _make_event_schema(conn: asyncpg.Connection, schema: str, *, outbox_ro
                 for i in range(outbox_rows)
             ],
         )
-    await conn.execute(f'VACUUM (ANALYZE) "{schema}".job_events')
+    await vacuum_until_all_visible(conn, schema, "job_events")
 
 
 @pytest.fixture(scope="module")

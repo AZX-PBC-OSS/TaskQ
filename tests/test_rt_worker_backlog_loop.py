@@ -33,6 +33,7 @@ from taskq.worker._leader_shared import SweepContext
 from taskq.worker._leader_sweeps import _backlog_detection_loop
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.leader import MaintenanceLeader
+from tests._pg_visibility import vacuum_until_all_visible
 
 _PG_DSN = "postgresql://taskq:taskq@127.0.0.1:1/taskq"
 
@@ -732,6 +733,9 @@ async def test_the_armed_barrier_gauges_report_an_exact_count_and_oldest_age(
     ctx = _pg_ctx(clean_pg_conn, schema=schema, is_leader=False)
     assert await _drive_one_barrier_sample(ctx) == (0, 0.0)
 
+    # The gauges' index-only read below needs these rows' pages all-visible, so
+    # they commit durably: the shared cluster runs synchronous_commit=off.
+    await clean_pg_conn.execute("SET synchronous_commit = on")
     newer_id = await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=5.0)
     older_id = await _seed_armed_barrier(clean_pg_conn, schema, created_seconds_ago=120.0)
     assert newer_id < older_id  # min(created_at), never UUID/id order, owns the age
@@ -742,7 +746,7 @@ async def test_the_armed_barrier_gauges_report_an_exact_count_and_oldest_age(
     assert oldest_age is not None and 110.0 <= oldest_age <= 140.0, oldest_age
 
     # The same rows prove the sampler's count/min read is index-only.
-    await clean_pg_conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+    await vacuum_until_all_visible(clean_pg_conn, schema, "jobs")
     query = _leader_sweeps._QUERY_CHAIN_BARRIERS_ARMED_SQL_TEMPLATE.format(schema=schema)  # pyright: ignore[reportPrivateUsage]
     async with clean_pg_conn.transaction():
         await clean_pg_conn.execute("SET LOCAL enable_seqscan = off")
