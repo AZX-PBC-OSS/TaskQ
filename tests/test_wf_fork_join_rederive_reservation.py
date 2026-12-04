@@ -47,10 +47,16 @@ from taskq.workflows._status import reconstruct_workflow_status
 from taskq.workflows._sweep import sweep_join_rederive
 from taskq.workflows.api._sql_runner import (
     CLAIMABLE_NODES_SQL_TEMPLATE,
-    RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE,
     render_sql,
 )
-from tests._wf_fixtures import fire_count, seed_edge, seed_flow, seed_join, seed_running_node
+from tests._wf_fixtures import (
+    fire_count,
+    seed_edge,
+    seed_flow,
+    seed_fork_join_reservation,
+    seed_join,
+    seed_running_node,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -372,11 +378,7 @@ async def test_reserved_consumer_heals_once_its_fork_join_edge_exists(
     sweep pass."""
     flow_id = await seed_flow(wf_conn, wf_schema)
     assemble = await seed_join(wf_conn, wf_schema, flow_id, step_key="assemble", deps=1)
-    await wf_conn.execute(
-        render_sql(RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE, wf_schema),
-        assemble,
-        "fan_source.join",
-    )
+    await seed_fork_join_reservation(wf_conn, wf_schema, assemble, "fan_source.join")
     lookup = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="lookup")
     fork_join = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="fan_source.join")
     await seed_edge(wf_conn, wf_schema, assemble, lookup, flow_id)
@@ -647,9 +649,8 @@ async def test_duplicate_fork_join_parent_key_reserves_once_and_reconciles_clean
     wf_conn: asyncpg.Connection,
 ) -> None:
     """Referencing the same fork-spawned join promise multiple times in a
-    consumer reserves deps_pending once (matching the single wf_edge row),
-    keeps RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE idempotent, and heals cleanly
-    in both normal execution and the tx2 crash window."""
+    consumer reserves deps_pending once (matching the single wf_edge row) and
+    heals cleanly in both normal execution and the tx2 crash window."""
 
     async def _combine_triple(
         ctx: StepContext,
@@ -677,16 +678,6 @@ async def test_duplicate_fork_join_parent_key_reserves_once_and_reconciles_clean
     combine_initial = await _node_row(wf_conn, wf_schema, normal_flow, "combine")
     assert combine_initial["deps_pending"] == 1, dict(combine_initial)
     assert _meta(combine_initial).get("reserved_parents") == ["fan_source.join"]
-
-    # Direct repeat execution of RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE is a no-op.
-    await wf_conn.execute(
-        render_sql(RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE, wf_schema),
-        combine_initial["id"],
-        "fan_source.join",
-    )
-    combine_after_repeat = await _node_row(wf_conn, wf_schema, normal_flow, "combine")
-    assert combine_after_repeat["deps_pending"] == 1, dict(combine_after_repeat)
-    assert _meta(combine_after_repeat).get("reserved_parents") == ["fan_source.join"]
 
     assert await runner.drive(normal_flow) == "terminal"
     assert await runner.result(normal_flow) == {

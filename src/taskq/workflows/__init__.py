@@ -36,6 +36,7 @@ engine internal and stays in its submodule:
 """
 
 from taskq.context import CancelOrigin
+from taskq.exceptions import MaxActiveRunsExceededError, MaxActiveRunsLockTimeoutError
 from taskq.workflows._childflow import (
     DEFAULT_SPAWN_MAX_DEPTH,
     ChildCancelled,
@@ -59,6 +60,8 @@ from taskq.workflows._policy import (
     FiniteReservationCohort,
     RetryDeferralBudgetExceeded,
     RetrySpec,
+    RunTerminalEvent,
+    RunTerminalOutcome,
     TerminalEffect,
     WorkflowPolicyError,
     WorkflowRetryOverride,
@@ -174,6 +177,8 @@ __all__ = [
     "HoldResolved",
     "LoopWaitShapeError",
     "MapIndexSchemaError",
+    "MaxActiveRunsExceededError",
+    "MaxActiveRunsLockTimeoutError",
     "ProgressBackfilled",
     "ProgressEvent",
     "ProgressListener",
@@ -187,6 +192,8 @@ __all__ = [
     "RouterNotTotal",
     "RunClaim",
     "RunReservationAncestorConflictError",
+    "RunTerminalEvent",
+    "RunTerminalOutcome",
     "SpawnDepthExceededError",
     "SpawnKeyReservedError",
     "SpawnResultModelError",

@@ -1,8 +1,10 @@
 """Real-PostgreSQL pins for the P0 workflow worker-capability primitive.
 
 The guarded rows in this module exercise the internal capability inputs
-directly. Public ``run_reservations`` workflows opt into schema 3; later feature
-packages must supply their semantics before raising the capability version.
+directly. The schema level is cumulative: 2 is the guarded durable per-node
+terminal effect, 3 adds workflow run-scoped strict reservations, and 4 adds the
+application-owned run-level terminal hook. A later feature package must supply
+its semantics before raising the version again.
 """
 
 from __future__ import annotations
@@ -128,10 +130,10 @@ async def test_old_claim_sql_hits_the_guard_and_actual_boot_stamps_current_schem
     )
     assert boot is not None
     metadata = json.loads(boot["metadata"])
-    # The boot stamps the level this build actually implements: level 3
-    # adds workflow run-scoped strict reservations on top of the guarded
-    # durable terminal effects.
-    assert metadata["workflow_execution_schema"] == WORKER_BOOT_WORKFLOW_SCHEMA == 3
+    # The boot stamps the level this build actually implements: level 4 adds the
+    # application-owned run-level terminal hook on top of the run-scoped strict
+    # reservations (level 3) and the guarded durable terminal effects (level 2).
+    assert metadata["workflow_execution_schema"] == WORKER_BOOT_WORKFLOW_SCHEMA == 4
     assert metadata["workflow_execution"] is True
     assert "notify_enabled" in metadata and "max_concurrency" in metadata
 
@@ -586,7 +588,10 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # the child/workflow tables, 12 for the queue alone); 45_01..45_04
         # each add one of the chain barrier's four index-only access paths, a
         # single build per file so no second table's work waits behind a
-        # transactional index build.
+        # transactional index build; 46_01..46_04 each add one producer-edge
+        # access path (the active-run count, the windowed-dedupe preflight, the
+        # unsettled terminal-hook probe, and that population keyed by status
+        # for the backlog sampler) over the root population only.
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
@@ -610,6 +615,10 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.45_02:pre",
             "01.00.45_03:pre",
             "01.00.45_04:pre",
+            "01.00.46_01:pre",
+            "01.00.46_02:pre",
+            "01.00.46_03:pre",
+            "01.00.46_04:pre",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608

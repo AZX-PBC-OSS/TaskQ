@@ -1,4 +1,4 @@
-"""The ledger statement constants : the step-ledger claim (one round trip), the memoized-result read, the terminal + fence writes, the run-key arbiter's insert/read.
+"""The ledger statement constants : the step-ledger claim (one round trip), the memoized-result read, the terminal + fence writes, the run-key arbiter's insert/read, and the two producer-edge run reads (the bounded-admission count and the windowed-dedupe preflight).
 
 The schema identifier is the only interpolated value (validated at
 WorkflowSql.build); every caller-controlled value uses ``$N`` parameter
@@ -313,8 +313,9 @@ _FLOW_RUN_INSERT_VALUES = """\
 INSERT INTO {schema}.jobs
     (id, actor, queue, payload, attempt, max_attempts, retry_kind,
      step_key, trace_id, metadata, idempotency_scope, idempotency_key,
-     required_worker_schema, run_epoch)
-VALUES ($1, $2, $3, $4::jsonb, 0, $5, $6, '__flow__', $7, $8::jsonb, $9, $10, $11, 1)
+     required_worker_schema, identity_key, run_epoch, created_at)
+VALUES ($1, $2, $3, $4::jsonb, 0, $5, $6, '__flow__', $7, $8::jsonb, $9, $10, $11, $12, 1,
+        clock_timestamp())
 """
 
 _FLOW_RUN_INSERT_ON_CONFLICT_FLOOR = """\
@@ -343,4 +344,42 @@ FLOW_RUN_READ_SQL = """\
 SELECT id, status::text, required_worker_schema
 FROM {schema}.jobs
 WHERE idempotency_scope = $1 AND idempotency_key = $2
+"""
+
+
+#: The windowed-dedupe preflight: the newest root of one identity in one
+#: workflow's immutable scope, inside the caller's window. ``statement_timestamp()``
+#: is STABLE inside a statement, so the window bound is a range condition pushed
+#: into ``jobs_wf_root_identity_idx``'s ``created_at DESC`` key — never a
+#: post-scan filter. The DESC key with the ``id`` tiebreak matches the index's
+#: forward walk, so LIMIT 1 stops at the first entry. ``step_key = '__flow__'``
+#: is the partial index's own predicate: the planner can only prove the index
+#: applies when the query carries it. Hitting this statement means returning the
+#: existing run (``created=False``). The statement itself writes nothing and
+#: takes no advisory lock; the producer holds the identity's ``unique_for``
+#: serialization lock around this preflight and its subsequent create.
+FLOW_UNIQUE_FOR_PREFLIGHT_SQL = """\
+SELECT id, status::text, required_worker_schema
+FROM {schema}.jobs
+WHERE idempotency_scope = $1
+  AND identity_key = $2
+  AND step_key = '__flow__'
+  AND status = ANY($3::"{schema}".job_status[])
+  AND created_at > statement_timestamp() - $4::interval
+ORDER BY created_at DESC, id
+LIMIT 1
+"""
+
+
+#: The bounded-admission count: this workflow's live roots. The predicate
+#: repeats ``jobs_wf_active_roots_scope_idx``'s partial clauses verbatim so the
+#: count is an index-only walk of exactly the population the cap governs — the
+#: held/parked/backpressured roots included, because all three keep the root
+#: non-terminal (``pending``, ``scheduled``, ``running``).
+FLOW_ACTIVE_RUN_COUNT_SQL = """\
+SELECT count(*)::int
+FROM {schema}.jobs
+WHERE idempotency_scope = $1
+  AND step_key = '__flow__'
+  AND status IN ('pending', 'scheduled', 'running')
 """

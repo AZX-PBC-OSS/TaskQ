@@ -36,9 +36,9 @@ Module map:
 * ``_runner`` (this module) — driving loop: create, dispatch,
   finalize-success, args/codec resolution, cancel, and reads.
 
-The public surface is UNCHANGED (a pure structural refactor): the same
-``FlowRunner``/``StepContext``/``WorkflowRunError`` importable from here,
-the same methods, the same rows.
+The public surface re-exports ``FlowRunner``/``StepContext``/
+``WorkflowRunError`` from here; the concern modules keep the implementation
+split readable without creating a second execution semantics.
 """
 
 from __future__ import annotations
@@ -49,6 +49,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
+from uuid import UUID
 
 import asyncpg
 import structlog
@@ -59,16 +60,25 @@ from pydantic import BaseModel
 from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
-from taskq.backend._protocol import ConnLike, JobId
+from taskq.backend._protocol import ConnLike, JobId, JobStatus
 from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT
 from taskq.exceptions import RetryAfter, Snooze
 from taskq.obs import get_logger, safe_start_span
 from taskq.retry import RetryPolicy
+from taskq.workflows._admission import (
+    DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS,
+    admit_active_run,
+    adopt_committed_run,
+    read_named_run,
+    resolve_max_active_runs,
+)
 from taskq.workflows._cache import CachedStep
 from taskq.workflows._capability import (
-    WORKFLOW_EXECUTION_SCHEMA,
+    RUN_RESERVATIONS_SCHEMA,
+    WF_RUN_RESERVATION_LINEAGE_KEY,
     direct_capability_refusal,
     postgres_capability_error,
+    required_workflow_schema,
     validate_required_worker_schema,
 )
 from taskq.workflows._emit import EmitBackpressure, prime_pool_target, run_pays_emit_capacity
@@ -84,6 +94,7 @@ from taskq.workflows._obs import (
 )
 from taskq.workflows._policy import (
     RetrySpec,
+    TerminalEffect,
     declared_retry_kind,
     resolve_reservation_names,
     row_retry_curve,
@@ -94,7 +105,12 @@ from taskq.workflows._progress import (
     ProgressEmitter,
     project_auto_event,
 )
-from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER, WorkflowSql
+from taskq.workflows._root_metadata import refuse_reserved_root_metadata
+from taskq.workflows._sql import (
+    BLOCKING_REASON_CHAIN_BARRIER,
+    BLOCKING_REASON_JOIN,
+    WorkflowSql,
+)
 from taskq.workflows._sql_barrier import (
     WF_BARRIER_SOURCE_KEY,
     WF_BARRIER_STEPS_KEY,
@@ -103,7 +119,7 @@ from taskq.workflows._sql_barrier import (
 from taskq.workflows._sql_finalize import (
     COLLECT_TRUNCATION_RECEIPT_SQL,
     FANIN_FAILURES_BYTE_CAP,
-    NODE_INSERT_SQL,
+    STATIC_NODES_INSERT_SQL,
     WF_POST_BARRIER_KEY,
 )
 from taskq.workflows._types import (
@@ -114,6 +130,15 @@ from taskq.workflows._types import (
     NodeSpec,
     _jsonb,
     _row_metadata,
+)
+from taskq.workflows._unique_for import (
+    DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS,
+    WorkflowUniqueForNoIdentityWarner,
+    acquire_unique_for_lock,
+    find_run_within_window,
+    resolve_unique_for_window,
+    resolve_unique_states,
+    validate_identity_key,
 )
 from taskq.workflows.api._app import CompiledWorkflow
 from taskq.workflows.api._ctx import StepContext, build_step_context
@@ -161,7 +186,6 @@ from taskq.workflows.api._runner_ladder import (
 from taskq.workflows.api._runner_loop import LoopOps
 from taskq.workflows.api._sql_runner import (
     CLAIMABLE_NODES_SQL_TEMPLATE,
-    EDGE_INSERT_SQL_TEMPLATE,
     FLOW_CANCELLED_SQL_TEMPLATE,
     FLOW_FAILURE_SQL_TEMPLATE,
     FLOW_NODE_CENSUS_SQL_TEMPLATE,
@@ -169,14 +193,11 @@ from taskq.workflows.api._sql_runner import (
     FLOW_REQUIRED_WORKER_SCHEMA_SQL_TEMPLATE,
     FLOW_STATUS_SQL_TEMPLATE,
     HELD_COUNT_SQL_TEMPLATE,
-    INCREMENT_DEPS_SQL_TEMPLATE,
     INPUT_KEY,
     ITEM_KEY,
-    NODE_BY_STEP_KEY_SQL_TEMPLATE,
     NODE_CLAIM_SQL_TEMPLATE,
     NODE_CLAIM_WITH_LEASE_SQL_TEMPLATE,
     PARENT_RESULTS_BY_KEY_SQL_TEMPLATE,
-    RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE,
     ROOT_PRIORITY_STAMP_SQL_TEMPLATE,
     ROOT_START_SQL_TEMPLATE,
     SKIPPED_RESULT,
@@ -195,6 +216,7 @@ from taskq.workflows.ledger import (
     LedgerClaim,
     RunClaim,
     insert_flow_run,
+    run_idempotency_scope,
     step_idempotency_key,
     step_idempotency_scope,
 )
@@ -297,6 +319,18 @@ def _bounded_collect(values: list[object]) -> dict[str, object]:
         "__truncated__": len(values) - len(kept),
         "detail_home": detail_home,
     }
+
+
+@dataclass(frozen=True, slots=True)
+class _StaticNodeRow:
+    """One static node's resolved row values, bound column-by-column by
+    :meth:`FlowRunner._insert_static_nodes`' single ``unnest`` insert."""
+
+    node_id: UUID
+    spec: NodeSpec
+    metadata: dict[str, object]
+    deps_pending: int
+    retry_curve: tuple[float, float, str, float]
 
 
 def _node_retry_spec(node: Any) -> RetrySpec | None:
@@ -542,11 +576,16 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         from taskq.workflows._effects import (
             RegisteredTerminalEffect,
             collect_terminal_effects,
+            run_terminal_effect,
         )
 
         self._terminal_effects: dict[str, RegisteredTerminalEffect] = collect_terminal_effects(
             compiled
         )
+        #: The workflow's declared run-level terminal hook, if any. Resolved
+        #: into its static binding template once per create and stamped on the
+        #: root, so settlement reads the row and no registry.
+        self._on_terminal: TerminalEffect | None = run_terminal_effect(self._terminal_effects)
         #: The workflow's declared run-scoped strict reservations. Resolved once
         #: per create against the run's input and stamped on the root, so every
         #: later reader (the fleet admission gate, the release seats) reads one
@@ -554,6 +593,12 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         self._run_reservation_decls: tuple[PolicyReservation, ...] = cast(
             "tuple[PolicyReservation, ...]",
             tuple(getattr(compiled, "run_reservations", ()) or ()),
+        )
+        #: Whether a node terminal can leave this run with nothing live and owe
+        #: the eager drain seat: its run_reservation seats, or its run-level
+        #: terminal hook's intent. An undeclared workflow pays no query at all.
+        self._owes_eager_drain_finish: bool = (
+            bool(self._run_reservation_decls) or self._on_terminal is not None
         )
         self.pool = pool
         # Whether this runner's pool reaches a transaction-mode pooler (the
@@ -633,6 +678,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 "while this one is still running the body."
             )
         self._lock_lease = lock_lease
+        #: The windowed-dedupe pairing's warn-once state (one per runner, never
+        #: module-global): a ``unique_for`` without an ``identity_key`` enforces
+        #: nothing, and the caller is told once per runner.
+        self._unique_for_warner = WorkflowUniqueForNoIdentityWarner()
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -675,7 +724,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         run_key: str | None = None,
         root_metadata_extra: dict[str, object] | None = None,
         priority: int | None = None,
+        max_active_runs: int | None = None,
+        max_active_runs_lock_timeout_ms: float = DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS,
+        identity_key: str | None = None,
+        unique_for: timedelta | None = None,
+        unique_states: tuple[JobStatus, ...] | None = None,
+        unique_for_lock_timeout_ms: float = DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS,
         _required_worker_schema: int | None = None,
+        _inherited_reservation_lineage: bool = False,
     ) -> RunClaim:
         """Create the run: the flow root (its payload CARRIES the input) + every
         non-map node upfront (the join-wait rows among
@@ -721,17 +777,74 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
          child root's parent pointers land ATOMICALLY with the root —
          never a post-create UPDATE that would re-open the orphan window
          this seam closed). ``None`` (the default) = the shipped shape
-         byte-identical. The key ``"wf_priority"`` is REFUSED: that is the
-         run's durable priority stamp, owned by the ``priority=`` argument
-         (domain-checked, and the leg every post-create reader resolves).
-         A caller-written stamp would skip the domain check and split the
-         run into two cohorts — the create-time rows at one level, every
-         later-materialized row at another, differently per door. The key
-         ``"run_reservations"`` is refused the same way: it is the run's
-         durable strict-reservation stamp, resolved here from the
-         workflow's own ``run_reservations=`` declaration against the run's
-         input, canonicalized (sorted, deduplicated), and never copied from
-         a caller.
+         byte-identical. The engine-owned root keys are REFUSED
+         (:data:`taskq.workflows._root_metadata.RESERVED_ROOT_METADATA_KEYS`):
+         ``wf_priority`` (owned by the ``priority=`` argument —
+         domain-checked, and the leg every post-create reader resolves),
+         ``run_reservations`` (resolved here from the workflow's own
+         declaration against the run's input and canonicalized),
+         ``flow_id``/``workflow``, the barrier and terminal-effect
+         markers, the reservation lineage stamp, and the run-level terminal
+         hook's keys. A caller-written
+         value would be skipped by the validation that produced the real
+         one and split the run into two cohorts — this create's rows at
+         one setting, every later reader at another.
+
+         *_required_worker_schema* is the engine's private floor door (the
+         guarded-create seam and ``ctx.spawn_flow``), and
+         *_inherited_reservation_lineage* is the spawn's own claim that an
+         ANCESTOR declares run-scoped strict reservations (this run's own
+         declaration is read here, never passed in). The lineage is stamped on
+         the root because the floor is a maximum and cannot say whether
+         reservations are part of it — a fact a descendant's spawn still needs
+         after retention archives the ancestor that declared the reservation.
+
+         *max_active_runs* TIGHTENS the workflow's declared
+         ``max_active_runs=`` cap for this create (higher values raise
+         ``ValueError``; ``None`` inherits the declaration). ``None``
+         everywhere = unbounded, the shipped shape: no admission lock and
+         no count. A capped create serializes with the workflow's other
+         producers on an advisory lock, adopts an already-committed
+         explicit run key lock-free (``dedup_reason="run_key"``), and
+         refuses a fresh run at the cap with
+         :class:`~taskq.exceptions.MaxActiveRunsExceededError`, holding the
+         lock across the batched static graph insert and the root start so
+         the lock-hold window stays a few milliseconds on a wide graph.
+         *max_active_runs_lock_timeout_ms* bounds the wait for that lock;
+         expiry raises :class:`~taskq.exceptions.MaxActiveRunsLockTimeoutError`.
+         Both refusals are ``BackpressureError`` subclasses, counted on
+         ``taskq.backpressure.errors``.
+
+         *identity_key* names the business entity this run belongs to — the
+         durable identity a ``unique_for`` window dedupes on (stored on the
+         root's ``jobs.identity_key``). ``None`` = no identity declared.
+
+         *unique_for* is the windowed-dedupe window for this create, overriding
+         the workflow's ``unique_for=`` declaration (either direction — the
+         window is this create's own question, not a workflow-wide invariant).
+         With an *identity_key* the create serializes on the identity's
+         advisory lock, re-checks an explicit run key, then asks for the newest
+         run of that identity created inside the window in *unique_states*
+         (default: the workflow's declaration, itself ``DEFAULT_UNIQUE_STATES``).
+         A match returns that run as
+         ``RunClaim(created=False, dedup_reason="unique_for")`` WITHOUT taking
+         the capacity lock, so a dedupe hit is never refused by a full
+         ``max_active_runs`` window; a miss proceeds to capacity and creates.
+         An explicit *run_key* ALWAYS outranks the window: when both match, the
+         run key's run is returned (``dedup_reason="run_key"``); when it names an
+         interrupted create (a pending nodeless root) the retry completes that
+         root and the window is not consulted.
+         *unique_for_lock_timeout_ms* bounds the wait for the identity lock and
+         expiry raises :class:`~taskq.exceptions.UniqueForLockTimeoutError` —
+         deliberately not a ``BackpressureError`` and not counted as backpressure,
+         because identity contention is not a capacity signal; the retry usually
+         dedupes against the winner.
+
+         A window without an *identity_key* enforces nothing: it warns once per
+         runner (``workflow_unique_for_ignored``) and the create proceeds exactly
+         as an undeclared workflow would. That includes a workflow-declared window
+         reached through ``ctx.spawn_flow``, which names its child run by a
+         deterministic spawn key and carries no identity.
 
          the PER-CALL PRIORITY OVERRIDE (the priority surface — the
          run's ordering law): *priority* is the run's explicit override —
@@ -752,18 +865,43 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         from taskq.constants import check_priority_domain
         from taskq.workflows.api._graph import WorkflowBuildError
 
-        uses_terminal_effects = bool(self._terminal_effects)
-        if uses_terminal_effects and _required_worker_schema is None:
-            _required_worker_schema = 2
-        if (
-            uses_terminal_effects
-            and _required_worker_schema is not None
-            and _required_worker_schema < 2
-        ):
-            raise WorkflowRunError(
-                "a workflow declaring terminal effects requires worker schema >= 2; "
-                "apply the run-epoch/effect PRE migrations and use capable fleet workers"
-            )
+        declared_effect_kinds = frozenset(
+            registered.kind for registered in self._terminal_effects.values()
+        )
+        # The run's immutable capability floor, derived from what it actually
+        # declares: an ``on_exhaustion``-only run stays at schema 2 and a
+        # ``run_reservations``-only run at 3, so neither is forced onto a
+        # schema-4 fleet.
+        declared_floor = required_workflow_schema(
+            on_exhaustion="exhaustion" in declared_effect_kinds,
+            run_reservations=bool(self._run_reservation_decls),
+            on_terminal="run_terminal" in declared_effect_kinds,
+        )
+        if declared_floor is not None:
+            if _required_worker_schema is None:
+                _required_worker_schema = declared_floor
+            elif _required_worker_schema < declared_floor:
+                if declared_effect_kinds == frozenset(("exhaustion",)):
+                    # Preserve the terminal-effect producer's explicit refusal.
+                    raise WorkflowRunError(
+                        "a workflow declaring guarded terminal effects requires worker "
+                        f"schema >= {declared_floor}; apply the run-epoch/effect PRE "
+                        "migrations and use capable fleet workers"
+                    )
+                # Run reservations and run-level hooks raise an inherited floor:
+                # a schema-3 parent may spawn a schema-4 on_terminal child.
+                _required_worker_schema = declared_floor
+        # The run's reservation LINEAGE, which the floor cannot express: the
+        # floor is a maximum, so a run whose own declaration is ``on_terminal``
+        # reads the same schema 4 whether or not it also inherited schema 3. The
+        # stamp is what a descendant's spawn reads after retention archives the
+        # declaring ancestor (``_capability.WF_RUN_RESERVATION_LINEAGE_KEY``); it
+        # is monotone down the spawn pointer and never the bucket list itself.
+        reservation_lineage = bool(self._run_reservation_decls) or _inherited_reservation_lineage
+        if reservation_lineage:
+            # Composes with whatever this run declares: the lineage's schema-3
+            # floor is a lower bound, and a schema-4 hook of its own stays 4.
+            _required_worker_schema = max(_required_worker_schema or 0, RUN_RESERVATIONS_SCHEMA)
         # The run's own strict-reservation buckets, resolved ONCE here from the
         # run's input (the same law the static rows' node reservations resolve
         # through) and stamped canonically on the root. ``run_reservations``
@@ -782,14 +920,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     )
                 )
             )
-            # A pre-schema-3 worker ignores the run's exclusion entirely and
-            # silently breaks it during a rolling deploy, so the run's own rows
-            # (and every descendant, through the spawn fence) require schema 3.
-            _required_worker_schema = (
-                WORKFLOW_EXECUTION_SCHEMA
-                if _required_worker_schema is None
-                else max(_required_worker_schema, WORKFLOW_EXECUTION_SCHEMA)
-            )
         if _required_worker_schema is not None:
             # Private producer door used only by workflows._capability; this
             # second validation deliberately rejects post-construction mutation.
@@ -805,32 +935,48 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 f"create_flow: key={key!r} and run_key={run_key!r} are both given "
                 "and disagree — the run key is ONE value; pass key= only"
             )
-        if root_metadata_extra is not None and "wf_priority" in root_metadata_extra:
-            raise ValueError(
-                "create_flow: root_metadata_extra must not carry 'wf_priority' — the "
-                "key is the run's durable priority stamp, owned by the priority= "
-                "argument (the only place it is domain-checked and written to the "
-                "create's static rows). Pass priority= instead: a caller-written "
-                "stamp skips check_priority_domain and makes one run two cohorts — "
-                "the create-time rows at the default while every post-create reader "
-                "(the fleet door, the adopt door, the outbox drain) resolves the "
-                "caller's value"
+        refuse_reserved_root_metadata(root_metadata_extra)
+        effective_max_active_runs = resolve_max_active_runs(
+            self.compiled.max_active_runs,
+            max_active_runs,
+            workflow=self.compiled.name,
+        )
+        effective_unique_for = resolve_unique_for_window(
+            self.compiled.unique_for,
+            unique_for,
+            workflow=self.compiled.name,
+        )
+        effective_unique_states = resolve_unique_states(
+            self.compiled.unique_states,
+            unique_states,
+            workflow=self.compiled.name,
+        )
+        if identity_key is not None:
+            identity_key = validate_identity_key(
+                identity_key, what=f"the run of {self.compiled.name!r}'s identity_key"
             )
-        if root_metadata_extra is not None and "run_reservations" in root_metadata_extra:
-            raise ValueError(
-                "create_flow: root_metadata_extra must not carry 'run_reservations' — "
-                "the key is the run's durable strict-reservation stamp, resolved "
-                "from the workflow's own run_reservations= declaration against the "
-                "run's input. A caller-written list would name buckets the run never "
-                "declared (skipping the compile-time overlap refusal) and split the "
-                "run into two cohorts: this create's rows against whatever every "
-                "post-create reader resolves. Declare run_reservations= on the "
-                "workflow instead"
-            )
+        # The windowed-dedupe arm's parameters, or ``None`` when the pairing is
+        # incomplete. A declared window without an identity is the documented
+        # no-op (the vanilla single-flight rule): warn once, then create exactly
+        # as an undeclared workflow would.
+        window_dedupe: tuple[str, timedelta] | None = None
+        if effective_unique_for is not None:
+            if identity_key is None:
+                self._unique_for_warner.maybe_warn(
+                    workflow=self.compiled.name, unique_for=effective_unique_for
+                )
+            else:
+                window_dedupe = (identity_key, effective_unique_for)
+        run_scope = run_idempotency_scope(self.compiled.name)
         if run_reservation_names:
             root_metadata_extra = {
                 **(root_metadata_extra or {}),
                 "run_reservations": list(run_reservation_names),
+            }
+        if reservation_lineage:
+            root_metadata_extra = {
+                **(root_metadata_extra or {}),
+                WF_RUN_RESERVATION_LINEAGE_KEY: True,
             }
         if priority is not None:
             root_metadata_extra = {**(root_metadata_extra or {}), "wf_priority": priority}
@@ -839,22 +985,119 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # its armed barrier (the finalize reads this under the root's entry
             # lock), and the crash healer resolves the same fact from the rows.
             root_metadata_extra = {**(root_metadata_extra or {}), WF_CHAIN_BARRIER_KEY: True}
+        if self._on_terminal is not None:
+            from taskq.workflows._effects import (
+                WF_ON_TERMINAL_KEY,
+                WF_ON_TERMINAL_PENDING_KEY,
+                run_terminal_binding_template,
+            )
+
+            # The run's hook, stamped whole: the static placement/policy terms
+            # and the settlement marker. Both keys land in one jsonb write, so
+            # settlement runs from the row with no workflow registry involved.
+            root_metadata_extra = {
+                **(root_metadata_extra or {}),
+                WF_ON_TERMINAL_KEY: run_terminal_binding_template(self._on_terminal),
+                WF_ON_TERMINAL_PENDING_KEY: True,
+            }
         try:
             async with self.pool.acquire() as conn, conn.transaction():
+                # The admission window: a capped or identity-deduped workflow
+                # serializes its producers on advisory locks for the rest of this
+                # transaction. An explicit run key whose committed run exists is
+                # adopted BEFORE any lock (webhook retry storms take zero locks);
+                # the post-lock re-checks below make the decision authoritative
+                # against concurrent producers.
+                if (
+                    effective_max_active_runs is not None or window_dedupe is not None
+                ) and run_key is not None:
+                    adopted = await adopt_committed_run(
+                        conn,
+                        self.wsql,
+                        scope=run_scope,
+                        run_key=run_key,
+                    )
+                    if adopted is not None:
+                        self._refuse_claim_capability_drift(
+                            adopted, _required_worker_schema, run_key
+                        )
+                        return adopted
+                if window_dedupe is not None:
+                    # Lock order, global and fixed: the identity lock FIRST, the
+                    # workflow's capacity lock second (below). Every producer
+                    # takes them in this order, so no cycle can form.
+                    identity, window = window_dedupe
+                    await acquire_unique_for_lock(
+                        conn,
+                        schema=self.schema,
+                        workflow=self.compiled.name,
+                        identity_key=identity,
+                        timeout_ms=unique_for_lock_timeout_ms,
+                    )
+                    named: RunClaim | None = None
+                    if run_key is not None:
+                        # The authoritative run-key re-check: an explicit run key
+                        # ALWAYS outranks the window when it names a run, and the
+                        # lock-free read above may predate a concurrent create's
+                        # commit.
+                        named = await read_named_run(
+                            conn,
+                            self.wsql,
+                            scope=run_scope,
+                            run_key=run_key,
+                        )
+                        if named is not None and named.status != "pending":
+                            self._refuse_claim_capability_drift(
+                                named, _required_worker_schema, run_key
+                            )
+                            return named
+                    if named is None:
+                        # No run owns the explicit key, so the window may answer.
+                        # A pending named root skips this branch: this retry's own
+                        # insert completes that interrupted create rather than
+                        # stranding its key on an orphan the reaper can only fail.
+                        existing = await find_run_within_window(
+                            conn,
+                            self.wsql,
+                            workflow=self.compiled.name,
+                            scope=run_scope,
+                            identity_key=identity,
+                            states=effective_unique_states,
+                            window=window,
+                        )
+                        if existing is not None:
+                            # A dedupe hit never consumes capacity, so it returns
+                            # before the cap lock is ever requested. No capability
+                            # floor check: a run key NAMES one run whose immutable
+                            # floor must match the replay, while the window names
+                            # whichever incarnation already owns the identity —
+                            # returning it is the dedupe, not a claim about this
+                            # create's own floor.
+                            return existing
+                if effective_max_active_runs is not None:
+                    admitted = await admit_active_run(
+                        conn,
+                        self.wsql,
+                        workflow=self.compiled.name,
+                        scope=run_scope,
+                        cap=effective_max_active_runs,
+                        timeout_ms=max_active_runs_lock_timeout_ms,
+                        run_key=run_key,
+                    )
+                    if admitted is not None:
+                        self._refuse_claim_capability_drift(
+                            admitted, _required_worker_schema, run_key
+                        )
+                        return admitted
                 claim = await self._insert_root(
                     conn,
                     input,
                     run_key,
                     root_metadata_extra,
                     required_worker_schema=_required_worker_schema,
+                    identity_key=identity_key,
                 )
-                if not claim.created and claim.required_worker_schema != _required_worker_schema:
-                    raise WorkflowRunError(
-                        f"run key {run_key!r} already names a run with "
-                        f"required_worker_schema={claim.required_worker_schema!r}; "
-                        f"the internal create requested {_required_worker_schema!r}. "
-                        "Use a fresh run key rather than changing an immutable capability."
-                    )
+                self._refuse_claim_capability_drift(claim, _required_worker_schema, run_key)
                 complete = claim.created
                 if not complete:
                     # the orphan's signature is pending + zero nodes — a
@@ -920,6 +1163,21 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             raise SchemaNotMigratedError(self.schema) from exc
         return claim
 
+    @staticmethod
+    def _refuse_claim_capability_drift(
+        claim: RunClaim, required_worker_schema: int | None, run_key: str | None
+    ) -> None:
+        """An explicit run key names ONE run with ONE immutable capability
+        floor: a replay asking for a different floor is refused rather than
+        silently handed a run whose guard does not match the request."""
+        if not claim.created and claim.required_worker_schema != required_worker_schema:
+            raise WorkflowRunError(
+                f"run key {run_key!r} already names a run with "
+                f"required_worker_schema={claim.required_worker_schema!r}; "
+                f"the internal create requested {required_worker_schema!r}. "
+                "Use a fresh run key rather than changing an immutable capability."
+            )
+
     async def _adopted_run_priority(self, conn: ConnLike, flow_id: JobId) -> int | None:
         """The
         root's stamped ``wf_priority``, resolved through the shared
@@ -964,6 +1222,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         root_metadata_extra: dict[str, object] | None = None,
         *,
         required_worker_schema: int | None = None,
+        identity_key: str | None = None,
     ) -> RunClaim:
         key = run_key or f"flow:{new_uuid()}"
         entry_payload: dict[str, object] = {INPUT_KEY: encode_data_arg(input)}
@@ -974,6 +1233,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             run_key=key,
             extra_metadata=root_metadata_extra,
             required_worker_schema=required_worker_schema,
+            identity_key=identity_key,
         )
 
     async def _insert_static_nodes(
@@ -985,25 +1245,69 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         run_priority: int | None = None,
         required_worker_schema: int | None = None,
     ) -> None:
+        """Insert the run's static node and edge rows in two set-based
+        statements.
+
+        The create holds the workflow's admission lock (when capped) for the
+        whole transaction, so the graph must not cost O(N+E) round trips: one
+        ``unnest`` insert for every static node, one for every static edge.
+        The two derived counters the old per-edge statements maintained are
+        computed here instead, with the same result:
+
+        * ``deps_pending`` counts the node's distinct static parents (each
+          with a written ``wf_edge``) plus its distinct reserved parents —
+          parents that are fork-spawned joins whose edge the source's fork
+          writes later. A reserved parent is also RECORDED by key in
+          ``metadata.reserved_parents``, because the sweep re-derives the
+          counter from the edge ledger where that unwritten edge is
+          invisible.
+        * ``blocking_reason='join'`` is stamped on every node with at least
+          one of either kind; a ``chain_barrier`` keeps its own reserved
+          reason when it has no parents.
+
+        Nodes whose row is written by their source's fork
+        (``is_fork_spawned_join``) are skipped: their edges and rows belong
+        to the fork.
+        """
         post_barrier = _post_barrier_nodes(self.compiled.nodes)
-        for key in sorted(self.compiled.nodes):
+        static_keys = [
+            key
+            for key in sorted(self.compiled.nodes)
+            if not self.compiled.nodes[key].is_fork_spawned_join
+        ]
+        node_ids = {key: new_uuid() for key in static_keys}
+
+        rows: list[_StaticNodeRow] = []
+        edge_children: list[UUID] = []
+        edge_parents: list[UUID] = []
+        edge_policies: list[str] = []
+
+        for key in static_keys:
             node = self.compiled.nodes[key]
-            if node.is_fork_spawned_join:
-                continue  # spawned by the source's fork
-            # The map-join's downstream is a static row: every
-            # non-join node is inserted upfront — a node whose parent is
-            # a fork-spawned map join carries the reserved dep (below),
-            # so it can never dispatch before the join's terminal. (A
-            # descendant that rode only the outbox's side-channel — no
-            # edge row — would leave an arg
-            # resolution with no result to read and a transitive
-            # downstream the side-channel never creates at all.)
+            # The map-join's downstream is a static row: every non-join node
+            # is inserted upfront — a node whose parent is a fork-spawned map
+            # join carries the reserved dep, so it can never dispatch before
+            # the join's terminal. A descendant riding only the outbox's
+            # side-channel would leave an arg resolution with no result.
             data_args = [v for kind, v in node.args if kind == "d"]
             payload: dict[str, object] = (
                 {INPUT_KEY: encode_data_arg(input)} if not node.parents else {}
             )
             if data_args:
                 payload[WF_ARGS_KEY] = [encode_data_arg(v) for v in data_args]
+            parent_keys = tuple(dict.fromkeys(node.parents))
+            static_parents = [parent for parent in parent_keys if parent in node_ids]
+            reserved_parents = [
+                parent
+                for parent in parent_keys
+                if parent not in node_ids
+                and self.compiled.nodes.get(parent) is not None
+                and self.compiled.nodes[parent].is_fork_spawned_join
+            ]
+            barrier_dependency = node.kind == "chain_barrier"
+            deps_pending = (
+                (1 if barrier_dependency else 0) + len(static_parents) + len(reserved_parents)
+            )
             spec = NodeSpec(
                 flow_id=flow_id,
                 step_key=key,
@@ -1011,32 +1315,25 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 queue=node.queue,
                 payload=payload,
                 parents=(),
-                deps_pending=0,
+                deps_pending=deps_pending,
                 max_attempts=node.max_attempts,
                 retry_kind=node.retry_kind or "transient",
                 # the per-call override > the node's declared (the handle's
                 # folded in at the wiring) > the column default.
                 priority=_resolve_priority(run_priority, node.priority),
                 # the node's own resolution (the step's own or the handle's
-                # folded in at the wiring) — no run-level face exists (a
-                # deadline is a per-node declaration, never a per-call
-                # override), so the value rides the row as-is; the undeclared
-                # case is the column's NULL.
+                # folded in at the wiring) — no run-level face exists.
                 start_to_close=node.start_to_close,
                 required_worker_schema=(required_worker_schema),
                 retry=(node.execution_policy.retry if node.execution_policy is not None else None),
             )
             # a step declaring rate_limits carries the bucket names on its
             # metadata, and a step declaring reservations carries their names
-            # beside them (the claim path's read — the gate resolves the names
-            # through the resolved registry); the no-terms rows keep the base
-            # shape byte-identical. A keyed ref resolves its concrete name from
-            # the row's declared payload values — for a parentless node the
-            # run's own input first (the run's declared face: two runs, two
-            # inputs, two buckets — one bucket per run), then the node's data
-            # args (the values the body's signature binds); the wiring refuses
-            # the keyed shape on a node whose args resolve from parents, so a
-            # keyed decl here always has a face.
+            # beside them (the claim path's read). A keyed ref resolves its
+            # concrete name from the row's declared payload values — for a
+            # parentless node the run's own input first (one bucket per run),
+            # then the node's data args; the wiring refuses the keyed shape on
+            # a node whose args resolve from parents.
             declared_args = tuple(v for kind, v in node.args if kind == "d")
             key_payloads = (input, *declared_args) if not node.parents else declared_args
             static_rl = rate_limit_names(
@@ -1057,112 +1354,92 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             )
             if node.kind == "chain_source":
                 # The public/logical source ordinal is born once before its
-                # first claim. Park/wake preserve it; only P0's genuine source
+                # first claim. Park/wake preserve it; only a genuine source
                 # failure disposition advances it.
                 row_meta["wf_source_logical_attempt"] = 1
             if key in post_barrier:
                 # The emit-capacity exemption's marker: the family behind a
                 # barrier is stamped with the barrier keys it waits behind, so
                 # only the still-armed barrier's own downstream waits are
-                # exempt from the live charge (see
-                # ``WF_EMIT_CAPACITY_OBSERVATION_SQL``).
+                # exempt from the live charge.
                 row_meta[WF_POST_BARRIER_KEY] = post_barrier[key]
-            barrier_dependency = node.kind == "chain_barrier"
             if barrier_dependency:
-                # The barrier's dependency is RESERVED, not an edge: it must
-                # never carry a wf_edge from its source (the source to barrier
-                # relation is not a join), so the counter that arms it is the
-                # row's own birth stamp and the barrier's release owns the
-                # decrement. The row also carries WHAT it drains — the source's
-                # step key and the chain's step keys — so the release probe and
-                # crash healer need no compiled graph. The summary body carries
-                # the same declaration in its compiled closure.
+                # The barrier's dependency is RESERVED, not an edge: the
+                # source-to-barrier relation is not a join, so the row's own
+                # birth stamp arms it and the barrier's release owns the
+                # decrement. The row also carries WHAT it drains so the
+                # release probe and crash healer need no compiled graph.
                 row_meta["blocking_reason"] = BLOCKING_REASON_CHAIN_BARRIER
                 row_meta[WF_BARRIER_SOURCE_KEY] = node.barrier_source
                 row_meta[WF_BARRIER_STEPS_KEY] = _barrier_step_keys(self.compiled, node)
+            if reserved_parents:
+                # Recorded by parent key, not just counted: the sweep
+                # re-derives the counter from the edge ledger, where a fork
+                # join's unwritten edge is invisible.
+                row_meta["reserved_parents"] = reserved_parents
+            if len(static_parents) + len(reserved_parents):
+                # The join-wait mark every joined row carries (the stamp the
+                # failed-parent cascade and the sweep's re-derive key on);
+                # the edge pass's stamp was the last word before, so it stays
+                # the last word here.
+                row_meta["blocking_reason"] = BLOCKING_REASON_JOIN
             if node.kind == "gather" and node.body is None:
-                # THE DURABLE FLATTEN MARKER (born with the row, the
-                # create transaction's own write): a bodyless ``gather``
-                # barrier is the one kind whose collect flattens its
-                # parents' lists one level, and every reader that rebuilds
-                # a truncated collect must apply the SAME rule — including
-                # ``ChildHandle._ok_result``, which holds no
-                # ``CompiledWorkflow`` and may run in a process where the
-                # child workflow was never imported. Stamping it here (not
-                # on the result envelope, whose key set is the decode's wire
-                # contract) keeps every non-gather row's metadata
-                # byte-identical and gives every gather row its marker from
-                # birth. A multi-parent ``step()`` is ``kind="gather"``
-                # too, but it has a body and never enters the bounded
-                # collect, so its row stays unstamped.
+                # THE DURABLE FLATTEN MARKER, born with the row: a bodyless
+                # ``gather`` is the one kind whose collect flattens its
+                # parents' lists one level, and every reader rebuilding a
+                # truncated collect applies the same rule — including
+                # ``ChildHandle._ok_result``, which holds no compiled graph.
                 row_meta[WF_NODE_KIND_KEY] = "gather"
-            await conn.execute(
-                render_sql(NODE_INSERT_SQL, self.schema),
-                new_uuid(),
-                spec.actor,
-                spec.queue,
-                _jsonb(spec.payload),
-                spec.max_attempts,
-                spec.retry_kind,
-                None,
-                None,
-                spec.step_key,
-                1 if barrier_dependency else spec.deps_pending,
-                None,
-                _jsonb(row_meta),
-                step_idempotency_scope(flow_id),
-                step_idempotency_key(spec.step_key),
-                spec.priority,
-                # the resolved declaration (the step's own or the handle's
-                # folded default) — the NULL case binds the column's own
-                # default (the pre-fix row byte-identical).
-                spec.start_to_close,
-                # the run's flow_id — one cohort per run on the round-robin
-                # queues.
-                str(flow_id),
-                spec.required_worker_schema,
-                *row_retry_curve(spec.retry_policy),
+
+            retry_curve = row_retry_curve(spec.retry_policy)
+            rows.append(
+                _StaticNodeRow(
+                    node_id=node_ids[key],
+                    spec=spec,
+                    metadata=row_meta,
+                    deps_pending=deps_pending,
+                    retry_curve=retry_curve,
+                )
             )
-        # The edges in a second pass (both endpoints exist).
-        for key in sorted(self.compiled.nodes):
-            node = self.compiled.nodes[key]
-            if node.is_fork_spawned_join:
-                continue
-            for parent_key in dict.fromkeys(node.parents):
-                parent_node = self.compiled.nodes.get(parent_key)
-                parent_row = await conn.fetchval(
-                    render_sql(NODE_BY_STEP_KEY_SQL_TEMPLATE, self.schema), parent_key, flow_id
-                )
-                child_row = await conn.fetchval(
-                    render_sql(NODE_BY_STEP_KEY_SQL_TEMPLATE, self.schema), key, flow_id
-                )
-                if child_row is None:
-                    continue  # the fork's outbox writes these edges at fire
-                if parent_row is None:
-                    if parent_node is not None and parent_node.is_fork_spawned_join:
-                        # the map JOIN'S edge — the fork writes the edge row at
-                        # the source's finalize . The counter is reserved now:
-                        # the consumer can never dispatch before the join's
-                        # terminal (the consumption defect's dispatch- ordering
-                        # half — the arg resolution must never run before the
-                        # edge's terminal has a result). The reservation is
-                        # RECORDED by parent key, not just counted: the sweep
-                        # re-derives the counter from the edge ledger, and the
-                        # unwritten edge is invisible there.
-                        await conn.execute(
-                            render_sql(RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE, self.schema),
-                            child_row,
-                            parent_key,
-                        )
-                    continue  # the map join's edge — the fork writes it
-                await conn.execute(render_sql(INCREMENT_DEPS_SQL_TEMPLATE, self.schema), child_row)
-                await conn.execute(
-                    render_sql(EDGE_INSERT_SQL_TEMPLATE, self.schema),
-                    child_row,
-                    parent_row,
-                    flow_id,
-                    node.on_failure,
-                )
+            for parent in static_parents:
+                edge_children.append(node_ids[key])
+                edge_parents.append(node_ids[parent])
+                edge_policies.append(node.on_failure)
+
+        if rows:
+            await conn.execute(
+                render_sql(STATIC_NODES_INSERT_SQL, self.schema),
+                [row.node_id for row in rows],
+                [row.spec.actor for row in rows],
+                [row.spec.queue for row in rows],
+                [_jsonb(row.spec.payload) for row in rows],
+                [row.spec.max_attempts for row in rows],
+                [row.spec.retry_kind for row in rows],
+                [row.spec.step_key for row in rows],
+                [row.deps_pending for row in rows],
+                [_jsonb(row.metadata) for row in rows],
+                [step_idempotency_scope(flow_id)] * len(rows),
+                [step_idempotency_key(row.spec.step_key) for row in rows],
+                [row.spec.priority for row in rows],
+                [row.spec.start_to_close for row in rows],
+                # the run's flow_id — one cohort per run on the round-robin queues.
+                [str(flow_id)] * len(rows),
+                [row.spec.required_worker_schema for row in rows],
+                [row.retry_curve[0] for row in rows],
+                [row.retry_curve[1] for row in rows],
+                [row.retry_curve[2] for row in rows],
+                [row.retry_curve[3] for row in rows],
+            )
+        if edge_children:
+            # The fork's own set-based edge insert: same table, same columns,
+            # same unnest shape — one statement for the whole ledger.
+            await conn.execute(
+                self.wsql.fork_edges,
+                edge_children,
+                edge_parents,
+                [flow_id] * len(edge_children),
+                edge_policies,
+            )
 
     # ── drive ────────────────────────────────────────────────────────
 
@@ -1311,6 +1588,17 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         from taskq.workflows._sweep import DEFAULT_BATCH_SIZE, drain_outbox, sweep_join_rederive
 
         await sweep_join_rederive(self.pool, self.wsql)
+        # The run-level hook's backstop, in the leader's own position: between
+        # the join re-derive (which terminalizes drained roots through the
+        # maintenance leg) and the outbox drain that delivers what it wrote.
+        from taskq.workflows._effects import settle_terminal_hooks
+
+        await settle_terminal_hooks(
+            self.pool,
+            self.wsql,
+            batch_size=DEFAULT_BATCH_SIZE,
+            acquire_timeout=self._acquire_timeout,
+        )
         # the child's terminal is the join hold's resolver — the arm runs after
         # the root-maintain leg (a child terminalized this tick wakes its
         # waiter this tick).
@@ -1988,7 +2276,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # all; the helper's O(1) probe short-circuits every mid-graph
                 # terminal. Runs on the failure path too — the probe decides
                 # from the rows, not from this attempt's outcome.
-                if self._run_reservation_decls or admission_refusal is not None:
+                if self._owes_eager_drain_finish or admission_refusal is not None:
                     # An unguarded child can still be refused for a dynamic
                     # step-level ancestor conflict. Its terminal node must end
                     # the root now too, or the waiting parent sleeps until an
@@ -2964,11 +3252,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         if ITEM_KEY in payload:
             item_raw: object = payload[ITEM_KEY]  # pyright: ignore[reportUnknownVariableType] — the Any-contract walk; the fork wrote the shape.
             return (self._coerce(item_raw, node, body, 0),)
-        if node_key in self._terminal_effects:
+        if node_key is not None and node_key in self._terminal_effects:
+            # The outbox JSON is validated into the declared effect input at the
+            # actual body boundary, not passed as an untyped callback dict. The
+            # declaration's kind names the event model: a per-node exhaustion
+            # hook receives the failed node's record, the run-level hook the
+            # run's own terminal verdict.
+            registered = self._terminal_effects[node_key]
+            if registered.kind == "run_terminal":
+                from taskq.workflows._policy import RunTerminalEvent
+
+                return (RunTerminalEvent.model_validate(payload),)
             from taskq.workflows._policy import ExhaustionEvent
 
-            # The outbox JSON is validated into the declared effect input at the
-            # actual body boundary, not passed as an untyped callback dict.
             return (ExhaustionEvent.model_validate(payload),)
         if node is None:
             # The outbox consumer with no compiled NodeDecl (the

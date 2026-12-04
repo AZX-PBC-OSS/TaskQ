@@ -30,10 +30,11 @@ from taskq.backend._sql_fragments import (
 from taskq.backend._sweeps import SweepBatchSizer
 from taskq.backend._txn_gucs import is_transaction_timeout
 from taskq.backend.clock import SystemClock
-from taskq.backend.statemachine import ACTIVE_STATUSES
+from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.connections import role_reaches_pooler
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    WF_ON_TERMINAL_PENDING_KEY,
     schema_lock_name,
 )
 from taskq.insights import StrandedActorJobs, fetch_stranded_jobs
@@ -64,6 +65,7 @@ from taskq.obs import (
     update_scheduled_count_cache,
     update_scheduled_horizon_cache,
     update_stranded_jobs_cache,
+    update_terminal_hooks_backlog_cache,
     update_wf_progress_cache,
 )
 from taskq.ratelimit.decision import RateLimitState
@@ -651,6 +653,22 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             + summary.barriers_fenced
             + summary.barriers_cancelled_source
             + len(summary.fired)
+        )
+
+    async def wf_terminal_hook_settle_call() -> int:
+        # The run-level terminal hook's isolated backstop: settling a run's hook
+        # is bounded row work of its own, so it never rides the re-derive arm's
+        # transaction (which runs the user's reducer bodies). One bounded batch
+        # per pass over ``jobs_wf_on_terminal_pending_idx``; the drain loop pulls
+        # the remainder. The lazy import keeps the import law.
+        from taskq.workflows._effects import settle_terminal_hooks
+        from taskq.workflows.engine import render_workflow_sql
+
+        return await settle_terminal_hooks(
+            ctx.deps.dispatcher_pool,
+            render_workflow_sql(ctx.deps.settings.schema_name),
+            batch_size=ctx.deps.settings.event_writer_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     async def wf_outbox_drain_call() -> int:
@@ -1246,6 +1264,24 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=True,
             dbg_tick=_dbg_tick("wf_join_rederive_tick"),
+        ),
+        _SweepSpec(
+            # wf_terminal_hook_settle — the run-level terminal hook's isolated
+            # backstop, deliberately its own short arm: settlement is bounded
+            # row work and must not ride the re-derive arm's user-reducer
+            # transaction. It sits between the re-derive (whose maintenance leg
+            # terminalizes drained roots eagerly) and the drain that delivers
+            # what it wrote, so a run settled here materializes its hook in the
+            # same tick. A drain: every batch commits, so a backlog deeper than
+            # one batch resumes from the next tick.
+            name="wf_terminal_hook_settle",
+            call=wf_terminal_hook_settle_call,
+            warn_event="sweep-wf-terminal-hook-settle-failed",
+            warn_kind="sweep_wf_terminal_hook_settle_failed",
+            gated_on=("workflow_sweeps_capable",),
+            extra_except=(asyncpg.exceptions.UndefinedTableError,),
+            drain=True,
+            dbg_tick=_dbg_tick("wf_terminal_hook_settle_tick"),
         ),
         _SweepSpec(
             name="wf_outbox_drain",
@@ -2664,6 +2700,45 @@ _QUERY_CHAIN_BARRIERS_ARMED_SQL_TEMPLATE = (
     "WHERE j.status = 'pending' AND j.deps_pending > 0 "
     'AND j.metadata @> \'{{"blocking_reason": "chain_barrier"}}\'::jsonb'
 )
+# The run-level terminal hook backlog: per-status depth and the oldest age,
+# from ONE bounded statement so both operands describe the same instant. Each
+# status contributes its oldest SAMPLE_CAP rows through
+# ``jobs_wf_on_terminal_pending_status_idx``'s (status, finished_at, id)
+# ordering, so a slice visits unsettled roots only; the global oldest is still
+# exact because it is necessarily in its own status's sample. A capped depth is
+# a lower bound, never an under-count, while the age keeps growing even after
+# every status reaches the cap. Bounding the samples matters most during a
+# settlement outage: the gauge must not make every worker scan the growing
+# backlog it exists to expose, nor the settled history behind it.
+_TERMINAL_HOOK_BACKLOG_SAMPLE_CAP: Final[int] = 1000
+
+
+_QUERY_TERMINAL_HOOKS_BACKLOG_SQL_TEMPLATE = (
+    "WITH status_samples AS (\n"  # noqa: S608  # Why: interpolations are the validated schema identifier, fixed terminal-status literals, and the module-level integer sample cap; every other value is database-owned.
+    "SELECT s.status, sample.finished_at\n"
+    "FROM (VALUES "
+    + ", ".join(f"('{status}'::\"{{schema}}\".job_status)" for status in sorted(TERMINAL_STATUSES))
+    + ") AS s(status)\n"
+    "CROSS JOIN LATERAL (\n"
+    'SELECT j.finished_at FROM "{schema}".jobs j\n'
+    "WHERE j.step_key = '__flow__'\n"
+    "  AND j.status = s.status\n"
+    # The marker is the settlement writer's own key (``taskq.constants``),
+    # tested in the containment form that IS the pending indexes' predicate —
+    # an ``->>`` comparison matches neither, so the planner cannot prove the
+    # partial index and falls back to a status scan of settled history.
+    "  AND j.metadata @> '{{\"" + WF_ON_TERMINAL_PENDING_KEY + "\": true}}'::jsonb\n"
+    # The outer status is a variable to the planner, so the status-led index
+    # supplies this ordering and the LIMIT cannot walk another status first.
+    "ORDER BY j.status, j.finished_at, j.id\n"
+    f"LIMIT {_TERMINAL_HOOK_BACKLOG_SAMPLE_CAP}\n"
+    ") sample\n"
+    ")\n"
+    "SELECT status::text AS status, count(*)::int AS pending,\n"
+    "       EXTRACT(EPOCH FROM (clock_timestamp() - min(finished_at)))::float8 AS oldest_age_s\n"
+    "FROM status_samples\n"
+    "GROUP BY GROUPING SETS ((status), ())"
+)
 _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE = (
     (
         'SELECT count(*) FROM "{schema}".jobs '
@@ -2830,6 +2905,7 @@ async def _backlog_detection_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
     retrying_sql = _QUERY_JOBS_RETRYING_SQL_TEMPLATE.format(schema=schema)
     scheduled_horizon_sql = _QUERY_SCHEDULED_HORIZON_SQL_TEMPLATE.format(schema=schema)
     chain_barriers_armed_sql = _QUERY_CHAIN_BARRIERS_ARMED_SQL_TEMPLATE.format(schema=schema)
+    terminal_hooks_sql = _QUERY_TERMINAL_HOOKS_BACKLOG_SQL_TEMPLATE.format(schema=schema)
     while not shutdown.is_set():
         ctx.deps.liveness.tick(
             "leader.backlog_detection", period=ctx.deps.settings.queue_depth_interval
@@ -2889,6 +2965,31 @@ async def _backlog_detection_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
                     )
                     chain_barriers_armed = None
                     oldest_armed_age = None
+                # The run-level hook backlog, isolated like the barrier sample
+                # and for the same reason: a failed read must not cost the tick
+                # its other operands, and it publishes NO sample rather than a
+                # healthy-looking zero (zero-on-failure would claim "nothing is
+                # waiting on settlement" during exactly the incident that broke
+                # the read).
+                try:
+                    terminal_hooks_by_status: dict[str, int] | None = {}
+                    oldest_unsettled_hook_age: float | None = None
+                    for hook_row in await conn.fetch(terminal_hooks_sql):
+                        status = hook_row["status"]
+                        if status is None:
+                            oldest_unsettled_hook_age = (
+                                0.0
+                                if hook_row["oldest_age_s"] is None
+                                else float(hook_row["oldest_age_s"])
+                            )
+                        else:
+                            terminal_hooks_by_status[str(status)] = int(hook_row["pending"])
+                except Exception as exc:
+                    _sampler_read_failed(
+                        ctx, "terminal_hooks", "terminal-hooks-sampling-failed", exc
+                    )
+                    terminal_hooks_by_status = None
+                    oldest_unsettled_hook_age = None
                 # Isolated like the per-actor backlog read below, and for the
                 # same reason: a grouped per-actor read that fails must not
                 # cost the tick its fleet-wide samples. The empty fallback
@@ -2953,6 +3054,7 @@ async def _backlog_detection_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
                 float(scheduled_horizon) if scheduled_horizon is not None else 0.0
             )
             update_chain_barriers_armed_cache(chain_barriers_armed, oldest_armed_age)
+            update_terminal_hooks_backlog_cache(terminal_hooks_by_status, oldest_unsettled_hook_age)
             # Rebuilt whole from the snapshot: an actor whose retrying
             # rows all resolved (succeeded or gone terminal) vanishes
             # from both series instead of freezing at its last depth.

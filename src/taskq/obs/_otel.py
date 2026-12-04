@@ -143,6 +143,7 @@ __all__ = [
     "update_reservation_slots_cache",
     "update_run_reservations_cache",
     "update_scheduled_horizon_cache",
+    "update_terminal_hooks_backlog_cache",
 ]
 
 _log: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.obs._otel")
@@ -408,12 +409,14 @@ _backpressure_errors = get_meter().create_counter(
     "taskq.backpressure.errors",
     description=(
         "Synchronous backpressure signals raised at enqueue. "
-        "Attributes: actor (registered actor name, bounded cardinality), "
-        "kind ('max_pending' | 'max_pending_lock_timeout' | "
-        "'unique_for_lock_timeout' | 'idempotency_lock_timeout'). The "
-        "lock-timeout kinds count identity-serialization refusals beside "
-        "their typed errors, never a capacity signal, so an alert keyed "
-        "on the capacity kinds is not tripped by them."
+        "Attributes: actor (registered actor name, bounded cardinality; the "
+        "workflow name for workflow-run admission), kind ('max_pending' | "
+        "'max_pending_lock_timeout' | 'unique_for_lock_timeout' | "
+        "'idempotency_lock_timeout' | 'max_active_runs' | "
+        "'max_active_runs_lock_timeout'). The unique_for/idempotency "
+        "lock-timeout kinds count identity serialization, not capacity; the "
+        "max_pending/max_active_runs lock-timeout kinds count bounded "
+        "admission waits beside their typed errors."
     ),
 )
 
@@ -424,9 +427,10 @@ def record_backpressure_error(actor: str, *, kind: str = "max_pending") -> None:
     Unconditional (not gated by ``_otel_enabled``): backpressure errors are
     safety-critical signals that must be counted even when OTel is disabled,
     so operators always have visibility into enqueue rejections. ``kind``
-    is the bounded enum named on the counter: the two capacity kinds, and
-    the two identity-serialization lock-timeout kinds that count their
-    refusals beside the typed errors' warning logs.
+    is the bounded enum named on the counter: the two capacity kinds, the
+    two identity-serialization lock-timeout kinds that count their
+    refusals beside the typed errors' warning logs, and the two
+    workflow active-run admission kinds.
     """
     try:
         _backpressure_errors.add(1, {"actor": actor, "kind": kind})
@@ -2936,9 +2940,9 @@ _sweep_timeouts = get_meter().create_counter(
         "and gauge-sampler reads that did not complete for ANY reason (the "
         "sampler sweep_names are queue_depth / backlog_detection / "
         "actor_backlog / reservation_slots / wf_progress / chain_barriers / "
-        "cancel_pending / retry_ladder / ratelimit_buckets), labeled by "
-        "sweep_name. A non-zero rate means work is being aborted or going "
-        "unobserved, not completing slowly."
+        "terminal_hooks / cancel_pending / retry_ladder / ratelimit_buckets), "
+        "labeled by sweep_name. A non-zero rate means work is being aborted "
+        "or going unobserved, not completing slowly."
     ),
     unit="1",
 )
@@ -3615,6 +3619,85 @@ get_meter().create_observable_gauge(
     ),
     unit="s",
     callbacks=[_observe_oldest_armed_barrier_age],
+)
+
+
+_terminal_hooks_pending: dict[str, int] = {}
+_oldest_unsettled_hook_age_s: float | None = None
+
+
+def update_terminal_hooks_backlog_cache(
+    by_status: Mapping[str, int] | None, oldest_age_s: float | None
+) -> None:
+    """Record the run-level terminal hooks still awaiting settlement.
+
+    ``by_status`` is the depth per run TERMINAL verdict, and ``oldest_age_s``
+    the age of the oldest unsettled run (``now - finished_at``), both from ONE
+    statement in the backlog detector's tick, so depth and age always describe
+    the same instant. The population is the durable backlog the isolated
+    ``wf_terminal_hook_settle`` arm drains: a terminal root keeps its marker
+    (and, with the retention hold-back, its row) until that arm reaches it, so
+    a settlement failure, a poisoned plan, or a leaderless window grows this
+    series. Success row counts on the sweep counter cannot show the state;
+    this is the depth and age an operator needs to size the backlog and tell an
+    idle arm from a growing one.
+
+    ``None`` means the sample could not be read: BOTH gauges then yield no data
+    point, so the series goes stale instead of exporting a healthy-looking zero
+    during the incident that broke the read (the same empty-not-zero discipline
+    ``taskq.workflows.chain_barriers_armed`` follows).
+    """
+    global _terminal_hooks_pending, _oldest_unsettled_hook_age_s
+    _terminal_hooks_pending = {} if by_status is None else dict(by_status)
+    _oldest_unsettled_hook_age_s = oldest_age_s
+
+
+def _observe_terminal_hooks_pending(options: CallbackOptions) -> Iterable[Observation]:
+    for status, depth in _terminal_hooks_pending.items():
+        yield Observation(depth, {"status": status})
+
+
+def _observe_oldest_unsettled_hook_age(options: CallbackOptions) -> Iterable[Observation]:
+    if _oldest_unsettled_hook_age_s is not None:
+        yield Observation(_oldest_unsettled_hook_age_s)
+
+
+get_meter().create_observable_gauge(
+    name="taskq.workflows.terminal_hooks_pending",
+    description=(
+        "Terminal runs whose on_terminal hook has not yet written its durable "
+        "outbox intent, by the run's terminal status. Each status is exact below "
+        "1000 and reads 1000 at or above that cap (a lower bound), sampled "
+        "through jobs_wf_on_terminal_pending_status_idx so a settlement "
+        "outage cannot make every worker scan the whole backlog. The companion "
+        "oldest-age gauge remains exact. A steady non-zero depth is a "
+        "healthy pipeline (arrivals and settlements tracking each other); a "
+        "rising depth, or a capped depth beside rising age, means the settlement "
+        "arm is not keeping up - a "
+        "failed read, a leaderless window, or a plan that stopped using the "
+        "index - and those roots are exactly the rows retention is holding. "
+        "Read it beside taskq.workflows.oldest_unsettled_hook_age_seconds, "
+        "which comes from the same sample. A failed sample yields no data "
+        "point instead of a zero."
+    ),
+    unit="1",
+    callbacks=[_observe_terminal_hooks_pending],
+)
+
+get_meter().create_observable_gauge(
+    name="taskq.workflows.oldest_unsettled_hook_age_seconds",
+    description=(
+        "Age of the OLDEST terminal run whose on_terminal hook has not yet "
+        "written its durable outbox intent (now - finished_at), from the same sample as "
+        "taskq.workflows.terminal_hooks_pending. A healthy fleet settles at "
+        "the next door or the next sweep tick, so this stays near zero; a "
+        "climbing age beside a depth that never falls means the settlement "
+        "path is not reaching those roots, and the hold-back that keeps "
+        "their evidence alive is also keeping the table's terminal rows. "
+        "A failed sample yields no data point instead of a zero."
+    ),
+    unit="s",
+    callbacks=[_observe_oldest_unsettled_hook_age],
 )
 
 

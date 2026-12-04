@@ -258,9 +258,80 @@ class MaxPendingLockTimeoutError(BackpressureError):
         )
 
 
+class MaxActiveRunsExceededError(BackpressureError):
+    """Raised when a workflow's declared ``max_active_runs`` cap is full.
+
+    A workflow root cap bounds every non-terminal run of that workflow
+    (``pending``, ``scheduled``, ``running``) — including HITL-held and
+    backpressure-parked runs, which is why the cap cannot reuse the
+    vanilla ``max_pending`` semantics (that count excludes ``running``).
+    The refusal is backpressure, not failure: the caller decides to retry
+    later or shed load, and a parent step adopting a child flow turns it
+    into a ``Snooze`` instead of spending retry budget.
+
+    ``workflow`` names the workflow whose cap was reached (the registered
+    name, bounded cardinality), ``active_runs`` is the count observed
+    under the admission lock, and ``max_active_runs`` is the effective
+    cap (the declared value, or the caller's tighter per-call override).
+    """
+
+    hint = (
+        "Inside a workflow body, prefer `raise Snooze(delay)` over letting this "
+        "reach the retry classifier: a full active-run window is backpressure, "
+        "not a failure, and a Snooze defers without spending the job's retry budget."
+    )
+
+    def __init__(self, workflow: str, active_runs: int, max_active_runs: int) -> None:
+        self.workflow = workflow
+        self.active_runs = active_runs
+        self.max_active_runs = max_active_runs
+        super().__init__(workflow, pending=active_runs, max_pending=max_active_runs)
+        self.args = (
+            f"backpressure: workflow {workflow!r} already has {active_runs} active "
+            f"runs (max_active_runs={max_active_runs}); no fresh run was created. "
+            "Retry later or shed load.",
+        )
+
+
+class MaxActiveRunsLockTimeoutError(BackpressureError):
+    """Raised when the advisory-lock wait bounding a workflow's
+    active-run admission exceeded its budget.
+
+    Distinct from :class:`MaxActiveRunsExceededError`: the cap was never
+    observed — this create lost the race to even run the count, waiting
+    behind other producers of the same workflow on its
+    ``taskq:wf:max_active_runs:<schema>:<workflow>`` lock until the budget
+    expired. The caller's correct response is the same as for a cap
+    rejection (retry later, or shed load), so this is raised from the
+    same :class:`BackpressureError` family and recorded against the same
+    ``taskq.backpressure.errors`` counter
+    (``kind="max_active_runs_lock_timeout"``).
+
+    ``workflow`` names the contended workflow. ``timeout_ms`` is the
+    budget that expired.
+    """
+
+    def __init__(self, workflow: str, timeout_ms: float) -> None:
+        self.workflow = workflow
+        self.timeout_ms = timeout_ms
+        super().__init__(workflow, pending=0, max_pending=None)
+        self.args = (
+            f"backpressure: a fresh run of workflow {workflow!r} could not acquire "
+            f"the active-run admission lock within {timeout_ms:g} ms of contention "
+            "(the cap check was not reached). Retry later or shed load, exactly "
+            "as for MaxActiveRunsExceededError.",
+        )
+
+
 class UniqueForLockTimeoutError(TaskQError):
     """Raised when the advisory-lock wait bounding a ``unique_for``
-    enqueue's preflight-then-insert exceeded its budget.
+    single-flight check exceeded its budget.
+
+    Two surfaces share it because the situation is one situation: a vanilla
+    ``unique_for`` enqueue's preflight-then-insert, and a workflow run create
+    carrying ``identity_key`` + ``unique_for``. In both, the contention scope
+    is a single logical entity's identity, the dedup answer could not be
+    determined in time, and nothing was written.
 
     Distinct from :class:`MaxPendingLockTimeoutError` on purpose. That
     error is a :class:`BackpressureError`: the caller's own load filled
@@ -271,24 +342,24 @@ class UniqueForLockTimeoutError(TaskQError):
     determined in time: the contention scope is a single logical
     entity's identity (a same-key stampede, or a black-holed holder the
     server has not yet reaped), nothing about capacity is wrong, and the
-    correct response is to RETRY the same ENQUEUE, by then the winner's
+    correct response is to RETRY the same operation, by then the winner's
     row is typically committed and the preflight returns it as a dedup
     hit, which is the very outcome the wait existed to produce.
     Deliberately not a :class:`BackpressureError` so handlers that react
     to backpressure by shedding load or logging queue counts cannot
-    misreact, and deliberately not recorded against the
-    ``taskq.backpressure.errors`` counter (identity-key contention is
-    not a capacity signal; the ``unique-for-lock-timeout`` log event
-    carries the observability instead).
+    misreact. The vanilla enqueue records ``kind=unique_for_lock_timeout``
+    separately from its capacity kinds; the workflow create emits its own
+    ``workflow_unique_for_lock_timeout`` warning without recording
+    backpressure.
 
     ``identity_key`` names the contended entity. ``timeout_ms`` is the
-    budget that expired. This enqueue wrote nothing: on a pool-owned
-    transaction the loser's transaction rolled back before any write; on
-    a caller-owned transaction (``enqueue_with_conn`` /
+    budget that expired. The dedupe attempt inserted nothing. On a
+    pool-owned transaction the loser's transaction rolled back before any
+    write; on a caller-owned vanilla transaction (``enqueue_with_conn`` /
     ``TaskQ.with_conn``) the savepoint the bounded acquire used rolled
     back, the transaction remains usable, and durability of anything the
     CALLER wrote alongside is the caller's decision, not this error's
-    claim to make.
+    claim to make. A workflow create owns its create transaction.
     """
 
     def __init__(self, actor: str, identity_key: str, timeout_ms: float) -> None:
@@ -296,11 +367,12 @@ class UniqueForLockTimeoutError(TaskQError):
         self.identity_key = identity_key
         self.timeout_ms = timeout_ms
         super().__init__(
-            f"unique_for enqueue for actor {actor!r} identity_key {identity_key!r} "
-            f"could not acquire the single-flight advisory lock within {timeout_ms:g} ms "
-            "of contention, so the dedup check did not run and nothing was inserted. "
-            "Retry the same enqueue: once the holder's row is visible, the retry "
-            "typically dedupes against it."
+            f"unique_for deduplication for actor or workflow {actor!r} "
+            f"identity_key {identity_key!r} could not acquire the single-flight "
+            f"advisory lock within {timeout_ms:g} ms of contention, so the dedup "
+            "check did not run and nothing was inserted. Retry the same enqueue or "
+            "workflow create: once the holder's row is visible, the retry typically "
+            "dedupes against it."
         )
 
 

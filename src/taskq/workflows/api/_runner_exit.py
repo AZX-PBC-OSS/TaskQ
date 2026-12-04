@@ -27,7 +27,11 @@ from taskq.backend._cancel_notify import (
     record_cancel_notify_sent,
 )
 from taskq.backend._protocol import JobId
-from taskq.constants import WF_CANCEL_METADATA_KEY, WF_CANCEL_PRINCIPAL_KEY, WF_CANCEL_REASON_KEY
+from taskq.constants import (
+    WF_CANCEL_METADATA_KEY,
+    WF_CANCEL_PRINCIPAL_KEY,
+    WF_CANCEL_REASON_KEY,
+)
 from taskq.obs import get_logger
 from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER
 from taskq.workflows._sql_run_reservation import RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL
@@ -43,7 +47,7 @@ from taskq.workflows.api._sql_runner import (
     cancel_run_nodes,
     render_sql,
 )
-from taskq.workflows.engine import finalize_node
+from taskq.workflows.engine import finalize_node, render_workflow_sql
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -259,7 +263,15 @@ async def _cancel_one_run(
                 [flow_id],
             )
         held = await cancel_run_signals(conn, schema=schema, workflow_id=flow_id)
-        # the audit row (the caller owns the tx — the same-tx
+        # The cancelled run's run-level terminal hook: settled in the cancel's own
+        # transaction when the graph has already drained, withheld (and left to
+        # the final cooperative unwind or the backstop) while a peer still runs.
+        from taskq.workflows._effects import settle_terminal_hook_for_flow
+
+        wsql = render_workflow_sql(schema)
+        intent_created = await settle_terminal_hook_for_flow(
+            conn, wsql, flow_id
+        )  # the audit row (the caller owns the tx — the same-tx
         # guarantee; the lazy import keeps the layering).
         from taskq.audit import record_admin_action
 
@@ -273,6 +285,12 @@ async def _cancel_one_run(
             reason=reason,
             detail={"held_signals_cancelled": held},
         )
+    if intent_created:
+        # STRICTLY POST-COMMIT and best-effort: the cancel committed, and the
+        # leader's outbox drain is the durable backstop for the delivery.
+        from taskq.workflows._effects import deliver_settled_terminal_intents
+
+        await deliver_settled_terminal_intents(pool, wsql)
     # POST-COMMIT, strictly: the knock only ever names a committed request,
     # and a transport failure or timeout degrades to the warning below —
     # the cancel call itself already succeeded.
@@ -461,14 +479,25 @@ async def retry_workflow_node(
             render_sql("SELECT status FROM {schema}.jobs WHERE id = $1 FOR UPDATE", schema),
             flow_id,
         )
-        if root == "cancelled":
+        root_status = "" if root is None else str(root)
+        if root_status == "cancelled":
             raise WorkflowRunError(
                 f"run {flow_id} is cancelled — re-opening it is a second decision, "
                 "not a resume (create a new run, or un-cancel deliberately)"
             )
+        wsql = render_workflow_sql(schema)
+        # PRIOR-EPOCH SETTLEMENT, strictly before the reopen advances the run's
+        # incarnation: a still-terminal epoch carrying an unsettled run-level
+        # hook earns its intent under this root lock, before the CAS makes its
+        # graph live again. After this point the epoch can never settle, so a
+        # withheld settlement fails the reopen instead of radiating silently.
+        from taskq.workflows._effects import settle_terminal_hook_for_flow
+
+        prior_epoch_settled = await settle_terminal_hook_for_flow(conn, wsql, flow_id)
         rows = await conn.fetch(render_sql(RETRY_NODE_CAS_SQL_TEMPLATE, schema), flow_id, node_key)
-        if not rows:
-            return 0
+        # Even a no-op CAS may have settled the prior epoch above. Leave through
+        # the common post-commit delivery rather than returning that intent into
+        # an undelivered wait for the leader.
         # THE ORDINARY-MEMBER GATE: re-opening the run's closure, re-arming its
         # exit-skipped branches and reopening the terminal root are the
         # ORDINARY graph's resume. A post-terminal obligation leaf (a durable
@@ -479,6 +508,29 @@ async def retry_workflow_node(
         # reports the verdict per re-armed row.
         ordinary_rearmed = any(bool(row["is_ordinary"]) for row in rows)
         if ordinary_rearmed:
+            from taskq.backend.statemachine import TERMINAL_STATUSES
+
+            if root_status in TERMINAL_STATUSES and not prior_epoch_settled:
+                # A TERMINAL root's epoch is the one a reopen strands: its live
+                # graph is gone, so nothing will ever drain it into a settleable
+                # state again. Read the marker rather than inferring it — a run
+                # that never declared a hook has nothing to lose here.
+                hook_pending = await conn.fetchval(
+                    render_sql(
+                        "SELECT metadata ? '{pending_key}' FROM {schema}.jobs WHERE id = $1",
+                        schema,
+                    ),
+                    flow_id,
+                )
+                if hook_pending:
+                    # The transaction rolls back with the CAS.
+                    raise WorkflowRunError(
+                        f"run {flow_id}'s current run epoch still owes its "
+                        "on_terminal hook: the run-level terminal hook could not settle "
+                        "(another ordinary node can still do work), and reopening the "
+                        "run would abandon an epoch that can never settle. Wait for "
+                        "the run's last body to unwind, then retry"
+                    )
             closure = await conn.fetchrow(
                 render_sql(RETRY_DESCENDANTS_SQL, schema), flow_id, [node_key]
             )
@@ -512,21 +564,28 @@ async def retry_workflow_node(
             await conn.execute(render_sql(RETRY_FLOW_REOPEN_SQL_TEMPLATE, schema), flow_id)
         else:
             skips_rearmed = 0
-        # the audit row (the caller owns the tx — the same-tx guarantee);
-        # the rows count rides the detail (the map-key retry's census).
-        await record_admin_action(
-            conn,
-            schema=schema,
-            principal=principal,
-            action="workflow.retry_node",
-            target_type="workflow_node",
-            target_id=f"{flow_id}:{node_key}",
-            reason=reason,
-            detail={
-                "run_id": str(flow_id),
-                "node_key": node_key,
-                "rows_reopened": len(rows),
-                "skips_rearmed": skips_rearmed,
-            },
-        )
+        if rows:
+            # the audit row (the caller owns the tx — the same-tx guarantee);
+            # the rows count rides the detail (the map-key retry's census).
+            await record_admin_action(
+                conn,
+                schema=schema,
+                principal=principal,
+                action="workflow.retry_node",
+                target_type="workflow_node",
+                target_id=f"{flow_id}:{node_key}",
+                reason=reason,
+                detail={
+                    "run_id": str(flow_id),
+                    "node_key": node_key,
+                    "rows_reopened": len(rows),
+                    "skips_rearmed": skips_rearmed,
+                },
+            )
+    if prior_epoch_settled:
+        # STRICTLY POST-COMMIT and best-effort: the retry committed, and the
+        # leader's outbox drain is the durable backstop for the delivery.
+        from taskq.workflows._effects import deliver_settled_terminal_intents
+
+        await deliver_settled_terminal_intents(pool, wsql)
     return len(rows)

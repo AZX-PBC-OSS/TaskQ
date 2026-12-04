@@ -781,7 +781,7 @@ class CtxSpawnOps(_SpawnHost):
                 "model class pydantic can schema; pass that class; "
                 f"{result.__name__} failed ({type(exc).__name__})"
             ) from exc
-        from taskq.workflows._capability import WORKFLOW_EXECUTION_SCHEMA
+        from taskq.workflows._capability import RUN_RESERVATIONS_SCHEMA
         from taskq.workflows._worker_execution import get_compiled_workflow
 
         try:
@@ -873,7 +873,20 @@ class CtxSpawnOps(_SpawnHost):
         # run-level buckets). The ancestor bucket lists are NOT copied onto the
         # child — the parent pointer is the lineage seam, and a copied list
         # would go stale the moment the ancestor terminalises.
-        parent_requires = next(
+        #
+        # Schema 4 names the run-level hook, not reservation lineage, so the
+        # floor alone cannot answer this: an ``on_terminal`` run that inherited
+        # schema 3 and one that inherited nothing both read 4. The lineage stamp
+        # is the durable half (``WF_RUN_RESERVATION_LINEAGE_KEY``): every run
+        # re-stamps it at create when it declares ``run_reservations`` or its
+        # parent carries it, so a descendant keeps its schema-3 floor even after
+        # retention archives the run that declared the reservation. The other two
+        # readings cover rows written before the stamp existed: a floor of
+        # EXACTLY 3 is itself a lineage record (level 3's only feature is
+        # run_reservations, and the floor is a maximum, so a run that reads 3 has
+        # reservations in its lineage), and the declaring ancestor's own bucket
+        # list is readable while that ancestor's row still exists.
+        parent_floor = next(
             (
                 int(cast("int | None", row["required_worker_schema"]) or 0)
                 for row in chain
@@ -881,11 +894,12 @@ class CtxSpawnOps(_SpawnHost):
             ),
             0,
         )
-        inherited_requirement: int | None = (
-            WORKFLOW_EXECUTION_SCHEMA
-            if parent_requires >= WORKFLOW_EXECUTION_SCHEMA
-            or any(cast("list[str]", row["run_reservations"]) for row in live_ancestors)
-            else None
+        inherited_reservation_lineage = (
+            any(
+                bool(row["reservation_lineage"]) or bool(cast("list[str]", row["run_reservations"]))
+                for row in chain
+            )
+            or parent_floor == RUN_RESERVATIONS_SCHEMA
         )
 
         # the per-claim spawn cursor is claimed in one atomic statement — the
@@ -969,7 +983,7 @@ class CtxSpawnOps(_SpawnHost):
                 "parent_node_id": str(self.job_id),
                 "parent_step_key": self.node_key,
             },
-            _required_worker_schema=inherited_requirement,
+            _inherited_reservation_lineage=inherited_reservation_lineage,
         )
         handle = ChildHandle[G](
             site=JoinSite(
@@ -1072,9 +1086,12 @@ LIMIT 1
 #: has to reason about: ``MAX(depth)`` is the same ancestor count the depth
 #: bound has always counted, ``status`` and ``run_reservations`` are what the
 #: conflict check reads (a terminal ancestor holds nothing), and
-#: ``required_worker_schema`` is the capability fence the child inherits.
-#: ``run_reservations`` is unnested here, so no caller has to know how jsonb
-#: arrives on an un-coded connection.
+#: ``reservation_lineage`` / ``run_reservations`` / ``required_worker_schema``
+#: are what the capability fence inherits — the stamp survives retention
+#: archiving the declaring run, the floor of exactly 3 records the same lineage
+#: for rows written before the stamp existed, and the bucket list is a run's own
+#: declaration. ``run_reservations`` is unnested here, so no caller has to know
+#: how jsonb arrives on an un-coded connection.
 _ANCESTOR_CHAIN_SQL = """
 WITH RECURSIVE chain AS (
     SELECT
@@ -1085,6 +1102,7 @@ WITH RECURSIVE chain AS (
              THEN ARRAY(SELECT jsonb_array_elements_text(metadata->'run_reservations'))
              ELSE ARRAY[]::text[]
         END AS run_reservations,
+        COALESCE(metadata->>'wf_run_reservation_lineage' = 'true', false) AS reservation_lineage,
         required_worker_schema
     FROM {schema}.jobs WHERE id = $1 AND step_key = '__flow__'
     UNION ALL
@@ -1096,12 +1114,13 @@ WITH RECURSIVE chain AS (
              THEN ARRAY(SELECT jsonb_array_elements_text(r.metadata->'run_reservations'))
              ELSE ARRAY[]::text[]
         END,
+        COALESCE(r.metadata->>'wf_run_reservation_lineage' = 'true', false),
         r.required_worker_schema
     FROM chain c
     JOIN {schema}.jobs r ON r.id = c.parent AND r.step_key = '__flow__'
     WHERE c.depth < $2
 )
-SELECT depth, status, run_reservations, required_worker_schema FROM chain
+SELECT depth, status, run_reservations, reservation_lineage, required_worker_schema FROM chain
 """
 
 _CHILD_ROOT_STATUS_SQL = """

@@ -346,6 +346,16 @@ async def sweep_join_rederive(
         if maintain is not None and "flow_fenced" in maintain:
             flow_fenced += int(maintain["flow_fenced"] or 0)
             roots_updated = int(maintain["roots_updated"] or 0)
+            # The run-level terminal hooks of the roots this pass ended, settled
+            # in the transaction that ended them (one read and one write for
+            # the whole batch).
+            from taskq.workflows._effects import settle_terminal_hooks_of
+
+            await settle_terminal_hooks_of(
+                conn,
+                wsql,
+                [JobId(flow_id) for flow_id in (maintain["maintained_flow_ids"] or ())],
+            )
         # After root maintenance (so barriers see newly terminalized roots),
         # settle one bounded batch of armed chain barriers via SKIP LOCKED.
         from taskq.workflows._barrier import sweep_chain_barriers
@@ -683,18 +693,33 @@ async def reap_nodeless_roots(
 
     Returns the reaped count.
 
-    The count's cast is load-bearing: the statement answers
-    ``count(*)`` (a bigint — the caller's ``fetchval`` reads the NUMBER),
-    never ``RETURNING f.id`` — a 128-bit uuid read through ``int()`` is
-    a hash fragment riding the sweep-rows metric (and a multi-row reap's
-    magnitude is lost with it). The ``int(...)`` cast stays: count(*)
-    arrives an int already, and the cast is the pin's contract — the
-    metric never samples a non-int."""
-    async with pool.acquire() as conn:
-        reaped: int | None = await conn.fetchval(
+    The statement answers two scalars in one round trip: the true count (a
+    ``RETURNING f.id`` read through ``int()`` was a 128-bit uuid converted into
+    a hash fragment riding the sweep-rows metric, and a multi-row reap's
+    magnitude was lost with it) and the reaped ids. The ids are what lets the
+    arm settle each reaped run's run-level terminal hook in this same
+    transaction, one read and one write for the whole batch.
+
+    """
+    settled_hooks = 0
+    async with pool.acquire() as conn, conn.transaction():
+        reaped = await conn.fetchrow(
             wsql.nodeless_root_reap, timedelta(seconds=grace_s), batch_size
         )
-    return int(reaped or 0)
+        assert reaped is not None  # the statement always returns its summary row
+        reaped_ids = [JobId(flow_id) for flow_id in (reaped["reaped_ids"] or ())]
+        if reaped_ids:
+            # A reaped root ended the run, so its run-level terminal hook owes
+            # its intent in the same transaction (one read and one write for the
+            # whole batch).
+            from taskq.workflows._effects import settle_terminal_hooks_of
+
+            settled_hooks = await settle_terminal_hooks_of(conn, wsql, reaped_ids)
+    if settled_hooks:
+        from taskq.workflows._effects import deliver_settled_terminal_intents
+
+        await deliver_settled_terminal_intents(pool, wsql)
+    return int(reaped["reaped"])
 
 
 async def reap_phantom_ledger(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
@@ -1318,6 +1343,7 @@ async def sweep_loop_budget(
     )
 
     notify_targets_by_pair: dict[tuple[object, object], dict[str, Any]] = {}
+    settled_hooks = 0
     async with pool.acquire() as conn, conn.transaction():
         loops = await conn.fetch(render_loop_sql(LOOP_BUDGET_SWEEP_SQL, wsql.schema), batch_size)
         if not loops:
@@ -1458,15 +1484,26 @@ async def sweep_loop_budget(
         if exhausted:
             from taskq.workflows._emit import emit_capacity_event
 
-            for terminal_flow in sorted(
+            terminal_flows = sorted(
                 {JobId(row["flow_id"]) for row in winners if row["flow_id"] is not None}
-            ):
+            )
+            for terminal_flow in terminal_flows:
                 # The sweep serves every flow and holds no declaration: a
                 # missing capacity record is an UNBOUNDED run (no feature
                 # tax, nothing to notify), not corruption.
                 await emit_capacity_event(
                     conn, wsql, flow_id=terminal_flow, probe=True, missing_ok=True
                 )
+            # The runs this batch terminalized, each one's run-level terminal
+            # hook settled in the same transaction (one read and one write for
+            # the whole batch).
+            from taskq.workflows._effects import settle_terminal_hooks_of
+
+            settled_hooks = await settle_terminal_hooks_of(conn, wsql, terminal_flows)
+    if settled_hooks:
+        from taskq.workflows._effects import deliver_settled_terminal_intents
+
+        await deliver_settled_terminal_intents(pool, wsql)
     if notify_targets_by_pair:
         # STRICTLY POST-COMMIT: the siblings this exhaustion marked
         # cooperatively are still running; the knock tells their workers the

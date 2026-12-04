@@ -71,6 +71,7 @@ __all__ = [
     "WF_CANCEL_REASON_KEY",
     "WF_EMIT_CAPACITY_CHANNEL_FMT",
     "WF_LOOP_ESCALATION_STEP_KEY",
+    "WF_ON_TERMINAL_PENDING_KEY",
     "WORKER_CHANNEL_FMT",
     "WORKFLOW_NOT_DRAINING_CLASS",
     "base_name_collides_with_reserved_prefix",
@@ -1149,6 +1150,21 @@ the record rides ``metadata``, a free-form jsonb document.
 WF_CANCEL_REASON_KEY: Final[str] = "reason"
 """The operator's reason inside :data:`WF_CANCEL_METADATA_KEY` (bounded and
 control-escaped by ``taskq.audit.bound_reason`` before it is stored)."""
+
+WF_ON_TERMINAL_PENDING_KEY: Final[str] = "wf_on_terminal_pending"
+"""The ``jobs.metadata`` marker on a terminal workflow ROOT whose run-level
+hook (``on_terminal``) has not yet written its durable outbox intent.
+
+Lives HERE — the cross-cutting constants home — because three layers read it
+and the two outside the workflows package may not import it: the settlement
+seam writes and strips it (``taskq.workflows._effects``), the retention
+pruner's hold-back CTE tests it (``taskq.worker._leader_shared``) so an
+unsettled run's evidence survives until its durable intent exists, and the
+backlog gauge counts it (``taskq.worker._leader_sweeps``). A rename that
+reached only the writer would silently stop holding those roots and read a
+zero backlog, so both SQL readers build their jsonb containment literal from
+this one key.
+"""
 
 WF_CANCEL_PRINCIPAL_KEY: Final[str] = "principal"
 """The operator's principal inside :data:`WF_CANCEL_METADATA_KEY` (resolved

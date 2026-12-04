@@ -25,11 +25,17 @@ from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._sweep import sweep_join_rederive
 from taskq.workflows.api._sql_runner import (
     CLAIMABLE_NODES_SQL_TEMPLATE,
-    RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE,
     render_sql,
 )
 from taskq.workflows.engine import _run_tx1, _run_tx2
-from tests._wf_fixtures import fire_count, seed_edge, seed_flow, seed_join, seed_running_node
+from tests._wf_fixtures import (
+    fire_count,
+    seed_edge,
+    seed_flow,
+    seed_fork_join_reservation,
+    seed_join,
+    seed_running_node,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -271,11 +277,7 @@ async def test_decrement_zero_guard_honors_unwritten_reservation_and_failed_requ
     static_parent = await seed_running_node(wf_conn, wf_schema, flow_res, step_key="lookup")
     consumer = await seed_join(wf_conn, wf_schema, flow_res, step_key="assemble", deps=0)
     await seed_edge(wf_conn, wf_schema, consumer, static_parent, flow_res)
-    await wf_conn.execute(
-        render_sql(RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE, wf_schema),
-        consumer,
-        "fan.join",
-    )
+    await seed_fork_join_reservation(wf_conn, wf_schema, consumer, "fan.join")
     assert await _deps_pending(wf_conn, wf_schema, consumer) == 1
 
     await _commit_tx1(
@@ -426,11 +428,7 @@ async def test_decrement_zero_guard_releases_once_reserved_edge_is_written_and_t
     join_parent = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="fan.join")
     consumer = await seed_join(wf_conn, wf_schema, flow_id, step_key="assemble", deps=0)
     await seed_edge(wf_conn, wf_schema, consumer, static_parent, flow_id)
-    await wf_conn.execute(
-        render_sql(RESERVE_FORK_JOIN_DEPS_SQL_TEMPLATE, wf_schema),
-        consumer,
-        "fan.join",
-    )
+    await seed_fork_join_reservation(wf_conn, wf_schema, consumer, "fan.join")
     assert await _deps_pending(wf_conn, wf_schema, consumer) == 1
 
     # Write the reserved edge and mark its parent terminal.

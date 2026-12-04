@@ -102,9 +102,11 @@ from taskq.workflows._sql_finalize import (
     WF_NOT_DRAINING_FENCE_SQL,
 )
 from taskq.workflows._sql_ledger import (
+    FLOW_ACTIVE_RUN_COUNT_SQL,
     FLOW_RUN_INSERT_DO_SELECT_SQL,
     FLOW_RUN_INSERT_SQL,
     FLOW_RUN_READ_SQL,
+    FLOW_UNIQUE_FOR_PREFLIGHT_SQL,
     LEDGER_CLAIM_IF_LIVE_SQL,
     LEDGER_CLAIM_SQL,
     LEDGER_FENCE_BY_ID_SQL,
@@ -333,6 +335,11 @@ class WorkflowSql:
     flow_run_insert: str
     flow_run_insert_do_select: str
     flow_run_read: str
+    #: Bound admission and windowed dedupe (the producer edges): the live-root
+    #: count behind ``max_active_runs`` and the ``unique_for`` preflight. Both
+    #: are served by their own partial indexes (01.00.46_01/_02).
+    flow_active_run_count: str
+    flow_unique_for_preflight: str
     workflow_rollup: str
     workflow_nodes: str
     workflow_map_progress: str
@@ -515,6 +522,8 @@ class WorkflowSql:
             flow_run_insert=render(FLOW_RUN_INSERT_SQL),
             flow_run_insert_do_select=render(FLOW_RUN_INSERT_DO_SELECT_SQL),
             flow_run_read=render(FLOW_RUN_READ_SQL),
+            flow_active_run_count=render(FLOW_ACTIVE_RUN_COUNT_SQL),
+            flow_unique_for_preflight=render(FLOW_UNIQUE_FOR_PREFLIGHT_SQL),
             workflow_rollup=render(WORKFLOW_ROLLUP_SQL),
             workflow_nodes=render(WORKFLOW_NODES_SQL),
             workflow_map_progress=render(WORKFLOW_MAP_PROGRESS_SQL),

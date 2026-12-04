@@ -1,10 +1,20 @@
 """Internal workflow execution-schema capability primitives.
 
-Schema level 1 contains the physical claim trigger and direct-driver refusal;
-level 2 additionally implements guarded durable terminal effects; level 3
-additionally implements workflow run-scoped strict reservations
-(``run_reservations``), which a pre-level-3 worker would silently ignore. The
-boot stamp below is the level this build actually implements, never an
+Each level adds semantics an older worker would silently ignore, so a run's
+rows stamp the highest level their declared features need:
+
+* level 1 — the physical claim trigger and the direct-driver refusal;
+* level 2 — guarded durable per-node terminal effects (``on_exhaustion``);
+* level 3 — workflow run-scoped strict reservations
+  (``run_reservations``);
+* level 4 — the application-owned run-level terminal hook (``on_terminal``),
+  covering eager settlement, the isolated backstop sweep and the retention
+  hold-back that keeps an unsettled run's evidence alive.
+
+The levels are cumulative and monotonic: a schema-3 worker implements
+``run_reservations`` but knows nothing of ``on_terminal``, so an
+``on_terminal`` run must never be claimable by it during a rolling deploy.
+The boot stamp below is the level this build actually implements, never an
 operator override.
 """
 
@@ -29,13 +39,59 @@ if TYPE_CHECKING:
     from taskq.workflows.api._runner import FlowRunner
     from taskq.workflows.ledger import RunClaim
 
-WORKFLOW_EXECUTION_SCHEMA: Final[int] = 3
+#: The level a run declaring per-node terminal effects (``on_exhaustion``)
+#: requires.
+TERMINAL_EFFECTS_SCHEMA: Final[int] = 2
+#: The level a run declaring run-scoped strict reservations
+#: (``run_reservations``) requires.
+RUN_RESERVATIONS_SCHEMA: Final[int] = 3
+#: The level a run declaring a run-level terminal hook (``on_terminal``)
+#: requires.
+RUN_TERMINAL_HOOK_SCHEMA: Final[int] = 4
+#: The highest level this build implements — kept as the exported crate-level
+#: name existing capability readers assert against.
+WORKFLOW_EXECUTION_SCHEMA: Final[int] = RUN_TERMINAL_HOOK_SCHEMA
 #: The workflow execution-schema level THIS build implements. Worker boot
 #: stamps exactly this value; it is raised only by the package that genuinely
 #: implements the level's semantics, never by configuration.
 WORKER_BOOT_WORKFLOW_SCHEMA: Final[int] = WORKFLOW_EXECUTION_SCHEMA
 WORKER_CAPABILITY_SQLSTATE: Final[str] = "WF001"
 REQUIRED_WORKER_SCHEMA_MAX: Final[int] = 2_147_483_647
+#: The root metadata key recording that a run's LINEAGE — the run itself or one
+#: of its ancestors — declares run-scoped strict reservations.
+#:
+#: ``required_worker_schema`` is a maximum, so a schema-4 floor cannot say
+#: whether reservations are part of the lineage: an ``on_terminal`` run that
+#: inherited schema 3 and one that inherited nothing both read 4. The spawn
+#: pointer is the lineage seam, so the descendant needs a durable fact it can
+#: still read once retention archives the declaring ancestor — this stamp. It is
+#: engine-owned, monotone (a run stamps it when it declares ``run_reservations``
+#: or when its parent carries it), and never the bucket list itself (a copied
+#: list goes stale the moment the declaring run releases its hold).
+WF_RUN_RESERVATION_LINEAGE_KEY: Final[str] = "wf_run_reservation_lineage"
+
+
+def required_workflow_schema(
+    *, on_exhaustion: bool, run_reservations: bool, on_terminal: bool
+) -> int | None:
+    """The immutable capability floor one run's rows require.
+
+    The maximum of the levels the run's declared features need, or ``None`` for
+    an unguarded run. Deriving the floor from the declarations (rather than
+    stamping the crate's own maximum) is what keeps an ``on_exhaustion``-only
+    run claimable by a schema-2 worker and a ``run_reservations``-only run by a
+    schema-3 one.
+    """
+    levels = [
+        level
+        for level, enabled in (
+            (TERMINAL_EFFECTS_SCHEMA, on_exhaustion),
+            (RUN_RESERVATIONS_SCHEMA, run_reservations),
+            (RUN_TERMINAL_HOOK_SCHEMA, on_terminal),
+        )
+        if enabled
+    ]
+    return max(levels) if levels else None
 
 
 def validate_required_worker_schema(value: object) -> int:
@@ -139,6 +195,10 @@ async def create_guarded_flow(
     This is intentionally not a public workflow declaration or a new feature
     policy. The requirement is validated before opening the create transaction;
     root and initial body rows receive the same immutable value.
+
+    It states a FLOOR, not a lineage: the value says which worker may claim this
+    run, never why. Only the workflow's own declarations (and ``ctx.spawn_flow``'s
+    inherited lineage stamp) make a run's descendants inherit a floor.
     """
     required = validate_required_worker_schema(required_worker_schema)
     return await runner.create_flow(

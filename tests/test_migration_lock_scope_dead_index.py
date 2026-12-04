@@ -343,6 +343,19 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         "jobs_wf_chain_barrier_walk_idx",
         "jobs_wf_active_step_idx",
         "jobs_wf_static_step_idx",
+        # 01.00.46_01.._04 (pre): the producer-edge indexes, one build per
+        # file — the bounded active-run count's root-only
+        # (idempotency_scope) walk, the windowed-dedupe preflight's
+        # (idempotency_scope, identity_key, created_at DESC, id) covering
+        # range scan, the unsettled terminal-hook root probe's
+        # (finished_at, id) window, and that same population keyed
+        # (status, finished_at, id) for the backlog sampler's per-status
+        # slices. All are index-only additions (no ALTER TABLE) and are empty
+        # for vanilla jobs and workflow step nodes.
+        "jobs_wf_active_roots_scope_idx",
+        "jobs_wf_root_identity_idx",
+        "jobs_wf_on_terminal_pending_idx",
+        "jobs_wf_on_terminal_pending_status_idx",
     }
 )
 _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(

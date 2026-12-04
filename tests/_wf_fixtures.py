@@ -21,7 +21,8 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -616,6 +617,23 @@ async def seed_edge(
     )
 
 
+async def seed_fork_join_reservation(
+    conn: asyncpg.Connection, schema: str, consumer: JobId, parent_key: str
+) -> None:
+    """The durable state a static consumer of a fork-spawned join is born with:
+    one reserved dep plus the parent key the sweep reconciles against. Seeded
+    directly for crash-window and rederive scenarios that start from rows rather
+    than from a create."""
+    await conn.execute(
+        f'UPDATE "{schema}".jobs SET deps_pending = deps_pending + 1, '  # Why: the schema is a test-fixture identifier; every value is $-bound.
+        "metadata = metadata || jsonb_build_object("
+        "'blocking_reason', 'join', 'reserved_parents', jsonb_build_array($2::text)) "
+        "WHERE id = $1",
+        consumer,
+        parent_key,
+    )
+
+
 async def seed_running_node(
     conn: asyncpg.Connection, schema: str, flow_id: JobId, *, step_key: str = "a"
 ) -> JobId:
@@ -739,6 +757,67 @@ async def fire_count(conn: asyncpg.Connection, schema: str, join_id: JobId) -> i
             join_id,
         )
     )
+
+
+class StatementRecordingPool:
+    """A recording proxy over a REAL pool (count, never answer).
+
+    Every ``acquire`` delegates to the real pool and every statement the
+    connection runs is captured (the real connection executes it). Surfaces
+    driven through this proxy therefore count their own round trips, which is
+    how a pin proves a path is O(1) in its input instead of O(N).
+    """
+
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+        self.scoped_statements: list[tuple[int, str]] = []
+
+    @asynccontextmanager
+    async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
+        recorder = self
+        async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]  # Why: asyncpg.Pool.acquire's kwargs forwarded verbatim.
+            # The public backend PID identifies the physical connection across
+            # pool acquisitions; proxy/object identity would not.
+            scope = conn.get_server_pid()
+
+            def _record(sql: str) -> None:
+                recorder.scoped_statements.append((scope, sql))
+
+            class _RecordingConn:
+                async def fetch(self, sql: str, *args: object, **kwargs: object) -> Any:
+                    _record(sql)
+                    return await conn.fetch(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+                async def fetchval(self, sql: str, *args: object, **kwargs: object) -> Any:
+                    _record(sql)
+                    return await conn.fetchval(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+                async def fetchrow(self, sql: str, *args: object, **kwargs: object) -> Any:
+                    _record(sql)
+                    return await conn.fetchrow(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+                async def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
+                    _record(sql)
+                    return await conn.execute(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(conn, name)
+
+            yield _RecordingConn()
+
+
+@asynccontextmanager
+async def hold_advisory_lock(pool: asyncpg.Pool, lock_key: str) -> AsyncGenerator[None]:
+    """Hold one transaction-scoped advisory lock from another transaction —
+    the contention a bounded acquire exists to survive. The holder holds a
+    real pool connection for the whole block, so it must not be nested behind
+    the producers it blocks on the same pool."""
+    async with pool.acquire() as holder, holder.transaction():
+        await holder.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            lock_key,
+        )
+        yield
 
 
 async def expire_holds(

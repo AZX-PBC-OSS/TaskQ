@@ -41,6 +41,7 @@ from taskq.workflows import (
     RetrySpec,
     RouteArm,
     RunReservationAncestorConflictError,
+    RunTerminalEvent,
     SpawnDepthExceededError,
     Step,
     StepContext,
@@ -51,7 +52,12 @@ from taskq.workflows import (
     route,
     step,
 )
-from taskq.workflows._capability import WORKFLOW_EXECUTION_SCHEMA, WorkflowWorkerCapabilityError
+from taskq.workflows._capability import (
+    RUN_RESERVATIONS_SCHEMA,
+    RUN_TERMINAL_HOOK_SCHEMA,
+    WF_RUN_RESERVATION_LINEAGE_KEY,
+    WorkflowWorkerCapabilityError,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -257,6 +263,7 @@ def _spawner_app(
     child_name: str,
     *,
     run_reservations: tuple[object, ...] | None = None,
+    on_terminal: TerminalEffect | None = None,
     key: str | None = None,
     max_depth: int | None = None,
     spawn_twice: bool = False,
@@ -281,7 +288,7 @@ def _spawner_app(
             )
         return _LeafOut()
 
-    @app.workflow(name, run_reservations=run_reservations)  # pyright: ignore[reportArgumentType]  # Why: see _leaf_app.
+    @app.workflow(name, run_reservations=run_reservations, on_terminal=on_terminal)  # pyright: ignore[reportArgumentType]  # Why: see _leaf_app.
     def flow() -> Promise[object]:
         return build(step(spawner, key="spawn"))
 
@@ -348,11 +355,15 @@ async def test_create_resolves_run_reservations_once_and_stamps_them_canonically
     assert _meta(root)["run_reservations"] == sorted(
         {static, f"{base}:acme", f"{cohort_base}:acme"}
     )
-    assert claim.required_worker_schema == WORKFLOW_EXECUTION_SCHEMA
-    assert root["required_worker_schema"] == WORKFLOW_EXECUTION_SCHEMA
+    assert claim.required_worker_schema == RUN_RESERVATIONS_SCHEMA
+    assert root["required_worker_schema"] == RUN_RESERVATIONS_SCHEMA
+    assert _meta(root)[WF_RUN_RESERVATION_LINEAGE_KEY] is True, (
+        "the reservation lineage stamp is what a descendant's spawn reads after "
+        "retention archives this run"
+    )
     assert await _required_schemas(wf_conn, wf_schema, claim.flow_id) == [
-        WORKFLOW_EXECUTION_SCHEMA,
-        WORKFLOW_EXECUTION_SCHEMA,
+        RUN_RESERVATIONS_SCHEMA,
+        RUN_RESERVATIONS_SCHEMA,
     ]
 
 
@@ -481,10 +492,15 @@ async def test_a_schema_two_worker_cannot_claim_a_run_reservations_run(
     assert still_pending is not None
     assert (still_pending["status"], still_pending["attempt"]) == ("pending", 0)
 
-    current_worker = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
-    claimed = await _claim_one(wf_pool, wf_schema, current_worker)
+    reservation_worker = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".workers SET metadata = jsonb_set('  # noqa: S608
+        "metadata, '{workflow_execution_schema}', '3'::jsonb) WHERE id = $1",
+        reservation_worker,
+    )
+    claimed = await _claim_one(wf_pool, wf_schema, reservation_worker)
 
-    assert claimed["required_worker_schema"] == WORKFLOW_EXECUTION_SCHEMA
+    assert claimed["required_worker_schema"] == RUN_RESERVATIONS_SCHEMA
 
 
 async def test_the_in_process_driver_refuses_a_run_reservations_run(
@@ -669,7 +685,7 @@ async def test_spawn_compares_input_resolved_child_buckets(
             claim.flow_id,
         )
         assert child_root is not None
-        assert child_root["required_worker_schema"] == WORKFLOW_EXECUTION_SCHEMA
+        assert child_root["required_worker_schema"] == RUN_RESERVATIONS_SCHEMA
         expected = [f"{base}:acme"] if declaration_kind.startswith("run") else None
         assert _meta(child_root).get("run_reservations") == expected
         return
@@ -722,14 +738,14 @@ async def test_a_child_under_a_guarded_ancestor_inherits_the_floor_without_bucke
         claim.flow_id,
     )
     assert child_root is not None
-    assert child_root["required_worker_schema"] == WORKFLOW_EXECUTION_SCHEMA
+    assert child_root["required_worker_schema"] == RUN_RESERVATIONS_SCHEMA
     assert "run_reservations" not in _meta(child_root), (
         "the child must inherit the capability floor, never a copy of the ancestor's bucket list"
     )
     child_flow_id = JobId(child_root["id"])
     assert await _required_schemas(wf_conn, wf_schema, child_flow_id) == [
-        WORKFLOW_EXECUTION_SCHEMA,
-        WORKFLOW_EXECUTION_SCHEMA,
+        RUN_RESERVATIONS_SCHEMA,
+        RUN_RESERVATIONS_SCHEMA,
     ]
 
     stale_worker = await _register_schema_two_worker(wf_conn, wf_schema)
@@ -740,6 +756,113 @@ async def test_a_child_under_a_guarded_ancestor_inherits_the_floor_without_bucke
     direct = FlowRunner(child_app.get(child_name), wf_pool, wf_schema)
     with pytest.raises(WorkflowWorkerCapabilityError):
         await direct.drive(child_flow_id)
+
+
+async def test_a_terminal_hook_child_under_a_guarded_ancestor_raises_the_floor(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
+) -> None:
+    """A schema-3 parent may spawn a schema-4 child.
+
+    The child keeps the inherited reservation floor and raises it for its own
+    run-level hook; rejecting the spawn would strand the parent even though the
+    current schema-4 worker can execute both runs.
+    """
+    suffix = _suffix()
+    child_name = f"terminal_hook_child_{suffix}"
+    parent_name = f"terminal_hook_parent_{suffix}"
+
+    async def on_terminal(ctx: StepContext, event: RunTerminalEvent) -> None:
+        return None
+
+    child_app = WorkflowApp()
+    effect = TerminalEffect(
+        body=on_terminal,
+        policy=ExecutionPolicy(actor="wf", queue="default"),
+    )
+
+    @child_app.workflow(child_name, on_terminal=effect)
+    def child_flow() -> Promise[object]:
+        return build(step(_plain_leaf, key="leaf"))
+
+    child_app.get(child_name)
+    parent_app = _spawner_app(
+        parent_name,
+        child_name,
+        run_reservations=(f"parent-lock-{suffix}",),
+    )
+    compiled = parent_app.get(parent_name)
+    claim = await FlowRunner(compiled, wf_pool, wf_schema).create_flow()
+    await _seed_actor_config(wf_conn, wf_schema, "wf")
+    worker = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+
+    assert (
+        await _run_node_as_fleet(wf_pool, wf_schema, compiled, claim.flow_id, worker) == "succeeded"
+    )
+
+    child_root = await wf_conn.fetchrow(
+        f'SELECT id, required_worker_schema FROM "{wf_schema}".jobs '  # noqa: S608
+        "WHERE step_key = '__flow__' AND (metadata->>'parent_flow_id')::uuid = $1",
+        claim.flow_id,
+    )
+    assert child_root is not None
+    assert child_root["required_worker_schema"] == RUN_TERMINAL_HOOK_SCHEMA
+    assert await _required_schemas(wf_conn, wf_schema, JobId(child_root["id"])) == [
+        RUN_TERMINAL_HOOK_SCHEMA,
+        RUN_TERMINAL_HOOK_SCHEMA,
+    ]
+
+
+async def test_an_on_terminal_only_parent_leaves_an_ordinary_child_unguarded(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
+) -> None:
+    """The run hook's schema-4 floor is not reservation lineage.
+
+    A child with no guarded declaration of its own must remain claimable by an
+    ordinary worker: only actual run-reservation lineage propagates schema 3.
+    """
+    suffix = _suffix()
+    child_name = f"terminal_hook_ordinary_child_{suffix}"
+    parent_name = f"terminal_hook_only_parent_{suffix}"
+    _child_app(child_name).get(child_name)
+
+    async def on_terminal(ctx: StepContext, event: RunTerminalEvent) -> None:
+        return None
+
+    parent_app = _spawner_app(
+        parent_name,
+        child_name,
+        on_terminal=TerminalEffect(
+            body=on_terminal,
+            policy=ExecutionPolicy(actor="wf", queue="default"),
+        ),
+    )
+    compiled = parent_app.get(parent_name)
+    claim = await FlowRunner(compiled, wf_pool, wf_schema).create_flow()
+    await _seed_actor_config(wf_conn, wf_schema, "wf")
+    worker = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+    assert claim.required_worker_schema == RUN_TERMINAL_HOOK_SCHEMA
+
+    assert (
+        await _run_node_as_fleet(wf_pool, wf_schema, compiled, claim.flow_id, worker) == "succeeded"
+    )
+
+    child_root = await wf_conn.fetchrow(
+        f'SELECT id, required_worker_schema FROM "{wf_schema}".jobs '  # noqa: S608
+        "WHERE step_key = '__flow__' AND (metadata->>'parent_flow_id')::uuid = $1",
+        claim.flow_id,
+    )
+    assert child_root is not None
+    assert child_root["required_worker_schema"] is None
+    assert await _required_schemas(wf_conn, wf_schema, JobId(child_root["id"])) == [None, None]
+    parent_root = await wf_conn.fetchrow(
+        f'SELECT metadata FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the flow id is bound.
+        claim.flow_id,
+    )
+    assert parent_root is not None
+    assert WF_RUN_RESERVATION_LINEAGE_KEY not in _meta(parent_root), (
+        "a schema-4 hook floor must not stamp reservation lineage: the child's "
+        "freedom from the schema-3 fence is the discriminating half"
+    )
 
 
 async def test_an_ordinary_child_under_an_unguarded_parent_stays_unguarded(
@@ -924,7 +1047,94 @@ async def test_an_already_terminal_ancestor_does_not_block_a_grandchild_spawn(
     )
     assert grandchild_root is not None
     assert "run_reservations" not in _meta(grandchild_root)
-    assert grandchild_root["required_worker_schema"] == WORKFLOW_EXECUTION_SCHEMA
+    assert grandchild_root["required_worker_schema"] == RUN_RESERVATIONS_SCHEMA
+
+
+async def test_an_on_terminal_parent_preserves_the_inherited_floor_after_ancestor_prune(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
+) -> None:
+    """A schema-4 parent can also carry schema-3 reservation lineage.
+
+    Retention may archive the terminal grandparent while its child flow is
+    still running. The parent's own hook floor must not erase the inherited
+    reservation floor when a later grandchild spawn can no longer walk that
+    ancestor's row.
+    """
+    suffix = _suffix()
+    grandchild_name = f"run_reservations_pruned_grandchild_{suffix}"
+    parent_name = f"run_reservations_pruned_parent_{suffix}"
+    _child_app(grandchild_name).get(grandchild_name)
+
+    async def on_terminal(ctx: StepContext, event: RunTerminalEvent) -> None:
+        return None
+
+    parent_app = _spawner_app(
+        parent_name,
+        grandchild_name,
+        on_terminal=TerminalEffect(
+            body=on_terminal,
+            policy=ExecutionPolicy(actor="wf", queue="default"),
+        ),
+    )
+    grandparent_flow, parent_flow = await _stage_grandparent(
+        wf_conn,
+        wf_pool,
+        wf_schema,
+        pg_dsn,
+        suffix=suffix,
+        parent_app=parent_app,
+        parent_name=parent_name,
+    )
+    parent_root = await wf_conn.fetchrow(
+        f'SELECT metadata, required_worker_schema FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the flow id is bound.
+        parent_flow,
+    )
+    assert parent_root is not None
+    assert parent_root["required_worker_schema"] == RUN_TERMINAL_HOOK_SCHEMA
+    assert "run_reservations" not in _meta(parent_root)
+    assert _meta(parent_root)[WF_RUN_RESERVATION_LINEAGE_KEY] is True, (
+        "the parent inherited schema 3 from the guarded grandparent, and only the "
+        "stamp still says so once that ancestor is archived"
+    )
+
+    # The staging helper flips the root directly; give it the terminal stamp a
+    # real terminalization door writes before asking retention to age it out.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET finished_at = clock_timestamp() WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the flow id is bound.
+        grandparent_flow,
+    )
+    from taskq.worker._leader_shared import prune_terminal_jobs
+
+    async with wf_pool.acquire() as conn:
+        await prune_terminal_jobs(
+            conn,
+            retention_per_status={"succeeded": timedelta(0)},
+            archive_retention=timedelta(days=365),
+            schema=wf_schema,
+        )
+    assert (
+        await wf_conn.fetchval(
+            f'SELECT count(*) FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the flow id is bound.
+            grandparent_flow,
+        )
+        == 0
+    ), "the production pruner did not archive the terminal ancestor"
+
+    worker = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+    assert (
+        await _run_node_as_fleet(
+            wf_pool, wf_schema, parent_app.get(parent_name), parent_flow, worker
+        )
+        == "succeeded"
+    )
+
+    grandchild_root = await wf_conn.fetchrow(
+        f'SELECT required_worker_schema FROM "{wf_schema}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; the flow id is bound.
+        "WHERE step_key = '__flow__' AND (metadata->>'parent_flow_id')::uuid = $1",
+        parent_flow,
+    )
+    assert grandchild_root is not None
+    assert grandchild_root["required_worker_schema"] == RUN_RESERVATIONS_SCHEMA
 
 
 async def test_the_depth_bound_still_counts_a_terminal_ancestor(

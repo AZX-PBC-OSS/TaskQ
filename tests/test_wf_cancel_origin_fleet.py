@@ -42,7 +42,6 @@ import asyncio
 import importlib
 import json
 import os
-import subprocess
 import sys
 import time
 from collections.abc import AsyncGenerator, Callable, Sequence
@@ -56,13 +55,19 @@ import pytest
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
-from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
-from taskq.testing.health import unique_health_sock_path
 from taskq.workflows import FlowRunner
 from taskq.workflows._emit import EmitCapacityObservation, observe_emit_capacity
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.api._runner_exit import cancel_workflow_run
+from tests._fleet_subprocess import (
+    WAIT_BUDGET_S,
+    Worker,
+    read_ledger,
+    start_worker,
+    wait_for_ledger,
+)
+from tests._fleet_subprocess import entries_matching as _of
 
 pytestmark = pytest.mark.integration
 
@@ -480,146 +485,16 @@ def _write_probe_module(tmp_path: Path) -> tuple[ModuleType, str, dict[str, str]
 # ── real worker processes ────────────────────────────────────────────────
 
 
-class _Worker:
-    """One real worker from the production CLI, with its two captured output
-    streams kept for honest failure messages."""
-
-    def __init__(self, proc: subprocess.Popen[bytes], stdout: Path, stderr: Path) -> None:
-        self.proc = proc
-        self.stdout = stdout
-        self.stderr = stderr
-
-    @property
-    def returncode(self) -> int | None:
-        return self.proc.poll()
-
-    async def wait(self, *, budget_s: float = 90.0) -> int:
-        """Await the child's exit, failing with its output when it dies instead
-        of letting a crashed worker look like a slow one."""
-        try:
-            return await asyncio.to_thread(self.proc.wait, budget_s)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            await asyncio.to_thread(self.proc.wait, 10)
-            raise AssertionError(
-                f"the worker did not exit within {budget_s}s:\n{self.output}"
-            ) from (None)
-
-    async def stop(self, *, budget_s: float = 60.0) -> int:
-        """The supervisor's own stop shape: SIGTERM, bounded wait, hard kill as
-        the last resort — the process is never orphaned."""
-        if self.proc.poll() is None:
-            with suppress(ProcessLookupError):
-                self.proc.terminate()
-            try:
-                return await asyncio.to_thread(self.proc.wait, budget_s)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                await asyncio.to_thread(self.proc.wait, 10)
-                raise
-        returncode = self.proc.returncode
-        assert returncode is not None, "the stopped worker has no exit code"
-        return returncode
-
-    @property
-    def output(self) -> str:
-        parts = []
-        for label, path in (("stdout", self.stdout), ("stderr", self.stderr)):
-            with suppress(FileNotFoundError):
-                text = path.read_text(encoding="utf-8", errors="replace")
-                parts.append(f"--- {label} ---\n{text[-6000:]}")
-        return "\n".join(parts)
-
-
-def _worker_environment(
-    module_pg_schema: ModulePgSchema,
-    tmp_path: Path,
-    *,
-    tag: str,
-    events: Path,
-    park: bool,
-) -> dict[str, str]:
-    """The child's own environment: the test's DSN/schema, the event ledger it
-    writes, and only the knobs this file's claims depend on. Every inherited
-    ``TASKQ_*`` is dropped so a developer's shell can never change what the
-    fleet proof means."""
-    env = {key: value for key, value in os.environ.items() if not key.startswith("TASKQ_")}
-    env.update(
-        {
-            "TASKQ_PG_DSN": module_pg_schema.pg_dsn,
-            "TASKQ_SCHEMA_NAME": module_pg_schema.schema_name,
-            "TASKQ_QUEUES": "default",
-            "TASKQ_MAX_CONCURRENCY": "8",
-            "TASKQ_POLL_INTERVAL": "0.05",
-            # 1.0 is the settings floor; a run's own terminal is written by the
-            # leader sweep, so a scenario waiting for a completed run waits at
-            # most one tick past its last node.
-            "TASKQ_SWEEP_INTERVAL": "1.0",
-            # The shipped 10 s heartbeat stays: a sub-second operator
-            # observation therefore proves the NOTIFY wake path, because the
-            # poll backstop alone cannot explain it.
-            "TASKQ_HEARTBEAT_INTERVAL": "10.0",
-            "TASKQ_HEALTH_ENABLED": "false",
-            "TASKQ_HEALTH_SOCKET_PATH": unique_health_sock_path(tag),
-            "TASKQ_WATCHDOG_ENABLED": "false",
-            "TASKQ_LOOP_LAG_WARN_BUDGET": "9999",
-            "TASKQ_LOOP_LAG_BUDGET": "9999",
-            "TASKQ_FLEET_EVENTS": os.fspath(events),
-            "TASKQ_FLEET_PARK": "1" if park else "0",
-            "PYTHONPATH": os.fspath(tmp_path),
-        }
-    )
-    return env
-
-
-def _spawn_worker(
-    *,
-    module_pg_schema: ModulePgSchema,
-    tmp_path: Path,
-    tag: str,
-    actors: str,
-    events: Path,
-    park: bool,
-    until_idle: bool = False,
-) -> _Worker:
-    """One real worker from the `taskq worker` CLI entry an operator runs, with
-    the probe app as its ``--actors`` module."""
-    command = [
-        sys.executable,
-        "-m",
-        "taskq",
-        "worker",
-        "--actors",
-        actors,
-        "--queues",
-        "default",
-        "--poll-interval",
-        "0.05",
-        "--max-concurrency",
-        "8",
-        "--worker-label",
-        tag,
-        "--health-socket-path",
-        unique_health_sock_path(tag),
-    ]
-    if until_idle:
-        command.extend(
-            [
-                "--until-idle",
-                "--idle-settle-window",
-                "0.5",
-                "--idle-poll-interval",
-                "0.1",
-                "--idle-max-runtime",
-                "180",
-            ]
-        )
-    env = _worker_environment(module_pg_schema, tmp_path, tag=tag, events=events, park=park)
-    stdout = tmp_path / f"{tag}.stdout"
-    stderr = tmp_path / f"{tag}.stderr"
-    with stdout.open("wb") as out_fh, stderr.open("wb") as err_fh:
-        proc = subprocess.Popen(command, env=env, stdout=out_fh, stderr=err_fh)  # noqa: S603  # Why: fixed argv, this repository's own module entry point.
-    return _Worker(proc, stdout, stderr)
+#: The CLI's drain-then-exit shape: the resume pod exits on its own once idle.
+_UNTIL_IDLE_ARGS = (
+    "--until-idle",
+    "--idle-settle-window",
+    "0.5",
+    "--idle-poll-interval",
+    "0.1",
+    "--idle-max-runtime",
+    "180",
+)
 
 
 @asynccontextmanager
@@ -632,55 +507,47 @@ async def _worker(
     events: Path,
     park: bool,
     until_idle: bool = False,
-) -> AsyncGenerator[_Worker]:
-    worker = _spawn_worker(
-        module_pg_schema=module_pg_schema,
-        tmp_path=tmp_path,
-        tag=tag,
+) -> AsyncGenerator[Worker]:
+    """One real worker on the probe app, reaped when the block exits.
+
+    Only the knobs this file's claims depend on are set: 1.0 is the settings
+    floor for the sweep that writes a run's own terminal, and the shipped ten
+    second heartbeat stays, so a sub-second operator observation proves the
+    NOTIFY wake path rather than the poll backstop.
+    """
+    worker = start_worker(
         actors=actors,
-        events=events,
-        park=park,
-        until_idle=until_idle,
+        dsn=module_pg_schema.pg_dsn,
+        schema=module_pg_schema.schema_name,
+        queues="default",
+        tag=tag,
+        output_dir=tmp_path,
+        max_concurrency=8,
+        command_args=_UNTIL_IDLE_ARGS if until_idle else (),
+        overrides={
+            "TASKQ_SWEEP_INTERVAL": "1.0",
+            "TASKQ_HEARTBEAT_INTERVAL": "10.0",
+            "TASKQ_FLEET_EVENTS": os.fspath(events),
+            "TASKQ_FLEET_PARK": "1" if park else "0",
+            "PYTHONPATH": os.fspath(tmp_path),
+        },
     )
     try:
         yield worker
     finally:
         if worker.returncode is None:
-            with suppress(Exception):
-                await worker.stop()
+            with suppress(AssertionError):
+                # Why: teardown only has to leave no process behind. `terminate`
+                # kills a hung pod and then reports it; no scenario asserts that
+                # exit code, so a teardown hang must not fail the scenario.
+                await worker.terminate()
 
 
-def _assert_clean_exit(worker: _Worker, returncode: int) -> None:
+def _assert_clean_exit(worker: Worker, returncode: int) -> None:
     assert returncode == 0, f"the worker exited rc={returncode}:\n{worker.output}"
 
 
 # ── event-ledger + row helpers ───────────────────────────────────────────
-
-
-def _events(events: Path) -> list[dict[str, Any]]:
-    if not events.exists():
-        return []
-    return [
-        cast("dict[str, Any]", json.loads(line))
-        for line in events.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-
-
-def _of(
-    entries: Sequence[dict[str, Any]],
-    event: str,
-    *,
-    kind: str | None = None,
-    flow: JobId | str | None = None,
-) -> list[dict[str, Any]]:
-    return [
-        entry
-        for entry in entries
-        if entry["event"] == event
-        and (kind is None or entry.get("kind") == kind)
-        and (flow is None or entry.get("flow") == str(flow))
-    ]
 
 
 async def _wait_for_events(
@@ -688,28 +555,18 @@ async def _wait_for_events(
     predicate: Callable[[list[dict[str, Any]]], bool],
     *,
     description: str,
-    worker: _Worker | None = None,
-    budget_s: float = 90.0,
+    worker: Worker | None = None,
+    budget_s: float = WAIT_BUDGET_S,
 ) -> list[dict[str, Any]]:
     """Wait for the probe ledger to satisfy *predicate*, failing at once if the
     worker dies first — a dead worker never gets to look like a slow one."""
-
-    def _ready() -> bool:
-        if worker is not None and worker.returncode is not None:
-            raise AssertionError(
-                f"the worker exited rc={worker.returncode} before {description}:\n{worker.output}"
-            )
-        return bool(predicate(_events(events)))
-
-    try:
-        await wait_for_condition(
-            _ready, description=description, timeout=budget_s, poll_interval=0.02
-        )
-    except AssertionError as exc:
-        if worker is not None:
-            raise AssertionError(f"{exc}\n{worker.output}") from None
-        raise
-    return _events(events)
+    return await wait_for_ledger(
+        events,
+        predicate,
+        description=description,
+        workers=(worker,) if worker is not None else (),
+        budget_s=budget_s,
+    )
 
 
 async def _create_run(pool: asyncpg.Pool, schema: str, compiled: Any) -> JobId:
@@ -955,11 +812,10 @@ async def test_sigterm_releases_every_body_kind_and_the_reclaim_resumes(
             worker=worker,
         )
         requested_at = time.monotonic()
-        worker.proc.terminate()
-        returncode = await worker.wait()
+        returncode = await worker.terminate()
     _assert_clean_exit(worker, returncode)
 
-    entries = _events(events)
+    entries = read_ledger(events)
     observed = _of(entries, "observed")
     assert len(observed) == 6, observed
     for entry in observed:
@@ -1019,7 +875,7 @@ async def test_sigterm_releases_every_body_kind_and_the_reclaim_resumes(
         returncode = await resume_worker.wait()
     _assert_clean_exit(resume_worker, returncode)
 
-    entries = _events(events)
+    entries = read_ledger(events)
     # The memoised substep ran exactly once per job across both attempts: the
     # resume consumed the step ledger rather than re-running the work.
     assert len(_of(entries, "substep", kind="static_step")) == 1, entries
@@ -1124,7 +980,7 @@ async def test_operator_cancel_terminalises_every_body_kind(
             budget_s=20.0,
         )
         await _wait_for_rows_terminal(wf_conn, schema, list(flows.values()))
-        returncode = await worker.stop()
+        returncode = await worker.terminate()
     _assert_clean_exit(worker, returncode)
 
     for kind, flow_id in flows.items():
@@ -1196,10 +1052,9 @@ async def test_a_shared_body_records_distinguishable_origin_tuples(
             worker=worker,
         )
         requested_at = time.monotonic()
-        worker.proc.terminate()
-        returncode = await worker.wait()
+        returncode = await worker.terminate()
     _assert_clean_exit(worker, returncode)
-    shutdown_observed = _of(_events(events), "observed", flow=shutdown_run)
+    shutdown_observed = _of(read_ledger(events), "observed", flow=shutdown_run)
     assert len(shutdown_observed) == 1, shutdown_observed
     _assert_shutdown_tuple(shutdown_observed[0])
     _assert_within_bound(shutdown_observed[0], requested_at, channel="SIGTERM shutdown")
@@ -1242,9 +1097,9 @@ async def test_a_shared_body_records_distinguishable_origin_tuples(
             budget_s=20.0,
         )
         await _wait_for_rows_terminal(wf_conn, schema, [operator_run])
-        returncode = await worker.stop()
+        returncode = await worker.terminate()
     _assert_clean_exit(worker, returncode)
-    operator_observed = _of(_events(events), "observed", flow=operator_run)
+    operator_observed = _of(read_ledger(events), "observed", flow=operator_run)
     assert len(operator_observed) == 1, operator_observed
     _assert_operator_tuple(operator_observed[0], reason=_CANCEL_REASON, principal=_CANCEL_PRINCIPAL)
     _assert_within_bound(operator_observed[0], requested_at, channel="operator cancel")
@@ -1441,10 +1296,10 @@ async def test_a_parked_or_running_backpressured_chain_source_is_cancelled(
         parked_source_now = _node(parked_rows_now, "source")
         assert parked_source_now["status"] == "cancelled", parked_source_now
         await _wait_for_rows_terminal(wf_conn, schema, [parked_run, running_run])
-        returncode = await worker.stop()
+        returncode = await worker.terminate()
     _assert_clean_exit(worker, returncode)
 
-    entries = _events(events)
+    entries = read_ledger(events)
     observed = _of(entries, "observed", kind="bp_running", flow=running_run)
     assert len(observed) == 1, observed
     _assert_operator_tuple(observed[0], reason=_CANCEL_REASON, principal=_CANCEL_PRINCIPAL)

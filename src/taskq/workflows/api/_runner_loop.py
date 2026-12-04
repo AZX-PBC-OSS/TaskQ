@@ -1149,6 +1149,7 @@ class LoopOps(_LoopHost):
             state_name = "loop_body_shape_error"
         else:
             state_name = ITERATION_STATE_CAP_EXHAUSTED
+        terminal_intent_created = False
         policy = "escalate"
         if node_spec := self.compiled.nodes.get(row["step_key"]):
             loop_spec = node_spec.loop_spec
@@ -1238,6 +1239,15 @@ class LoopOps(_LoopHost):
                             ESCALATION_STEP_KEY,
                             dumps_jsonb_str(bindings),
                         )
+                # The exhaustion terminalized the run, so settle its run-level
+                # hook in the same transaction (the door's own drained-graph
+                # proof is the sibling scan's: the root's terminal is withheld
+                # while any sibling was still running).
+                from taskq.workflows._effects import settle_terminal_hook_for_flow
+
+                terminal_intent_created = await settle_terminal_hook_for_flow(
+                    conn, self.wsql, flow_id
+                )
         # The exhaust transaction committed. Drain any intent created here
         # strictly after COMMIT, never inside the open transaction: the drain
         # acquires a second pool connection and waits on the root/intent row
@@ -1246,6 +1256,10 @@ class LoopOps(_LoopHost):
         # CAS-loss exits return without draining because the winning writer
         # owns the post-COMMIT pass.
         await self._drain_created_intent(flow_id, intent_created)
+        if terminal_intent_created:
+            from taskq.workflows._effects import deliver_settled_terminal_intents
+
+            await deliver_settled_terminal_intents(self.pool, self.wsql)
         if not cancelled_run and notify_targets:
             # STRICTLY POST-COMMIT: the siblings this exhaustion marked
             # cooperatively are still running; the knock tells their workers the

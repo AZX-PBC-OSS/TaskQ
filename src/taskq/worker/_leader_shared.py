@@ -36,6 +36,7 @@ from taskq.constants import (
     DEFAULT_PRUNE_BATCH_SIZE,
     DEFAULT_PRUNE_RETENTION,
     DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
+    WF_ON_TERMINAL_PENDING_KEY,
     require_schema,
     validate_positive,
 )
@@ -544,6 +545,26 @@ def _workflow_root_hold_cte(retention_param: str) -> str:
     write's ``$4`` -- the two statements bind the same values in different
     positions. ``{schema}`` is rendered by the caller's ``.format``.
     """
+    # The run-level terminal hook's hold: a terminal root whose hook has not been
+    # settled yet carries live evidence -- the event it owes, and the root's own
+    # template to build it from -- so archiving it first would lose the hook
+    # entirely. Uncorrelated on purpose, like the outbox leg beside it: a hashed
+    # set off the tiny partial ``jobs_wf_on_terminal_pending_idx``, never a
+    # ``metadata`` predicate on the outer ``jobs_wf_root_retention_idx`` scan.
+    # Settlement strips the flag, which releases the root.
+    hook_hold_sql = (
+        "          OR r.id IN ("
+        '              SELECT wf_hook.id FROM "{schema}".jobs wf_hook'
+        "              WHERE wf_hook.step_key = '__flow__'"
+        "                AND wf_hook.status IN "
+        + _TERMINAL_SQL_LITERAL
+        # The marker is the settlement writer's own key (``taskq.constants``);
+        # the doubled braces are this template's, which ``.format`` collapses.
+        + "                AND wf_hook.metadata @> '{{\""
+        + WF_ON_TERMINAL_PENDING_KEY
+        + "\": true}}'::jsonb)"
+        "      )"
+    )
     return (
         "held AS MATERIALIZED ("
         "    SELECT r.id"
@@ -561,9 +582,7 @@ def _workflow_root_hold_cte(retention_param: str) -> str:
         + "           LIMIT 1) IS NOT NULL"
         "          OR r.id IN ("
         '              SELECT wf_ob.flow_id FROM "{schema}".wf_outbox wf_ob'
-        "              WHERE NOT wf_ob.delivered)"
-        "      )"
-        ")"
+        "              WHERE NOT wf_ob.delivered)" + hook_hold_sql + ")"
     )
 
 

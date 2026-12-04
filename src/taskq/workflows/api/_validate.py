@@ -104,6 +104,10 @@ over-rejected).
   ``barrier_source`` names a ``chain_source``: a step carrying a source
   would consume it without arming a wait, and a barrier without one arms a
   wait no settle seat can resolve.
+* E25 run-terminal-effect — a workflow's ``on_terminal`` effect resolves its
+  own placement from the declaration alone (the run's stamped binding carries
+  no payload), so a payload-keyed rate limit or reservation could never name
+  its bucket and the effect job would be admitted under nothing.
 * W1 the-eternal-wait — a node whose gate declares no timeout: a workflow
   that waits forever on a human is a support ticket (the explicitness
   warning, the hold's ``timeout=None`` rule).
@@ -369,6 +373,7 @@ def _run_rules(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
     diagnostics += _rule_cache_unverifiable_source(compiled)
     diagnostics += _rule_skip_fan_out_source(compiled)
     diagnostics += _rule_run_reservation_overlap(compiled)
+    diagnostics += _rule_run_terminal_effect(compiled)
     diagnostics += _rule_chain_barrier_source(compiled)
     diagnostics += _rule_gate_door(compiled)
     diagnostics += _rule_gate_wiring(compiled)
@@ -793,21 +798,21 @@ def _rule_ctx_annotation(compiled: CompiledWorkflow) -> list[WorkflowValidationE
                 WorkflowValidationError(
                     "E9-ctx-annotation",
                     "error",
-                    f"terminal effect {step_key!r} has a non-StepContext ctx: {ctx_ann!r}",
+                    f"{_terminal_effect_subject(step_key, registered.kind)} has a "
+                    f"non-StepContext ctx: {ctx_ann!r}",
                 )
             )
         event_params = [key for key in hints if key not in ("return", "ctx")]
         if event_params:
             event_ann = hints[event_params[0]]
-            from taskq.workflows._policy import ExhaustionEvent
-
-            if event_ann is not ExhaustionEvent:
+            expected = _terminal_effect_event_type(registered.kind)
+            if event_ann is not expected:
                 diagnostics.append(
                     WorkflowValidationError(
                         "E4-unannotated-step",
                         "error",
-                        f"terminal effect {step_key!r} must accept ExhaustionEvent; "
-                        f"got {event_ann!r}",
+                        f"{_terminal_effect_subject(step_key, registered.kind)} must accept "
+                        f"{expected.__name__}; got {event_ann!r}",
                     )
                 )
     for chain in compiled.chains:
@@ -938,8 +943,10 @@ def _chain_arity_diagnostics(compiled: CompiledWorkflow) -> list[WorkflowValidat
                 WorkflowValidationError(
                     "E10-arity",
                     "error",
-                    f"{step_key!r}'s terminal effect takes {len(effect_params)} parameter(s); "
-                    "it wires exactly one ExhaustionEvent plus an optional deps tail",
+                    f"{_terminal_effect_subject(step_key, registered.kind)} takes "
+                    f"{len(effect_params)} parameter(s); it wires exactly one "
+                    f"{_terminal_effect_event_type(registered.kind).__name__} plus an "
+                    "optional deps tail",
                 )
             )
     return diagnostics
@@ -1451,6 +1458,40 @@ def _reservation_collision(
             if family == other or family.startswith(f"{other}:") or other.startswith(f"{family}:"):
                 return family
     return None
+
+
+def _terminal_effect_event_type(kind: str) -> type[object]:
+    """The event model one terminal-effect kind's body must declare."""
+    from taskq.workflows._policy import ExhaustionEvent, RunTerminalEvent
+
+    return RunTerminalEvent if kind == "run_terminal" else ExhaustionEvent
+
+
+def _terminal_effect_subject(step_key: str, kind: str) -> str:
+    """How diagnostics name one terminal-effect handler."""
+    if kind == "run_terminal":
+        return f"the run-level terminal hook ({step_key!r})"
+    return f"terminal effect {step_key!r}"
+
+
+def _rule_run_terminal_effect(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
+    """E25 (the run-level hook's DECLARATION REFUSAL): a workflow's
+    ``on_terminal`` effect is resolved once at ``create_flow`` from the
+    declaration alone — the run's stamped binding carries no payload — so a
+    payload-keyed rate limit or reservation could never name its bucket and the
+    effect job would be admitted under nothing. The declaration door refuses the
+    same shape with ``WorkflowPolicyError``; this rule re-proves it from the
+    compiled graph, which is publicly mutable."""
+    effect = getattr(compiled, "on_terminal", None)
+    if effect is None:
+        return []
+    from taskq.workflows._policy import validate_run_terminal_effect
+
+    try:
+        validate_run_terminal_effect(effect, where=f"workflow {compiled.name!r}'s on_terminal")
+    except ValueError as exc:
+        return [WorkflowValidationError("E25-run-terminal-effect", "error", str(exc))]
+    return []
 
 
 def _rule_run_reservation_overlap(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:

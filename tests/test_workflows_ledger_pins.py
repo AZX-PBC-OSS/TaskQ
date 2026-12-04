@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
@@ -243,11 +244,13 @@ async def test_pin_4_run_key_replay_one_run(
     ids = {str(r.flow_id) for r in results}
     created = [r for r in results if r.created]
     assert len(created) == 1, f"exactly one creator, got {len(created)}"
+    assert created[0].dedup_reason is None
     assert len(ids) == 1, ids  # every caller sees the same run id
 
     # The sequential replay returns the existing run, never a new one.
     replay = await insert_flow_run(wf_conn, wf_sql, entry=flow, run_key=key)
     assert not replay.created
+    assert replay.dedup_reason == "run_key"
     assert replay.flow_id == results[0].flow_id
     rows = await wf_conn.fetchval(
         f'SELECT count(*) FROM "{wf_schema}".jobs WHERE idempotency_scope = $1 '
@@ -289,6 +292,45 @@ async def test_pin_4_run_key_replay_one_run(
     # creates its own run.
     shipped = await insert_flow_run(wf_conn, wf_sql, entry=other, run_key=drill_key)
     assert shipped.created, "the per-flow scope lets another flow's run claim its own key"
+
+
+async def test_run_key_claim_stamps_the_dedupe_identity_and_its_own_instant(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_sql: WorkflowSql
+) -> None:
+    """The root insert carries the run's dedupe identity on the existing
+    ``jobs.identity_key`` column and stamps ``created_at`` from
+    ``clock_timestamp()`` (the instant the row was written, not the
+    transaction's start). The windowed dedupe preflight reads both: the
+    identity is its lookup key and ``created_at`` is the window bound's
+    comparison column, so a mis-bound insert would silently disable dedupe."""
+    before = datetime.now(UTC)
+    async with wf_conn.transaction():
+        transaction_started = await wf_conn.fetchval("SELECT transaction_timestamp()")
+        # Advance the database clock inside the transaction. Transaction-time
+        # now() would remain equal to transaction_started; the write's own
+        # clock_timestamp() must be later.
+        await wf_conn.execute("SELECT pg_sleep(0.01)")
+        claim = await insert_flow_run(
+            wf_conn,
+            wf_sql,
+            entry=FlowStandIn("ledger-identity"),
+            run_key="identity:stamp",
+            identity_key="acct-stage",
+        )
+        assert claim.created
+        row = await wf_conn.fetchrow(
+            f'SELECT identity_key, created_at, step_key FROM "{wf_schema}".jobs WHERE id = $1',
+            claim.flow_id,
+        )
+    assert row is not None
+    assert row["identity_key"] == "acct-stage"
+    assert row["step_key"] == "__flow__"
+    assert row["created_at"] >= before, (
+        "the root row's created_at was not stamped when the row was written"
+    )
+    assert row["created_at"] > transaction_started, (
+        "created_at used the transaction's start timestamp instead of the row write's instant"
+    )
 
 
 # ── Pin 5: ledger-claim-atomic  ───────────────────────────
