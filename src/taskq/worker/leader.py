@@ -54,11 +54,16 @@ lease, and a leader that begins shutting down hands the lease over at
 shutdown START, so a rolling deploy never has a leaderless window and
 never sees a dying pod win or hold leadership.
 
-1. ``orchestrate_shutdown`` sets ``deps.shutdown_start_event`` before the
-   DRAINING phase touches any row. That event is the stop signal this
-   runtime obeys, earlier and narrower than the worker-wide
-   ``shutdown_event``, which does not fire until every phase has run.
-2. The election loop parks the moment the stop signal is observed: no
+1. The stop signal this runtime obeys is ``deps.shutdown_start_event``,
+   which either the shutdown orchestrator (before the DRAINING phase
+   touches any row) or ``isolate_self`` (on entry, leaving the
+   orchestrator's timestamps unset) arms; the worker-wide ``shutdown``
+   event bound by the running election loop is observed too, because
+   non-orchestrator paths (an external ``shutdown_event.set()``, a bare
+   cancel of ``_main``, a sibling crash, ``isolate_self``'s finally)
+   fire it without the orchestrator - a loop that raced only the start
+   event would sleep out a full tick after such a set.
+2. The election loop parks the moment a stop signal is observed: no
    attempts and no renewals for the rest of the shutdown, however long
    the drain runs. It drops its liveness registration when it parks
    (detector 2 must not trip on a loop that stopped by design) and
@@ -534,19 +539,52 @@ class MaintenanceLeader:
         # (see ``wake_election``) - the shutdown-ordering contract in this
         # module's doc header.
         self._wake_event = asyncio.Event()
+        # The worker-wide shutdown event the loop exits on, bound for the
+        # lifetime of one ``_election_loop(shutdown)`` run (None before
+        # it binds). Read alongside ``deps.shutdown_start_event`` so a
+        # non-orchestrator ``shutdown.set()`` (an external set, a bare
+        # cancel of ``_main``, a sibling crash, ``isolate_self``) also
+        # moves this runtime into its stopping contract instead of
+        # sleeping out a full tick - the shutdown-ordering contract in
+        # this module's doc header.
+        self._shutdown: asyncio.Event | None = None
+
+    def _stop_events(self) -> tuple[asyncio.Event, ...]:
+        """The distinct stop signals this runtime obeys, deduplicated.
+
+        ``deps.shutdown_start_event`` is the early, narrow signal (the
+        orchestrator or ``isolate_self`` arms it before any row is
+        touched); the bound ``shutdown`` is the worker-wide exit event,
+        which non-orchestrator paths fire without the orchestrator. A
+        loop that raced only the first would sleep out a whole tick
+        after the second. The bound event is skipped when it is absent
+        (zero-arg direct callers) or the very object as the start event
+        (tests alias them).
+        """
+        stop = self._deps.shutdown_start_event
+        shutdown = self._shutdown
+        if shutdown is None or shutdown is stop:
+            return (stop,)
+        return (stop, shutdown)
 
     def _stopping(self) -> bool:
         """Whether this worker's shutdown has begun.
 
-        The stop signal is ``deps.shutdown_start_event``, set by the
-        shutdown orchestrator before its first phase touches a row -
-        earlier and narrower than the ``shutdown`` event the loops exit
-        on, which does not fire until the phases complete. Everything
-        the no-leadership-while-stopping invariant needs hangs off this
-        one predicate: the election park, the mid-elect hand-back, the
-        wake refusal.
+        The stop signal is ``deps.shutdown_start_event`` - set by the
+        shutdown orchestrator before its first phase touches a row, and
+        by ``isolate_self`` on entry - OR the worker-wide ``shutdown``
+        event bound by the running election loop, which non-orchestrator
+        paths (an external ``shutdown_event.set()``, a bare cancel of
+        ``_main``, a sibling crash, ``isolate_self``'s finally) fire
+        without the orchestrator. Everything the
+        no-leadership-while-stopping invariant needs hangs off this one
+        predicate: the election park, the mid-elect hand-back, the wake
+        refusal.
         """
-        return self._deps.shutdown_start_event.is_set()
+        if self._deps.shutdown_start_event.is_set():
+            return True
+        shutdown = self._shutdown
+        return shutdown is not None and shutdown.is_set()
 
     def wake_election(self) -> None:
         """Request an immediate election attempt (the resign-broadcast seam).
@@ -570,60 +608,51 @@ class MaintenanceLeader:
         self._wake_event.set()
 
     async def _wait_next_tick(self, seconds: float) -> bool:
-        """Wait out one election tick, cut short by the stop signal or a wake.
+        """Wait out one election tick, cut short by a stop signal or a wake.
 
         Why the waits race at all: the stop handover is due at shutdown
         START (before the job drain), and a follower woken by the resign
         broadcast must attempt now, not a heartbeat later - a plain
         ``asyncio.sleep`` would charge both to the tick cadence. The
         wait tasks are always reaped (the ``_watchdog_loop`` idiom), so
-        a wake racing the stop leaks nothing. The wake is consumed even
-        when the stop wins the race: a stale wake must not outlive the
+        a wake racing a stop leaks nothing. The wake is consumed even
+        when a stop wins the race: a stale wake must not outlive the
         tick it interrupted.
 
-        Returns whether a WAKE (not the stop, not the ordinary tick)
+        Returns whether a WAKE (not a stop signal, not the ordinary tick)
         ended the wait - ``_follower_park`` damps only a woken park, and
-        a wake that raced the stop to a tie is refused there, never
+        a wake that raced a stop to a tie is refused there, never
         damped into a fast re-elect.
         """
-        stop = self._deps.shutdown_start_event
         wake = self._wake_event
-        if stop.is_set():
+        if self._stopping():
             return False
         if wake.is_set():
             wake.clear()
             return True
-        sleep_task = asyncio.create_task(asyncio.sleep(seconds))
-        stop_task = asyncio.create_task(stop.wait())
-        wake_task = asyncio.create_task(wake.wait())
         try:
-            await asyncio.wait(
-                {sleep_task, stop_task, wake_task}, return_when=asyncio.FIRST_COMPLETED
-            )
+            # The tick's own cadence is the wait's timeout, not a competing
+            # sleep task: one cancel-all-then-reap implementation serves
+            # every bounded wait in this class.
+            await self._wait_for_any(*self._stop_events(), wake, timeout=seconds)
         finally:
-            # cancel all the pending waiters first, then reap each. Our own
-            # cancel (the reaper's re-raise) propagates after the bounded reap
-            # — never swallowed, never orphaning the siblings. The clear
-            # survives even the cancel path (a wake consumed by nobody is a
-            # lost signal; the event's state belongs to the loop, not the
-            # task).
-            pending = [t for t in (sleep_task, stop_task, wake_task) if not t.done()]
-            for t in pending:
-                t.cancel()
-            own: asyncio.CancelledError | None = None
-            for t in pending:
-                try:
-                    await reap_cancelled_child(t)
-                except asyncio.CancelledError as exc:
-                    own = exc
+            # The clear survives even the cancel path (a wake consumed by
+            # nobody is a lost signal; the event's state belongs to the
+            # loop, not the task).
             woken = wake.is_set()
             wake.clear()
-            if own is not None:
-                raise own
         return woken
 
-    async def _wait_for_any(self, *events: asyncio.Event) -> None:
+    async def _wait_for_any(
+        self,
+        *events: asyncio.Event,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: a bounded wait is the point - the tick cadence and wake jitter are per-call deadlines, not an enclosing asyncio.timeout scope; the repo's established wait-helper shape.
+    ) -> None:
         """Return once the first of *events* is set, reaping the others.
+
+        With *timeout*, return once the first of *events* is set or the
+        timeout lapses, whichever comes first - the bounded-wait shape
+        the tick cadence and the wake jitter need.
 
         Leadership acquisition, the demotion edge, a subscription's own wake
         and shutdown are distinct wake signals, and a loop that waits on one
@@ -641,7 +670,7 @@ class MaintenanceLeader:
         """
         waiters = [asyncio.create_task(event.wait()) for event in events]
         try:
-            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         finally:
             pending = [t for t in waiters if not t.done()]
             for t in pending:
@@ -721,7 +750,12 @@ class MaintenanceLeader:
             # Why uniform: non-crypto timing jitter, the same use as the
             # notify reconnect backoff's multiplicative jitter (notify.py),
             # not a secret.
-            await asyncio.sleep(random.uniform(0.0, jitter))  # noqa: S311
+            delay = random.uniform(0.0, jitter)  # noqa: S311
+            # Bounded on the stop signals, not a bare sleep: a shutdown
+            # landing mid-damping exits the park immediately (either stop
+            # signal, or the tick bound if none is set - the pre-wake
+            # behavior for a loop with no bound signals).
+            await self._wait_for_any(*self._stop_events(), timeout=delay)
 
     def _demote(self) -> None:
         """Stop being the leader, synchronously and before anything can await.
@@ -1413,6 +1447,26 @@ class MaintenanceLeader:
         )
 
     async def _election_loop(self, shutdown: asyncio.Event) -> None:
+        """Bind the run's worker-wide ``shutdown`` for the loop's lifetime.
+
+        The stop predicates (``_stopping``, ``_stop_events``, hence every
+        cadence wait and stop-race guard) read ``self._shutdown``; the
+        binding lives exactly one loop run, saved and restored so a
+        later teardown or a fresh run never observes a stale exit event.
+        Bound here and not in ``run()`` because direct callers (the
+        tests drive ``_election_loop(shutdown)`` without ``run()``) get
+        the same stop-signal coverage, and ``run()``'s TaskGroup spawns
+        this loop as its very first task - a wake accepted before the
+        first step has no observable difference in loop outcome.
+        """
+        prior_shutdown = self._shutdown
+        self._shutdown = shutdown
+        try:
+            await self._election_loop_body(shutdown)
+        finally:
+            self._shutdown = prior_shutdown
+
+    async def _election_loop_body(self, shutdown: asyncio.Event) -> None:
         guard = UnexpectedLoopErrorGuard("leader.election")
         elect_sql, renew_sql, _ = build_leader_lease_sql(self._deps.settings.schema_name)
         pre_lease_slack = _PRE_LEASE_STALE_HEARTBEATS * self._deps.settings.heartbeat_interval
@@ -1481,6 +1535,11 @@ class MaintenanceLeader:
                     )
                     await self._wait_next_tick(self._deps.settings.heartbeat_interval)
                     continue
+            # The stand-down or connection open above can span a stop signal.
+            # A connection opened across that boundary must not feed a fresh
+            # election; the top-of-loop gate owns the hand-back and park.
+            if self._stopping():
+                continue
             attempt_started = asyncio.get_running_loop().time()
             try:
                 election = await self._elect(self._deps.leader_conn, elect_sql, pre_lease_slack)
@@ -1818,8 +1877,15 @@ class MaintenanceLeader:
             # over the conn the elect just used (the fence was captured
             # at the top), before ``lead()`` can set the flag - the
             # lease is never held across the drain. The conns opened
-            # here are idle and are closed by run()'s teardown.
-            await self.resign()
+            # here are idle and are closed by run()'s teardown. Clearing
+            # the fence on a landed DELETE mirrors the sibling hand-backs
+            # (``_hand_over_at_stop``, ``_resign_won_lease``): a fence
+            # left set on an already-deleted row would re-arm the
+            # stopping gate's ``_hand_over_at_stop`` retries - a
+            # duplicate ``DELETE`` (``DELETE 0``, ``leader-resign-noop``)
+            # every ``heartbeat_interval`` instead of the write-free park.
+            if await self.resign():
+                self._resign_fence = None
             return False
         self._deps.lead(term)
         # The takeover half of the stale-auto-disable recovery (issue #460's

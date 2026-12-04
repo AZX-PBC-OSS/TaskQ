@@ -1525,6 +1525,14 @@ async def isolate_self(
     # has taken is never dispatched (run.py's stop guard), so a re-pend of
     # such a row cannot double-run.
     deps.producer_stop_event.set()
+    # Enter the stopping contract now, not at the finally's shutdown.set():
+    # MaintenanceLeader reads shutdown_start_event to park the election
+    # loop attempt-free (no elect, no renew, no workers-row re-insert,
+    # a held lease handed over) for the whole actor-join and DB
+    # hand-back window below. The orchestrator's timestamps stay unset:
+    # shutdown_started_at belongs to orchestrate_shutdown/watchdog
+    # shutdown start, which stamps it itself.
+    deps.shutdown_start_event.set()
     select_running_jobs_sql = _SELECT_RUNNING_JOBS_SQL_TEMPLATE.format(schema=schema)
     isolate_jobs_sql = _ISOLATE_JOBS_SQL_TEMPLATE.format(schema=schema)
     insert_attempts_sql = _ISOLATE_ATTEMPTS_BATCH_SQL.format(schema=schema)

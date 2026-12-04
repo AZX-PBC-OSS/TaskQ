@@ -664,8 +664,10 @@ async def test_a_repair_followed_by_a_later_tick_failure_is_not_a_restoration() 
 async def test_a_draining_beat_still_restores_a_reaped_registration() -> None:
     """The drain does not suppress the zero-row repair, by design.
 
-    The election loop parks on ``shutdown_start_event``; the heartbeat
-    deliberately does not, because the drain's terminal writes resolve
+    The election loop parks on a stop signal (``shutdown_start_event``,
+    or the worker-wide ``shutdown`` event a non-orchestrator path fires
+    without it); the heartbeat deliberately does not, because the drain's
+    terminal writes resolve
     ``job_attempts.worker_id`` through the holder ``FOR KEY SHARE`` CTE,
     which records NULL once the row is gone - a beat that stopped restoring
     would silently strip the attribution from every attempt a draining,

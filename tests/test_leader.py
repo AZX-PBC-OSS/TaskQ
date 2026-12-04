@@ -4310,6 +4310,161 @@ async def test_cron_loop_exits_promptly_on_shutdown_while_sleeping(
     await asyncio.wait_for(task, timeout=0.3)
 
 
+async def test_election_loop_exits_promptly_on_shutdown_without_shutdown_start_event() -> None:
+    """Non-orchestrator shutdown.set() must wake a parked election loop immediately.
+
+    On paths that never run orchestrate_shutdown (external shutdown_event.set(),
+    bare cancel of _main, sibling crash, or isolate_self), deps.shutdown_start_event
+    may be unset when shutdown fires. _wait_next_tick must observe shutdown as
+    well as shutdown_start_event so the loop does not sleep out heartbeat_interval.
+    """
+    elected = asyncio.Event()
+    conn = FakeConn(fetchval_result=False, on_fetchval=elected.set)
+    leader, deps, _backend, _leader_conn, _pool, shutdown = await _make_leader(leader_conn=conn)
+    deps.settings.heartbeat_interval = 30.0
+    task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await wait_for_condition(elected.is_set, description="follower must attempt one elect")
+        # Yield twice so the loop finishes _record_lost_election and enters _follower_park.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not deps.shutdown_start_event.is_set()
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=0.5)
+    finally:
+        deps.shutdown_start_event.set()
+        shutdown.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+async def test_election_loop_interrupts_wake_jitter_sleep_on_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-orchestrator shutdown.set() must interrupt _follower_park's wake-jitter sleep."""
+    elected = asyncio.Event()
+    conn = FakeConn(fetchval_result=False, on_fetchval=elected.set)
+    leader, deps, _backend, _leader_conn, _pool, shutdown = await _make_leader(leader_conn=conn)
+    deps.settings.heartbeat_interval = 30.0
+    deps.settings.leader_wake_jitter = 30.0
+
+    jitter_entered = asyncio.Event()
+
+    def _fixed_jitter(_a: float, _b: float) -> float:
+        jitter_entered.set()
+        return 30.0
+
+    monkeypatch.setattr("taskq.worker.leader.random.uniform", _fixed_jitter)
+    task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await wait_for_condition(elected.is_set, description="follower must attempt one elect")
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        leader.wake_election()
+        await wait_for_condition(
+            jitter_entered.is_set,
+            description="woken follower must enter _follower_park wake-jitter sleep",
+        )
+        # Yield once so the coroutine parks inside the jitter wait.
+        await asyncio.sleep(0)
+        assert not deps.shutdown_start_event.is_set()
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=0.5)
+        assert len(conn.fetchval_calls) == 1, (
+            "interrupting the wake-jitter sleep on shutdown must exit without a second elect"
+        )
+    finally:
+        deps.shutdown_start_event.set()
+        shutdown.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+async def test_election_loop_does_not_elect_after_shutdown_during_leader_conn_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connection opened across shutdown must not feed a fresh election."""
+    import taskq.worker.leader as leader_mod
+
+    closed_conn = FakeConn()
+    closed_conn.terminate()
+    leader, deps, _backend, _leader_conn, _pool, shutdown = await _make_leader(
+        leader_conn=closed_conn,
+    )
+    replacement = FakeConn(fetchval_result=True)
+    open_entered = asyncio.Event()
+    release_open = asyncio.Event()
+
+    async def gated_open(*args: object, **kwargs: object) -> FakeConn:
+        open_entered.set()
+        await release_open.wait()
+        return replacement
+
+    monkeypatch.setattr(leader_mod, "open_dedicated_conn", gated_open)
+    task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await asyncio.wait_for(open_entered.wait(), timeout=0.5)
+        assert not deps.shutdown_start_event.is_set()
+        shutdown.set()
+        release_open.set()
+        await asyncio.wait_for(task, timeout=0.5)
+    finally:
+        release_open.set()
+        deps.shutdown_start_event.set()
+        shutdown.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert replacement.fetchval_calls == [], (
+        "the leader connection opened after shutdown and the loop used it for a new election"
+    )
+
+
+async def test_elect_won_row_after_non_orchestrator_shutdown_is_resigned_without_assuming(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+) -> None:
+    """_stopping() must observe worker-wide shutdown as well as shutdown_start_event.
+
+    If a non-orchestrator shutdown.set() lands while _elect is in flight and the
+    elect wins anyway, the election loop must recognize it is stopping, hand the
+    won row back via fenced resign, and never enter _assume_leadership.
+    """
+    shutdown = asyncio.Event()
+    conn = _StopMidElectConn(stop_event=shutdown, fetchval_result=True)
+    leader, deps, _backend, _leader_conn, _pool, _unused_shutdown = await _make_leader(
+        leader_conn=conn,
+        monkeypatch=monkeypatch,
+    )
+    assert not deps.shutdown_start_event.is_set()
+    task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        deps.shutdown_start_event.set()
+        shutdown.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert conn.won_elected_at is not None, "sanity: the in-flight elect must have won"
+    assert not deps.is_leader.is_set(), (
+        "a worker whose shutdown event fired mid-elect must never assume leadership"
+    )
+    assert leader._leader_monitor_conn is None
+    assert leader._cron_conn is None
+    assert len(_resign_deletes([conn])) == 1, (
+        "the won row must be handed back immediately with a fenced resign"
+    )
+    assert leader._resign_fence is None
+
+
 # ── Leader loops survive PG loss ──────────────────────────────────────────
 #
 # Regression (PG-restart chaos): a maintenance loop that lets an infra
@@ -4810,6 +4965,91 @@ async def test_elect_won_row_after_stop_is_resigned_fenced(
     assert elect_attempts == 1, (
         f"a stopping worker re-attempted the election ({elect_attempts} attempts)"
     )
+
+
+class _DeleteOnceConn(FakeConn):
+    """FakeConn whose resign DELETE reports the true row count.
+
+    The first maintenance-leader DELETE lands ("DELETE 1"); every repeat
+    is the fenced no-op ("DELETE 0"). Plain FakeConn answers "DELETE 1"
+    unconditionally, which masks a duplicate resign - the fence leak this
+    module's assume-guard test pins can only fail when the double tells
+    the truth about the row being gone.
+    """
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]  # Why: FakeConn kwargs are keyword-only; forwarding keeps this double a drop-in.
+        self._resign_landed = False
+
+    async def execute(self, sql: str, *args: object) -> str:
+        normalized = " ".join(sql.split()).upper()
+        if normalized.startswith("DELETE FROM") and "MAINTENANCE_LEADER" in normalized:
+            if self._resign_landed:
+                return "DELETE 0"
+            self._resign_landed = True
+        return await super().execute(sql, *args)
+
+
+async def test_assume_stop_race_resigns_the_won_row_once_and_parks_write_free(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+) -> None:
+    """The assume guard's stop race: the hand-back lands once, the fence clears.
+
+    The stop signal lands during the assume's dedicated-conn opens; the
+    guard resigns the won row and must clear ``_resign_fence`` when the
+    DELETE lands, like its two sibling hand-backs (``_hand_over_at_stop``,
+    ``_resign_won_lease``). A fence left set on an already-deleted row
+    re-arms the stopping gate's ``_hand_over_at_stop`` on every pass: a
+    duplicate DELETE ("DELETE 0", ``leader-resign-noop``) per
+    ``heartbeat_interval`` for the whole drain instead of the write-free
+    park. Plain FakeConn masks the leak by answering "DELETE 1"
+    unconditionally, so the double reports the true row count.
+    """
+    import taskq.worker.leader as leader_mod
+
+    conn = _DeleteOnceConn(fetchval_result=True)
+    leader, deps, _backend, _leader_conn, _pool, shutdown = await _make_leader(
+        leader_conn=conn,
+    )
+
+    async def stop_during_conn_open(*args: object, **kwargs: object) -> FakeConn:
+        # The stop lands between the monitor and cron conn opens - the
+        # exact interleave the assume guard's stop race exists for.
+        deps.shutdown_start_event.set()
+        return FakeConn()
+
+    monkeypatch.setattr(leader_mod, "open_dedicated_conn", stop_during_conn_open)
+
+    task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await wait_for_condition(
+            lambda: len(_resign_deletes([conn])) == 1,
+            description="the assume guard's fenced resign of the won row",
+        )
+        assert leader._resign_fence is None, (
+            "the fence survived the guard's landed resign - the stopping gate "
+            "re-deletes the row every heartbeat_interval"
+        )
+        assert not deps.is_leader.is_set() and deps.leader_term is None, (
+            "the won lease was assumed - a stopping pod held leadership"
+        )
+        # Drive the stopping gate once more, deterministically: with the
+        # fence cleared there is no term to hand back, so it cannot issue a
+        # second DELETE. This avoids using a wall-clock sleep as a negative
+        # assertion while the election loop is parked on shutdown.wait().
+        await leader._hand_over_at_stop()  # pyright: ignore[reportPrivateUsage]
+        assert len(_resign_deletes([conn])) == 1, (
+            "the stopping gate re-issued the resign against the already-resigned row"
+        )
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=0.5)
+    finally:
+        deps.shutdown_start_event.set()
+        shutdown.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 async def test_renew_failure_ladder_steps_down_when_trust_spent(

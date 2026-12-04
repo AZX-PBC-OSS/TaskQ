@@ -1533,3 +1533,274 @@ async def test_isolate_self_refuses_a_schema_that_is_not_an_identifier() -> None
         mp.setattr(apg, "connect", _no_connect)
         with pytest.raises(ValueError, match="invalid schema identifier"):
             await isolate_self(deps, new_uuid(), asyncio.Event())
+
+
+async def test_isolate_self_sets_shutdown_start_event_and_parks_election_loop_before_join() -> None:
+    """isolate_self must set shutdown_start_event on entry alongside
+    producer_stop_event so MaintenanceLeader enters its attempt-free stopping
+    park immediately — waking a parked follower and refusing wake_election()
+    while active actors are still unwinding and before shutdown.set() fires."""
+    import contextlib
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from taskq.backend._protocol import CancelPhase
+    from taskq.backend.clock import SystemClock
+    from taskq.context import CancelOrigin
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.testing.clock import FakeClock
+    from taskq.testing.in_memory import InMemoryBackend
+    from taskq.worker.leader import MaintenanceLeader
+
+    class _FollowerLeaderConn:
+        def __init__(self) -> None:
+            self.elect_calls = 0
+            self.first_elect_done = asyncio.Event()
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def fetchrow(self, sql: str, *args: object) -> None:
+            normalized = " ".join(sql.split()).upper()
+            if normalized.startswith("INSERT INTO") and "MAINTENANCE_LEADER" in normalized:
+                self.elect_calls += 1
+                self.first_elect_done.set()
+                return None
+            if normalized.startswith("SELECT") and "MAINTENANCE_LEADER" in normalized:
+                return None
+            raise AssertionError(f"unscripted fetchrow: {sql!r}")
+
+    leader_conn = _FollowerLeaderConn()
+    settings = _worker_settings(
+        "postgresql://x:x@localhost/x",
+        SCHEMA_NAME="taskq",
+        HEARTBEAT_INTERVAL="30.0",
+        LOCK_LEASE="200.0",
+        CANCELLATION_GRACE_PERIOD="5.0",
+        CLEANUP_GRACE_PERIOD="0.0",
+    )
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=_FakePool(),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool(),  # type: ignore[arg-type]
+        worker_pool=_FakePool(),  # type: ignore[arg-type]
+        notify_conn=None,
+        leader_conn=leader_conn,  # type: ignore[arg-type]
+    )
+    worker_id = new_uuid()
+    shutdown = asyncio.Event()
+    leader = MaintenanceLeader(
+        deps,
+        worker_id,
+        cast("Any", InMemoryBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))),
+        clock=SystemClock(),
+    )
+
+    actor_in_join = asyncio.Event()
+    release_actor = asyncio.Event()
+
+    async def _unwinding_actor() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            actor_in_join.set()
+            await release_actor.wait()
+
+    job_id = new_uuid()
+    actor_task = asyncio.create_task(_unwinding_actor())
+    await asyncio.sleep(0)
+    deps.active_jobs._by_id[job_id] = SimpleNamespace(  # type: ignore[reportAttributeAccessUsage, index-assign]  # Why: same minimal-entry convention as the other isolate tests.
+        job_id=job_id,
+        task=actor_task,
+        ctx=SimpleNamespace(
+            cancel_event=asyncio.Event(),
+            _set_cancel_origin=lambda origin: None,
+            claim_epoch=1,
+        ),
+        cancel_phase=CancelPhase.NONE,
+        cancel_observed_at=None,
+        cancel_origin=CancelOrigin.NONE,
+    )
+
+    conn = FakeConn()
+
+    async def fake_connect(
+        dsn: str,
+        *,
+        timeout: float,
+        command_timeout: float | None = None,
+        connection_class: type[object] | None = None,
+    ) -> FakeConn:
+        return conn
+
+    election_task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    isolate_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(leader_conn.first_elect_done.wait(), timeout=1.0)
+        # Let _election_loop enter its 30s _follower_park() wait.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert "leader.election" in deps.liveness.ages()
+
+        with _isolate_connect(fake_connect):
+            isolate_task = asyncio.create_task(isolate_self(deps, worker_id, shutdown))
+            await asyncio.wait_for(actor_in_join.wait(), timeout=1.0)
+
+            # Mid-isolation: producer is stopped, actor is unwinding, shutdown
+            # has not fired yet — shutdown_start_event must already be set so
+            # the election loop wakes and parks attempt-free immediately.
+            assert deps.producer_stop_event.is_set()
+            assert not shutdown.is_set()
+            assert deps.shutdown_start_event.is_set(), (
+                "isolate_self must set deps.shutdown_start_event on entry so "
+                "MaintenanceLeader enters its stopping contract immediately"
+            )
+            await wait_for_condition(
+                lambda: "leader.election" not in deps.liveness.ages(),
+                description="parked election loop must wake on isolate_self entry and forget liveness",
+                timeout=0.5,
+            )
+            leader.wake_election()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert leader_conn.elect_calls == 1, (
+                "a departing worker inside isolate_self must not attempt election on wake"
+            )
+
+            release_actor.set()
+            await asyncio.wait_for(isolate_task, timeout=2.0)
+
+        assert shutdown.is_set()
+        await asyncio.wait_for(election_task, timeout=0.5)
+        assert leader_conn.elect_calls == 1
+    finally:
+        release_actor.set()
+        shutdown.set()
+        deps.shutdown_start_event.set()
+        for pending_task in (election_task, isolate_task, actor_task):
+            if pending_task is not None and not pending_task.done():
+                pending_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pending_task
+
+
+async def test_isolate_self_hands_over_a_held_lease_before_the_isolation_connect() -> None:
+    """A leading worker resigns at isolate entry, not after isolation finishes."""
+    import contextlib
+    from datetime import UTC, datetime
+
+    from taskq.backend.clock import SystemClock
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.testing.clock import FakeClock
+    from taskq.testing.in_memory import InMemoryBackend
+    from taskq.worker.deps import LeaderTerm
+    from taskq.worker.leader import MaintenanceLeader
+
+    class _LeadingConn:
+        def __init__(self) -> None:
+            self.renewed = asyncio.Event()
+            self.renew_calls = 0
+            self.resign_calls: list[tuple[object, ...]] = []
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            normalized = " ".join(sql.split()).upper()
+            if normalized.startswith("UPDATE") and "MAINTENANCE_LEADER" in normalized:
+                self.renew_calls += 1
+                self.renewed.set()
+                return datetime.now(UTC)
+            raise AssertionError(f"unscripted fetchval: {sql!r}")
+
+        async def execute(self, sql: str, *args: object) -> str:
+            normalized = " ".join(sql.split()).upper()
+            if normalized.startswith("DELETE FROM") and "MAINTENANCE_LEADER" in normalized:
+                self.resign_calls.append(args)
+                return "DELETE 1"
+            if "PG_NOTIFY" in normalized:
+                return "SELECT 1"
+            raise AssertionError(f"unscripted execute: {sql!r}")
+
+    leader_conn = _LeadingConn()
+    settings = _worker_settings(
+        "postgresql://x:x@localhost/x",
+        SCHEMA_NAME="taskq",
+        HEARTBEAT_INTERVAL="30.0",
+        LOCK_LEASE="200.0",
+        CANCELLATION_GRACE_PERIOD="0.0",
+        CLEANUP_GRACE_PERIOD="0.0",
+    )
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=_FakePool(),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool(),  # type: ignore[arg-type]
+        worker_pool=_FakePool(),  # type: ignore[arg-type]
+        notify_conn=None,
+        leader_conn=leader_conn,  # type: ignore[arg-type]
+    )
+    worker_id = new_uuid()
+    shutdown = asyncio.Event()
+    leader = MaintenanceLeader(
+        deps,
+        worker_id,
+        cast("Any", InMemoryBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))),
+        clock=SystemClock(),
+    )
+    term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 100.0,
+    )
+    deps.lead(term)
+    leader._resign_fence = term  # pyright: ignore[reportPrivateUsage]
+
+    isolation_conn = FakeConn()
+    connect_entered = asyncio.Event()
+    release_connect = asyncio.Event()
+
+    async def fake_connect(
+        dsn: str,
+        *,
+        timeout: float,
+        command_timeout: float | None = None,
+        connection_class: type[object] | None = None,
+    ) -> FakeConn:
+        connect_entered.set()
+        await release_connect.wait()
+        return isolation_conn
+
+    election_task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    isolate_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(leader_conn.renewed.wait(), timeout=1.0)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        with _isolate_connect(fake_connect):
+            isolate_task = asyncio.create_task(isolate_self(deps, worker_id, shutdown))
+            await asyncio.wait_for(connect_entered.wait(), timeout=1.0)
+            await wait_for_condition(
+                lambda: len(leader_conn.resign_calls) == 1,
+                description="isolation entry must hand over the held lease",
+                timeout=0.5,
+            )
+
+            assert not shutdown.is_set(), "isolation finished before its connect was released"
+            assert not deps.leading(), "the resigning worker still claims leadership"
+            assert leader._resign_fence is None  # pyright: ignore[reportPrivateUsage]
+            assert "leader.election" not in deps.liveness.ages()
+            assert leader_conn.renew_calls == 1, "isolation allowed another lease renewal"
+
+            release_connect.set()
+            await asyncio.wait_for(isolate_task, timeout=2.0)
+
+        await asyncio.wait_for(election_task, timeout=0.5)
+        assert len(leader_conn.resign_calls) == 1
+    finally:
+        release_connect.set()
+        shutdown.set()
+        deps.shutdown_start_event.set()
+        for pending_task in (election_task, isolate_task):
+            if pending_task is not None and not pending_task.done():
+                pending_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pending_task
