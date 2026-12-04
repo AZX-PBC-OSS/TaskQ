@@ -74,6 +74,8 @@ from taskq.workflows._admission import (
 )
 from taskq.workflows._cache import CachedStep
 from taskq.workflows._capability import (
+    RUN_RESERVATIONS_SCHEMA,
+    WF_RUN_RESERVATION_LINEAGE_KEY,
     direct_capability_refusal,
     postgres_capability_error,
     required_workflow_schema,
@@ -729,6 +731,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         unique_states: tuple[JobStatus, ...] | None = None,
         unique_for_lock_timeout_ms: float = DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS,
         _required_worker_schema: int | None = None,
+        _inherited_reservation_lineage: bool = False,
     ) -> RunClaim:
         """Create the run: the flow root (its payload CARRIES the input) + every
         non-map node upfront (the join-wait rows among
@@ -781,10 +784,20 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
          ``run_reservations`` (resolved here from the workflow's own
          declaration against the run's input and canonicalized),
          ``flow_id``/``workflow``, the barrier and terminal-effect
-         markers, and the run-level terminal hook's keys. A caller-written
+         markers, the reservation lineage stamp, and the run-level terminal
+         hook's keys. A caller-written
          value would be skipped by the validation that produced the real
          one and split the run into two cohorts — this create's rows at
          one setting, every later reader at another.
+
+         *_required_worker_schema* is the engine's private floor door (the
+         guarded-create seam and ``ctx.spawn_flow``), and
+         *_inherited_reservation_lineage* is the spawn's own claim that an
+         ANCESTOR declares run-scoped strict reservations (this run's own
+         declaration is read here, never passed in). The lineage is stamped on
+         the root because the floor is a maximum and cannot say whether
+         reservations are part of it — a fact a descendant's spawn still needs
+         after retention archives the ancestor that declared the reservation.
 
          *max_active_runs* TIGHTENS the workflow's declared
          ``max_active_runs=`` cap for this create (higher values raise
@@ -878,6 +891,17 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # Run reservations and run-level hooks raise an inherited floor:
                 # a schema-3 parent may spawn a schema-4 on_terminal child.
                 _required_worker_schema = declared_floor
+        # The run's reservation LINEAGE, which the floor cannot express: the
+        # floor is a maximum, so a run whose own declaration is ``on_terminal``
+        # reads the same schema 4 whether or not it also inherited schema 3. The
+        # stamp is what a descendant's spawn reads after retention archives the
+        # declaring ancestor (``_capability.WF_RUN_RESERVATION_LINEAGE_KEY``); it
+        # is monotone down the spawn pointer and never the bucket list itself.
+        reservation_lineage = bool(self._run_reservation_decls) or _inherited_reservation_lineage
+        if reservation_lineage:
+            # Composes with whatever this run declares: the lineage's schema-3
+            # floor is a lower bound, and a schema-4 hook of its own stays 4.
+            _required_worker_schema = max(_required_worker_schema or 0, RUN_RESERVATIONS_SCHEMA)
         # The run's own strict-reservation buckets, resolved ONCE here from the
         # run's input (the same law the static rows' node reservations resolve
         # through) and stamped canonically on the root. ``run_reservations``
@@ -948,6 +972,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             root_metadata_extra = {
                 **(root_metadata_extra or {}),
                 "run_reservations": list(run_reservation_names),
+            }
+        if reservation_lineage:
+            root_metadata_extra = {
+                **(root_metadata_extra or {}),
+                WF_RUN_RESERVATION_LINEAGE_KEY: True,
             }
         if priority is not None:
             root_metadata_extra = {**(root_metadata_extra or {}), "wf_priority": priority}

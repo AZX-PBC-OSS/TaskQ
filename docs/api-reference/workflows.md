@@ -470,19 +470,27 @@ The workflow declaration: `@app.workflow(name, *, capture="none" |
 "errors-only" | "all" = "errors-only", redact=None, run_reservations=None,
 max_active_runs=None, unique_for=None, unique_states=("pending",
 "scheduled", "running", "succeeded"), on_terminal=None)`
-— §10.3's policies per workflow, plus the two producer edges:
+— §10.3's policies per workflow, plus bounded admission and windowed dedupe:
 `max_active_runs=` caps how many non-terminal runs of the workflow may exist
 at once (`None` = unbounded, `0` refuses every fresh run), and
 `unique_for=`/`unique_states=` declare the windowed-dedupe terms a create's
 `identity_key=` dedupes against (a window without an `identity_key` is a
-warned no-op; see `create_flow` below). `run_reservations=` declares buckets the
+warned no-op; see `create_flow` below). The three producer edges' access paths
+are the `01.00.46` pre-migration indexes
+([upgrade guide](../guides/upgrading.md#workflow-producer-edge-indexes-build-under-a-write-blocking-lock-010046));
+the creates answer correctly without them and scan more.
+`run_reservations=` declares buckets the
 whole RUN holds instead of one claimed node (a bucket name, a
 `ConcurrencyReservation`, a `KeyedReservationRef` resolved from the run's
 input, or a `FiniteReservationCohort`): `create_flow` resolves them once
 from the run's input, stamps the sorted concrete names on the root
 (`metadata.run_reservations`, which `root_metadata_extra=` may not write),
 and stamps `required_worker_schema = 3` so a pre-upgrade worker refuses the
-run instead of ignoring its exclusion. The seat is a `reservation_slots`
+run instead of ignoring its exclusion. The root also carries
+`metadata.wf_run_reservation_lineage` (engine-owned): it marks the run as part
+of a reservation lineage, which is how a spawned descendant inherits the
+schema-3 floor even when the run that declared the reservation has since been
+archived by retention. The seat is a `reservation_slots`
 row keyed by the run's root id with NO worker lease and NO expiry: it is
 held from the run's first admitted node to its root's terminal — across
 worker crashes, drains, retry backoff, human holds and timers — released by
@@ -690,8 +698,12 @@ resolve from the declaration alone, so a payload-keyed rate limit or
 reservation is refused (`WorkflowPolicyError`, compile rule
 `E25-run-terminal-effect`). A workflow declaring one stamps
 `required_worker_schema = 4` on its run, so a pre-4 worker refuses the claim
-instead of running a hook it cannot settle. Retention holds a terminal root
-whose marker is still set, so an unsettled run's evidence is never archived.
+instead of running a hook it cannot settle; the fleet-first rollout is the
+[upgrade guide's schema-4 section](../guides/upgrading.md#run-level-terminal-hook-workflow-schema-4).
+Retention holds a terminal root whose marker is still set, preserving the
+root's identity and binding template until the durable intent exists. Node rows
+are not held; if retention archives them first, the event's node-key fields can
+be `None`.
 
 ## The runner (create / drive / result)
 

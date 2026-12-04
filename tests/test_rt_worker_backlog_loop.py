@@ -25,6 +25,7 @@ import pytest
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import WF_ON_TERMINAL_PENDING_KEY
 from taskq.obs import StrandedReason
 from taskq.settings import WorkerSettings
@@ -885,15 +886,51 @@ async def test_the_terminal_hook_gauges_report_depth_per_status_and_oldest_age(
     assert by_status == {"failed": 1, "cancelled": 1}, by_status
     assert oldest_age is not None and 0.0 <= oldest_age <= 20.0, oldest_age
 
-    # The sample's own statement is served by the partial index of exactly this
-    # population, never a jobs scan.
+
+@pytest.mark.integration
+async def test_terminal_hook_depth_is_bounded_without_losing_the_oldest_age(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A settlement outage must not make every worker scan the whole backlog.
+
+    Each terminal status contributes at most the sampler's cap, while the
+    global oldest timestamp remains exact: the oldest row is always inside its
+    own status's oldest-first sample.
+    """
+    schema = module_pg_schema.schema_name
+    cap = _leader_sweeps._TERMINAL_HOOK_BACKLOG_SAMPLE_CAP  # pyright: ignore[reportPrivateUsage]
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '  # noqa: S608  # Why: fixture-owned schema identifier; row counts and the metadata key are bound.
+        "retry_kind, status, priority, step_key, created_at, finished_at, metadata, "
+        "fairness_key) "
+        "SELECT gen_random_uuid(), 'wf', 'default', '{}'::jsonb, 1, 'non_retryable', "
+        "'failed', 0, '__flow__', clock_timestamp() - interval '5 seconds', "
+        "clock_timestamp() - interval '5 seconds', "
+        "jsonb_build_object('workflow', 'hook_backlog_test', $2::text, true), "
+        "gen_random_uuid()::text FROM generate_series(1, $1)",
+        cap + 1,
+        WF_ON_TERMINAL_PENDING_KEY,
+    )
+    await _seed_unsettled_hook(
+        clean_pg_conn, schema, status="cancelled", finished_seconds_ago=120.0
+    )
+    ctx = _pg_ctx(clean_pg_conn, schema=schema, is_leader=False)
+
+    by_status, oldest_age = await _drive_one_hook_sample(ctx)
+
+    assert by_status == {"failed": cap, "cancelled": 1}, by_status
+    assert oldest_age is not None and 110.0 <= oldest_age <= 140.0, oldest_age
+
     await clean_pg_conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
     query = _leader_sweeps._QUERY_TERMINAL_HOOKS_BACKLOG_SQL_TEMPLATE.format(schema=schema)  # pyright: ignore[reportPrivateUsage]
     async with clean_pg_conn.transaction():
         await clean_pg_conn.execute("SET LOCAL enable_seqscan = off")
         rows = await clean_pg_conn.fetch(f"EXPLAIN (ANALYZE) {query}")
     plan = "\n".join(str(row["QUERY PLAN"]) for row in rows)
-    assert "jobs_wf_on_terminal_pending_idx" in plan, plan
+    assert "jobs_wf_root_retention_idx" in plan, plan
+    assert "jobs_metadata_gin_idx" not in plan, plan
+    assert plan.count("Limit") == len(TERMINAL_STATUSES), plan
 
 
 async def test_a_failed_terminal_hook_read_is_counted_and_contained(

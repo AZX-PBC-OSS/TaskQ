@@ -30,7 +30,7 @@ from taskq.backend._sql_fragments import (
 from taskq.backend._sweeps import SweepBatchSizer
 from taskq.backend._txn_gucs import is_transaction_timeout
 from taskq.backend.clock import SystemClock
-from taskq.backend.statemachine import ACTIVE_STATUSES
+from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.connections import role_reaches_pooler
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
@@ -86,7 +86,6 @@ from taskq.worker._leader_shared import (
     _QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE,
     _QUERY_RESERVATION_SLOTS_SQL_TEMPLATE,
     _QUERY_SCHEDULED_HORIZON_SQL_TEMPLATE,
-    _TERMINAL_SQL_LITERAL,
     SweepContext,
     _build_retention_per_status,
     _dbg,
@@ -2701,33 +2700,45 @@ _QUERY_CHAIN_BARRIERS_ARMED_SQL_TEMPLATE = (
     "WHERE j.status = 'pending' AND j.deps_pending > 0 "
     'AND j.metadata @> \'{{"blocking_reason": "chain_barrier"}}\'::jsonb'
 )
-# The run-level terminal hook backlog: settlement depth per run terminal
-# verdict, and the age of the oldest unsettled run, from ONE statement so the
-# two operands always describe the same instant. ``GROUPING SETS`` yields one
-# row per terminal status plus a grand-total row (``status`` NULL) whose
-# ``min(finished_at)`` is the global oldest, so one pass answers both.
-#
-# The WHERE clause IS the partial index's own predicate
-# (``jobs_wf_on_terminal_pending_idx``: the root step key, the state machine's
-# terminal set, the pending marker), so the scan visits exactly the backlog and
-# nothing else — the whole reason the sampler is affordable on every worker's
-# tick. Exact, never capped: a capped depth reads a constant past its cap and
-# hides growth during exactly the stall this gauge exists to expose. The
-# population is terminal roots still holding their marker, i.e. precisely the
-# rows the retention hold-back keeps alive, so a series that climbs also
-# explains a pruner that suddenly frees fewer rows.
+# The run-level terminal hook backlog: per-status depth and the oldest age,
+# from ONE bounded statement so both operands describe the same instant. Each
+# status contributes its oldest SAMPLE_CAP rows through the root-retention
+# index's (status, finished_at) ordering; the
+# global oldest is still exact because it is necessarily in its own status's
+# sample. A capped depth is a lower bound, never an under-count, while the age
+# keeps growing even after every status reaches the cap. Bounding the samples
+# matters most during a settlement outage: the gauge must not make every worker
+# scan the growing backlog it exists to expose.
+_TERMINAL_HOOK_BACKLOG_SAMPLE_CAP: Final[int] = 1000
+
+
+def _terminal_hook_status_sample_sql(status: str) -> str:
+    """One literal-status, index-ordered slice of the bounded backlog sample."""
+    return (
+        "(SELECT '" + status + '\'::"{schema}".job_status AS status, j.finished_at\n'
+        'FROM "{schema}".jobs j\n'
+        "WHERE j.step_key = '__flow__'\n"
+        "  AND j.status = '"
+        + status
+        + '\'::"{schema}".job_status\n'
+        # The marker is the settlement writer's own key (``taskq.constants``).
+        + "  AND j.metadata->>'"
+        + WF_ON_TERMINAL_PENDING_KEY
+        + "' = 'true'\n"
+        "ORDER BY j.finished_at, j.id\n"
+        f"LIMIT {_TERMINAL_HOOK_BACKLOG_SAMPLE_CAP})"
+    )
+
+
 _QUERY_TERMINAL_HOOKS_BACKLOG_SQL_TEMPLATE = (
-    "SELECT status::text AS status, count(*)::int AS pending,\n"  # noqa: S608  # Why: the only interpolations are {schema} (an identifier validated at WorkerSettings load and re-checked against _IDENT_RE in the loop before use) and the terminal status literals from statemachine.TERMINAL_STATUSES, the fixed JobStatus vocabulary, never caller input.
+    "WITH status_samples AS (\n"  # noqa: S608  # Why: interpolations are the validated schema identifier, fixed terminal-status literals, and the module-level integer sample cap; every other value is database-owned.
+    + " UNION ALL ".join(
+        _terminal_hook_status_sample_sql(status) for status in sorted(TERMINAL_STATUSES)
+    )
+    + ")\n"
+    "SELECT status::text AS status, count(*)::int AS pending,\n"
     "       EXTRACT(EPOCH FROM (clock_timestamp() - min(finished_at)))::float8 AS oldest_age_s\n"
-    'FROM "{schema}".jobs\n'
-    "WHERE step_key = '__flow__'\n"
-    "  AND status IN "
-    + _TERMINAL_SQL_LITERAL
-    # The marker is the settlement writer's own key (``taskq.constants``); the
-    # doubled braces are this template's, which ``.format`` collapses.
-    + "\n  AND metadata @> '{{\""
-    + WF_ON_TERMINAL_PENDING_KEY
-    + "\": true}}'::jsonb\n"
+    "FROM status_samples\n"
     "GROUP BY GROUPING SETS ((status), ())"
 )
 _QUERY_RUNNING_LEASE_EXPIRED_SQL_TEMPLATE = (

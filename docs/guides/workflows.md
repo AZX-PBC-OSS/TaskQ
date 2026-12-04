@@ -1413,7 +1413,10 @@ non-ancestor holder all back off and run once capacity frees.
 
 **Fleet-only execution.** A guarded run stamps `required_worker_schema = 3` on its
 root (and every descendant inherits the floor through the spawn pointer, without
-copying the ancestor's bucket list). A pre-upgrade worker — one booted before the
+copying the ancestor's bucket list). The lineage itself is durable: the run's root
+carries `metadata.wf_run_reservation_lineage`, so a descendant's spawn still reads
+the schema-3 floor after retention archives the ancestor that declared the
+reservation. A pre-upgrade worker — one booted before the
 `run_reservations` machinery existed — never claims such a row at all (the
 physical claim trigger refuses it), so a rolling deploy can never let an old
 worker run a guarded graph unprotected. The in-process dev-loop door is refused
@@ -1433,6 +1436,228 @@ practical consequence for an operator: a finished run's bucket is handed on
 within one poll interval if a waiter happens to be claiming then, and otherwise
 at its current rung — up to ~30s on a long-contended bucket. There is no
 sub-second wake, and nothing in this release claims one.
+
+## Bounded active-run admission — `max_active_runs`
+
+A workflow that must bound how many of its runs are in flight at once declares
+the bound on the workflow, not on a step:
+
+```python no-exec — not executed: excerpt — the declaration shape; the runnable proof is tests/test_wf_max_active_runs.py
+from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
+
+app = WorkflowApp()
+
+
+async def ingest(ctx: StepContext) -> dict[str, int]:
+    return {"rows": 0}
+
+
+@app.workflow("tenant_ingest", max_active_runs=2)
+def tenant_ingest() -> Promise[object]:
+    return build(step(ingest, key="ingest"))
+
+
+app.get("tenant_ingest")  # Compile and validate the declaration.
+```
+
+`max_active_runs=N` bounds every **non-terminal** run of that workflow —
+`pending`, `scheduled` and `running`, which includes a run parked on a human
+hold, a run waiting out a retry backoff, and a run whose nodes are all resting.
+That is deliberately not the vanilla `max_pending` count (which excludes
+`running`): a workflow's "how many of these may be open at once" is a bound on
+open runs, and naming it after the `pending` subset would lie about it. `0`
+is legal and refuses every fresh run; `None` (the default) is unbounded.
+
+**The refusal is backpressure, not failure.** A fresh over-cap create raises
+`MaxActiveRunsExceededError` (a `BackpressureError` subclass, so an HTTP layer
+that already maps `BackpressureError` to 503 + `Retry-After` needs no change).
+The count is taken under a per-workflow advisory lock, so a burst of concurrent
+producers cannot each observe the same free seat; a producer that loses the
+lock wait itself raises `MaxActiveRunsLockTimeoutError`
+(`max_active_runs_lock_timeout_ms`, default 5 s) rather than waiting forever.
+
+**Per-call overrides may only tighten.** `create_flow(..., max_active_runs=1)`
+on a workflow declared with `max_active_runs=5` load-sheds harder for one
+create; trying to raise the declared cap raises `ValueError` — the declaration
+exists because the workflow's own admission bound is a property of the graph,
+not of a caller's patience, and a caller who could raise it would silently
+defeat the invariant for everyone. `None` means "no override" and inherits the
+declaration; it is not a per-call disable.
+
+**Where it applies.** Every root-creation door: `create_flow`, the packaged
+`run`, and `ctx.spawn_flow` targeting a workflow that declares a cap. A
+nested spawn that adopts an existing child run (the deterministic child
+`run_key` retry) is NOT a fresh run and bypasses the cap; a genuinely fresh
+over-cap child raises `MaxActiveRunsExceededError` so the parent can
+`raise Snooze(delay)` without burning an attempt. In-run node materialization
+(`fork`, `emit_batch`) is governed by `max_in_flight` / `EmitBackpressure` —
+the two bounds answer different questions and neither overrides the other.
+
+**The fast path costs no lock.** On a capped (or identity-deduped) workflow, a
+create carrying an explicit `run_key` reads that run by its arbiter before taking
+any lock: a committed run that is not `pending` is returned with no advisory lock
+at all, so a webhook retry storm on one key never queues behind the cap's lock. A
+`pending` root deliberately does not take that immediate-return path — that is
+the interrupted-create signature, and the retry adopts it under the ordered locks
+and completes its node rows instead of returning it empty.
+
+## Windowed run dedupe — `unique_for` + `identity_key`
+
+"At most one run per account per hour" is one declaration on the workflow plus
+the entity key on each create:
+
+```python no-exec — not executed: excerpt — the declaration shape; the runnable proof is tests/test_wf_unique_for.py
+from datetime import timedelta
+
+from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
+
+app = WorkflowApp()
+
+
+async def reconcile(ctx: StepContext) -> dict[str, str]:
+    return {"account": "acct-7"}
+
+
+@app.workflow("account_reconcile", unique_for=timedelta(hours=1))
+def account_reconcile() -> Promise[object]:
+    return build(step(reconcile, key="reconcile"))
+
+
+app.get("account_reconcile")
+```
+
+The producer names the entity on the create —
+`await runner.create_flow(identity_key="acct-7")` — and a replay inside the
+window gets the first run back instead of a second one.
+
+The window is per `(workflow, identity_key)` and is matched against the run
+states in `unique_states` (default `pending`, `scheduled`, `running`,
+`succeeded`). A create that finds a match inside the window returns THAT run —
+`RunClaim(created=False, dedup_reason="unique_for")` — instead of creating a
+second one. A deduped create consumes no capacity, so it is never refused by a
+full `max_active_runs` window.
+
+**`run_key` wins.** An explicit `run_key` naming an existing run returns that
+run (`dedup_reason="run_key"`) even when another run of the same identity sits
+inside the window: the caller asked for one specific run, and replaying a
+`run_key` must never hand back a different run's result. A `run_key` that names
+nothing does not suppress the window — the create still dedupes by identity.
+
+**A window without an identity is a no-op that says so.** Either the workflow
+or the call may declare `unique_for`; without an `identity_key` it cannot be
+enforced, and the runner warns once (`workflow_unique_for_ignored`) rather than
+silently creating runs under a rule nobody applied — exactly the vanilla
+`unique_for` enqueue's behaviour.
+
+**The window is serialized, the states are the filter.** Serialisation is one
+advisory lock per `(workflow, identity_key)`, taken before the cap's lock, so
+concurrent producers of one identity cannot both miss (deadlock-free because
+the order is fixed: identity lock, then cap lock). Losing that lock wait raises
+`UniqueForLockTimeoutError` — deliberately not a `BackpressureError`: nothing is
+saturated, the dedup answer was merely not determinable in time, so the caller
+retries the same create and dedupes against the winner.
+
+## The run-level terminal hook — `on_terminal`
+
+`on_exhaustion` hangs off a NODE's retry policy and fires when that node's
+ladder burns out. When the application wants one callback per RUN — "post the
+final report", "release the tenant's slot", "page someone if the import
+failed" — the workflow declares `on_terminal`:
+
+```python no-exec — not executed: excerpt — the declaration shape; the runnable proof is tests/test_wf_on_terminal_hook.py and tests/test_wf_producer_admission_and_terminal_hook.py
+from taskq.workflows import (
+    ExecutionPolicy,
+    Promise,
+    RunTerminalEvent,
+    StepContext,
+    TerminalEffect,
+    WorkflowApp,
+    build,
+    step,
+)
+
+app = WorkflowApp()
+
+
+async def report(ctx: StepContext, event: RunTerminalEvent) -> None:
+    # event.outcome is "succeeded" | "failed" | "cancelled"; event.flow_id,
+    # event.run_key, event.run_epoch, event.error and the failing/terminal node
+    # keys are the run's own terminal facts.
+    print(event.flow_id, event.outcome)
+
+
+async def import_rows(ctx: StepContext) -> dict[str, int]:
+    return {"rows": 0}
+
+
+@app.workflow(
+    "tenant_import_report",
+    on_terminal=TerminalEffect(
+        body=report, policy=ExecutionPolicy(actor="reports", queue="default")
+    ),
+)
+def tenant_import_report() -> Promise[object]:
+    return build(step(import_rows, key="import"))
+
+
+app.get("tenant_import_report")
+```
+
+The hook is an ordinary bounded job, materialized through the same `wf_outbox`
+the fired joins and terminal effects use, addressed at its declaration's own
+actor/queue and carrying its rate-limit, reservation, deadline, priority and
+retry terms. It receives a frozen `RunTerminalEvent` (the field-by-field
+contract is in the [API reference](../api-reference/workflows.md#the-run-level-terminal-hook)).
+
+**The guarantees, plainly.**
+
+- **Once per `(flow_id, run_epoch)`** — one durable intent and one queue row per
+  incarnation, enforced by the outbox and jobs idempotency arbiters. A manual
+  `retry_workflow_node` opens a NEW incarnation (`run_epoch` advances), and the
+  reopened run earns its own intent: epoch 1 and epoch 2 have distinct intents,
+  jobs and events. Each event's callback execution remains at-least-once.
+- **At-least-once execution.** A crashed worker, a killed pod or a retried
+  attempt re-runs the BODY. Do not treat the hook as an exactly-once callback.
+- **Same-database domain closure completes once** when the hook writes its own
+  idempotency marker (keyed by `(flow_id, run_epoch)`) and the domain effect in
+  ONE transaction on its own connection. The engine guarantees the intent's and
+  the job's uniqueness; the application's database constraint guarantees the
+  marker's uniqueness. The exactly-once domain write is the application's
+  transaction, and it is the only exactly-once claim this feature makes. The
+  acceptance suite exercises that pattern end to end, including a hook body that
+  crashes after its own transaction commits.
+- **Own-run scope.** The hook is settled from the run's own root row and the
+  run's own node rows (`flow_id`); it never reads another run's state, and a
+  spawned child run settles its own hook.
+- **The reclaim/abandon boundary.** A run whose body was reclaimed and whose
+  budget is spent ends `crashed` (or `abandoned`), so its event reports
+  `outcome="failed"` with the engine's own error class on `event.error` — the
+  hook is not skipped because nobody was there to finish the run.
+
+**When it settles.** A run settles when its root is terminal AND no ordinary
+member of its graph can still do work. That is stronger than "the root row says
+failed": a fail-closed cascade or a loop exhaust terminalises the root while a
+real peer body is still mid-execution, and the hook must not report a run as
+settled while a body it owns is still running. The withheld settlement is not
+lost — the door that finally quiesces the run (the last body's unwind, the
+maintenance pass, the operator cancel) settles it in its own transaction, and an
+isolated leader arm (`wf_terminal_hook_settle`) is the backstop for anything a
+door missed. Post-terminal obligations — a node's `on_exhaustion` effect leaf, a
+loop's escalation row — run AFTER the run and are excluded from the gate by
+construction, so they can neither hold the hook nor poison the next
+incarnation.
+
+**What it costs and what it refuses.** A payload-keyed rate limit or reservation
+cannot name a bucket from a declaration with no payload, so it is refused at the
+declaration door (`WorkflowPolicyError`) and re-proved at compile
+(`E25-run-terminal-effect`). A workflow declaring a hook stamps
+`required_worker_schema = 4` on its runs, so a pre-4 worker never claims a run
+whose hook it cannot settle; the two-stage rollout is in
+[Upgrading](upgrading.md#run-level-terminal-hook-workflow-schema-4).
+Retention holds a terminal root whose hook has not been settled yet, preserving
+the root's identity and binding template until the durable intent exists. It
+does not hold the run's node rows: if retention archives them before settlement,
+the event's `terminal_node_key` and `failed_node_key` can be `null`.
 
 ## The build-time validators
 

@@ -3666,11 +3666,14 @@ get_meter().create_observable_gauge(
     name="taskq.workflows.terminal_hooks_pending",
     description=(
         "Terminal runs whose on_terminal hook has not yet written its durable "
-        "outbox intent, by the run's terminal status. An exact count over "
-        "jobs_wf_on_terminal_pending_idx, the partial index of exactly this "
-        "population, never a capped estimate. A steady non-zero depth is a "
+        "outbox intent, by the run's terminal status. Each status is exact below "
+        "1000 and reads 1000 at or above that cap (a lower bound), sampled "
+        "through jobs_wf_root_retention_idx so a settlement "
+        "outage cannot make every worker scan the whole backlog. The companion "
+        "oldest-age gauge remains exact. A steady non-zero depth is a "
         "healthy pipeline (arrivals and settlements tracking each other); a "
-        "depth that only climbs is the settlement arm not keeping up - a "
+        "rising depth, or a capped depth beside rising age, means the settlement "
+        "arm is not keeping up - a "
         "failed read, a leaderless window, or a plan that stopped using the "
         "index - and those roots are exactly the rows retention is holding. "
         "Read it beside taskq.workflows.oldest_unsettled_hook_age_seconds, "

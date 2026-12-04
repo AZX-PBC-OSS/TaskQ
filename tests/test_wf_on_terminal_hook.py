@@ -513,6 +513,40 @@ def test_static_hook_admission_terms_reach_boot_projection_and_run_binding() -> 
     assert binding["reservations"] == [reservation.name]
 
 
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "on_terminal",
+        "max_active_runs",
+        "unique_for",
+        "unique_states",
+    ],
+)
+def test_a_second_compile_cannot_replace_producer_policy(declaration: str) -> None:
+    """One registered name keeps one producer policy, not just one body map.
+
+    A same-bodied second app must not silently add, remove, or rewrite the run's
+    hook, admission cap, or dedupe terms for later spawns and executions.
+    """
+    from taskq.workflows._worker_execution import get_compiled_workflow, record_compiled
+    from taskq.workflows.definitions import DuplicateWorkflowError
+
+    hook = _hook_workflow(fail=False)
+    compiled = hook.compiled()
+    changed: dict[str, object] = {
+        "on_terminal": None,
+        "max_active_runs": 1,
+        "unique_for": timedelta(minutes=5),
+        "unique_states": ("failed",),
+    }
+    mutated = replace(compiled, **{declaration: changed[declaration]})
+
+    with pytest.raises(DuplicateWorkflowError, match=hook.name):
+        record_compiled(hook.name, mutated)
+
+    assert get_compiled_workflow(hook.name) is compiled
+
+
 def test_the_outcome_map_covers_the_state_machine_terminal_vocabulary() -> None:
     """The settlement's candidate window admits ``TERMINAL_STATUSES``; the event's
     outcome map must therefore be total over it, or a status added to the state
@@ -840,6 +874,30 @@ async def test_ordinary_success_settles_eagerly_and_delivers_a_validated_event(
     assert event.finished_at.timestamp() == root["finished_at"].timestamp()
     with pytest.raises(ValueError, match="frozen"):
         event.outcome = "failed"  # type: ignore[misc]  # Why: the runtime frozen-model guard is the contract under test.
+
+
+def test_an_empty_workflow_name_is_refused_at_declaration() -> None:
+    """A nameless workflow cannot resolve its body or settle its run hook.
+
+    Refuse it at the declaration boundary instead of letting create stamp an
+    anonymous root that body resolution and terminal settlement both skip.
+    """
+    app = WorkflowApp()
+
+    async def on_terminal(ctx: StepContext, event: RunTerminalEvent) -> None:
+        return None
+
+    effect = TerminalEffect(
+        body=on_terminal,
+        policy=ExecutionPolicy(actor="hook-empty-name", queue="default"),
+    )
+    with pytest.raises(ValueError, match="workflow name must be a non-empty string"):
+
+        @app.workflow("", on_terminal=effect)
+        def flow() -> Promise[object]:  # pragma: no cover
+            raise AssertionError("the nameless declaration must be refused")
+
+    assert not app.has("")
 
 
 async def test_gated_failure_settles_and_drains_without_a_backstop_tick(

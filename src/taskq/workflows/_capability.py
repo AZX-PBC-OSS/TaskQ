@@ -57,6 +57,18 @@ WORKFLOW_EXECUTION_SCHEMA: Final[int] = RUN_TERMINAL_HOOK_SCHEMA
 WORKER_BOOT_WORKFLOW_SCHEMA: Final[int] = WORKFLOW_EXECUTION_SCHEMA
 WORKER_CAPABILITY_SQLSTATE: Final[str] = "WF001"
 REQUIRED_WORKER_SCHEMA_MAX: Final[int] = 2_147_483_647
+#: The root metadata key recording that a run's LINEAGE — the run itself or one
+#: of its ancestors — declares run-scoped strict reservations.
+#:
+#: ``required_worker_schema`` is a maximum, so a schema-4 floor cannot say
+#: whether reservations are part of the lineage: an ``on_terminal`` run that
+#: inherited schema 3 and one that inherited nothing both read 4. The spawn
+#: pointer is the lineage seam, so the descendant needs a durable fact it can
+#: still read once retention archives the declaring ancestor — this stamp. It is
+#: engine-owned, monotone (a run stamps it when it declares ``run_reservations``
+#: or when its parent carries it), and never the bucket list itself (a copied
+#: list goes stale the moment the declaring run releases its hold).
+WF_RUN_RESERVATION_LINEAGE_KEY: Final[str] = "wf_run_reservation_lineage"
 
 
 def required_workflow_schema(
@@ -183,6 +195,10 @@ async def create_guarded_flow(
     This is intentionally not a public workflow declaration or a new feature
     policy. The requirement is validated before opening the create transaction;
     root and initial body rows receive the same immutable value.
+
+    It states a FLOOR, not a lineage: the value says which worker may claim this
+    run, never why. Only the workflow's own declarations (and ``ctx.spawn_flow``'s
+    inherited lineage stamp) make a run's descendants inherit a floor.
     """
     required = validate_required_worker_schema(required_worker_schema)
     return await runner.create_flow(

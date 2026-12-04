@@ -545,16 +545,18 @@ def record_compiled(name: str, compiled: object) -> None:
 
     Idempotent by the compile's own law: same module → same graph, and a
     differing body map is refused by the D1 registry's register(). That
-    equality check cannot see terminal wiring or run reservations (a
+    equality check cannot see terminal wiring or producer policy (a
     ``WorkflowDef`` has neither), so those variants are guarded HERE: a
     same-name re-record over an IDENTICAL body map whose terminal wiring or
-    run reservations differ must fail closed, never silently flip the graph
-    the deterministic spawn verdict reads ("one name, one graph; a second
-    registration is a coding error, never a shadow").
+    producer-policy declarations differ must fail closed, never silently flip
+    the graph the deterministic spawn verdict reads ("one name, one graph; a
+    second registration is a coding error, never a shadow").
 
-    The same guard covers the run-reservation declaration: equal bodies and
-    terminal wiring must not let a second app silently change the buckets a
-    spawn target resolves. A re-record whose body map differs is the registry's
+    The same guard covers every declaration that changes a run's execution or
+    producer policy: run reservations, the run-level terminal hook, active-run
+    admission, and windowed dedupe. Equal bodies and terminal wiring must not
+    let a second app silently change those terms for a spawn target or an
+    already-registered run. A re-record whose body map differs is the registry's
     own case: a real redeploy is a new process with no prior entry, and a
     same-process graph swap (the versioning pins' seam) is not a shadow of one
     graph.
@@ -571,12 +573,22 @@ def record_compiled(name: str, compiled: object) -> None:
         run_reservations_changed = getattr(existing, "run_reservations", ()) != getattr(
             compiled, "run_reservations", ()
         )
+        producer_policy_changed = any(
+            getattr(existing, field, None) != getattr(compiled, field, None)
+            for field in ("on_terminal", "max_active_runs", "unique_for", "unique_states")
+        )
         if (
             existing_bodies is not None
             and existing_bodies == _compiled_body_map(compiled)
-            and (terminal_changed or run_reservations_changed)
+            and (terminal_changed or run_reservations_changed or producer_policy_changed)
         ):
-            changed = "terminal wiring" if terminal_changed else "run_reservations"
+            changed = (
+                "terminal wiring"
+                if terminal_changed
+                else "run_reservations"
+                if run_reservations_changed
+                else "producer policy"
+            )
             raise DuplicateWorkflowError(
                 f"workflow {name!r} is already compiled with different {changed} "
                 "over the same body map in this process; one name, one graph "

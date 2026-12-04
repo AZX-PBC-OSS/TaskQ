@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from typing import Final
 
+from taskq.workflows._capability import WF_RUN_RESERVATION_LINEAGE_KEY
 from taskq.workflows._effects import (
     TERMINAL_EFFECT_METADATA,
     WF_ON_TERMINAL_KEY,
@@ -69,6 +70,12 @@ _RESERVED_KEY_REASONS: Final[dict[str, str]] = {
     WF_ON_TERMINAL_PENDING_KEY: (
         "the run-level terminal hook's settlement marker, owned by the settlement "
         "door that strips it"
+    ),
+    WF_RUN_RESERVATION_LINEAGE_KEY: (
+        "the run's durable reservation-lineage stamp, derived from the workflow's "
+        "own run_reservations= declaration and from the spawning parent's stamp. A "
+        "caller-written value either fences an unguarded run onto a schema-3 fleet "
+        "or drops a guarded descendant's inherited floor"
     ),
 }
 

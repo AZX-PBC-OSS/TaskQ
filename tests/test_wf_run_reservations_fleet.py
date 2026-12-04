@@ -16,26 +16,21 @@ creates, so every interleaving is decided by the test rather than by a sleep.
 
 from __future__ import annotations
 
-import asyncio
 import importlib
 import json
 import os
-import subprocess
-import sys
 from collections.abc import AsyncGenerator, Callable, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
-from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
-from taskq.testing.health import unique_health_sock_path
 from taskq.workflows import (
     DEFAULT_SPAWN_MAX_DEPTH,
     FlowRunner,
@@ -45,42 +40,24 @@ from taskq.workflows import (
 )
 from taskq.workflows._capability import RUN_RESERVATIONS_SCHEMA, WorkflowWorkerCapabilityError
 from tests import _wf_run_reservations_probe as probe_module
+from tests._fleet_subprocess import (
+    FAST_FLEET_ENV,
+    WAIT_BUDGET_S,
+    Fleet,
+    open_fleet,
+    read_ledger,
+    wait_for,
+    wait_for_ledger,
+)
+from tests._fleet_subprocess import entries_matching as _of
 
 pytestmark = pytest.mark.integration
 
-# ── the watch bounds ─────────────────────────────────────────────────────
+# ── the waits ────────────────────────────────────────────────────────────
 #
 # Every wait in this file is a bounded poll of a durable observable or of the
-# bodies' own ledger. None is a sleep.
-
-#: A node's terminal, a seat's release, a root's terminal: the ledger tick plus
-#: a dispatch poll. Sized well past the shipped intervals so a loaded host fails
-#: the assertion it names rather than a wait.
-_SETTLE_S = 90.0
-
-#: How long a scenario waits for a pod it is TESTING the exit of. A worker that
-#: has to be killed at this bound is a hung drain, not a slow one.
-_EXIT_S = 90.0
-
-#: How long teardown gives a pod's SIGTERM before killing it — nothing reads the
-#: exit code after a scenario's own assertions are done.
-_TEARDOWN_S = 1.5
-
-#: The timings this file's fleets run at. Every one of them is a WAIT a scenario
-#: must outlive — a claim's lease before the fleet re-runs an interrupted node,
-#: the leader lease before a survivor takes the sweeps over, and the sweep tick
-#: before a re-pend or a root terminal lands — so they are sized to the smallest
-#: values the settings' own invariants allow, and no smaller. The coherent
-#: failed-beat cascade floor is ``max(heartbeat, command timeout) +
-#: (failures + 1) * (heartbeat + command timeout) = 2.5s``, and both cancellation
-#: graces must sum below the lock lease.
-_LOCK_LEASE_S = 4.0
-_LEADER_LEASE_S = 4.0
-_HEARTBEAT_S = 0.5
-_MAX_HEARTBEAT_FAILURES = "1"
-_CANCEL_GRACE_S = 2.5
-_CLEANUP_GRACE_S = 0.5
-_SWEEP_INTERVAL_S = 1.0
+# bodies' own ledger. None is a sleep: ``WAIT_BUDGET_S`` is the fleet's default
+# bound and ``FAST_FLEET_ENV`` the worker timings those waits outlive.
 
 
 # ── the probe app ────────────────────────────────────────────────────────
@@ -139,242 +116,30 @@ def _load_probe(tmp_path: Path, schema: str, monkeypatch: pytest.MonkeyPatch) ->
     return Probe(module, schema, tmp_path)
 
 
-# ── real worker processes ────────────────────────────────────────────────
-
-
-class Worker:
-    """One real worker process from the production CLI.
-
-    Its two output streams are kept so a failed scenario reports what the
-    worker said instead of only what the test expected.
-    """
-
-    def __init__(self, proc: subprocess.Popen[bytes], stdout: Path, stderr: Path) -> None:
-        self.proc = proc
-        self.stdout = stdout
-        self.stderr = stderr
-        #: Set when the scenario itself ends this pod, so a deliberate SIGKILL
-        #: is not read as an unexpected death by the watch helpers.
-        self.expected_exit = False
-
-    @property
-    def returncode(self) -> int | None:
-        return self.proc.poll()
-
-    async def wait(self, *, budget_s: float = _EXIT_S) -> int:
-        """Await the exit, failing with the worker's own output on a hang."""
-        if self.proc.poll() is None:
-            try:
-                return await asyncio.to_thread(self.proc.wait, budget_s)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                await asyncio.to_thread(self.proc.wait, 10)
-                raise AssertionError(
-                    f"the worker did not exit within {budget_s}s:\n{self.output}"
-                ) from None
-        code = self.proc.returncode
-        assert code is not None
-        return code
-
-    async def terminate(self) -> int:
-        """The supervisor's SIGTERM: a real drain, bounded, killed as a last resort."""
-        self.expected_exit = True
-        with suppress(ProcessLookupError):
-            self.proc.terminate()
-        return await self.wait()
-
-    async def kill(self) -> int:
-        """A real SIGKILL: no hand-back, nothing but an expiring lease."""
-        self.expected_exit = True
-        with suppress(ProcessLookupError):
-            self.proc.kill()
-        return await self.wait(budget_s=30.0)
-
-    @property
-    def output(self) -> str:
-        parts = []
-        for label, path in (("stdout", self.stdout), ("stderr", self.stderr)):
-            with suppress(FileNotFoundError):
-                parts.append(
-                    f"--- {label} ---\n{path.read_text(encoding='utf-8', errors='replace')[-6000:]}"
-                )
-        return "\n".join(parts)
-
-
-class Fleet:
-    """The worker processes a scenario runs against one probe app."""
-
-    def __init__(self, probe: Probe, dsn: str) -> None:
-        self.probe = probe
-        self.dsn = dsn
-        self.workers: list[Worker] = []
-        self.env: dict[str, str] = {}
-
-    def settings(self, **overrides: str) -> None:
-        """The knobs this fleet's bodies read; applied to every later worker."""
-        self.env.update(overrides)
-
-    def start(self, tag: str, *, max_concurrency: int = 4, **env: str) -> Worker:
-        """Bring up one worker; *env* is that pod's own environment."""
-        worker = _spawn_worker(
-            self.probe,
-            self.dsn,
-            tag=tag,
-            max_concurrency=max_concurrency,
-            extra_env={**self.env, **env},
-        )
-        self.workers.append(worker)
-        return worker
-
-    def unexpected_deaths(self) -> list[Worker]:
-        return [
-            worker
-            for worker in self.workers
-            if worker.returncode is not None and not worker.expected_exit
-        ]
-
-    async def stop_all(self) -> None:
-        """Take the fleet down.
-
-        Scenarios that assert the drain semantics stop their pod themselves
-        (and assert its exit code); teardown only has to leave no process
-        behind. A worker whose SIGTERM is still unwinding its pool closes is
-        SIGKILLed after ``_TEARDOWN_S``: the test's evidence is already read,
-        and waiting out a teardown tail that nothing asserts is pure cost.
-        """
-        for worker in list(self.workers):
-            if worker.returncode is not None:
-                continue
-            with suppress(ProcessLookupError):
-                worker.proc.terminate()
-            try:
-                await worker.wait(budget_s=_TEARDOWN_S)
-            except AssertionError:
-                with suppress(ProcessLookupError):
-                    worker.proc.kill()
-                with suppress(AssertionError):
-                    await worker.wait(budget_s=10.0)
-        self.workers.clear()
+# ── the fleet, the bodies' ledger and the schema ─────────────────────────
 
 
 @asynccontextmanager
 async def fleet(probe: Probe, dsn: str, **overrides: str) -> AsyncGenerator[Fleet]:
-    running = Fleet(probe, dsn)
-    running.settings(**overrides)
-    try:
+    """This scenario's real workers against the probe app, all gone when it ends."""
+    probe_env = {
+        "TASKQ_PROBE_EVENTS": str(probe.events),
+        "TASKQ_PROBE_GATES": str(probe.gates),
+        "TASKQ_PROBE_TAG": os.environ["TASKQ_PROBE_TAG"],
+    }
+    async with open_fleet(
+        dsn=dsn,
+        schema=probe.schema_name,
+        actors=probe.actors,
+        queues="default",
+        output_dir=probe.tmp_path,
+        **{**FAST_FLEET_ENV, **probe_env, **overrides},
+    ) as running:
         yield running
-    finally:
-        await running.stop_all()
-
-
-def _worker_environment(
-    probe: Probe, dsn: str, *, tag: str, max_concurrency: int, extra_env: dict[str, str]
-) -> dict[str, str]:
-    """The child's environment: the test's DSN/schema, its ledger and gates.
-
-    Every inherited ``TASKQ_*`` is dropped so a developer's shell can never
-    change what the acceptance proof means.
-    """
-    env = {key: value for key, value in os.environ.items() if not key.startswith("TASKQ_")}
-    env.update(
-        {
-            "TASKQ_PG_DSN": dsn,
-            "TASKQ_SCHEMA_NAME": probe.schema_name,
-            "TASKQ_QUEUES": "default",
-            "TASKQ_MAX_CONCURRENCY": str(max_concurrency),
-            "TASKQ_POLL_INTERVAL": "0.05",
-            "TASKQ_HEARTBEAT_INTERVAL": str(_HEARTBEAT_S),
-            "TASKQ_MAX_HEARTBEAT_FAILURES": _MAX_HEARTBEAT_FAILURES,
-            "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.5",
-            "TASKQ_LOCK_LEASE": str(_LOCK_LEASE_S),
-            "TASKQ_LEADER_LEASE": str(_LEADER_LEASE_S),
-            "TASKQ_SWEEP_INTERVAL": str(_SWEEP_INTERVAL_S),
-            "TASKQ_CANCELLATION_GRACE_PERIOD": str(_CANCEL_GRACE_S),
-            "TASKQ_CLEANUP_GRACE_PERIOD": str(_CLEANUP_GRACE_S),
-            "TASKQ_HEALTH_ENABLED": "false",
-            "TASKQ_HEALTH_SOCKET_PATH": unique_health_sock_path(tag),
-            "TASKQ_WATCHDOG_ENABLED": "false",
-            "TASKQ_LOOP_LAG_WARN_BUDGET": "9999",
-            "TASKQ_LOOP_LAG_BUDGET": "9999",
-            "TASKQ_PROBE_EVENTS": os.fspath(probe.events),
-            "TASKQ_PROBE_GATES": os.fspath(probe.gates),
-            "TASKQ_PROBE_TAG": os.environ["TASKQ_PROBE_TAG"],
-        }
-    )
-    env.update(extra_env)
-    return env
-
-
-def _spawn_worker(
-    probe: Probe,
-    dsn: str,
-    *,
-    tag: str,
-    max_concurrency: int,
-    extra_env: dict[str, str],
-) -> Worker:
-    """One real worker from the ``taskq worker`` CLI entry an operator runs."""
-    command = [
-        sys.executable,
-        "-m",
-        "taskq",
-        "worker",
-        "--actors",
-        probe.actors,
-        "--queues",
-        "default",
-        "--poll-interval",
-        "0.05",
-        "--max-concurrency",
-        str(max_concurrency),
-        "--worker-label",
-        tag,
-        "--health-socket-path",
-        unique_health_sock_path(tag),
-    ]
-    child_env = _worker_environment(
-        probe, dsn, tag=tag, max_concurrency=max_concurrency, extra_env=extra_env
-    )
-    stdout = probe.tmp_path / f"{tag}.stdout"
-    stderr = probe.tmp_path / f"{tag}.stderr"
-    with stdout.open("wb") as out_fh, stderr.open("wb") as err_fh:
-        proc = subprocess.Popen(  # noqa: S603  # Why: fixed argv, this repository's own module entry point.
-            command, env=child_env, stdout=out_fh, stderr=err_fh
-        )
-    return Worker(proc, stdout, stderr)
-
-
-# ── reading the bodies' ledger and the schema ────────────────────────────
 
 
 def _events(probe: Probe) -> list[dict[str, Any]]:
-    if not probe.events.exists():
-        return []
-    entries: list[dict[str, Any]] = []
-    for line in probe.events.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            entries.append(cast("dict[str, Any]", json.loads(line)))
-        except json.JSONDecodeError as exc:
-            raise AssertionError(f"corrupt ledger line ({len(line)}B): {line!r}") from exc
-    return entries
-
-
-def _of(
-    entries: Sequence[dict[str, Any]],
-    event: str,
-    *,
-    flow: JobId | str | None = None,
-    key: str | None = None,
-) -> list[dict[str, Any]]:
-    return [
-        entry
-        for entry in entries
-        if entry["event"] == event
-        and (flow is None or entry.get("flow") == str(flow))
-        and (key is None or entry.get("key") == key)
-    ]
+    return read_ledger(probe.events)
 
 
 async def _wait_events(
@@ -383,27 +148,17 @@ async def _wait_events(
     *,
     description: str,
     fleet_: Fleet | None = None,
-    budget_s: float = _SETTLE_S,
+    budget_s: float = WAIT_BUDGET_S,
 ) -> list[dict[str, Any]]:
     """Wait for the ledger to satisfy *predicate*, failing at once if a worker
     died first — a crashed worker must never read as a slow one."""
-
-    def _ready() -> bool:
-        if fleet_ is not None:
-            for dead in fleet_.unexpected_deaths():
-                raise AssertionError(
-                    f"a worker exited rc={dead.returncode} before {description}:\n{dead.output}"
-                )
-        return bool(predicate(_events(probe)))
-
-    try:
-        await wait_for_condition(
-            _ready, description=description, timeout=budget_s, poll_interval=0.02
-        )
-    except AssertionError as exc:
-        outputs = "\n".join(worker.output for worker in (fleet_.workers if fleet_ else ()))
-        raise AssertionError(f"{exc}\n{outputs}") from None
-    return _events(probe)
+    return await wait_for_ledger(
+        probe.events,
+        predicate,
+        description=description,
+        workers=fleet_.workers if fleet_ is not None else (),
+        budget_s=budget_s,
+    )
 
 
 async def _create_run(
@@ -490,25 +245,15 @@ async def _wait(
     *,
     description: str,
     fleet_: Fleet | None = None,
-    budget_s: float = _SETTLE_S,
+    budget_s: float = WAIT_BUDGET_S,
 ) -> None:
     """Bounded poll of a durable observable, failing on a dead worker first."""
-
-    async def _ready() -> bool:
-        for worker in fleet_.unexpected_deaths() if fleet_ is not None else ():
-            raise AssertionError(
-                f"the worker exited rc={worker.returncode} before {description}:\n{worker.output}"
-            )
-        value = condition()
-        return bool(await value) if asyncio.iscoroutine(value) else bool(value)
-
-    try:
-        await wait_for_condition(
-            _ready, description=description, timeout=budget_s, poll_interval=0.05
-        )
-    except AssertionError as exc:
-        outputs = "\n".join(worker.output for worker in (fleet_.workers if fleet_ else ()))
-        raise AssertionError(f"{exc}\n{outputs}") from None
+    await wait_for(
+        condition,
+        description=description,
+        workers=fleet_.workers if fleet_ is not None else (),
+        budget_s=budget_s,
+    )
 
 
 async def _wait_root(
@@ -1053,7 +798,7 @@ async def test_a_crash_mid_unwind_frees_the_seat_at_the_lease_expiry(
             description="the rival contended before the drain began",
             fleet_=running,
         )
-        victim.proc.terminate()  # the SIGTERM drain begins
+        victim.signal_terminate()  # the SIGTERM drain begins
         await _wait_events(
             probe,
             lambda entries: bool(_of(entries, "cancel_observed", flow=cancelled)),

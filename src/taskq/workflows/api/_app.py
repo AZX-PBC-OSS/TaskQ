@@ -706,6 +706,11 @@ class WorkflowApp:
         because a run-level hook has no payload to key a bucket from. A
         workflow declaring one requires worker execution schema 4.
         """
+        if not isinstance(name, str) or not name.strip():  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime declaration boundary behind the typed signature.
+            raise ValueError(
+                "a workflow name must be a non-empty string: the run root stamps it "
+                "for body resolution and run-level terminal settlement"
+            )
         # The placement's declaration-site guard: the placement
         # names a real actor and a real queue — a non-str (or empty)
         # value is the refused declaration, never a silent anything.
