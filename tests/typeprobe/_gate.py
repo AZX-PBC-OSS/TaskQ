@@ -111,6 +111,12 @@ _CORPUS: tuple[str, ...] = (
     # non-string placement, a collection mode, and an incomplete summary
     # red on both checkers while the documented usage stays clean.
     "wf_emit_transaction_and_barrier_negative_types.py",
+    # the batch result typing: ``EnqueueItem``'s covariant result parameter and
+    # ``BatchHandle``'s invariant one are real (not Pydantic-erased) — the
+    # uniform and mixed inference faces stay clean, a result outside the
+    # ``BaseModel | None`` bound and a handle used for another result model
+    # red on both checkers.
+    "batch_negative_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

@@ -19,7 +19,7 @@ Provides:
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final, Literal, assert_never
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, TypeVar, assert_never
 from uuid import UUID
 
 import structlog
@@ -94,14 +94,27 @@ that pool's contract.
 """
 
 
-class EnqueueItem(BaseModel):
+R_co = TypeVar("R_co", bound="BaseModel | None", covariant=True)
+"""The actor's declared result type, carried by :class:`EnqueueItem`.
+
+Declared with ``TypeVar`` rather than the house PEP 695 syntax because
+PEP 695 parameters cannot state variance, and covariance is required so
+one list can hold items of different actors and ``enqueue_batch`` infers
+``BatchHandle[ResultA | ResultB]``. The enqueue paths only read each
+concrete item's own adapter; they never write through a widened item.
+"""
+
+
+class EnqueueItem(BaseModel, Generic[R_co]):  # noqa: UP046  # Why: PEP 695 parameters cannot declare variance, and only declared covariance lets a mixed-actor batch infer BatchHandle[ResultA | ResultB].
     """One item in a :meth:`~taskq.client.JobsClient.enqueue_batch` call.
 
-    ``actor_ref`` is an :class:`~taskq.actor.ActorRef` for any payload and
-    result type.  ``payload`` is the Pydantic model that will be
-    serialized into the job row, it is validated by the actor's
-    ``payload_type`` inside :meth:`~taskq.client.JobsClient.enqueue_batch`
-    before any INSERT.
+    Generic over the actor's declared result type: ``actor_ref`` is an
+    :class:`~taskq.actor.ActorRef` whose payload is erased but whose
+    result type flows through, so ``enqueue_batch`` returns a
+    :class:`BatchHandle` typed with the batch's result.  ``payload`` is
+    the Pydantic model that will be serialized into the job row, it is
+    validated by the actor's ``payload_type`` inside
+    :meth:`~taskq.client.JobsClient.enqueue_batch` before any INSERT.
 
     ``metadata`` is merged with the library-injected ``batch_id`` key
     before the row is written; callers MUST not set ``metadata.batch_id``
@@ -110,7 +123,7 @@ class EnqueueItem(BaseModel):
 
     model_config = {"arbitrary_types_allowed": True, "frozen": True}
 
-    actor_ref: ActorRef[Any, Any]
+    actor_ref: ActorRef[Any, R_co]
     payload: BaseModel
     scheduled_at: datetime | None = None
     priority: int | None = None
@@ -146,9 +159,13 @@ class BatchCompletionStatus(BaseModel):
         return self.pending == 0
 
 
-class BatchHandle(BaseModel):
+class BatchHandle[ResultT: BaseModel | None](BaseModel):
     """Handle to a group of jobs inserted by a single
     :meth:`~taskq.client.JobsClient.enqueue_batch` call.
+
+    Generic over the batch's result model: ``item_handles[0].wait()``
+    returns the result type of the item's actor, or the union of the
+    result types when the batch mixes actors.
 
     **Invariant:** ``job_handles`` contains one
     :class:`~taskq.client.JobHandle` per item in the original list
@@ -165,13 +182,27 @@ class BatchHandle(BaseModel):
     model_config = {"arbitrary_types_allowed": True}
 
     batch_id: UUID
-    job_handles: list["JobHandle[BaseModel | None]"]
-    """List of :class:`~taskq.client.JobHandle` instances, one per enqueued item."""
+    job_handles: list["JobHandle[ResultT]"]
+    """List of :class:`~taskq.client.JobHandle` instances, one per enqueued item.
+
+    With a finalizer, the appended last entry is the finalizer's handle and
+    carries the finalizer's own result model, not ``ResultT``: read it through
+    :attr:`finalizer_handle`, and use :attr:`item_handles` for typed per-item
+    access."""
     size: int
-    finalizer_handle: "JobHandle[BaseModel | None] | None" = None
+    finalizer_handle: "JobHandle[Any] | None" = None
     """The :class:`~taskq.client.JobHandle` for the finalizer job, or ``None``
     when no finalizer was enqueued.  When set, the finalizer handle is also
     appended as the last entry of :attr:`job_handles` for backward compat."""
+
+    @property
+    def item_handles(self) -> list["JobHandle[ResultT]"]:
+        """The handles for the batch's own items, excluding the finalizer.
+
+        A new list each access: mutating it cannot corrupt the handle.
+        Equivalent to ``job_handles[:size]``.
+        """
+        return self.job_handles[: self.size]
 
     async def status(
         self,

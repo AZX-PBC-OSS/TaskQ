@@ -53,11 +53,11 @@ def _make_client(backend: InMemoryBackend) -> JobsClient:
     return JobsClient(backend=backend, clock=FakeClock(start=_START))
 
 
-def _make_item(value: int = 0) -> EnqueueItem:
+def _make_item(value: int = 0) -> EnqueueItem[None]:
     return EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=value))
 
 
-def _make_finalizer(batch_id: UUID) -> EnqueueItem:
+def _make_finalizer(batch_id: UUID) -> EnqueueItem[None]:
     return EnqueueItem(
         actor_ref=_finalizer_actor,
         payload=_FinalizerPayload(batch_id_str=str(batch_id)),
@@ -213,6 +213,21 @@ class TestBatchHandleWithFinalizer:
         assert batch_row.failure_threshold is None
         assert batch_row.finalizer_job_id is not None
         assert batch_row.expected_size == 3
+
+    async def test_item_handles_exclude_the_finalizer(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        items = [_make_item(i) for i in range(3)]
+
+        handle = await client.enqueue_batch(
+            items,
+            finalizer=_make_finalizer(UUID(int=0)),
+        )
+
+        assert handle.finalizer_handle is not None
+        assert len(handle.item_handles) == handle.size == 3
+        assert [h.job_id for h in handle.item_handles] == [h.job_id for h in handle.job_handles[:3]]
+        assert all(h.job_id != handle.finalizer_handle.job_id for h in handle.item_handles)
 
 
 class TestNulPayloadAttribution:

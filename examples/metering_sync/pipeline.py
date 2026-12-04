@@ -27,10 +27,12 @@ import asyncpg
 
 from taskq import JobFilter, TaskQ
 from taskq.batch import EnqueueItem
+from taskq.client import JobHandle
 
 from .actors import (
     FinalizeSyncPayload,
     MeterReadingPayload,
+    ProcessResult,
     SyncReceipt,
     batch_id_for,
     content_hash,
@@ -65,7 +67,9 @@ def source_readings(
     ]
 
 
-def feed_items(run_id: str, readings: list[MeterReadingPayload]) -> list[EnqueueItem]:
+def feed_items(
+    run_id: str, readings: list[MeterReadingPayload]
+) -> list[EnqueueItem[ProcessResult]]:
     """The source scan's output: one queue item per reading, all keyed."""
     return [
         EnqueueItem(
@@ -193,7 +197,7 @@ async def run_pipeline(
         db = await asyncpg.create_pool(dsn)
         try:
             # ---- the producer: the paginated source-scan loop -------------
-            first_page_handle: list[object] = []
+            first_page_handle: list[JobHandle[ProcessResult]] = []
 
             async def produce() -> int:
                 enqueued = 0
@@ -202,7 +206,7 @@ async def run_pipeline(
                     await asyncio.sleep(page_latency)  # the upstream's fetch latency
                     page_batch = await tq.enqueue_batch(page, batch_id=UUID(batch_id))
                     if not first_page_handle:
-                        first_page_handle.append(page_batch.job_handles[0])
+                        first_page_handle.append(page_batch.item_handles[0])
                     enqueued += len(page)
                 return enqueued
 
@@ -286,7 +290,7 @@ async def run_pipeline(
                     return
                 job_handle = first_page_handle[0]
                 try:
-                    async for event in job_handle.progress_stream():  # type: ignore[attr-defined]
+                    async for event in job_handle.progress_stream():
                         worker_events.append(
                             {
                                 "seq": event.seq,

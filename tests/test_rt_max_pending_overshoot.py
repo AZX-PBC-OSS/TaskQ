@@ -79,7 +79,7 @@ async def _uncapped(payload: _Payload) -> None:
     pass
 
 
-def _items(ref: ActorRef[_Payload, None], n: int = _BATCH_N) -> list[EnqueueItem]:
+def _items(ref: ActorRef[_Payload, None], n: int = _BATCH_N) -> list[EnqueueItem[None]]:
     return [EnqueueItem(actor_ref=ref, payload=_Payload(value=i)) for i in range(n)]
 
 

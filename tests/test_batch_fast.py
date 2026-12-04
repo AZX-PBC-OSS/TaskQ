@@ -62,7 +62,7 @@ def _make_client(backend: InMemoryBackend) -> JobsClient:
     return JobsClient(backend=backend, clock=FakeClock(start=_START))
 
 
-def _make_item(value: int = 0) -> EnqueueItem:
+def _make_item(value: int = 0) -> EnqueueItem[None]:
     return EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=value))
 
 
@@ -404,7 +404,7 @@ class TestTUBatchTierUniqueForParity:
     endorsement of it.
     """
 
-    def _unique_for_items(self, values: tuple[int, ...], identity: str) -> list[EnqueueItem]:
+    def _unique_for_items(self, values: tuple[int, ...], identity: str) -> list[EnqueueItem[None]]:
         return [
             EnqueueItem(
                 actor_ref=_unique_for_actor, payload=_Payload(value=v), identity_key=identity
@@ -1422,7 +1422,7 @@ class TestInBatchDuplicateAttributionIsExact:
         dup_key = f"large-batch-dup-{new_uuid()}"
         dup_scope = "large-batch-scope"
 
-        def _build_items() -> list[EnqueueItem]:
+        def _build_items() -> list[EnqueueItem[None]]:
             items = [_make_item(i) for i in range(n)]
             # First occurrence near the start, well clear of any chunk-sized
             # boundary a future chunked COPY caller might introduce.

@@ -25,9 +25,27 @@ class _Payload(BaseModel):
     value: int = 0
 
 
+class _ResultA(BaseModel):
+    a: int
+
+
+class _ResultB(BaseModel):
+    b: int
+
+
 @actor(name="batch_streaming_test_actor")
 async def _test_actor(_payload: _Payload) -> None:
     pass
+
+
+@actor(name="batch_streaming_result_a_actor")
+async def _result_a_actor(payload: _Payload) -> _ResultA:
+    return _ResultA(a=payload.value)
+
+
+@actor(name="batch_streaming_result_b_actor")
+async def _result_b_actor(payload: _Payload) -> _ResultB:
+    return _ResultB(b=payload.value)
 
 
 def _make_backend() -> InMemoryBackend:
@@ -38,11 +56,11 @@ def _make_client(backend: InMemoryBackend) -> JobsClient:
     return JobsClient(backend=backend, clock=FakeClock(start=_START))
 
 
-def _make_item(value: int = 0) -> EnqueueItem:
+def _make_item(value: int = 0) -> EnqueueItem[None]:
     return EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=value))
 
 
-def _items_gen(count: int) -> Iterable[EnqueueItem]:
+def _items_gen(count: int) -> Iterable[EnqueueItem[None]]:
     return (_make_item(i) for i in range(count))
 
 
@@ -152,6 +170,51 @@ class TestStreamingWithPolicy:
         assert "batch_id" not in fin_row.metadata
 
 
+class TestStreamingItemHandles:
+    """``BatchHandle.item_handles`` on the streaming arm: items only, finalizer excluded."""
+
+    async def test_mixed_actor_items_use_their_own_result_adapters(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        backend.register_stub(_result_a_actor, lambda payload, ctx: {"a": payload["value"]})
+        backend.register_stub(_result_b_actor, lambda payload, ctx: {"b": payload["value"]})
+        items = [
+            EnqueueItem(actor_ref=_result_a_actor, payload=_Payload(value=1)),
+            EnqueueItem(actor_ref=_result_b_actor, payload=_Payload(value=2)),
+        ]
+        handle = await client.enqueue_batch_streaming(iter(items), chunk_size=1)
+        await backend.run_until_drained()
+
+        first, second = handle.item_handles
+
+        assert await first.wait(timeout=1.0) == _ResultA(a=1)
+        assert await second.wait(timeout=1.0) == _ResultB(b=2)
+
+    async def test_covers_every_streamed_item_without_a_finalizer(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+
+        handle = await client.enqueue_batch_streaming(_items_gen(10), chunk_size=4)
+
+        assert len(handle.item_handles) == 10
+        assert [h.job_id for h in handle.item_handles] == [h.job_id for h in handle.job_handles]
+
+    async def test_excludes_the_finalizer(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        finalizer = EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=-1))
+
+        handle = await client.enqueue_batch_streaming(
+            _items_gen(10), chunk_size=4, finalizer=finalizer
+        )
+
+        assert handle.finalizer_handle is not None
+        assert len(handle.item_handles) == handle.size == 10
+        assert [h.job_id for h in handle.item_handles] == [
+            h.job_id for h in handle.job_handles[:10]
+        ]
+
+
 class TestStreamingValidation:
     async def test_empty_iterable_raises(self) -> None:
         backend = _make_backend()
@@ -201,7 +264,7 @@ async def test_no_conn_chunk_failure_commits_prefix_and_raises_typed_error() -> 
     # refused.
     await backend.enqueue(build_enqueue_args(_partition_capped, _Payload(value=99), max_pending=1))
 
-    def _stream() -> Iterable[EnqueueItem]:
+    def _stream() -> Iterable[EnqueueItem[None]]:
         yield EnqueueItem(actor_ref=_partition_healthy, payload=_Payload(value=0))
         yield EnqueueItem(actor_ref=_partition_healthy, payload=_Payload(value=1))
         yield EnqueueItem(actor_ref=_partition_capped, payload=_Payload(value=2))
@@ -247,7 +310,7 @@ async def test_no_conn_chunk_failure_commits_prefix_on_pg(
     # Fill the capped actor's single slot.
     await backend.enqueue(build_enqueue_args(_partition_capped, _Payload(value=99), max_pending=1))
 
-    def _stream() -> Iterable[EnqueueItem]:
+    def _stream() -> Iterable[EnqueueItem[None]]:
         yield EnqueueItem(actor_ref=_partition_healthy, payload=_Payload(value=0))
         yield EnqueueItem(actor_ref=_partition_healthy, payload=_Payload(value=1))
         yield EnqueueItem(actor_ref=_partition_capped, payload=_Payload(value=2))

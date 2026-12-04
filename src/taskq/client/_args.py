@@ -396,7 +396,7 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
 
 
 def build_batch_args(
-    items: Sequence["EnqueueItem[Any, Any]"],
+    items: Sequence["EnqueueItem[Any]"],
     batch_id: UUID,
     *,
     max_pending_by_actor: Mapping[str, int | None] | None = None,

@@ -497,7 +497,7 @@ class SubJobEnqueuer:
 
     async def enqueue_batch(
         self,
-        items: Sequence[EnqueueItem[Any, Any]],
+        items: Sequence[EnqueueItem[Any]],
         *,
         batch_id: UUID | None = None,
         connection: asyncpg.Connection | None = None,

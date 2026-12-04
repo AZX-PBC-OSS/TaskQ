@@ -557,19 +557,19 @@ When an active OTel span is valid, `trace_id` and `span_id` are extracted automa
 ## `enqueue_batch()`
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-async def enqueue_batch(
+async def enqueue_batch[R: BaseModel | None](
     self,
-    items: list[EnqueueItem],
+    items: Sequence[EnqueueItem[R]],
     *,
     batch_id: UUID | None = None,
     connection: "asyncpg.Connection | None" = None,
     failure_policy: BatchFailurePolicy | None = None,
-    finalizer: EnqueueItem | None = None,
-) -> BatchHandle: ...
+    finalizer: EnqueueItem[Any] | None = None,
+) -> BatchHandle[R]: ...
 ```
 
 Enqueues multiple jobs in a single batched INSERT and returns a `BatchHandle` containing one
-`JobHandle` per item.
+`JobHandle` per item, typed by the items' result model (see [`BatchHandle[ResultT]`](#batchhandleresultt)).
 
 All items share a single `batch_id` UUID written into each job's `metadata.batch_id` field.
 Supply `batch_id` to set it explicitly; omit it and a UUIDv7 is generated automatically.
@@ -578,13 +578,16 @@ Supply `batch_id` to set it explicitly; omit it and a UUIDv7 is generated automa
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `items` | `list[EnqueueItem]` | required | 1-1000 items to enqueue. |
+| `items` | `Sequence[EnqueueItem[R]]` | required | 1-1000 items to enqueue. |
 | `batch_id` | `UUID \| None` | auto-generated UUIDv7 | Shared identifier for all jobs in this batch. |
 | `connection` | `asyncpg.Connection \| None` | `None` | Specific connection to use; useful for transactional enqueues. |
 | `failure_policy` | `BatchFailurePolicy \| None` | `None` | Abort the batch after observing a run of consecutive job failures. See [Batch failure policies](#batch-failure-policies). |
-| `finalizer` | `EnqueueItem \| None` | `None` | A job enqueued alongside the batch and dispatched immediately; the in-actor `wait_for_batch` snooze pattern gates on child-job completion. See [Batch finalizer](#batch-finalizer). |
+| `finalizer` | `EnqueueItem[Any] \| None` | `None` | A job enqueued alongside the batch and dispatched immediately; the in-actor `wait_for_batch` snooze pattern gates on child-job completion. See [Batch finalizer](#batch-finalizer). |
 
-### `EnqueueItem`
+### `EnqueueItem[R]`
+
+Generic over the actor's result model `R`: the item carries the actor's result type, so the
+batch it is enqueued with comes back as a `BatchHandle[R]`.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq import EnqueueItem
@@ -605,7 +608,7 @@ EnqueueItem(
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `actor_ref` | `ActorRef[Any, Any]` | required | The actor to dispatch. |
+| `actor_ref` | `ActorRef[Any, R]` | required | The actor to dispatch. |
 | `payload` | `BaseModel` | required | Payload instance; validated against `actor_ref.payload_type` before any INSERT. |
 | `scheduled_at` | `datetime \| None` | `None` | Deferred execution time. |
 | `priority` | `int \| None` | `None` | Dispatch priority within the queue. |
@@ -648,16 +651,30 @@ dispatched**. If you batch future-scheduled jobs with deadlines, size
 - Idempotency-key collisions return the existing `JobHandle` with `was_existing=True`,
   same as single-item `enqueue()`.
 
-### `BatchHandle`
+### `BatchHandle[ResultT]`
 
-`enqueue_batch()` returns a `BatchHandle`:
+`enqueue_batch()` returns a `BatchHandle` typed by the batch's result model: a batch of one
+actor's items is `BatchHandle[OrderResult]`, and a batch mixing actors is
+`BatchHandle[ResultA | ResultB]`. If your checker falls back to `Unknown` when constructing
+inline items, annotate the item list explicitly (for example,
+`items: list[EnqueueItem[ResultA | ResultB]]`) before enqueueing it. `ResultT` is invariant,
+so a handle typed for one result model is not accepted where another is expected.
 
 | Field | Type | Description |
 |---|---|---|
 | `batch_id` | `UUID` | Shared ID for all jobs in this batch. |
-| `job_handles` | `list[JobHandle[Any]]` | One handle per item in the original list. When a finalizer was enqueued, the finalizer's handle is appended as the **last** entry of this list (and also set as `finalizer_handle`). |
+| `job_handles` | `list[JobHandle[ResultT]]` | One handle per item in the original list. When a finalizer was enqueued, the finalizer's handle is appended as the **last** entry of this list (and also set as `finalizer_handle`). |
+| `item_handles` | `list[JobHandle[ResultT]]` | The batch's own items' handles (`job_handles[:size]`), in enqueue order: the finalizer's handle is excluded. A fresh list each access. |
 | `size` | `int` | The number of non-finalizer items - `len(job_handles) - (1 if finalizer_handle is not None else 0)`; the finalizer's handle is the last entry of `job_handles` and is excluded from `size`. |
 | `finalizer_handle` | `JobHandle[Any] \| None` | The finalizer job's handle, or `None` when no finalizer was enqueued. |
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+batch = await client.enqueue_batch(
+    [EnqueueItem(actor_ref=process_order, payload=OrderPayload(order_id="o_1"))]
+)
+first_item: JobHandle[OrderResult] = batch.item_handles[0]
+result = await first_item.wait()
+```
 
 #### `BatchHandle.status()`
 
@@ -716,7 +733,7 @@ example](#batch-enqueue-example)); use `BatchHandle.status()` everywhere else.
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 async def enqueue_batch_fast(
     self,
-    items: list[EnqueueItem],
+    items: list[EnqueueItem[Any]],
     *,
     batch_id: UUID | None = None,
     connection: "asyncpg.Connection | None" = None,
@@ -915,19 +932,19 @@ scale](ops.md#5-fan-out-at-scale-chunks-cursors-idempotency).
 ## `enqueue_batch_streaming()`
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-async def enqueue_batch_streaming(
+async def enqueue_batch_streaming[R: BaseModel | None](
     self,
-    items: Iterable[EnqueueItem],
+    items: Iterable[EnqueueItem[R]],
     *,
     batch_id: UUID | None = None,
     connection: "asyncpg.Connection | None" = None,
     failure_policy: BatchFailurePolicy | None = None,
-    finalizer: EnqueueItem | None = None,
+    finalizer: EnqueueItem[Any] | None = None,
     chunk_size: int = 1000,
-) -> BatchHandle: ...
+) -> BatchHandle[R]: ...
 ```
 
-Enqueues jobs from a lazy `Iterable[EnqueueItem]` (including generators) in
+Enqueues jobs from a lazy `Iterable[EnqueueItem[R]]` (including generators) in
 chunks of `chunk_size` (1-1000). All items share the same `batch_id`. Useful
 for unbounded iterables where materialising the full list in memory is
 undesirable.
@@ -937,7 +954,7 @@ from taskq import EnqueueItem
 
 
 async def enqueue_from_generator(client: JobsClient, doc_ids: Iterable[str]) -> None:
-    def gen() -> Iterable[EnqueueItem]:
+    def gen() -> Iterable[EnqueueItem[Any]]:
         for doc_id in doc_ids:
             yield EnqueueItem(actor_ref=process_doc, payload=DocPayload(id=doc_id))
 
@@ -947,11 +964,11 @@ async def enqueue_from_generator(client: JobsClient, doc_ids: Iterable[str]) -> 
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `items` | `Iterable[EnqueueItem]` | required | Lazy iterable of items. Must not be empty. |
+| `items` | `Iterable[EnqueueItem[R]]` | required | Lazy iterable of items. Must not be empty. |
 | `batch_id` | `UUID \| None` | auto-generated UUIDv7 | Shared identifier for all jobs. |
 | `connection` | `asyncpg.Connection \| None` | `None` | Caller-owned connection for transactional enqueue. |
 | `failure_policy` | `BatchFailurePolicy \| None` | `None` | Failure policy for the batch. **Setting it (with no `connection`) flips the call to the atomic path**: the whole stream commits in one transaction, nothing lands until the iterable drains — chunk-by-chunk incremental commits are gone. |
-| `finalizer` | `EnqueueItem \| None` | `None` | Finalizer job to enqueue alongside the batch. **Setting it (with no `connection`) flips the call to the atomic path**: the whole stream commits in one transaction, nothing lands until the iterable drains — the eager handoff the streaming API was chosen for is silently undone. |
+| `finalizer` | `EnqueueItem[Any] \| None` | `None` | Finalizer job to enqueue alongside the batch. **Setting it (with no `connection`) flips the call to the atomic path**: the whole stream commits in one transaction, nothing lands until the iterable drains — the eager handoff the streaming API was chosen for is silently undone. |
 | `chunk_size` | `int` | `1000` | Items per INSERT (1-1000). |
 
 When `failure_policy` or `finalizer` is set and `connection` is `None`, the
@@ -1830,7 +1847,7 @@ operator's cap. With nothing stored, the per-call argument wins outright over th
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 async def enqueue_batch(
     self,
-    items: Sequence[EnqueueItem[Any, Any]],
+    items: Sequence[EnqueueItem[Any]],
     *,
     batch_id: UUID | None = None,
     connection: asyncpg.Connection | None = None,

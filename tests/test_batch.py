@@ -15,7 +15,7 @@ from uuid import UUID
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from taskq import actor
 from taskq._ids import new_uuid
@@ -37,9 +37,27 @@ class _Payload(BaseModel):
     value: int = 0
 
 
+class _ResultA(BaseModel):
+    a: int
+
+
+class _ResultB(BaseModel):
+    b: int
+
+
 @actor(name="batch_test_actor")
 async def _test_actor(_payload: _Payload) -> None:
     pass
+
+
+@actor(name="batch_result_a_actor")
+async def _result_a_actor(payload: _Payload) -> _ResultA:
+    return _ResultA(a=payload.value)
+
+
+@actor(name="batch_result_b_actor")
+async def _result_b_actor(payload: _Payload) -> _ResultB:
+    return _ResultB(b=payload.value)
 
 
 def _make_backend() -> InMemoryBackend:
@@ -50,7 +68,7 @@ def _make_client(backend: InMemoryBackend) -> JobsClient:
     return JobsClient(backend=backend, clock=FakeClock(start=_START))
 
 
-def _make_item(value: int = 0) -> EnqueueItem:
+def _make_item(value: int = 0) -> EnqueueItem[None]:
     return EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=value))
 
 
@@ -92,6 +110,110 @@ class TestTU1BasicBatchEnqueue:
         for h in handle.job_handles:
             row = await backend.get(h.job_id)
             assert row is not None
+
+    async def test_accepts_a_tuple_of_items(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        items = (_make_item(0), _make_item(1), _make_item(2))
+
+        handle = await client.enqueue_batch(items)
+
+        assert [h.row.payload["value"] for h in handle.item_handles] == [0, 1, 2]
+
+
+class TestItemHandles:
+    """``BatchHandle.item_handles`` is the batch's own items, in enqueue order."""
+
+    async def test_covers_every_item_without_a_finalizer(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        items = [_make_item(i) for i in range(3)]
+
+        handle = await client.enqueue_batch(items)
+
+        assert handle.item_handles == handle.job_handles
+        assert [h.job_id for h in handle.item_handles] == [h.job_id for h in handle.job_handles]
+
+    async def test_each_access_returns_an_independent_list(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        handle = await client.enqueue_batch([_make_item(i) for i in range(3)])
+
+        handle.item_handles.clear()
+
+        assert len(handle.job_handles) == 3
+
+    async def test_mixed_actor_items_use_their_own_result_adapters(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        backend.register_stub(_result_a_actor, lambda payload, ctx: {"a": payload["value"]})
+        backend.register_stub(_result_b_actor, lambda payload, ctx: {"b": payload["value"]})
+        handle = await client.enqueue_batch(
+            [
+                EnqueueItem(actor_ref=_result_a_actor, payload=_Payload(value=1)),
+                EnqueueItem(actor_ref=_result_b_actor, payload=_Payload(value=2)),
+            ]
+        )
+        await backend.run_until_drained()
+
+        first, second = handle.item_handles
+
+        assert await first.wait(timeout=1.0) == _ResultA(a=1)
+        assert await second.wait(timeout=1.0) == _ResultB(b=2)
+
+    async def test_parameterized_handle_constructs_and_dumps(self) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        enqueued = await client.enqueue_batch(
+            [EnqueueItem(actor_ref=_result_a_actor, payload=_Payload(value=i)) for i in range(3)]
+        )
+
+        handle = BatchHandle[_ResultA](
+            batch_id=enqueued.batch_id,
+            job_handles=enqueued.item_handles,
+            size=enqueued.size,
+        )
+        dumped = handle.model_dump()
+
+        assert dumped["batch_id"] == enqueued.batch_id
+        assert dumped["job_handles"] == enqueued.item_handles
+        assert dumped["size"] == 3
+        assert dumped["finalizer_handle"] is None
+        assert "item_handles" not in dumped
+
+
+class TestEnqueueItemModel:
+    """``EnqueueItem`` stays an immutable, dumpable Pydantic model."""
+
+    def test_assigning_a_parameterized_item_field_is_rejected(self) -> None:
+        item = EnqueueItem[None](actor_ref=_test_actor, payload=_Payload())
+
+        with pytest.raises(ValidationError):
+            item.priority = 1  # deliberately mutating the frozen model
+
+    def test_parameterized_model_dump_matches_legacy_construction(self) -> None:
+        item = EnqueueItem[_ResultA](
+            actor_ref=_result_a_actor,
+            payload=_Payload(value=7),
+            priority=3,
+            metadata={"k": "v"},
+            tags=["a"],
+        )
+        legacy_item = EnqueueItem(
+            actor_ref=_result_a_actor,
+            payload=_Payload(value=7),
+            priority=3,
+            metadata={"k": "v"},
+            tags=["a"],
+        )
+
+        dumped = item.model_dump()
+
+        assert dumped == legacy_item.model_dump()
+        assert dumped["actor_ref"] is _result_a_actor
+        assert dumped["priority"] == 3
+        assert dumped["metadata"] == {"k": "v"}
+        assert dumped["tags"] == ["a"]
 
 
 class TestTU2BatchIdInMetadata:
@@ -959,13 +1081,15 @@ class TestTP1HypothesisBatchSizeInvariant:
 
     @given(
         items=st.lists(
-            st.builds(EnqueueItem, actor_ref=st.just(_test_actor), payload=st.builds(_Payload)),
+            st.builds(
+                EnqueueItem[None], actor_ref=st.just(_test_actor), payload=st.builds(_Payload)
+            ),
             min_size=1,
             max_size=1000,
         )
     )
     @settings(max_examples=50)
-    async def test_batch_size_invariant(self, items: list[EnqueueItem]) -> None:
+    async def test_batch_size_invariant(self, items: list[EnqueueItem[None]]) -> None:
         backend = _make_backend()
         client = _make_client(backend)
 

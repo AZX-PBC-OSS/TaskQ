@@ -96,7 +96,7 @@ def _stored_for(backend: InMemoryBackend, actor_name: str) -> int:
     return sum(1 for row in backend._jobs.values() if row.actor == actor_name)  # pyright: ignore[reportPrivateUsage]  # Why: test-only observation of the atomic arm's rollback - the nothing-stored contract the caller's retry decision rests on
 
 
-def _text_items(count: int, *, bad_at: int | None = None) -> Iterable[EnqueueItem]:
+def _text_items(count: int, *, bad_at: int | None = None) -> Iterable[EnqueueItem[None]]:
     """A ``count``-item stream whose item ``bad_at`` (if given) carries a
     NUL byte in its payload - valid to pydantic, rejected by the shared
     jsonb NUL guard at the backend's per-chunk build/preflight."""
@@ -148,7 +148,7 @@ async def test_atomic_pydantic_failure_names_stream_global_index() -> None:
     backend = _make_backend()
     client = _make_client(backend)
 
-    def _stream() -> Iterable[EnqueueItem]:
+    def _stream() -> Iterable[EnqueueItem[None]]:
         for i in range(_COUNT):
             payload: BaseModel = (
                 _ForeignPayload() if i == _BAD_AT else _TextPayload(text=f"value-{i}")
@@ -190,7 +190,7 @@ async def test_atomic_nul_at_later_stream_position_names_stream_global_index_on_
     backend = pool_backend(cron_settings(schema), module_pg_pool)
     client = _JobsClient(backend)
 
-    def _stream() -> Iterable[EnqueueItem]:
+    def _stream() -> Iterable[EnqueueItem[None]]:
         for i in range(_COUNT):
             text = "bad\x00value" if i == _BAD_AT else f"value-{i}"
             yield EnqueueItem(actor_ref=_pg_nul_target, payload=_TextPayload(text=text))
@@ -235,7 +235,7 @@ async def test_chunked_arm_pydantic_remap_populates_item_index() -> None:
     backend = _make_backend()
     client = _make_client(backend)
 
-    def _stream() -> Iterable[EnqueueItem]:
+    def _stream() -> Iterable[EnqueueItem[None]]:
         for i in range(6):
             payload: BaseModel = _ForeignPayload() if i == 4 else _TextPayload(text=f"value-{i}")
             yield EnqueueItem(actor_ref=_nul_target, payload=payload)  # type: ignore[arg-type]  # Why: the wrong-model instance is the defect under test - build_batch_args must reject it

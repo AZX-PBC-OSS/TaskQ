@@ -1274,15 +1274,15 @@ class TaskQ:
             tags=tags,
         )
 
-    async def enqueue_batch(
+    async def enqueue_batch[R: BaseModel | None](
         self,
-        items: list[EnqueueItem],
+        items: Sequence[EnqueueItem[R]],
         *,
         batch_id: UUID | None = None,
         connection: "asyncpg.Connection | None" = None,
         failure_policy: BatchFailurePolicy | None = None,
-        finalizer: EnqueueItem | None = None,
-    ) -> BatchHandle:
+        finalizer: EnqueueItem[Any] | None = None,
+    ) -> BatchHandle[R]:
         """Enqueue multiple jobs in a single batched INSERT.
 
         Delegates to :meth:`JobsClient.enqueue_batch`; see its docstring
@@ -1296,16 +1296,16 @@ class TaskQ:
             finalizer=finalizer,
         )
 
-    async def enqueue_batch_streaming(
+    async def enqueue_batch_streaming[R: BaseModel | None](
         self,
-        items: Iterable[EnqueueItem],
+        items: Iterable[EnqueueItem[R]],
         *,
         batch_id: UUID | None = None,
         connection: "asyncpg.Connection | None" = None,
         failure_policy: BatchFailurePolicy | None = None,
-        finalizer: EnqueueItem | None = None,
+        finalizer: EnqueueItem[Any] | None = None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
-    ) -> BatchHandle:
+    ) -> BatchHandle[R]:
         """Enqueue jobs from a lazy iterable in chunks.
 
         Delegates to :meth:`JobsClient.enqueue_batch_streaming`; see its
@@ -1340,7 +1340,7 @@ class TaskQ:
 
     async def enqueue_batch_fast(
         self,
-        items: list[EnqueueItem],
+        items: list[EnqueueItem[Any]],
         *,
         batch_id: UUID | None = None,
         connection: "asyncpg.Connection | None" = None,

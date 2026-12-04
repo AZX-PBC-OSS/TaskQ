@@ -157,7 +157,7 @@ def _item_payload_error(idx: int, actor_name: str, exc: ValidationError) -> Payl
 
 def _remap_validation_error(
     exc: Exception,
-    chunk_items: Sequence[EnqueueItem],
+    chunk_items: Sequence[EnqueueItem[Any]],
     chunk_args: Sequence[EnqueueArgs] | None,
     chunk_offset: int,
 ) -> NoReturn:
@@ -214,7 +214,7 @@ def _nul_rejected_field(args: EnqueueArgs, idx: int) -> str | None:
 
 def _remap_payload_validation_error(
     exc: Exception,
-    chunk_items: Sequence[EnqueueItem],
+    chunk_items: Sequence[EnqueueItem[Any]],
     chunk_args: Sequence[EnqueueArgs] | None,
     chunk_offset: int,
 ) -> NoReturn:
@@ -247,7 +247,7 @@ def _remap_payload_validation_error(
 
 def _remap_batch_max_pending_error(
     exc: Exception,
-    chunk_items: Sequence[EnqueueItem],
+    chunk_items: Sequence[EnqueueItem[Any]],
     chunk_args: Sequence[EnqueueArgs] | None,
     chunk_offset: int,
 ) -> NoReturn:
@@ -273,7 +273,7 @@ def _remap_batch_max_pending_error(
 
 
 _ItemErrorRemap = Callable[
-    [Exception, Sequence[EnqueueItem], Sequence[EnqueueArgs] | None, int],
+    [Exception, Sequence[EnqueueItem[Any]], Sequence[EnqueueArgs] | None, int],
     NoReturn,
 ]
 """One registry member: given the raised per-item error, the chunk's
@@ -310,7 +310,7 @@ registry knows and nothing else."""
 
 def _remap_chunk_item_error(
     exc: Exception,
-    chunk_items: Sequence[EnqueueItem],
+    chunk_items: Sequence[EnqueueItem[Any]],
     chunk_args: Sequence[EnqueueArgs] | None,
     chunk_offset: int,
 ) -> NoReturn:
@@ -743,15 +743,15 @@ class JobsClient:
             _settings=self._settings,
         )
 
-    async def enqueue_batch(
+    async def enqueue_batch[R: BaseModel | None](
         self,
-        items: list[EnqueueItem],
+        items: Sequence[EnqueueItem[R]],
         *,
         batch_id: UUID | None = None,
         connection: "asyncpg.Connection | None" = None,
         failure_policy: BatchFailurePolicy | None = None,
-        finalizer: EnqueueItem | None = None,
-    ) -> BatchHandle:
+        finalizer: EnqueueItem[Any] | None = None,
+    ) -> BatchHandle[R]:
         """Enqueue multiple jobs in a single batched INSERT and return a
         :class:`~taskq.batch.BatchHandle`.
 
@@ -1015,10 +1015,10 @@ class JobsClient:
             rows = await self._backend.enqueue_batch(args_list, connection=connection)  # type: ignore[call-arg]  # Why: asyncpg.Connection is compatible with the protocol's connection parameter at runtime
 
         # Phase 5: Wrap rows in JobHandles
-        handles: list[JobHandle[BaseModel | None]] = []
+        handles: list[JobHandle[R]] = []
         for i, row in enumerate(rows):
             args = args_list[i]
-            handle: JobHandle[BaseModel | None] = JobHandle(
+            handle: JobHandle[R] = JobHandle(
                 client=self,
                 row=row,
                 result_adapter=items[i].actor_ref.result_adapter,
@@ -1029,7 +1029,7 @@ class JobsClient:
             handles.append(handle)
 
         # Build finalizer handle (if any) and append to job_handles for backward compat.
-        finalizer_handle: JobHandle[BaseModel | None] | None = None
+        finalizer_handle: JobHandle[Any] | None = None
         if finalizer is not None and finalizer_row is not None:
             finalizer_handle = JobHandle(
                 client=self,
@@ -1057,16 +1057,16 @@ class JobsClient:
             finalizer_handle=finalizer_handle,
         )
 
-    async def enqueue_batch_streaming(
+    async def enqueue_batch_streaming[R: BaseModel | None](
         self,
-        items: Iterable[EnqueueItem],
+        items: Iterable[EnqueueItem[R]],
         *,
         batch_id: UUID | None = None,
         connection: "asyncpg.Connection | None" = None,
         failure_policy: BatchFailurePolicy | None = None,
-        finalizer: EnqueueItem | None = None,
+        finalizer: EnqueueItem[Any] | None = None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
-    ) -> BatchHandle:
+    ) -> BatchHandle[R]:
         """Enqueue jobs from a lazy iterable in chunks, returning a single
         :class:`~taskq.batch.BatchHandle`.
 
@@ -1152,7 +1152,7 @@ class JobsClient:
             raise ValueError("items must not be empty") from None
 
         # Re-chain the first item back into the stream.
-        def _chain() -> Iterable[EnqueueItem]:
+        def _chain() -> Iterable[EnqueueItem[R]]:
             yield first_item
             yield from it
 
@@ -1191,7 +1191,7 @@ class JobsClient:
         # can be paired by index after the backend returns rows. This avoids
         # using a single actor's result_adapter for all handles (mixed-actor
         # batches would get wrong deserialization).
-        item_meta: list[tuple[ActorRef[Any, Any], JobId]] = []
+        item_meta: list[tuple[ActorRef[Any, R], JobId]] = []
 
         # The ambient parent context, read once per call: the
         # generator is consumed lazily, possibly mid-transaction, so the
@@ -1209,7 +1209,7 @@ class JobsClient:
         # mid-transaction where no await is possible.
         effective_mp: dict[str, int | None] = {}
 
-        def _lazy_args(stream: Iterable[EnqueueItem]) -> Iterable[EnqueueArgs]:
+        def _lazy_args(stream: Iterable[EnqueueItem[R]]) -> Iterable[EnqueueArgs]:
             # Why memoized by actor name (verdict per new name only): the
             # name -> queue function assumption — enforced at the registry
             # boundary (worker/_bootstrap refuses keys that disagree with
@@ -1284,7 +1284,7 @@ class JobsClient:
                 metadata={},
             )
 
-        all_handles: list[JobHandle[BaseModel | None]] = []
+        all_handles: list[JobHandle[R]] = []
         total_count = 0
 
         if has_batch_extras and connection is None:
@@ -1471,7 +1471,7 @@ class JobsClient:
                 )
 
         # Build finalizer handle.
-        finalizer_handle: JobHandle[BaseModel | None] | None = None
+        finalizer_handle: JobHandle[Any] | None = None
         if finalizer is not None and finalizer_row is not None:
             finalizer_handle = JobHandle(
                 client=self,
@@ -1550,7 +1550,7 @@ class JobsClient:
 
     async def enqueue_batch_fast(
         self,
-        items: list[EnqueueItem],
+        items: list[EnqueueItem[Any]],
         *,
         batch_id: UUID | None = None,
         connection: "asyncpg.Connection | None" = None,

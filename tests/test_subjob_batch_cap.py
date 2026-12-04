@@ -55,7 +55,7 @@ def _enqueuer(worker_pool: object | None = None) -> SubJobEnqueuer:
     )
 
 
-def _items(count: int) -> list[EnqueueItem[Any, Any]]:
+def _items(count: int) -> list[EnqueueItem[Any]]:
     ref = _ref()
     return [EnqueueItem(actor_ref=ref, payload=_Payload(value=i)) for i in range(count)]
 
