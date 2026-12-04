@@ -495,6 +495,33 @@ WHERE c.relname IN (
 Drop (`DROP INDEX CONCURRENTLY`) and rebuild any missing, `INVALID`, or
 definitionally different index before the migration runs.
 
+## Insert wakes fire only for immediately claimable rows (01.00.47)
+
+`01.00.47_01_pre_notify_job_insert_filter.sql` replaces
+`notify_job_insert()` so an `INSERT` into `jobs` notifies the schema wake
+channel only when the new row is claimable right now: `status = 'pending'`,
+`deps_pending = 0`, and `step_key IS DISTINCT FROM '__flow__'`. Before it,
+every pending insert woke its queue — including dependency-blocked rows and
+the workflow run's `__flow__` root, which no worker can claim. Creating a
+workflow graph therefore woke every worker serving the queues of its blocked
+steps and roots, and each wake bought a claim round that returned zero rows.
+
+The channel and payload are unchanged (`wake_channel(schema)` and the row's
+queue). No claimability change is lost: the trigger is `AFTER INSERT` and
+never observed the `UPDATE`s that clear `deps_pending`, so it was never the
+wake source for a row that becomes claimable later. Rows that become
+claimable by `UPDATE` keep the wake sources they had before: scheduled
+promotion, lock reclaim, vanilla operator retry, and chain-barrier release
+notify their own queues, while workflow join decrements and workflow re-arms
+were already left to the owning worker's slot-freed loop and every worker's
+fallback poll. None of them ever rode this insert trigger.
+
+The migration is a lock-free `CREATE OR REPLACE FUNCTION` (a catalog-only
+update on `pg_proc`): it takes no lock on `jobs`, so the fleet keeps inserting
+while it applies. The trigger, its `WHEN` clause, and the invoker-rights
+contract are untouched. Workers refuse to boot with a pending `pre` migration,
+so no new worker runs against the old function.
+
 ## Run-level terminal hook (workflow schema 4)
 
 `on_terminal=` — a workflow's run-level terminal hook — requires **no table

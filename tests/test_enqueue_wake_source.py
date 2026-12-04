@@ -1,23 +1,24 @@
 """The ``tr_notify_job_insert`` trigger is the sole wake source for inserts.
 
 No enqueue path follows its INSERT with its own
-``SELECT pg_notify(wake_channel, '')`` - the trigger already
-issues that statement for every pending row, on the same channel with the same empty
-payload. Inside one transaction Postgres coalesces the pair, so on the pool
-path the app-side statement was pure cost; on a caller's bare connection
-the INSERT and the notify were two transactions and every listener was
-woken twice per enqueue; and the app-side statement was gated on "a row was
-inserted", not on the row being dispatchable, so a future-dated enqueue
-woke the whole fleet for nothing. The trigger's WHEN clause gates the
-notify on the row being due (every insert path decides ``status``
-server-side, so ``pending`` means
-dispatchable now).
+``SELECT pg_notify(wake_channel, '')``: the trigger already wakes the row's
+queue for every claimable pending row. The removed app-side broadcast was
+redundant on the pool path, woke listeners twice on a caller's bare
+connection, and woke the fleet even for a future-dated enqueue. Every insert
+path decides ``status`` server-side, so the trigger's WHEN clause keeps
+future rows silent.
 
 Each assertion counts deliveries over a settling window rather than
 waiting for the first: the property under test is the exact number.
+
+The trigger also filters to rows a worker can claim on arrival. A workflow
+graph create is the shape that exposes it: the run's ``__flow__`` root and
+its dependency-blocked steps wake nobody, while every ready step wakes its
+own queue.
 """
 
 import asyncio
+from collections import Counter
 from datetime import timedelta
 
 import asyncpg
@@ -38,7 +39,11 @@ class _Listener:
     def __init__(self, dsn: str, channel: str) -> None:
         self._dsn = dsn
         self._channel = channel
-        self.deliveries = 0
+        self.payloads: list[str] = []
+
+    @property
+    def deliveries(self) -> int:
+        return len(self.payloads)
 
     async def __aenter__(self) -> "_Listener":
         self._conn = await asyncpg.connect(self._dsn)
@@ -48,8 +53,8 @@ class _Listener:
     async def __aexit__(self, *exc: object) -> None:
         await self._conn.close()
 
-    def _on_notify(self, _conn: object, _pid: int, _ch: str, _payload: str) -> None:
-        self.deliveries += 1
+    def _on_notify(self, _conn: object, _pid: int, _ch: str, payload: str) -> None:
+        self.payloads.append(payload)
 
     async def settled(self) -> int:
         await asyncio.sleep(_SETTLE)
@@ -135,3 +140,44 @@ async def test_a_copy_batch_on_a_bare_caller_connection_wakes_exactly_once(
                 [make_enqueue_args() for _ in range(5)], connection=conn
             )
         assert await listener.settled() == 1
+
+
+async def test_creating_a_workflow_wakes_only_the_queues_of_ready_steps(
+    clean_jobs_app: JobsApp, wf_pool: asyncpg.Pool
+) -> None:
+    """A graph create wakes the queues of the steps claimable on arrival.
+
+    The run's ``__flow__`` root (queue ``default``) is a state container, and
+    the join (queue ``blocked_only``) is born with ``deps_pending = 2``; no
+    worker can claim either on insert. Only the two dependency-free steps may
+    wake, once per distinct queue.
+    """
+    from taskq.workflows import FlowRunner, Promise, StepContext, WorkflowApp, build, step
+
+    app = WorkflowApp()
+
+    async def body(ctx: StepContext, value: str) -> str:
+        return value
+
+    async def join(ctx: StepContext, left: str, right: str) -> str:
+        return left + right
+
+    @app.workflow("notify_filter_flow")
+    def notify_filter_flow() -> Promise[object]:
+        ready_a = step(body, "a", key="ready_a", queue="ready_a")
+        ready_b = step(body, "b", key="ready_b", queue="ready_b")
+        return build(step(join, ready_a, ready_b, key="blocked", queue="blocked_only"))
+
+    async with _listener(clean_jobs_app) as listener:
+        runner = FlowRunner(
+            app.get("notify_filter_flow"),
+            wf_pool,
+            clean_jobs_app.deps.settings.schema_name,
+        )
+        await runner.create_flow()
+        await listener.settled()
+        assert Counter(listener.payloads) == Counter({"ready_a": 1, "ready_b": 1}), (
+            "only queues with a step claimable on arrival may wake: the __flow__ "
+            f"root (queue 'default') and the blocked join (queue 'blocked_only') "
+            f"are not claimable; got {listener.payloads!r}"
+        )

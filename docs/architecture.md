@@ -1286,10 +1286,15 @@ event delivery without fleet-wide fanout.
 
 The wake is the `tr_notify_job_insert` row trigger's: `AFTER INSERT ON jobs
 … WHEN (NEW.status = 'pending')`, it issues `pg_notify(wake_channel(schema),
-NEW.queue)` for every row that lands dispatchable: the payload names the row's queue, which the
-listener side filters on. The single and batch INSERT
-paths issue no notify of their own and decide `status` server-side in the
-INSERT (a future `scheduled_at` lands as `scheduled`), so the WHEN clause
+NEW.queue)` for every row a worker can claim on arrival: `status = 'pending'`,
+`deps_pending = 0`, and not the workflow run's `__flow__` root sentinel. The
+payload names the row's queue, which the listener side filters on. An insert
+that lands unclaimable — a dependency-blocked row (`deps_pending > 0`) or a
+`__flow__` root — issues no wake. A dependency-blocked row later becomes
+claimable through an `UPDATE`, which this insert trigger never observed; a
+root remains a state container. The single and batch
+INSERT paths issue no notify of their own and decide `status` server-side in
+the INSERT (a future `scheduled_at` lands as `scheduled`), so the WHEN clause
 is what keeps a future-dated enqueue from waking the fleet. The COPY path
 cannot decide status in its write: its rows land as `scheduled` (the
 trigger stays silent) and the fixup UPDATE that flips the runnable rows to
@@ -1297,11 +1302,10 @@ trigger stays silent) and the fixup UPDATE that flips the runnable rows to
 future-dated COPY batch wakes nobody and a mixed batch wakes the fleet
 once. Postgres coalesces identical
 `(channel, payload)` notifications within one transaction, so a batch costs
-one delivery. (An app-side notify after the INSERT was the same pair the
-trigger emits: coalesced with it in a transaction, a second delivery to
-every listener on a caller's bare connection (pinned by
-`tests/test_enqueue_wake_source.py`.) A plain pool enqueue is therefore
-exactly one statement, `INSERT … RETURNING *`, in autocommit
+one delivery per distinct queue. An app-side broadcast after the INSERT was
+redundant with the trigger and produced a second delivery on a caller's bare
+connection (pinned by `tests/test_enqueue_wake_source.py`). A plain pool
+enqueue is therefore exactly one statement, `INSERT … RETURNING *`, in autocommit
 (`tests/test_round_trip_budgets.py`).
 
 An empty payload wakes every subscriber unfiltered: it comes from the COPY fixup's bulk wake (a

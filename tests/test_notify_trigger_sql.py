@@ -1,11 +1,15 @@
-"""Unit tests for the NOTIFY trigger SQL migration.
+"""Behavioural tests for the ``tr_notify_job_insert`` wake trigger.
 
-Verifies the trigger SQL template contains the expected DDL statements
-and that it renders correctly with schema name substitution.
+The trigger is the sole wake source for INSERTs, so these tests drive direct
+SQL inserts - the path every enqueue path and every external SQL caller takes -
+against a real PostgreSQL and observe what a schema-channel listener receives.
+A row a worker can claim on arrival wakes its queue; a row the dispatch claim
+would reject on sight wakes nobody.
 """
 
 import asyncio
-from importlib import resources
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 import asyncpg
 import pytest
@@ -14,133 +18,150 @@ from taskq._ids import new_uuid
 from taskq.constants import wake_channel
 from taskq.testing.fixtures import ModulePgSchema
 
+_FLOW_ROOT_STEP_KEY = "__flow__"
 
-def _load_migration_sql(filename: str) -> str:
-    package = resources.files("taskq.migrations")
-    path = package / filename
-    return path.read_text()
+pytestmark = pytest.mark.integration
 
-
-_MIGRATION_FILE = "01.00.00_01_pre_initial.sql"
-
-
-def test_trigger_migration_file_exists() -> None:
-    """The migration file for the NOTIFY trigger exists and is readable."""
-    sql = _load_migration_sql(_MIGRATION_FILE)
-    assert len(sql) > 0
+#: The positive cases deliver in milliseconds; a spurious delivery lands in
+#: the same window, so it is decisive for the negative cases too.
+_SETTLE = 0.5
+_WAKE_TIMEOUT = 5.0
 
 
-# The eight DDL substring assertions here are subsumed by the two
-# integration tests below (create function,
-# create trigger, pg_notify, the when clause, TG_TABLE_SCHEMA, after INSERT on
-# jobs, for each row).
-# Every one of them was a restatement of the migration text: they passed on a
-# trigger that was syntactically present and semantically broken, and they
-# would fail on a correct trigger written with different whitespace. Applied
-# against real Postgres, the trigger either fires on a pending INSERT or it
-# does not.
+class _WakeRecorder:
+    """Records the payload of every wake-channel delivery."""
+
+    def __init__(self) -> None:
+        self.payloads: list[str] = []
+        self._delivered = asyncio.Event()
+
+    def on_notify(self, _conn: object, _pid: int, _channel: str, payload: str) -> None:
+        self.payloads.append(payload)
+        self._delivered.set()
+
+    async def next_payload(self) -> str:
+        async with asyncio.timeout(_WAKE_TIMEOUT):
+            await self._delivered.wait()
+        return self.payloads[-1]
+
+    async def settled_payloads(self) -> list[str]:
+        await asyncio.sleep(_SETTLE)
+        return self.payloads
 
 
-@pytest.mark.integration
-async def test_a_pending_insert_wakes_listeners_on_the_schema_channel(
-    module_pg_schema: ModulePgSchema,
+@asynccontextmanager
+async def _wake_listener(dsn: str, schema: str) -> AsyncGenerator[_WakeRecorder]:
+    recorder = _WakeRecorder()
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.add_listener(wake_channel(schema), recorder.on_notify)  # pyright: ignore[reportArgumentType]  # Why: asyncpg stubs over-narrow the callback's connection type.
+        yield recorder
+    finally:
+        await conn.close()
+
+
+async def _insert_pending_job(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    queue: str,
+    deps_pending: int = 0,
+    step_key: str | None = None,
 ) -> None:
-    """A direct SQL INSERT of a pending job notifies the schema's wake channel.
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is fixture-derived and migration-validated.
+        "(id, actor, queue, payload, status, max_attempts, retry_kind, scheduled_at, "
+        "deps_pending, step_key) "
+        "VALUES ($1, 'a', $2, '{}'::jsonb, 'pending', 3, 'transient', clock_timestamp(), $3, $4)",
+        new_uuid(),
+        queue,
+        deps_pending,
+        step_key,
+    )
 
-    The trigger is the sole wake source for inserts - every enqueue path
-    relies on it, and so does SQL that never goes through TaskQ.
-    Asserting it end to end covers every property the DDL greps restated -
-    the function exists, the trigger is after INSERT ON jobs FOR EACH ROW, and
-    the channel is built from TG_TABLE_SCHEMA - and, unlike them, it fails if
-    the trigger is present but wrong.
+
+@pytest.mark.parametrize(
+    ("queue", "step_key"),
+    [
+        pytest.param("vanilla", None, id="vanilla-job"),
+        pytest.param("workflow", "step_a", id="workflow-step"),
+    ],
+)
+async def test_a_claimable_insert_wakes_the_rows_queue(
+    module_pg_schema: ModulePgSchema, queue: str, step_key: str | None
+) -> None:
+    """The rows a worker can claim on arrival wake their queue.
+
+    A vanilla job carries ``step_key IS NULL`` and a ready workflow step
+    carries its node key; both have ``deps_pending = 0``, so both are
+    dispatchable now. The payload names the row's queue: the listener's queue
+    filter reads it, and a payload that is not the queue would drop a
+    legitimate wake.
     """
-    schema = module_pg_schema.schema_name
-    woken = asyncio.Event()
-    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
-    try:
-        await conn.add_listener(
-            wake_channel(schema),
-            lambda _c, _pid, _ch, _payload: woken.set(),
-        )
-        await conn.execute(
-            f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is fixture-derived and migration-validated.
-            "(id, actor, queue, payload, status, max_attempts, retry_kind, scheduled_at) "
-            "VALUES ($1, 'a', 'default', '{}'::jsonb, 'pending', 3, 'transient', clock_timestamp())",
-            new_uuid(),
-        )
-        async with asyncio.timeout(5.0):
-            await woken.wait()
-    finally:
-        await conn.close()
+    async with _wake_listener(module_pg_schema.pg_dsn, module_pg_schema.schema_name) as wakes:
+        conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            await _insert_pending_job(
+                conn, module_pg_schema.schema_name, queue=queue, step_key=step_key
+            )
+        finally:
+            await conn.close()
+        assert await wakes.next_payload() == queue
 
 
-@pytest.mark.integration
-async def test_a_non_pending_insert_does_not_wake_listeners(
-    module_pg_schema: ModulePgSchema,
+@pytest.mark.parametrize(
+    ("queue", "deps_pending", "step_key"),
+    [
+        pytest.param("default", 0, _FLOW_ROOT_STEP_KEY, id="workflow-root"),
+        pytest.param("blocked", 2, None, id="blocked-vanilla-job"),
+        pytest.param("blocked", 1, "step_b", id="blocked-workflow-step"),
+    ],
+)
+async def test_an_insert_no_worker_can_claim_wakes_nobody(
+    module_pg_schema: ModulePgSchema, queue: str, deps_pending: int, step_key: str | None
 ) -> None:
-    """The WHEN clause is critical: a scheduled row is not dispatchable
-    yet, and waking every worker in the fleet for one is the thundering-herd
-    the filter exists to prevent."""
-    schema = module_pg_schema.schema_name
-    woken = asyncio.Event()
-    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
-    try:
-        await conn.add_listener(
-            wake_channel(schema),
-            lambda _c, _pid, _ch, _payload: woken.set(),
-        )
-        await conn.execute(
-            f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is fixture-derived and migration-validated.
-            "(id, actor, queue, payload, status, max_attempts, retry_kind, scheduled_at) "
-            "VALUES ($1, 'a', 'default', '{}'::jsonb, 'scheduled', 3, 'transient', "
-            "clock_timestamp() + interval '1 hour')",
-            new_uuid(),
-        )
-        # Long enough that a wrongly-fired NOTIFY would have arrived: the
-        # positive test above delivers in milliseconds.
-        await asyncio.sleep(0.5)
-    finally:
-        await conn.close()
+    """The dispatch claim rejects these rows on sight, so a wake for them buys
+    a claim round that returns zero rows on every worker serving the queue.
 
-    assert not woken.is_set(), "only pending inserts may wake the fleet"
-
-
-@pytest.mark.integration
-async def test_the_wake_payload_names_the_inserted_rows_queue(
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    """The wake NOTIFY's payload is the inserted row's queue.
-
-    The listener's queue filter reads this payload: a worker scoped to a
-    queue set wakes only when the payload names a queue it serves, and it
-    treats an empty payload as wake-everything (the COPY fixup's bulk
-    wake, an older trigger in a rolling deploy). The filter's correctness
-    rests on this pin: a payload that is not the queue would make the
-    filter drop legitimate wakes.
+    The workflow root sentinel (``step_key = '__flow__'``) is a state
+    container, never work; a row with ``deps_pending > 0`` is join-waiting
+    until its parents terminalise. Both land ``pending``, which the trigger's
+    WHEN clause admits, so the function's own predicate is what keeps them
+    silent.
     """
-    schema = module_pg_schema.schema_name
-    payloads: list[str] = []
-    payload_event = asyncio.Event()
-    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
-    try:
-        await conn.add_listener(
-            wake_channel(schema),
-            lambda _c, _pid, _ch, payload: (
-                payloads.append(payload),
-                payload_event.set(),
-            ),
+    async with _wake_listener(module_pg_schema.pg_dsn, module_pg_schema.schema_name) as wakes:
+        conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            await _insert_pending_job(
+                conn,
+                module_pg_schema.schema_name,
+                queue=queue,
+                deps_pending=deps_pending,
+                step_key=step_key,
+            )
+        finally:
+            await conn.close()
+        assert await wakes.settled_payloads() == [], (
+            f"a {queue!r} insert with deps_pending={deps_pending} and "
+            f"step_key={step_key!r} is not claimable on arrival"
         )
-        await conn.execute(
-            f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is fixture-derived and migration-validated.
-            "(id, actor, queue, payload, status, max_attempts, retry_kind, scheduled_at) "
-            "VALUES ($1, 'a', 'reports', '{}'::jsonb, 'pending', 3, 'transient', clock_timestamp())",
-            new_uuid(),
-        )
-        async with asyncio.timeout(5.0):
-            await payload_event.wait()
 
-        assert payloads[-1] == "reports", (
-            f"the wake payload must name the inserted row's queue, got {payloads[-1]!r}"
-        )
-    finally:
-        await conn.close()
+
+async def test_a_non_pending_insert_wakes_nobody(module_pg_schema: ModulePgSchema) -> None:
+    """The trigger's WHEN clause keeps a future-dated row silent: it is not
+    dispatchable yet, and waking every worker in the fleet for it is the
+    thundering herd the gate exists to prevent."""
+    schema = module_pg_schema.schema_name
+    async with _wake_listener(module_pg_schema.pg_dsn, schema) as wakes:
+        conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            await conn.execute(
+                f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is fixture-derived and migration-validated.
+                "(id, actor, queue, payload, status, max_attempts, retry_kind, scheduled_at) "
+                "VALUES ($1, 'a', 'default', '{}'::jsonb, 'scheduled', 3, 'transient', "
+                "clock_timestamp() + interval '1 hour')",
+                new_uuid(),
+            )
+        finally:
+            await conn.close()
+        assert await wakes.settled_payloads() == [], "only pending inserts may wake the fleet"
