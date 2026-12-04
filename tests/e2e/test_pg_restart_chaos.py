@@ -68,8 +68,9 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Iterator
-from typing import TYPE_CHECKING, NamedTuple
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
 import pytest_asyncio
@@ -97,11 +98,13 @@ from .conftest import (
     _PG_PASSWORD,
     _PG_USER,
     _SCHEMA_NAME_RE,
+    E2EDragonfly,
     E2EWorker,
     _container_logs,
     _flushdb,
     _next_redis_db,
     _probe_pg,
+    build_e2e_worker_env,
     running_worker,
 )
 
@@ -113,7 +116,6 @@ if TYPE_CHECKING:
     from taskq import TaskQ
 
     from ._types import BuiltImage
-    from .conftest import E2EDragonfly
 
 pytestmark = [pytest.mark.e2e, pytest.mark.timeout(900)]
 
@@ -351,53 +353,29 @@ def _worker_env(
     dragonfly: E2EDragonfly,
     chaos_schema: ChaosSchema,
 ) -> dict[str, str]:
-    """Standard e2e worker env (mirrors the conftest's e2e_schema knobs)
-    pointed at the chaos PG, schema, and Dragonfly logical DB.
+    """Standard e2e worker env pointed at the chaos PG, schema, and Dragonfly
+    logical DB, with a lease wide enough for this test's PG-restart timeline.
 
     TASKQ_MAX_HEARTBEAT_FAILURES is not elevated: the default of 3 with
-    the 0.5 s heartbeat interval drives isolate_self ~2 s after PG loss.
+    the 0.5 s heartbeat interval drives isolate_self within a few seconds
+    of PG loss.
+
+    The 10 s lease is deliberately wider than the fleet's 8.0: this test's
+    purpose is PG-restart isolation and replacement recovery, not lease
+    tightness. long_running_job stays in flight for 30 s, and the lease is
+    renewed only on each heartbeat tick, so the lease doubles as the
+    loop-stall budget - at 3.0 s any transient stall (full-tier Docker load)
+    reclaimed the live attempt mid-run and produced a third ``started``
+    effect. 10 s keeps the reclaim path the test asserts on (the lease
+    expires during the ~22 s outage) while making a mid-run stall-reclaim
+    need a >10 s stall. See the module docstring's lease-margin arithmetic.
     """
-    return {
-        "TASKQ_PG_DSN": chaos_pg.network_dsn,
-        "TASKQ_REDIS_URL": f"{dragonfly.network_url}/{chaos_schema.redis_db}",
-        "TASKQ_SCHEMA_NAME": chaos_schema.schema_name,
-        "TASKQ_QUEUES": "e2e",
-        # worker_main never migrates - only the CLI consumes
-        # TASKQ_MIGRATE_ON_START, so it is inert on this entry path. The
-        # chaos_schema fixture migrates before container start; the env
-        # var is set only defensively, as in the conftest.
-        "TASKQ_MIGRATE_ON_START": "false",
-        "TASKQ_ENVIRONMENT": "dev",
-        "TASKQ_HEARTBEAT_INTERVAL": "0.5",
-        # The tiny command timeout keeps the cascade floor satisfied for
-        # this lease: max(0.5, 0.1) + (3 + 1) * (0.5 + 0.1) = 2.9 (the
-        # default max_heartbeat_failures of 3 means four failed cycles;
-        # see the TASKQ_MAX_HEARTBEAT_FAILURES note above).
-        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.1",
-        # 10 s, deliberately wider than the fleet's 3.0: this test's purpose
-        # is PG-restart isolation and replacement recovery, not lease
-        # tightness. long_running_job stays in flight for 30 s, and the
-        # lease is renewed only on each 0.5 s heartbeat tick, so the lease
-        # doubles as the loop-stall budget - at 3.0 s any transient stall
-        # (full-tier Docker load) reclaimed the live attempt mid-run and
-        # produced a third ``started`` effect. 10 s keeps the reclaim path
-        # the test asserts on (the lease expires during the ~22 s outage)
-        # while making a mid-run stall-reclaim need a >10 s stall. See the
-        # module docstring's lease-margin arithmetic.
-        "TASKQ_LOCK_LEASE": "10.0",
-        # Watchdog off: this test drives heartbeat-failure isolation, not
-        # the loop-lag detectors. (The 10 s lease could now host a coherent
-        # lag budget, but arming the watchdog would add a second isolation
-        # path the test does not assert on.)
-        "TASKQ_WATCHDOG_ENABLED": "false",
-        "TASKQ_CANCELLATION_GRACE_PERIOD": "1.0",
-        "TASKQ_CLEANUP_GRACE_PERIOD": "1.0",
-        "TASKQ_TERMINATION_GRACE_PERIOD": "15.0",
-        "TASKQ_SWEEP_INTERVAL": "2.0",
-        "TASKQ_QUEUE_DEPTH_INTERVAL": "2.0",
-        "TASKQ_RESERVATION_SLOTS_INTERVAL": "2.0",
-        "TASKQ_STRANDED_JOBS_INTERVAL": "2.0",
-    }
+    return build_e2e_worker_env(
+        pg_dsn=chaos_pg.network_dsn,
+        redis_url=f"{dragonfly.network_url}/{chaos_schema.redis_db}",
+        schema_name=chaos_schema.schema_name,
+        TASKQ_LOCK_LEASE="10.0",
+    )
 
 
 @pytest_asyncio.fixture
@@ -667,3 +645,172 @@ async def test_pg_restart_isolates_worker_and_recovers_on_replacement(
         handle.job_id,
     )
     assert status == "succeeded"
+
+
+class _LoadedHeartbeatTx:
+    """Minimal transaction double adding bounded per-round-trip latency."""
+
+    def __init__(self, latency_s: float) -> None:
+        self._latency_s = latency_s
+
+    async def start(self) -> None:
+        await asyncio.sleep(self._latency_s)
+
+    async def commit(self) -> None:
+        await asyncio.sleep(self._latency_s)
+
+    async def rollback(self) -> None:
+        await asyncio.sleep(self._latency_s)
+
+
+class _LoadedHeartbeatConn:
+    """Heartbeat connection double modelling loaded-CI / disk-backed PG
+    statement latency (~150 ms across a 6-round-trip tick)."""
+
+    def __init__(self, per_op_s: float) -> None:
+        self._per_op_s = per_op_s
+        self.terminated = False
+
+    def transaction(self) -> _LoadedHeartbeatTx:
+        return _LoadedHeartbeatTx(self._per_op_s)
+
+    async def execute(self, sql: str, *args: object) -> str:
+        await asyncio.sleep(self._per_op_s)
+        return "UPDATE 1"
+
+    async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+        await asyncio.sleep(self._per_op_s)
+        return {
+            "renewed_count": 1,
+            "skipped_count": 0,
+            "skipped_at_risk_count": 0,
+            "skipped_safe_count": 0,
+            "skipped_min_remaining_s": None,
+        }
+
+    async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+        await asyncio.sleep(self._per_op_s)
+        return []
+
+    async def close(self) -> None:
+        return None
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+
+class _LoadedHeartbeatPool:
+    """Pool double returning fresh ``_LoadedHeartbeatConn`` instances."""
+
+    def __init__(self, per_op_s: float) -> None:
+        self._per_op_s = per_op_s
+        self.conns: list[_LoadedHeartbeatConn] = []
+
+    @asynccontextmanager
+    async def acquire(
+        self,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire(timeout=...) signature.
+    ) -> AsyncGenerator[_LoadedHeartbeatConn, None]:
+        conn = _LoadedHeartbeatConn(self._per_op_s)
+        self.conns.append(conn)
+        yield conn
+
+
+def test_e2e_worker_env_rejects_incoherent_timing_overrides() -> None:
+    """The shared builder rejects an override that violates the cascade floor."""
+    from dotenvmodel import ValidationError
+
+    with pytest.raises(ValidationError, match="lock_lease"):
+        build_e2e_worker_env(
+            pg_dsn="postgresql://taskq:taskq@pg:5432/taskq",
+            redis_url="redis://dragonfly:6379/1",
+            schema_name="te_invalid_timing",
+            TASKQ_LOCK_LEASE="4.0",
+        )
+
+
+async def test_chaos_worker_env_survives_loaded_runner_heartbeat_latency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chaos worker env (validated via dotenvmodel ``WorkerSettings``) must
+    sustain healthy 150 ms heartbeat transactions on a loaded CI runner /
+    disk-backed Postgres without tripping ``heartbeat-tick-budget`` and
+    self-isolating."""
+    import taskq.worker.heartbeat as hb_mod
+    from taskq.settings import WorkerSettings
+    from taskq.worker.deps import WorkerDeps
+    from taskq.worker.heartbeat import heartbeat_loop
+    from tests.conftest import _FakePool
+
+    env = _worker_env(
+        ChaosPg(
+            container=Any,  # type: ignore[arg-type]  # Why: this in-process pin reads only network_dsn.
+            host_dsn="postgresql://taskq:taskq@127.0.0.1:5432/taskq",
+            network_dsn="postgresql://taskq:taskq@pg-restart:5432/taskq",
+        ),
+        E2EDragonfly(
+            host_url="redis://127.0.0.1:6379",
+            network_url="redis://dragonfly:6379",
+        ),
+        ChaosSchema(
+            schema_name="tpr_budget_pin",
+            host_dsn="postgresql://taskq:taskq@127.0.0.1:5432/taskq",
+            redis_db=1,
+        ),
+    )
+    settings = WorkerSettings.load_from_dict(env)
+
+    # 6 operations per tick (BEGIN + 4 DML/probe statements + COMMIT) at 25 ms
+    # each = 150 ms total tick latency: healthy under the 500 ms heartbeat
+    # interval and well inside the 500 ms e2e fleet command budget.
+    pool = _LoadedHeartbeatPool(per_op_s=0.025)
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=_FakePool(),  # type: ignore[arg-type]  # Why: unused by heartbeat_loop.
+        heartbeat_pool=pool,  # type: ignore[arg-type]  # Why: duck-typed asyncpg pool boundary.
+        worker_pool=_FakePool(),  # type: ignore[arg-type]  # Why: unused by heartbeat_loop.
+        notify_conn=None,
+        leader_conn=None,
+    )
+    # Keep every beat on the full six-round-trip path, not just the opening
+    # beat before the idle-window settles.
+    deps.active_jobs.mark_enqueued(new_uuid(), 1)
+
+    shutdown = asyncio.Event()
+    isolate_calls: list[int] = []
+    healthy_beats = 0
+
+    async def _fake_isolate(
+        iso_deps: WorkerDeps, worker_id: object, iso_shutdown: asyncio.Event
+    ) -> None:
+        isolate_calls.append(iso_deps.heartbeat_failures)
+        iso_shutdown.set()
+
+    orig_update = hb_mod.update_heartbeat_consecutive_failures
+
+    def _track_beats(worker_id: str, count: int) -> None:
+        nonlocal healthy_beats
+        orig_update(worker_id, count)
+        if count == 0:
+            healthy_beats += 1
+            if healthy_beats >= 4:
+                shutdown.set()
+
+    monkeypatch.setattr(hb_mod, "isolate_self", _fake_isolate)
+    monkeypatch.setattr(hb_mod, "update_heartbeat_consecutive_failures", _track_beats)
+
+    await asyncio.wait_for(heartbeat_loop(deps, new_uuid(), shutdown), timeout=10.0)
+
+    assert not isolate_calls, (
+        f"worker self-isolated on healthy 150 ms heartbeat ticks "
+        f"(heartbeat_command_timeout={settings.heartbeat_command_timeout}s, "
+        f"failures={deps.heartbeat_failures}, "
+        f"terminated_conns={sum(c.terminated for c in pool.conns)})"
+    )
+    assert deps.heartbeat_failures == 0
+    assert healthy_beats == 4
+    assert not any(conn.terminated for conn in pool.conns), (
+        "a healthy tick hit the command budget and recovered later; the scenario "
+        "requires every 150 ms transaction to commit without a budget cut"
+    )

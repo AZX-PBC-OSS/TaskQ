@@ -73,6 +73,7 @@ from .conftest import (
     _flushdb,
     _next_redis_db,
     _probe_pg,
+    build_e2e_worker_env,
     running_worker,
 )
 
@@ -195,33 +196,22 @@ def _worker_env(
     chaos_pg: ChaosPg, e2e_dragonfly: E2EDragonfly, chaos_schema: ChaosSchema
 ) -> dict[str, str]:
     """Worker env with minimal grace periods and a tight watchdog deadline."""
-    return {
-        "TASKQ_PG_DSN": chaos_pg.network_dsn,
-        "TASKQ_REDIS_URL": f"{e2e_dragonfly.network_url}/{chaos_schema.redis_db}",
-        "TASKQ_SCHEMA_NAME": chaos_schema.schema_name,
-        "TASKQ_QUEUES": "e2e",
-        "TASKQ_MIGRATE_ON_START": "false",
-        "TASKQ_ENVIRONMENT": "dev",
-        "TASKQ_HEARTBEAT_INTERVAL": "0.5",
-        # The tiny command timeout keeps the cascade floor
-        # satisfied for this lease: 4 * (0.5 + 2 * 0.1) = 2.8.
-        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.1",
-        # Lease and lag budget sized so the shutdown-deadline detector (the
-        # subject of this test, tripping at termination_grace 5.01s) wins
-        # any race with the lag detector: 6.0 + 0.5 < 8.0 keeps the
-        # lag-lease invariant, and 6.0 > 5.01 keeps a loop blocked by the
-        # close hang under detector 1's deadline, not detector 4's.
-        "TASKQ_LOCK_LEASE": "8.0",
-        "TASKQ_WATCHDOG_LOOP_LAG_BUDGET": "6.0",
-        "TASKQ_CANCELLATION_GRACE_PERIOD": "0",
-        "TASKQ_CLEANUP_GRACE_PERIOD": "0",
-        "TASKQ_TERMINATION_GRACE_PERIOD": "5.01",
-        "TASKQ_WATCHDOG_DUMP_INTERVAL": "0.5",
-        "TASKQ_SWEEP_INTERVAL": "2.0",
-        "TASKQ_QUEUE_DEPTH_INTERVAL": "2.0",
-        "TASKQ_RESERVATION_SLOTS_INTERVAL": "2.0",
-        "TASKQ_STRANDED_JOBS_INTERVAL": "2.0",
-    }
+    # Lease and lag budget sized so the shutdown-deadline detector (the
+    # subject of this test, tripping at termination_grace 5.01s) wins
+    # any race with the lag detector: 6.0 + 0.5 < 8.0 keeps the
+    # lag-lease invariant, and 6.0 > 5.01 keeps a loop blocked by the
+    # close hang under detector 1's deadline, not detector 4's.
+    return build_e2e_worker_env(
+        pg_dsn=chaos_pg.network_dsn,
+        redis_url=f"{e2e_dragonfly.network_url}/{chaos_schema.redis_db}",
+        schema_name=chaos_schema.schema_name,
+        TASKQ_WATCHDOG_ENABLED="true",
+        TASKQ_WATCHDOG_LOOP_LAG_BUDGET="6.0",
+        TASKQ_CANCELLATION_GRACE_PERIOD="0",
+        TASKQ_CLEANUP_GRACE_PERIOD="0",
+        TASKQ_TERMINATION_GRACE_PERIOD="5.01",
+        TASKQ_WATCHDOG_DUMP_INTERVAL="0.5",
+    )
 
 
 @pytest_asyncio.fixture
@@ -366,34 +356,23 @@ def _reap_gate_worker_env(
     lag-lease invariant (6.0 + 0.5 < 8.0) and the lease above 4 x
     heartbeat.
     """
-    return {
-        "TASKQ_PG_DSN": chaos_pg.network_dsn,
-        "TASKQ_REDIS_URL": f"{e2e_dragonfly.network_url}/{chaos_schema.redis_db}",
-        "TASKQ_SCHEMA_NAME": chaos_schema.schema_name,
-        "TASKQ_QUEUES": "e2e",
-        "TASKQ_MIGRATE_ON_START": "false",
-        "TASKQ_ENVIRONMENT": "dev",
-        "TASKQ_HEARTBEAT_INTERVAL": "0.5",
-        # The tiny command timeout keeps the cascade floor
-        # satisfied for this lease: 4 * (0.5 + 2 * 0.1) = 2.8.
-        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.1",
-        "TASKQ_LOCK_LEASE": "8.0",
-        "TASKQ_WATCHDOG_LOOP_LAG_BUDGET": "6.0",
+    return build_e2e_worker_env(
+        pg_dsn=chaos_pg.network_dsn,
+        redis_url=f"{e2e_dragonfly.network_url}/{chaos_schema.redis_db}",
+        schema_name=chaos_schema.schema_name,
+        TASKQ_WATCHDOG_ENABLED="true",
+        TASKQ_WATCHDOG_LOOP_LAG_BUDGET="6.0",
         # the check interval explicit (the holdmap-fixes lane's validation
         # fix: warn must be > check — the warning-storm lattice; 0.5
         # keeps the detector clear of its own cadence and the ladder
         # warn(1.0) < budget stays the tier-1-before-tier-2 shape)
-        "TASKQ_WATCHDOG_CHECK_INTERVAL": "0.5",
-        "TASKQ_WATCHDOG_LOOP_LAG_WARN_BUDGET": "1.0",
-        "TASKQ_CANCELLATION_GRACE_PERIOD": "0",
-        "TASKQ_CLEANUP_GRACE_PERIOD": "0",
-        "TASKQ_TERMINATION_GRACE_PERIOD": "8.01",
-        "TASKQ_WATCHDOG_DUMP_INTERVAL": "0.5",
-        "TASKQ_SWEEP_INTERVAL": "2.0",
-        "TASKQ_QUEUE_DEPTH_INTERVAL": "2.0",
-        "TASKQ_RESERVATION_SLOTS_INTERVAL": "2.0",
-        "TASKQ_STRANDED_JOBS_INTERVAL": "2.0",
-    }
+        TASKQ_WATCHDOG_CHECK_INTERVAL="0.5",
+        TASKQ_WATCHDOG_LOOP_LAG_WARN_BUDGET="1.0",
+        TASKQ_CANCELLATION_GRACE_PERIOD="0",
+        TASKQ_CLEANUP_GRACE_PERIOD="0",
+        TASKQ_TERMINATION_GRACE_PERIOD="8.01",
+        TASKQ_WATCHDOG_DUMP_INTERVAL="0.5",
+    )
 
 
 @pytest_asyncio.fixture

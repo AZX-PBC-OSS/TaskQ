@@ -68,6 +68,7 @@ async def e2e_schema(
         _e2e_schema_name,
         _flushdb,
         _next_redis_db,
+        build_e2e_worker_env,
     )
 
     schema = _e2e_schema_name(request)
@@ -97,45 +98,12 @@ async def e2e_schema(
 
     await asyncio.to_thread(_flushdb, f"{e2e_dragonfly.host_url}/{redis_db}")
 
-    worker_env = {
-        "TASKQ_PG_DSN": e2e_pg.network_dsn,
-        "TASKQ_REDIS_URL": f"{e2e_dragonfly.network_url}/{redis_db}",
-        "TASKQ_SCHEMA_NAME": schema,
-        "TASKQ_QUEUES": "e2e,e2e_capped",
-        "TASKQ_MIGRATE_ON_START": "false",
-        "TASKQ_ENVIRONMENT": "dev",
-        "TASKQ_HEARTBEAT_INTERVAL": "0.5",
-        # The tiny command timeout keeps the cascade floor
-        # satisfied for this lease: 4 * (0.5 + 2 * 0.1) = 2.8.
-        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.1",
-        # 8 s, widened from 3.0 for the same reason the fleet conftest
-        # widened its lease (and pg_restart_chaos its own to 10 s): the
-        # lease is the loop-stall budget for in-flight jobs. Every 0.5 s
-        # heartbeat tick re-records lock_expires_at = now + lease for
-        # running jobs, and the leader sweep (2 s interval) reclaims any
-        # running job whose lock expired - so a transient worker-loop
-        # stall longer than the lease (full-tier Docker load) reclaims
-        # the live attempt mid-run. Here each capped_worker job sleeps
-        # ~1 s and the five jobs run as 3 waves (~3 s of in-flight
-        # work), and the strict count assertions below (started == 5,
-        # finished == 5) cannot tolerate a mid-run reclaim: a reclaimed
-        # attempt burns a retry and can duplicate or drop effects, which
-        # is the same flake class the fleet widening fixed. Nothing the
-        # cap assertions measure depends on lease tightness - max
-        # concurrency and total time are timing-independent of the lease
-        # - so the wider lease costs nothing. The reservation-slot lease
-        # on the ConcurrencyReservation below is a different mechanism
-        # (slots are re-acquired per attempt) and stays at 3 s.
-        "TASKQ_LOCK_LEASE": "8.0",
-        # Watchdog off: this test drives dispatch caps, not the
-        # detectors. (The 8 s lease could host a coherent lag budget -
-        # the watchdog modules run exactly that - but arming it here
-        # would add an isolation path no cap assertion depends on.)
-        "TASKQ_WATCHDOG_ENABLED": "false",
-        "TASKQ_CANCELLATION_GRACE_PERIOD": "1.0",
-        "TASKQ_CLEANUP_GRACE_PERIOD": "1.0",
-        "TASKQ_TERMINATION_GRACE_PERIOD": "15.0",
-    }
+    worker_env = build_e2e_worker_env(
+        pg_dsn=e2e_pg.network_dsn,
+        redis_url=f"{e2e_dragonfly.network_url}/{redis_db}",
+        schema_name=schema,
+        queues="e2e,e2e_capped",
+    )
 
     yield E2ESchema(
         schema_name=schema,

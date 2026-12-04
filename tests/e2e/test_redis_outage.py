@@ -70,6 +70,7 @@ from .conftest import (
     E2EWorker,
     _flushdb,
     _next_redis_db,
+    build_e2e_worker_env,
     running_worker,
 )
 
@@ -236,30 +237,11 @@ def _worker_env(
     chaos_schema: ChaosSchema,
 ) -> dict[str, str]:
     """Standard e2e worker env pointed at the chaos PG + Dragonfly."""
-    return {
-        "TASKQ_PG_DSN": e2e_pg.network_dsn,
-        "TASKQ_REDIS_URL": f"{chaos_schema.dragonfly_network_url}/{chaos_schema.redis_db}",
-        "TASKQ_SCHEMA_NAME": chaos_schema.schema_name,
-        "TASKQ_QUEUES": "e2e",
-        "TASKQ_MIGRATE_ON_START": "false",
-        "TASKQ_ENVIRONMENT": "dev",
-        "TASKQ_HEARTBEAT_INTERVAL": "0.5",
-        # The tiny command timeout keeps the cascade floor
-        # satisfied for this lease: 4 * (0.5 + 2 * 0.1) = 2.8.
-        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.1",
-        "TASKQ_LOCK_LEASE": "3.0",
-        # Watchdog off: this test drives Redis-outage degradation, not the
-        # detectors; the 3s lease cannot host a lag budget that is both
-        # inside the lease and above the check interval.
-        "TASKQ_WATCHDOG_ENABLED": "false",
-        "TASKQ_CANCELLATION_GRACE_PERIOD": "1.0",
-        "TASKQ_CLEANUP_GRACE_PERIOD": "1.0",
-        "TASKQ_TERMINATION_GRACE_PERIOD": "15.0",
-        "TASKQ_SWEEP_INTERVAL": "2.0",
-        "TASKQ_QUEUE_DEPTH_INTERVAL": "2.0",
-        "TASKQ_RESERVATION_SLOTS_INTERVAL": "2.0",
-        "TASKQ_STRANDED_JOBS_INTERVAL": "2.0",
-    }
+    return build_e2e_worker_env(
+        pg_dsn=e2e_pg.network_dsn,
+        redis_url=f"{chaos_schema.dragonfly_network_url}/{chaos_schema.redis_db}",
+        schema_name=chaos_schema.schema_name,
+    )
 
 
 @pytest_asyncio.fixture
