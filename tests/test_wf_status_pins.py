@@ -32,6 +32,7 @@ from taskq.workflows._status import (
 )
 from taskq.workflows._sweep import sweep_join_rederive
 from taskq.workflows.engine import finalize_node
+from tests._pg_visibility import vacuum_until_all_visible
 from tests._wf_fixtures import (
     RedLog,
     claim_view,
@@ -661,6 +662,10 @@ async def test_rollup_cost_gate_index_driven(
     n_flows = 50
     n_nodes = 800
 
+    # Durable commits first: the shared cluster runs synchronous_commit=off,
+    # and VACUUM cannot set the hint bits that make these pages all-visible
+    # until every commit record is WAL-flushed.
+    await wf_conn.execute("SET synchronous_commit = on")
     # production's fleet table is mostly not workflow rows — this is what makes
     # the plan assert honest (a seq scan must traverse this to find the
     # measured run).
@@ -712,10 +717,11 @@ async def test_rollup_cost_gate_index_driven(
             flow_id,
         )
 
-    # the vacuumed table (index scans need the visibility map; a freshly-seeded
-    # table heap-visits every row — the two measurements both recorded, the
-    # argument in the artifact).
-    await wf_conn.execute("VACUUM (ANALYZE)")
+    # The seeded tables are vacuumed (index scans need the visibility map; a
+    # freshly-seeded table heap-visits every row — the two measurements both
+    # recorded, the argument in the artifact).
+    await vacuum_until_all_visible(wf_conn, wf_schema, "jobs")
+    await vacuum_until_all_visible(wf_conn, wf_schema, "wf_edge")
 
     # No seq scan of jobs OR wf_edge in any status read: the flow-scoped
     # rollup, per-node read and maintenance leg, plus the fleet gauge's

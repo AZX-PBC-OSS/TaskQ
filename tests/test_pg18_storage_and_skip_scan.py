@@ -49,8 +49,11 @@ already due.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import inspect
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -63,6 +66,7 @@ from taskq.constants import _IDENT_RE
 from taskq.worker._leader_shared import (
     _QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: pinning the production statement, not a copy that could drift from it.
 )
+from tests._pg_visibility import pages_holding_tuples, vacuum_until_all_visible
 
 pytestmark = pytest.mark.integration
 
@@ -233,18 +237,18 @@ async def due_backlog_schema(pg_dsn: str) -> AsyncIterator[tuple[str, str]]:
     The gauge's plan is a cost decision, so the fixture owns the state it is
     decided from: autovacuum is off for this table (the tuning's aggressive
     ``autovacuum_analyze_scale_factor`` would otherwise be free to re-sample
-    it behind the fixture's back), the loads commit durably and the table is
-    VACUUMed so the visibility map completes - the shared test cluster runs
-    async commit, and without the map the index-only plan is priced as
-    heap-fetching (the same discipline as tests/test_index_audit.py's
-    fixture). The map and row count are asserted before the plan check, so
-    a precondition failure says so instead of surfacing as a mysterious
-    plan change.
+    it behind the fixture's back), the loads commit durably and
+    ``vacuum_until_all_visible`` completes the visibility map - the shared
+    test cluster runs async commit, and without the map the index-only plan
+    is priced as heap-fetching (the same discipline as tests/test_index_audit.py's
+    fixture). The map is asserted before the plan check, so a precondition
+    failure says so instead of surfacing as a mysterious plan change.
 
-    The schema lives in its own database: another connection's open snapshot
-    in the SAME database deterministically blocks ``VACUUM`` from marking
-    pages all-visible, so a co-resident module fixture would silently defeat
-    the precondition above. A snapshot in another database never does.
+    The schema lives in its own database: the helper waits out transient
+    same-database snapshots (a background ``autoanalyze`` on the catalogs
+    ``apply_pending`` dirties), but a co-resident module fixture's long-lived
+    snapshot would outlast its bounded wait, and in another database such a
+    snapshot never pins this one's ``OldestXmin`` at all.
     """
     database = f"pg18_gauge_{new_base62()}".lower()
     schema = f"pg18_gauge_{new_base62()}".lower()
@@ -288,25 +292,10 @@ async def due_backlog_schema(pg_dsn: str) -> AsyncIterator[tuple[str, str]]:
             "3, 'transient' "
             "FROM generate_series(1, 200000) g"
         )
-        await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
-        map_row = await conn.fetchrow(
-            f"""
-            SELECT c.relpages, c.relallvisible,
-                   (SELECT count(*) FROM "{schema}".jobs) AS row_count
-            FROM pg_class c
-            WHERE c.oid = $1::regclass
-            """,
-            f'"{schema}".jobs',
-        )
-        assert map_row is not None
-        assert int(map_row["row_count"]) == 300_000, (
-            f"the seed did not land whole: {map_row['row_count']} rows, expected 300000"
-        )
-        pages, visible = int(map_row["relpages"]), int(map_row["relallvisible"])
-        assert visible >= pages - 1, (
-            f"the seeded jobs table is not all-visible ({visible}/{pages} pages): the "
-            "plan below would be priced with heap fetches, not as the index-only "
-            "skip scan this pin is about"
+        await vacuum_until_all_visible(conn, schema, "jobs")
+        row_count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')
+        assert row_count == 300_000, (
+            f"the seed did not land whole: {row_count} rows, expected 300000"
         )
         yield gauge_dsn, schema
     finally:
@@ -610,6 +599,117 @@ async def test_due_depth_gauge_is_served_by_dispatch_skip_scan(
     assert isinstance(searches, int) and searches > 1, (
         f"expected a skip scan (Index Searches > 1), got {searches!r}:\n{plan_json}"
     )
+
+
+async def test_due_backlog_schema_reaches_all_visible_despite_transient_same_db_snapshot(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``due_backlog_schema`` still yields an all-visible ``jobs`` table when a
+    concurrent same-database snapshot (such as PostgreSQL's background
+    autoanalyze worker scanning freshly migrated catalogs) spans the second
+    bulk load and blocks the first ``VACUUM`` pass from advancing the
+    visibility map.
+    """
+    real_connect: Callable[..., Awaitable[asyncpg.Connection]] = asyncpg.connect
+    holder_conn: asyncpg.Connection | None = None
+    holder_tx: Any = None
+    fallback_task: asyncio.Task[None] | None = None
+    holder_closed = False
+    snapshot_injected = False
+
+    async def release_holder() -> None:
+        nonlocal holder_conn, holder_tx, fallback_task, holder_closed
+        if holder_closed:
+            return
+        holder_closed = True
+        task = fallback_task
+        fallback_task = None
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        tx, conn = holder_tx, holder_conn
+        holder_tx, holder_conn = None, None
+        if tx is not None:
+            with contextlib.suppress(asyncpg.PostgresError, asyncpg.InterfaceError):
+                await tx.rollback()
+        if conn is not None:
+            with contextlib.suppress(asyncpg.PostgresError, asyncpg.InterfaceError):
+                await conn.close()
+
+    async def release_after_grace_window() -> None:
+        await asyncio.sleep(0.5)
+        await release_holder()
+
+    class _SnapshotInjectingConn:
+        def __init__(self, inner: asyncpg.Connection, target_dsn: str) -> None:
+            self._inner = inner
+            self._target_dsn = target_dsn
+            self._job_inserts = 0
+            self._vacuum_intercepted = False
+
+        async def execute(self, query: str, *args: object, **kwargs: object) -> str:
+            nonlocal holder_conn, holder_tx, fallback_task, snapshot_injected
+            stripped = query.lstrip().upper()
+            if stripped.startswith("VACUUM") and not self._vacuum_intercepted:
+                self._vacuum_intercepted = True
+                if fallback_task is not None and not fallback_task.done():
+                    fallback_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await fallback_task
+                    fallback_task = None
+                try:
+                    return await self._inner.execute(query, *args, **kwargs)
+                finally:
+                    await release_holder()
+
+            result = await self._inner.execute(query, *args, **kwargs)
+            if stripped.startswith("INSERT INTO") and ".JOBS " in stripped:
+                self._job_inserts += 1
+                if self._job_inserts == 1:
+                    holder_conn = await real_connect(self._target_dsn)
+                    holder_tx = holder_conn.transaction(isolation="repeatable_read")
+                    await holder_tx.start()
+                    await holder_conn.fetchval("SELECT 1")
+                    snapshot_injected = True
+                elif self._job_inserts == 2:
+                    fallback_task = asyncio.create_task(release_after_grace_window())
+            return result
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    async def intercepting_connect(dsn: str = "", *args: object, **kwargs: object) -> Any:
+        conn = await real_connect(dsn, *args, **kwargs)
+        if "/pg18_gauge_" in dsn:
+            return _SnapshotInjectingConn(conn, dsn)
+        return conn
+
+    monkeypatch.setattr(asyncpg, "connect", intercepting_connect)
+    fixture_fn: Callable[[str], AsyncGenerator[tuple[str, str], None]] = inspect.unwrap(
+        due_backlog_schema
+    )
+    gen = fixture_fn(pg_dsn)
+    try:
+        gauge_dsn, schema = await anext(gen)
+        assert snapshot_injected, "competing same-DB snapshot was never injected"
+        check_conn = await real_connect(gauge_dsn)
+        try:
+            row = await check_conn.fetchrow(
+                "SELECT relallvisible FROM pg_class WHERE oid = $1::regclass",
+                f'"{schema}".jobs',
+            )
+            assert row is not None
+            visible = int(row["relallvisible"])
+            seeded_pages = await pages_holding_tuples(check_conn, schema, "jobs")
+            assert visible >= seeded_pages, (
+                f"expected the seeded pages all-visible, got {visible}/{seeded_pages}"
+            )
+        finally:
+            await check_conn.close()
+    finally:
+        await release_holder()
+        await gen.aclose()
 
 
 def _walk(node: dict[str, Any]) -> Any:

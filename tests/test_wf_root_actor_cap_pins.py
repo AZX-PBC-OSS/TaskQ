@@ -48,7 +48,6 @@ FIFO with a claim-cursor bound, and round robin.
 from __future__ import annotations
 
 # ruff: noqa: S608  # Why: the only interpolations are {schema} (a fixture-derived identifier, not user input), the catalog-derived double-quoted {col_list}/{filler_list} column identifiers from this schema's own information_schema.columns, and the filler dict's five constant SQL literals ('wf_root_cap_filler', 'wf_root_cap_filler_q', 'pending', NULL, '{}'::jsonb); every caller value is $-bound.
-import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -77,6 +76,7 @@ from taskq.workflows import (
     loop,
     step,
 )
+from tests._pg_visibility import vacuum_until_all_visible
 
 pytestmark = pytest.mark.integration
 
@@ -543,19 +543,6 @@ _ORACLE_ROOTS = 10_000
 _ORACLE_FILLERS = 100_000
 
 
-async def _vacuum_jobs(conn: asyncpg.Connection, schema: str) -> tuple[int, int]:
-    """VACUUM the jobs table; return its (relpages, relallvisible)."""
-    await conn.execute(f'VACUUM (INDEX_CLEANUP ON) "{schema}".jobs')
-    row = await conn.fetchrow(
-        "SELECT c.relpages, c.relallvisible FROM pg_class c "
-        "JOIN pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE n.nspname = $1 AND c.relname = 'jobs'",
-        schema,
-    )
-    assert row is not None
-    return int(row["relpages"]), int(row["relallvisible"])
-
-
 @pytest.mark.parametrize("cap", [None, 5], ids=["uncapped", "capped"])
 @pytest.mark.parametrize(("mode", "sql"), _VARIANTS)
 async def test_live_roots_keep_the_claim_under_jit_above_cost(
@@ -600,6 +587,13 @@ async def test_live_roots_keep_the_claim_under_jit_above_cost(
     }
     filler_list = ", ".join(filler.get(c, f'"{c}"') for c in cols)
     try:
+        # Durable commits for the two bulk loads below: the shared cluster
+        # runs synchronous_commit=off, and a page cannot be marked
+        # all-visible before its rows' commit record is WAL-flushed. The
+        # two INSERTs commit after ``_create_runs`` already did (through
+        # ``wf_pool``, whose connections keep the cluster default), so this
+        # flush also covers those earlier commit records.
+        await wf_conn.execute("SET synchronous_commit = on")
         await wf_conn.execute(
             f'INSERT INTO "{schema}".jobs (id, {col_list}) '
             f'SELECT gen_random_uuid(), {col_list} FROM "{schema}".jobs, generate_series(1, $2) '
@@ -619,20 +613,9 @@ async def test_live_roots_keep_the_claim_under_jit_above_cost(
             "WHERE actor = 'wf' AND status = 'running' AND step_key = '__flow__'"
         )
         assert roots == _ORACLE_ROOTS, roots
-        await wf_conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
         # The estimate gap exists only on all-visible pages (where the
-        # root-blind count is index-only). A plain VACUUM can leave LP_DEAD
-        # items behind through the index-vacuum bypass.
-        relpages, relallvisible = await _vacuum_jobs(wf_conn, schema)
-        for _ in range(7):
-            if relallvisible >= relpages:
-                break
-            await asyncio.sleep(0.5)
-            relpages, relallvisible = await _vacuum_jobs(wf_conn, schema)
-        assert relallvisible >= relpages - 1, (
-            f"jobs is not all-visible ({relallvisible}/{relpages} pages) — the oracle "
-            "measures nothing on pages the index-only count cannot use"
-        )
+        # root-blind count is index-only).
+        await vacuum_until_all_visible(wf_conn, schema, "jobs")
 
         args: list[object] = [[_QUEUE], 10, worker_id, _LEASE, 2]
         if "$6" in sql:
