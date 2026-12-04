@@ -42,7 +42,7 @@ from taskq.backend.postgres import PostgresBackend
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
 from taskq.testing.actor import StubActorConfig
-from taskq.testing.pg import create_worker
+from taskq.testing.pg import create_worker, drop_schema_bounded
 from taskq.worker._consumer import consume_one_job
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.shutdown import ShutdownPhase
@@ -345,11 +345,9 @@ async def open_fleet(
             await pod.stack.aclose()
         fleet.pods.clear()
         await stack.aclose()
-        cleanup = await asyncpg.connect(str(settings.pg_dsn))
-        try:
-            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        finally:
-            await cleanup.close()
+        # Not swallowed: a DROP that times out means a leaked schema lock
+        # somewhere upstream — drop_schema_bounded surfaces it promptly.
+        await drop_schema_bounded(str(settings.pg_dsn), schema)
 
 
 def fleet_actor_config(*, max_attempts: int = 3) -> StubActorConfig:

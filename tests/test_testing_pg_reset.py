@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable, Sequence
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -15,9 +16,11 @@ from asyncpg.exceptions import (
 )
 
 from taskq._ids import new_base62, new_uuid
+from taskq.testing import pg as pg_helpers
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.pg import (
     DEFAULT_ACTORS,
+    drop_schema_bounded,
     reset_schema,
     seed_actors,
     truncate_schema,
@@ -491,3 +494,53 @@ async def test_reset_triggers_isolates_concurrent_servers_with_identical_names_a
 
     assert server_b.dropped == []
     assert server_a.dropped == [f'DROP TRIGGER "leaked_a" ON "{schema}"."jobs"']
+
+
+@pytest.mark.integration
+async def test_drop_schema_bounded_reports_a_leaked_lock_instead_of_parking_teardown(
+    pg_dsn: str,
+    clean_pg_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A schema whose lock another connection still holds must fail the drop promptly.
+
+    This is the teardown self-deadlock in miniature: a connection left holding
+    an ``AccessShareLock`` on the schema's tables makes ``DROP SCHEMA ...
+    CASCADE`` wait for it, so an unbounded teardown drop parks the worker until
+    ``pytest-timeout``'s 300s SIGALRM corrupts its unwinding. The bounded drop
+    surfaces the leaked lock instead, and the schema survives, so the failure
+    is not mistaken for a completed cleanup.
+    """
+    # The production budget is 30s; shrink it so the test proves the bound is
+    # honoured without waiting on it.
+    monkeypatch.setattr(pg_helpers, "SCHEMA_DROP_TIMEOUT_SECS", 0.5)
+    schema = f"tq_dropbounded_{new_base62()}".lower()
+    await clean_pg_conn.execute(f'CREATE SCHEMA "{schema}"')
+    await clean_pg_conn.execute(f'CREATE TABLE "{schema}".jobs (id int PRIMARY KEY)')
+
+    holder = await asyncpg.connect(pg_dsn)
+    try:
+        async with holder.transaction():
+            await holder.fetch(
+                f'SELECT * FROM "{schema}".jobs'  # noqa: S608  # Why: validated generated schema identifier; no values interpolated.
+            )
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                await drop_schema_bounded(pg_dsn, schema)
+            elapsed = time.monotonic() - started
+        # The command bound, not an outer deadline: a drop that waited on the
+        # lock instead would still be parked here.
+        assert elapsed < 10.0, f"bounded drop parked for {elapsed:.1f}s on a held lock"
+    finally:
+        await holder.close()
+
+    surviving = await clean_pg_conn.fetchval(
+        "SELECT nspname FROM pg_namespace WHERE nspname = $1", schema
+    )
+    assert surviving == schema, "a failed drop must leave the schema in place"
+
+    await drop_schema_bounded(pg_dsn, schema)
+    gone = await clean_pg_conn.fetchval(
+        "SELECT nspname FROM pg_namespace WHERE nspname = $1", schema
+    )
+    assert gone is None

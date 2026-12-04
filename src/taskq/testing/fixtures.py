@@ -121,6 +121,7 @@ from taskq.testing.pg import (
     DEFAULT_ACTORS,
     _create_worker,  # pyright: ignore[reportPrivateUsage]  # Why: _create_worker is a shared test helper published by the testing module; private prefix scopes it within the testing package.
     create_workered_running_job,
+    drop_schema_bounded,
     reset_schema,
     seed_actors,
 )
@@ -445,15 +446,11 @@ async def pg_backend_on_throwaway_schema(
         # Setup can fail after migrations but before the block yields, and pool
         # teardown can fail after it: neither path may strand the mutated schema.
         try:
-            conn = await asyncpg.connect(pg_dsn)
+            await drop_schema_bounded(pg_dsn, schema_name)
         except asyncpg.InvalidCatalogNameError:
             # The database itself is gone (the ``pg_dsn`` fixture's teardown ran
             # first): the schema went with it, so there is nothing to drop.
             return
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
-        finally:
-            await conn.close()
 
 
 async def _open_pg_backend(
@@ -563,8 +560,8 @@ async def _open_two_pg_workers(  # type: ignore[reportUnusedFunction]  # Why: mo
     does not start the leader loops, callers construct
     ``MaintenanceLeader`` themselves with different initial states.
 
-    Teardown is LIFO: per-pod ``AsyncExitStack`` pools close first,
-    then the shared stack drops the schema.
+    Teardown is LIFO on one ``AsyncExitStack``: pod B's pools close, then
+    pod A's, then the schema is dropped.
 
     Used by integration tests for two-pod races and chaos kill scenarios.
     """
@@ -628,6 +625,15 @@ async def _open_two_pg_workers(  # type: ignore[reportUnusedFunction]  # Why: mo
         await stack_a.aclose()
         raise
 
+    # One stack owns the whole unwind so the LIFO contract holds on every
+    # exit path: callbacks run in reverse push order and each runs even if
+    # an earlier one raised, so both pods' pools close (stack_b, then
+    # stack_a) before the schema drop runs last.
+    teardown = AsyncExitStack()
+    teardown.push_async_callback(drop_schema_bounded, str(settings.pg_dsn), settings.schema_name)
+    teardown.push_async_callback(stack_a.aclose)
+    teardown.push_async_callback(stack_b.aclose)
+
     try:
         # Create worker rows (both must exist before leader upsert, FK constraint)
         async with deps_a.dispatcher_pool.acquire() as conn_a:
@@ -635,28 +641,12 @@ async def _open_two_pg_workers(  # type: ignore[reportUnusedFunction]  # Why: mo
         async with deps_b.dispatcher_pool.acquire() as conn_b:
             await _create_worker(conn_b, settings.schema_name, worker_id_b)
 
-        # Shared schema-cleanup stack closes last (lifo after per-pod stacks)
-        shared_stack = AsyncExitStack()
-
-        async def _drop_schema() -> None:
-            c = await asyncpg.connect(str(settings.pg_dsn))
-            try:
-                await c.execute(f'DROP SCHEMA IF EXISTS "{settings.schema_name}" CASCADE')
-            finally:
-                await c.close()
-
-        shared_stack.push_async_callback(_drop_schema)
-
-        try:
-            yield (
-                (stack_a, deps_a, backend_a, worker_id_a),
-                (stack_b, deps_b, backend_b, worker_id_b),
-            )
-        finally:
-            await shared_stack.aclose()
+        yield (
+            (stack_a, deps_a, backend_a, worker_id_a),
+            (stack_b, deps_b, backend_b, worker_id_b),
+        )
     finally:
-        await stack_b.aclose()
-        await stack_a.aclose()
+        await teardown.aclose()
 
 
 # ── jobs_app ───────────────────────────────────────────────────────────
@@ -1036,13 +1026,9 @@ async def module_pg_schema(
     # summary with an error that names no defect. Connect failures of any other
     # shape (the cluster is down, credentials rotated) still raise.
     try:
-        conn = await asyncpg.connect(pg_dsn)
+        await drop_schema_bounded(pg_dsn, schema_name)
     except asyncpg.InvalidCatalogNameError:
         return
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
-    finally:
-        await conn.close()
 
 
 # ── Module-scoped Redis DB ──────────────────────────────────────────────

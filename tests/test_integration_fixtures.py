@@ -15,11 +15,13 @@ from __future__ import annotations
 import asyncpg
 import pytest
 
-from taskq._ids import new_uuid
+import taskq.testing.fixtures as fixture_helpers
+from taskq._ids import new_base62, new_uuid
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.jobs import make_enqueue_args
 from taskq.testing.pg import (
     DEFAULT_ACTORS,
+    drop_schema_bounded,
     seed_actors,
     truncate_schema,
 )
@@ -87,6 +89,52 @@ class TestModulePgSchema:
             assert row is not None
         finally:
             await conn.close()
+
+
+async def test_two_pg_workers_close_both_pods_before_schema_drop_when_one_close_fails(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pod teardown failure must not invert or truncate the remaining unwind."""
+
+    class ExpectedPodCloseError(Exception):
+        pass
+
+    schema = f"tq_two_pg_{new_base62()}".lower()
+    real_drop = drop_schema_bounded
+    both_pods_closed_at_drop = False
+
+    async def observing_drop(dsn: str, schema_name: str) -> None:
+        nonlocal both_pods_closed_at_drop
+        pools_closing = all(
+            pool.is_closing()
+            for deps in (deps_a, deps_b)
+            for pool in (deps.dispatcher_pool, deps.heartbeat_pool, deps.worker_pool)
+        )
+        connections_closed = all(
+            conn is None or conn.is_closed()
+            for deps in (deps_a, deps_b)
+            for conn in (deps.notify_conn, deps.leader_conn)
+        )
+        both_pods_closed_at_drop = pools_closing and connections_closed
+        await real_drop(dsn, schema_name)
+
+    async def fail_pod_b_close() -> None:
+        raise ExpectedPodCloseError
+
+    monkeypatch.setattr(fixture_helpers, "drop_schema_bounded", observing_drop)
+    with pytest.raises(ExpectedPodCloseError):
+        async with fixture_helpers._open_two_pg_workers(pg_dsn, schema=schema) as (
+            (_stack_a, deps_a, _backend_a, _worker_id_a),
+            (stack_b, deps_b, _backend_b, _worker_id_b),
+        ):
+            # This callback unwinds first within pod B and raises. Both pod
+            # stacks must still release their resources before the drop.
+            stack_b.push_async_callback(fail_pod_b_close)
+
+    assert both_pods_closed_at_drop, (
+        "schema cleanup ran before both pods closed, or pod B's failure skipped pod A"
+    )
 
 
 # ── module_redis_url is module-scoped ──────────────────────────

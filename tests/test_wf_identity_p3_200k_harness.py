@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncGenerator, Sequence
 from typing import Any, cast
 
@@ -288,6 +289,204 @@ async def test_inner_timeout_cancels_and_awaits_all_step_tasks_before_teardown(
         "running when teardown began closing pools after inner timeout"
     )
     assert not remaining, f"{len(remaining)} step tasks remained pending after _exercise"
+
+
+#: Whole-drive bound for the prepare-cancellation regression: ``_exercise``'s
+#: setup (a fresh schema's migrations plus two pod opens), the cancelled
+#: orchestration, and teardown. A healthy drive finishes in well under a second,
+#: but the bound must not race a loaded runner's setup, so it is generous rather
+#: than tight; what it exists to catch is a leaked schema lock colliding with
+#: ``open_fleet``'s ``DROP SCHEMA ... CASCADE``, which otherwise parks until the
+#: outer ``pytest-timeout`` (300s suite-wide, 60s for this module's gate run).
+_EXERCISE_DRIVE_GUARD_S = 30.0
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group("wf_identity_p3_harness")
+async def test_inner_timeout_during_control_prepare_does_not_deadlock_teardown(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_workflow_registry: None,
+) -> None:
+    """When the inner timeout cancels ``orchestrate()`` right after asyncpg's
+    uncached ``prepare`` (``Parse + Describe + Flush`` without ``Sync``) on the
+    root-status query, PostgreSQL holds an ``AccessShareLock`` on ``jobs`` in
+    an implicit extended-query transaction until that connection syncs or
+    closes.
+
+    ``_exercise`` teardown must not self-deadlock by running ``open_fleet``'s
+    ``DROP SCHEMA ... CASCADE`` while the pool connection the cancellation hit
+    is still open and holding that lock: teardown must close the pool (bounded)
+    before the DROP, so ``PoolConnectionHolder.release`` resets or terminates
+    the wedged connection instead of the DROP waiting on it.
+    """
+    baseline = frozenset(asyncio.all_tasks())
+    previous_log_disable = logging.root.manager.disable
+    prepare_completed = asyncio.Event()
+    prepare_intercepted = False
+    real_wait_for = asyncio.wait_for
+    real_timeout = asyncio.timeout
+    real_connect = asyncpg.connect
+    real_get_statement = asyncpg.Connection._get_statement  # pyright: ignore[reportAttributeAccessIssue]  # Why: asyncpg stubs omit the internal prepare/execute boundary needed to align cancellation between Parse+Describe+Flush and Sync.
+    real_introspect_types = asyncpg.Connection._introspect_types  # pyright: ignore[reportAttributeAccessIssue]  # Why: same extended-query boundary between prepare and type-introspection Sync.
+    opened_conns: list[asyncpg.Connection] = []
+    preparing_status_conns: set[asyncpg.Connection] = set()
+
+    async def tracking_connect(*args: Any, **kwargs: Any) -> asyncpg.Connection:
+        conn = await real_connect(*args, **kwargs)
+        opened_conns.append(conn)
+        return conn
+
+    async def intercept_introspect_types(
+        self: asyncpg.Connection, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal prepare_intercepted
+        if not prepare_intercepted and self in preparing_status_conns:
+            prepare_intercepted = True
+            prepare_completed.set()
+            # Hold until shortened_wait_for delivers the inner timeout right
+            # after Parse+Describe+Flush and before _introspect_types sends Sync.
+            await asyncio.Event().wait()
+        return await real_introspect_types(self, *args, **kwargs)
+
+    async def intercept_get_statement(
+        self: asyncpg.Connection, query: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal prepare_intercepted
+        is_status_query = not prepare_intercepted and "SELECT status FROM" in query
+        if is_status_query:
+            preparing_status_conns.add(self)
+        try:
+            stmt = await real_get_statement(self, query, *args, **kwargs)
+        finally:
+            preparing_status_conns.discard(self)
+        if is_status_query and not prepare_intercepted:
+            # Fallback if status is ever a built-in type (no introspection):
+            # cancel before bind_execute sends Sync.
+            prepare_intercepted = True
+            prepare_completed.set()
+            await asyncio.Event().wait()
+        return stmt
+
+    async def blocked_step(
+        self: FlowRunner,
+        flow_id: Any,
+        row: asyncpg.Record,
+        *,
+        attempt: int,
+        claim_epoch: int,
+        run_priority: int | None = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
+        cancel_state: CancelCarrier | None = None,
+        admission_refusal: Exception | None = None,
+    ) -> Any:
+        del self, flow_id, row, attempt, claim_epoch, run_priority
+        del flow_input, cancel_state, admission_refusal
+        await asyncio.Event().wait()
+        return "succeeded"
+
+    async def shortened_wait_for(aw: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(aw, "__name__", None) == "orchestrate":
+            async with real_timeout(15.0) as cm:
+
+                async def _cancel_after_prepare() -> None:
+                    await prepare_completed.wait()
+                    cm.reschedule(asyncio.get_running_loop().time())
+
+                trigger = asyncio.create_task(_cancel_after_prepare())
+                try:
+                    return await aw
+                finally:
+                    trigger.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await trigger
+        return await real_wait_for(aw, *args, **kwargs)
+
+    @contextlib.asynccontextmanager
+    async def shortened_timeout(delay: float | None) -> AsyncGenerator[None]:
+        if delay is None or delay <= 60:
+            async with real_timeout(delay):
+                yield
+            return
+        async with real_timeout(15.0) as cm:
+
+            async def _cancel_after_prepare() -> None:
+                await prepare_completed.wait()
+                cm.reschedule(asyncio.get_running_loop().time())
+
+            trigger = asyncio.create_task(_cancel_after_prepare())
+            try:
+                yield
+            finally:
+                trigger.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await trigger
+
+    monkeypatch.setattr(asyncpg, "connect", tracking_connect)
+    monkeypatch.setattr(asyncpg.Connection, "_get_statement", intercept_get_statement)
+    monkeypatch.setattr(asyncpg.Connection, "_introspect_types", intercept_introspect_types)
+    monkeypatch.setattr(FlowRunner, "run_fleet_claimed_step", blocked_step)
+    patch_ns(
+        monkeypatch,
+        identity_200k,
+        "asyncio",
+        wait_for=shortened_wait_for,
+        timeout=shortened_timeout,
+    )
+
+    timed_out = False
+    drive_overran = False
+    log_disable_after_exercise: int | None = None
+    remaining: list[asyncio.Task[Any]] = []
+
+    async def _run_exercise() -> None:
+        nonlocal timed_out
+        try:
+            await identity_200k._exercise(pg_dsn, _ONE_PAGE)
+        except ExceptionGroup as exc_group:
+            # Match only the TaskGroup-wrapped inner TimeoutError; a bare
+            # TimeoutError escaping from teardown (e.g. a bounded DROP SCHEMA
+            # failing against a pool connection still wedged mid-prepare) must not pass.
+            matched, rest = exc_group.split(TimeoutError)
+            if rest is not None:
+                raise
+            timed_out = matched is not None
+
+    try:
+        try:
+            await real_wait_for(_run_exercise(), timeout=_EXERCISE_DRIVE_GUARD_S)
+        except TimeoutError:
+            drive_overran = True
+    finally:
+        log_disable_after_exercise = logging.root.manager.disable
+        logging.disable(previous_log_disable)
+        for conn in opened_conns:
+            if not conn.is_closed():
+                with contextlib.suppress(BaseException):
+                    await real_wait_for(conn.close(), timeout=2.0)
+        remaining = _live_step_tasks(baseline)
+        for task in remaining:
+            task.cancel()
+        for task in remaining:
+            with contextlib.suppress(BaseException):
+                await task
+
+    assert prepare_intercepted, (
+        "orchestrate() never executed its root-status SELECT through asyncpg._get_statement"
+    )
+    assert not drive_overran, (
+        f"_exercise ran past the {_EXERCISE_DRIVE_GUARD_S}s drive bound after the inner timeout "
+        "cancelled orchestrate() between Parse+Describe+Flush and Sync. Teardown parking on a "
+        "leaked schema lock is the failure this bound exists to catch: a connection still open "
+        "holding AccessShareLock on jobs while fleet_resources.aclose() waits on "
+        "DROP SCHEMA ... CASCADE. If the drive was merely slow, widen the bound rather than "
+        "hunt a lock."
+    )
+    assert timed_out, "inner orchestration timeout did not surface as ExceptionGroup(TimeoutError)"
+    assert log_disable_after_exercise == previous_log_disable, (
+        "_exercise leaked its logging.disable(INFO) suppression into the next test"
+    )
+    assert not remaining, f"{len(remaining)} tasks remained pending after _exercise"
 
 
 def _pending_named(name: str) -> list[asyncio.Task[Any]]:

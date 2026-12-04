@@ -74,7 +74,7 @@ them from the defining module:
 | `taskq.testing.in_memory` | `BACKEND_PROTOCOL_VERSION`, `PassthroughPayload`, `StubFn`, `decode_batch_cursor`, `decode_cursor`, `encode_batch_cursor`, `encode_cursor`, `wait_for_batch` |
 | `taskq.testing.assertions` | `plain_cli_output` (strip ANSI/collapse whitespace for CLI-output assertions), `wait_for_condition` (poll a predicate with test-failure semantics) |
 | `taskq.testing.jobs` | `enqueue_and_dispatch_memory` (enqueue + dispatch against an `InMemoryBackend`), `enqueue_and_dispatch_pg` (same against a PG backend) |
-| `taskq.testing.pg` | `ROW_VISIT_COUNTER_ROLE` (role the row-visit probe runs as), `RowVisitCounter`, `install_row_visit_counter`, `read_row_visits` |
+| `taskq.testing.pg` | `ROW_VISIT_COUNTER_ROLE` (role the row-visit probe runs as), `SCHEMA_DROP_TIMEOUT_SECS` (command budget for a teardown schema drop), `RowVisitCounter`, `drop_schema_bounded` (drop a schema `CASCADE` on a dedicated connection with a bounded command), `install_row_visit_counter`, `read_row_visits` |
 | `taskq.testing.settings` | `shorten_chaos_settings` (context manager: shorten heartbeat/lease timings for chaos tests) |
 
 ## Package surface (fakes, assertions, settings factories)
