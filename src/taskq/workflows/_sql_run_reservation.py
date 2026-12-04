@@ -28,11 +28,11 @@ parameter binding (the JSONB-landmine rule, _sql.py's docstring).
 from __future__ import annotations
 
 from taskq.workflows._sql_status import (
-    CLAIMABLE_MARKERS_SQL,
     TERMINAL_STATUS_SQL,
     ordinary_member_predicate,
     run_coupled_dead_hold_predicate,
     run_coupled_hold_shape_predicate,
+    unresolved_live_member_predicate,
 )
 
 # ruff: noqa: S608  # Why: every statement here is module-constant text whose only token is the validated schema; the fragments it concatenates are the same module-level vocabulary, and every caller-controlled value is $-bound.
@@ -259,12 +259,13 @@ SELECT count(*)::int AS slot_rows
 FROM {schema}.reservation_slots
 WHERE bucket_name = $1"""
 
-#: The O(1) short-circuit of the eager release: any reservation-scoped node of
-#: this run that can still do work (running, or pending/scheduled without a
+#: The O(1) short-circuit of the eager drain seat: any reservation-scoped node
+#: of this run that can still do work (running, or pending/scheduled without a
 #: resolved non-claimable ``blocking_reason`` such as ``failed_parent``) means
-#: the run is live and its seat stays. Matches ``WORKFLOW_ROOT_MAINTAIN_SQL``'s
-#: ``has_unresolved`` predicate so fail-closed cascade blocks do not strand a
-#: drained run's seat until the next leader sweep tick.
+#: the run is live and its seat stays. Reads the maintenance derivation's own
+#: liveness leg (:func:`unresolved_live_member_predicate`), so a fail-closed
+#: cascade block does not strand a drained run's seat until the next leader
+#: sweep tick.
 RUN_RESERVATION_LIVE_WORK_SQL = (
     """\
 SELECT EXISTS (
@@ -272,24 +273,14 @@ SELECT EXISTS (
     WHERE (n.metadata->>'flow_id')::uuid = $1::uuid
       AND n.metadata ? 'flow_id'
       AND n.step_key <> '__flow__'
-      AND (
-          n.status = 'running'
-          OR (
-              n.status IN ('pending', 'scheduled')
-              AND (
-                  NOT (n.metadata ? 'blocking_reason')
-                  OR (
-                      n.deps_pending = 0
-                      AND n.metadata->>'blocking_reason' IN (__CLAIMABLE_MARKERS__)
-                  )
-              )
-          )
-      )
+      AND """
+    + unresolved_live_member_predicate("n")
+    + """
       AND """
     + ordinary_member_predicate("n")
     + """
 )"""
-).replace("__CLAIMABLE_MARKERS__", CLAIMABLE_MARKERS_SQL)
+)
 
 #: The root-locked transactional release: every run-coupled hold of the named
 #: runs whose root is terminal or absent and whose graph has drained. Callers

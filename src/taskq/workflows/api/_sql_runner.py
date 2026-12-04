@@ -17,7 +17,7 @@ from taskq._sql_render import render as shared_render
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql_fragments import emit_park_marker_core
 from taskq.backend.statemachine import TERMINAL_STATUSES
-from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
+from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY, WF_ON_TERMINAL_PENDING_KEY
 from taskq.workflows._sql_barrier import WF_BARRIER_SOURCE_KEY, WF_BARRIER_STEPS_KEY
 from taskq.workflows._sql_claim import current_claim_join, fence_current_claim_sql
 from taskq.workflows._sql_finalize import validated_reservation_width
@@ -871,12 +871,23 @@ SELECT COALESCE((SELECT array_agg(DISTINCT step_key) FROM closure), '{}'::text[]
 #: onto the next terminal verdict (the same fresh-episode reset the node CAS
 #: above applies). The ``WHERE`` matches ``status = 'failed'`` only, so an
 #: operator cancel's marker can never be cleared here.
+#:
+#: The NEW EPOCH RE-ARMS ITS RUN-LEVEL TERMINAL HOOK: the epoch's intent was
+#: settled (by the caller, in this transaction) before this statement advanced
+#: ``run_epoch``, so the reopened incarnation owes its own delivery — and the
+#: reopened root keeps the static binding template its create stamped, so the
+#: next settlement needs no declaration.
 RETRY_FLOW_REOPEN_SQL_TEMPLATE = """
 UPDATE {schema}.jobs
 SET status = 'running', finished_at = NULL,
     error_class = NULL,
     error_message = NULL,
-    run_epoch = COALESCE(run_epoch, 0) + 1
+    run_epoch = COALESCE(run_epoch, 0) + 1,
+    metadata = CASE
+        WHEN metadata ? 'wf_on_terminal'
+        THEN metadata || '{pending_jsonb}'::jsonb
+        ELSE metadata
+    END
 WHERE id = $1
   AND status = 'failed'
 """
@@ -992,6 +1003,12 @@ _SQL_TOKEN_SUBS: Final[tuple[tuple[str, str], ...]] = (
     # single-brace canonical text; the runner's render is a plain replace
     # and never collapses braces, so no re-brace is owed.
     ("{wf_emit_park_core}", emit_park_marker_core("")),
+    # The run-level terminal hook's settlement marker, from the one key the
+    # worker's hold-back and backlog readers share (``taskq.constants``). Both
+    # forms are tokens because the reopen template and the refusal probe read
+    # the marker in two different shapes.
+    ("{pending_key}", WF_ON_TERMINAL_PENDING_KEY),
+    ("{pending_jsonb}", '{"' + WF_ON_TERMINAL_PENDING_KEY + '": true}'),
 )
 
 

@@ -8,8 +8,9 @@ buckets and a dead run does not:
    its seats in the same transaction, and :func:`release_run_slots_if_drained` is
    the eager seat: the node whose terminal leaves no live work behind
    terminalizes the root (and frees the seat) now, instead of at the next sweep
-   tick. A run that already lost its root to an operator cancel reaches the same
-   seat through the same helper once its last body unwinds.
+   tick. The same seat settles the run's run-level terminal hook in that same
+   transaction. A run that already lost its root to an operator cancel reaches
+   the same seat through the same helper once its last body unwinds.
 2. **Acquire-time dead-root steal.** :func:`acquire_run_reservations` takes a
    dead run's seat when nothing is free, so a crashed run's orphan cannot deny
    its bucket until the leader notices.
@@ -279,7 +280,7 @@ async def release_run_slots_if_drained(
     *,
     acquire_timeout: float | None = None,
 ) -> None:
-    """The eager release seat: free this run's seats once nothing is live.
+    """The eager drain seat: finish this run once nothing is live.
 
     One O(1) existence probe short-circuits while any reservation-scoped node of
     the run can still do work, so a run mid-graph costs one indexed read per node
@@ -291,38 +292,57 @@ async def release_run_slots_if_drained(
       two-statement lock-then-verify release frees the seats under a fresh
       post-lock snapshot without touching a concurrently retried run.
 
+    Either way the run's run-level terminal hook settles in the same
+    transaction (``_effects.settle_terminal_hook_for_flow``), and the intent it
+    wrote is drained post-commit. A caller reaches this seat for a run that
+    declared ``run_reservations``, for a node an admission gate refused, or for
+    a run that declared ``on_terminal`` — the three declarations whose finishing
+    must not wait for the leader's next tick.
+
     A store or transport failure here is reported and swallowed: the run's
-    terminal has already committed, and the reclaim sweep is this layer's
-    durable backstop, so a transient fault must not turn a committed node
-    terminal into a worker-level error. A programming error is NOT swallowed —
-    it would otherwise hide behind a warning forever while the seat leaked.
+    terminal has already committed, its hook's durable backstop is the leader's
+    settlement arm, so a transient fault must not turn a committed node terminal
+    into a worker-level error. A programming error is NOT swallowed — it would
+    otherwise hide behind a warning forever while the seat leaked.
     """
+    from taskq.workflows._effects import (
+        deliver_settled_terminal_intents,
+        settle_terminal_hook_for_flow,
+    )
+
     try:
         async with (
             asyncio.timeout(acquire_timeout),
             pool.acquire(timeout=acquire_timeout) as conn,
+            conn.transaction(),
         ):
             if await conn.fetchval(wsql.run_reservation_live_work, flow_id):
                 return
             maintained = await conn.fetchrow(wsql.workflow_root_maintain_one, flow_id)
-            if maintained is not None and int(maintained["roots_updated"] or 0):
-                # The maintenance door released the run's seats with the root's
-                # terminal (same transaction, one round trip).
-                return
-            async with conn.transaction():
+            released_by_maintenance = maintained is not None and int(
+                maintained["roots_updated"] or 0
+            )
+            if not released_by_maintenance:
                 candidates = await conn.fetch(wsql.release_dead_run_slots_lock, [flow_id])
                 if candidates:
                     buckets = [str(row["bucket_name"]) for row in candidates]
                     slots = [int(row["slot_index"]) for row in candidates]
                     await conn.fetchval(wsql.reclaim_locked_dead_run_slots, buckets, slots)
+            settled = await settle_terminal_hook_for_flow(conn, wsql, flow_id)
+        if settled:
+            # Strictly post-commit: the drain acquires its own connection and
+            # would wait on the root/intent locks this transaction held. The
+            # seat's own checkout bound is the delivery's deadline too, so a
+            # starved pool cannot park a finished node on an optional drain.
+            await deliver_settled_terminal_intents(pool, wsql, timeout=acquire_timeout)
     except (
         asyncpg.PostgresError,
         asyncpg.InterfaceError,
         TimeoutError,
         OSError,
-    ) as exc:  # Why: the terminal that made this run drainable already committed and the reclaim sweep is the durable backstop; only store/transport shapes are tolerated, so a bug in this path still surfaces.
+    ) as exc:  # Why: the terminal that made this run drainable already committed and the reclaim sweep plus the settlement arm are the durable backstops; only store/transport shapes are tolerated, so a bug in this path still surfaces.
         logger.warning(
-            "run-reservation-eager-release-failed",
+            "run-drain-eager-finish-failed",
             flow_id=str(flow_id),
             error_class=type(exc).__name__,
             error=str(exc)[:200],

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -24,6 +25,7 @@ import pytest
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend
+from taskq.constants import WF_ON_TERMINAL_PENDING_KEY
 from taskq.obs import StrandedReason
 from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
@@ -777,5 +779,151 @@ async def test_a_failed_armed_barrier_read_is_counted_and_contained(
     assert (armed, oldest_age) == (None, None)
     assert timeouts == ["chain_barriers"]
     assert any(entry.get("event") == "chain-barriers-sampling-failed" for entry in captured), (
+        captured
+    )
+
+
+# ── the run-level terminal hook backlog gauges ───────────────────────────
+
+
+async def _drive_one_hook_sample(
+    ctx: SweepContext,
+) -> tuple[dict[str, int] | None, float | None]:
+    """Run the loop until the terminal-hook gauge pair is fed once."""
+    observed: list[tuple[dict[str, int] | None, float | None]] = []
+    original = _leader_sweeps.update_terminal_hooks_backlog_cache
+
+    def _spy(by_status: Mapping[str, int] | None, oldest_age_s: float | None) -> None:
+        observed.append((None if by_status is None else dict(by_status), oldest_age_s))
+
+    _leader_sweeps.update_terminal_hooks_backlog_cache = _spy  # type: ignore[assignment]  # Why: test-only instrumentation of the module's imported name, the file's established seam.
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_backlog_detection_loop(ctx, shutdown))
+    try:
+        for _ in range(400):
+            if observed:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        _leader_sweeps.update_terminal_hooks_backlog_cache = original  # type: ignore[assignment]  # Why: restoring the spied module attribute.
+        shutdown.set()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    return observed[0] if observed else (None, None)
+
+
+async def _seed_unsettled_hook(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    status: str,
+    finished_seconds_ago: float,
+    pending: bool = True,
+) -> UUID:
+    """One terminal workflow root in the exact shape settlement selects on.
+
+    ``step_key = '__flow__'``, a terminal status and the pending marker are the
+    partial index's predicate; ``finished_at`` backdated gives the sampler a real
+    age to report.
+    """
+    job_id = new_uuid()
+    metadata = {WF_ON_TERMINAL_PENDING_KEY: True} if pending else {"flow_id": str(job_id)}
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '  # noqa: S608  # Why: schema is the module fixture's validated identifier; no user input.
+        "retry_kind, status, priority, step_key, created_at, finished_at, metadata, "
+        "fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}'::jsonb, 1, 'non_retryable', "
+        "$2::\"{schema}\".job_status, 0, '__flow__', "
+        "clock_timestamp() - make_interval(secs => $3), "
+        "clock_timestamp() - make_interval(secs => $3), $4::jsonb, $5)".replace("{schema}", schema),
+        job_id,
+        status,
+        finished_seconds_ago,
+        json.dumps({**metadata, "workflow": "hook_backlog_test"}),
+        str(job_id),
+    )
+    return job_id
+
+
+@pytest.mark.integration
+async def test_the_terminal_hook_gauges_report_depth_per_status_and_oldest_age(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Depth is per terminal verdict and the age is the oldest unsettled run's."""
+    schema = module_pg_schema.schema_name
+    ctx = _pg_ctx(clean_pg_conn, schema=schema, is_leader=False)
+    assert await _drive_one_hook_sample(ctx) == ({}, 0.0)
+
+    await _seed_unsettled_hook(clean_pg_conn, schema, status="failed", finished_seconds_ago=5.0)
+    await _seed_unsettled_hook(clean_pg_conn, schema, status="failed", finished_seconds_ago=120.0)
+    await _seed_unsettled_hook(clean_pg_conn, schema, status="cancelled", finished_seconds_ago=1.0)
+    # A root whose marker settlement already stripped is NOT backlog: the gauge
+    # must read the population the settlement arm still owes work for.
+    await _seed_unsettled_hook(
+        clean_pg_conn, schema, status="succeeded", finished_seconds_ago=300.0, pending=False
+    )
+
+    by_status, oldest_age = await _drive_one_hook_sample(ctx)
+
+    assert by_status == {"failed": 2, "cancelled": 1}, by_status
+    assert oldest_age is not None and 110.0 <= oldest_age <= 140.0, oldest_age
+
+    # Settling one run (the arm's own write: strip the marker) drops the depth
+    # and re-points the age at what is actually left.
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".jobs SET metadata = metadata - $1 '  # noqa: S608
+        "WHERE status = 'failed'::\"{schema}\".job_status "
+        "AND finished_at < statement_timestamp() - make_interval(secs => 60)".replace(
+            "{schema}", schema
+        ),
+        WF_ON_TERMINAL_PENDING_KEY,
+    )
+    by_status, oldest_age = await _drive_one_hook_sample(ctx)
+
+    assert by_status == {"failed": 1, "cancelled": 1}, by_status
+    assert oldest_age is not None and 0.0 <= oldest_age <= 20.0, oldest_age
+
+    # The sample's own statement is served by the partial index of exactly this
+    # population, never a jobs scan.
+    await clean_pg_conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+    query = _leader_sweeps._QUERY_TERMINAL_HOOKS_BACKLOG_SQL_TEMPLATE.format(schema=schema)  # pyright: ignore[reportPrivateUsage]
+    async with clean_pg_conn.transaction():
+        await clean_pg_conn.execute("SET LOCAL enable_seqscan = off")
+        rows = await clean_pg_conn.fetch(f"EXPLAIN (ANALYZE) {query}")
+    plan = "\n".join(str(row["QUERY PLAN"]) for row in rows)
+    assert "jobs_wf_on_terminal_pending_idx" in plan, plan
+
+
+async def test_a_failed_terminal_hook_read_is_counted_and_contained(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed hook-backlog read counts on the metric plane and publishes no sample."""
+    import structlog.testing
+
+    class _HookReadFails(_ConnStub):
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            if "GROUPING SETS" in sql:
+                raise asyncpg.exceptions.QueryCanceledError(
+                    "canceling the terminal-hook sample due to statement timeout"
+                )
+            return await super().fetch(sql, *args)
+
+        async def fetchrow(self, sql: str, *args: object) -> object:
+            # The armed-barrier sibling reads through fetchrow; let it succeed so
+            # the assertion below names exactly one failed sampler.
+            return None
+
+    timeouts: list[str] = []
+    monkeypatch.setattr(_leader_sweeps, "record_sweep_timeout", timeouts.append)
+    ctx = _ctx(dispatcher_pool=_PoolStub(_HookReadFails()), is_leader=False)
+
+    with structlog.testing.capture_logs() as captured:
+        by_status, oldest_age = await _drive_one_hook_sample(ctx)
+
+    assert (by_status, oldest_age) == (None, None)
+    assert timeouts == ["terminal_hooks"]
+    assert any(entry.get("event") == "terminal-hooks-sampling-failed" for entry in captured), (
         captured
     )

@@ -43,7 +43,7 @@ from taskq.workflows import (
     cancel_workflow_run,
     retry_workflow_node,
 )
-from taskq.workflows._capability import WORKFLOW_EXECUTION_SCHEMA, WorkflowWorkerCapabilityError
+from taskq.workflows._capability import RUN_RESERVATIONS_SCHEMA, WorkflowWorkerCapabilityError
 from tests import _wf_run_reservations_probe as probe_module
 
 pytestmark = pytest.mark.integration
@@ -1638,7 +1638,7 @@ async def test_an_ancestor_held_bucket_fails_the_live_child_and_wakes_the_join(
         # The descendant capability fence: the child inherits its guarded
         # ancestor's floor even though it declares no run_reservations.
         child_root = await _row(wf_pool, wf_schema, child)
-        assert child_root["required_worker_schema"] == WORKFLOW_EXECUTION_SCHEMA
+        assert child_root["required_worker_schema"] == RUN_RESERVATIONS_SCHEMA
 
         await _wait_root(wf_pool, wf_schema, parent, "succeeded", fleet_=running)
 

@@ -194,12 +194,14 @@ SELECT CASE WHEN j.step_key IS NOT NULL AND j.step_key <> '__flow__'
             THEN (j.metadata->>'flow_id')::uuid END AS flow_id,
        j.step_key, j.map_index, j.status::text AS status,
        root.metadata->>'workflow' AS workflow,
-       -- Whether this run adopted run_reservations, read off the root in the
-       -- same round trip: the cancelled terminal is a node terminal, so it is
-       -- one of the doors that can leave a guarded run with nothing live — the
-       -- eager release's gate must cost no extra query and must not depend on
-       -- the workflow name resolving in this process.
-       (root.metadata ? 'run_reservations') AS run_reserved,
+       -- Whether this run owes the eager drain seat, read off the root in the
+       -- same round trip: it adopted run_reservations (its seats) or declared
+       -- a run-level terminal hook (its intent). The cancelled terminal is a
+       -- node terminal, so it is one of the doors that can leave such a run
+       -- with nothing live — and the gate must cost no extra query and must not
+       -- depend on the workflow name resolving in this process.
+       (root.metadata ? 'run_reservations' OR root.metadata ? 'wf_on_terminal')
+           AS run_finishes_eagerly,
        j.attempt, j.claim_epoch, j.locked_by_worker,
        -- THE DURABLE CAUSE of a cooperative cancel: a node a peer's failure
        -- (or a loop's exhaustion) marked while the run's root still runs
@@ -1551,7 +1553,7 @@ async def terminalize_operator_cancelled_claim(
         ledger_id=ledger_id,
         ledger_claimed_at=ledger_claimed_at,
         error_class=cancel_class,
-        run_reserved=bool(rec["run_reserved"]),
+        run_finishes_eagerly=bool(rec["run_finishes_eagerly"]),
         acquire_timeout=acquire_timeout,
         prefer_sql=prefer_sql,
     )
@@ -1666,7 +1668,7 @@ async def _write_cancelled_terminal(
     ledger_id: JobId | None,
     ledger_claimed_at: Any,
     error_class: str,
-    run_reserved: bool,
+    run_finishes_eagerly: bool,
     acquire_timeout: float | None = None,
     prefer_sql: bool = False,
 ) -> bool:
@@ -1676,11 +1678,12 @@ async def _write_cancelled_terminal(
     identity, a row a peer now owns, an already-terminal row) writes nothing
     and is not an error — the row's actual state is the record.
 
-    *run_reserved* is the run's own adoption of ``run_reservations`` (read off
-    its root by the caller's claim read). This terminal is a node terminal like
-    any other, so a guarded run whose last body unwinds here owes its eager
-    run-slot release — the already-terminal post-cooperative-cancel drain — and
-    an ordinary run pays nothing.
+    *run_finishes_eagerly* is whether the run adopted ``run_reservations`` (it
+    owes its seats) or declared a run-level terminal hook (it owes the hook's
+    intent), read off its root by the caller's claim read. This terminal is a
+    node terminal like any other, so such a run whose last body unwinds here
+    owes the eager drain seat — the already-terminal post-cooperative-cancel
+    drain — and an ordinary run pays nothing.
 
     *acquire_timeout* bounds the whole downstream settlement — the engine's
     fenced finalize, the wake write and the projection — when the caller holds
@@ -1746,10 +1749,11 @@ async def _write_cancelled_terminal(
     )
     if not final.applied:
         return False
-    if run_reserved:
+    if run_finishes_eagerly:
         # The cancelled terminal may be the run's last live work (its root
-        # already terminal after the cooperative unwind): the eager release
-        # frees the run's seats now instead of at the next sweep tick.
+        # already terminal after the cooperative unwind): the eager drain seat
+        # frees the run's seats and settles its run-level hook now instead of at
+        # the next sweep tick.
         from taskq.workflows._run_reservations import release_run_slots_if_drained
 
         await release_run_slots_if_drained(pool, wsql, flow_id, acquire_timeout=acquire_timeout)

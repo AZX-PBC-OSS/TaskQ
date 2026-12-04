@@ -69,6 +69,7 @@ _DRAINED_SWEEPS = frozenset(
 #: A new arm appended to the table belongs at the end of this list.
 _WORKFLOW_SWEEP_ARMS: tuple[str, ...] = (
     "wf_join_rederive",
+    "wf_terminal_hook_settle",
     "wf_outbox_drain",
     "wf_signal_sweep",
     "wf_child_join_wake",
@@ -695,6 +696,72 @@ async def test_wf_run_reservation_reclaim_timeout_has_no_false_row_sample(
     assert any(
         entry.get("event") == "sweep-wf-run-reservation-reclaim-failed" for entry in captured
     )
+
+
+async def test_wf_terminal_hook_settle_drains_bounded_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The isolated hook backstop drains with the production batch bounds."""
+    import taskq.workflows._effects as effects
+
+    calls: list[tuple[object, object]] = []
+    results = deque([1, 0])
+
+    async def scripted_settlement(*_args: object, **kwargs: object) -> int:
+        calls.append((kwargs.get("batch_size"), kwargs.get("acquire_timeout")))
+        return results.popleft()
+
+    monkeypatch.setattr(effects, "settle_terminal_hooks", scripted_settlement)
+    _isolate_specs(monkeypatch, "wf_terminal_hook_settle")
+    deps = _make_deps(is_leader=True, sweep_interval=60.0)
+    deps.settings.event_writer_batch_size = 3
+    deps.settings.dispatcher_command_timeout = 2.5
+    ctx = _sweep_context(deps, _WorkflowCapableBackend())
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+    try:
+        await wait_for_condition(
+            lambda: len(calls) >= 2,
+            description="a non-empty terminal-hook batch must engage the in-tick drain",
+        )
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    assert calls == [(3, 2.5), (3, 2.5)]
+
+
+async def test_wf_terminal_hook_settle_timeout_has_no_false_row_sample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed hook batch emits duration and timeout, never false success."""
+    import structlog.testing
+
+    import taskq.workflows._effects as effects
+
+    async def timed_out_settlement(*_args: object, **_kwargs: object) -> int:
+        raise TimeoutError("settlement checkout timed out")
+
+    monkeypatch.setattr(effects, "settle_terminal_hooks", timed_out_settlement)
+    _isolate_specs(monkeypatch, "wf_terminal_hook_settle")
+    events = _record_sweep_stream(monkeypatch)
+    deps = _make_deps(is_leader=True, sweep_interval=60.0)
+    ctx = _sweep_context(deps, _WorkflowCapableBackend())
+    shutdown = asyncio.Event()
+    name = "wf_terminal_hook_settle"
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+        try:
+            await wait_for_condition(
+                lambda: ("metric_duration", name) in events,
+                description="the failed terminal-hook batch must sample its duration",
+            )
+        finally:
+            await _stop_loop(task, shutdown, delay=0.0)
+
+    assert ("timeout", name) in events
+    assert not [e for e in events if e[0] == "metric_rows" and e[1] == name]
+    assert ("success", name) not in events
+    assert any(entry.get("event") == "sweep-wf-terminal-hook-settle-failed" for entry in captured)
 
 
 async def test_wf_hold_stamp_reconcile_drains_within_its_tick(

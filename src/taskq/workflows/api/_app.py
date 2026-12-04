@@ -54,7 +54,7 @@ from taskq.workflows.definitions import DuplicateWorkflowError
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from taskq.workflows._policy import PolicyReservation
+    from taskq.workflows._policy import PolicyReservation, TerminalEffect
     from taskq.workflows.api._deps_factory import DepsFactory
     from taskq.workflows.api._validate import WorkflowValidationError
     from taskq.workflows.chain import Chain
@@ -295,6 +295,11 @@ class CompiledWorkflow:
     #: default folds ``succeeded`` in, so a completed run keeps its identity for
     #: the rest of the window.
     unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES
+    #: The workflow's RUN-LEVEL terminal hook (``on_terminal``): an ordinary
+    #: bounded job materialized once per ``(flow_id, run_epoch)`` incarnation,
+    #: delivered a frozen ``RunTerminalEvent`` when the run reaches a quiescent
+    #: terminal state. ``None`` (the default) = no hook declared.
+    on_terminal: TerminalEffect | None = None
 
     def node_keys(self) -> list[str]:
         """The compiled node keys (the wiring's census)."""
@@ -601,6 +606,7 @@ class WorkflowApp:
         max_active_runs: int | None = None,
         unique_for: timedelta | None = None,
         unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES,
+        on_terminal: TerminalEffect | None = None,
     ) -> Callable[[Callable[[], Promise[R]]], Callable[[], Promise[R]]]:
         """``@app.workflow(name, actor=…, queue=…, capture=…, redact=…,
         max_in_flight=…)`` — the per-workflow declaration (the
@@ -687,6 +693,18 @@ class WorkflowApp:
         is a documented no-op that warns once per runner, exactly as in the
         vanilla enqueue. A positive ``timedelta`` is required, and
         ``unique_states`` must be a non-empty tuple of known job statuses.
+
+        ``on_terminal=`` declares the run-level terminal hook: an ordinary
+        bounded job (a :class:`~taskq.workflows.TerminalEffect`) that receives a
+        frozen :class:`~taskq.workflows.RunTerminalEvent` once the run reaches a
+        quiescent ``succeeded`` / ``failed`` / ``cancelled`` state. Exactly one
+        intent and one consumer row exist per ``(run, run_epoch)`` — a run
+        reopened by a manual retry is a new incarnation and earns its own
+        delivery; the body itself is at-least-once. The hook's own placement
+        (actor, queue, rate limits, reservations, retry) must resolve from the
+        declaration alone: a payload-keyed rate limit or reservation is refused
+        because a run-level hook has no payload to key a bucket from. A
+        workflow declaring one requires worker execution schema 4.
         """
         # The placement's declaration-site guard: the placement
         # names a real actor and a real queue — a non-str (or empty)
@@ -733,6 +751,10 @@ class WorkflowApp:
         if unique_for is not None:
             validate_unique_for(unique_for, what=f"the workflow {name!r}'s unique_for")
         validate_unique_states(unique_states, what=f"the workflow {name!r}'s unique_states")
+        if on_terminal is not None:
+            from taskq.workflows._policy import validate_run_terminal_effect
+
+            validate_run_terminal_effect(on_terminal, where=f"the workflow {name!r}'s on_terminal")
 
         def decorate(build_fn: Callable[[], Promise[R]]) -> Callable[[], Promise[R]]:
             self._workflows[name] = build_fn
@@ -745,6 +767,7 @@ class WorkflowApp:
             build_fn.__wf_max_active_runs__ = max_active_runs  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
             build_fn.__wf_unique_for__ = unique_for  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
             build_fn.__wf_unique_states__ = unique_states  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
+            build_fn.__wf_on_terminal__ = on_terminal  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
             return build_fn
 
         return decorate
@@ -849,6 +872,7 @@ class WorkflowApp:
             max_active_runs=getattr(build_fn, "__wf_max_active_runs__", None),
             unique_for=getattr(build_fn, "__wf_unique_for__", None),
             unique_states=getattr(build_fn, "__wf_unique_states__", DEFAULT_UNIQUE_STATES),
+            on_terminal=getattr(build_fn, "__wf_on_terminal__", None),
         )
 
     def _known_queues(self) -> frozenset[str]:

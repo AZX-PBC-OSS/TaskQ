@@ -74,9 +74,9 @@ from taskq.workflows._admission import (
 )
 from taskq.workflows._cache import CachedStep
 from taskq.workflows._capability import (
-    WORKFLOW_EXECUTION_SCHEMA,
     direct_capability_refusal,
     postgres_capability_error,
+    required_workflow_schema,
     validate_required_worker_schema,
 )
 from taskq.workflows._emit import EmitBackpressure, prime_pool_target, run_pays_emit_capacity
@@ -92,6 +92,7 @@ from taskq.workflows._obs import (
 )
 from taskq.workflows._policy import (
     RetrySpec,
+    TerminalEffect,
     declared_retry_kind,
     resolve_reservation_names,
     row_retry_curve,
@@ -573,11 +574,16 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         from taskq.workflows._effects import (
             RegisteredTerminalEffect,
             collect_terminal_effects,
+            run_terminal_effect,
         )
 
         self._terminal_effects: dict[str, RegisteredTerminalEffect] = collect_terminal_effects(
             compiled
         )
+        #: The workflow's declared run-level terminal hook, if any. Resolved
+        #: into its static binding template once per create and stamped on the
+        #: root, so settlement reads the row and no registry.
+        self._on_terminal: TerminalEffect | None = run_terminal_effect(self._terminal_effects)
         #: The workflow's declared run-scoped strict reservations. Resolved once
         #: per create against the run's input and stamped on the root, so every
         #: later reader (the fleet admission gate, the release seats) reads one
@@ -585,6 +591,12 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         self._run_reservation_decls: tuple[PolicyReservation, ...] = cast(
             "tuple[PolicyReservation, ...]",
             tuple(getattr(compiled, "run_reservations", ()) or ()),
+        )
+        #: Whether a node terminal can leave this run with nothing live and owe
+        #: the eager drain seat: its run_reservation seats, or its run-level
+        #: terminal hook's intent. An undeclared workflow pays no query at all.
+        self._owes_eager_drain_finish: bool = (
+            bool(self._run_reservation_decls) or self._on_terminal is not None
         )
         self.pool = pool
         # Whether this runner's pool reaches a transaction-mode pooler (the
@@ -840,18 +852,32 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         from taskq.constants import check_priority_domain
         from taskq.workflows.api._graph import WorkflowBuildError
 
-        uses_terminal_effects = bool(self._terminal_effects)
-        if uses_terminal_effects and _required_worker_schema is None:
-            _required_worker_schema = 2
-        if (
-            uses_terminal_effects
-            and _required_worker_schema is not None
-            and _required_worker_schema < 2
-        ):
-            raise WorkflowRunError(
-                "a workflow declaring terminal effects requires worker schema >= 2; "
-                "apply the run-epoch/effect PRE migrations and use capable fleet workers"
-            )
+        declared_effect_kinds = frozenset(
+            registered.kind for registered in self._terminal_effects.values()
+        )
+        # The run's immutable capability floor, derived from what it actually
+        # declares: an ``on_exhaustion``-only run stays at schema 2 and a
+        # ``run_reservations``-only run at 3, so neither is forced onto a
+        # schema-4 fleet.
+        declared_floor = required_workflow_schema(
+            on_exhaustion="exhaustion" in declared_effect_kinds,
+            run_reservations=bool(self._run_reservation_decls),
+            on_terminal="run_terminal" in declared_effect_kinds,
+        )
+        if declared_floor is not None:
+            if _required_worker_schema is None:
+                _required_worker_schema = declared_floor
+            elif _required_worker_schema < declared_floor:
+                if declared_effect_kinds == frozenset(("exhaustion",)):
+                    # Preserve the terminal-effect producer's explicit refusal.
+                    raise WorkflowRunError(
+                        "a workflow declaring guarded terminal effects requires worker "
+                        f"schema >= {declared_floor}; apply the run-epoch/effect PRE "
+                        "migrations and use capable fleet workers"
+                    )
+                # Run reservations and run-level hooks raise an inherited floor:
+                # a schema-3 parent may spawn a schema-4 on_terminal child.
+                _required_worker_schema = declared_floor
         # The run's own strict-reservation buckets, resolved ONCE here from the
         # run's input (the same law the static rows' node reservations resolve
         # through) and stamped canonically on the root. ``run_reservations``
@@ -869,14 +895,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         )
                     )
                 )
-            )
-            # A pre-schema-3 worker ignores the run's exclusion entirely and
-            # silently breaks it during a rolling deploy, so the run's own rows
-            # (and every descendant, through the spawn fence) require schema 3.
-            _required_worker_schema = (
-                WORKFLOW_EXECUTION_SCHEMA
-                if _required_worker_schema is None
-                else max(_required_worker_schema, WORKFLOW_EXECUTION_SCHEMA)
             )
         if _required_worker_schema is not None:
             # Private producer door used only by workflows._capability; this
@@ -938,6 +956,21 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # its armed barrier (the finalize reads this under the root's entry
             # lock), and the crash healer resolves the same fact from the rows.
             root_metadata_extra = {**(root_metadata_extra or {}), WF_CHAIN_BARRIER_KEY: True}
+        if self._on_terminal is not None:
+            from taskq.workflows._effects import (
+                WF_ON_TERMINAL_KEY,
+                WF_ON_TERMINAL_PENDING_KEY,
+                run_terminal_binding_template,
+            )
+
+            # The run's hook, stamped whole: the static placement/policy terms
+            # and the settlement marker. Both keys land in one jsonb write, so
+            # settlement runs from the row with no workflow registry involved.
+            root_metadata_extra = {
+                **(root_metadata_extra or {}),
+                WF_ON_TERMINAL_KEY: run_terminal_binding_template(self._on_terminal),
+                WF_ON_TERMINAL_PENDING_KEY: True,
+            }
         try:
             async with self.pool.acquire() as conn, conn.transaction():
                 # The admission window: a capped or identity-deduped workflow
@@ -1526,6 +1559,17 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         from taskq.workflows._sweep import DEFAULT_BATCH_SIZE, drain_outbox, sweep_join_rederive
 
         await sweep_join_rederive(self.pool, self.wsql)
+        # The run-level hook's backstop, in the leader's own position: between
+        # the join re-derive (which terminalizes drained roots through the
+        # maintenance leg) and the outbox drain that delivers what it wrote.
+        from taskq.workflows._effects import settle_terminal_hooks
+
+        await settle_terminal_hooks(
+            self.pool,
+            self.wsql,
+            batch_size=DEFAULT_BATCH_SIZE,
+            acquire_timeout=self._acquire_timeout,
+        )
         # the child's terminal is the join hold's resolver — the arm runs after
         # the root-maintain leg (a child terminalized this tick wakes its
         # waiter this tick).
@@ -2203,7 +2247,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # all; the helper's O(1) probe short-circuits every mid-graph
                 # terminal. Runs on the failure path too — the probe decides
                 # from the rows, not from this attempt's outcome.
-                if self._run_reservation_decls or admission_refusal is not None:
+                if self._owes_eager_drain_finish or admission_refusal is not None:
                     # An unguarded child can still be refused for a dynamic
                     # step-level ancestor conflict. Its terminal node must end
                     # the root now too, or the waiting parent sleeps until an
@@ -3179,11 +3223,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         if ITEM_KEY in payload:
             item_raw: object = payload[ITEM_KEY]  # pyright: ignore[reportUnknownVariableType] — the Any-contract walk; the fork wrote the shape.
             return (self._coerce(item_raw, node, body, 0),)
-        if node_key in self._terminal_effects:
+        if node_key is not None and node_key in self._terminal_effects:
+            # The outbox JSON is validated into the declared effect input at the
+            # actual body boundary, not passed as an untyped callback dict. The
+            # declaration's kind names the event model: a per-node exhaustion
+            # hook receives the failed node's record, the run-level hook the
+            # run's own terminal verdict.
+            registered = self._terminal_effects[node_key]
+            if registered.kind == "run_terminal":
+                from taskq.workflows._policy import RunTerminalEvent
+
+                return (RunTerminalEvent.model_validate(payload),)
             from taskq.workflows._policy import ExhaustionEvent
 
-            # The outbox JSON is validated into the declared effect input at the
-            # actual body boundary, not passed as an untyped callback dict.
             return (ExhaustionEvent.model_validate(payload),)
         if node is None:
             # The outbox consumer with no compiled NodeDecl (the

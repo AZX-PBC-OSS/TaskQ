@@ -699,6 +699,7 @@ async def _run_tx2(
     error_traceback: str | None = None,
     notify_targets: list[dict[str, Any]] | None = None,
     barrier_settles: list[BarrierSettle] | None = None,
+    settled_terminal_hooks: list[JobId] | None = None,
     skip_fan_in: bool = False,
     chain_barrier_probe: bool = False,
 ) -> tuple[tuple[DecrementHit, ...], tuple[FiredJoin, ...]]:
@@ -750,6 +751,7 @@ async def _run_tx2(
                 error_class=error_class,
                 error_message=error_message,
                 error_traceback=error_traceback,
+                settled_terminal_hooks=settled_terminal_hooks,
             )
             if notify_targets is not None:
                 notify_targets.extend(targets)
@@ -831,6 +833,7 @@ async def _resolve_failed_parent(
     error_class: str | None,
     error_message: str | None,
     error_traceback: str | None,
+    settled_terminal_hooks: list[JobId] | None = None,
 ) -> list[dict[str, Any]]:
     """The failed-parent resolution — both arms, one tx, set-based:
 
@@ -929,6 +932,16 @@ async def _resolve_failed_parent(
             child_id=parent_id,
             child_step_key=step_key,
         )
+        # The gated failure withholds while any ordinary member can still work,
+        # so a root this statement failed has a drained graph: settle its
+        # run-level terminal hook in the same transaction.
+        from taskq.workflows._effects import settle_terminal_hook_for_flow
+
+        if (
+            await settle_terminal_hook_for_flow(conn, wsql, flow_id)
+            and settled_terminal_hooks is not None
+        ):
+            settled_terminal_hooks.append(flow_id)
 
     # the absorbed fan-in (collect | maybe) — the typed partial result's
     # failure items. The ledger's attempt rows for this child are the
@@ -1171,6 +1184,7 @@ async def finalize_node(
     assert committed_outcome is not None  # every applied tx1 returns its committed verdict
     notify_targets: list[dict[str, Any]] = []
     settles: list[BarrierSettle] = []
+    settled_terminal_hooks: list[JobId] = []
 
     async def _tx2() -> tuple[tuple[DecrementHit, ...], tuple[FiredJoin, ...]]:
         # The attempt's own notify list: a `_deadlock_retry` attempt that rolls
@@ -1180,6 +1194,7 @@ async def finalize_node(
         # settled nothing, so its telemetry must never be published.
         attempt_targets: list[dict[str, Any]] = []
         attempt_settles: list[BarrierSettle] = []
+        attempt_terminal_hooks: list[JobId] = []
         async with pool.acquire() as conn:
             result = await _run_tx2(
                 conn,
@@ -1195,6 +1210,7 @@ async def finalize_node(
                 error_traceback=error_traceback,
                 notify_targets=attempt_targets,
                 barrier_settles=attempt_settles,
+                settled_terminal_hooks=attempt_terminal_hooks,
                 skip_fan_in=skip_fan_in,
                 # A run that declares a chain barrier settles it here — but
                 # only a node that forked nothing: an intermediate hop of a
@@ -1206,9 +1222,16 @@ async def finalize_node(
             )
         notify_targets[:] = attempt_targets
         settles[:] = attempt_settles
+        settled_terminal_hooks[:] = attempt_terminal_hooks
         return result
 
     _, fired = await _deadlock_retry(_tx2)
+    if settled_terminal_hooks:
+        # The gated root failure committed its intent in tx2. Delivery is
+        # strictly post-commit and best-effort; the leader remains its backstop.
+        from taskq.workflows._effects import deliver_settled_terminal_intents
+
+        await deliver_settled_terminal_intents(pool, wsql)
     if settles:
         # Publish settlement counters/logs strictly after tx2 commits.
         from taskq.workflows._barrier import record_chain_barrier_settlements

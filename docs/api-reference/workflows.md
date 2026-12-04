@@ -469,7 +469,7 @@ terminal-fails the flow and enqueues NOTHING.
 The workflow declaration: `@app.workflow(name, *, capture="none" |
 "errors-only" | "all" = "errors-only", redact=None, run_reservations=None,
 max_active_runs=None, unique_for=None, unique_states=("pending",
-"scheduled", "running", "succeeded"))`
+"scheduled", "running", "succeeded"), on_terminal=None)`
 — §10.3's policies per workflow, plus the two producer edges:
 `max_active_runs=` caps how many non-terminal runs of the workflow may exist
 at once (`None` = unbounded, `0` refuses every fresh run), and
@@ -557,9 +557,9 @@ refuses two different declarations for one actor name.
 Runs in pytest, CI, and at worker boot; RETURNS the diagnostics — the
 one-pass report as a tuple of validation errors, EMPTY when clean (the
 zero-warning budget a doc example claims is assertable against the
-return); the ERROR-class diagnostics also raise. The THIRTY rules
+return); the ERROR-class diagnostics also raise. The THIRTY-ONE rules
 shipped (read
-from `taskq/workflows/api/_validate.py`'s `_run_rules` — E1–E20, E22–E24, W1, the
+from `taskq/workflows/api/_validate.py`'s `_run_rules` — E1–E20, E22–E25, W1, the
 two W2 faces, W3, W4, W5, and W6), each classified —
 **the zero-false-positive doctrine: over-refusing valid graphs is the
 compile's version of over-rejection.**
@@ -589,6 +589,7 @@ compile's version of over-rejection.**
 | `E22-skip-fan-out-source` | error | `skip=` on a fan-out SOURCE (a node carrying `map_item`/`map_arms`, or the parent of the derived `map_join` the fork writes) — the first time the predicate returns true the dispatch-time skip finalizes the source `succeeded` WITHOUT spawning its fork, so the derived `<source>.join` row never exists: a downstream consumer reserved on that join waits forever (the root stands `running` with no error row anywhere), and a terminal map reads `succeeded` over a `result()` of `None`. Refused at the `map_source` / `route` attachment; the runner's graph-aware guard terminal-fails a graph mutated after construction. Return `[]` from the source body instead (the empty join fires immediately with the honest `[]`) |
 | `E23-run-reservation-overlap` | error | a workflow's `run_reservations` bucket that overlaps one its own nodes, route arms, chain steps or terminal effects acquire — the run holds its run-level buckets for as long as it lives, so the node waits on a bucket its own run holds: a self-deadlock no retry, sweep or operator action can break. Checked as an exact bucket-name collision, as a keyed base name against a concrete bucket under it (`tenant` covers `tenant:foo`, in either direction), and over a finite cohort's own declared keys |
 | `E24-chain-barrier-source` | error | `kind == 'chain_barrier'` exactly when `barrier_source` names a `chain_source` node in this graph. A step carrying a `barrier_source` would consume the source's promise without arming a wait; a barrier with no source (or one naming a non-`chain_source`) would arm a wait nothing resolves. The wiring verbs build both fields together; this rule re-proves them on the compiled graph, which stays publicly mutable |
+| `E25-run-terminal-effect` | error | a workflow's `on_terminal` effect must resolve its own placement from the declaration alone: it is stamped on the run root at `create_flow` and carries no payload, so a payload-keyed rate limit or reservation could never name its bucket and the hook job would be admitted under nothing. The declaration door refuses the same shape with `WorkflowPolicyError`; this rule re-proves it from the compiled graph |
 | `W6-actor-queue-cohort` | warning | THE DERIVED JOIN'S COHORT LAW (the docshelf adoption team's F3): a ROUTE attachment whose derived join (the verb's `queue=`, default `default`) differs from the SOURCE NODE's own queue under the SAME actor splits one actor name over two queues — `actor_config` is keyed by actor (one queue per actor), so a FLEET deployment's boot projection will refuse the graph (or strand its rows) at 3am. This rule reports the conflict AT THE WIRING instead (the W2 precedent's severity: probably wrong, never a refusal — the boot projection's one-queue law stays the refusal door). The remedy for a fleet deployment: DISTINCT actor names per queue (the arm's `RouteArm(actor=..., queue=...)`), or wire the route's `queue=` to the source's own. The plain map's explicit `queue=` (the doc-ingest guide's Shape-4 knob) is an explicit author placement, not the ambush — it stays silent here |
 | `W1-eternal-wait` | warning | a gate with no declared timeout — "a workflow that waits forever on a human is a support ticket" |
 | `W2-unknown-queue` | warning | a node projected onto a queue this app cannot see (the actor-not-found parking shape, named at validate) |
@@ -642,6 +643,55 @@ never claims arbitrary/external exactly-once execution. These guarded flows
 require the capability, run-epoch and intent PRE migrations (see the upgrade
 guide's 01.00.38 + 01.00.41 section) and capable fleet workers; direct
 execution refuses them.
+
+## The run-level terminal hook
+
+`@app.workflow(name, on_terminal=TerminalEffect(body, policy=ExecutionPolicy(...)))`
+declares the run-level hook: the same typed `TerminalEffect` an `on_exhaustion`
+declaration uses, delivered to `body(ctx, event: RunTerminalEvent)` once the
+RUN — not one node — reaches a quiescent terminal state (`succeeded`, `failed`
+or `cancelled`). It is an ordinary bounded job materialized through the same
+`wf_outbox`, addressed at its own actor/queue and carrying the declaration's
+rate-limit, reservation, deadline, priority and retry terms.
+
+The event is a frozen snapshot of the run's own terminal row:
+
+| field | content |
+|---|---|
+| `flow_id`, `flow_name`, `run_key`, `identity_key` | the run's identity (the last is the create's `identity_key=`) |
+| `outcome` | `RunTerminalOutcome`: `"succeeded"`, `"failed"` or `"cancelled"` |
+| `run_epoch` | the incarnation's epoch (a manual retry opens a new one) |
+| `trace_id` | the run root's trace, when it has one |
+| `error` | the root's terminal cause (`ErrorInfo`), `None` for a clean success |
+| `failed_node_key`, `terminal_node_key` | the newest failure-class member (`failed` / `crashed` / `abandoned`) and the newest member that reached a terminal state |
+| `started_at`, `finished_at` | the run's create instant and its terminal stamp |
+
+Settlement is pure row work. `create_flow` stamps the declaration's resolved
+placement and policy on the run root (`metadata.wf_on_terminal`) together with
+a settlement marker (`metadata.wf_on_terminal_pending`), so a leader settles a
+run whose workflow it never compiled. A run settles when its root is terminal
+AND nothing ordinary can still work (post-terminal effect leaves and loop
+escalation rows are excluded by construction — they run after the run).
+Settlement writes exactly one intent per `(flow_id, run_epoch)` and strips the
+marker in one statement; the intent is then drained into the ordinary job.
+
+Because the hook is per incarnation, a run reopened by `retry_workflow_node`
+settles the epoch it is about to leave before advancing `run_epoch`, and
+re-arms the marker on the reopened root, so epoch 1 and epoch 2 each deliver
+their own event. A reopen that cannot settle the prior epoch (a peer still
+working) is refused rather than abandoning it; an effect-only retry never
+reopens the run.
+
+Boundaries: exactly one intent and one consumer row per `(flow_id, run_epoch)`;
+the body, any external I/O and provider effects are **at-least-once**; the hook is
+scoped to its own run; a run reclaimed/abandoned by the engine still reports
+the verdict the derivation gave it. The declaration's own placement must
+resolve from the declaration alone, so a payload-keyed rate limit or
+reservation is refused (`WorkflowPolicyError`, compile rule
+`E25-run-terminal-effect`). A workflow declaring one stamps
+`required_worker_schema = 4` on its run, so a pre-4 worker refuses the claim
+instead of running a hook it cannot settle. Retention holds a terminal root
+whose marker is still set, so an unsettled run's evidence is never archived.
 
 ## The runner (create / drive / result)
 

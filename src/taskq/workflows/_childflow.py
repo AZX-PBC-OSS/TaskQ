@@ -781,7 +781,7 @@ class CtxSpawnOps(_SpawnHost):
                 "model class pydantic can schema; pass that class; "
                 f"{result.__name__} failed ({type(exc).__name__})"
             ) from exc
-        from taskq.workflows._capability import WORKFLOW_EXECUTION_SCHEMA
+        from taskq.workflows._capability import RUN_RESERVATIONS_SCHEMA
         from taskq.workflows._worker_execution import get_compiled_workflow
 
         try:
@@ -881,10 +881,16 @@ class CtxSpawnOps(_SpawnHost):
             ),
             0,
         )
+        # Schema 4 names the run-level hook, not reservation lineage. Propagate
+        # the reservation floor only from actual reservation declarations in the
+        # chain (including a now-terminal ancestor, preserving the monotonic
+        # floor), with the schema-3 parent fallback for an inherited legacy row
+        # whose ancestor is no longer readable. An on_terminal-only parent must
+        # not make an otherwise unguarded child require a reservation worker.
         inherited_requirement: int | None = (
-            WORKFLOW_EXECUTION_SCHEMA
-            if parent_requires >= WORKFLOW_EXECUTION_SCHEMA
-            or any(cast("list[str]", row["run_reservations"]) for row in live_ancestors)
+            RUN_RESERVATIONS_SCHEMA
+            if parent_requires == RUN_RESERVATIONS_SCHEMA
+            or any(cast("list[str]", row["run_reservations"]) for row in chain)
             else None
         )
 

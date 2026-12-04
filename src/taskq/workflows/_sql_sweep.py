@@ -871,13 +871,15 @@ WITH orphans AS (
 -- The run's own seat: a reaped root ends the run, so nothing may keep holding
 -- its run_reservations seats. A nodeless root has no running node by
 -- construction, so the cooperative-cancel barrier is satisfied by the shape.
-__released_run_slots__-- The caller reads ONE scalar
--- through ``fetchval``: a RETURNING f.id here handed the caller the FIRST
--- reaped row's UUID, and ``int(uuid)`` converts the 128-bit identity into
--- a garbage row-count (a hash fragment) straight into
--- ``taskq.sweep.rows``'s sample. The statement answers count(*) — the
--- number the metric's name promises.
-SELECT count(*) FROM reaped
+__released_run_slots__-- The caller reads TWO scalars in one round trip: the true reap count (a
+-- RETURNING f.id here handed the caller the FIRST reaped row's UUID, and
+-- ``int(uuid)`` converts the 128-bit identity into a garbage row-count — a
+-- hash fragment — straight into ``taskq.sweep.rows``'s sample) and the
+-- reaped ids, so the caller can settle each run's level hook in this same
+-- transaction.
+SELECT count(*)::int AS reaped,
+       COALESCE(array_agg(id), '{}'::uuid[]) AS reaped_ids
+FROM reaped
 """.replace(
     "__released_run_slots__",
     # Why: the fragment is module-constant text holding only the validated

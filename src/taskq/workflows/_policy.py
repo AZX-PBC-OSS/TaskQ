@@ -12,7 +12,7 @@ import asyncio
 import math
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, cast
 
@@ -40,6 +40,8 @@ __all__ = [
     "ResolvedExecutionPolicy",
     "RetryDeferralBudgetExceeded",
     "RetrySpec",
+    "RunTerminalEvent",
+    "RunTerminalOutcome",
     "TerminalEffect",
     "WorkflowPolicyError",
     "WorkflowRetryClassifierHook",
@@ -51,6 +53,7 @@ __all__ = [
     "resolve_source_execution_policy",
     "validate_reservation_declarations",
     "validate_retry_after_delay",
+    "validate_run_terminal_effect",
 ]
 
 logger: structlog.stdlib.BoundLogger = structlog.getLogger(__name__)
@@ -87,6 +90,40 @@ class ExhaustionEvent(BaseModel):
     error: ErrorInfo
     record: object
     reason: TerminalEffectReason
+
+
+type RunTerminalOutcome = Literal["succeeded", "failed", "cancelled"]
+"""The run-level verdicts an ``on_terminal`` hook is delivered for."""
+
+
+class RunTerminalEvent(BaseModel):
+    """Validated input delivered by one run-level terminal hook job.
+
+    The event is a frozen snapshot of the run's own terminal row plus the
+    settlement's derived facts, so the body never reads the run back and a
+    later retry of the hook sees the same verdict. ``started_at`` is the
+    run's create instant (a workflow root is never claimed, so
+    ``jobs.started_at`` stays NULL for it). ``error`` is the root's terminal
+    cause (``None`` for a clean success). ``failed_node_key`` is the newest
+    ordinary failure-class member (``failed`` / ``crashed`` / ``abandoned``)
+    and ``terminal_node_key`` the newest member that reached a terminal state
+    — both ``None`` for a run with no node rows.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    flow_id: JobId
+    flow_name: str = Field(min_length=1)
+    run_key: str = Field(min_length=1)
+    identity_key: str | None = None
+    outcome: RunTerminalOutcome
+    run_epoch: int = Field(gt=0)
+    trace_id: str | None = None
+    error: ErrorInfo | None = None
+    failed_node_key: str | None = None
+    terminal_node_key: str | None = None
+    started_at: datetime
+    finished_at: datetime
 
 
 class RetryDeferralBudgetExceeded(RuntimeError):  # noqa: N818 — established budget-exhaustion vocabulary
@@ -470,9 +507,10 @@ class ExecutionPolicy:
 
 @dataclass(frozen=True, slots=True)
 class TerminalEffect:
-    """An ordinary bounded job materialized by one durable exhaustion intent.
+    """An ordinary bounded job materialized by one durable terminal intent.
 
-    The body receives ``(StepContext, ExhaustionEvent)`` plus the standard
+    The body receives ``(StepContext, ExhaustionEvent)`` for ``on_exhaustion``
+    or ``(StepContext, RunTerminalEvent)`` for ``on_terminal``, plus the standard
     optional dependency tail. Intent creation and queue materialization are
     idempotent; callback/HTTP execution remains at-least-once. Only guarded
     same-database application work can complete-once through its own atomic
@@ -499,6 +537,39 @@ class TerminalEffect:
                 raise WorkflowPolicyError(
                     "a terminal effect's independent retry policy cannot recursively declare "
                     "another terminal effect; each ordinary effect job is already bounded"
+                )
+
+
+def validate_run_terminal_effect(effect: TerminalEffect, *, where: str) -> None:
+    """Refuse a run-level hook whose placement cannot be resolved from the
+    run's own row.
+
+    An ``on_exhaustion`` effect resolves a payload-keyed rate limit or
+    reservation against the failed node's recorded payload. A run-level hook
+    has no payload at all: its binding is resolved once at ``create_flow`` from
+    the declaration alone and stamped on the root, so a keyed ref could never
+    name its bucket and the effect job would be admitted under nothing. The
+    static declarations (a bucket name or a ``ConcurrencyReservation``)
+    resolve without a payload and remain usable. A ``FiniteReservationCohort``
+    is payload-keyed too: its ``ref`` derives the concrete key from a payload.
+    """
+    for field_name, keyed_type in (
+        ("rate_limits", KeyedRateLimitRef),
+        ("reservations", KeyedReservationRef),
+    ):
+        declared = getattr(effect.policy, field_name)
+        if declared in (_UNSET, None, CLEAR_POLICY):
+            continue
+        for entry in cast("Sequence[object]", declared):
+            if isinstance(entry, keyed_type) or (
+                field_name == "reservations" and isinstance(entry, FiniteReservationCohort)
+            ):
+                raise WorkflowPolicyError(
+                    f"{where} declares a payload-keyed {field_name[:-1]} "
+                    f"({type(entry).__name__}). A run-level terminal hook is resolved "
+                    "once at create_flow from the declaration alone — it has no payload "
+                    "to key a bucket from, so the bucket could never be named. Declare "
+                    "a static bucket name or a ConcurrencyReservation instead"
                 )
 
 
@@ -708,7 +779,7 @@ def iter_reservation_declaration_sites(
         queue = registered.effect.policy.queue
         assert isinstance(actor, str) and isinstance(queue, str)
         yield ReservationDeclarationSite(
-            label=f"terminal effect of node {registered.source_key!r}",
+            label=registered.label,
             declarations=resolve_execution_policy(
                 step_policy=registered.effect.policy,
                 compatibility_actor=actor,

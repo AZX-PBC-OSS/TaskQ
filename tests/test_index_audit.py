@@ -74,6 +74,7 @@ from taskq.constants import (
     DEFAULT_PRUNE_BATCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the production batch/retention the daily prune runs with; the corpus is seeded around them.
     DEFAULT_PRUNE_RETENTION,  # pyright: ignore[reportPrivateUsage]  # Why: same.
     RECLAIM_OUTBOX_RETENTION_MULTIPLIER,
+    WF_ON_TERMINAL_PENDING_KEY,
 )
 from taskq.worker._leader_shared import (
     _ARCHIVE_CANDIDATE_ACTOR_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same as above - pin the production statement, not a copy.
@@ -1458,6 +1459,57 @@ async def test_archive_candidate_vanilla_rows_skip_root_hold_subplans(
         for marker in ("on wf_outbox wf_ob", "on jobs wf_ch"):
             scans = [line for line in plan.splitlines() if marker in line]
             assert scans and all("never executed" in line for line in scans), plan
+    finally:
+        await tx.rollback()
+        await conn.close()
+
+
+async def test_archive_candidate_root_hook_hold_uses_pending_index(
+    prune_audit_schema: Any, pg_dsn: str
+) -> None:
+    """The run-level terminal hook's hold must ride the unsettled-root partial
+    index, never a ``metadata`` predicate on the outer retention scan.
+
+    The leg is an uncorrelated ``IN`` set like the undelivered-intent leg: one
+    hashed subplan over ``jobs_wf_on_terminal_pending_idx`` per statement, and
+    the outer root window stays a ``jobs_wf_root_retention_idx`` index-only scan.
+    A correlated rewrite (or a predicate moved onto the outer scan) would turn
+    every candidate root into a heap re-read of its own metadata - the exact
+    regression this leg exists to avoid.
+    """
+    schema = prune_audit_schema
+    conn = await asyncpg.connect(pg_dsn)
+    tx = conn.transaction()
+    await tx.start()
+    try:
+        # A handful of unsettled hooked roots, so the leg's subplan really runs.
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '
+            "(id, actor, queue, payload, status, finished_at, max_attempts, retry_kind, "
+            "step_key, metadata, idempotency_scope, idempotency_key) "
+            "SELECT gen_random_uuid(), 'hook_actor', 'default', '{}', "
+            "'succeeded', now() - interval '40 days', 3, 'transient', '__flow__', "
+            "jsonb_build_object('flow_id', gen_random_uuid()::text, 'workflow', 'w', "
+            f"'{WF_ON_TERMINAL_PENDING_KEY}', true), "
+            "'workflow-run', gen_random_uuid()::text "
+            "FROM generate_series(1, 50)"
+        )
+        rows = await conn.fetch(
+            f"EXPLAIN (ANALYZE, BUFFERS) {_ARCHIVE_CANDIDATE_SQL.format(schema=schema)}",
+            _BACKLOG_STATUS,
+            _RETENTION,
+            _BATCH,
+        )
+        plan = "\n".join(r["QUERY PLAN"] for r in rows)
+        subplan_id = _subplan_id_containing(plan, "on jobs wf_hook")
+        assert re.search(rf"hashed SubPlan {re.escape(subplan_id)}\b", plan), (
+            "the run-level hook's hold became a correlated per-root probe instead "
+            f"of one hashed set (SubPlan {subplan_id}):\n{plan}"
+        )
+        assert "Index Only Scan using jobs_wf_on_terminal_pending_idx on jobs wf_hook" in plan, (
+            "the hook hold left its partial index:\n" + plan
+        )
+        _assert_index_cond(plan, "jobs_wf_root_retention_idx", "finished_at")
     finally:
         await tx.rollback()
         await conn.close()

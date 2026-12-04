@@ -61,6 +61,36 @@ def ordinary_member_predicate(alias: str) -> str:
     )
 
 
+def unresolved_live_member_predicate(alias: str) -> str:
+    """The row can still do work: the maintenance derivation's own liveness leg.
+
+    ``{alias}`` is an ordinary workflow member (the caller states the
+    ``flow_id`` link and the step-key legs that make the partial index
+    provable). A running row is live; a pending/scheduled row is live unless it
+    carries a RESOLVED block — a ``failed_parent`` / ``orphan_parent`` /
+    ``flow_dead`` stamp nothing will ever pick up. The claimed-marker arm keeps
+    a fired join whose retained ``join`` marker sits at ``deps_pending = 0``
+    live, because that row is still claimable work.
+
+    The result is a PARENTHESIZED group: ``AND`` binds tighter than ``OR``, so a
+    caller that splices this after its own ``AND`` without grouping would silently
+    drop that leg from every branch but the first.
+
+    One spelling, so the derivation's ``has_unresolved``, the eager drain seat's
+    probe and the run-level terminal hook's quiescence gate cannot disagree
+    about whether a run has drained.
+    """
+    return (
+        "("
+        f"{alias}.status = 'running'\n"
+        f"          OR ({alias}.status IN ('pending', 'scheduled')\n"
+        f"              AND (NOT ({alias}.metadata ? 'blocking_reason')\n"
+        f"                   OR ({alias}.deps_pending = 0\n"
+        f"                       AND {alias}.metadata->>'blocking_reason' IN ({CLAIMABLE_MARKERS_SQL}))))"
+        ")"
+    )
+
+
 def run_coupled_hold_shape_predicate(alias: str) -> str:
     """The shape of a durable run hold: no worker lease, no expiry.
 
@@ -1017,6 +1047,9 @@ not_draining AS (
     WHERE maintained.failed_root = 1
 ),
 __released_run_slots__SELECT (SELECT count(*)::int FROM maintained) AS roots_updated,
+       -- The roots this pass terminalized, so the caller can settle each run's
+       -- run-level terminal hook inside the same transaction that ended it.
+       (SELECT COALESCE(array_agg(id), '{}'::uuid[]) FROM maintained) AS maintained_flow_ids,
        COALESCE((SELECT sum(fenced)::int FROM not_draining), 0) AS not_draining_fenced,
        (SELECT count(*)::int FROM fenced_waiters) AS flow_fenced
 """

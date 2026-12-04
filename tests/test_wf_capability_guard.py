@@ -1,8 +1,10 @@
 """Real-PostgreSQL pins for the P0 workflow worker-capability primitive.
 
 The guarded rows in this module exercise the internal capability inputs
-directly. Public ``run_reservations`` workflows opt into schema 3; later feature
-packages must supply their semantics before raising the capability version.
+directly. The schema level is cumulative: 2 is the guarded durable per-node
+terminal effect, 3 adds workflow run-scoped strict reservations, and 4 adds the
+application-owned run-level terminal hook. A later feature package must supply
+its semantics before raising the version again.
 """
 
 from __future__ import annotations
@@ -128,10 +130,10 @@ async def test_old_claim_sql_hits_the_guard_and_actual_boot_stamps_current_schem
     )
     assert boot is not None
     metadata = json.loads(boot["metadata"])
-    # The boot stamps the level this build actually implements: level 3
-    # adds workflow run-scoped strict reservations on top of the guarded
-    # durable terminal effects.
-    assert metadata["workflow_execution_schema"] == WORKER_BOOT_WORKFLOW_SCHEMA == 3
+    # The boot stamps the level this build actually implements: level 4 adds the
+    # application-owned run-level terminal hook on top of the run-scoped strict
+    # reservations (level 3) and the guarded durable terminal effects (level 2).
+    assert metadata["workflow_execution_schema"] == WORKER_BOOT_WORKFLOW_SCHEMA == 4
     assert metadata["workflow_execution"] is True
     assert "notify_enabled" in metadata and "max_concurrency" in metadata
 
