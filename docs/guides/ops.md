@@ -1121,7 +1121,7 @@ Doctrine: put each failure class where it belongs:
 |---|---|---|
 | Malformed payload, schema violations, bad arguments | terminal (`PayloadValidationError` is auto-terminal) | deterministic: retries reproduce it |
 | Auth failures, permission denied, "unknown resource" for the **job's whole subject** | terminal via `non_retryable_exceptions` or classifier `kind="non_retryable"` | the condition will not heal |
-| **Per-item** faults inside a fan-out (one deleted file in a 500-item page) | per-item fault, skip and continue, **not** a job failure | one unreadable item must never fail the whole page/run; record it and move on |
+| **Per-item** faults inside a fan-out (one deleted file in a 500-item page) | per-item fault, skip and continue, **not** a job failure | one unreadable item must never fail the whole page/run; record it and move on. [`ctx.for_each()`](actors.md#per-item-fault-isolation-ctxfor_each) is the primitive |
 | Downstream 429 / `Retry-After` | transient with **the server's delay**: [`RetryAfter`](#7-waiting-politely-rate-limits-snooze-retryafter-retry-after) or classifier `RetryOverride(delay=...)` | retrying *now* makes it worse; retrying *then* succeeds |
 | 5xx, timeouts, connection resets | `transient` with bounded `max_attempts` | healable, but bound the budget |
 | "Down until Tuesday" (maintenance window) | `Snooze` (no budget consumed) or `kind="indefinite"` + `time_budget` | known-duration waits should not burn attempts |

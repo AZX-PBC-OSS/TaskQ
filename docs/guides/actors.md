@@ -510,6 +510,7 @@ the second positional parameter when they declare `ctx: JobContext[YourPayload]`
 | `progress(...)` | `async method` | Report incremental progress for this job; see [Progress reporting](#progress-reporting). |
 | `cancellation_requested` | `bool` (property) | Returns `True` when `cancel_event` is set. |
 | `check_cancelled()` | `method → None` | Raises `asyncio.CancelledError` if `cancel_event` is set. Convenience for cooperative exit inside actor loops. |
+| `for_each(items, fn, ...)` | `async method → ItemOutcomes[T]` | Per-item fault isolation for fan-out loops: collects each item's ordinary failure and continues; control-flow signals and cancellation always propagate. See [Per-item fault isolation](#per-item-fault-isolation-ctxfor_each). |
 | `should_abort()` | `method → bool` | **Sync-only.** Thread-safe cooperative cancellation check. Returns `True` when cancellation has been requested. Sync actors must poll this; they cannot `await cancel_event.wait()` from a thread. |
 
 ### `cancellation_requested` property
@@ -532,6 +533,50 @@ async def long_job(payload: LongPayload, ctx: JobContext[LongPayload]) -> None:
 ```
 
 Alternatively, `await ctx.cancel_event.wait()` blocks until cancellation is requested.
+
+### Per-item fault isolation: `ctx.for_each()`
+
+A fan-out actor that processes many items must not fail the whole run because one item is
+unreadable (the [failure doctrine](ops.md#6-classifying-failures-terminal-retryable-transient)).
+`for_each` is that loop: it awaits `fn` for each item **sequentially**, records each ordinary
+exception instead of raising it, and keeps going.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq.context import ItemOutcomes
+
+
+@actor
+async def index_page(payload: PagePayload, ctx: JobContext[PagePayload]) -> IndexResult:
+    async def index_one(item_id: str) -> None:
+        document = await fetch(item_id)  # may raise: this item is unreadable
+        await index(document)
+
+    outcomes: ItemOutcomes[str] = await ctx.for_each(payload.item_ids, index_one)
+    for item_id, error in outcomes.failed:
+        ctx.log.warning("index-item-failed", item_id=item_id, error=str(error))
+    return IndexResult(indexed=outcomes.succeeded, failed=outcomes.failed_count)
+```
+
+The returned `ItemOutcomes` carries `total` and `succeeded`, and `failed` holds each failed item
+beside the exception it raised in item order; `failed_count` is `len(failed)`. Reporting is
+yours: `for_each` logs nothing, so redaction and alerting stay where you can see them.
+
+Two keyword arguments shape the pass:
+
+| Argument | Default | Effect |
+|---|---|---|
+| `on_error` | `"collect"` | `"raise"` stops at the first ordinary failure and re-raises it. |
+| `max_failures` | `None` | Re-raise once failures exceed this bound (`0` fails fast on the first). Counts ordinary item exceptions only. |
+
+Control-flow signals always propagate, whatever `on_error` says: `asyncio.CancelledError` (the
+pass also checks cancellation before each item, so a drain never starts the next one),
+`Snooze`, `RetryAfter`, and `ReservationUnavailable` ([Control-flow
+exceptions](#control-flow-exceptions)). `BatchAbortedError` is not one of them: it is a batch
+outcome, so it is collected like any other item failure.
+
+`fn` must be async. `for_each` never moves synchronous work to a thread: a callable that returns
+something unawaitable raises `TypeError` naming the call instead of silently blocking the event
+loop.
 
 ---
 
@@ -800,6 +845,8 @@ For retry internals (decision logic, backoff formula, `on_retry_exhausted` hook)
 
 These exceptions are signals, not errors. Raise them from an actor body to drive state transitions
 without consuming retry budget (for `Snooze`) or while consuming it (for `RetryAfter`).
+`ctx.for_each()` never collects them: a signal raised by one item ends the pass and
+propagates to the worker, which is what applies the transition.
 
 ### `Snooze`
 
@@ -1134,9 +1181,10 @@ async def test_double_value():
     assert result.doubled == 42
 ```
 
-The stub receives `(payload: dict, ctx)` where `ctx` is a minimal duck-typed object with
-`job_id`, `attempt`, `payload`, and `cancel_event`. For direct in-process invocation without the
-stub mechanism:
+The stub receives `(payload: dict, ctx)`. `ctx` is a duck-typed context carrying the documented
+actor surface: the `job_id`, `attempt`, `payload` and `cancel_event` fields, plus
+`check_cancelled()`, `should_abort()`, `await ctx.progress(...)`, and `await ctx.for_each(...)`.
+For direct in-process invocation without the stub mechanism:
 
 ```python
 async def test_actor_direct():

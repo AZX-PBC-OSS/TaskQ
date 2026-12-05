@@ -2,7 +2,7 @@
 
 ``_StubContext`` is a declared minimal subset of the production
 ``taskq.context.JobContext`` - the members actors read under
-``run_until_drained``. Two contracts are pinned here:
+``run_until_drained``. Three contracts are pinned here:
 
 * ``span`` - the documented trace-correlation field
   (``docs/guides/observability.md``: "``ctx.span`` is the live consumer
@@ -30,6 +30,11 @@
   ``progress_reports`` with a strictly monotone ``seq`` - the runner
   has no Redis/Postgres wiring, so recording, not publishing, is the
   faithful harness half of the contract.
+
+* ``await ctx.for_each(...)`` - the per-item fault isolation primitive
+  (``docs/guides/actors.md``): the stub delegates to the production
+  loop, so an actor's fan-out failure accounting is exercisable under
+  the runner instead of raising ``AttributeError``.
 """
 
 import asyncio
@@ -40,6 +45,7 @@ from pydantic import BaseModel
 from taskq._ids import new_job_id
 from taskq.actor import actor
 from taskq.backend._protocol import EnqueueArgs
+from taskq.context import ItemOutcomes
 from taskq.testing._runner import PassthroughPayload
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
@@ -284,6 +290,51 @@ async def test_stub_context_sub_job_drains_to_succeeded() -> None:
     assert child_row.status == "succeeded", (
         f"the sub-job must drain to succeeded like any other job; got {child_row.status}"
     )
+
+
+async def test_stub_context_for_each_isolates_item_failures_under_the_runner() -> None:
+    """An actor calling ``await ctx.for_each(...)`` under ``run_until_drained``
+    gets the production per-item fault isolation: the failing item is recorded
+    and every later item still runs, so a stub written to the documented
+    primitive does not fail only under the test backend."""
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    outcomes_seen: list[ItemOutcomes[int]] = []
+    processed: list[int] = []
+
+    async def process(item: int) -> None:
+        processed.append(item)
+        if item == 2:
+            raise ValueError("unreadable item")
+
+    async def fan_out(payload: object, ctx: object) -> object:
+        outcomes_seen.append(await ctx.for_each([1, 2, 3], process))  # type: ignore[attr-defined]  # Why: stub ctx is duck-typed; the pinned contract is that the documented per-item primitive works under the runner.
+        return {"ok": True}
+
+    backend.register_stub("fan_out", fan_out, payload_type=PassthroughPayload)
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor="fan_out",
+        queue="default",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_START,
+    )
+    await backend.enqueue(args)
+    await backend.run_until_drained()
+
+    row = await backend.get(args.id)
+    assert row is not None
+    assert row.status == "succeeded", (
+        "a stub using the documented ctx.for_each surface must succeed; "
+        f"got status={row.status} error_class={row.error_class}"
+    )
+    outcomes = outcomes_seen[0]
+    assert (outcomes.total, outcomes.succeeded, outcomes.failed_count) == (3, 2, 1), (
+        f"the runner must isolate the item failure exactly as production does; got {outcomes}"
+    )
+    assert processed == [1, 2, 3]
 
 
 async def test_stub_context_log_is_a_usable_bound_logger() -> None:

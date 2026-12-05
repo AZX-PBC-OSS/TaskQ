@@ -34,7 +34,11 @@ from taskq.backend._protocol import (
 )
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.batch import BatchCompletionStatus, apply_batch_terminal_outcome, decide_batch_status
-from taskq.context import JobContext
+from taskq.context import (
+    ItemOutcomes,
+    JobContext,
+    _for_each,  # pyright: ignore[reportPrivateUsage]  # Why: one for_each loop serves production and this stub, so the runner cannot drift from the documented contract.
+)
 from taskq.exceptions import PayloadValidationError, Snooze
 from taskq.obs import bind_job_context
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
@@ -93,7 +97,8 @@ class _StubContext:
     uninstrumented, so actors reading ``ctx.span`` observe exactly what
     a production worker without a tracer hands them), and at the
     documented method surface: ``check_cancelled()``,
-    ``should_abort()``, and ``await ctx.progress(...)`` (recorded on
+    ``should_abort()``, ``await ctx.for_each(...)``, and
+    ``await ctx.progress(...)`` (recorded on
     ``progress_reports``, never published, the runner has no
     Redis/Postgres wiring) behave as the production contract documents,
     so actors using them are exercisable under the runner.
@@ -163,6 +168,27 @@ class _StubContext:
         event; the runner has one cancellation event, so both checks
         read it."""
         return self.cancellation_requested
+
+    async def for_each[T](
+        self,
+        items: Iterable[T],
+        fn: Callable[[T], Awaitable[None]],
+        *,
+        on_error: Literal["collect", "raise"] = "collect",
+        max_failures: int | None = None,
+    ) -> ItemOutcomes[T]:
+        """Run *fn* over *items* with per-item fault isolation.
+
+        Delegates to the production loop, so a stub's actor body answers
+        exactly as the documented
+        :meth:`taskq.context.JobContext.for_each` does under the runner."""
+        return await _for_each(
+            items,
+            fn,
+            check_cancelled=self.check_cancelled,
+            on_error=on_error,
+            max_failures=max_failures,
+        )
 
     async def progress(
         self,

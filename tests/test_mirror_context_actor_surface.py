@@ -12,15 +12,18 @@ docstring claims field-shape parity with production. Two contracts:
   OTel-disabled value, ``docs/guides/observability.md``). A regression
   that drops one of these is silent today without this control.
 
-* The method surface - ``await ctx.progress(...)`` and
-  ``ctx.check_cancelled()`` (``docs/guides/progress.md`` teaches
+* The method surface - ``await ctx.progress(...)``,
+  ``ctx.check_cancelled()``, and ``await ctx.for_each(...)``
+  (``docs/guides/progress.md`` teaches
   progress reporting as a headline actor feature) - now carried by the
   mirror: progress reports land observably on the
   context's ``progress_reports`` with a strictly monotone ``seq`` (the
   fixture path has no Redis/Postgres wiring, so recording, not
-  publishing, is the faithful harness half), and ``check_cancelled()``
+  publishing, is the faithful harness half), ``check_cancelled()``
   raises ``asyncio.CancelledError`` on a cancelled dispatch exactly as
-  production does. The runner sibling
+  production does, and ``for_each`` delegates to the production loop so
+  an actor's per-item failure accounting is exercisable here. The runner
+  sibling
   (``tests/test_stub_context_actor_surface.py``) pins ``_StubContext``;
   this file pins the mirror, so neither half of the surface can
   regress while the other stays green.
@@ -30,6 +33,7 @@ import asyncio
 
 from pydantic import BaseModel
 
+from taskq.context import ItemOutcomes
 from taskq.testing.fixtures import ActorRunnerCallable
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.job_context import JobContext
@@ -128,3 +132,33 @@ async def test_mirror_context_check_cancelled_raises_on_a_cancelled_dispatch(
         "should_abort": False,
         "check_cancelled_raised": True,
     }, f"the mirror's cancellation surface must observe the fired event; got {observed}"
+
+
+async def test_for_each_isolates_item_failures_through_the_mirror(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs: InMemoryBackend,
+) -> None:
+    """An actor calling ``await ctx.for_each(...)`` through ``actor_runner`` gets
+    the production per-item fault isolation: the failing item is recorded and
+    every later item still runs. A bare ``AttributeError`` here would break an
+    actor that uses the documented primitive only under the harness."""
+    outcomes_seen: list[ItemOutcomes[int]] = []
+    processed: list[int] = []
+
+    async def process(item: int) -> None:
+        processed.append(item)
+        if item == 2:
+            raise ValueError("unreadable item")
+
+    async def fan_out(payload: object, ctx: JobContext[BaseModel]) -> object:
+        outcomes_seen.append(await ctx.for_each([1, 2, 3], process))
+        return {"ok": True}
+
+    result = await actor_runner(fan_out, {}, backend=memory_jobs)
+
+    assert result == {"ok": True}
+    outcomes = outcomes_seen[0]
+    assert (outcomes.total, outcomes.succeeded, outcomes.failed_count) == (3, 2, 1), (
+        f"the harness must isolate the item failure exactly as production does; got {outcomes}"
+    )
+    assert processed == [1, 2, 3]

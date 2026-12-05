@@ -17,7 +17,9 @@ collaborators until production DI is wired into actor handlers.
 
 import asyncio
 import threading
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+from typing import Literal
 from uuid import UUID
 
 import structlog
@@ -26,7 +28,7 @@ from pydantic import BaseModel
 
 from taskq.backend._protocol import JobId
 from taskq.client._enqueuer import SubJobEnqueuer
-from taskq.context import CancelOrigin
+from taskq.context import CancelOrigin, ItemOutcomes, _for_each  # pyright: ignore[reportPrivateUsage]  # Why: one for_each loop serves production and this mirror, so the harness cannot drift from the documented contract.
 
 __all__ = ["JobContext"]
 
@@ -93,6 +95,27 @@ class JobContext[P: BaseModel]:
     def should_abort(self) -> bool:
         """Synchronous cancellation check for sync actors (thread-safe)."""
         return self.abort_requested.is_set()
+
+    async def for_each[T](
+        self,
+        items: Iterable[T],
+        fn: Callable[[T], Awaitable[None]],
+        *,
+        on_error: Literal["collect", "raise"] = "collect",
+        max_failures: int | None = None,
+    ) -> ItemOutcomes[T]:
+        """Run *fn* over *items* with per-item fault isolation.
+
+        Delegates to the production loop, so the harness answers exactly as
+        the documented :meth:`taskq.context.JobContext.for_each` does,
+        including the control-flow signals that always escape."""
+        return await _for_each(
+            items,
+            fn,
+            check_cancelled=self.check_cancelled,
+            on_error=on_error,
+            max_failures=max_failures,
+        )
 
     async def progress(
         self,

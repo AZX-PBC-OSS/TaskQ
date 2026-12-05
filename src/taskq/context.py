@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import math
 import threading
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 import structlog
@@ -26,7 +28,7 @@ from taskq._json import (
     check_no_nul_str,
     dumps,
 )
-from taskq.exceptions import ProgressTooLarge
+from taskq.exceptions import ProgressTooLarge, ReservationUnavailable, RetryAfter, Snooze
 from taskq.progress._buffer import _EncodedProgressData, _PendingPublish
 from taskq.progress._publish import _publish_progress_event, _publish_progress_event_coalesced
 
@@ -37,7 +39,7 @@ if TYPE_CHECKING:
     from taskq.progress._buffer import _ProgressBuffer
     from taskq.settings import WorkerSettings
 
-__all__ = ["CancelOrigin", "JobContext"]
+__all__ = ["CancelOrigin", "ItemOutcomes", "JobContext"]
 
 
 class CancelOrigin(IntEnum):
@@ -58,6 +60,105 @@ class CancelOrigin(IntEnum):
     NONE = 0
     OPERATOR = 1
     SHUTDOWN = 2
+
+
+@dataclass(frozen=True, slots=True)
+class ItemOutcomes[T]:
+    """The tally of one :meth:`JobContext.for_each` pass over an iterable.
+
+    ``total`` counts the items the pass reached and ``failed`` holds each
+    failed item beside the ordinary exception it raised, in item order, so
+    a returned tally always satisfies ``total == succeeded + failed_count``
+    (a pass that stopped early raised, and raised passes return nothing).
+    ``for_each`` logs nothing: reporting and redaction are the caller's.
+    """
+
+    total: int
+    succeeded: int
+    failed: list[tuple[T, Exception]]
+
+    @property
+    def failed_count(self) -> int:
+        """How many items raised an ordinary exception."""
+        return len(self.failed)
+
+
+# The worker's control-flow signals: the consumer turns them into state
+# transitions (``worker/_handlers.py:_dispatch_exception``), so they are the
+# job's outcome rather than an item's failure. ``for_each`` re-raises them
+# even under ``on_error="collect"``. ``BatchAbortedError`` is deliberately
+# absent: it is the domain outcome ``wait_for_batch`` reports, collectable
+# like any other item exception.
+_CONTROL_FLOW_SIGNALS: tuple[type[BaseException], ...] = (
+    Snooze,
+    RetryAfter,
+    ReservationUnavailable,
+)
+
+
+class _NonAwaitableResultError(TypeError):
+    """The per-item callable returned something that cannot be awaited.
+
+    Its own type so the loop can tell a contract violation (which must end
+    the pass immediately) from an item's own ``TypeError`` (which is just
+    another item failure).
+    """
+
+
+async def _for_each[T](
+    items: Iterable[T],
+    fn: Callable[[T], Awaitable[None]],
+    *,
+    check_cancelled: Callable[[], None],
+    on_error: Literal["collect", "raise"],
+    max_failures: int | None,
+) -> ItemOutcomes[T]:
+    """The ``for_each`` loop itself, shared with the testing context mirrors.
+
+    ``check_cancelled`` is the owner's cancellation check, called before
+    every item so a cancelled attempt never starts the next one. See
+    :meth:`JobContext.for_each` for the public contract.
+    """
+    # Validated before the first item so a typo'd call fails the same way on
+    # an empty iterable as on a full one.
+    if on_error not in ("collect", "raise"):
+        raise ValueError(f"on_error must be 'collect' or 'raise', got {on_error!r}")
+    if max_failures is not None and max_failures < 0:
+        raise ValueError(f"max_failures must be non-negative or None, got {max_failures}")
+
+    total = 0
+    succeeded = 0
+    failed: list[tuple[T, Exception]] = []
+    for item in items:
+        check_cancelled()
+        total += 1
+        try:
+            # The annotation promises an awaitable; the runtime check is what
+            # keeps a sync callable from blocking the loop or being silently
+            # offloaded, and it is deliberately on the RESULT rather than on
+            # the callable, so lambdas, partials and callable objects that
+            # return coroutines are accepted.
+            call_result = fn(item)
+            if not inspect.isawaitable(call_result):
+                raise _NonAwaitableResultError(
+                    "ctx.for_each requires an async callable returning an awaitable: "
+                    f"{fn!r} returned {type(call_result).__name__}. Wrap the synchronous "
+                    "work in an async function; for_each never runs it in a thread."
+                )
+            await call_result
+        except _NonAwaitableResultError:
+            raise
+        except Exception as exc:
+            if isinstance(exc, _CONTROL_FLOW_SIGNALS):
+                raise
+            if on_error == "raise":
+                raise
+            failed.append((item, exc))
+            if max_failures is not None and len(failed) > max_failures:
+                raise
+        else:
+            succeeded += 1
+    return ItemOutcomes(total=total, succeeded=succeeded, failed=failed)
 
 
 _log: structlog.stdlib.BoundLogger = structlog.get_logger(__name__)
@@ -332,6 +433,60 @@ class JobContext[P: BaseModel]:
             actor should return or raise immediately.
         """
         return self._abort_requested.is_set()
+
+    async def for_each[T](
+        self,
+        items: Iterable[T],
+        fn: Callable[[T], Awaitable[None]],
+        *,
+        on_error: Literal["collect", "raise"] = "collect",
+        max_failures: int | None = None,
+    ) -> ItemOutcomes[T]:
+        """Run *fn* over *items* one at a time, isolating each item's failure.
+
+        The per-item fault doctrine of a fan-out actor: one unreadable item
+        must never fail the whole run. An ordinary exception raised by *fn*
+        is recorded on the returned :class:`ItemOutcomes` and the next item
+        still runs. Items are awaited sequentially in iteration order on the
+        caller's task: no concurrency, no thread offload.
+
+        Control-flow signals are never collected. ``asyncio.CancelledError``
+        (and every other :class:`BaseException`) propagates untouched, as do
+        the worker's scheduling signals :class:`~taskq.exceptions.Snooze`,
+        :class:`~taskq.exceptions.RetryAfter` and
+        :class:`~taskq.exceptions.ReservationUnavailable`: raising one ends
+        the pass so the consumer applies the state transition instead of the
+        actor reporting a run of item failures. Cancellation is checked before
+        every item, so a cancelled attempt stops without starting the next.
+
+        Args:
+            items: Items to process, consumed once, lazily.
+            fn: Async callable run per item. A non-awaitable result raises
+                :class:`TypeError` naming this call: synchronous work is never
+                offloaded to a thread (that would block the loop or silently
+                thread a job the actor did not ask for).
+            on_error: ``"collect"`` records a failure and continues;
+                ``"raise"`` re-raises the first failure immediately.
+            max_failures: Stop and re-raise once the number of failed items
+                exceeds this bound, counting ordinary item exceptions only.
+                ``None``, the default, never stops early.
+
+        Returns:
+            The pass's tally. A pass that stops early raised instead of
+            returning: the exception carries the outcome.
+
+        Raises:
+            ValueError: *on_error* is neither ``"collect"`` nor ``"raise"``,
+                or *max_failures* is negative. Raised before any item runs.
+            TypeError: *fn* returned a non-awaitable.
+        """
+        return await _for_each(
+            items,
+            fn,
+            check_cancelled=self.check_cancelled,
+            on_error=on_error,
+            max_failures=max_failures,
+        )
 
     async def progress(
         self,
