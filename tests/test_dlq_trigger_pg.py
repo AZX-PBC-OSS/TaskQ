@@ -1,0 +1,391 @@
+"""Real-PostgreSQL pins for the dead-letter capture/reopen triggers.
+
+The trigger is the only seam that sees every terminal writer (the consumer,
+the crashes sweep, the deadline sweep, the heartbeat isolation arm,
+``mark_interrupted``'s deadline arm, the workflow finalize statements) and
+every rolling-deploy binary still writing ``jobs``. These tests therefore
+drive rows to the terminal states through the writers that exist and, where
+the writer is not the subject under test (a crash stamp, a workflow node), a
+raw UPDATE that impersonates its final statement.
+
+The module also pins the migration split: ``48_01`` may only create the new
+table and its indexes (no lock or scan of ``jobs``), and ``48_02`` may only
+replace functions and reinstall triggers (catalog-only). The migration runner
+wraps a whole FILE in one transaction, so that split is the lock-class
+contract.
+"""
+
+from __future__ import annotations
+
+import asyncpg
+import pytest
+
+from taskq._ids import new_uuid
+from taskq.migrate import discover, split_statements
+from taskq.testing.fixtures import JobsApp, ModulePgSchema
+
+from ._dlq_fixtures import (
+    enqueue_and_claim,
+    ensure_worker,
+    entries_for,
+    fail_running_job,
+    fresh_worker_id,
+    open_entries,
+    stamp_terminal_status,
+)
+
+pytestmark = pytest.mark.integration
+
+_SCHEMA_FILE = "01.00.48_01_pre_dead_letter_entries.sql"
+_TRIGGER_FILE = "01.00.48_02_pre_dead_letter_trigger.sql"
+
+
+# ── Migration structure (lock-class contract) ───────────────────────────
+
+
+def _statement_bodies(sql: str) -> list[str]:
+    bodies: list[str] = []
+    for statement in split_statements(sql):
+        lines = statement.splitlines()
+        index = 0
+        while index < len(lines) and lines[index].strip().startswith("--"):
+            index += 1
+        bodies.append("\n".join(lines[index:]))
+    return bodies
+
+
+def _rendered(filename: str) -> str:
+    by_name = {migration.filename: migration for migration in discover()}
+    return by_name[filename].render("taskq")
+
+
+def test_schema_file_creates_only_the_table_and_its_indexes() -> None:
+    """48_01 must not touch ``jobs``: its whole transaction is new-relation
+    DDL, so the only locks it takes are on the new table and its indexes."""
+    bodies = _statement_bodies(_rendered(_SCHEMA_FILE))
+    assert bodies[0].lstrip().upper().startswith("CREATE TABLE")
+    for body in bodies[1:]:
+        assert (
+            body.lstrip().upper().startswith(("CREATE INDEX", "CREATE UNIQUE INDEX", "COMMENT ON"))
+        )
+    joined = "\n".join(bodies)
+    for index_name in (
+        "dead_letter_entries_open_source_uniq",
+        "dead_letter_entries_open_entered_idx",
+        "dead_letter_entries_open_actor_idx",
+        "dead_letter_entries_open_queue_idx",
+        "dead_letter_entries_open_error_idx",
+        "dead_letter_entries_closed_prune_idx",
+    ):
+        assert index_name in joined
+    for forbidden in ("ALTER TABLE", "UPDATE ", "INSERT ", "DELETE "):
+        assert forbidden not in joined.upper()
+
+
+def test_trigger_file_is_catalog_only_and_qualified() -> None:
+    """48_02 replaces functions and reinstalls triggers; every operator it
+    evaluates is resolved through ``pg_catalog`` explicitly."""
+    bodies = _statement_bodies(_rendered(_TRIGGER_FILE))
+    for body in bodies:
+        stripped = body.lstrip().upper()
+        assert stripped.startswith(
+            ("CREATE OR REPLACE FUNCTION", "DROP TRIGGER", "CREATE TRIGGER")
+        ), stripped.splitlines()[0]
+    joined = "\n".join(bodies)
+    assert "OPERATOR(pg_catalog." in joined
+    assert "pg_catalog.clock_timestamp()" in joined
+    assert "ON CONFLICT (source_job_id)" in joined
+
+
+def test_both_files_are_transactional() -> None:
+    for migration in discover():
+        if migration.filename in (_SCHEMA_FILE, _TRIGGER_FILE):
+            assert migration.use_transaction
+
+
+# ── Capture: the reason ladder ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    (
+        "terminal_status",
+        "error_class",
+        "retry_kind",
+        "max_attempts",
+        "attempt",
+        "stamped_status",
+        "expected_reason",
+    ),
+    [
+        ("failed", "PayloadValidationError", "transient", 3, 1, "failed", "poison"),
+        ("failed", "CorruptJobDataError", "transient", 3, 1, "failed", "poison"),
+        ("failed", "DeadlineExceeded", "transient", 3, 1, "failed", "deadline_exceeded"),
+        ("crashed", "WorkerCrashed", "transient", 3, 1, "crashed", "crashed"),
+        ("failed", "ValueError", "non_retryable", 3, 1, "failed", "non_retryable"),
+        ("failed", "ValueError", "transient", 1, 1, "failed", "retries_exhausted"),
+        ("failed", "ValueError", "transient", 3, 1, "failed", "failed"),
+    ],
+)
+async def test_terminal_transition_captures_the_structural_reason(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    terminal_status: str,
+    error_class: str,
+    retry_kind: str,
+    max_attempts: int,
+    attempt: int,
+    stamped_status: str,
+    expected_reason: str,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await enqueue_and_claim(
+        backend,
+        worker_id,
+        max_attempts=max_attempts,
+        retry_kind=retry_kind,  # type: ignore[arg-type]
+    )
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await stamp_terminal_status(
+            conn,
+            module_pg_schema.schema_name,
+            job_id,
+            status=stamped_status,
+            error_class=error_class,
+            attempt=attempt,
+        )
+    finally:
+        await conn.close()
+
+    page = await open_entries(backend)
+    assert len(page.entries) == 1
+    entry = page.entries[0]
+    assert entry.source_job_id == job_id
+    assert entry.original_status == stamped_status
+    assert entry.dlq_reason == expected_reason
+    assert entry.owner_kind == "vanilla"
+    assert entry.has_batch_id is False
+    assert entry.state == "open"
+
+
+async def test_consumer_terminal_write_is_captured(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """The production consumer path (``mark_failed_or_retry`` terminal arm)
+    is captured without that writer knowing the DLQ exists."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await enqueue_and_claim(backend, worker_id)
+
+    await fail_running_job(backend, job_id, worker_id, error_class="ValueError")
+
+    page = await open_entries(backend)
+    assert [entry.source_job_id for entry in page.entries] == [job_id]
+    assert page.entries[0].source_attempt == 1
+    assert page.entries[0].error_class == "ValueError"
+
+
+async def test_root_row_is_never_captured(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """``__flow__`` roots are workflow bookkeeping, not poison work."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await enqueue_and_claim(backend, worker_id)
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await stamp_terminal_status(
+            conn,
+            module_pg_schema.schema_name,
+            job_id,
+            step_key="__flow__",
+        )
+    finally:
+        await conn.close()
+
+    assert (await open_entries(backend)).entries == []
+
+
+async def test_workflow_node_is_captured_as_workflow_owned(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await enqueue_and_claim(backend, worker_id)
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await stamp_terminal_status(
+            conn,
+            module_pg_schema.schema_name,
+            job_id,
+            step_key="ship",
+        )
+    finally:
+        await conn.close()
+
+    page = await open_entries(backend)
+    assert len(page.entries) == 1
+    assert page.entries[0].owner_kind == "workflow_node"
+    assert page.entries[0].step_key == "ship"
+
+
+async def test_batch_membership_is_recorded(
+    clean_jobs_app: JobsApp,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await enqueue_and_claim(backend, worker_id, metadata={"batch_id": str(new_uuid())})
+    await fail_running_job(backend, job_id, worker_id)
+
+    page = await open_entries(backend)
+    assert len(page.entries) == 1
+    assert page.entries[0].has_batch_id is True
+
+
+# ── Reopen and second episodes ──────────────────────────────────────────
+
+
+async def test_source_retry_reopens_the_open_entry(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """``retry_job`` re-pends the source; the exit trigger reconciles the
+    open episode without the admin path knowing the DLQ exists."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await enqueue_and_claim(backend, worker_id)
+    await fail_running_job(backend, job_id, worker_id)
+    page = await open_entries(backend)
+    assert len(page.entries) == 1
+    dead_letter_id = page.entries[0].dead_letter_id
+
+    assert await backend.retry_job(job_id) is True
+
+    assert (await open_entries(backend)).entries == []
+    closed = await backend.get_dead_letter(dead_letter_id)
+    assert closed is not None
+    assert closed.state == "source_reopened"
+    assert closed.closed_at is not None
+    assert closed.close_reason == "source_reopened"
+
+
+async def test_second_episode_opens_a_new_entry_at_the_same_attempt(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await enqueue_and_claim(backend, worker_id)
+    await fail_running_job(backend, job_id, worker_id)
+
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        first = await entries_for(conn, module_pg_schema.schema_name, job_id)
+        assert len(first) == 1
+        first_id = first[0]["dead_letter_id"]
+        # The exit trigger closes the first episode...
+        await conn.execute(
+            f'UPDATE "{module_pg_schema.schema_name}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; values are $N binds.
+            "SET status = 'scheduled', scheduled_at = clock_timestamp() "
+            "WHERE id = $1",
+            job_id,
+        )
+        closed = await entries_for(conn, module_pg_schema.schema_name, job_id)
+        assert closed[0]["state"] == "source_reopened"
+        # ...and the next failure at the SAME attempt opens a fresh id.
+        await stamp_terminal_status(conn, module_pg_schema.schema_name, job_id, attempt=1)
+        rows = await entries_for(conn, module_pg_schema.schema_name, job_id)
+    finally:
+        await conn.close()
+
+    assert len(rows) == 2
+    assert {row["state"] for row in rows} == {"source_reopened", "open"}
+    assert {row["dead_letter_id"] for row in rows} != {first_id}
+
+
+# ── search_path safety ──────────────────────────────────────────────────
+
+
+async def test_triggers_resolve_catalog_operators_under_a_decoy_search_path(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Capture and reopen are invoker-rights and must never resolve a
+    caller's shadowed operators, in either the function or its WHEN clause."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await enqueue_and_claim(backend, worker_id)
+
+    decoy = f"dlqdecoy_{new_uuid().hex[:8]}"
+    admin = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await admin.execute(
+            f'CREATE SCHEMA "{decoy}"; '
+            f'CREATE FUNCTION "{decoy}".boom_text(text, text) RETURNS boolean '
+            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
+            f'CREATE OPERATOR "{decoy}".= (LEFTARG = text, RIGHTARG = text, '
+            f'FUNCTION = "{decoy}".boom_text); '
+            f'CREATE OPERATOR "{decoy}".<> (LEFTARG = text, RIGHTARG = text, '
+            f'FUNCTION = "{decoy}".boom_text); '
+            f'CREATE FUNCTION "{decoy}".boom_jsonb_text(jsonb, text) RETURNS boolean '
+            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
+            f'CREATE OPERATOR "{decoy}".? (LEFTARG = jsonb, RIGHTARG = text, '
+            f'FUNCTION = "{decoy}".boom_jsonb_text); '
+            f'CREATE FUNCTION "{decoy}".boom_jsonb_text_out(jsonb, text) RETURNS text '
+            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
+            f'CREATE OPERATOR "{decoy}".->> (LEFTARG = jsonb, RIGHTARG = text, '
+            f'FUNCTION = "{decoy}".boom_jsonb_text_out); '
+            f'CREATE FUNCTION "{decoy}".boom_int2(smallint, smallint) RETURNS boolean '
+            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
+            f'CREATE OPERATOR "{decoy}".>= (LEFTARG = smallint, RIGHTARG = smallint, '
+            f'FUNCTION = "{decoy}".boom_int2)'
+        )
+        # Control: an unqualified comparison really does reach the decoy.
+        caller = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            async with caller.transaction():
+                await caller.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+                with pytest.raises(asyncpg.RaiseError, match="decoy operator resolved"):
+                    await caller.execute("SELECT 'a' = 'b'")
+        finally:
+            await caller.close()
+
+        writer = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            async with writer.transaction():
+                await writer.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+                await stamp_terminal_status(
+                    writer,
+                    module_pg_schema.schema_name,
+                    job_id,
+                    error_class="PayloadValidationError",
+                )
+                captured = await entries_for(writer, module_pg_schema.schema_name, job_id)
+                assert len(captured) == 1
+                assert captured[0]["dlq_reason"] == "poison"
+                dead_letter_id = captured[0]["dead_letter_id"]
+                await writer.execute(
+                    f'UPDATE "{module_pg_schema.schema_name}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; the id is bound.
+                    "SET status = 'scheduled', scheduled_at = clock_timestamp() "
+                    "WHERE id = $1",
+                    job_id,
+                )
+        finally:
+            await writer.close()
+    finally:
+        await admin.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
+        await admin.close()
+
+    assert (await open_entries(backend)).entries == []
+    closed = await backend.get_dead_letter(dead_letter_id)
+    assert closed is not None and closed.state == "source_reopened"

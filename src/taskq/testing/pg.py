@@ -145,6 +145,11 @@ _TRUNCATE_TABLES: tuple[str, ...] = (
     "reservation_slots",
     "rate_limit_window_entries",
     "rate_limit_buckets",
+    # The formal DLQ (01.00.48_01) is FK-less by design — it references jobs by
+    # id, not by a foreign key — so the CASCADE below never reaches it: unlisted,
+    # every DLQ suite would inherit the previous test's episodes and the
+    # open-source partial unique index would refuse the next failure capture.
+    "dead_letter_entries",
     "cron_schedules",
     "job_attempts_archive",
     "jobs_archive",

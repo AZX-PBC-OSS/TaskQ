@@ -14,7 +14,10 @@ accepts a caller-owned dict: mutating the object a caller holds must never
 change what a later ``get`` (or ``get_archived``) returns.
 """
 
+from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
+
+import pytest
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import (
@@ -27,6 +30,7 @@ from taskq.backend._protocol import (
     ScheduleCreateArgs,
     ScheduleUpdateArgs,
 )
+from taskq.dlq import DeadLetterEntry, DeadLetterFilter
 from taskq.testing._runner import archive_terminal_jobs
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
@@ -424,3 +428,53 @@ async def test_list_batches_rows_do_not_alias_storage() -> None:
 
     reread = await backend.list_batches(BatchFilter())
     assert "injected" not in reread[0][0].metadata
+
+
+async def _failed_job_dead_letter(backend: InMemoryBackend) -> DeadLetterEntry:
+    """Drive a real terminal failure so the capture seam creates the entry."""
+    job = await backend.enqueue(_args())
+    worker_id = new_uuid()
+    claimed = await backend.dispatch_batch(worker_id, ["default"], 10, timedelta(seconds=60))
+    assert len(claimed) == 1
+    await backend.mark_failed_or_retry(
+        job.id,
+        worker_id,
+        ErrorInfo(error_class="TestError", error_message="boom", error_traceback=None),
+        None,
+        attempt=1,
+        claim_epoch=1,
+    )
+    page = await backend.list_dead_letters(DeadLetterFilter(), limit=10)
+    assert len(page.entries) == 1
+    return page.entries[0]
+
+
+async def test_get_dead_letter_row_does_not_alias_storage() -> None:
+    """``get_dead_letter`` returns a frozen episode; no caller mutation may
+    reach the stored entry a later read sees."""
+    backend = _make_backend()
+    entry = await _failed_job_dead_letter(backend)
+    dead_letter_id = entry.dead_letter_id
+
+    fetched = await backend.get_dead_letter(dead_letter_id)
+    assert fetched is not None
+    with pytest.raises(FrozenInstanceError):
+        fetched.state = "discarded"  # type: ignore[misc]  # Why: the mutation attempt is the assertion.
+
+    reread = await backend.get_dead_letter(dead_letter_id)
+    assert reread is not None
+    assert reread.state == "open"
+
+
+async def test_list_dead_letters_rows_do_not_alias_storage() -> None:
+    """The page's entry list is freshly built per call: clearing it cannot
+    empty the backend's queue."""
+    backend = _make_backend()
+    entry = await _failed_job_dead_letter(backend)
+    assert entry.state == "open"
+
+    page = await backend.list_dead_letters(DeadLetterFilter(), limit=10)
+    page.entries.clear()
+
+    reread = await backend.list_dead_letters(DeadLetterFilter(), limit=10)
+    assert len(reread.entries) == 1

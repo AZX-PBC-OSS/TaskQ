@@ -50,6 +50,8 @@ _ROW_TYPE_NAMES = (
     "ScheduleRecord",
     "BatchRow",
     "_ArchivedJobRow",
+    "DeadLetterEntry",
+    "DeadLetterPage",
 )
 
 #: Seams pinned by a named behavioural test. Each entry: method name ->
@@ -128,6 +130,16 @@ _PINNED_BY_TEST: dict[str, tuple[str, str, bool]] = {
         "test_list_batches_rows_do_not_alias_storage",
         True,
     ),
+    "get_dead_letter": (
+        "tests.test_in_memory_read_isolation",
+        "test_get_dead_letter_row_does_not_alias_storage",
+        True,
+    ),
+    "list_dead_letters": (
+        "tests.test_in_memory_read_isolation",
+        "test_list_dead_letters_rows_do_not_alias_storage",
+        True,
+    ),
     "mark_succeeded": (
         "tests.test_in_memory_read_isolation",
         "test_mark_succeeded_does_not_store_caller_result_by_reference",
@@ -201,6 +213,14 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "mark_cancelled": "returns bool",
     "poll_cancel_flags": "returns CancelFlag - frozen, scalar fields only",
     "prune_old_batches": "returns a count",
+    "prune_closed_dead_letters": "returns a count",
+    "redrive_dead_letter": (
+        "returns RedriveOutcome - frozen scalars; the clone is built inside the backend"
+    ),
+    "redrive_dead_letters": ("returns RedriveBatchResult - frozen tuple of scalar outcomes"),
+    "discard_dead_letters": (
+        "returns DiscardBatchResult - frozen tuple of ids; mutations apply to stored entries, not to the caller's target"
+    ),
     "reclaim_expired_locks": "returns a count",
     "reset_batch_failures": "returns a count",
     "retry_job": "returns bool",

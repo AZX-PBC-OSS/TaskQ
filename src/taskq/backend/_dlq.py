@@ -1,0 +1,697 @@
+"""Dead-letter queue SQL for :class:`PostgresBackend`.
+
+The capture and reopen trigger lives in migration
+``01.00.48_02_pre_dead_letter_trigger.sql``, not here: every terminal
+writer in the codebase (and every rolling-deploy binary) goes through the
+``jobs`` table, so the table is the only seam that sees all of them. This
+module owns the mutating operator surfaces: always-clone redrive, discard,
+and the bounded closed-episode prune; the paged read/get and the query
+builders live in ``_dlq_read.py``.
+
+**Always clone.** Redrive never re-pends the source row. The source stays
+terminal (its history, attempt row, and error stay truthful), and a fresh
+row is created with ``attempt = 0`` and a fresh ceiling. The two are linked
+through ``dead_letter_entries.redriven_job_id`` and metadata
+(``redriven_from_job_id``, ``dead_letter_id``). That is also why the clone
+deliberately drops the source's idempotency pair: copying it would collide
+with the hot source row on ``jobs_idempotency_scope_key_uniq``.
+
+**Bounded and non-atomic.** A bulk redrive/discard walks open entries as
+keyset batches, one committed transaction per batch (``batch_size`` rows),
+mirroring ``_cancel_bulk.py``. A failure part-way leaves earlier batches
+committed and a re-run continues where it stopped. The returned
+``RedriveBatchResult``/``DiscardBatchResult`` report every entry examined,
+so a partial run is observable rather than looking complete.
+
+**Fail closed.** An entry whose source is missing from both ``jobs`` and
+``jobs_archive`` (or whose current episode no longer matches the recorded
+``source_attempt``/``source_finished_at``) resolves to
+``source_unavailable``. It is never treated as an empty payload, never
+silently discarded, and never cloned.
+
+**Hard refusals.** Workflow-owned rows, batch members, and immortal
+indefinite-retry rows whose deadline has already elapsed are reported, not
+cloned. Each has a dedicated status so the operator client can name the
+correct next action instead of guessing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import timedelta
+from functools import lru_cache, partial
+from typing import Final, Literal
+from uuid import UUID
+
+import asyncpg
+
+from taskq._json import sanitize_nul_str, sanitize_surrogates
+from taskq.backend._dlq_read import (
+    _entry_from_record,
+    _filter_conditions,
+    _load_entry_for_update,
+    _page_query,
+)
+from taskq.backend._protocol import ConnLike, JobId
+from taskq.backend._sql import parse_rowcount
+from taskq.backend._txn_gucs import bounded_batch_gucs, deadlock_backoff_seconds
+from taskq.connections import (
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the shared bounded pool checkout; a local copy would drift from the release discipline.
+    _RetryGuard,  # pyright: ignore[reportPrivateUsage]  # Why: the annotation seam for the retry wrapper's op parameter.
+    _with_fresh_connection_retry,  # pyright: ignore[reportPrivateUsage]  # Why: the shared dead-on-acquire retry; a local copy would drift.
+)
+from taskq.constants import (
+    DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    require_schema,
+    validate_positive,
+    wake_channel,
+)
+from taskq.dlq import (
+    REDRIVE_METADATA_STRIP_KEYS,
+    DeadLetterEntry,
+    DeadLetterFilter,
+    DiscardBatchResult,
+    RedriveBatchResult,
+    RedriveOutcome,
+    RedriveSourceFacts,
+    classify_redrive_refusal,
+    validate_redrive_arguments,
+)
+
+__all__ = [
+    "_discard_dead_letters",
+    "_prune_closed_dead_letters",
+    "_redrive_dead_letter",
+    "_redrive_dead_letters",
+]
+
+#: Per-batch deadlock retries, the same discipline ``_cancel_bulk`` applies:
+#: a deadlocked attempt rolled its whole batch back, so the retry re-reads a
+#: clean snapshot and no outcome is counted twice.
+_DEADLOCK_RETRIES: Final = 3
+
+#: Transaction-bound statement allowance for one batch (see
+#: ``bounded_batch_gucs``). The per-statement ``statement_timeout`` is the
+#: real per-item bound; this keeps the whole batch's transaction bound in
+#: the same order of magnitude so a batch that cannot make progress aborts
+#: instead of pinning a connection for minutes.
+_BATCH_STATEMENTS: Final = 8
+
+
+async def _read_source(
+    conn: ConnLike, schema: str, source_job_id: JobId
+) -> tuple[asyncpg.Record, Literal["jobs", "jobs_archive"]] | None:
+    """Read the source row from the hot table, falling back to the archive.
+
+    The two flags are computed server-side so the redrive's deadline and
+    batch predicates use the same clock as the write that follows.
+    """
+    for table in ("jobs", "jobs_archive"):
+        rec = await conn.fetchrow(_source_sql(schema, table), source_job_id)
+        if rec is not None:
+            return rec, table  # type: ignore[return-value]  # Why: the loop tuple is exactly the Literal pair.
+    return None
+
+
+@lru_cache(maxsize=64)
+def _source_sql(schema: str, table: Literal["jobs", "jobs_archive"]) -> str:
+    return (
+        "SELECT *, "  # Why: only the validated schema identifier and a fixed table name are interpolated; the id is a $1 bind.
+        "(schedule_to_close IS NOT NULL AND schedule_to_close <= clock_timestamp()) "
+        "AS deadline_elapsed, "
+        "(metadata ? 'batch_id') AS source_has_batch_id, "
+        "(metadata ->> 'flow_id') AS source_flow_id "
+        f'FROM "{schema}".{table} WHERE id = $1'
+    )
+
+
+@lru_cache(maxsize=64)
+def _clone_sql(schema: str, table: Literal["jobs", "jobs_archive"]) -> str:
+    strip = " ".join(f"- '{key}'" for key in REDRIVE_METADATA_STRIP_KEYS)
+    return f"""\
+INSERT INTO "{schema}".jobs (
+    id, actor, queue, identity_key, fairness_key, payload, payload_schema_ver,
+    status, priority, attempt, max_attempts, retry_kind, schedule_to_close, start_to_close,
+    heartbeat_timeout, scheduled_at, idempotency_scope, idempotency_key,
+    metadata, tags, retry_base_seconds, retry_cap_seconds, retry_backoff,
+    retry_jitter, assignment_routed
+)
+SELECT
+    pg_catalog.uuidv7(),
+    src.actor,
+    src.queue,
+    src.identity_key,
+    src.fairness_key,
+    src.payload,
+    src.payload_schema_ver,
+    'pending'::"{schema}".job_status,
+    src.priority,
+    0,
+    COALESCE(
+        $2::int,
+        (SELECT ac.max_attempts FROM "{schema}".actor_config AS ac
+          WHERE ac.actor = src.actor),
+        src.max_attempts
+    ),
+    src.retry_kind,
+    CASE
+        WHEN $3::interval IS NOT NULL THEN clock_timestamp() + $3::interval
+        WHEN src.schedule_to_close <= clock_timestamp() THEN NULL
+        ELSE src.schedule_to_close
+    END,
+    src.start_to_close,
+    src.heartbeat_timeout,
+    clock_timestamp(),
+    '',
+    NULL,
+    (src.metadata {strip})
+        || pg_catalog.jsonb_build_object(
+            'redriven_from_job_id', $1::uuid::text,
+            'dead_letter_id', $4::uuid::text
+        ),
+    src.tags,
+    src.retry_base_seconds,
+    src.retry_cap_seconds,
+    src.retry_backoff,
+    src.retry_jitter,
+    true
+FROM "{schema}".{table} AS src
+WHERE src.id = $1
+RETURNING id"""
+
+
+async def _insert_clone(
+    conn: ConnLike,
+    schema: str,
+    *,
+    source_job_id: JobId,
+    dead_letter_id: UUID,
+    max_attempts: int | None,
+    time_budget: timedelta | None,
+    source_table: Literal["jobs", "jobs_archive"],
+) -> UUID | None:
+    """Insert the clone, hot tier first, archive on a concurrent prune move."""
+    order: tuple[Literal["jobs", "jobs_archive"], ...] = (
+        ("jobs", "jobs_archive") if source_table == "jobs" else ("jobs_archive", "jobs")
+    )
+    for table in order:
+        new_id = await conn.fetchval(
+            _clone_sql(schema, table),
+            source_job_id,
+            max_attempts,
+            time_budget,
+            dead_letter_id,
+        )
+        if new_id is not None:
+            return new_id
+    return None
+
+
+async def _close_redriven(
+    conn: ConnLike,
+    schema: str,
+    *,
+    dead_letter_id: UUID,
+    redriven_job_id: UUID,
+    request_id: UUID | None,
+    actor_by: str | None,
+) -> bool:
+    status = await conn.execute(
+        _close_redriven_sql(schema),
+        dead_letter_id,
+        redriven_job_id,
+        request_id,
+        actor_by,
+    )
+    return parse_rowcount(status) == 1
+
+
+@lru_cache(maxsize=64)
+def _close_redriven_sql(schema: str) -> str:
+    return (
+        f'UPDATE "{schema}".dead_letter_entries '  # Why: only the validated schema identifier is interpolated; values are $N binds.
+        "SET state = 'redriven', "
+        "redriven_job_id = $2, "
+        "request_id = COALESCE($3, request_id), "
+        "closed_at = clock_timestamp(), "
+        "closed_by = $4, "
+        "close_reason = 'redriven' "
+        "WHERE dead_letter_id = $1 AND state = 'open'"
+    )
+
+
+async def _wake_moved_clone(conn: ConnLike, schema: str, redriven_job_id: UUID) -> None:
+    """Wake the current assignment when it differs from the insert trigger's queue."""
+    await conn.execute(_wake_moved_clone_sql(schema), wake_channel(schema), redriven_job_id)
+
+
+@lru_cache(maxsize=64)
+def _wake_moved_clone_sql(schema: str) -> str:
+    return f"""\
+SELECT pg_catalog.pg_notify($1, ac.queue)
+FROM "{schema}".actor_config AS ac
+JOIN "{schema}".jobs AS clone
+  ON clone.actor OPERATOR(pg_catalog.=) ac.actor
+WHERE clone.id OPERATOR(pg_catalog.=) $2
+  AND ac.queue OPERATOR(pg_catalog.<>) clone.queue"""
+
+
+async def _redrive_locked(
+    conn: ConnLike,
+    schema: str,
+    entry: DeadLetterEntry,
+    *,
+    request_id: UUID | None,
+    actor_by: str | None,
+    max_attempts: int | None,
+    time_budget: timedelta | None,
+    dry_run: bool,
+) -> RedriveOutcome:
+    """Redrive one locked (or, in a dry run, read-only) open entry."""
+    loaded = await _read_source(conn, schema, entry.source_job_id)
+    if loaded is None:
+        return RedriveOutcome(dead_letter_id=entry.dead_letter_id, status="source_unavailable")
+    source, source_table = loaded
+    if (
+        int(source["attempt"]) != entry.source_attempt
+        or source["finished_at"] != entry.source_finished_at
+    ):
+        # The recorded episode is not the row's current one. The trigger keeps
+        # these in sync; a mismatch means the source was rewritten behind the
+        # entry's back, so cloning it would clone an episode nobody recorded.
+        return RedriveOutcome(dead_letter_id=entry.dead_letter_id, status="source_unavailable")
+
+    refusal = classify_redrive_refusal(
+        entry,
+        RedriveSourceFacts(
+            step_key=source["step_key"],
+            has_batch_id=bool(source["source_has_batch_id"]),
+            retry_kind=str(source["retry_kind"]),
+            deadline_elapsed=bool(source["deadline_elapsed"]),
+            flow_id=source["source_flow_id"],
+        ),
+        time_budget=time_budget,
+    )
+    if refusal is not None:
+        return refusal
+    if dry_run:
+        return RedriveOutcome(dead_letter_id=entry.dead_letter_id, status="would_redrive")
+
+    try:
+        async with conn.transaction():
+            redriven_job_id = await _insert_clone(
+                conn,
+                schema,
+                source_job_id=entry.source_job_id,
+                dead_letter_id=entry.dead_letter_id,
+                max_attempts=max_attempts,
+                time_budget=time_budget,
+                source_table=source_table,
+            )
+            if redriven_job_id is None:
+                return RedriveOutcome(
+                    dead_letter_id=entry.dead_letter_id,
+                    status="source_unavailable",
+                )
+            closed = await _close_redriven(
+                conn,
+                schema,
+                dead_letter_id=entry.dead_letter_id,
+                redriven_job_id=redriven_job_id,
+                request_id=request_id,
+                actor_by=actor_by,
+            )
+            if not closed:
+                # The entry was row-locked open above, so this is a programming
+                # error, not a race. Roll the clone back and fail loudly rather
+                # than leave a clone with no linkage.
+                raise RuntimeError(
+                    f"redrive lost its open dead letter {entry.dead_letter_id} "
+                    f"while holding its row lock"
+                )
+            await _wake_moved_clone(conn, schema, redriven_job_id)
+    except asyncpg.UniqueViolationError as exc:
+        if exc.constraint_name == "jobs_singleton_uniq":
+            return RedriveOutcome(
+                dead_letter_id=entry.dead_letter_id,
+                status="skipped_singleton_active",
+            )
+        raise
+
+    # The clone INSERT wakes its retained source queue on commit. Because the
+    # clone is assignment-routed, _wake_moved_clone also wakes the actor's
+    # current queue after a move; its predicate suppresses a duplicate when
+    # both queues are the same.
+    return RedriveOutcome(
+        dead_letter_id=entry.dead_letter_id,
+        status="redriven",
+        redriven_job_id=redriven_job_id,
+    )
+
+
+async def _redrive_dead_letter(
+    pool: asyncpg.Pool,
+    schema: str,
+    dead_letter_id: UUID,
+    *,
+    request_id: UUID | None = None,
+    actor_by: str | None = None,
+    max_attempts: int | None = None,
+    time_budget: timedelta | None = None,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> RedriveOutcome:
+    require_schema(schema)
+    validate_redrive_arguments(max_attempts=max_attempts, time_budget=time_budget)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
+
+    async with _bounded_checkout(pool, "redrive_dead_letter") as conn:
+        async with bounded_batch_gucs(
+            conn,
+            statement_timeout_ms=statement_timeout_ms,
+            statement_count=_BATCH_STATEMENTS,
+        ):
+            entry = await _load_entry_for_update(conn, schema, dead_letter_id)
+            if entry is None:
+                return RedriveOutcome(dead_letter_id=dead_letter_id, status="not_found")
+            if entry.state == "redriven":
+                if request_id is not None and entry.request_id == request_id:
+                    return RedriveOutcome(
+                        dead_letter_id=dead_letter_id,
+                        status="already_redriven",
+                        redriven_job_id=entry.redriven_job_id,
+                    )
+                return RedriveOutcome(dead_letter_id=dead_letter_id, status="not_open")
+            if entry.state != "open":
+                return RedriveOutcome(dead_letter_id=dead_letter_id, status="not_open")
+            return await _redrive_locked(
+                conn,
+                schema,
+                entry,
+                request_id=request_id,
+                actor_by=actor_by,
+                max_attempts=max_attempts,
+                time_budget=time_budget,
+                dry_run=False,
+            )
+
+
+async def _one_redrive_batch(
+    guard: _RetryGuard,
+    *,
+    pool_schema: str,
+    filters: DeadLetterFilter,
+    take: int,
+    cursor: tuple[object, ...] | None,
+    request_id: UUID | None,
+    actor_by: str | None,
+    max_attempts: int | None,
+    time_budget: timedelta | None,
+    dry_run: bool,
+    statement_timeout_ms: int,
+) -> tuple[list[RedriveOutcome], tuple[object, ...] | None, bool]:
+    schema = pool_schema
+    conditions, params = _filter_conditions(filters)
+    conditions = ["state = 'open'", *conditions]
+    sql, bound = _page_query(
+        schema=schema,
+        conditions=conditions,
+        params=params,
+        limit=take,
+        cursor=cursor,
+        for_update=not dry_run,
+    )
+    outcomes: list[RedriveOutcome] = []
+    wrote = False
+    async with guard.checkout() as conn:
+        async with bounded_batch_gucs(
+            conn,
+            statement_timeout_ms=statement_timeout_ms,
+            statement_count=_BATCH_STATEMENTS,
+        ):
+            records = await conn.fetch(sql, *bound)
+            for rec in records:
+                entry = _entry_from_record(rec)
+                outcome = await _redrive_locked(
+                    conn,
+                    schema,
+                    entry,
+                    request_id=request_id,
+                    actor_by=actor_by,
+                    max_attempts=max_attempts,
+                    time_budget=time_budget,
+                    dry_run=dry_run,
+                )
+                outcomes.append(outcome)
+                if outcome.status == "redriven":
+                    wrote = True
+    if wrote:
+        guard.mark_wrote()
+    last_cursor = (records[-1]["entered_at"], records[-1]["dead_letter_id"]) if records else None
+    return outcomes, last_cursor, len(records) == take
+
+
+async def _redrive_dead_letters(
+    pool: asyncpg.Pool,
+    schema: str,
+    filters: DeadLetterFilter,
+    *,
+    limit: int,
+    batch_size: int,
+    request_id: UUID | None = None,
+    actor_by: str | None = None,
+    max_attempts: int | None = None,
+    time_budget: timedelta | None = None,
+    dry_run: bool = False,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> RedriveBatchResult:
+    require_schema(schema)
+    validate_positive("limit", limit)
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
+    validate_redrive_arguments(max_attempts=max_attempts, time_budget=time_budget)
+
+    outcomes: list[RedriveOutcome] = []
+    remaining = limit
+    cursor: tuple[object, ...] | None = None
+    while remaining > 0:
+        take = min(batch_size, remaining)
+        batch, last_cursor, full = await _run_batch_with_retry(
+            pool,
+            operation="redrive_dead_letters",
+            op=partial(
+                _one_redrive_batch,
+                pool_schema=schema,
+                filters=filters,
+                take=take,
+                cursor=cursor,
+                request_id=request_id,
+                actor_by=actor_by,
+                max_attempts=max_attempts,
+                time_budget=time_budget,
+                dry_run=dry_run,
+                statement_timeout_ms=statement_timeout_ms,
+            ),
+        )
+        outcomes.extend(batch)
+        remaining -= len(batch)
+        if not full or last_cursor is None:
+            break
+        cursor = last_cursor
+    return RedriveBatchResult(outcomes=tuple(outcomes), dry_run=dry_run)
+
+
+async def _one_discard_batch(
+    guard: _RetryGuard,
+    *,
+    schema: str,
+    filters: DeadLetterFilter | None,
+    ids: Sequence[UUID] | None,
+    take: int,
+    cursor: tuple[object, ...] | None,
+    reason: str,
+    actor_by: str | None,
+    dry_run: bool,
+    statement_timeout_ms: int,
+) -> tuple[list[UUID], tuple[object, ...] | None, bool]:
+    conditions: list[str] = ["state = 'open'"]
+    params: list[object] = []
+    if filters is not None:
+        filter_conditions, filter_params = _filter_conditions(filters)
+        conditions.extend(filter_conditions)
+        params.extend(filter_params)
+    else:
+        assert ids is not None
+        params.append(list(ids))
+        conditions.append(f"dead_letter_id = ANY(${len(params)}::uuid[])")
+    sql, bound = _page_query(
+        schema=schema,
+        conditions=conditions,
+        params=params,
+        limit=take,
+        cursor=cursor,
+        for_update=not dry_run,
+    )
+    discarded: list[UUID] = []
+    wrote = False
+    async with guard.checkout() as conn:
+        async with bounded_batch_gucs(
+            conn,
+            statement_timeout_ms=statement_timeout_ms,
+            statement_count=_BATCH_STATEMENTS,
+        ):
+            records = await conn.fetch(sql, *bound)
+            ids_page = [rec["dead_letter_id"] for rec in records]
+            if ids_page and not dry_run:
+                update_sql = (
+                    f'UPDATE "{schema}".dead_letter_entries '  # Why: only the validated schema identifier is interpolated; values are $N binds.
+                    "SET state = 'discarded', "
+                    "closed_at = clock_timestamp(), "
+                    "closed_by = $2, "
+                    "close_reason = $3 "
+                    "WHERE dead_letter_id = ANY($1::uuid[]) AND state = 'open'"
+                )
+                await conn.execute(update_sql, ids_page, actor_by, reason)
+                wrote = True
+            discarded.extend(ids_page)
+    if wrote:
+        guard.mark_wrote()
+    last_cursor = (records[-1]["entered_at"], records[-1]["dead_letter_id"]) if records else None
+    return discarded, last_cursor, len(records) == take
+
+
+async def _discard_dead_letters(
+    pool: asyncpg.Pool,
+    schema: str,
+    target: DeadLetterFilter | Sequence[UUID],
+    *,
+    reason: str,
+    actor_by: str | None = None,
+    limit: int = 100,
+    batch_size: int = 100,
+    dry_run: bool = False,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> DiscardBatchResult:
+    require_schema(schema)
+    # The reason is operator text under the same shape law as a cancel
+    # reason: a lone surrogate is stored in its visible escaped form, a NUL
+    # is rejected by the text column. ``backslashreplace`` is the identity
+    # for every encodable string.
+    safe_reason = sanitize_nul_str(sanitize_surrogates(reason))
+    validate_positive("limit", limit)
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
+
+    filters: DeadLetterFilter | None
+    ids: Sequence[UUID] | None
+    if isinstance(target, DeadLetterFilter):
+        filters = target
+        ids = None
+    else:
+        filters = None
+        ids = list(target)
+        if not ids:
+            return DiscardBatchResult(dead_letter_ids=(), dry_run=dry_run)
+
+    discarded: list[UUID] = []
+    remaining = limit
+    cursor: tuple[object, ...] | None = None
+    while remaining > 0:
+        take = min(batch_size, remaining)
+        page, last_cursor, full = await _run_batch_with_retry(
+            pool,
+            operation="discard_dead_letters",
+            op=partial(
+                _one_discard_batch,
+                schema=schema,
+                filters=filters,
+                ids=ids,
+                take=take,
+                cursor=cursor,
+                reason=safe_reason,
+                actor_by=actor_by,
+                dry_run=dry_run,
+                statement_timeout_ms=statement_timeout_ms,
+            ),
+        )
+        discarded.extend(page)
+        remaining -= len(page)
+        if not full or last_cursor is None:
+            break
+        cursor = last_cursor
+    return DiscardBatchResult(dead_letter_ids=tuple(discarded), dry_run=dry_run)
+
+
+async def _run_batch_with_retry[T](
+    pool: asyncpg.Pool,
+    *,
+    operation: str,
+    op: Callable[[_RetryGuard], Awaitable[T]],
+) -> T:
+    """Run one bounded batch, retrying a deadlock with jittered backoff.
+
+    A deadlock rolled the whole batch transaction back, so the retry sees a
+    clean snapshot and the caller's collected outcomes (held outside *op*)
+    stay exactly-once.
+    """
+    for attempt in range(_DEADLOCK_RETRIES):
+        try:
+            return await _with_fresh_connection_retry(pool, op, operation=operation)
+        except asyncpg.DeadlockDetectedError:
+            if attempt == _DEADLOCK_RETRIES - 1:
+                raise
+            await asyncio.sleep(deadlock_backoff_seconds(attempt))
+    raise AssertionError(
+        "unreachable"
+    )  # pragma: no cover  # Why: the loop either returns or re-raises on its last attempt.
+
+
+async def _prune_closed_dead_letters(
+    pool: asyncpg.Pool,
+    schema: str,
+    retention: timedelta,
+    *,
+    batch_size: int = 1000,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> int:
+    """Delete one bounded batch of closed episodes older than *retention*.
+
+    ``state <> 'open'`` is the whole safety contract: a live episode is
+    never age-deleted, no matter how old it is. The caller repeats the call
+    to drain a deeper backlog; the leader sweep that drives it lands with
+    the operator surface.
+    """
+    require_schema(schema)
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
+    if retention < timedelta(0):
+        raise ValueError(f"retention must not be negative, got {retention!r}")
+    async with _bounded_checkout(pool, "prune_closed_dead_letters") as conn:
+        async with bounded_batch_gucs(
+            conn,
+            statement_timeout_ms=statement_timeout_ms,
+            statement_count=4,
+        ):
+            deleted = await conn.fetchval(_prune_sql(schema), retention, batch_size)
+    return int(deleted)
+
+
+@lru_cache(maxsize=64)
+def _prune_sql(schema: str) -> str:
+    return f"""\
+WITH doomed AS MATERIALIZED (
+    SELECT dead_letter_id
+    FROM "{schema}".dead_letter_entries
+    WHERE state <> 'open'
+      AND closed_at IS NOT NULL
+      AND closed_at < clock_timestamp() - $1::interval
+    ORDER BY closed_at
+    LIMIT $2
+),
+deleted AS (
+    DELETE FROM "{schema}".dead_letter_entries AS d
+    USING doomed
+    WHERE d.dead_letter_id = doomed.dead_letter_id
+    RETURNING d.dead_letter_id
+)
+SELECT count(*)::int FROM deleted"""
