@@ -37,7 +37,7 @@ from taskq.batch import BatchCompletionStatus, apply_batch_terminal_outcome, dec
 from taskq.context import (
     ItemOutcomes,
     JobContext,
-    _for_each,  # pyright: ignore[reportPrivateUsage]  # Why: one for_each loop serves production and this stub, so the runner cannot drift from the documented contract.
+    _for_each,  # Why: one for_each loop serves production and this stub, so the runner cannot drift from the documented contract.
 )
 from taskq.exceptions import PayloadValidationError, Snooze
 from taskq.obs import bind_job_context
@@ -172,7 +172,7 @@ class _StubContext:
     async def for_each[T](
         self,
         items: Iterable[T],
-        fn: Callable[[T], Awaitable[None]],
+        fn: Callable[[T], Awaitable[object]],
         *,
         on_error: Literal["collect", "raise"] = "collect",
         max_failures: int | None = None,

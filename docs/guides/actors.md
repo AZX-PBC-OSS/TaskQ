@@ -565,18 +565,21 @@ Two keyword arguments shape the pass:
 
 | Argument | Default | Effect |
 |---|---|---|
-| `on_error` | `"collect"` | `"raise"` stops at the first ordinary failure and re-raises it. |
+| `on_error` | `"collect"` | `"raise"` stops at the first ordinary failure and re-raises it, so `max_failures` can never fire (the pre-loop `ValueError` for a negative bound still applies). |
 | `max_failures` | `None` | Re-raise once failures exceed this bound (`0` fails fast on the first). Counts ordinary item exceptions only. |
 
 Control-flow signals always propagate, whatever `on_error` says: `asyncio.CancelledError` (the
 pass also checks cancellation before each item, so a drain never starts the next one),
 `Snooze`, `RetryAfter`, and `ReservationUnavailable` ([Control-flow
-exceptions](#control-flow-exceptions)). `BatchAbortedError` is not one of them: it is a batch
+exceptions](#control-flow-exceptions)). The pass raises instead of returning, so outcomes
+collected before the signal are discarded, and a retry of the job restarts the actor body from
+the beginning. `BatchAbortedError` is not one of them: it is a batch
 outcome, so it is collected like any other item failure.
 
 `fn` must be async. `for_each` never moves synchronous work to a thread: a callable that returns
 something unawaitable raises `TypeError` naming the call instead of silently blocking the event
-loop.
+loop. `fn(item)` is invoked before that check, so a rejected synchronous callable runs once for
+the first item — side effects included — before the `TypeError`.
 
 ---
 

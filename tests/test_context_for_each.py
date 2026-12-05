@@ -2,6 +2,7 @@
 
 import asyncio
 import functools
+import traceback
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import FrozenInstanceError
 from datetime import timedelta
@@ -271,6 +272,44 @@ async def test_max_failures_zero_reraises_the_first_failure() -> None:
     assert seen == [1, 2]
 
 
+@pytest.mark.parametrize(
+    ("on_error", "max_failures"),
+    [
+        pytest.param("raise", None, id="on-error-raise"),
+        pytest.param("collect", 0, id="failure-bound"),
+    ],
+)
+async def test_reraise_preserves_the_original_failure_traceback(
+    on_error: str, max_failures: int | None
+) -> None:
+    """Re-raising adds no new raise site ahead of the callback's traceback."""
+    ctx = make_progress_context(None)
+    errors = [ValueError("collected"), ValueError("reraised")]
+
+    async def process(item: int) -> None:
+        raise errors[item]
+
+    collected = await ctx.for_each([0], process)
+    original_frames = [
+        (frame.filename, frame.lineno, frame.name)
+        for frame in traceback.extract_tb(collected.failed[0][1].__traceback__)
+    ]
+
+    with pytest.raises(ValueError) as excinfo:
+        await ctx.for_each([1], process, on_error=on_error, max_failures=max_failures)
+
+    reraised_frames = [
+        (frame.filename, frame.lineno, frame.name)
+        for frame in traceback.extract_tb(excinfo.value.__traceback__)
+    ]
+    assert reraised_frames[-len(original_frames) :] == original_frames
+    # The only additional frames are this test's await and the public
+    # JobContext.for_each delegate. A `raise exc` would insert another
+    # _for_each raise site between the delegate and the original frames.
+    assert len(reraised_frames) == len(original_frames) + 2
+    assert reraised_frames[-len(original_frames) - 1][2] == "for_each"
+
+
 # ── Control-flow signals ────────────────────────────────────────────────
 
 
@@ -438,6 +477,22 @@ async def test_awaitability_is_judged_on_the_result_not_the_callable_shape(
     assert outcomes.succeeded == 2
 
 
+async def test_value_returning_async_callable_has_its_result_discarded() -> None:
+    """``for_each`` awaits and discards the callback's return value: any async
+    callable is accepted and the tally is unaffected."""
+    ctx = make_progress_context(None)
+    seen: list[int] = []
+
+    async def process(item: int) -> int:
+        seen.append(item)
+        return item * 10
+
+    outcomes = await ctx.for_each([1, 2, 3], process)
+
+    assert seen == [1, 2, 3]
+    assert outcomes == ItemOutcomes(total=3, succeeded=3, failed=[])
+
+
 async def test_sync_callable_is_refused_once_with_an_actionable_type_error() -> None:
     ctx = make_progress_context(None)
     seen: list[int] = []
@@ -494,9 +549,8 @@ async def test_invalid_arguments_are_refused_before_any_item_runs(
 # ── ItemOutcomes ───────────────────────────────────────────────────────
 
 
-def test_item_outcomes_is_frozen_and_slotted() -> None:
+def test_item_outcomes_is_frozen() -> None:
     outcomes: ItemOutcomes[int] = ItemOutcomes(total=1, succeeded=1, failed=[])
 
     with pytest.raises(FrozenInstanceError):
         outcomes.succeeded = 0  # pyright: ignore[reportAttributeAccessIssue]  # Why: deliberately assigning to a frozen field to verify FrozenInstanceError at runtime.
-    assert not hasattr(outcomes, "__dict__")

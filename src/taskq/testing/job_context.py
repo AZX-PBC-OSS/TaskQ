@@ -1,7 +1,7 @@
-"""Test-only :class:`JobContext` extension that adds ``deps`` for DI fixtures.
+"""Test-only :class:`JobContext` mirror that adds ``deps`` for DI fixtures.
 
 The production :class:`JobContext` lives in :mod:`taskq.context` and is
-the contract every actor sees. This subclass adds a ``deps`` mapping
+the contract every actor sees. This mirror adds a ``deps`` mapping
 that the ``actor_runner`` fixture and a small number of compatibility
 tests use to forward injected dependencies before the full DI scope
 hierarchy ships. Tests that don't need ``deps`` should import the
@@ -28,7 +28,9 @@ from pydantic import BaseModel
 
 from taskq.backend._protocol import JobId
 from taskq.client._enqueuer import SubJobEnqueuer
-from taskq.context import CancelOrigin, ItemOutcomes, _for_each  # pyright: ignore[reportPrivateUsage]  # Why: one for_each loop serves production and this mirror, so the harness cannot drift from the documented contract.
+
+# Why: one for_each loop serves production and this mirror, so the harness cannot drift from the documented contract.
+from taskq.context import CancelOrigin, ItemOutcomes, _for_each
 
 __all__ = ["JobContext"]
 
@@ -99,7 +101,7 @@ class JobContext[P: BaseModel]:
     async def for_each[T](
         self,
         items: Iterable[T],
-        fn: Callable[[T], Awaitable[None]],
+        fn: Callable[[T], Awaitable[object]],
         *,
         on_error: Literal["collect", "raise"] = "collect",
         max_failures: int | None = None,

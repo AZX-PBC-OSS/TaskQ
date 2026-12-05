@@ -107,7 +107,7 @@ class _NonAwaitableResultError(TypeError):
 
 async def _for_each[T](
     items: Iterable[T],
-    fn: Callable[[T], Awaitable[None]],
+    fn: Callable[[T], Awaitable[object]],
     *,
     check_cancelled: Callable[[], None],
     on_error: Literal["collect", "raise"],
@@ -437,7 +437,7 @@ class JobContext[P: BaseModel]:
     async def for_each[T](
         self,
         items: Iterable[T],
-        fn: Callable[[T], Awaitable[None]],
+        fn: Callable[[T], Awaitable[object]],
         *,
         on_error: Literal["collect", "raise"] = "collect",
         max_failures: int | None = None,
@@ -461,7 +461,8 @@ class JobContext[P: BaseModel]:
 
         Args:
             items: Items to process, consumed once, lazily.
-            fn: Async callable run per item. A non-awaitable result raises
+            fn: Async callable run per item; its awaited result is
+                discarded. A non-awaitable result raises
                 :class:`TypeError` naming this call: synchronous work is never
                 offloaded to a thread (that would block the loop or silently
                 thread a job the actor did not ask for).
