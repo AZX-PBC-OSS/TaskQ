@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import types
 import uuid
@@ -397,7 +398,9 @@ async def test_the_capture_face_masks_the_raw_canary_at_display(
         f"CONTRACT: the capture face runs the display-time chain — no raw "
         f"canary byte rides the panel, got {dumped}"
     )
-    assert "***" in dumped, "the masked form is what the operator reads"
+    assert re.search(r"sk-~[0-9a-f]{12}", dumped), (
+        f"the masked form is what the operator reads: {dumped}"
+    )
     # the labels survive the mask (the chain masks the strings, not
     # the attempt's identity).
     assert resp.json()["io"]["capture_attempt"] == 1
@@ -488,7 +491,7 @@ async def test_the_result_face_answers_bounded_with_the_named_arm(
     # the served text stays post-redaction — the canary inside the kept band is
     # masked, never served raw.
     assert "canary" not in face["text"], face["text"][:200]
-    assert "***" in face["text"]
+    assert re.search(r"sk-~[0-9a-f]{12}", face["text"]), face["text"][:200]
 
 
 def test_the_page_js_renders_the_walk_budget_arm() -> None:
@@ -777,8 +780,8 @@ def test_masked_key_collisions_keep_every_entry() -> None:
     from taskq.web.admin._wf_actions import _redact_io_doc
 
     doc = {
-        "sk-canary-one-123456789": "value-one",
-        "sk-canary-two-987654321": "value-two",
+        "sk-canary-one-12345": "value-one",
+        "rk-canary-two-67890": "value-two",
         "plain": "kept",
     }
     out = _redact_io_doc(doc)

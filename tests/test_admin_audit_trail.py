@@ -12,6 +12,7 @@ RED evidence (unguarded tree): every assertion below that reads
 which is exactly the defect: no audit trail.
 """
 
+import re
 import uuid
 from datetime import timedelta
 from typing import Any
@@ -343,7 +344,9 @@ async def test_credential_shaped_principal_is_redacted_end_to_end(
     assert len(rows) == 1
     subject: str = rows[0]["principal_subject"]
     assert jwt_token not in subject, "the raw token landed in the audit row"
-    assert "***" in subject, f"the credential was dropped silently, not redacted: {subject!r}"
+    assert re.fullmatch(r"Authorization: Bearer~[0-9a-f]{12}", subject), (
+        f"the credential was dropped silently, not redacted: {subject!r}"
+    )
     assert rows[0]["action"] == "job.cancel"
 
     # The folded cancel event detail carries the redacted subject too.

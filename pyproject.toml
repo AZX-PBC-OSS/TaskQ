@@ -39,18 +39,20 @@ dependencies = [
     "orjson>=3.11.9",
     "pydantic>=2.13.4",
     "structlog>=26.1.0",
-    # First-party Rust text/redaction toolkit (AZX PBC). >=0.22.0 provides
-    # `scrub_log_text` (with `pg_detail_lines`, `uri_userinfo`, `auth_headers`,
-    # escape-aware `oauth_tokens`, `jwt_tokens`, `presigned_url_sigs`,
-    # `uri_query_creds_extended`, `libpq_conninfo_creds`) as a bounded
-    # fixed-point pass, `scrub_secrets` (13 vendor families plus truncated PEM
-    # keys), `strip_controls` with `mode="nonprintable"`, `CompiledRedactor`,
-    # `contains_unescaped`, `truncate_to_bounds`, `utf8_byte_len`, and
-    # `content_hash`. Resolves from PyPI or the operator's index; do NOT point
-    # this requirement at a local path. `tors` owns its Rust benchmarks and
-    # complexity/scaling suite (`tors/benches/`, `test_scaling_pins.py`,
-    # `test_gil_release.py`); TaskQ owns behavioral and correctness parity only.
-    "tors>=0.22.0",
+    # First-party Rust text/redaction toolkit (AZX PBC). >=0.23.0 provides
+    # `scrub_log_text` (with `pg_detail_lines`, RFC 3986 last-`@`
+    # `uri_userinfo`, `auth_headers`, escape-aware `oauth_tokens`,
+    # `jwt_tokens`, `presigned_url_sigs`, `uri_query_creds_extended`,
+    # `libpq_conninfo_creds`) as a bounded fixed-point pass, `scrub_secrets`
+    # (the upstream default secret families, including marker-scoped JWTs, plus
+    # truncated PEM keys), `strip_controls` with `mode="nonprintable"`,
+    # `CompiledRedactor`, `contains_unescaped`, `truncate_to_bounds`,
+    # `utf8_byte_len`, and `content_hash`. Resolves from PyPI or the operator's
+    # index; do NOT point this requirement at a local path. `tors` owns its
+    # Rust benchmarks and complexity/scaling suite (`tors/benches/`,
+    # `test_scaling_pins.py`, `test_gil_release.py`); TaskQ owns behavioral and
+    # correctness parity only.
+    "tors>=0.23.0",
     "typer>=0.27.0",
     "uuid-utils>=1.0.0",
 ]

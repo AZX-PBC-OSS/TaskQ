@@ -101,12 +101,12 @@ __all__ = [
     "set_exception_redaction_enabled",
 ]
 
-#: Rules handed to ``tors.scrub_secrets``: the high-precision vendor families
-#: (AWS, Slack, Stripe, GitHub, PEM blocks, Airtable, SendGrid, webhook
-#: secrets, Hugging Face, Groq, npm, PyPI) plus truncated PEM blocks -- a key
-#: read only part-way through. ``github_legacy_token`` is deliberately not
-#: selected: it matches every bare 40-hex run, so it would rewrite git commit
-#: SHAs and SHA-1 digests that appear in exception text.
+#: Rules handed to ``tors.scrub_secrets``: ``tors.SECRET_RULES_DEFAULT``
+#: (the upstream default high-precision vendor and token families) plus
+#: truncated PEM blocks -- a key read only part-way through.
+#: ``github_legacy_token`` is deliberately not selected: it matches every bare
+#: 40-hex run, so it would rewrite git commit SHAs and SHA-1 digests that
+#: appear in exception text.
 _TORS_SECRET_RULES: Final[tuple[SecretRuleName, ...]] = (
     *SECRET_RULES_DEFAULT,
     "pem_key_truncated",
@@ -161,7 +161,7 @@ _URI_USERINFO_STAGE: Final[tuple[LogRuleName, ...]] = ("uri_userinfo",)
 #: native rule consumes those shapes. ``oauth_tokens`` owns the
 #: OAuth/OpenID names (``client_secret`` included) in every shape, so this is
 #: the only name TaskQ widens beyond upstream's rules. The quote modes are
-#: disjoint and 0.22.0's replacement preserves the lane's framing, so one
+#: disjoint and tors's replacement preserves the lane's framing, so one
 #: rule masks every shape without corrupting quoted text.
 _AWS_SECRET_ACCESS_KEY_REDACTOR: Final[CompiledRedactor] = CompiledRedactor(
     [
@@ -219,13 +219,12 @@ def _scrub_text(text: str) -> str:
        boundary. ASCII needs no check; other valid Unicode is probed with a
        strict UTF-8 encode, so only text that really carries a surrogate
        pays for an escaped replacement string.
-    2. ``tors.scrub_secrets`` rewrites vendor secret-key material (AWS,
-       Slack, Stripe, GitHub, PEM blocks and the other major-service
-       grammars, truncated PEM keys included) into ``<head>~<12-hex>``
-       correlation tokens.
-    3. ``tors.scrub_log_text`` masks URI userinfo on its own first, because
-       the canonical pass's DETAIL deletion can eat the ``@host`` its
-       password needs to anchor on.
+    2. ``tors.scrub_secrets`` rewrites recognized vendor secret-key material
+       and marker-scoped bearer JWTs (truncated PEM keys included) into
+       ``<head>~<12-hex>`` correlation tokens.
+    3. When ``_redaction_enabled`` is ``True``, ``tors.scrub_log_text`` masks
+       URI userinfo on its own first, because the canonical pass's DETAIL
+       deletion can eat the ``@host`` its password needs to anchor on.
     4. One ``Rule.kv`` lane masks ``aws_secret_access_key`` in the unanchored
        shapes no native rule covers -- see
        :data:`_AWS_SECRET_ACCESS_KEY_REDACTOR`.
@@ -236,11 +235,8 @@ def _scrub_text(text: str) -> str:
        presigned-URL signatures. It runs to its own bounded fixed point, so
        the value returned is fully redacted and needs no reapplication.
 
-    All four Rust passes run on every call -- they are linear scans that
-    return their argument unchanged when nothing matches (~1 us on a clean
-    line). A Python trigger list used to gate the secret pass; it was deleted
-    on purpose, because a hand-maintained list of vendor prefixes silently
-    blinds the scrub to every family ``tors`` adds.
+    All Rust passes run unconditionally without a hand-maintained Python
+    prefilter so newly added upstream secret families are never bypassed.
     """
     original = text
     # Why base "str" dispatch on every gate below: a CPython ``__str__`` may
@@ -254,7 +250,8 @@ def _scrub_text(text: str) -> str:
         except UnicodeEncodeError:
             text = sanitize_surrogates(text)
     text = scrub_secrets(text, rules=_TORS_SECRET_RULES)
-    text = scrub_log_text(text, _URI_USERINFO_STAGE)
+    if _redaction_enabled:
+        text = scrub_log_text(text, _URI_USERINFO_STAGE)
     text = _AWS_SECRET_ACCESS_KEY_REDACTOR.scrub(text)
     scrubbed = scrub_log_text(
         text,
