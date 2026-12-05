@@ -73,6 +73,14 @@ from taskq.client._capacity import (
 from taskq.client._enqueuer import current_parent_id
 from taskq.client._handle import JobHandle
 from taskq.constants import DEFAULT_CHUNK_SIZE, MAX_IDEMPOTENCY_KEY_BYTES
+from taskq.dlq import (
+    DeadLetterEntry,
+    DeadLetterFilter,
+    DeadLetterPage,
+    DiscardBatchResult,
+    RedriveBatchResult,
+    RedriveOutcome,
+)
 from taskq.exceptions import (
     BatchMaxPendingExceededError,
     EmptyFilterError,
@@ -1952,6 +1960,146 @@ class JobsClient:
 
         with self._translate_schema_errors():
             return await self._backend.cancel_where(filter, reason)
+
+    # ── Dead-letter queue ───────────────────────────────────────────────
+
+    async def list_dead_letters(
+        self,
+        filters: DeadLetterFilter | None = None,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> DeadLetterPage:
+        """Page open dead letters, newest first, as a :class:`DeadLetterPage`.
+
+        Delegates to :meth:`Backend.list_dead_letters`; *filters* defaults to
+        the empty :class:`DeadLetterFilter` (every open entry — the DLQ read
+        is open-set scoped, so no empty-filter guard applies). *cursor* is
+        the opaque keyset token from the previous page's ``next_cursor``;
+        page until it comes back ``None``. Closed episodes are history: read
+        them through :meth:`get_dead_letter`.
+
+        Raises :class:`ValueError` when *limit* is negative, or when *cursor*
+        is not a token a previous page returned.
+        """
+        with self._translate_schema_errors():
+            return await self._backend.list_dead_letters(
+                DeadLetterFilter() if filters is None else filters, limit=limit, cursor=cursor
+            )
+
+    async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
+        """One dead-letter episode by id, ``None`` when it never existed.
+
+        Delegates to :meth:`Backend.get_dead_letter`; unlike
+        :meth:`list_dead_letters` this answers closed episodes too, so an
+        operator can inspect what happened after a redrive or discard.
+        """
+        with self._translate_schema_errors():
+            return await self._backend.get_dead_letter(dead_letter_id)
+
+    async def redrive_dead_letter(
+        self,
+        dead_letter_id: UUID,
+        *,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+    ) -> RedriveOutcome:
+        """Redrive one open entry by cloning its source job.
+
+        Delegates to :meth:`Backend.redrive_dead_letter`: the source row is
+        never mutated, the clone starts with ``attempt = 0`` and a fresh
+        ceiling, and *request_id* is the caller's idempotency token —
+        replaying it against an entry already redriven by that request
+        returns ``already_redriven`` with the recorded clone id. Hard
+        refusals and fail-closed outcomes (``skipped_workflow_owned``,
+        ``skipped_batch_member``, ``skipped_deadline_required``,
+        ``skipped_singleton_active``, ``source_unavailable``, ``not_found``,
+        ``not_open``) are reported on the returned :class:`RedriveOutcome`,
+        never raised and never silently treated as success.
+
+        Raises :class:`ValueError` when *max_attempts* is not an enqueuable
+        attempt ceiling or *time_budget* is negative.
+        """
+        with self._translate_schema_errors():
+            return await self._backend.redrive_dead_letter(
+                dead_letter_id,
+                request_id=request_id,
+                actor_by=actor_by,
+                max_attempts=max_attempts,
+                time_budget=time_budget,
+            )
+
+    async def redrive_dead_letters(
+        self,
+        filters: DeadLetterFilter | None = None,
+        *,
+        limit: int = 100,
+        batch_size: int = 100,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+        dry_run: bool = False,
+    ) -> RedriveBatchResult:
+        """Redrive up to *limit* open entries matching *filters*.
+
+        Delegates to :meth:`Backend.redrive_dead_letters`; *filters* defaults
+        to the empty :class:`DeadLetterFilter` (every open entry). The work
+        runs as bounded committed batches of *batch_size*, so a mid-operation
+        failure leaves earlier batches committed and a re-run continues where
+        it stopped; every examined entry gets one :class:`RedriveOutcome`, so
+        a partial run is observable rather than looking complete.
+
+        *request_id* is audit provenance recorded on the entries this call
+        redrives, not a bulk replay token: one id cannot say which entries an
+        earlier filtered run already covered, and a re-run needs none because
+        redriven entries have left the open set.
+
+        Raises :class:`ValueError` on a non-positive *limit* or *batch_size*,
+        an unenqueuable *max_attempts*, or a negative *time_budget*.
+        """
+        with self._translate_schema_errors():
+            return await self._backend.redrive_dead_letters(
+                DeadLetterFilter() if filters is None else filters,
+                limit=limit,
+                batch_size=batch_size,
+                request_id=request_id,
+                actor_by=actor_by,
+                max_attempts=max_attempts,
+                time_budget=time_budget,
+                dry_run=dry_run,
+            )
+
+    async def discard_dead_letters(
+        self,
+        target: DeadLetterFilter | Sequence[UUID],
+        *,
+        reason: str,
+        actor_by: str | None = None,
+        limit: int = 100,
+        batch_size: int = 100,
+        dry_run: bool = False,
+    ) -> DiscardBatchResult:
+        """Close open entries as discarded, without redriving them.
+
+        Delegates to :meth:`Backend.discard_dead_letters`; *target* is either
+        a :class:`DeadLetterFilter` (bulk discard) or an explicit id list,
+        and *reason* is operator text recorded on every closed entry.
+        ``dry_run`` returns the ids that would be discarded without writing.
+
+        Raises :class:`ValueError` on a non-positive *limit* or *batch_size*.
+        """
+        with self._translate_schema_errors():
+            return await self._backend.discard_dead_letters(
+                target,
+                reason=reason,
+                actor_by=actor_by,
+                limit=limit,
+                batch_size=batch_size,
+                dry_run=dry_run,
+            )
 
     # ── Schedule crud ────────────────────────────────────────────────────
 

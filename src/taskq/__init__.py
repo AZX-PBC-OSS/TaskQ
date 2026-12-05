@@ -79,6 +79,19 @@ from taskq.clock import FakeClock
 from taskq.connections import ConnFactory, PoolFactory, RedisFactory, WorkerConnections
 from taskq.context import ItemOutcomes, JobContext
 from taskq.cron import CronScheduleSpec, ScheduleHandle, cron
+from taskq.dlq import (
+    DeadLetterEntry,
+    DeadLetterFilter,
+    DeadLetterOwnerKind,
+    DeadLetterPage,
+    DeadLetterReason,
+    DeadLetterSourceStatus,
+    DeadLetterState,
+    DiscardBatchResult,
+    RedriveBatchResult,
+    RedriveOutcome,
+    RedriveStatus,
+)
 from taskq.exceptions import (
     ActorConfigDriftError,
     ActorConfigDriftList,
@@ -182,8 +195,16 @@ __all__ = [
     "ConnFactory",
     "CronScheduleSpec",
     "DIError",
+    "DeadLetterEntry",
+    "DeadLetterFilter",
+    "DeadLetterOwnerKind",
+    "DeadLetterPage",
+    "DeadLetterReason",
+    "DeadLetterSourceStatus",
+    "DeadLetterState",
     "DependencyCycle",
     "DeregisterResult",
+    "DiscardBatchResult",
     "DstStrategy",
     "DuplicateIdempotencyKeyError",
     "EmptyBatchError",
@@ -236,6 +257,9 @@ __all__ = [
     "RedisCredential",
     "RedisCredentialProvider",
     "RedisFactory",
+    "RedriveBatchResult",
+    "RedriveOutcome",
+    "RedriveStatus",
     "ReservationUnavailable",
     "ResultTooLarge",
     "ResultUnavailable",

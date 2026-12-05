@@ -15,17 +15,29 @@ import pytest
 
 import taskq
 import taskq.backend
+import taskq.dlq
 
 # -- New exports --
 
 _NEW_EXPORTS = [
     "Backend",
     "Clock",
+    "DeadLetterEntry",
+    "DeadLetterFilter",
+    "DeadLetterOwnerKind",
+    "DeadLetterPage",
+    "DeadLetterReason",
+    "DeadLetterSourceStatus",
+    "DeadLetterState",
+    "DiscardBatchResult",
     "FakeClock",
     "JobPage",
     "JobRow",
     "JobStatus",
     "OIDCSettings",
+    "RedriveBatchResult",
+    "RedriveOutcome",
+    "RedriveStatus",
     "SAMLSettings",
     "SystemClock",
     "TERMINAL_STATUSES",
@@ -146,6 +158,23 @@ def test_terminal_statuses_is_backend_reexport() -> None:
 def test_job_status_is_backend_type_alias() -> None:
     """``taskq.JobStatus`` is the same alias object as ``taskq.backend.JobStatus``."""
     assert taskq.JobStatus is taskq.backend.JobStatus
+
+
+# The DLQ subset of _NEW_EXPORTS: every exported DLQ carrier must be the
+# `taskq.dlq` object itself.
+_DLQ_TYPE_NAMES = [name for name in _NEW_EXPORTS if hasattr(taskq.dlq, name)]
+
+
+def test_dlq_types_are_identity_reexports() -> None:
+    """Every exported DLQ type IS the ``taskq.dlq`` object, never a copy.
+
+    A wrapper class that merely compares equal would pass an ``==`` check
+    while splitting the vocabulary into two types; the client returns
+    ``taskq.dlq`` instances, so the exported name must be the very same
+    object the backend constructs.
+    """
+    for name in _DLQ_TYPE_NAMES:
+        assert getattr(taskq, name) is getattr(taskq.dlq, name), f"taskq.{name} is a copy"
 
 
 def test_job_status_enumerates_eight_statuses() -> None:
