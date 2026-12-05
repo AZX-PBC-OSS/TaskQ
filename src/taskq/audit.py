@@ -304,9 +304,10 @@ def _bound_untyped_subject(raw: str) -> str:
     subject is rendered on the job detail page -- a stored token there is a
     durable, page-rendered credential disclosure. The house credential
     mask chain (:func:`taskq.obs.mask_credentials`) runs before the shape
-    pin, so the token material leaves as ``***`` while any non-secret frame
-    (``Bearer ``) survives and the row still attributes the action to a
-    redacted marker. The mask fires loudly: a credential-shaped principal
+    pin, so the token material leaves masked (``***`` or a ``<head>~<12-hex>``
+    correlation token) while any non-secret frame survives and the row still
+    attributes the action to a redacted marker. The mask fires loudly: a
+    credential-shaped principal
     means the auth dependency is leaking, and the operator must learn it
     from the log (the log line carries no token material itself).
 
@@ -453,7 +454,7 @@ def principal_subject(principal: Any) -> str:
     fallback) additionally run the house credential mask chain before the
     shape pin (:func:`_bound_untyped_subject`, #463): a bare credential-
     shaped string -- the shape the admin-ui guide's own worked example
-    produces -- is redacted to the ``***`` marker and logged loudly
+    produces -- is masked and logged loudly
     (``admin-audit-principal-credential-redacted``) instead of storing the
     operator's bearer token verbatim in a table that is never pruned and
     is rendered on the job detail page. A typed subject-bearing principal

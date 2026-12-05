@@ -3445,7 +3445,7 @@ requires-dist = [
     { name = "sse-starlette", marker = "extra == 'fastapi'", specifier = ">=3.4.6" },
     { name = "starlette", marker = "extra == 'fastapi'", specifier = ">=1.3.1" },
     { name = "structlog", specifier = ">=26.1.0" },
-    { name = "tors", specifier = ">=0.22.0" },
+    { name = "tors", specifier = ">=0.23.0" },
     { name = "typer", specifier = ">=0.27.0" },
     { name = "uuid-utils", specifier = ">=1.0.0" },
     { name = "uvicorn", marker = "extra == 'fastapi'", specifier = ">=0.51.0" },
@@ -3586,18 +3586,18 @@ wheels = [
 
 [[package]]
 name = "tors"
-version = "0.22.0"
+version = "0.23.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/2f/b4/e16ceca3132e3fa9568c60123d053dec0c335f9a4fb81b07899e188ee20e/tors-0.22.0.tar.gz", hash = "sha256:5d5e050f5d04fb8cea986da850c8237d56196b97cc06a324e0af33c1e96792a1", size = 3380148, upload-time = "2026-12-04T17:27:41.313Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/14/64/e1c80054f3c97df64062b628e9c55c39bb21cf20160196e1374c822ae1b3/tors-0.23.0.tar.gz", hash = "sha256:c1fd6ba6d53e8205ce33970c464ac665d5bcfd60dae63b15618ead8fc985728f", size = 3445739, upload-time = "2026-12-05T00:03:27.741Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6c/ae/beb5841f764cde46a7278650753aeadaa2f0c5f49e6b156bb5ac2b69829e/tors-0.22.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:409c73efa6eed0d2b452695feab6b65e85a93e005877677ebd98f0a64a3cfc7c", size = 3454063, upload-time = "2026-12-04T17:27:27.117Z" },
-    { url = "https://files.pythonhosted.org/packages/46/af/e0d199960f1a98fdf59b10145efe0d87cf715323962924ac879132f57993/tors-0.22.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:1e37ae713fc611932cd4e9f041fab4a5f9669cf89e081cd918bc70a9cc5ff6eb", size = 3286555, upload-time = "2026-12-04T17:27:28.42Z" },
-    { url = "https://files.pythonhosted.org/packages/f8/15/573f3c51446f01bf4771246b58857ba06d98da860c332b400f6f3b168e73/tors-0.22.0-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:1ba8d4a2a8f9e80c80255f1ad4a442e85248022592827b0c19fc7100d2e0a6ea", size = 3410112, upload-time = "2026-12-04T17:27:29.814Z" },
-    { url = "https://files.pythonhosted.org/packages/4e/f7/bf6c96c70a1b066baa2b50f0f801487740d4de51b80880ea64dff054a261/tors-0.22.0-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:3ad881077b08593353c7e05d538f8706d33518f327a6a5bdc24e76321727b114", size = 3618578, upload-time = "2026-12-04T17:27:31.368Z" },
-    { url = "https://files.pythonhosted.org/packages/c2/4f/5e9a9475585ae83cbacaeb153ccb601c46e4ea8d0233b0e587e028c8ce76/tors-0.22.0-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:7d429762bb4ef92116c6309b2019b4726a861eb90efa24c5038a63d242761ec5", size = 3590379, upload-time = "2026-12-04T17:27:32.521Z" },
-    { url = "https://files.pythonhosted.org/packages/d3/cc/bd88c749bff5477e3982d2aa73f330b6477eeac13a6bc9ba8064355dd809/tors-0.22.0-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:73ead11464482c2b39f10a98d402653398c2cf7ee8aad6d1368f334be1747504", size = 3863966, upload-time = "2026-12-04T17:27:37.187Z" },
-    { url = "https://files.pythonhosted.org/packages/b3/cf/58d4b38a5c2087eb49c402ec1620559dbbc5abfb12a05b65aeef1cda37ee/tors-0.22.0-cp310-abi3-win_amd64.whl", hash = "sha256:f65f33caaea5b1d18c46e1411f0ee78acf76c25d0fd0fd9c565b8582460070a8", size = 3632270, upload-time = "2026-12-04T17:27:38.638Z" },
-    { url = "https://files.pythonhosted.org/packages/d5/06/7184fe744761d7f60c46f2d63e3204fd4837979c6d17eeaf556423265905/tors-0.22.0-cp310-abi3-win_arm64.whl", hash = "sha256:9607de9d4caea272d9192d52ca14818ce06f581c609fad47c944f726892efdcd", size = 3379977, upload-time = "2026-12-04T17:27:39.84Z" },
+    { url = "https://files.pythonhosted.org/packages/2e/17/b30ea4053ddbb479515058993a91a928b92a5fe69c8f71d2f9dbb59fa49e/tors-0.23.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:e17a93a112e09b44e5d5f2987debb4d9158799dc048f6fd1564663a1e8aec123", size = 3605947, upload-time = "2026-12-05T00:03:15.864Z" },
+    { url = "https://files.pythonhosted.org/packages/78/11/ea04a0635a9f8527fc2946354285f8976b7e72cd4827e092145227c68c8e/tors-0.23.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:9d6a4461ef4ac0be2b8ca177f759e9c64acdc2fa5713c12666a550459ff94932", size = 3427160, upload-time = "2026-12-05T00:03:17.35Z" },
+    { url = "https://files.pythonhosted.org/packages/3e/74/2ed432b35563ddea0e5c244110221dc52a18a737357213780881b1c701df/tors-0.23.0-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:e130d86b524bc2b7b56e5efb56c9a8dd178d5e8ec30eb6caee7e081ca7463278", size = 3559722, upload-time = "2026-12-05T00:03:18.971Z" },
+    { url = "https://files.pythonhosted.org/packages/94/dc/945715924f1497ded2880a98c69071c75702e4792ff5ab4f2450bafa87d3/tors-0.23.0-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:be90e1bf8414a2475ab1e00886a37f6f7b75ef3b2c85ed3ad98331994054cc5e", size = 3777357, upload-time = "2026-12-05T00:03:20.15Z" },
+    { url = "https://files.pythonhosted.org/packages/44/bb/ec8cc26bfd08765ff919a636536e7ce04aed8df0286c664c37f1d0ef1143/tors-0.23.0-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:5f678eba5764243fdb936eb8706644395e3c59f22dc8502392c7808cd3055b7c", size = 3741155, upload-time = "2026-12-05T00:03:21.621Z" },
+    { url = "https://files.pythonhosted.org/packages/2e/11/2b5f1172e414c8f5e5709277c78c916effa289269920ef194682ae84851b/tors-0.23.0-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:7786bab73ab52e3539ee358ce793e1f34177f1e81e4ff9d0b38e1555ec3c24f0", size = 4025514, upload-time = "2026-12-05T00:03:23.085Z" },
+    { url = "https://files.pythonhosted.org/packages/3c/0f/741f7f1f5c49937095530d661aecd9dbd1d75201a8801bcf53f283d2f219/tors-0.23.0-cp310-abi3-win_amd64.whl", hash = "sha256:56c97e38af93b098b143d18e2b3fa20f1821f527ca365c8a0d4a3a6481e97851", size = 3794047, upload-time = "2026-12-05T00:03:24.481Z" },
+    { url = "https://files.pythonhosted.org/packages/42/02/d2450a7158de845f9d4f8ab80ddaaab28b20fa655a447b227a59be06cf42/tors-0.23.0-cp310-abi3-win_arm64.whl", hash = "sha256:f3e7ce6efbb4b13eb47ca6bb5f7d376ca8025a51b9107d0f78a055becb98269d", size = 3530594, upload-time = "2026-12-05T00:03:26.554Z" },
 ]
 
 [[package]]

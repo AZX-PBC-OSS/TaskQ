@@ -28,6 +28,7 @@ documented contract: it binds verbatim (identity is not over-redacted)
 -- the docs' masking promise covers the UNTYPED string shapes.
 """
 
+import re
 from typing import Any
 
 import asyncpg
@@ -131,9 +132,14 @@ async def test_framed_credential_shapes_never_reach_the_audit_row(
     )
     leaked = _marker(subject, secrets)
     assert leaked is None, f"{label}: raw secret material {leaked!r} reached the audit row"
-    assert "***" in subject, (
-        f"{label}: the frame was dropped silently instead of redacted: {subject!r}"
-    )
+    if label == "raw header value, bearer scheme, JWT":
+        assert re.fullmatch(r"Bearer~[0-9a-f]{12}", subject), (
+            f"{label}: expected bearer correlation token, got: {subject!r}"
+        )
+    else:
+        assert "***" in subject, (
+            f"{label}: the frame was dropped silently instead of redacted: {subject!r}"
+        )
 
 
 async def test_raw_bearer_header_value_folds_redacted_into_the_cancel_event(

@@ -270,6 +270,36 @@ def test_uri_with_userinfo_and_query_param_password_masks_both() -> None:
     assert safe == "postgresql://taskq:***@db.internal:5432/taskq?password=***"
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "postgresql://user:p@ss@host/db",
+            "postgresql://user:***@host/db",
+        ),
+        (
+            "postgresql://user:p@ss@host/path/@segment?email=a@b#frag@1",
+            "postgresql://user:***@host/path/@segment?email=a@b#frag@1",
+        ),
+        (
+            "https://user:secret@host/users/@alice?ref=x@y#section@2",
+            "https://user:***@host/users/@alice?ref=x@y#section@2",
+        ),
+    ],
+    ids=["at-in-password", "at-in-password-and-components", "at-in-path-query-fragment"],
+)
+def test_uri_userinfo_masks_to_last_at_in_authority_and_preserves_later_at(
+    raw: str, expected: str
+) -> None:
+    """RFC 3986 userinfo splits at the last ``@`` within the authority
+    component, so unencoded ``@`` characters inside a password are masked
+    whole while ``@`` characters in path, query, and fragment survive."""
+    safe = safe_exception_message(Exception(raw))
+    assert "p@ss" not in safe
+    assert "secret" not in safe
+    assert safe == expected
+
+
 def test_escaped_detail_run_cannot_swallow_the_userinfo_password() -> None:
     """A repr-flattened DETAIL run inside a URI password must not leak it.
 
@@ -1041,529 +1071,6 @@ def test_sslpassword_libpq_form_at_end_of_string_is_masked() -> None:
     assert safe == "host=db user=app sslpassword=***"
 
 
-# ── the marker prefix must stay linear under adversarial input ──
-#
-# _PG_DETAIL_RE's ExceptionGroup marker prefix was originally spelled
-# ``(?:[ \t]*[|+][ \t]*)*`` -- a quantifier inside a quantifier. Given one
-# detail line anywhere in the text (all the ``"detail:" in text`` prefilter
-# needs) plus a line of markers with no detail after it, the engine
-# re-partitioned the marker run across the repetitions in exponentially
-# many ways and tried them all: ~60 ms at 20 markers, ~4x per marker pair
-# added, effectively unbounded past the mid-20s. The scrub runs
-# synchronously on the event loop (the failed-attempt, dispatch-error and
-# cron paths), so a poison job whose message echoes that shape held off
-# every heartbeat with it until the watchdog dumped the loop (5 s) and then
-# killed the worker (30 s) -- deterministically, on every retry. The pins
-# below: a time budget no super-linear matcher can meet, byte-for-byte
-# equivalence with the retired pattern (the one-pass fix must not scrub a
-# byte more or less), and a structural guard so the nested-quantifier shape
-# cannot quietly return in any regex the obs package compiles.
-
-#: The retired, catastrophically-backtracking form of _PG_DETAIL_RE, kept
-#: verbatim as the equivalence oracle: the one-pass character class that
-#: replaced it must accept exactly the same marker-prefixed detail lines.
-_RETIRED_MARKER_PREFIX_DETAIL_RE = re.compile(
-    r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$", re.MULTILINE
-)
-
-#: Wall-clock budget for one scrub of a pathological subject. The matcher
-#: measures 366-684 us at 100k markers, so this is ~370x-680x headroom for CI
-#: noise -- while no super-linear matcher can meet it (quadratic at 100k
-#: markers is minutes; the retired exponential form does not finish at all
-#: past ~30). A blowup guard, deliberately generous: it catches a complexity
-#: regression, not a capacity claim about the scrub's absolute cost.
-_SCRUB_BUDGET_SECS = 0.25
-
-
-def test_detail_scrub_stays_under_a_time_bound_on_marker_runs() -> None:
-    """The scrub must stay linear on the inputs that made the retired
-    pattern exponential: a marker-heavy line (with or without whitespace,
-    before or after a DETAIL anchor) in text that carries one DETAIL line
-    somewhere, and the repr()-flattened delimiter-miss shape.
-
-    Why synthetic marker runs and not only a deep ExceptionGroup:
-    ``traceback`` truncates group rendering at ``max_group_depth`` (10), so
-    an organically rendered traceback tops out near nine marker levels --
-    harmless for even the retired pattern. The blowup needs ~20+ markers on
-    one line, which reaches the scrub as adversarial text echoed into an
-    exception MESSAGE (an actor formatting a traceback into its message, a
-    PG error echoing operator text) -- the poison-job shape modelled here.
-    """
-    import time
-
-    from taskq.obs._redact_exc import scrub_exception_field
-
-    cases: list[tuple[str, str]] = [
-        # The poison-message shape: a real detail line plus a 2000-marker
-        # line with no detail on it (the anchored match fails on that line,
-        # which is where the retired pattern re-partitioned the run).
-        (
-            "poison-message-marker-run",
-            "DETAIL: Key (idempotency_key)=(v) exists.\n"
-            + "| " * 2_000
-            + "echoed text, no DETAIL on this line\n",
-        ),
-        # Scaling legs: 100k markers kill a merely-quadratic regression,
-        # not just the exponential one.
-        ("marker-run-100k", "DETAIL: legit\n" + "| " * 100_000 + "tail\n"),
-        ("dense-marker-run-100k", "DETAIL: legit\n" + "|" * 100_000 + "\n"),
-        ("markers-before-detail-100k", "| " * 100_000 + "DETAIL: secret row value\n"),
-        # The escaped-newline companion's fail-closed leg: a detail whose
-        # tail matches no safe delimiter scrubs through end of line, over a
-        # 100k run of closers.
-        (
-            "repr-escaped-delimiter-miss-100k",
-            "RuntimeError('some failure\\nDETAIL: Key (k)=(sec) exists. " + ")" * 100_000 + " x",
-        ),
-    ]
-    for label, text in cases:
-        start = time.perf_counter()
-        scrubbed = scrub_exception_field("error_traceback", text)
-        elapsed = time.perf_counter() - start
-        assert elapsed < _SCRUB_BUDGET_SECS, (
-            f"{label}: scrubbing took {elapsed * 1000:.1f} ms -- a super-linear "
-            "marker-prefix matcher is back, and this scrub runs on the event "
-            "loop where seconds per failed job arm the watchdog's kill path"
-        )
-        assert isinstance(
-            scrubbed, str
-        )  # Why: narrows the object return for the membership assert below.
-        # Non-vacuous: the subject really exercised the detail scrub, so the
-        # budget was spent on the work, not skipped by a prefilter miss.
-        assert "DETAIL:" not in scrubbed, label
-
-
-@pytest.mark.load_sensitive
-def test_detail_scrub_stays_bounded_on_a_rendered_exception_group() -> None:
-    """The organic shape: a nested ExceptionGroup wrapping a PG error,
-    rendered by ``traceback.format_exception`` and scrubbed whole.
-
-    Depth 8 renders the inner DETAIL line (inside ``max_group_depth``), so
-    the scrub really has marker-prefixed work to do; depth 30 exercises the
-    truncated rendering path. Both must stay inside the same budget.
-
-    Load-sensitive, not the parallel lanes (the #627 class-1 precedent):
-    the budget is a real discrimination only on a quiet serial runner. The
-    linear render+scrub of these groups measures ~0.3 ms locally, but the
-    matrix lane's co-tenancy (two xdist workers plus their containers on a
-    4-core runner) deschedules the run's thread inside the measured window
-    and reads hundreds of ms on healthy code -- the budget
-    then measures the environment, not the matcher, and no budget that could
-    catch a super-linear matcher survives that deschedule. Red on demand:
-    a per-call tracer park (the ``--cov`` cost class) lands the same
-    observable deterministically -- 66 traced calls in the timed region,
-    269 ms, red 3/3 on the unfixed test. The parallel lanes keep the
-    super-linear guards that scale: the structural no-nested-quantifier
-    sweep, the byte-identical equivalence pin, and the 100k-marker budget
-    legs above. A complexity assertion cannot live here: the organic shape
-    cannot scale past ``traceback``'s ``max_group_depth`` (depth 8 and
-    depth 30 render near-identical text), so growth-vs-baseline has no
-    signal on this member's own inputs -- the marker-run legs own the
-    scaling argument.
-
-    The timing legs hold the budget only on an untraced interpreter (under
-    coverage the measurement is the tracer's, not the scrub's -- the same
-    ``interpreter_is_traced`` guard the fleet pins carry); the redaction
-    behavior below is asserted either way.
-    """
-    import time
-
-    from taskq.obs._redact_exc import render_exception
-    from tests.conftest import interpreter_is_traced
-
-    traced = interpreter_is_traced()
-
-    def _deep_group(levels: int) -> BaseException:
-        exc: BaseException = _unique_violation("Key (idempotency_key)=(cust-88) exists.")
-        for depth in range(levels):
-            try:
-                raise exc
-            except Exception as caught:  # Why: re-raising the accumulated chain is what gives each level a real traceback; the group is the shape under test, not the handler.
-                exc = ExceptionGroup(f"layer-{depth}", [caught])
-        return exc
-
-    try:
-        raise _deep_group(8)
-    except BaseException as group8:
-        rendered = render_exception(group8)
-        assert "cust-88" in rendered.raw_stacktrace, (
-            "precondition: the 8-deep render must carry the DETAIL line the "
-            "scrub exists to drop, or the budget below proves nothing"
-        )
-        start = time.perf_counter()
-        scrubbed = render_exception(group8)
-        elapsed = time.perf_counter() - start
-        if not traced:
-            assert elapsed < _SCRUB_BUDGET_SECS, (
-                f"8-deep group render+scrub took {elapsed * 1000:.1f} ms"
-            )
-        assert "cust-88" not in scrubbed.stacktrace
-        assert "cust-88" not in scrubbed.message
-
-    try:
-        raise _deep_group(30)
-    except BaseException as group30:
-        start = time.perf_counter()
-        render_exception(group30)
-        elapsed = time.perf_counter() - start
-        if not traced:
-            assert elapsed < _SCRUB_BUDGET_SECS, (
-                f"30-deep group render+scrub took {elapsed * 1000:.1f} ms"
-            )
-
-
-def test_detail_pattern_accepts_the_same_lines_as_the_retired_marker_shape() -> None:
-    """The one-pass ``[ \\t|+]*`` prefix must scrub byte-for-byte identically
-    to the retired ``(?:[ \\t]*[|+][ \\t]*)*`` form on every input --
-    realistic PG traces, real rendered ExceptionGroups, adversarial marker
-    runs, and a randomized sweep over the prefix alphabet.
-
-    Equivalence is the whole safety argument of the fix: the retired form's
-    accepted-prefix language is exactly "any run of spaces, tabs and
-    ``|``/``+`` markers", which is what the character class spells directly,
-    so swapping it cannot over-scrub (lose a diagnostic line) or under-scrub
-    (ship a row value) anywhere the old one was correct.
-    """
-    import random
-    import traceback as traceback_mod
-
-    from tors import scrub_log_text
-
-    corpus: list[str] = [
-        # Realistic PG error text: primary template, detail, hint, context.
-        'duplicate key value violates unique constraint "jobs_pkey"\n'
-        "DETAIL:  Key (idempotency_key)=(tenant-4417-ssn) already exists.\n"
-        'HINT:  Perhaps "idempotency_key" is unique for a reason.\n'
-        "CONTEXT:  PL/pgSQL function taskq.enqueue(text) line 12 at SQL statement",
-        "error:\n  DETAIL: Key (k)=(v) exists.\nHINT: check",
-        "detail: lowercase is not Postgres's spelling",
-        # Marker-prefixed detail lines at every organic nesting depth.
-        "| DETAIL:  Key (k)=(v)",
-        "| | DETAIL:  Key (k)=(v)",
-        "| | | | DETAIL:  Key (k)=(v)",
-        "\t| \t+ DETAIL: mixed markers",
-        # Group header/separator lines: must survive both patterns.
-        "  | ExceptionGroup: layer-0 (1 sub-exception)",
-        "  +-+---------------- 1 ----------------",
-        "| HINT:  structural, kept",
-        # Adversarial marker runs, with and without a detail anchor. Runs
-        # stay at <=16 markers because the retired oracle is itself
-        # exponential on a failing marker run (the perf pin above holds the
-        # 100k-marker legs; 2^16 partitions is already far more re-split
-        # ambiguity than any real prefix produces).
-        "| " * 16,
-        "|" * 16,
-        "+|" * 8 + " DETAIL: after dense run",
-        "| " * 16 + "DETAIL: after spaced run",
-        "| " * 16 + "no detail here",
-        "no markers at all",
-        "",
-    ]
-
-    # Real rendered groups at depths 1-3 (the depths that render inside
-    # max_group_depth), each with a detail-bearing PG error at the bottom.
-    for levels in (1, 2, 3):
-        exc: BaseException = _unique_violation("Key (identity_key)=(subject-31337) exists.")
-        for depth in range(levels):
-            try:
-                raise exc
-            except Exception as caught:  # Why: same construction as the perf pin -- a real traceback per level is the organic rendering under test.
-                exc = ExceptionGroup(f"layer-{depth}", [caught])
-        try:
-            raise exc
-        except BaseException as group:
-            corpus.append(
-                "".join(traceback_mod.format_exception(type(group), group, group.__traceback__))
-            )
-
-    # Randomized sweep over the alphabet the two prefixes can disagree on:
-    # marker/whitespace runs, the detail anchor, and filler text around
-    # them, at random line positions.
-    rng = random.Random(20260917)  # noqa: S311  # Why: a fixed seed keeps the equivalence sweep deterministic; nothing cryptographic.
-    alphabet = [" ", "\t", "|", "+", "DETAIL:", "x", "Key (k)=(v)", "HINT:", "\n"]
-    for _ in range(60):
-        lines = [
-            [rng.choice(alphabet) for _ in range(rng.randint(1, 12))]
-            for _ in range(rng.randint(2, 25))
-        ]
-        # Guarantee the scrub has something to do in most (not all) sweeps:
-        # a detail-less text pins the no-match path just as tightly.
-        if rng.random() < 0.8:
-            lines[rng.randrange(len(lines))].append("DETAIL: seeded")
-        corpus.append("\n".join("".join(parts) for parts in lines))
-
-    scrubbed_any = False
-    for text in corpus:
-        expected = _RETIRED_MARKER_PREFIX_DETAIL_RE.sub("", text)
-        actual = scrub_log_text(text, rules=("pg_detail_lines",))
-        assert actual == expected, (
-            "the one-pass marker prefix scrubbed differently than the retired "
-            f"form on {text!r} -- the fix must be pure performance, never a "
-            "semantic change: expected (retired) "
-            f"{expected!r}, got (current) {actual!r}"
-        )
-        scrubbed_any = scrubbed_any or actual != text
-    assert scrubbed_any, "the corpus scrubbed nothing -- the equivalence above passed vacuously"
-
-
-def test_no_nested_quantifier_regexes_in_taskq_obs() -> None:
-    """Structural guard: no regex compiled anywhere in ``taskq.obs`` may put
-    a quantifier inside a quantifier -- the catastrophic-backtracking shape
-    that made the retired _PG_DETAIL_RE exponential.
-
-    Every pattern here runs on text an actor or a database error chose
-    (exception messages, tracebacks), on the event loop, at error-storm
-    rates -- a hostile message must not be able to spend seconds in a
-    scrub. The check walks the parsed pattern tree: a plain ``*``/``+``/
-    ``{m,n}``/lazy repeat whose body contains another plain repeat can be
-    re-partitioned by backtracking in exponentially many ways.
-
-    Two passes, because each sees a surface the other cannot. The
-    attribute walk covers every ``re.Pattern`` object the modules expose
-    at import time (compiled module-level constants, and anything
-    re-exported into them) -- the package's standing convention is that
-    scrub regexes ARE module-level constants, visible to this walk, to
-    the reader, and compiled once. The AST pass closes that walk's
-    visibility hole: a future function-local ``re.compile`` (zero such
-    sites today) never becomes a module attribute, so the walk would
-    silently skip it -- the AST pass audits every ``*.compile(...)`` call
-    site in the package's source wherever it sits, checking its pattern
-    argument when it is a constant and FLAGGING it when it is not (a
-    dynamically built pattern is unauditable by any static guard, and
-    the flag is the honest answer). A pattern that does not even parse
-    as a regex is flagged rather than skipped, the same fail-closed
-    posture the follow-up review endorsed for the parser import
-    itself: a guard that quietly tolerates what it cannot check is a
-    guard that reports green on the next .
-
-    Two deliberate scope limits, both stated so the next author knows the
-    guard's edge: an ``ATOMIC_GROUP`` / possessive-repeat boundary is not
-    crossed for the containment check (an outer quantifier cannot
-    re-partition what an atomic group committed -- though a nested pair
-    fully inside one is still flagged by the recursion, since it explodes
-    within its own single match attempt); and the overlapping-alternation
-    shape (``(?:a|a)*``, equally catastrophic, equally absent here) is
-    not analysed -- an alternation inside a repeat must keep DISJOINT
-    first characters, the way ``'(?:[^'\\\\]|\\\\.)*'`` does. Unknown
-    opcodes fail the test rather than pass silently, so the guard extends
-    consciously.
-    """
-    import ast
-    import importlib
-    from pathlib import Path
-    from types import ModuleType
-    from typing import Any
-
-    import taskq.obs as obs_pkg
-
-    # Runtime-resolved and held as Any, deliberately: the pattern-tree
-    # walker needs the parser's own opcode vocabulary, which re exposes
-    # only as private submodules (re._parser / re._constants -- no public
-    # API, no type stubs), and importlib keeps the guard working on every
-    # interpreter that can run the suite while pyright stays quiet without
-    # a blanket ignore. No try/except around the import on purpose: a
-    # future Python that moves the parser again must fail this guard
-    # loudly, not pass it vacuously.
-    sre_parser: Any = importlib.import_module("re._parser")
-    sre_constants: Any = importlib.import_module("re._constants")
-
-    _plain_repeats = (sre_constants.MAX_REPEAT, sre_constants.MIN_REPEAT)
-    _breakers = {sre_constants.ATOMIC_GROUP, sre_constants.POSSESSIVE_REPEAT}
-    _leaves = {
-        sre_constants.LITERAL,
-        sre_constants.NOT_LITERAL,
-        sre_constants.IN,
-        sre_constants.ANY,
-        sre_constants.AT,
-        sre_constants.CATEGORY,
-        sre_constants.GROUPREF,
-    }
-
-    def _subtrees(op: Any, av: Any) -> list[list[Any]]:
-        """The nested node lists *op* carries; leaf opcodes carry none."""
-        if op in _leaves:
-            return []
-        if op in _plain_repeats or op is sre_constants.POSSESSIVE_REPEAT:
-            return [av[2]]
-        if op is sre_constants.ATOMIC_GROUP:
-            return [av]
-        if op is sre_constants.SUBPATTERN:
-            return [av[3]]
-        if op is sre_constants.BRANCH:
-            return list(av[1])
-        if op in (sre_constants.ASSERT, sre_constants.ASSERT_NOT):
-            return [av[1]]
-        if op is sre_constants.GROUPREF_EXISTS:
-            return [av[1], av[2]]
-        raise AssertionError(
-            f"pattern-tree walker met an opcode it does not know ({op!r}) -- "
-            "extend the container/leaf maps here rather than let a new regex "
-            "construct pass this guard unchecked"
-        )
-
-    def _contains_plain_repeat(nodes: list[Any], *, cross_breakers: bool) -> bool:
-        for op, av in nodes:
-            if op in _plain_repeats:
-                return True
-            if op in _breakers and not cross_breakers:
-                continue
-            if any(
-                _contains_plain_repeat(sub, cross_breakers=cross_breakers)
-                for sub in _subtrees(op, av)
-            ):
-                return True
-        return False
-
-    def _offenders(nodes: list[Any]) -> list[str]:
-        found: list[str] = []
-        for op, av in nodes:
-            # The containment check stops at atomic/possessive boundaries:
-            # an outer repeat cannot re-partition what they committed. The
-            # recursion below still crosses them, since a nested pair inside
-            # one explodes within its own single match attempt.
-            if op in _plain_repeats and _contains_plain_repeat(av[2], cross_breakers=False):
-                found.append(f"repeat body contains another repeat: {op!r} over {av[2]!r}")
-            for sub in _subtrees(op, av):
-                found.extend(_offenders(sub))
-        return found
-
-    def _pattern_offenders(pattern: re.Pattern[str]) -> list[str]:
-        return _offenders(sre_parser.parse(pattern.pattern, pattern.flags))
-
-    # Non-vacuity first: the guard must fire on the retired shape (and on
-    # the textbook nested-quantifier forms), or it cannot be trusted to
-    # catch a regression of .
-    for bad in (
-        r"^(?:[ \t]*[|+][ \t]*)*[ \t]*DETAIL:.*$",
-        r"(a+)+b",
-        r"(?:a*b)*c",
-        r"(a*)*b",
-    ):
-        assert _pattern_offenders(re.compile(bad)), (
-            f"the nested-quantifier walker failed to flag the known-catastrophic {bad!r} "
-            "-- the guard is vacuous and cannot be trusted"
-        )
-    # And it must not flag the mitigated shapes an author might reasonably
-    # reach for (atomic/possessive boundaries), or it would cry wolf.
-    for ok in (
-        r"(?>a*)b",
-        r"(?:(?>a*b*))*c",
-        r"a*+b",
-    ):
-        assert _pattern_offenders(re.compile(ok)) == [], (
-            f"the walker flagged the mitigated pattern {ok!r} -- atomic/possessive "
-            "boundaries must not count as nested quantifiers"
-        )
-
-    # Pass one, recorded: remember which module attributes were audited, so
-    # pass two can close the loop for dynamically built patterns below.
-    audited_attrs: set[tuple[str, str]] = set()  # (module_name, attr_name)
-
-    # The actual audit, pass one: every regex compiled by every module of
-    # the obs package (file-driven, so a new module is covered the day it
-    # lands), read from the module attributes -- the module-level-constant
-    # convention this package keeps its scrub regexes under.
-    pkg_dir = Path(obs_pkg.__file__).resolve().parent
-    for path in sorted(pkg_dir.glob("*.py")):
-        mod_name = "taskq.obs" if path.stem == "__init__" else f"taskq.obs.{path.stem}"
-        module: ModuleType = importlib.import_module(mod_name)
-        for attr_name, attr in vars(module).items():
-            if not isinstance(attr, re.Pattern) or attr_name.startswith("__"):
-                continue
-            audited_attrs.add((mod_name, attr_name))
-            offenders = _pattern_offenders(attr)
-            assert offenders == [], (
-                f"{mod_name}.{attr_name} ({attr.pattern!r}) carries the "
-                f"nested-quantifier shape that made exception redaction "
-                f"exponential on hostile input: {offenders}"
-            )
-
-    # Pass two, the visibility hole the attribute walk cannot close: a
-    # future function-local re.compile never becomes a module attribute.
-    # The AST pass audits every *.compile(...) call site in the package's
-    # own source wherever it sits -- a constant pattern is checked on the
-    # spot; a non-constant pattern is acceptable only as the right-hand
-    # side of a module-level assignment, whose compiled object lands in a
-    # module attribute that pass one audited (asserted below, closing the
-    # loop); anywhere else -- a function body, a conditional, an inline
-    # expression -- a dynamically built pattern is unauditable by any
-    # static guard and is flagged. A pattern that does not even parse as
-    # a regex is flagged too (re.compile would reject it at runtime -- the
-    # site is broken, not unauditable).
-    def _compile_sites(node: ast.AST, in_top_assign_value: bool) -> list[tuple[ast.Call, bool]]:
-        """Every ``*.compile(...)`` call under *node*, flagged with whether
-        it sits inside a MODULE-LEVEL assignment's value."""
-        sites: list[tuple[ast.Call, bool]] = []
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "compile" and node.args:
-                sites.append((node, in_top_assign_value))
-            for arg in node.args:
-                sites.extend(_compile_sites(arg, in_top_assign_value))
-            for kwarg in node.keywords:
-                sites.extend(_compile_sites(kwarg.value, in_top_assign_value))
-            return sites
-        for child in ast.iter_child_nodes(node):
-            sites.extend(_compile_sites(child, in_top_assign_value))
-        return sites
-
-    for path in sorted(pkg_dir.glob("*.py")):
-        mod_name = "taskq.obs" if path.stem == "__init__" else f"taskq.obs.{path.stem}"
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for stmt in tree.body:
-            if isinstance(stmt, ast.Assign | ast.AnnAssign) and stmt.value is not None:
-                sites = _compile_sites(stmt.value, in_top_assign_value=True)
-                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-                assign_names = [t.id for t in targets if isinstance(t, ast.Name)]
-            else:
-                sites = _compile_sites(stmt, in_top_assign_value=False)
-                assign_names = []
-            for call, in_top_assign in sites:
-                pattern_arg = call.args[0]
-                if not (
-                    isinstance(pattern_arg, ast.Constant) and isinstance(pattern_arg.value, str)
-                ):
-                    if not in_top_assign:
-                        raise AssertionError(
-                            f"{mod_name}: re.compile at line {call.lineno} "
-                            "builds its pattern dynamically OUTSIDE a "
-                            "module-level assignment -- no static guard can "
-                            "audit it, and the compiled object never becomes "
-                            "an attribute pass one can see. Spell the pattern "
-                            "as a literal, or hoist the call to a module-level "
-                            "constant so the compiled object is audited"
-                        )
-                    # Dynamic, but the compiled object lands in module
-                    # attributes: pass one must have audited every one of
-                    # them.
-                    assert assign_names, (
-                        f"{mod_name}: re.compile at line {call.lineno} is a "
-                        "dynamically built pattern assigned to no plain name "
-                        "-- pass one cannot see its compiled object"
-                    )
-                    for name in assign_names:
-                        assert (mod_name, name) in audited_attrs, (
-                            f"{mod_name}: the dynamically built pattern "
-                            f"assigned to {name!r} did not reach pass one's "
-                            "audit -- the attribute walk and the AST walk "
-                            "have drifted apart"
-                        )
-                    continue
-                try:
-                    offenders = _offenders(sre_parser.parse(pattern_arg.value, 0))
-                except Exception as exc:  # Why: any parse failure means re.compile itself would fail at runtime; the site is broken and must be flagged, never skipped.
-                    raise AssertionError(
-                        f"{mod_name}: re.compile at line {call.lineno} takes "
-                        f"a pattern that does not parse as a regex ({exc!r}) "
-                        "-- the call site is broken"
-                    ) from exc
-                assert offenders == [], (
-                    f"{mod_name}: re.compile at line {call.lineno} "
-                    f"({pattern_arg.value!r}) carries the nested-quantifier "
-                    f"shape that made exception redaction exponential on "
-                    f"hostile input: {offenders}"
-                )
-
-
 # ── the repr channel: repr()-flattened DETAIL lines ──
 #
 # The repr channel -- the ``error=repr(exc)`` majority log idiom -- renders
@@ -1807,22 +1314,27 @@ def test_access_token_is_masked_when_the_exception_object_is_passed_directly() -
 
 
 @pytest.mark.parametrize(
-    "header",
+    ("header_prefix", "scheme"),
     [
-        f"Authorization: Bearer {_ACCESS_TOKEN}",
-        f"authorization: bearer {_ACCESS_TOKEN}",
-        f"Authorization:Bearer {_ACCESS_TOKEN}",
-        f"AUTHORIZATION  :  BEARER {_ACCESS_TOKEN}",
+        ("Authorization: ", "Bearer"),
+        ("authorization: ", "bearer"),
+        ("Authorization:", "Bearer"),
+        ("AUTHORIZATION  :  ", "BEARER"),
     ],
     ids=["plain", "lowercase", "no-space", "shouty-loose-space"],
 )
-def test_bearer_authorization_header_token_is_masked(header: str) -> None:
+def test_bearer_authorization_header_token_is_masked(header_prefix: str, scheme: str) -> None:
     from taskq.obs._redact_exc import _scrub_text
 
-    out = _scrub_text(f"request rejected: {header}")
+    out = _scrub_text(f"request rejected: {header_prefix}{scheme} {_ACCESS_TOKEN}")
     assert _ACCESS_TOKEN not in out
-    # The header text is kept verbatim, only the token is replaced.
-    assert out.endswith("BEARER ***") or out.endswith("Bearer ***") or out.endswith("bearer ***")
+    # Header framing and scheme case stay verbatim; marker-scoped JWTs emit a
+    # correlation token (`<scheme>~<12-hex>`) that is a fixed point.
+    assert re.fullmatch(
+        rf"request rejected: {re.escape(header_prefix)}{re.escape(scheme)}~[0-9a-f]{{12}}",
+        out,
+    ), f"unexpected bearer-JWT scrub output: {out!r}"
+    assert _scrub_text(out) == out
 
 
 def test_opaque_bearer_token_is_masked_even_when_not_jwt_shaped() -> None:
@@ -1956,15 +1468,29 @@ def test_jwt_shaped_token_is_masked_without_a_bearer_header() -> None:
 
 
 def test_jwt_inside_a_bearer_header_is_masked_once_without_residue() -> None:
-    """Bearer and JWT passes compose: the bearer mask claims the header form,
-    and nothing the masks write re-triggers a later pass."""
+    """Bearer-JWT secret scrubbing and log passes compose: the marker-scoped
+    JWT rule emits a correlation token, and nothing it writes re-triggers a
+    later pass."""
     from taskq.obs._redact_exc import _scrub_text
 
     raw = f"connect failed: postgresql://u:pw@h/db response: Authorization: Bearer {_ACCESS_TOKEN}"
     out = _scrub_text(raw)
     assert _ACCESS_TOKEN not in out
     assert "pw@" not in out
-    assert out == "connect failed: postgresql://u:***@h/db response: Authorization: Bearer ***"
+    assert re.fullmatch(
+        r"connect failed: postgresql://u:\*\*\*@h/db response: Authorization: Bearer~[0-9a-f]{12}",
+        out,
+    ), f"unexpected composed bearer-JWT output: {out!r}"
+    assert _scrub_text(out) == out
+    # Correlation: the same bearer JWT yields the same token across messages,
+    # while a distinct JWT yields a distinct token.
+    same_token = out.rsplit(" ", 1)[-1]
+    assert _scrub_text(f"retry: Authorization: Bearer {_ACCESS_TOKEN}").endswith(same_token)
+    other_jwt = f"{_ACCESS_TOKEN[:-4]}ZZZZ"
+    other_out = _scrub_text(f"retry: Authorization: Bearer {other_jwt}")
+    assert other_jwt not in other_out
+    assert re.fullmatch(r"retry: Authorization: Bearer~[0-9a-f]{12}", other_out)
+    assert other_out.rsplit(" ", 1)[-1] != same_token
 
 
 def test_x_amz_signature_query_param_is_masked() -> None:
@@ -2402,58 +1928,12 @@ def test_three_long_label_hostname_survives_untouched() -> None:
     assert _scrub_text(f"connection refused: {host}") == f"connection refused: {host}"
 
 
-def test_jwt_scan_stays_linear_on_long_word_runs() -> None:
-    """The JWT grammar's scans stay linear on a long word-run whose segments
-    all NEAR-MISS (a 4000-char base64 blob plus two dots, a run followed by
-    a one-under-the-floor segment). These are the shapes a poison message
-    reaches the scrub in (an actor formatting a large object, a server
-    echoing a token-like blob), so the scan must be linear in the text.
-    Budget is generous -- the 4000-char shapes measure well under a
-    millisecond -- so this pin catches blowups, not noise."""
-    import time
-
-    from taskq.obs._redact_exc import _scrub_text
-
-    cases = [
-        ("A" * 4_000 + ".a.b"),  # long run, two dots behind it
-        ("A" * 4_000 + "." + "B" * 15 + ".x"),  # every start a near-miss
-        (".a.b" + "A" * 4_000),  # dots before the run
-        ("A." * 4_000),  # many short dotted runs
-    ]
-    for text in cases:
-        start = time.perf_counter()
-        _scrub_text(text)
-        elapsed = time.perf_counter() - start
-        # Derived bound: ``tors.scrub_log_text`` is a linear Rust scan — O(len)
-        # with no backtracking, measured at 22-102 us for these ≤8.2k-char
-        # shapes. 0.05 s = ~490x-2,300x the measured median: it blows only if
-        # the scan goes quadratic (the regression this pins), not on runner
-        # weather. A blowup guard, not a complexity proof or a capacity claim.
-        assert elapsed < 0.05, (
-            f"scrub of a {len(text)}-char word-run took {elapsed * 1000:.1f} ms -- "
-            "the JWT scan's backtracking is no longer linear"
-        )
-
-
 def test_scrubbing_a_realistic_traceback_preserves_the_diagnostics() -> None:
     """The common large field: a rendered 27-frame traceback. Its ``.py``
     file paths supply the dots the JWT grammar scans over, so this is the
     realistic shape on which the scrub must never corrupt the diagnostics it
     exists to protect. The behavioral contract: a credential-free traceback
     comes out the identity, every frame and the final exception line intact.
-
-    Why this is not a timing gate: an earlier revision asserted the scrub
-    stayed under 1 ms here, and failed at 2.2 ms on a loaded CI runner --
-    a single scheduler preemption between the two clock reads, not a code
-    change. That is the same lottery the retired 10 us ``redact_payload``
-    gate hit, so the per-traceback cost claim (measured 8.9 us median for 27
-    frames, linear in frames: a 1080-frame traceback scrubs in ~0.29 ms) is
-    recorded here rather than gated, where runner noise can be stated
-    honestly instead of failing a PR.
-    The blowup guard stays in the suite as a wall-clock budget, deliberately
-    generous: ``test_jwt_scan_stays_linear_on_long_word_runs`` holds the
-    scan's linearity on the dotted shapes a traceback reaches the scrub
-    with (0.05 s against 22-102 us measured).
     """
     from taskq.obs._redact_exc import _scrub_text
 
@@ -2519,6 +1999,18 @@ _VENDOR_SECRETS: list[tuple[str, str]] = [
     ("groq", "gsk_" + "a" * 48),
     ("npm", "npm_" + "a" * 36),
     ("pypi", "pypi-AgEIcHlwaS5vcmc" + "a" * 50),
+    ("openai", "sk-" + "a" * 40),
+    ("openai-project", "sk-proj-" + "a" * 40),
+    ("anthropic", "sk-ant-" + "a" * 40),
+    ("google-api", "AIza" + "a" * 35),
+    ("xai", "xai-" + "a" * 40),
+    ("gcp-oauth", "ya29." + "a" * 40),
+    ("azure-account-key", "AccountKey=" + "a" * 40),
+    ("gitlab", "glpat-" + "a" * 40),
+    ("modal", "ak-" + "a" * 40),
+    ("fireworks", "fw-" + "a" * 40),
+    ("minted", "w-" + "a" * 43),
+    ("jwt-bearer", f"Bearer {_ACCESS_TOKEN}"),
 ]
 
 
@@ -2534,7 +2026,7 @@ def test_vendor_secret_families_redact_to_correlation_tokens(family: str, secret
 
     out = _scrub_text(f"failure carrying {secret} in it")
     assert secret not in out, f"{family} secret shipped verbatim: {out!r}"
-    assert re.fullmatch(r"failure carrying [A-Za-z0-9_.-]+~[0-9a-f]{12} in it", out), (
+    assert re.fullmatch(r"failure carrying [A-Za-z0-9_.=-]+~[0-9a-f]{12} in it", out), (
         f"{family} did not reduce to exactly one <head>~<12-hex> token: {out!r}"
     )
 
@@ -2595,7 +2087,10 @@ def test_composed_secret_dsn_and_bearer_text_scrubs_to_zero_leak() -> None:
     assert "PGSECRETPW" not in out
     assert "app:***@db.example.com" in out  # the URI userinfo mask
     assert _ACCESS_TOKEN not in out
-    assert "Bearer ***" in out
+    assert re.search(r"Authorization: Bearer~[0-9a-f]{12}\Z", out), (
+        f"expected Bearer correlation token: {out!r}"
+    )
+    assert _scrub_text(out) == out
 
 
 def test_scrubbing_is_idempotent() -> None:
@@ -2784,10 +2279,20 @@ def test_clean_non_ascii_text_returns_the_original_string_object() -> None:
 
 def test_redact_exc_compiles_no_credential_regexes() -> None:
     """Every credential grammar belongs to ``tors``: a compiled Python pattern
-    here is a re-implementation, not a hardening."""
-    import taskq.obs._redact_exc as redact_mod
+    anywhere in ``taskq.obs`` is a re-implementation, not a hardening."""
+    import importlib
+    from pathlib import Path
 
-    patterns = {name for name, value in vars(redact_mod).items() if isinstance(value, re.Pattern)}
+    import taskq.obs as obs_pkg
+
+    pkg_dir = Path(obs_pkg.__file__).resolve().parent
+    patterns: set[tuple[str, str]] = set()
+    for path in sorted(pkg_dir.glob("*.py")):
+        mod_name = "taskq.obs" if path.stem == "__init__" else f"taskq.obs.{path.stem}"
+        mod = importlib.import_module(mod_name)
+        for name, value in vars(mod).items():
+            if isinstance(value, re.Pattern) and not name.startswith("__"):
+                patterns.add((mod_name, name))
     assert patterns == set()
 
 

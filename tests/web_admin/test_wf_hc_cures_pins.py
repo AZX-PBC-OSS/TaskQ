@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import sys
 import types
@@ -408,7 +409,9 @@ async def test_the_node_io_faces_mask_the_canary_shapes_symmetrically(
         f"CONTRACT: the INPUT face masks the token-head canary (value AND key "
         f"name), got {dumped_input}"
     )
-    assert "***" in dumped_input, "the masked form is what the operator reads"
+    assert re.search(r"sk-~[0-9a-f]{12}", dumped_input), (
+        f"the masked form is what the operator reads: {dumped_input}"
+    )
 
     result = io["result"]
     assert result is not None, "the succeeded node's result face must render"

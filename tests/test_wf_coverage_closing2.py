@@ -122,10 +122,12 @@ def test_redact_hold_context_hook_post_composes_on_every_string() -> None:
 
 
 def test_redact_hold_context_masks_token_shaped_object_keys_and_disambiguates_collisions() -> None:
-    """``redact_hold_context`` must mask token-shaped dict keys at every depth
-    and disambiguate colliding masked keys (``***``, ``***[2]``, ...) without
-    dropping entries or exposing raw key bytes."""
+    """``redact_hold_context`` must mask secret and token-shaped dict keys at
+    every depth (correlation tokens for recognized vendor secrets, and ``***``,
+    ``***[2]``, ... disambiguation for colliding masked keys) without dropping
+    entries or exposing raw key bytes."""
     import json
+    import re
 
     from taskq.workflows._capture import redact_hold_context
 
@@ -151,7 +153,10 @@ def test_redact_hold_context_masks_token_shaped_object_keys_and_disambiguates_co
     assert "rk.dot-canary-key-654321" not in dumped, (
         f"a nested token-shaped wait-context key survived unmasked: {dumped}"
     )
-    assert walked["***"] == "top"
+    top_secret_keys = [k for k in walked if k not in {"reason", "tool", "args"}]
+    assert len(top_secret_keys) == 1, walked
+    assert re.fullmatch(r"sk-~[0-9a-f]{12}", top_secret_keys[0]), top_secret_keys
+    assert walked[top_secret_keys[0]] == "top"
     args = walked["args"]
     assert isinstance(args, dict)
     assert len(args) == 2, f"colliding masked keys must both survive, got {args!r}"

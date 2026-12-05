@@ -1108,23 +1108,25 @@ telemetry backend is configured. Before it does, TaskQ drops Postgres
 linear time over the message: URI userinfo and password-family query
 parameters, libpq keyword/value connection strings, OAuth token names,
 JWTs, presigned-URL signatures, and `Bearer`/`Token`/`Basic` scheme values.
-The `tors>=0.22.0` `auth_headers` rule covers both the `Authorization:` header
+The `tors>=0.23.0` `auth_headers` rule covers both the `Authorization:` header
 form and the bare header value; a bare scheme value masks only at 16+
 characters and when it carries a digit, so prose like
-`token rate-limiting-algorithm` survives. The `oauth_tokens` rule consumes
-backslash-escaped values whole, and `scrub_log_text` runs to a bounded fixed
-point in one call, so a credential an earlier mask exposes (a query password
-hiding a userinfo form behind it) is masked without TaskQ reapplying the
-scrub. TaskQ masks URI userinfo in its own pass first, because the `DETAIL:`
-drop can otherwise delete the `@host` that userinfo anchors on, and it masks
-the unanchored `aws_secret_access_key` shapes (`name=value`, a JSON body, a
-repr) that the query-anchored rule does not reach. The high-precision vendor
-secret families include AWS keys, Slack and Stripe
-tokens, GitHub tokens, PEM key blocks, and the rest of the
-recognized families. A vendor secret writes as a short correlation token
-(`AKIA~d46f248e6407`) so log lines stay joinable across services without
-carrying the secret; a masked URI keeps its shape so an operator can
-still tell which credential moved (`postgresql://taskq:***@host`).
+`token rate-limiting-algorithm` survives. `uri_userinfo` splits authority
+userinfo at the RFC 3986 last `@` so passwords containing `@` mask whole
+while `@` in path, query, and fragment components survives. The `oauth_tokens`
+rule consumes backslash-escaped values whole, and `scrub_log_text` runs to a
+bounded fixed point in one call, so a credential an earlier mask exposes (a
+query password hiding a userinfo form behind it) is masked without TaskQ
+reapplying the scrub. TaskQ masks URI userinfo in its own pass first when
+`DETAIL:` stripping is enabled, because the `DETAIL:` drop can otherwise delete
+the `@host` that userinfo anchors on, and it masks the unanchored
+`aws_secret_access_key` shapes (`name=value`, a JSON body, a repr) that the
+query-anchored rule does not reach. The upstream default secret families
+include major vendor keys, PEM key blocks, and marker-scoped `Bearer <jwt>`
+tokens. Recognized secrets write as short correlation tokens
+(`AKIA~d46f248e6407`, `Bearer~6bada339e180`) so log lines stay joinable across
+services without carrying the secret; a masked URI keeps its shape so an
+operator can still tell which credential moved (`postgresql://taskq:***@host`).
 
 Only `DETAIL` is dropped. It is the line that quotes caller-supplied row
 values: `Key (idempotency_key)=(tenant-4417) already exists.`, and TaskQ's

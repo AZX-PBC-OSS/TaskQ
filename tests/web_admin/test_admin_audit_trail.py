@@ -13,6 +13,7 @@ migrated Postgres lives in tests/test_admin_audit_trail.py.
 # identifier, and every value is $-bound (the tests/web_admin/test_batch_detail_pg.py
 # header's own rule for the real-PG seeding this file carries).
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -173,7 +174,14 @@ def test_principal_subject_redacts_a_credential_shaped_string() -> None:
     for principal in (_JWT_TOKEN, f"Bearer {_JWT_TOKEN}", f"Authorization: Bearer {_JWT_TOKEN}"):
         subject = principal_subject(principal)
         assert _JWT_TOKEN not in subject, "the raw token reached the bound subject"
-        assert "***" in subject, f"the credential was dropped silently, not redacted: {subject!r}"
+        if principal == _JWT_TOKEN:
+            assert "***" in subject, (
+                f"the credential was dropped silently, not redacted: {subject!r}"
+            )
+        else:
+            assert re.search(r"Bearer~[0-9a-f]{12}\Z", subject), (
+                f"the bearer JWT was not masked to a correlation token: {subject!r}"
+            )
 
 
 def test_principal_subject_redaction_is_loud() -> None:
