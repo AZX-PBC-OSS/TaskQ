@@ -1,4 +1,4 @@
-"""negative type probes — ``JobContext.for_each`` and ``ItemOutcomes[T]`` (pyright 1.1.414 + ty 0.0.112).
+"""Static type checks for ``JobContext.for_each`` and ``ItemOutcomes[T]`` (pyright 1.1.414 + ty 0.0.112).
 
 Run:  uv run --isolated --locked --group typeprobe python tests/typeprobe/_gate.py
 
@@ -30,7 +30,7 @@ class ChildPayload(BaseModel):
     item_id: str
 
 
-@actor(name="context_for_each_probe_child")
+@actor(name="context_for_each_child")
 async def child_actor(payload: ChildPayload) -> None:
     _ = payload
 
@@ -114,7 +114,7 @@ async def item_outcomes_failed_infers_item_and_exception_types(
     expects_exception(failed_error)
 
 
-async def probe_sync_callable_is_rejected(ctx: JobContext[Payload]) -> None:
+async def sync_callable_is_rejected(ctx: JobContext[Payload]) -> None:
     """Red face: synchronous callables are rejected whether returning ``None`` or a value."""
     await ctx.for_each(
         [1, 2], sync_process_none
@@ -124,14 +124,14 @@ async def probe_sync_callable_is_rejected(ctx: JobContext[Payload]) -> None:
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): widening to Awaitable[object] must not admit sync callables returning a value
 
 
-async def probe_invalid_on_error_literal_is_rejected(ctx: JobContext[Payload]) -> None:
+async def invalid_on_error_literal_is_rejected(ctx: JobContext[Payload]) -> None:
     """Red face: ``on_error`` is a closed ``Literal['collect', 'raise']``, not ``str``."""
     await ctx.for_each(
         ["a"], process_str_none, on_error="ignore"
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): on_error accepts only 'collect' or 'raise'
 
 
-async def probe_item_and_result_generic_mismatch_is_rejected(
+async def item_and_result_generic_mismatch_is_rejected(
     ctx: JobContext[Payload],
 ) -> None:
     """Red face: ``T`` binds items, callback input, and ``ItemOutcomes[T]`` without ``Any`` erasure."""
