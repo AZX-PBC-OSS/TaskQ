@@ -302,18 +302,36 @@ async def test_queue_overview_correct_counts(pool: asyncpg.Pool, conn: asyncpg.C
     html = resp.text
     assert "default" in html
 
-    # Locate the <tr> that contains the "default" queue link and check counts in that row.
-    row_match = re.search(r"<tr[^>]*>.*?default.*?</tr>", html, re.DOTALL)
-    assert row_match, "Row for 'default' queue not found"
-    row = row_match.group(0)
+    # Locate the <tr> that carries the "default" queue link (the header row is
+    # a <tr> too, so match row blocks and pick the one with the link) and check
+    # the counts in that row.
+    row = next(
+        (
+            block
+            for block in re.findall(r"<tr\b.*?</tr>", html, re.DOTALL)
+            if "/queues/default" in block
+        ),
+        None,
+    )
+    assert row is not None, "Row for 'default' queue not found"
+    headers = [
+        re.sub(r"<[^>]+>", "", h).strip()
+        for h in re.findall(r"<th[^>]*>(.*?)</th>", html, re.DOTALL)
+    ]
     cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.DOTALL)
-    # Columns: queue link | pending | scheduled | running
-    assert len(cells) >= 4, f"Expected ≥4 cells in row, got {cells}"
+    # Cells are resolved by header label, never by position: the table gains
+    # columns (the State column is the newest), and a positional assertion
+    # would fail on every future addition rather than on a broken count.
+    assert len(cells) == len(headers), f"Expected {len(headers)} cells in row, got {cells}"
     # Cell content may contain inner HTML (span, a tags); extract the visible number
-    pending_text = re.sub(r"<[^>]+>", "", cells[1]).strip()
-    running_text = re.sub(r"<[^>]+>", "", cells[3]).strip()
-    assert pending_text == "3", f"pending_count expected 3, got {pending_text!r}"
-    assert running_text == "1", f"running_count expected 1, got {running_text!r}"
+    cell_text = {
+        header: re.sub(r"<[^>]+>", "", cells[index]).strip() for index, header in enumerate(headers)
+    }
+    assert "Running" in cell_text["State"], (
+        f"state expected the 'Running' badge for an unpaused queue, got {cell_text['State']!r}"
+    )
+    assert cell_text["Pending"] == "3", f"pending_count expected 3, got {cell_text['Pending']!r}"
+    assert cell_text["Running"] == "1", f"running_count expected 1, got {cell_text['Running']!r}"
 
 
 # ── Job detail attempt history ─────────────────────────────────────

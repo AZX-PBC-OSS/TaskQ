@@ -16,8 +16,8 @@ silent. The move therefore is:
   deregister force-drain doctrine: windowed CTE, per-batch
   statement_timeout, termination on the window count), then one final
   transaction locks the assignment row, carries the source queue's
-  ``queues`` row (mode + max_concurrent) to the target when the target has
-  none, and flips the stored assignment. Running jobs are untouched: their
+  ``queues`` row (mode + max_concurrent + paused_at) to the target when the
+  target has none, and flips the stored assignment. Running jobs are untouched: their
   queue is inert once claimed. The flip lands last so a crash mid-drain
   re-runs cleanly (the drain's queue predicate skips rows earlier batches
   moved);
@@ -63,7 +63,7 @@ from taskq.cli import app
 from taskq.exceptions import ActorConfigDriftList, ActorNotFoundError
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.fixtures import ModulePgSchema
-from taskq.worker.queue_ops import set_queue_max_concurrent, set_queue_mode
+from taskq.worker.queue_ops import set_queue_max_concurrent, set_queue_mode, set_queue_paused
 from taskq.worker.startup import sync_actor_config
 
 from .test_rt_cron_harness import cron_settings, make_backend
@@ -336,9 +336,8 @@ class TestMoveActorQueue:
         schema = module_pg_schema.schema_name
         conn = clean_pg_conn
 
-        # Steady state: the actor (and a neighbor) live on the old queue, which
-        # is operator-configured round_robin with a cap - the config a naive
-        # move silently loses.
+        # Steady state: the actor (and a neighbor) live on the old queue, whose
+        # mode, cap, and pause are the dispatch config a naive move loses.
         await sync_actor_config(
             conn,
             [
@@ -357,6 +356,8 @@ class TestMoveActorQueue:
         claimed = await _dispatch(conn, schema, [_OLD_QUEUE], 1)
         assert len(claimed) == 1 and claimed[0]["actor"] == _ACTOR
         await _enqueue(conn, schema, actor=_OTHER_ACTOR, queue=_OLD_QUEUE, count=1)
+        paused = await set_queue_paused(conn, _OLD_QUEUE, True, schema=schema)
+        assert paused.paused_at is not None
 
         result = await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema)
 
@@ -396,22 +397,26 @@ class TestMoveActorQueue:
             == 0
         )
 
-        # The target queue inherited the source queue's row; the source row
-        # itself is untouched (the neighbor still lives there).
+        # The target queue inherited the source queue's whole dispatch config;
+        # the source row itself is untouched (the neighbor still lives there).
+        # In particular, moving a paused actor must not silently resume its work.
         new_q = await conn.fetchrow(
-            f'SELECT mode, max_concurrent FROM "{schema}".queues WHERE name = $1',
+            f'SELECT mode, max_concurrent, paused_at FROM "{schema}".queues WHERE name = $1',
             _NEW_QUEUE,
         )
         assert new_q is not None
         assert new_q["mode"] == "round_robin"
         assert new_q["max_concurrent"] == 4
+        assert new_q["paused_at"] == paused.paused_at
         old_q = await conn.fetchrow(
-            f'SELECT mode, max_concurrent FROM "{schema}".queues WHERE name = $1',
+            f'SELECT mode, max_concurrent, paused_at FROM "{schema}".queues WHERE name = $1',
             _OLD_QUEUE,
         )
         assert old_q is not None
         assert old_q["mode"] == "round_robin"
         assert old_q["max_concurrent"] == 4
+        assert old_q["paused_at"] == paused.paused_at
+        assert await _dispatch(conn, schema, [_NEW_QUEUE], 10) == []
 
     async def test_mid_transition_boots_both_sides_and_strays_drain(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema

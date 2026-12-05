@@ -297,7 +297,7 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
         "queue array specifically (the raw fragment carries the "
         "__UNPAUSED_QUEUES__ token, so verbatim containment cannot be the "
         "tripwire, and a generic 'pa_keys AS (' needle would survive a "
-        "removal because the capacity probe's unnest spells the array too). "
+        "removal because the walk's own recursive step spells the array too). "
         "It covers the seed; the recursive step's copy is pinned behaviourally "
         "by tests/test_dispatch_paused_backlog_bound.py's EXPLAIN oracle",
     ),
@@ -330,7 +330,7 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
         "ARRAY(SELECT cq.name FROM unnest($1::text[])",
         "the pause-filtered queue-array InitPlan, never a statement; "
         "__UNPAUSED_QUEUES__ expands it into each dispatch variant's keys "
-        "walks and capacity probe",
+        "walk",
     ),
     "taskq.backend._dispatch_sql:_RR_TAIL_CLAIMABLE_SQL": (
         (

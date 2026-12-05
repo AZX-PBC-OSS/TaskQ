@@ -328,79 +328,71 @@ logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 # fence is what stops a stamped row being re-claimed), measured by
 # tests/test_dispatch_fence_hold_backlog_depth.py; the depth contract holds
 # for the population the depth oracles seed (vanilla and routable rows).
+# The fence proper (+ the worker EXECUTION capability): a workflow row is
+# claimable only by a worker that can EXECUTE it, and never on a TERMINAL flow
+# — EXCEPT the loop's REGISTERED ESCALATION step (__WF_ESCALATION_STEP__; the
+# ESCALATION-KIND exemption, and the why: the exhaust tx commits the
+# escalation's outbox row and the flow's terminal TOGETHER, so the consumer row
+# is BORN into a terminal flow — a flow's death must not orphan its
+# pages-a-human duty. The operator's page is the ONE thing that must survive
+# the flow's terminality; the exemption — not a re-ordering — is the only
+# fenceable shape that keeps the atomicity law (one tx) AND delivers the page,
+# because the fence is evaluated at DISPATCH time, when the flow is terminal
+# either way. Every OTHER workflow row on a dead flow stays fenced.)
+#
+# THE ROOT-MARKER LEG (the fleet-crash guard): the flow ROOT's row (step_key
+# '__flow__') is a CACHE — the run's derived-status carrier, never a job (the
+# ROOT_START derivation owns its lifecycle; no body exists for it, and the
+# door's body resolution refuses foreign step keys LOUDLY — a claimed root
+# crashed the worker, the whole fleet died with it, and every live run of the
+# estate stalled behind the corpse). The in-process driver's own claimable
+# enumeration excludes the root (CLAIMABLE_NODES_SQL's step_key <> '__flow__'
+# leg); the fleet dispatch carries the SAME exclusion — one vocabulary, the
+# root is never work.
+#
+# THE HOLD-STAMP LEG: a stamped row is the held representation (the in-process
+# claim CAS's twin; the wake clears the stamp). ANDed outside the terminal-flow
+# group, so it fences a stamped escalation row too while its stamp stands; its
+# cost shape is the plan-shape exception above.
+#
+# THE EXECUTION LEG: a workflow row's body resolves from the registered
+# workflow definition (D1), which lives only in a worker whose process imported
+# the flow definitions (the boot's registration projection —
+# ``taskq.workflows._worker_execution``). A worker that never imported them
+# cannot resolve any body: claiming the row buys a claim-snooze-claim loop (the
+# actor-not-found snooze; the execution probe recorded that shape). So the
+# fence admits flow rows ONLY when THIS round's worker registered itself
+# ``workflow_execution`` capable (the workers row's metadata — stamped at boot
+# by the projection's own sync). The capability is DATA (one primary-key probe
+# per round, an InitPlan off params.worker_id), never a second SQL variant: the
+# claim statement's text is one text for every worker.
+#
+# THE ROOT-EXISTENCE LEG (fail-closed): the fence requires the run's
+# ``__flow__`` root to BE there. The negative form this replaces (``NOT
+# EXISTS (... status IN terminal)``) was equivalent only while the root row
+# existed: retention archiving or deleting the root made that subquery return
+# no rows, the negation held, and an orphaned child of a vanished run
+# dispatched, snoozed on a body it cannot resolve without the root's stamp, and
+# re-dispatched on every sweep. The elaboration lives once, on
+# _WF_ROOT_EXISTENCE_TEMPLATE (shared with the probe fence).
+#
+# Kept as one compact SQL block: the fragment expands once per lock step and
+# once per candidates lateral in every dispatch render, and those bytes ride the
+# wire every round (`tests/test_sql_comment_strip.py`'s hot-statement budget is
+# the tripwire). Keep the prose here, not inside the literal.
+#
 # Rendered per alias by _wf_dispatch_fence; the tokens are substituted in
 # _render_dispatch_sql (never .format — the templates keep {schema} for the
 # call-site render).
 _WF_DISPATCH_FENCE_TEMPLATE = """\
-      -- THE DISPATCH FENCE (P3 rule 4's second leg, + the worker
-      -- EXECUTION capability): a workflow row is claimable only by a
-      -- worker that can EXECUTE it, and never on a TERMINAL flow —
-      -- EXCEPT the loop's REGISTERED ESCALATION step
-      -- (__WF_ESCALATION_STEP__; the ESCALATION-KIND exemption, and the
-      -- why: the exhaust tx commits the escalation's outbox row and the
-      -- flow's terminal TOGETHER, so the consumer row is BORN into a
-      -- terminal flow — a flow's death must not orphan its
-      -- pages-a-human duty. The operator's page is the ONE thing that
-      -- must survive the flow's terminality; the exemption — not a
-      -- re-ordering — is the only fenceable shape that keeps the
-      -- atomicity law (one tx) AND delivers the page, because the fence
-      -- is evaluated at DISPATCH time, when the flow is terminal either
-      -- way. Every OTHER workflow row on a dead flow stays fenced.)
-      -- Short-circuits on the step_key probe — vanilla rows evaluate no
-      -- subplan.
-      --
-      -- THE ROOT-MARKER LEG (the fleet-crash guard): the
-      -- flow ROOT's row (step_key '__flow__') is a CACHE — the run's
-      -- derived-status carrier, never a job (the ROOT_START derivation
-      -- owns its lifecycle; no body exists for it, and the door's body
-      -- resolution refuses foreign step keys LOUDLY — a claimed root
-      -- crashed the worker, the whole fleet died with it, and every
-      -- live run of the estate stalled behind the corpse). The in-
-      -- process driver's own claimable enumeration excludes the root
-      -- (CLAIMABLE_NODES_SQL's step_key <> '__flow__' leg); the fleet
-      -- dispatch carries the SAME exclusion — one vocabulary, the root
-      -- is never work.
-      --
-      -- THE EXECUTION LEG: a workflow
-      -- row's body resolves from the registered workflow definition
-      -- (D1), which lives only in a worker whose process imported the
-      -- flow definitions (the boot's registration projection —
-      -- ``taskq.workflows._worker_execution``). A worker that never
-      -- imported them cannot resolve any body: claiming the row buys a
-      -- claim-snooze-claim loop (the actor-not-found snooze; the
-      -- execution probe recorded that shape). So the fence admits flow rows ONLY
-      -- when THIS round's worker registered itself
-      -- ``workflow_execution`` capable (the workers row's metadata —
-      -- stamped at boot by the projection's own sync). The capability
-      -- is DATA (one primary-key probe per round, an InitPlan off
-      -- params.worker_id), never a second SQL variant: the claim
-      -- statement's text is one text for every worker, and a vanilla
-      -- row's plan cost is the step_key short-circuit probe — the same
-      -- cost class the P3 leg's own comment pins.
       AND (
-          __WF_ALIAS__.step_key IS NULL
-          OR (
-              __WF_ALIAS__.step_key <> '__flow__'
-              -- THE HOLD-STAMP LEG: a stamped row is the held representation
-              -- (the in-process claim CAS's twin; the wake clears the stamp).
-              -- ANDed outside the terminal-flow group, so it fences a stamped
-              -- escalation row too while its stamp stands. The leg is not
-              -- indexable (a Filter after a heap visit) — the accepted
-              -- per-round cost on a standing held backlog.
-              AND NOT __WF_ALIAS__.metadata ? 'hold'
-              AND (SELECT wf_exec.capable FROM wf_exec_capable wf_exec)
-              -- THE ROOT-EXISTENCE LEG (fail-closed): the fence requires
-              -- the run's ``__flow__`` root to BE there. The negative form
-              -- this replaces (``NOT EXISTS (... status IN terminal)``)
-              -- was equivalent only while the root row existed: retention
-              -- archiving or deleting the root made that subquery return
-              -- no rows, the negation held, and an orphaned child of a
-              -- vanished run dispatched, snoozed on a body it cannot
-              -- resolve without the root's stamp, and re-dispatched on
-              -- every sweep. The elaboration lives once, on
-              -- _WF_ROOT_EXISTENCE_TEMPLATE (shared with the probe fence).
-              __WF_ROOT_EXISTENCE__
-          )
+        __WF_ALIAS__.step_key IS NULL
+        OR (
+          __WF_ALIAS__.step_key <> '__flow__'
+          AND NOT __WF_ALIAS__.metadata ? 'hold'
+          AND (SELECT wf_exec.capable FROM wf_exec_capable wf_exec)
+          __WF_ROOT_EXISTENCE__
+        )
       )
 """
 
@@ -413,19 +405,20 @@ _WF_DISPATCH_FENCE_TEMPLATE = """\
 # is present and is refused with every other workflow row once the root is
 # gone. Both kinds resolve through ``root.metadata->>'workflow'`` and carry no
 # ``workflow`` on their own metadata, so a rootless claim of either can never
-# reach a body. Kept as one fragment so the two fences cannot drift.
+# reach a body. Kept as one fragment so the two fences cannot drift, and bare
+# (no leading indentation) so each fence pins where it sits.
 _WF_ROOT_EXISTENCE_TEMPLATE = """\
-              AND EXISTS (
-                  SELECT 1
-                  FROM "{schema}".jobs wf_flow
-                  WHERE wf_flow.id = (__WF_ALIAS__.metadata->>'flow_id')::uuid
-                    AND wf_flow.step_key = '__flow__'
-                    AND (
-                        wf_flow.status NOT IN __WF_TERMINAL__
-                        OR __WF_ALIAS__.step_key = '__WF_ESCALATION_STEP__'
-                        OR __WF_ALIAS__.metadata ? 'wf_after_terminal_effect'
-                    )
-              )
+AND EXISTS (
+  SELECT 1
+  FROM "{schema}".jobs wf_flow
+  WHERE wf_flow.id = (__WF_ALIAS__.metadata->>'flow_id')::uuid
+    AND wf_flow.step_key = '__flow__'
+    AND (
+      wf_flow.status NOT IN __WF_TERMINAL__
+      OR __WF_ALIAS__.step_key = '__WF_ESCALATION_STEP__'
+      OR __WF_ALIAS__.metadata ? 'wf_after_terminal_effect'
+    )
+)
 """
 
 
@@ -457,12 +450,12 @@ _WF_PROBE_FENCE_TEMPLATE = """\
       -- every other row once it is gone (the why is the claim fence's
       -- derivation at _wf_dispatch_fence).
       AND (
-          __WF_ALIAS__.step_key IS NULL
-          OR (
-              __WF_ALIAS__.step_key <> '__flow__'
-              AND NOT __WF_ALIAS__.metadata ? 'hold'
-              __WF_ROOT_EXISTENCE__
-          )
+        __WF_ALIAS__.step_key IS NULL
+        OR (
+          __WF_ALIAS__.step_key <> '__flow__'
+          AND NOT __WF_ALIAS__.metadata ? 'hold'
+          __WF_ROOT_EXISTENCE__
+        )
       )
 """
 
@@ -552,27 +545,24 @@ wf_exec_capable AS (
 #   * This gate, at the admission sites, is the *authority*: it is what makes
 #     a stale cache or a missed notification cost nothing but a wasted probe,
 #     never a claim from a paused queue.
-#   * __UNPAUSED_QUEUES__ (below), at the cohort-enumeration and capacity
-#     sites, is the *accelerator*: it keeps the walks that FAN OUT over the
-#     round's queues depth- and cohort-independent while a cache is stale, by
-#     removing a paused queue from the array they iterate before any jobs
-#     range is entered. Without it a mixed round (one paused + one running
-#     queue) still pays one index seek per paused cohort on the paused queue,
-#     so its cost grows with the paused backlog's cohort count -- measured at
-#     507 jobs rows for 500 paused cohorts, pinned by
+#   * __UNPAUSED_QUEUES__ (below), at the cohort-enumeration walks, is the
+#     *accelerator*: it keeps the walks that FAN OUT over the round's queues
+#     depth- and cohort-independent while a cache is stale, by removing a
+#     paused queue from the array they iterate before any jobs range is
+#     entered. Without it a mixed round (one paused + one running queue) still
+#     pays one index seek per paused cohort on the paused queue, so its cost
+#     grows with the paused backlog's cohort count -- measured at 507 jobs rows
+#     for 500 paused cohorts, pinned by
 #     tests/test_dispatch_paused_backlog_bound.py::test_mixed_round_skips_paused_label_cohorts_without_walking_them.
 _QUEUE_PAUSED_GATE_SQL = """\
-NOT EXISTS (
-        SELECT 1 FROM "{schema}".queues pz
-        WHERE pz.name = {queue_expr}
-          AND pz.paused_at IS NOT NULL
-      )"""
+NOT EXISTS (SELECT 1 FROM "{schema}".queues pz
+            WHERE pz.name = {queue_expr} AND pz.paused_at IS NOT NULL)"""
 
 # The round's polled queues minus the paused ones, as one uncorrelated scalar
 # InitPlan: ``ARRAY(subquery)`` whose subquery is a constant-table unnest, so
 # the planner evaluates it once per statement (O(|polled queues|), one primary
-# key probe each) and every ``x = ANY(<this>)`` / ``unnest(<this>)`` that
-# carries it reuses that one result.
+# key probe each) and every ``x = ANY(<this>)`` that carries it reuses that
+# one result.
 #
 # Why an InitPlan and not a second bound parameter: the parameter would carry
 # Python's cached view of which queues are paused -- precisely the stale view
@@ -593,14 +583,15 @@ NOT EXISTS (
 # and reuses the ``cq.name`` gate token already registered below.
 _UNPAUSED_QUEUES_ARRAY_SQL = """\
 ARRAY(SELECT cq.name FROM unnest($1::text[]) AS cq(name)
-                         WHERE __QUEUE_PAUSED_GATE__(cq.name))"""
+                    WHERE __QUEUE_PAUSED_GATE__(cq.name))"""
 
 # The gate's call sites, keyed by the token each fragment carries. The queue
 # expressions that exist are the label-routed fan-out's ``sq``, the
-# assignment-routed registry read's ``ac``, the claimable probe's ``pq``, the
-# re-pended cohort walk's pre-scan guard's ``cq``, and the walk's own
-# per-actor claimability probe's ``rrk``. A dictionary rather than one
-# substring replace so a missing or renamed site is visible in one place.
+# assignment-routed registry read's ``ac``, the per-actor capacity probe's and
+# the claimable probes' ``pq``, the re-pended cohort walk's pre-scan guard's
+# ``cq``, and the walk's own per-actor claimability probe's ``rrk``. A
+# dictionary rather than one substring replace so a missing or renamed site is
+# visible in one place.
 _QUEUE_PAUSED_GATE_SITES: Final[dict[str, str]] = {
     "__QUEUE_PAUSED_GATE__(sq.queue_name)": "sq.queue_name",
     "__QUEUE_PAUSED_GATE__(ac.queue)": "ac.queue",
@@ -617,12 +608,9 @@ _QUEUE_PAUSED_GATE_SITES: Final[dict[str, str]] = {
 # claimable one merely defers its rows to the next round, so drift is not a
 # correctness bug - but it is a performance bug in one direction).
 _RR_TAIL_CLAIMABLE_SQL = """\
-EXISTS (
-          SELECT 1 FROM "{schema}".actor_config rrk
-          WHERE rrk.actor = {actor_expr}
-            AND rrk.queue = ANY($1::text[])
-            AND __QUEUE_PAUSED_GATE__(rrk.queue)
-        )"""
+EXISTS (SELECT 1 FROM "{schema}".actor_config rrk
+        WHERE rrk.actor = {actor_expr} AND rrk.queue = ANY($1::text[])
+          AND __QUEUE_PAUSED_GATE__(rrk.queue))"""
 
 # The walk's claimability probes, one per actor expression it carries (the
 # seed's row and the recursive step's next row).
@@ -1179,11 +1167,21 @@ per_actor_capacity AS (
     ) ac
     CROSS JOIN LATERAL (
       SELECT 1 AS has_pending
-      -- The round's queues minus the paused ones (one InitPlan, see
-      -- __UNPAUSED_QUEUES__): an actor holding rows only on a paused queue must
-      -- not probe that queue's jobs index at all, and the fan-out is once per
-      -- live actor rather than a per-(actor, queue) pause anti-join.
-      FROM unnest(__UNPAUSED_QUEUES__) AS pq(q)
+      -- The round's queues from params, with the pause anti-join in front of
+      -- the jobs probe: the same unnest + queue_gate shape as the candidates
+      -- laterals and both claimable probes, so no fan-out site can drift into
+      -- probing a paused queue's index. The gate costs a primary-key probe on
+      -- the tiny queues table per (actor, queue) pair -- the same probe
+      -- candidates' queue_gate already pays one CTE below -- so uniformity
+      -- here buys spent-work immunity, not a new cost class. Spelling the
+      -- array as __UNPAUSED_QUEUES__ instead would fold it into one InitPlan,
+      -- but leaves this the only fan-out without the uniform explicit gate and
+      -- repeats the array fragment in every rendered dispatch statement.
+      FROM unnest(p.queues) AS pq(q)
+      CROSS JOIN LATERAL (
+        SELECT 1 AS claimable
+        WHERE __QUEUE_PAUSED_GATE__(pq.q)
+      ) queue_gate
       CROSS JOIN LATERAL (
         SELECT 1
         FROM "{schema}".jobs j

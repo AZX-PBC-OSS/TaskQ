@@ -34,7 +34,7 @@ orphaned queues. See :class:`DeregisterResult` for the return contract.
 Finally, :func:`move_actor_queue` is the one-step queue move: the
 actor's pending/scheduled backlog is rewritten onto the target queue as
 bounded committed batches, then one final transaction locks and flips the
-stored assignment and carries the source queue's ``queues`` row to the
+stored assignment and carries the source queue's dispatch configuration to the
 target when the target has none, so old-queue strays drain through the
 target's consumers and worker boot stays consistent at every intermediate
 state of the rolling deploy. The actor's left-behind running rows are
@@ -331,14 +331,14 @@ SELECT queue FROM "{schema}".actor_config WHERE actor = $1 FOR UPDATE
 """.strip()
 
 # Fill-in, never overwrite: the INSERT .. SELECT carries the source queue's
-# row (mode + max_concurrent, the round_robin/cap config a naive move
-# silently loses when the target has no row) but only when the target has
-# no row of its own; ON CONFLICT DO NOTHING keeps a configured target
-# standing. A source queue with no row inserts nothing, leaving the target
-# on the defaults, the correct carry of "unconfigured" too.
+# whole dispatch configuration (mode + max_concurrent + paused_at) when the
+# target has no row; dropping the pause would silently resume the moved work.
+# ON CONFLICT DO NOTHING keeps a configured target standing. A source queue
+# with no row inserts nothing, leaving the target on the defaults, the correct
+# carry of "unconfigured" too.
 _MOVE_CARRY_QUEUE_ROW_SQL = """
-INSERT INTO "{schema}".queues (name, mode, max_concurrent)
-SELECT $2, q.mode, q.max_concurrent
+INSERT INTO "{schema}".queues (name, mode, max_concurrent, paused_at)
+SELECT $2, q.mode, q.max_concurrent, q.paused_at
   FROM "{schema}".queues q
  WHERE q.name = $1
 ON CONFLICT (name) DO NOTHING
@@ -643,7 +643,7 @@ async def move_actor_queue(
         raise
 
     if queues_row_carried:
-        # The carry commits a queue-mode write outside the queue-ops module;
+        # The carry commits a queue-state write outside the queue-ops module;
         # lazy-imported so taskq.testing stays free of transitive asyncpg imports.
         from taskq.backend._dispatch import invalidate_queue_state_caches
 

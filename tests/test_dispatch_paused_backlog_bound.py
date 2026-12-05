@@ -61,10 +61,18 @@ _RUNNING_ACTOR = "mixed_running_actor"
 # Sorts AFTER _ACTOR so the mixed-round control must take the paused actor's
 # skip branch before it can discover and claim this actor's re-pended row.
 _RUNNING_REPEND_ACTOR = "zz_running_repend_actor"
+# The capacity-probe pin's actor: admitted to ``per_actor_capacity`` from an
+# UNPAUSED queue while every runnable-shape row it holds sits on the paused
+# one, so only the probe's own queue gate can keep that index range closed.
+_SHARED_ACTOR = "paused_shared_actor"
+# Deep enough that any access path into the paused queue's range has to show
+# up in the round's ``jobs`` row work (the probe is an ordered ``LIMIT 1``, so
+# an entered range walks the whole blocked backlog before giving up).
+_CAPACITY_PAUSED_DEPTH = 2_000
 
-# Measured 7 rows at both depths on the shipped plan. The bound leaves room
-# for plan drift while staying an order of magnitude below the 1k backlog it
-# would have to walk.
+# Measured 7 rows at both depths on the shipped plan (2 for the
+# capacity-probe seed). The bound leaves room for plan drift while staying an
+# order of magnitude below the 1k backlog it would have to walk.
 _MIXED_ROUND_ROW_BOUND = 20
 
 _VARIANTS = (
@@ -95,6 +103,15 @@ async def paused_schema(pg_dsn: str) -> Any:
         await conn.execute(
             f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
             _RUNNING_REPEND_ACTOR,
+            _RUNNING_QUEUE,
+        )
+        # Registered, but holding no rows of its own here: the capacity-probe
+        # pin assigns it a round, and per_actor_capacity is read through
+        # actor_config by primary key, so an unregistered actor would never
+        # reach the probe the pin exists to exercise.
+        await conn.execute(
+            f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
+            _SHARED_ACTOR,
             _RUNNING_QUEUE,
         )
         # The only writer the statement trusts: the row itself. No seam, no
@@ -442,6 +459,96 @@ async def test_mixed_round_skips_paused_label_cohorts_without_walking_them(
         assert running_remaining == 0, f"{variant}: the running queue's due job was not claimed"
         assert paused_remaining == cohort_count, (
             f"{variant}: {cohort_count - paused_remaining} paused-queue row(s) were claimed"
+        )
+    finally:
+        await conn.close()
+
+
+async def _seed_shared_actor_round(
+    conn: asyncpg.Connection, schema: str, paused_depth: int
+) -> None:
+    """A mixed round whose only capacity-probe-eligible actor is *shared*.
+
+    ``_SHARED_ACTOR`` holds ``paused_depth`` blocked pending rows on the
+    paused queue (index-visible - pending and producer-placed - so a probe
+    that enters that queue's range must walk them before its ``LIMIT 1``
+    gives up) and one blocked pending row on the running queue, which is what
+    admits the actor to ``per_actor_capacity`` from an unpaused queue. Nothing
+    is claimable, so the round writes nothing and the seed reads the same on
+    every run.
+    """
+    await conn.execute(f'TRUNCATE TABLE "{schema}".jobs CASCADE')
+    for queue, count in ((_QUEUE, paused_depth), (_RUNNING_QUEUE, 1)):
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '
+            "(id, actor, queue, payload, status, priority, scheduled_at, "
+            "max_attempts, retry_kind, assignment_routed, deps_pending) "
+            "SELECT gen_random_uuid(), $1, $2, '{\"v\": 1}'::jsonb, 'pending', "
+            "1::smallint, clock_timestamp() - interval '1 minute', 3, 'transient', "
+            "false, 1 "
+            "FROM generate_series(1, $3::int)",
+            _SHARED_ACTOR,
+            queue,
+            count,
+        )
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+
+
+@pytest.mark.parametrize(("variant", "sql"), _VARIANTS, ids=[v for v, _ in _VARIANTS])
+async def test_capacity_probe_never_enters_the_paused_queues_index(
+    pg_dsn: str, paused_schema: str, variant: str, sql: str
+) -> None:
+    """``per_actor_capacity``'s has-pending probe refuses a paused queue.
+
+    The probe fans out over the round's queues per live actor, so on a
+    stale-cache mixed round it is offered the paused queue too. Its answer is
+    an admission-capacity verdict, not a claim, so nothing downstream would
+    catch a probe that read the paused queue's rows anyway - the gate has to
+    sit in the probe. The paused backlog is a wall of blocked rows the probe
+    would have to walk to its ``LIMIT``, so the round's ``jobs`` row work
+    either stays constant or scales with it. The unpaused control is what
+    proves the shared actor really reaches the probe: a round that never
+    enumerated it would pass the gated assertion vacuously.
+    """
+    conn = await asyncpg.connect(pg_dsn)
+    queues = (_QUEUE, _RUNNING_QUEUE)
+    try:
+        await conn.execute(
+            f'UPDATE "{paused_schema}".queues SET paused_at = clock_timestamp() '  # Why: fixture-owned schema identifier.
+            "WHERE name = $1",
+            _QUEUE,
+        )
+        await _seed_shared_actor_round(conn, paused_schema, _CAPACITY_PAUSED_DEPTH)
+        work = _jobs_row_work(await _explain(conn, sql.format(schema=paused_schema), queues))
+        assert work <= _MIXED_ROUND_ROW_BOUND, (
+            f"{variant}: the round visited {work:.0f} jobs rows of a "
+            f"{_CAPACITY_PAUSED_DEPTH}-row blocked backlog nobody can claim; "
+            "the has-pending probe must refuse a paused queue before reading "
+            "its index range"
+        )
+
+        # Control: the same seed with the queue open. The probe now enters the
+        # paused queue's range for _SHARED_ACTOR and walks the blocked backlog
+        # to its LIMIT, so the work must at least equal that backlog.
+        try:
+            await conn.execute(
+                f'UPDATE "{paused_schema}".queues SET paused_at = NULL WHERE name = $1',
+                _QUEUE,
+            )
+            open_work = _jobs_row_work(
+                await _explain(conn, sql.format(schema=paused_schema), queues)
+            )
+        finally:
+            await conn.execute(
+                f'UPDATE "{paused_schema}".queues SET paused_at = clock_timestamp() '
+                "WHERE name = $1",
+                _QUEUE,
+            )
+        assert open_work >= _CAPACITY_PAUSED_DEPTH, (
+            f"{variant}: with the queue open the round visited only "
+            f"{open_work:.0f} jobs rows against a {_CAPACITY_PAUSED_DEPTH}-row "
+            "blocked backlog, so this seed never reaches the capacity probe "
+            "and the gated assertion above is vacuous"
         )
     finally:
         await conn.close()
