@@ -77,7 +77,7 @@ from taskq.client._actors import ActorsClient
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.clock import FakeClock
 from taskq.connections import ConnFactory, PoolFactory, RedisFactory, WorkerConnections
-from taskq.context import JobContext
+from taskq.context import ItemOutcomes, JobContext
 from taskq.cron import CronScheduleSpec, ScheduleHandle, cron
 from taskq.exceptions import (
     ActorConfigDriftError,
@@ -198,6 +198,7 @@ __all__ = [
     "IdempotencyKeyActorMismatchError",
     "IdentityKey",
     "IllegalStateTransition",
+    "ItemOutcomes",
     "JobContext",
     "JobEvent",
     "JobFailed",

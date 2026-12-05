@@ -117,6 +117,11 @@ _CORPUS: tuple[str, ...] = (
     # ``BaseModel | None`` bound and a handle used for another result model
     # red on both checkers.
     "batch_negative_types.py",
+    # ``JobContext.for_each`` and ``ItemOutcomes[T]``: both None-returning and
+    # value-returning async callables stay clean while synchronous callables,
+    # invalid ``on_error`` literals, and generic item/outcome mismatches red on
+    # both checkers.
+    "context_for_each_negative_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

@@ -431,6 +431,10 @@ The stub context also wires the production sub-job and logging surfaces:
 drain dispatches, and `ctx.log` is a structlog logger bound with the job
 scope (`job_id`, `actor`, `queue`, `attempt`).
 
+`await ctx.for_each(items, fn)` is the same loop
+production contexts use: a test asserts on the real per-item fault isolation
+(`ItemOutcomes`) without a database.
+
 ---
 
 ## Pytest fixtures
