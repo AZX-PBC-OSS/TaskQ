@@ -48,6 +48,7 @@ from taskq.constants import (
 )
 from taskq.exceptions import (
     PayloadValidationError,
+    RateLimitCostError,
     ReservationUnavailable,
     ResultTooLarge,
     UnencodableValue,
@@ -615,8 +616,8 @@ one via ``@actor(retry_classifier=...)``.
 Invoked with ``(exception, attempt)`` for every exception that survives
 the adapter's unconditional-Fail checks: the actor's
 ``non_retryable_exceptions`` and the built-in ``PayloadValidationError``,
-pydantic ``ValidationError``, ``ResultTooLarge``, and
-``UnencodableValue`` classes. Return
+pydantic ``ValidationError``, ``ResultTooLarge``,
+``UnencodableValue``, and ``RateLimitCostError`` classes. Return
 ``None`` to fall back to the actor's static ``RetryPolicy`` unchanged, or a
 :class:`RetryOverride` to refine ``kind`` and/or ``delay`` for this specific
 occurrence. Exceptions raised by the hook itself are caught and logged by
@@ -1390,6 +1391,17 @@ class RetryClassifier:
         if isinstance(exception, PayloadValidationError):
             return Fail(error_class="PayloadValidationError", retryable=False)
 
+        # Why: an unusable per-job cost (a cost_fn returning a non-number,
+        # nan/inf, or a negative value; or a cost past the bucket's capacity)
+        # is a property of this payload, so a re-run reproduces it exactly and
+        # waiting never makes it satisfiable. Left retryable, such a job would
+        # burn every attempt and, on a transient claim/deny path, wedge in an
+        # endless snooze loop. _safe_type_name keeps the exact subclass
+        # ("RateLimitCostError" / "RateLimitCostExceededError") as error_class
+        # for dashboards.
+        if isinstance(exception, RateLimitCostError):
+            return Fail(error_class=_safe_type_name(exception), retryable=False)
+
         # Why: the actor already ran to completion, the failure is the size
         # of the value it returned, which a re-run reproduces exactly. Left
         # retryable, a single oversized result burns every remaining attempt
@@ -1611,6 +1623,7 @@ def decide_after_failure(
             ValidationError,
             ResultTooLarge,
             UnencodableValue,
+            RateLimitCostError,
         ),
     ):
         try:

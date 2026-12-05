@@ -179,6 +179,12 @@ Large exponents for `"exponential"` at high attempt numbers are safely clamped b
 
 `PayloadValidationError` (from `taskq.exceptions`) is always non-retryable regardless of the actor's `RetryPolicy`. It causes an immediate `Fail` with `error_class="PayloadValidationError"`.
 
+`RateLimitCostError` and its subclass `RateLimitCostExceededError` (per-job variable cost on keyed rate limits, see
+[Rate Limiting: per-job variable cost](rate-limiting.md#per-job-variable-cost)) are likewise always
+non-retryable: the cost is derived from the job's payload (a re-run reproduces it), and a cost
+above the bucket's capacity can never be admitted. Both are checked before the `retry_classifier`
+hook, so a hook cannot turn them back into retries.
+
 The `RetryClassifier` also accepts a `non_retryable_exceptions` tuple. This is part of the `ActorConfigLike` protocol consumed by the worker's consumer loop. Subclasses of listed exception types are matched via `isinstance`, so listing `ValueError` also catches `MyValueError(ValueError)`.
 
 **Important:** `non_retryable_exceptions`, `retry_classifier`, and `on_retry_exhausted` are properties of `ActorConfigLike` and are exposed through the `@actor` decorator as `non_retryable_exceptions`, `retry_classifier`, `on_retry_exhausted`, and `on_retry_exhausted_timeout` parameters. `retry_classifier` is documented in the next section; `on_retry_exhausted` is covered in [`on_retry_exhausted` hook](#8-on_retry_exhausted-hook).
@@ -272,7 +278,8 @@ async def call_partner_api(payload: Payload) -> Result: ...
 
 **Precedence: the hook is not always consulted.** `non_retryable_exceptions` and TaskQ's
 built-in unconditional-failure classes — `PayloadValidationError`, a pydantic
-`ValidationError` from payload decoding, `ResultTooLarge`, and `UnencodableValue` — are
+`ValidationError` from payload decoding, `ResultTooLarge`, `UnencodableValue`, and
+`RateLimitCostError` (`RateLimitCostExceededError` included) — are
 checked *before* the hook and always win: if any matches, the job fails immediately and
 `retry_classifier` is never called for that exception.
 

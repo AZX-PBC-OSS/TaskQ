@@ -19,7 +19,9 @@ import pytest
 from pydantic import BaseModel
 
 from taskq._ids import new_base62, new_uuid
+from taskq.exceptions import ReservationUnavailable
 from taskq.migrate import apply_pending
+from taskq.ratelimit.composition import RateLimitHandle
 from taskq.ratelimit.refs import KeyedRateLimitRef
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.settings import WorkerSettings
@@ -167,6 +169,73 @@ async def test_keyed_rate_limit_publish_scoped_to_worker_schema(pg_dsn: str) -> 
                 "api-per-tenant:globex",
             )
             assert in_default_schema == 0
+    finally:
+        await pool.close()
+        await _drop_schema(pg_dsn, schema)
+
+
+async def test_keyed_variable_cost_is_charged_against_the_pg_store(pg_dsn: str) -> None:
+    """The evaluated per-job cost travels from ``cost_fn`` through
+    ``acquire_for_actor`` to the real PG store: two 4-token jobs drain a
+    10-token fixed-quota bucket, and the third is denied."""
+    schema = f"tkrlpg_{new_base62()}".lower()
+    await _prepare_schema(pg_dsn, schema)
+
+    pool = await asyncpg.create_pool(dsn=pg_dsn, min_size=1, max_size=2)
+    clock = FakeClock(_START)
+    try:
+        reg = RateLimitRegistry()
+        ref = KeyedRateLimitRef.typed(
+            _TenantPayload,
+            base_name="tpm-per-tenant",
+            key_fn=lambda p: p.tenant_id,
+            capacity=10,
+            refill_per_second=0,
+            backend="postgres",
+            cost_fn=lambda p: 4,
+        )
+        settings = _settings(pg_dsn, schema)
+
+        first = await reg.acquire_for_actor(
+            rate_limits=[ref],
+            reservations=[],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            payload=_TenantPayload(tenant_id="acme"),
+            pg_pool=pool,
+            clock=clock,
+            settings=settings,
+        )
+        assert len(first) == 1
+        handle = first[0]
+        assert isinstance(handle, RateLimitHandle)
+        assert handle.decision.requested == 4.0
+
+        await reg.acquire_for_actor(
+            rate_limits=[ref],
+            reservations=[],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            payload=_TenantPayload(tenant_id="acme"),
+            pg_pool=pool,
+            clock=clock,
+            settings=settings,
+        )
+
+        state = await reg.peek("tpm-per-tenant:acme", pg_pool=pool, clock=clock, settings=settings)
+        assert state.tokens_remaining == 2.0
+
+        with pytest.raises(ReservationUnavailable):
+            await reg.acquire_for_actor(
+                rate_limits=[ref],
+                reservations=[],
+                job_id=new_uuid(),
+                worker_id=new_uuid(),
+                payload=_TenantPayload(tenant_id="acme"),
+                pg_pool=pool,
+                clock=clock,
+                settings=settings,
+            )
     finally:
         await pool.close()
         await _drop_schema(pg_dsn, schema)

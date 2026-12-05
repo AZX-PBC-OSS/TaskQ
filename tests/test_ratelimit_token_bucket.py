@@ -128,6 +128,76 @@ async def test_count_exceeds_capacity_denied() -> None:
     assert r.retry_after.total_seconds() > 0
 
 
+# ── count validation at the shared entry ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "bad_count",
+    [True, "2", None, float("nan"), float("inf"), -0.5, 10**400],
+    ids=[
+        "bool",
+        "str",
+        "none",
+        "nan",
+        "inf",
+        "negative",
+        "int-overflow",
+    ],
+)
+async def test_acquire_rejects_invalid_count(bad_count: object) -> None:
+    """A bool, non-number, non-finite, negative, or out-of-range count is a
+    ValueError before any token arithmetic (negative would ADD tokens,
+    nan/inf would corrupt the stored state)."""
+    tb = _bucket(capacity=10, refill=0)
+    with pytest.raises(ValueError, match=r"acquire count must be"):
+        await tb.acquire(bad_count, clock=FakeClock(_START))  # type: ignore[arg-type]  # Why: hostile runtime values are the guard's subject.
+
+    state = await tb.peek(clock=FakeClock(_START))
+    assert state.tokens_remaining == 10.0
+
+
+@pytest.mark.parametrize(
+    "bad_count",
+    [True, float("nan"), float("inf"), -1],
+    ids=["bool", "nan", "inf", "negative"],
+)
+async def test_refund_rejects_invalid_count_without_touching_the_balance(bad_count: object) -> None:
+    tb = _bucket(capacity=5, refill=0)
+    clock = FakeClock(_START)
+    decision = await tb.acquire(clock=clock)
+
+    with pytest.raises(ValueError, match=r"refund count must be"):
+        await tb.refund(decision, count=bad_count)  # type: ignore[arg-type]  # Why: hostile runtime values are the guard's subject.
+
+    state = await tb.peek(clock=clock)
+    assert state.tokens_remaining == 4.0
+
+
+async def test_count_validation_precedes_the_store_dependency_check() -> None:
+    """The guard runs at the shared entry, so an invalid count fails as a
+    ValueError on every backend even where the store is unwired (a
+    regression here would surface a hostile count as a confusing
+    dependency error)."""
+    with pytest.raises(ValueError, match=r"acquire count must be"):
+        await _redis_bucket().acquire(count=-1, clock=FakeClock(_START))
+    with pytest.raises(ValueError, match=r"acquire count must be"):
+        await _pg_bucket().acquire(count=float("nan"), clock=FakeClock(_START))
+
+
+async def test_decision_records_the_requested_count() -> None:
+    """``RateLimitDecision.requested`` carries the charged count for the
+    log/observability surface; the fixed-cost default is 1.0."""
+    tb = _bucket(capacity=10, refill=0)
+    clock = FakeClock(_START)
+
+    fixed = await tb.acquire(clock=clock)
+    assert fixed.requested == 1.0
+
+    variable = await tb.acquire(count=4, clock=clock)
+    assert variable.allowed is True
+    assert variable.requested == 4.0
+
+
 # ── fixed quota refill=0; retry_after=None after exhaustion ───────────
 
 

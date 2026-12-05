@@ -1187,7 +1187,12 @@ whose key cannot resolve (its payload fails the ref's `payload_type`,
 or the key breaks the charset/length law) fails the fork LOUDLY, naming
 the child — no row lands half-stamped. A keyed term on a node whose
 args resolve from parent results is refused at the wiring (no payload
-exists at create).
+exists at create). A keyed ref that declares `cost_fn` (per-job
+variable cost) is likewise refused at the wiring: the claim path
+acquires the resolved concrete NAME with no payload, so it cannot
+re-evaluate the cost against the job and would silently charge the
+fixed `1.0`; declare variable-cost keyed limits on the vanilla `@actor`
+dispatch path instead.
 The runnable demonstration (two tenants, one keyed rate limit, one
 `round_robin` queue, the REAL fleet door) is
 `examples/tenant_fairness_demo/` — its run prints the per-child bucket
