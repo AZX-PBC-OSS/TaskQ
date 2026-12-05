@@ -807,6 +807,49 @@ class ReservationUnavailable(TaskQError):
         self.source = source
 
 
+class RateLimitCostError(TaskQError):
+    """Base for a keyed rate limit's per-job variable-cost admission failure.
+
+    Raised by :meth:`~taskq.ratelimit.refs.KeyedRateLimitRef.cost_for` (called
+    at the admission boundary) when the user-supplied ``cost_fn`` returns a
+    non-numeric, non-finite, or negative value. The registry also raises it
+    when a cost-bearing ref collides with a static ``SlidingWindow``, which
+    cannot charge a variable count. These failures are registered as built-in
+    non-retryable in :meth:`taskq.retry.RetryClassifier.classify`, so they
+    cannot wedge in a claim→deny→snooze or retry loop.
+
+    Base of :class:`RateLimitCostExceededError`, so a handler that must catch
+    every variable-cost admission refusal can catch this class once.
+
+    Invalid-return messages from ``cost_for`` name the ref type and
+    ``base_name`` only, never a payload value or derived number: the string is
+    persisted as the job's ``error_message`` and payloads are caller-controlled.
+    """
+
+
+class RateLimitCostExceededError(RateLimitCostError):
+    """A job's computed cost exceeds the bucket's capacity, so it can never run.
+
+    A token bucket admits a request only when its balance can cover the whole
+    ``count``; a cost greater than ``capacity`` is unsatisfiable no matter how
+    long the job waits. Raised by
+    :meth:`~taskq.ratelimit.registry.RateLimitRegistry.acquire_for_actor`
+    after the cost is evaluated and the bucket resolved, before any state is
+    mutated, so the job fails loudly instead of snoozing forever. Any buckets
+    and reservations acquired earlier in the composition roll back.
+
+    Registered as a built-in non-retryable in
+    :meth:`taskq.retry.RetryClassifier.classify`, so a user ``retry_classifier``
+    hook cannot turn it back into a retry.
+    """
+
+    def __init__(self, bucket_name: str, requested: float, capacity: float) -> None:
+        super().__init__(f"cost {requested} exceeds capacity {capacity} of bucket {bucket_name!r}")
+        self.bucket_name = bucket_name
+        self.requested = requested
+        self.capacity = capacity
+
+
 class RateLimitDependencyUnavailable(RuntimeError):
     """A rate limiter's PG store was never wired, no pool was injected.
 

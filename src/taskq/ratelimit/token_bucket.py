@@ -152,6 +152,36 @@ def _default_ttl(capacity: float, refill_per_second: float) -> timedelta:
     return timedelta(seconds=math.ceil(seconds))
 
 
+def _validate_count(count: float, *, operation: str) -> float:
+    """Validate and normalise a token *count* before it reaches a store.
+
+    Runs once at the shared :meth:`TokenBucket.acquire` /
+    :meth:`TokenBucket.refund` entry point, so the memory, Redis, and PG arms
+    all get the same guard. Every arm spends ``tokens - count`` with no
+    validation of its own: a negative count ADDS tokens (a free-quota
+    exploit), and ``nan``/``inf`` flow through the arithmetic into corrupt
+    stored state (NaN compares false against every balance, wedging the
+    bucket). A ``bool`` is an ``int`` subclass whose ``True``/``False`` would
+    silently become one or zero tokens, so it is rejected rather than coerced.
+    Returns the value as a plain ``float``.
+    """
+    # Why the isinstance checks despite the ``float`` annotation: the
+    # annotation is the caller contract, the guard is its enforcement, and
+    # both untyped Python callers and the registry's evaluated cost reach
+    # here.
+    if isinstance(count, bool) or not isinstance(count, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime callers are untyped; the annotation does not enforce the guard's subject.
+        raise ValueError(f"{operation} count must be a number, got {type(count).__name__}")
+    try:
+        value = float(count)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{operation} count must be finite, got an int past the float range"
+        ) from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"{operation} count must be a finite float >= 0, got {value!r}")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class _LuaResult:
     """Typed decoding of the three-element list returned by the token-bucket Lua script.
@@ -280,6 +310,7 @@ class _InMemoryBucket:
                     retry_after=timedelta(0),
                     bucket_name=self._name,
                     backend="memory",
+                    requested=count,
                 )
 
             self._tokens = tokens
@@ -292,6 +323,7 @@ class _InMemoryBucket:
                     retry_after=None,
                     bucket_name=self._name,
                     backend="memory",
+                    requested=count,
                 )
 
             return RateLimitDecision(
@@ -300,6 +332,7 @@ class _InMemoryBucket:
                 retry_after=_retry_after((count - tokens) / self._refill),
                 bucket_name=self._name,
                 backend="memory",
+                requested=count,
             )
 
     async def refund(self, count: float) -> None:
@@ -570,6 +603,7 @@ class TokenBucket:
         never an admission); a store reply no honest write could have
         produced raises :class:`RateLimitStoreCorrupt`.
         """
+        count = _validate_count(count, operation="acquire")
         if self._backend == "memory":
             return await self._acquire_memory(count, clock)
         if self._backend == "redis":
@@ -623,6 +657,7 @@ class TokenBucket:
         # (redis_client, pg_pool, clock, settings), see registry.reset_limit's
         # call sites. Dropping it would raise TypeError there, not merely break
         # symmetry.
+        count = _validate_count(count, operation="refund")
         if decision.backend == "memory":
             await self._refund_memory(count)
         elif decision.backend == "redis":
@@ -1088,6 +1123,7 @@ class TokenBucket:
             retry_after=retry_after,
             bucket_name=self._name,
             backend="redis",
+            requested=count,
         )
 
         log_decision(result)
@@ -1329,6 +1365,7 @@ class TokenBucket:
                         retry_after=timedelta(milliseconds=lock_timeout_ms),
                         bucket_name=self._name,
                         backend="postgres",
+                        requested=count,
                     )
                     log_decision(result)
                     return result
@@ -1354,6 +1391,7 @@ class TokenBucket:
                 retry_after=None if self._refill == 0.0 else _retry_after(count / self._refill),
                 bucket_name=self._name,
                 backend="postgres",
+                requested=count,
             )
             log_decision(result)
             return result
@@ -1383,6 +1421,7 @@ class TokenBucket:
             retry_after=retry_after,
             bucket_name=self._name,
             backend="postgres",
+            requested=count,
         )
         log_decision(result)
         return result

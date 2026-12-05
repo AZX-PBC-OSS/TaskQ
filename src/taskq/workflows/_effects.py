@@ -109,7 +109,12 @@ class RegisteredTerminalEffect:
 def collect_terminal_effects(
     compiled: CompiledWorkflow,
 ) -> dict[str, RegisteredTerminalEffect]:
-    """The validated handler cohort shared by registration, boot and dispatch."""
+    """The validated handler cohort shared by registration, boot and dispatch.
+
+    The compile reaches this walk before registration. Refusing cost-bearing
+    keyed limits here keeps terminal-effect admission on the same declaration
+    law as steps, maps, routes, and chain policies.
+    """
     found: dict[str, RegisteredTerminalEffect] = {}
     candidates: list[tuple[str, TerminalEffect | None]] = []
     for key, node in compiled.nodes.items():
@@ -141,6 +146,13 @@ def collect_terminal_effects(
                 f"run-level terminal hook key {registered.step_key!r} collides with another body"
             )
         found[registered.step_key] = registered
+
+    from taskq.workflows.api._graph import refuse_cost_bearing_keyed_rate_limit
+
+    for registered in found.values():
+        declared = registered.effect.policy.rate_limits
+        if isinstance(declared, Sequence):
+            refuse_cost_bearing_keyed_rate_limit(declared, what=registered.label)
     return found
 
 

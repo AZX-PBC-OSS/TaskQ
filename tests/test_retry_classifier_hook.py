@@ -11,7 +11,12 @@ from pydantic import ValidationError
 
 from taskq._ids import new_job_id
 from taskq.backend._protocol import EnqueueArgs
-from taskq.exceptions import PayloadValidationError, ResultTooLarge, UnencodableValue
+from taskq.exceptions import (
+    PayloadValidationError,
+    RateLimitCostExceededError,
+    ResultTooLarge,
+    UnencodableValue,
+)
 from taskq.retry import (
     Fail,
     JobRetryState,
@@ -488,3 +493,28 @@ async def test_end_to_end_hook_influences_real_dispatch_via_register_stub() -> N
     assert row.status == "failed"
     assert row.attempt == 1
     assert call_count == 1
+
+
+def test_rate_limit_cost_error_wins_over_hook_in_adapter() -> None:
+    """A RateLimitCostError must not reach the hook: classify unconditionally
+    Fails it (the payload reproduces the cost, or it can never fit the
+    bucket), so a hook override cannot influence the outcome. Same
+    unconditional-Fail contract as PayloadValidationError/ResultTooLarge."""
+    hook_called = False
+
+    def hook(exc: BaseException, attempt: int) -> RetryOverride:
+        nonlocal hook_called
+        hook_called = True
+        return RetryOverride(kind="indefinite")
+
+    policy = RetryPolicy(kind="transient", max_attempts=3, jitter=0.0)
+    actor_config = StubActorConfig(retry=policy, retry_classifier=hook)
+    error = RateLimitCostExceededError(
+        bucket_name="api-per-tenant:acme", requested=11.0, capacity=10.0
+    )
+
+    decision = decide_after_failure(actor_config, error, _job_state())
+
+    assert not hook_called, "hook must not be called for RateLimitCostError"
+    assert isinstance(decision, Fail)
+    assert decision.error_class == "RateLimitCostExceededError"

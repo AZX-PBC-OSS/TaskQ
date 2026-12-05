@@ -6,7 +6,9 @@ a denial also bumps ``taskq.ratelimit.denials`` (backend label only ,
 bucket names are caller-derived and unbounded, so they are not a metric
 dimension). The ``style`` keyword argument is omitted from the log payload
 when ``None`` so that token-bucket log lines remain byte-for-byte identical
-to the pre-extraction output.
+to the pre-extraction output. ``requested`` follows the same rule: it is
+omitted while the decision's cost is the fixed-cost default ``1.0``, so a
+deployment that never declares a variable cost sees no new field.
 """
 
 from typing import Literal
@@ -36,6 +38,8 @@ def log_decision(
     }
     if style is not None:
         fields["style"] = style
+    if result.requested != 1.0:
+        fields["requested"] = result.requested
     logger.debug("rate-limit-decision", **fields)
     if not result.allowed:
         logger.info("rate-limit-decision", **fields)

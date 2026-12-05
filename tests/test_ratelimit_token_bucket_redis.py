@@ -279,3 +279,31 @@ async def test_fractional_values_preserved_through_redis(redis_url: str) -> None
         assert r.remaining != int(r.remaining)
     finally:
         await client.aclose()
+
+
+# ── Variable cost: the script spends the requested count exactly ────────
+
+
+async def test_variable_count_is_spent_and_refunded_exactly(redis_url: str) -> None:
+    """A non-default ``count`` reaches the Lua script as the spend amount and
+    is refunded exactly; the decision records it for observability."""
+    tb = _redis_bucket(capacity=10.0, refill=0.0)
+    client = await _make_client(redis_url)
+    settings = _settings(redis_url)
+    clock = SystemClock()
+
+    try:
+        r = await tb.acquire(4.0, redis_client=client, clock=clock, settings=settings)
+        assert r.allowed is True
+        assert r.requested == 4.0
+        assert r.remaining == 6.0
+
+        denied = await tb.acquire(7.0, redis_client=client, clock=clock, settings=settings)
+        assert denied.allowed is False
+        assert denied.requested == 7.0
+
+        await tb.refund(r, count=4.0, redis_client=client, clock=clock, settings=settings)
+        state = await tb.peek(redis_client=client, clock=clock, settings=settings)
+        assert state.tokens_remaining == 10.0
+    finally:
+        await client.aclose()

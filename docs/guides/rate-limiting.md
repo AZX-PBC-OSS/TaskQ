@@ -590,6 +590,7 @@ class RateLimitDecision:
     backend: RateLimitBackend
     request_id: str | None = None
     previous_state: dict[str, object] | None = None
+    requested: float = 1.0
 ```
 
 | Field | Description |
@@ -601,6 +602,7 @@ class RateLimitDecision:
 | `backend` | Which backend processed the request: `"redis"`, `"postgres"`, or `"memory"`. |
 | `request_id` | UUID string set on log-style sliding window decisions. Required for `refund()` on the Redis log-style path. `None` for all other primitives and styles. |
 | `previous_state` | GCRA only: theoretical-arrival-time snapshot carried for refund; `None` otherwise. |
+| `requested` | Tokens this request asked to spend. `1.0` is the fixed-cost default; a keyed rate limit's `cost_fn` sets it per job (`log_decision` emits it only when it differs from `1.0`). |
 
 **`retry_after` vs `ReservationUnavailable.retry_after`:** `RateLimitDecision.retry_after` can be `None` (when `refill_per_second=0`). `ReservationUnavailable.retry_after` is always a non-`None` `timedelta`: the registry substitutes `DEFAULT_RESERVATION_BACKOFF = timedelta(seconds=5)` before raising, so callers of `acquire_for_actor` never receive a `None` backoff on the exception.
 
@@ -1261,6 +1263,48 @@ different keys need different budgets. The optional `backend` field (default `"r
 controls which storage backend the materialized `TokenBucket` uses, mirroring the `backend`
 constructor parameter on a static `TokenBucket`: set `backend="postgres"` or
 `backend="memory"` in deployments without Redis configured.
+
+### Per-job variable cost
+
+By default every job spends **one** token. When a job's cost varies with its payload — an LLM
+call billed in tokens-per-minute, a batch sized by its input — pass a `cost_fn` that derives the
+cost from the same validated payload model `key_fn` receives:
+
+```python
+from pydantic import BaseModel
+from taskq.ratelimit import KeyedRateLimitRef
+
+
+class LlmRequest(BaseModel):
+    tenant_id: str
+    max_tokens: int
+
+
+KeyedRateLimitRef.typed(
+    LlmRequest,
+    base_name="tpm-per-tenant",
+    key_fn=lambda p: p.tenant_id,
+    cost_fn=lambda p: p.max_tokens,  # tokens this job will spend
+    capacity=100_000,  # tokens-per-minute budget per tenant
+    refill_per_second=100_000 / 60,
+)
+```
+
+The cost is evaluated at dispatch, from the payload the actor is about to receive, and that
+many tokens are charged from the key's bucket. `cost_fn` must return a finite number `>= 0`;
+`bool`, non-numeric, `nan`/`inf`, and negative values raise `RateLimitCostError` (non-retryable)
+without leaking payload values into the message. A cost greater than the bucket's `capacity` can
+never be admitted no matter how long the job waits: it raises `RateLimitCostExceededError`
+(non-retryable, carrying `bucket_name`, `requested`, and `capacity`) before any bucket state
+changes, and any earlier bucket or reservation acquired in the same composition rolls back.
+
+Variable cost is an `@actor`-dispatch feature. A `KeyedRateLimitRef` with `cost_fn` declared on a
+workflow (`step`, `map_source`, `RouteArm`, chain policy) is refused at build with
+`WorkflowBuildError`: a workflow row is admitted by its resolved concrete bucket name, and the
+claim path has no payload to re-evaluate the cost against.
+
+Variable cost is supported by keyed token buckets. `SlidingWindow` remains fixed-cost at one
+admission per job.
 
 ### Lazy registration and reuse
 

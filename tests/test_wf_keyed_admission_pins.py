@@ -54,6 +54,7 @@ from taskq.testing.clock import FakeClock
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.run import _flow_rate_limit_gate
 from taskq.workflows import (
+    ExhaustionEvent,
     FlowRunner,
     Promise,
     StepContext,
@@ -1065,3 +1066,178 @@ def test_an_arm_with_its_own_reservation_names_refuses_over_a_keyed_source() -> 
 
     with pytest.raises(WorkflowBuildError, match=r"cap|cohort|own step"):
         app.get("wf_keyed_arm_own_res_refused")
+
+
+# ── variable cost is refused on the workflow surface ─────────────────────
+
+
+def _cost_keyed_ref() -> KeyedRateLimitRef:
+    return KeyedRateLimitRef.typed(
+        Item,
+        base_name="cost-tenant-api",
+        key_fn=lambda p: p.tenant_id,
+        capacity=10,
+        refill_per_second=0.0,
+        backend="memory",
+        cost_fn=lambda p: 5,
+    )
+
+
+async def _items_source(ctx: StepContext) -> list[Item]:
+    return [Item(tenant_id="acme")]  # pragma: no cover - the wiring refuses first
+
+
+async def _one_item_source(ctx: StepContext) -> Item:
+    return Item(tenant_id="acme")  # pragma: no cover - the wiring refuses first
+
+
+async def _item_body(ctx: StepContext, item: Item) -> str:
+    return item.tenant_id  # pragma: no cover - the wiring refuses first
+
+
+def test_a_cost_bearing_keyed_ref_on_a_step_is_refused_at_the_wiring() -> None:
+    """A workflow row is admitted by its resolved bucket NAME; the claim
+    path has no payload to evaluate cost_fn against, so the declaration is
+    refused at build rather than silently charging 1.0."""
+    from taskq.workflows.api._graph import WorkflowBuildError
+
+    app = WorkflowApp()
+
+    @app.workflow("wf_cost_step_refused")
+    def w() -> Promise[object]:
+        return build(step(_one_item_source, key="src", rate_limits=[_cost_keyed_ref()]))
+
+    with pytest.raises(WorkflowBuildError, match=r"cost_fn"):
+        app.get("wf_cost_step_refused")
+
+
+def test_a_cost_bearing_keyed_ref_on_a_map_is_refused_at_the_wiring() -> None:
+    from taskq.workflows.api._graph import WorkflowBuildError
+
+    app = WorkflowApp()
+
+    @app.workflow("wf_cost_map_refused")
+    def w() -> Promise[object]:
+        source = step(_items_source, key="src")
+        return build(map_source(source, _item_body, rate_limits=[_cost_keyed_ref()]))
+
+    with pytest.raises(WorkflowBuildError, match=r"cost_fn"):
+        app.get("wf_cost_map_refused")
+
+
+def test_a_cost_bearing_keyed_ref_on_a_typed_map_is_refused_at_the_wiring() -> None:
+    """The mapping overload must not bypass the map's own declaration door
+    when it lowers into route handling."""
+    from taskq.workflows.api._graph import WorkflowBuildError
+
+    app = WorkflowApp()
+
+    @app.workflow("wf_cost_typed_map_refused")
+    def w() -> Promise[object]:
+        source = step(_items_source, key="src")
+        return build(map_source(source, {Item: _item_body}, rate_limits=[_cost_keyed_ref()]))
+
+    with pytest.raises(WorkflowBuildError, match=r"cost_fn"):
+        app.get("wf_cost_typed_map_refused")
+
+
+def test_a_cost_bearing_keyed_ref_on_a_route_arm_is_refused_at_the_wiring() -> None:
+    from taskq.workflows import RouteArm, route
+    from taskq.workflows.api._graph import WorkflowBuildError
+
+    app = WorkflowApp()
+
+    @app.workflow("wf_cost_arm_refused")
+    def w() -> Promise[object]:
+        source = step(_items_source, key="src")
+        return build(
+            route(source, {Item: RouteArm(body=_item_body, rate_limits=[_cost_keyed_ref()])})
+        )
+
+    with pytest.raises(WorkflowBuildError, match=r"cost_fn"):
+        app.get("wf_cost_arm_refused")
+
+
+def test_a_fixed_cost_keyed_ref_still_builds_on_a_step() -> None:
+    """The refusal is scoped to cost_fn: the established fixed-cost keyed
+    declaration keeps compiling."""
+    app = WorkflowApp()
+
+    @app.workflow("wf_fixed_step_builds")
+    def w() -> Promise[object]:
+        return build(step(_one_item_source, key="src", rate_limits=[_keyed_ref()]))
+
+    compiled = app.get("wf_fixed_step_builds")
+    assert "src" in compiled.nodes
+
+
+def test_a_cost_bearing_keyed_ref_on_a_chain_step_is_refused_at_the_wiring() -> None:
+    """Chain policies resolve to row admission names too, so their refusal
+    must happen when the workflow compiles, not later at emit or worker boot."""
+    from taskq.workflows import Chain, ExecutionPolicy, Step, chain_source
+    from taskq.workflows.api._graph import WorkflowBuildError
+
+    chain = Chain(
+        name="cost-chain",
+        start="work",
+        steps={
+            "work": Step(
+                body=_item_body,
+                outcomes=str,
+                policy=ExecutionPolicy(rate_limits=[_cost_keyed_ref()]),
+            )
+        },
+    )
+    app = WorkflowApp()
+
+    @app.workflow("wf_cost_chain_step_refused")
+    def w() -> Promise[object]:
+        return build(chain_source(chain, _one_item_source, key="source"))
+
+    with pytest.raises(WorkflowBuildError, match=r"cost_fn"):
+        app.get("wf_cost_chain_step_refused")
+
+
+def test_a_cost_bearing_keyed_ref_on_a_terminal_effect_is_refused_at_the_wiring() -> None:
+    """Terminal-effect admission is name-only too; collection during the
+    compile must resolve the refusal before boot or effect emission."""
+    from taskq.workflows import (
+        Chain,
+        ExecutionPolicy,
+        RetrySpec,
+        Step,
+        TerminalEffect,
+        chain_source,
+    )
+    from taskq.workflows.api._graph import WorkflowBuildError
+
+    async def effect_body(ctx: StepContext, event: ExhaustionEvent) -> None:
+        return None  # pragma: no cover - the wiring refuses first
+
+    effect = TerminalEffect(
+        body=effect_body,
+        policy=ExecutionPolicy(
+            actor="effect",
+            queue="default",
+            rate_limits=[_cost_keyed_ref()],
+        ),
+    )
+    chain = Chain(
+        name="cost-effect-chain",
+        start="work",
+        steps={
+            "work": Step(
+                body=_item_body,
+                outcomes=str,
+                policy=ExecutionPolicy(retry=RetrySpec(on_exhaustion=effect)),
+            )
+        },
+    )
+    app = WorkflowApp()
+
+    @app.workflow("wf_cost_terminal_effect_refused")
+    def w() -> Promise[object]:
+        return build(chain_source(chain, _one_item_source, key="source"))
+
+    with pytest.raises(WorkflowBuildError, match=r"cost_fn"):
+        app.get("wf_cost_terminal_effect_refused")

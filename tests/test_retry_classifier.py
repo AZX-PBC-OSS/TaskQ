@@ -12,10 +12,15 @@ import subprocess
 import sys
 from datetime import timedelta
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from taskq.exceptions import PayloadValidationError
+from taskq.exceptions import (
+    PayloadValidationError,
+    RateLimitCostError,
+    RateLimitCostExceededError,
+)
 from taskq.retry import Fail, Retry, RetryClassifier, RetryPolicy, compute_backoff
 
 # ── non_retryable_exceptions tuple match ──────────────────────────
@@ -301,3 +306,33 @@ def test_indefinite_retry_invariant(attempt: int) -> None:
     assert decision.retry_delay == expected, (
         f"retry_delay mismatch: expected {expected}, got {decision.retry_delay}"
     )
+
+
+# ── RateLimitCostError family always non-retryable ────────────────────
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        RateLimitCostError("cost_fn returned a non-finite value"),
+        RateLimitCostExceededError(
+            bucket_name="api-per-tenant:acme", requested=11.0, capacity=10.0
+        ),
+    ],
+    ids=["invalid-cost", "cost-exceeds-capacity"],
+)
+def test_rate_limit_cost_errors_are_always_non_retryable(exception: BaseException) -> None:
+    """A cost defect is a property of the job's payload, so a re-run
+    reproduces it exactly and waiting never satisfies an over-capacity cost.
+    Registered beside PayloadValidationError so no retry policy can retry it
+    (which would burn attempts or wedge in a claim/deny loop)."""
+    policy = RetryPolicy(kind="indefinite", max_attempts=5, jitter=0.0)
+    decision = RetryClassifier.classify(
+        policy=policy,
+        non_retryable_exceptions=(),
+        exception=exception,
+        attempt=1,
+    )
+    assert isinstance(decision, Fail)
+    assert decision.retryable is False
+    assert decision.error_class == type(exception).__name__

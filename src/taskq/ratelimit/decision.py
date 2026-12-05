@@ -22,6 +22,9 @@ class RateLimitDecision:
     backend: RateLimitBackend
     request_id: str | None = None
     previous_state: dict[str, object] | None = None
+    #: Tokens this request asked to spend; ``1.0`` is the fixed-cost default.
+    #: Trailing and defaulted so every existing constructor stays valid.
+    requested: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)

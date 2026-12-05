@@ -77,7 +77,12 @@ from taskq.constants import (
     QUEUE_CONCURRENCY_PREFIX,
     require_schema,
 )
-from taskq.exceptions import PayloadValidationError, ReservationUnavailable
+from taskq.exceptions import (
+    PayloadValidationError,
+    RateLimitCostError,
+    RateLimitCostExceededError,
+    ReservationUnavailable,
+)
 from taskq.obs import (
     record_ratelimit_refund_failure,
     record_reservation_reclaim_drain_duration,
@@ -209,6 +214,18 @@ def _ref_display(ref: "str | KeyedRateLimitRef | KeyedReservationRef") -> str:
     if isinstance(ref, str):
         return ref
     return f"{type(ref).__name__}({ref.base_name})"
+
+
+def _callable_name(fn: Callable[..., object] | None) -> str:
+    """A stable label for a declared callable in a config-refusal message.
+
+    A function's ``repr`` embeds a memory address, which makes the message
+    non-deterministic and tells the operator nothing; the qualified name
+    identifies which declaration varies.
+    """
+    if fn is None:
+        return "None"
+    return getattr(fn, "__qualname__", None) or type(fn).__name__
 
 
 #: The public config fields that make two primitives the same declaration.
@@ -633,15 +650,18 @@ class RateLimitRegistry:
                 existing.capacity == ref.capacity
                 and existing.refill_per_second == ref.refill_per_second
                 and existing.backend == ref.backend
+                and existing.cost_fn is ref.cost_fn
             ):
                 return
             raise ValueError(
                 f"KeyedRateLimitRef(base_name={ref.base_name!r}) is declared "
                 "with two different configs (existing capacity="
                 f"{existing.capacity}, refill_per_second="
-                f"{existing.refill_per_second}, backend={existing.backend!r}; "
+                f"{existing.refill_per_second}, backend={existing.backend!r}, "
+                f"cost_fn={_callable_name(existing.cost_fn)}; "
                 f"new capacity={ref.capacity}, refill_per_second="
-                f"{ref.refill_per_second}, backend={ref.backend!r}) — one "
+                f"{ref.refill_per_second}, backend={ref.backend!r}, "
+                f"cost_fn={_callable_name(ref.cost_fn)}) — one "
                 "config per base_name (the registry's own duplicate-name law); "
                 "give the differing declaration its own base_name."
             )
@@ -831,8 +851,23 @@ class RateLimitRegistry:
     ) -> str:
         """Resolve key_fn arg, call key_fn, and validate the returned key."""
         key_fn_arg = self._resolve_key_fn_arg(ref, payload)
+        return self._key_for_model(ref, key_fn_arg, empty_key_msg=empty_key_msg)
+
+    def _key_for_model(
+        self,
+        ref: KeyedRateLimitRef | KeyedReservationRef,
+        model: BaseModel,
+        *,
+        empty_key_msg: str = "an empty or non-string key",
+    ) -> str:
+        """Derive and validate the key from an already-validated model.
+
+        The split from :meth:`_derive_keyed_key` exists so the rate-limit
+        charge resolution can validate the payload ONCE and use the same
+        model for both ``key_fn`` and ``cost_fn``.
+        """
         return self._validate_keyed_key(
-            ref.key_fn(key_fn_arg),
+            ref.key_fn(model),
             f"{type(ref).__name__}(base_name={ref.base_name!r})",
             empty_key_msg=empty_key_msg,
         )
@@ -1155,19 +1190,20 @@ class RateLimitRegistry:
         # so the sweep can never evict a user's static entry.
         return concrete_name
 
-    async def _resolve_rate_limit_name(
+    async def _resolve_rate_limit_charge(
         self,
         ref: "str | KeyedRateLimitRef",
         payload: dict[str, object] | BaseModel | None,
         *,
         settings: "WorkerSettings | None",
         pg_pool: "asyncpg.Pool | None" = None,
-    ) -> str:
-        """Return the concrete registry name for *ref*.
+    ) -> tuple[str, float]:
+        """Resolve *ref* to its concrete registry name and per-job token cost.
 
         Mirrors :meth:`_resolve_reservation_name` for rate limits. A plain
-        ``str`` is returned as-is (must already be registered via
-        :meth:`register`). A :class:`KeyedRateLimitRef` derives
+        ``str`` is returned as-is with the fixed cost ``1.0`` (the bucket
+        must already be registered via :meth:`register`). A
+        :class:`KeyedRateLimitRef` derives
         ``f"{ref.base_name}:{key}"`` by calling ``ref.key_fn(validated_model)``
         and lazily registers a matching :class:`TokenBucket` on first use ,
         subsequent calls for the same key reuse it. As in
@@ -1179,6 +1215,12 @@ class RateLimitRegistry:
         a statically pre-registered (untracked) entry is reused as-is and
         never stamped, so the idle-eviction sweep can never evict a user's
         static entry.
+
+        The per-job cost comes from the same validated model ``key_fn`` sees:
+        :meth:`~taskq.ratelimit.refs.KeyedRateLimitRef.cost_for` returns
+        ``1.0`` when no ``cost_fn`` is declared, otherwise the validated
+        ``cost_fn`` result. Evaluating it here (before materialization)
+        means an invalid cost fails without registering a bucket.
 
         The ``key_fn`` return value is validated with the same rules as
         keyed reservations: it must be a ``str``, non-empty, at most
@@ -1220,17 +1262,39 @@ class RateLimitRegistry:
         after worker startup, see the inline note at the publish site.
         """
         if isinstance(ref, str):
-            return ref
+            return ref, 1.0
 
         if payload is None:
             raise ValueError(
                 f"rate limit {ref.base_name!r} is a KeyedRateLimitRef but no "
                 "payload was provided to derive its key from"
             )
-        key = self._derive_keyed_key(ref, payload)
-        return await self._materialize_keyed_rate_limit(
+        model = self._resolve_key_fn_arg(ref, payload)
+        cost = ref.cost_for(model)
+        key = self._key_for_model(ref, model)
+        name = await self._materialize_keyed_rate_limit(
             ref, key, settings=settings, pg_pool=pg_pool
         )
+        return name, cost
+
+    async def _resolve_rate_limit_name(
+        self,
+        ref: "str | KeyedRateLimitRef",
+        payload: dict[str, object] | BaseModel | None,
+        *,
+        settings: "WorkerSettings | None",
+        pg_pool: "asyncpg.Pool | None" = None,
+    ) -> str:
+        """The concrete registry name for *ref*.
+
+        Thin wrapper over :meth:`_resolve_rate_limit_charge` for callers
+        that need only the name; the admission path uses the charge form so
+        the per-job cost is evaluated once against the validated payload.
+        """
+        name, _cost = await self._resolve_rate_limit_charge(
+            ref, payload, settings=settings, pg_pool=pg_pool
+        )
+        return name
 
     async def _materialize_keyed_rate_limit(
         self,
@@ -1420,6 +1484,14 @@ class RateLimitRegistry:
         directly if it matches ``ref.payload_type``, otherwise re-validated
         via ``model_dump()`` → ``model_validate()``).
 
+        A ``KeyedRateLimitRef`` may declare a ``cost_fn``, whose validated
+        result is the number of tokens this job charges (``1.0`` otherwise).
+        A cost greater than the resolved bucket's ``capacity`` can never be
+        admitted, so it raises :class:`~taskq.exceptions.RateLimitCostExceededError`
+        before any bucket state changes; an unusable ``cost_fn`` value raises
+        :class:`~taskq.exceptions.RateLimitCostError`. Both are non-retryable
+        at classification. ``SlidingWindow`` remains fixed-cost.
+
         Returns the list of ``AcquiredResource`` handles on full success.
         Raises ``ReservationUnavailable`` on any denial, rollback is performed
         internally before re-raising (already-acquired resources released in
@@ -1462,19 +1534,54 @@ class RateLimitRegistry:
                 )
 
             for rl_ref in rl_seq:
-                rl_name = await self._resolve_rate_limit_name(
+                rl_name, cost = await self._resolve_rate_limit_charge(
                     rl_ref, payload, settings=settings, pg_pool=pg_pool
                 )
                 rl = self._rate_limits[rl_name]
                 if isinstance(rl, TokenBucket):
+                    # A cost the bucket can never cover is unsatisfiable by
+                    # waiting: the bucket admits only when its balance covers
+                    # the whole count and refills at most to capacity. Raise
+                    # BEFORE acquire mutates any state (the surrounding try
+                    # rolls back everything acquired earlier in this
+                    # composition) instead of letting the job deny-and-snooze
+                    # forever. Bucket names/costs are logged; the payload is
+                    # not.
+                    if cost > rl.capacity:
+                        logger.warning(
+                            "composition-cost-exceeded",
+                            job_id=str(job_id),
+                            rate_limits=[_ref_display(r) for r in rl_seq],
+                            reservations=[_ref_display(r) for r in res_seq],
+                            failed_bucket=rl_name,
+                            requested=cost,
+                            capacity=rl.capacity,
+                        )
+                        raise RateLimitCostExceededError(
+                            bucket_name=rl_name, requested=cost, capacity=rl.capacity
+                        )
                     result = await rl.acquire(
-                        1.0,
+                        cost,
                         redis_client=redis_client,
                         pg_pool=pg_pool,
                         clock=clock,
                         settings=settings,
                     )
                 else:
+                    # SlidingWindow is fixed-cost by design (its acquire has
+                    # no count parameter). A plain name always costs 1.0; a
+                    # keyed ref materializes a TokenBucket, so a non-default
+                    # cost here means the concrete name collided with a
+                    # statically registered SlidingWindow — fail loudly rather
+                    # than silently charge a different amount.
+                    if cost != 1.0:
+                        raise RateLimitCostError(
+                            f"rate limit {rl_name!r} resolved to a SlidingWindow, which "
+                            f"charges a fixed 1.0 token, but the declaration's "
+                            f"cost_fn returned {cost} — a concrete-name collision "
+                            f"with a statically registered SlidingWindow; choose a "
+                            f"distinct base_name or register the name as a TokenBucket"
+                        )
                     result = await rl.acquire(
                         redis_client=redis_client,
                         pg_pool=pg_pool,
@@ -1510,7 +1617,7 @@ class RateLimitRegistry:
                         pg_pool=pg_pool,
                         clock=clock,
                         settings=settings,
-                        count=1.0,
+                        count=cost,
                         refund_on_release=True,
                     )
                 )

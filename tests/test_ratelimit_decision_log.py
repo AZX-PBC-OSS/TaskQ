@@ -1,11 +1,15 @@
 """Unit tests for the shared rate-limit decision logger.
 
 Exercises ``log_decision`` directly without going through TokenBucket
-or SlidingWindow. Tests assert on behavioral contracts (no exception
-raised, decision object not mutated) rather than log message content.
+or SlidingWindow. Most tests assert behavioural contracts (no exception
+raised, decision object not mutated); the field-presence tests pin the
+``style`` / ``requested`` omit-when-default contract that keeps fixed-cost
+log lines byte-identical.
 """
 
 from datetime import timedelta
+
+import structlog.testing
 
 from taskq.ratelimit._decision_log import log_decision
 from taskq.ratelimit.decision import RateLimitDecision
@@ -90,3 +94,32 @@ def test_style_gcra_includes_style_key() -> None:
     decision = _denied_result()
     log_decision(decision, style="gcra")
     assert decision.allowed is False
+
+
+# ── requested: emitted only for a non-default cost ────────────────────
+
+
+def test_default_cost_omits_the_requested_field() -> None:
+    """A fixed-cost decision keeps the pre-existing log line byte-identical:
+    no ``requested`` field when the cost is the 1.0 default."""
+    with structlog.testing.capture_logs() as captured:
+        log_decision(_allowed_result())
+
+    assert len(captured) == 1
+    assert "requested" not in captured[0]
+
+
+def test_variable_cost_includes_the_requested_field() -> None:
+    decision = RateLimitDecision(
+        allowed=True,
+        remaining=6.0,
+        retry_after=timedelta(0),
+        bucket_name="test",
+        backend="memory",
+        requested=4.0,
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        log_decision(decision)
+
+    assert captured[0]["requested"] == 4.0

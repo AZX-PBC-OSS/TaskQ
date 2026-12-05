@@ -127,6 +127,33 @@ SkipPredicate = Callable[[dict[str, object]], bool]
 RateLimitDecl = str | KeyedRateLimitRef | TokenBucket | SlidingWindow
 
 
+def refuse_cost_bearing_keyed_rate_limit(
+    decls: tuple[RateLimitDecl, ...] | Sequence[RateLimitDecl], *, what: str
+) -> None:
+    """Refuse a workflow-declared keyed rate limit carrying a ``cost_fn``.
+
+    A workflow row's admission terms are resolved to concrete bucket NAMES at
+    fork/static-insert time and stamped on the row; the claim/flow gate then
+    acquires those names with no payload. A ``cost_fn`` evaluated there could
+    only be skipped (the payload is gone), silently charging the fixed 1.0
+    instead of the declared cost. Variable cost is supported on the vanilla
+    ``@actor`` dispatch path, which carries the validated payload to the
+    acquire, so the declaration is refused here rather than silently
+    mis-charged at claim time.
+    """
+    for entry in decls:
+        if isinstance(entry, KeyedRateLimitRef) and entry.cost_fn is not None:
+            raise WorkflowBuildError(
+                f"{what}: KeyedRateLimitRef(base_name={entry.base_name!r}) "
+                "declares a cost_fn — a workflow row is admitted by its "
+                "resolved concrete bucket NAME, and the claim path has no "
+                "payload to re-evaluate the per-job cost against, so it would "
+                "silently charge 1.0 instead of cost_fn(payload). Declare "
+                "variable-cost keyed limits on the @actor dispatch path, or "
+                "drop cost_fn from this ref."
+            )
+
+
 def rate_limit_names(
     decls: tuple[RateLimitDecl, ...], *, what: str = "rate_limits"
 ) -> tuple[str, ...]:
@@ -137,7 +164,13 @@ def rate_limit_names(
     bucket resolves per child from the child's own payload at the
     fork/static-insert (:func:`keyed_rate_limit_names`), so a declaration
     that cannot name a static bucket is admitted with its resolution
-    deferred to the only site that holds the payload."""
+    deferred to the only site that holds the payload.
+
+    A cost-bearing keyed ref is refused here (see
+    :func:`refuse_cost_bearing_keyed_rate_limit`): this is the ordinary
+    declaration door; route arms invoke the same refusal directly from
+    :func:`_attach_route`, so every face fails where the author wrote it."""
+    refuse_cost_bearing_keyed_rate_limit(decls, what=what)
     names: list[str] = []
     for entry in decls:
         if isinstance(entry, KeyedRateLimitRef):
@@ -1477,6 +1510,10 @@ def map_source[S, R](
     the typed route's dict form carries the per-arm buckets on the
     ``RouteArm``s instead (a route-level ``rate_limits=`` would lie about
     which arm pays which bucket)."""
+    # Validate before the mapping overload lowers into _attach_route: that
+    # branch returns below, so a cost-bearing ref here would otherwise bypass
+    # this declaration door entirely.
+    rate_limit_names(tuple(rate_limits), what=f"map_source {source.key!r}'s rate_limits")
     if isinstance(body, Mapping):
         return cast(
             "Promise[list[R]]",
@@ -1491,9 +1528,6 @@ def map_source[S, R](
                 child_driven=child_driven,
             ),
         )  # Why: the promise's static type is the overload's Promise[list[R]] (R solved at the call site); the attachment erases to list[object] — the cast is the seam.
-    # the loud door at the wiring site (the keyed-ref refusal — the same
-    # door step() keeps).
-    rate_limit_names(tuple(rate_limits), what=f"map_source {source.key!r}'s rate_limits")
     graph = source.graph
     source_node = graph.nodes.get(source.key)
     if source_node is None:
@@ -1649,6 +1683,13 @@ def _attach_route[S](
         arm = cast(
             "RouteArm[object]",
             value if isinstance(value, RouteArm) else RouteArm(body=value),
+        )
+        # An arm's buckets are stamped onto its child rows by name; the
+        # claim path never sees the element payload again, so a cost-bearing
+        # keyed ref here would silently charge 1.0. Refused at this wiring
+        # door (the arms do not pass through rate_limit_names at build).
+        refuse_cost_bearing_keyed_rate_limit(
+            arm.rate_limits, what=f"route arm {tag!r}'s rate_limits"
         )
         # As above for map bodies: route-row terms come from the fork, while
         # the handle's own retry kind is still validated at this door.

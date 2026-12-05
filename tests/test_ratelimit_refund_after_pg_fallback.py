@@ -21,15 +21,23 @@ import asyncpg
 import pytest
 import redis as _redis_mod
 import redis.asyncio as redis_async
+from pydantic import BaseModel
 
-from taskq._ids import new_base62
+from taskq._ids import new_base62, new_uuid
 from taskq.backend.clock import SystemClock
+from taskq.exceptions import RateLimitCostExceededError
 from taskq.ratelimit import TokenBucket
+from taskq.ratelimit.refs import KeyedRateLimitRef
+from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.sliding_window import SlidingWindow
 from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import ModulePgSchema
 
 pytestmark = [pytest.mark.integration, pytest.mark.redis]
+
+
+class _CostPayload(BaseModel):
+    tenant_id: str
 
 
 class _OutageScript:
@@ -119,6 +127,74 @@ async def test_fixed_quota_refund_repays_postgres_after_a_redis_outage(
         )
     finally:
         await client.aclose()
+
+
+async def test_variable_cost_composition_rollback_repays_postgres_after_a_redis_outage(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    redis_url: str,
+) -> None:
+    """A keyed variable charge falls back to PG, and a later composition
+    refusal refunds that exact charge to PG rather than the fixed 1.0."""
+    settings = _settings(module_pg_schema, redis_url)
+    base = f"refund_keyed_{new_base62()}"
+    first_name = f"{base}-first"
+    registry = RateLimitRegistry()
+    first = KeyedRateLimitRef.typed(
+        _CostPayload,
+        base_name=first_name,
+        key_fn=lambda p: p.tenant_id,
+        capacity=10,
+        refill_per_second=0,
+        backend="redis",
+        cost_fn=lambda _p: 4,
+    )
+    unsatisfiable = KeyedRateLimitRef.typed(
+        _CostPayload,
+        base_name=f"{base}-second",
+        key_fn=lambda p: p.tenant_id,
+        capacity=2,
+        refill_per_second=0,
+        backend="redis",
+        cost_fn=lambda _p: 5,
+    )
+    payload = _CostPayload(tenant_id="acme")
+    clock = SystemClock()
+
+    acquired = await registry.acquire_for_actor(
+        rate_limits=[first],
+        reservations=[],
+        job_id=new_uuid(),
+        worker_id=new_uuid(),
+        payload=payload,
+        redis_client=_OutageRedis(),
+        pg_pool=module_pg_pool,
+        clock=clock,
+        settings=settings,
+    )
+    assert acquired[0].name == f"{first_name}:acme"
+
+    pg_view = TokenBucket(acquired[0].name, capacity=10, refill_per_second=0, backend="postgres")
+    after_charge = await pg_view.peek(pg_pool=module_pg_pool, settings=settings)
+    assert after_charge.tokens_remaining == 6.0, "Postgres must pay the 4-token cost"
+
+    with pytest.raises(RateLimitCostExceededError):
+        await registry.acquire_for_actor(
+            rate_limits=[first, unsatisfiable],
+            reservations=[],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            payload=payload,
+            redis_client=_OutageRedis(),
+            pg_pool=module_pg_pool,
+            clock=clock,
+            settings=settings,
+        )
+
+    after_rollback = await pg_view.peek(pg_pool=module_pg_pool, settings=settings)
+    assert after_rollback.tokens_remaining == 6.0, (
+        "the rolled-back composition must repay all 4 tokens to the PG store that paid them"
+    )
 
 
 @pytest.mark.parametrize("style", ["log", "gcra"])

@@ -22,6 +22,7 @@ to give each tenant its own independent token budget, with each tenant's
 bucket materializing on first use.
 """
 
+import math
 from collections.abc import Callable
 from datetime import timedelta
 
@@ -33,6 +34,7 @@ from taskq.constants import (
     _MAX_KEYED_KEY_LEN,  # pyright: ignore[reportPrivateUsage]
     base_name_collides_with_reserved_prefix,
 )
+from taskq.exceptions import RateLimitCostError
 
 __all__ = ["KeyedRateLimitRef", "KeyedReservationRef", "RateLimitRef", "ReservationRef"]
 
@@ -269,6 +271,17 @@ class KeyedRateLimitRef(BaseModel):
     :meth:`~taskq.ratelimit.registry.RateLimitRegistry.evict_idle_keyed_rate_limits`
     for bounding registry growth under high key cardinality.
 
+    **Per-job variable cost.** ``cost_fn`` (optional) derives how many
+    tokens one job spends from its validated payload, for workloads whose
+    cost varies per job (an LLM call priced in tokens, a batch sized by its
+    input). Each acquire at dispatch time calls
+    :meth:`cost_for` and charges that many tokens from the key's bucket.
+    Omit it for the fixed cost of one token per job. ``cost_fn`` is
+    deliberately unsupported on workflow-declared refs: a workflow row is
+    admitted by its resolved concrete bucket *name*, and the claim path has
+    no payload to re-evaluate the cost against, so the workflow build
+    refuses such a declaration rather than silently charging 1.0.
+
     .. note::
         The declared type ``Callable[[BaseModel], str]`` is deliberately
         unsound at the field level, :meth:`typed` stores a
@@ -287,6 +300,7 @@ class KeyedRateLimitRef(BaseModel):
     capacity: float
     refill_per_second: float
     backend: RateLimitBackend = "redis"
+    cost_fn: Callable[[BaseModel], float] | None = None
 
     @classmethod
     def typed[P: BaseModel](
@@ -298,17 +312,19 @@ class KeyedRateLimitRef(BaseModel):
         capacity: float,
         refill_per_second: float,
         backend: RateLimitBackend = "redis",
+        cost_fn: Callable[[P], float] | None = None,
     ) -> "KeyedRateLimitRef":
-        """Type-safe constructor that binds ``key_fn`` to ``payload_type``.
+        """Type-safe constructor that binds ``key_fn`` and ``cost_fn`` to
+        ``payload_type``.
 
-        The ``key_fn`` parameter is typed as ``Callable[[P], str]`` where
-        ``P`` is the provided ``payload_type``, at static-analysis time
-        the caller's lambda or function is checked against the concrete
-        model's attributes (e.g. ``lambda p: p.tenant_id`` is verified
-        against ``payload_type.tenant_id``).
+        The callables are typed as ``Callable[[P], ...]`` where ``P`` is the
+        provided ``payload_type``, at static-analysis time the caller's
+        lambda or function is checked against the concrete model's
+        attributes (e.g. ``lambda p: p.tenant_id`` is verified against
+        ``payload_type.tenant_id``).
 
         At runtime the registry passes the validated payload model to
-        ``key_fn``, so the callable always receives an instance of
+        ``key_fn`` and ``cost_fn``, so both always receive an instance of
         ``payload_type`` (verified by ``isinstance`` in the registry ,
         same-type payloads pass through directly; different-type or dict
         payloads are re-validated via ``model_validate``).
@@ -320,7 +336,49 @@ class KeyedRateLimitRef(BaseModel):
             capacity=capacity,
             refill_per_second=refill_per_second,
             backend=backend,
+            cost_fn=cost_fn,  # type: ignore[arg-type]  # Why: same contravariance as key_fn; the registry passes the isinstance-verified validated model P.
         )
+
+    def cost_for(self, payload: BaseModel) -> float:
+        """The number of tokens one job spends, derived from *payload*.
+
+        Returns ``1.0`` when no ``cost_fn`` is declared, the fixed-cost
+        default. Otherwise calls ``cost_fn(payload)`` and validates its
+        return value strictly: a ``bool`` (an ``int`` subclass whose
+        ``True``/``False`` would silently become 1/0 tokens), any
+        non-numeric value, a non-finite value (``nan``/``inf``), a value
+        past the float range, and a negative value are all rejected with
+        :class:`~taskq.exceptions.RateLimitCostError`. The error names the
+        ref type and ``base_name`` only, never a payload value or the
+        derived number: it is persisted as the job's ``error_message`` and
+        payloads are caller-controlled.
+        """
+        if self.cost_fn is None:
+            return 1.0
+        raw = self.cost_fn(payload)
+        # Why the isinstance checks despite the ``float`` return annotation: the
+        # annotation is the caller contract, the guard is its runtime
+        # enforcement (untyped callers, a dict-returning lambda).
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: cost_fn is caller code; its declared float return is verified at runtime, never trusted.
+            raise RateLimitCostError(
+                f"{type(self).__name__}(base_name={self.base_name!r}).cost_fn "
+                f"returned {type(raw).__name__}, not a number: the per-job cost "
+                "must be a finite float >= 0"
+            )
+        try:
+            cost = float(raw)
+        except OverflowError as exc:
+            raise RateLimitCostError(
+                f"{type(self).__name__}(base_name={self.base_name!r}).cost_fn "
+                "returned a value past the float range: the per-job cost must "
+                "be a finite float >= 0"
+            ) from exc
+        if not math.isfinite(cost) or cost < 0.0:
+            raise RateLimitCostError(
+                f"{type(self).__name__}(base_name={self.base_name!r}).cost_fn "
+                "returned a value that is not a finite float >= 0"
+            )
+        return cost
 
     @field_validator("base_name")
     @classmethod
