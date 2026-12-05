@@ -1721,6 +1721,89 @@ _queue_utilization_gauge = get_meter().create_observable_gauge(
 )
 
 
+_queue_paused_cache: dict[str, int] = {}
+
+
+def update_queue_paused_cache(data: Mapping[str, int]) -> None:
+    """Replace the per-queue paused-flag cache with fresh data.
+
+    Fed by the leader's queue-depth loop from a read of the same
+    ``queues`` table the claim statement gates on, in the same tick as the
+    depth/live-worker gauges, so an operator joining ``paused`` against
+    ``depth`` describes one moment. Every configured queue appears, 1 while
+    its ``paused_at`` is set and 0 while it runs; a queue with no row at all
+    is absent (it runs on the defaults, and ``depth`` has no series for a
+    queue with no work either).
+
+    Why a gauge at all: pause stops new claims, so a paused queue's depth
+    only grows. The alertable condition - depth climbing while nothing
+    drains - is invisible on ``depth`` alone, and every existing
+    starved/unserved rule fires on a healthy paused queue. This flag is the
+    suppression term those rules need.
+    """
+    global _queue_paused_cache
+    _queue_paused_cache = dict(data)
+
+
+def _observe_queue_paused(options: CallbackOptions) -> Iterable[Observation]:
+    return _observe_capped_per_queue(_queue_paused_cache)
+
+
+_queue_paused_gauge = get_meter().create_observable_gauge(
+    name="taskq.queue.paused",
+    description=(
+        "1 while a queue's operators have paused it (queues.paused_at is "
+        "set), 0 while it is running, sampled by the leader with "
+        "taskq.queue.depth (same cap: the largest "
+        f"_MAX_QUEUE_LABEL_VALUES queues keep their own series, the rest "
+        f"collapse onto one '{_QUEUE_LABEL_OVERFLOW}' series). Pause stops "
+        "NEW CLAIMS only; running jobs and their successes/failures keep "
+        "reporting. Join it into the queue alert rules as a suppression term: "
+        "depth climbing on a paused queue is intentional, not starvation."
+    ),
+    unit="1",
+    callbacks=[_observe_queue_paused],
+)
+
+
+_queue_paused_age_cache: dict[str, float] = {}
+
+
+def update_queue_paused_age_cache(data: Mapping[str, float]) -> None:
+    """Replace the per-queue pause-age cache with fresh data.
+
+    Seconds since ``queues.paused_at``, computed server-side in the same
+    sampler tick as :func:`update_queue_paused_cache`. Only PAUSED queues
+    appear: a running queue has no pause age, and a 0 series there would
+    read as "just paused". The age is the whole reason the state is a
+    timestamp rather than a flag - a pause nobody remembers is the incident
+    this gauge surfaces.
+    """
+    global _queue_paused_age_cache
+    _queue_paused_age_cache = dict(data)
+
+
+def _observe_queue_paused_age(options: CallbackOptions) -> Iterable[Observation]:
+    return _observe_capped_per_queue(_queue_paused_age_cache)
+
+
+_queue_paused_age_gauge = get_meter().create_observable_gauge(
+    name="taskq.queue.paused_age_seconds",
+    description=(
+        "Seconds since the queue was paused, per paused queue only, sampled "
+        "by the leader with taskq.queue.paused (same cap: the largest "
+        f"_MAX_QUEUE_LABEL_VALUES queues keep their own series, the rest "
+        f"collapse onto one '{_QUEUE_LABEL_OVERFLOW}' series). Alert on the "
+        "age to catch a forgotten pause: a queue paused for hours is "
+        "usually an operator error, and the backlog behind it is invisible "
+        "to every starved/unserved rule once taskq.queue.paused suppresses "
+        "them."
+    ),
+    unit="s",
+    callbacks=[_observe_queue_paused_age],
+)
+
+
 type StrandedReason = Literal[
     "no_actor_config", "unserved_queue", "workflow_root_missing", "stamp_unresolved"
 ]
@@ -2702,6 +2785,43 @@ def record_cron_skipped_slots(actor: str, count: int) -> None:
             "the cron-fire span."
         ),
     ).add(count, {"actor": label})
+
+
+def record_cron_fired_to_paused_queue(actor: str) -> None:
+    """Count one cron fire whose jobs landed on a PAUSED queue.
+
+    Pause stops claims, never producers: a schedule keeps firing and
+    advancing onto a paused queue, so the backlog behind a pause keeps
+    growing on purpose. That is the intended semantics, and it is also
+    exactly the shape that looks like a runaway producer on every
+    fire-volume panel. A non-zero rate here is the operator's signal to
+    choose deliberately: resume the queue, or disable the schedule.
+
+    Emitted from the tick's commit-gated emission (``cron_loop._emit``),
+    so a rolled-back tick -- whose fires were never durable -- reports
+    nothing. Labeled by ``actor``, admitted through the same cap as
+    :func:`record_cron_failure`; per-schedule attribution and the queue
+    name ride the ``cron fired to paused queue`` log line.
+    Respects ``_otel_enabled``: no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    label = _bounded_cron_actor(actor)
+    _lazy_counter(
+        "taskq.cron.fired_to_paused_queue",
+        description=(
+            "Cron fires whose enqueued jobs landed on a PAUSED queue. Pause "
+            "stops new claims only, so a paused queue's cron-fed backlog "
+            "grows by design; a sustained rate means a production loop is "
+            "running into a deliberate hold. Pair with taskq.queue.paused "
+            "and taskq.queue.paused_age_seconds (the hold) and "
+            "taskq.queue.depth (the accumulating backlog) when deciding to "
+            "resume the queue or disable the schedule. The actor label is "
+            "capped like taskq.cron.consecutive_failures (first 100 "
+            "distinct names, overflow collapses to '_other_'); the queue "
+            "rides the cron fired to paused queue log line."
+        ),
+    ).add(1, {"actor": label})
 
 
 def record_cron_failure(actor: str, delta: int) -> None:

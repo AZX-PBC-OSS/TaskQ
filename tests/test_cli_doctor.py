@@ -361,9 +361,9 @@ async def test_doctor_reports_queue_cap_staleness(
             _row("doctor_beta", queue="batch"),
         ],
         queue_rows=[
-            QueueRow(name="default", mode="strict_fifo", max_concurrent=None),
-            QueueRow(name="batch", mode="strict_fifo", max_concurrent=4),
-            QueueRow(name="retired_tier", mode="round_robin", max_concurrent=2),
+            QueueRow(name="default", mode="strict_fifo", max_concurrent=None, paused_at=None),
+            QueueRow(name="batch", mode="strict_fifo", max_concurrent=4, paused_at=None),
+            QueueRow(name="retired_tier", mode="round_robin", max_concurrent=2, paused_at=None),
         ],
     )
 
@@ -457,7 +457,7 @@ async def test_doctor_reports_queue_cap_below_actor_cap_as_incoherent(
         pg_dsn=module_pg_schema.pg_dsn,
         schema=module_pg_schema.schema_name,
         actor_rows=[_row("doctor_alpha", queue="default", max_concurrent=20)],
-        queue_rows=[QueueRow(name="default", mode="strict_fifo", max_concurrent=2)],
+        queue_rows=[QueueRow(name="default", mode="strict_fifo", max_concurrent=2, paused_at=None)],
     )
 
     result = await asyncio.to_thread(_invoke)
@@ -486,7 +486,9 @@ async def test_doctor_never_exits_non_zero_on_warnings(
             # having no row) the never-dispatches case.
             _row("doctor_alpha", queue="default", max_concurrent=0, max_pending=1),
         ],
-        queue_rows=[QueueRow(name="retired_tier", mode="strict_fifo", max_concurrent=1)],
+        queue_rows=[
+            QueueRow(name="retired_tier", mode="strict_fifo", max_concurrent=1, paused_at=None)
+        ],
     )
 
     result = await asyncio.to_thread(_invoke)
@@ -725,7 +727,9 @@ async def test_doctor_is_read_only(
         pg_dsn=module_pg_schema.pg_dsn,
         schema=module_pg_schema.schema_name,
         actor_rows=[_row("doctor_alpha", queue="default", max_concurrent=0)],
-        queue_rows=[QueueRow(name="retired_tier", mode="strict_fifo", max_concurrent=1)],
+        queue_rows=[
+            QueueRow(name="retired_tier", mode="strict_fifo", max_concurrent=1, paused_at=None)
+        ],
     )
 
     result = await asyncio.to_thread(_invoke)
@@ -756,8 +760,8 @@ async def test_doctor_on_a_healthy_deployment_exits_zero_without_condition_findi
             _row("doctor_beta", queue="batch", max_concurrent=2, max_pending=100),
         ],
         queue_rows=[
-            QueueRow(name="default", mode="strict_fifo", max_concurrent=None),
-            QueueRow(name="batch", mode="strict_fifo", max_concurrent=None),
+            QueueRow(name="default", mode="strict_fifo", max_concurrent=None, paused_at=None),
+            QueueRow(name="batch", mode="strict_fifo", max_concurrent=None, paused_at=None),
         ],
     )
 

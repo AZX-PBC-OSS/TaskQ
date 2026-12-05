@@ -1905,13 +1905,14 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    52 async methods plus four sync methods (``subscribe_wake``,
+    54 async methods plus four sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``, and
     ``subscribe_wf_emit_capacity``) and two class-level capability flags
-    (58 public members) covering enqueue, dispatch, heartbeat, terminal
-    writes, attempt history, cancel signals, scheduling / sweeps, read,
-    NOTIFY hooks, schedule CRUD, batch operations, and the dead-letter
-    queue. Method order grouped for review-grep ergonomics.
+    (60 public members) covering enqueue, dispatch, queue pause/resume,
+    heartbeat, terminal writes, attempt history, cancel signals,
+    scheduling / sweeps, read, NOTIFY hooks, schedule CRUD, batch
+    operations, and the dead-letter queue. Method order grouped for
+    review-grep ergonomics.
 
     Why monomorphic (no ``Generic[P, R]``): the backend is the DB
     adapter boundary. Payloads are stored as ``dict[str, object]`` (the
@@ -2076,7 +2077,37 @@ class Backend(Protocol):
         queues: list[str],
         limit: int,
         lock_lease: timedelta,
-    ) -> list[JobRow]: ...
+    ) -> list[JobRow]:
+        """Claim up to *limit* pending jobs from the unpaused queues in *queues*.
+
+        A paused queue (``queues.paused_at`` non-NULL) is never claimed
+        from; it stops new claims and never touches running jobs. Every
+        implementation must honour the pause state as stored, so an
+        operator's out-of-band ``UPDATE queues SET paused_at = now()`` is
+        respected by the next round in every process.
+        """
+        ...
+
+    async def paused_queues(self, queues: Sequence[str]) -> set[str]:
+        """Return the subset of *queues* currently paused.
+
+        The read half of the pause contract ``dispatch_batch`` honours: an
+        implementation answers from its own store (the ``queues`` table on
+        PostgreSQL, the mirror's pause set in memory), so a caller never has
+        to know which store backs a backend. An accelerator only, never the
+        authority: the claim statement's own gate decides what is claimed.
+        """
+        ...
+
+    async def set_queue_paused(self, name: str, paused: bool) -> None:
+        """Pause or resume a queue, creating its ``queues`` row if absent.
+
+        Repeated pauses preserve the original pause instant, so the age of a
+        forgotten pause never resets under a controller that re-asserts the
+        state. Raises :class:`ValueError` on a name the rest of TaskQ would
+        reject.
+        """
+        ...
 
     # ── Heartbeat ───────────────────────────────────────────────────────
     async def heartbeat_jobs(

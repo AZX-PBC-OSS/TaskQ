@@ -208,7 +208,11 @@ def test_queue_cap_named_when_the_queues_row_binds() -> None:
             settings,
             registry,
             stored_rows={"alpha": _stored_row("alpha", max_concurrent=6, queue="batch")},
-            queue_rows={"batch": QueueRow(name="batch", mode="strict_fifo", max_concurrent=2)},
+            queue_rows={
+                "batch": QueueRow(
+                    name="batch", mode="strict_fifo", max_concurrent=2, paused_at=None
+                )
+            },
         )
 
     entry = next(iter(_capacity_lines(logs)))

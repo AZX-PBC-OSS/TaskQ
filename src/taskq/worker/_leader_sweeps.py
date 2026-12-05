@@ -57,6 +57,8 @@ from taskq.obs import (
     update_queue_depth_by_status_cache,
     update_queue_depth_cache,
     update_queue_live_workers_cache,
+    update_queue_paused_age_cache,
+    update_queue_paused_cache,
     update_queue_utilization_cache,
     update_ratelimit_bucket_tokens_cache,
     update_reservation_slots_cache,
@@ -84,6 +86,7 @@ from taskq.worker._leader_shared import (
     _QUERY_QUEUE_DEPTH_BY_STATUS_SQL_TEMPLATE,
     _QUERY_QUEUE_DEPTH_SQL_TEMPLATE,
     _QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE,
+    _QUERY_QUEUE_PAUSED_SQL_TEMPLATE,
     _QUERY_RESERVATION_SLOTS_SQL_TEMPLATE,
     _QUERY_SCHEDULED_HORIZON_SQL_TEMPLATE,
     SweepContext,
@@ -2507,6 +2510,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     live_workers_sql = _QUERY_QUEUE_LIVE_WORKERS_SQL_TEMPLATE.format(schema=schema)
     capacity_sql = _QUERY_QUEUE_ACTOR_CAPACITY_SQL_TEMPLATE.format(schema=schema)
     due_depth_sql = _QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE.format(schema=schema)
+    paused_sql = _QUERY_QUEUE_PAUSED_SQL_TEMPLATE.format(schema=schema)
     cancel_pending_sql = _QUERY_CANCEL_PENDING_SQL_TEMPLATE.format(schema=schema)
     liveness_secs = ctx.deps.settings.admin_worker_liveness_seconds
     while not shutdown.is_set():
@@ -2521,6 +2525,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     capacity_rows = await conn.fetch(capacity_sql)
                     due_rows = await conn.fetch(due_depth_sql)
                     by_status_rows = await conn.fetch(by_status_sql)
+                    paused_rows = await conn.fetch(paused_sql)
                     # The durable cancel surface: sampled in this same
                     # tick so a cancel's scrape trace moves on the same
                     # cadence (and the same leader authority) as the
@@ -2581,6 +2586,16 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 update_queue_depth_cache(cache)
                 update_queue_depth_by_status_cache(depth_by_status)
                 update_queue_live_workers_cache(live_workers)
+                update_queue_paused_cache(
+                    {str(row["name"]): int(row["paused"]) for row in paused_rows}
+                )
+                update_queue_paused_age_cache(
+                    {
+                        str(row["name"]): float(row["paused_age_seconds"])
+                        for row in paused_rows
+                        if row["paused_age_seconds"] is not None
+                    }
+                )
                 # All four reads share the tick's connection, so the ratio
                 # describes the same moment its due-depth and live-worker
                 # operands do — a join across ticks would mix a pre-burst

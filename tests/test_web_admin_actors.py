@@ -20,9 +20,10 @@ from fastapi import FastAPI
 
 import taskq.web.admin.actors as actors_module
 from taskq.actor_config import ActorConfig
-from taskq.backend._dispatch import QueueModeCache
+from taskq.backend._dispatch import QueueState, QueueStateCache
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin._audit import record_admin_action
 from taskq.worker.startup import sync_actor_config
 from tests.web_admin._fixtures import get_csrf_then_post as _get_csrf_then_post
 
@@ -429,14 +430,12 @@ async def test_deregister_route_with_purge_queue_deletes_queue_and_invalidates_m
         "round_robin",
     )
     await _seed_actor_config(clean_pg_conn, schema, "admin-purge-actor", queue=queue)
-    cache = QueueModeCache()
-    cache.store({queue: "round_robin"})
+    cache = QueueStateCache()
+    cache.store({queue: QueueState(mode="round_robin", paused=False)})
 
     # The route's outer transaction commits after deregister_actor's inner
     # one. Refill while recording the audit to model a resolve that landed in
     # that window; the route's post-commit invalidation must discard it.
-    real_record_admin_action = actors_module.record_admin_action
-
     async def record_and_refill(
         conn: asyncpg.Connection,
         *,
@@ -448,7 +447,7 @@ async def test_deregister_route_with_purge_queue_deletes_queue_and_invalidates_m
         reason: str | None = None,
         detail: dict[str, Any] | None = None,
     ) -> None:
-        await real_record_admin_action(
+        await record_admin_action(
             conn,
             schema=schema,
             principal=principal,
@@ -458,7 +457,7 @@ async def test_deregister_route_with_purge_queue_deletes_queue_and_invalidates_m
             reason=reason,
             detail=detail,
         )
-        cache.store({queue: "round_robin"})
+        cache.store({queue: QueueState(mode="round_robin", paused=False)})
 
     monkeypatch.setattr(actors_module, "record_admin_action", record_and_refill)
     app = _make_admin_app(module_pg_pool, schema, monkeypatch, admin_actions_enabled=True)
@@ -476,8 +475,8 @@ async def test_deregister_route_with_purge_queue_deletes_queue_and_invalidates_m
         queue,
     )
     assert queue_count == 0
-    assert cache.resolved_modes([queue]) is None, (
-        "the outer transaction's commit must invalidate a mode refilled "
+    assert cache.resolved_states([queue]) is None, (
+        "the outer transaction's commit must invalidate a state refilled "
         "after deregister_actor's inner transaction ended"
     )
 

@@ -20,6 +20,16 @@ convention, kind ``"leader_resigned"``, with the resigning worker's id so
 a pod drops its own echo. It wakes only the election loop's park event;
 a lost, duplicate, or malformed broadcast degrades to the heartbeat tick.
 
+The queue-control channel, ``queue_control_channel(schema)``, carries every
+queue-configuration change with the queue name as its payload. It rides the
+same connection and the same registry entry shape, so it costs no extra PG
+connection and is re-LISTENed and unregistered by the shared reconnect /
+teardown paths. Its callback empties the process's queue-state caches and
+then wakes the subscribers polling that queue: a resume starts draining
+immediately instead of waiting out one poll interval. The claim statement
+reads ``queues.paused_at`` itself, so a missed notification costs latency,
+never a wrongly withheld or wrongly claimed job.
+
 The reconnect backoff carries multiplicative jitter (±25% around the
 doubled delay). Without it, a large worker fleet that loses PG
 simultaneously (failover, container restart) retries in lockstep: every
@@ -46,11 +56,15 @@ from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._dsn import dsn_host
 from taskq._forkguard import assert_own_process
 from taskq._json import loads as json_loads
+from taskq.backend._dispatch import (
+    invalidate_queue_state_caches,  # pyright: ignore[reportPrivateUsage]  # Why: the operator seams reach the caches the same way; a listener holding no backend reference still has to empty every live one.
+)
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import (
     LEADER_RESIGNED_EVENT,
     events_channel,
     leader_wake_channel,
+    queue_control_channel,
     wake_channel,
     wf_emit_capacity_channel,
     worker_channel,
@@ -164,6 +178,51 @@ def _make_callback(
             )
 
     return _on_notify
+
+
+def _make_queue_control_callback(
+    backend: PostgresBackend,
+) -> Callable[[asyncpg.Connection, int, str, str], None]:
+    """Return a sync closure for the schema's queue-control channel.
+
+    The payload is the queue name. Two duties, in this order:
+
+    * Empty every live queue-state cache in this process first, so the very
+      next dispatch round re-reads the queue's paused flag. A pause must stop
+      claims on the next round, not after a TTL.
+    * Then offer the payload to the wake filter: a resume wakes exactly the
+      subscribers polling that queue, so draining starts immediately instead
+      of waiting out one ``notify_poll_interval``. A pause wake is harmless,
+      the woken round's claim statement finds the paused row and claims
+      nothing.
+
+    The notification is never the authority. A worker that misses it (a
+    dropped listener, a disabled one) still honours the pause on its next
+    round, because the claim statement reads ``queues.paused_at`` itself.
+    """
+    # The wake half is the wake channel's own filter, reused rather than
+    # restated: same payload convention (the queue name, an empty payload
+    # meaning wake everything), same subscriber registry, and it carries the
+    # notify-received counter for this channel too.
+    wake = _make_callback(backend)
+
+    def _on_queue_control(
+        conn: asyncpg.Connection,
+        pid: int,
+        channel: str,
+        payload: str,
+    ) -> None:
+        invalidate_queue_state_caches()
+        wake(conn, pid, channel, payload)
+        logger.debug(
+            "queue_control_received",
+            kind="queue_control_received",
+            channel=channel,
+            pid=pid,
+            queue=payload,
+        )
+
+    return _on_queue_control
 
 
 def _make_events_callback(
@@ -720,6 +779,19 @@ async def notify_listener_loop(
         _NotifyEntry(events_channel(schema), _make_events_callback(backend, worker_id)),
         _NotifyEntry(worker_channel(schema, worker_id_str), _make_worker_events_callback(backend)),
         _NotifyEntry(leader_wake_channel(schema), _make_leader_wake_callback(backend, worker_id)),
+        # The queue-control channel rides this same connection (zero extra
+        # PG connections) and this same registry entry shape, so the
+        # reconnect path re-LISTENs it and the teardown path unregisters it
+        # on every exit. reconnect_backfill: a reconnect is exactly the
+        # window in which queue-control notifications were missed, so its
+        # simulated wake must also empty the queue-state cache (the callback
+        # does both); the wake half is idempotent with the wake channel's own
+        # backfill.
+        _NotifyEntry(
+            queue_control_channel(schema),
+            _make_queue_control_callback(backend),
+            reconnect_backfill=True,
+        ),
         # The #718 emit-capacity channel: the same registry, a known NON-ZERO
         # index, its own leadership-gated callback, and its own
         # reconnect-backfill hook. Only the current fenced leader arms the

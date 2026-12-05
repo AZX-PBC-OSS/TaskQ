@@ -30,6 +30,7 @@ from taskq.backend.postgres import PostgresBackend
 from taskq.constants import (
     events_channel,
     leader_wake_channel,
+    queue_control_channel,
     wake_channel,
     wf_emit_capacity_channel,
     worker_channel,
@@ -176,13 +177,14 @@ class TestListenerStartup:
 
         await asyncio.wait_for(_runner(), timeout=2.0)
 
-        assert conn.add_listener.call_count == 5
+        assert conn.add_listener.call_count == 6
         channels_registered = [c[0][0] for c in conn.add_listener.call_args_list]
         assert wake_channel("taskq_test") in channels_registered
         assert events_channel("taskq_test") in channels_registered
         assert worker_channel("taskq_test", str(_WORKER_ID)) in channels_registered
         assert leader_wake_channel("taskq_test") in channels_registered
         assert wf_emit_capacity_channel("taskq_test") in channels_registered
+        assert queue_control_channel("taskq_test") in channels_registered
 
 
 # ---- Fan-out (wake channel) ----------------------------------------------------------------------
@@ -420,13 +422,14 @@ class TestShutdownPath:
 
         await asyncio.wait_for(_runner(), timeout=2.0)
 
-        assert conn.remove_listener.call_count == 5
+        assert conn.remove_listener.call_count == 6
         channels_removed = [c[0][0] for c in conn.remove_listener.call_args_list]
         assert wake_channel("taskq_test") in channels_removed
         assert events_channel("taskq_test") in channels_removed
         assert worker_channel("taskq_test", str(_WORKER_ID)) in channels_removed
         assert wf_emit_capacity_channel("taskq_test") in channels_removed
         assert leader_wake_channel("taskq_test") in channels_removed
+        assert queue_control_channel("taskq_test") in channels_removed
 
         unlisten_calls = [
             c[0][0]

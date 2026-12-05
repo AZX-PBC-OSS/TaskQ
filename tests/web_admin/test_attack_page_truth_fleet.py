@@ -122,8 +122,15 @@ async def counted_fleet(
         await http_client.aclose()
 
 
-def _queue_rows(html: str) -> dict[str, list[str]]:
-    """The overview table's rows as {queue: [cell texts]}, tags stripped."""
+def _queue_rows(html: str) -> tuple[list[str], dict[str, list[str]]]:
+    """The overview table as (header labels, {queue: [cell texts]}).
+
+    Cells are keyed by header label rather than by position: the table grew a
+    State column, and a positional assertion would turn every future column
+    addition into a false failure of the page-truth oracle.
+    """
+    header_text = re.findall(r"<th[^>]*>(.*?)</th>", html, re.S)
+    headers = [re.sub(r"<[^>]+>", "", h).strip() for h in header_text]
     rows: dict[str, list[str]] = {}
     for chunk in re.split(r"<tr\b", html):
         link = re.search(r'href="/queues/([^"?]+)"', chunk)
@@ -132,22 +139,28 @@ def _queue_rows(html: str) -> dict[str, list[str]]:
         queue = link.group(1)
         cells = re.findall(r"<td[^>]*>(.*?)</td>", chunk, re.S)
         rows[queue] = [re.sub(r"<[^>]+>", "", c).strip() for c in cells]
-    return rows
+    return headers, rows
 
 
 async def test_queue_overview_counts_match_the_rows(counted_fleet: httpx.AsyncClient) -> None:
     """Every rendered count equals an independent GROUP BY over the same rows."""
     response = await counted_fleet.get("/queues")
     assert response.status_code == 200
-    rows = _queue_rows(response.text)
+    headers, rows = _queue_rows(response.text)
 
-    conn_by_queue = {"alpha": ["alpha", "3", "2", "1", "4"], "beta": ["beta", "5", "0", "0", "0"]}
-    for queue, expected_cells in conn_by_queue.items():
+    def _cell(queue: str, column: str) -> str:
+        return rows[queue][headers.index(column)]
+
+    conn_by_queue = {
+        "alpha": {"Pending": "3", "Scheduled": "2", "Running": "1", "Failed": "4"},
+        "beta": {"Pending": "5", "Scheduled": "0", "Running": "0", "Failed": "0"},
+    }
+    for queue, expected in conn_by_queue.items():
         assert queue in rows, f"queue {queue} is missing from the overview table"
-        cells = rows[queue]
-        assert cells[:5] == expected_cells, (
-            f"queue {queue}'s rendered counts {cells[:5]} disagree with the "
-            f"database rows {expected_cells[1:]} (page lies, DB truth)"
+        rendered = {column: _cell(queue, column) for column in expected}
+        assert rendered == expected, (
+            f"queue {queue}'s rendered counts {rendered} disagree with the "
+            f"database rows {expected} (page lies, DB truth)"
         )
     # A queue whose rows are all terminal is not a row of zeros: it is
     # absent, and its finished rows inflate no other queue's numbers.

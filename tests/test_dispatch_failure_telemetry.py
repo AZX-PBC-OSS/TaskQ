@@ -175,7 +175,7 @@ async def test_queue_mode_resolution_failure_still_emits_telemetry(
             ["default"],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
 
     metrics = collect_metrics(reader)
@@ -233,7 +233,7 @@ async def test_claimable_probe_failure_still_emits_telemetry(
             ["default"],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
 
     metrics = collect_metrics(reader)
@@ -293,7 +293,7 @@ async def test_pool_acquire_failure_emits_failure_counter(
             ["default"],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
 
     assert counter_value(reader, "taskq.dispatch.failures") >= 1, (
@@ -328,7 +328,7 @@ async def test_pool_wait_stays_out_of_the_query_duration_histogram(
             ["default"],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
 
     assert histogram_points(reader, "taskq.dispatch.duration") == [], (
@@ -380,7 +380,7 @@ async def test_cancelled_acquire_records_wait_not_failure(
             ["default"],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
 
     assert counter_value(reader, "taskq.dispatch.failures") == 0, (

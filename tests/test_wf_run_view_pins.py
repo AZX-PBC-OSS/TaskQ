@@ -478,13 +478,15 @@ class _StubPool:
         return _AcquireCtx(self._conn)
 
 
-class _StrictFifoModeCache:
-    """The queue-mode cache's shape: one strict_fifo queue, never a miss."""
+class _StrictFifoStateCache:
+    """The queue-state cache's shape: one strict_fifo, unpaused queue, never a miss."""
 
-    def resolved_modes(self, queues: list[str]) -> set[str]:
-        return {"strict_fifo"}
+    def resolved_states(self, queues: list[str]) -> dict[str, Any]:
+        from taskq.backend._dispatch import QueueState
 
-    def store(self, modes_by_queue: dict[str, str]) -> None:
+        return {queue: QueueState(mode="strict_fifo", paused=False) for queue in queues}
+
+    def store(self, states_by_queue: object) -> None:
         pass
 
 
@@ -566,7 +568,7 @@ def test_6_the_expired_cursor_mid_expansion_is_a_named_degradation() -> None:
             ["q1"],
             4,
             timedelta(seconds=90),
-            queue_mode_cache=_StrictFifoModeCache(),
+            queue_state_cache=_StrictFifoStateCache(),
             claim_cursor=_ExpiringCursor(),  # type: ignore[arg-type]  # Why: the duck is the contract (bound/advance); the pin's seam.
         )
 

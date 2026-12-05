@@ -117,3 +117,81 @@ def test_stranded_gauge_carries_the_reason_label(gauge_reader: InMemoryMetricRea
         ("ghost", "no_actor_config"): 3,
         ("routed_nowhere", "unserved_queue"): 2,
     }
+
+
+# ── Queue pause: the hold an operator must be able to see ─────────────
+#
+# Pause stops claims, so a paused queue's depth only grows. On depth alone
+# that is indistinguishable from starvation, and every starved/unserved rule
+# fires on a healthy paused queue; these two gauges are the suppression
+# term and the forgotten-pause alarm.
+
+
+@pytest.fixture
+def paused_reader(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemoryMetricReader]:
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    meter = provider.get_meter(obs_mod.INSTRUMENTATION_NAME)
+    monkeypatch.setattr(
+        otel_mod,
+        "_queue_paused_gauge",
+        meter.create_observable_gauge(
+            "taskq.queue.paused",
+            callbacks=[otel_mod._observe_queue_paused],  # pyright: ignore[reportPrivateUsage]  # Why: exercising the production callback is the point of the test.
+        ),
+    )
+    monkeypatch.setattr(
+        otel_mod,
+        "_queue_paused_age_gauge",
+        meter.create_observable_gauge(
+            "taskq.queue.paused_age_seconds",
+            callbacks=[otel_mod._observe_queue_paused_age],  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+        ),
+    )
+    yield reader
+    obs_mod.update_queue_paused_cache({})
+    obs_mod.update_queue_paused_age_cache({})
+
+
+def test_paused_gauge_reports_one_series_per_configured_queue(
+    paused_reader: InMemoryMetricReader,
+) -> None:
+    obs_mod.update_queue_paused_cache({"held": 1, "default": 0})
+    reported = {
+        str(dp.attributes["queue"]): int(dp.value)
+        for dp in _points(paused_reader, "taskq.queue.paused")
+        if dp.attributes
+    }
+    assert reported == {"held": 1, "default": 0}
+
+
+def test_paused_age_is_reported_only_for_paused_queues(
+    paused_reader: InMemoryMetricReader,
+) -> None:
+    """A running queue has no pause age: a 0 series there would read as
+    "just paused", the opposite of the truth and useless as an alarm."""
+    obs_mod.update_queue_paused_age_cache({"held": 4 * 3600.0})
+    reported = {
+        str(dp.attributes["queue"]): float(dp.value)
+        for dp in _points(paused_reader, "taskq.queue.paused_age_seconds")
+        if dp.attributes
+    }
+    assert reported == {"held": 4 * 3600.0}
+
+
+def test_paused_gauges_are_capped_like_the_depth_gauge(
+    paused_reader: InMemoryMetricReader,
+) -> None:
+    """Same partition as taskq.queue.depth: the largest ``cap`` queues keep
+    their series and the rest collapse onto one summed ``_other_`` series,
+    so every queue-keyed gauge shares one label vocabulary and one bound."""
+    flags = {f"q-{i}": (1 if i % 2 else 0) for i in range(_CAP + 30)}
+    obs_mod.update_queue_paused_cache(flags)
+    ages = {name: 60.0 for name, flag in flags.items() if flag}
+    obs_mod.update_queue_paused_age_cache(ages)
+
+    flag_points = _points(paused_reader, "taskq.queue.paused")
+    assert len(flag_points) == _CAP + 1
+    assert sum(int(dp.value) for dp in flag_points if dp.attributes) == sum(flags.values()), (
+        "the capped partition must preserve the reported total"
+    )

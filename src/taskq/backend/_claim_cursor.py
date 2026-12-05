@@ -35,7 +35,7 @@ strict-FIFO renders carry the bound.
 
 Concurrency: one cursor per backend instance; ``advance``/``bound`` are
 synchronous, no awaits, and every mutation is one event-loop step - the
-same discipline as QueueModeCache, no lock.
+same discipline as QueueStateCache, no lock.
 """
 
 from __future__ import annotations

@@ -24,6 +24,7 @@ from taskq.worker.queue_ops import (
     list_queues,
     set_queue_max_concurrent,
     set_queue_mode,
+    set_queue_paused,
 )
 
 pytestmark = pytest.mark.integration
@@ -195,3 +196,81 @@ async def test_relaxed_queue_name_charset_is_still_writable(
         clean_pg_conn, "2024-backfill.eu", "round_robin", schema=module_pg_schema.schema_name
     )
     assert row.name == "2024-backfill.eu"
+
+
+# ── pause / resume ───────────────────────────────────────────────────────
+#
+# The pause state is a timestamp, not a flag, and the two properties an
+# operator depends on are that it UPSERTs (a queue has no row by default) and
+# that a repeated pause keeps the original instant (the age is the alarm).
+
+
+async def test_set_queue_paused_upserts_so_it_works_on_a_fresh_deployment(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    assert await get_queue(clean_pg_conn, "email", schema=schema) is None
+
+    row = await set_queue_paused(clean_pg_conn, "email", True, schema=schema)
+
+    assert row.name == "email" and row.paused_at is not None
+    stored = await get_queue(clean_pg_conn, "email", schema=schema)
+    assert stored is not None and stored.paused_at is not None
+    assert stored.mode == DEFAULT_QUEUE_MODE, "pausing a fresh queue keeps the mode default"
+
+
+async def test_repeated_pause_keeps_the_original_instant(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The pause age is the operator's forgotten-pause alarm; a controller
+    that re-asserts the state every minute must not reset it."""
+    schema = module_pg_schema.schema_name
+    first = await set_queue_paused(clean_pg_conn, "email", True, schema=schema)
+    assert first.paused_at is not None
+
+    second = await set_queue_paused(clean_pg_conn, "email", True, schema=schema)
+
+    assert second.paused_at == first.paused_at
+
+
+async def test_resume_clears_the_pause_and_a_later_pause_stamps_fresh(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    paused = await set_queue_paused(clean_pg_conn, "email", True, schema=schema)
+    assert paused.paused_at is not None
+
+    resumed = await set_queue_paused(clean_pg_conn, "email", False, schema=schema)
+    assert resumed.paused_at is None
+    assert await get_queue(clean_pg_conn, "email", schema=schema) is not None
+
+    repaused = await set_queue_paused(clean_pg_conn, "email", True, schema=schema)
+    assert repaused.paused_at is not None
+    assert repaused.paused_at > paused.paused_at, (
+        "a pause after a resume is a NEW pause; preserving the old instant "
+        "would report an age the hold never had"
+    )
+
+
+async def test_resume_on_a_queue_with_no_row_is_harmless(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A controller replaying "ensure running" must not fail on a queue it
+    never paused."""
+    schema = module_pg_schema.schema_name
+    row = await set_queue_paused(clean_pg_conn, "never-seen", False, schema=schema)
+    assert row.paused_at is None
+
+
+async def test_pause_validation_rejects_a_reserved_queue_name(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    with pytest.raises(ValueError):
+        await set_queue_paused(clean_pg_conn, "taskq:queue:x", True, schema=schema)
+    assert await get_queue(clean_pg_conn, "taskq:queue:x", schema=schema) is None

@@ -224,7 +224,7 @@ def reset_otel_gauge_caches() -> None:
     exists to desynchronize.
 
     Covers the gauge-fed caches (queue depth — including the derived
-    per-status and utilization families — stranded jobs, reservation
+    per-status, utilization, and pause-state/age families — stranded jobs, reservation
     slots, keyed-reclaim pending, sweep success/batch-size stamps, the
     leader lease TTL, jobs-by-status, actor backlog and oldest-pending
     age, oldest-due age, scheduled count, running-lease-expired count,
@@ -271,6 +271,8 @@ def reset_otel_gauge_caches() -> None:
     otel_mod._actor_oldest_running_age_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._queue_depth_by_status_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the queue-depth loop's derived per-status family.
     otel_mod._queue_utilization_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the queue-depth loop's utilization ratios.
+    otel_mod._queue_paused_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the queue-depth loop's pause flags.
+    otel_mod._queue_paused_age_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the queue-depth loop's pause ages.
     otel_mod._cancel_pending_count = None  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - construction state is None ("no data point"), not 0 ("an active claim that no cancel is pending").
     otel_mod._wf_progress_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the wf-progress sampler's per-(workflow, state) counts.
     otel_mod._queue_label_values.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above, the set is iterated only on the emitter thread, so in-place clear is the copy-on-write exemption's exact case.

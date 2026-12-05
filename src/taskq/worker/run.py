@@ -3024,7 +3024,7 @@ def _emit_resolved_capacity_startup_lines(
             continue
 
         queue_cap = (
-            queue_rows.get(stored.queue) or QueueRow(stored.queue, "", None)
+            queue_rows.get(stored.queue) or QueueRow(stored.queue, "", None, None)
         ).max_concurrent
 
         # Layers in reported-precedence order, least first. Ties keep the

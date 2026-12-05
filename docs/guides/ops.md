@@ -491,6 +491,50 @@ exists **refuses to boot** (`ActorConfigDriftList`); set
 `TASKQ_FORCE_UPDATE_ACTOR_CONFIG=true` for exactly one boot. Never leave it set. See
 [workers.md: ActorConfig sync](workers.md#actorconfig-sync).
 
+### Pausing a queue
+
+Pause is the operator's "stop taking new work here" switch, and it is the answer to a
+class of incident that has no other safe remedy: a downstream system is melting down, a shard is
+being migrated, a tenant is suspended pending payment. Cancelling the backlog throws work away;
+scaling workers multiplies the damage. Pausing holds the queue exactly where it is.
+
+```bash
+taskq queues pause email       # stop new claims on `email`
+taskq queues resume email      # start claiming again
+taskq queues get email         # show mode, cap and the pause instant
+```
+
+The same two actions are buttons on the admin UI's `/queues` page.
+
+**What pause does, exactly:**
+
+- **No new claims.** The claim statement itself reads `queues.paused_at`, so every worker stops
+  admitting the queue's jobs on its very next dispatch round. A worker that never heard the
+  control notification (a disabled listener, a dropped NOTIFY) still honours the pause: the
+  column is the authority and the notification is only the latency accelerator.
+- **Running jobs are untouched.** They keep their lease, finish, and record their outcomes. That
+  is the point of pause over cancel: in-flight work drains, queued work waits.
+- **Schedules keep firing.** Cron is a producer, so a paused queue's backlog keeps growing while
+  it is paused. This is deliberate (the work is preserved, not dropped), and it is counted: see
+  `taskq.cron.fired_to_paused_queue` and the `cron fired to paused queue` log line.
+- **Depth stops draining.** A paused queue's `taskq.queue.depth` climbs while `taskq.queue.paused`
+  is `1`. Suppress the queue's starvation alerts on that flag, or the pause itself will page.
+- **Nothing is stranded.** Paused queues stay in `workers.queues`, no new `jobs.stranded` reason
+  exists, and the stranded-jobs detector is not taught about pause: an intentional operator state
+  must not page like a fault.
+
+Pausing a queue that has no `queues` row creates the row (the same UPSERT the mode and cap
+setters use), so `taskq queues pause new-queue` works on a fresh deployment. Repeating the pause
+is harmless and **keeps the original pause instant**, so
+`taskq.queue.paused_age_seconds` reports how long the hold has really been in place rather than
+resetting every time a controller re-asserts it. Alert on that age: a queue paused for hours is
+usually a forgotten pause, and once the pause flag suppresses the starvation rules nothing else
+reports the backlog behind it.
+
+Resuming wakes every worker subscribed to the queue as the row commits, so draining starts
+within the notification's latency rather than at the next poll interval. A worker that missed
+the notification picks the resume up within one queue-state cache TTL (30 s).
+
 ### Starvation: priority and fairness
 
 A deep backlog on one queue starves everything queued behind it, including small, urgent jobs,

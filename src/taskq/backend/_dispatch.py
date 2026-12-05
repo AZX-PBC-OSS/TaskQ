@@ -1,12 +1,12 @@
 """Dispatch operations for PostgresBackend.
 
-``dispatch_batch`` and its queue-mode resolver live here as module-level
+``dispatch_batch`` and its queue-config resolver live here as module-level
 functions.  :class:`~taskq.backend.postgres.PostgresBackend` methods
 are thin wrappers that delegate.
 
-The worker-side :class:`QueueModeCache` also lives here: the resolver it
+The worker-side :class:`QueueStateCache` also lives here: the resolver it
 caches is defined one screen above it, and the queue-writing operator
-seams reach it through :func:`invalidate_queue_mode_caches` rather than
+seams reach it through :func:`invalidate_queue_state_caches` rather than
 holding a backend reference, worker → backend is the correct layer
 direction.
 """
@@ -17,6 +17,7 @@ import time
 import weakref
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID
@@ -28,12 +29,18 @@ from taskq.backend._claim_cursor import ClaimCursor
 from taskq.backend._dispatch_sql import (
     dispatch_batch as dispatch_batch_helper,
 )
-from taskq.backend._protocol import ConnLike, JobId, JobRow
+from taskq.backend._protocol import (
+    ConnLike,
+    JobId,
+    JobRow,
+    _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name rule lives with QueueName; a second copy here would drift from the reservation-namespace ban it encodes.
+)
 from taskq.backend._records import (
     _job_row_from_record,
 )
 from taskq.backend._sql_templates import SqlTemplates
 from taskq.connections import (
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded acquire/release helper; the all-paused resolve rides it so a paused-queue check cannot park on a dead pool connection.
     _bounded_release,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded pool release (bounded reset, never raises); the dispatch round acquires explicitly to time its wait, so it borrows only the release half.
 )
 from taskq.constants import (
@@ -55,35 +62,41 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 __all__ = [
-    "QUEUE_MODE_CACHE_TTL_SECONDS",
-    "QueueModeCache",
+    "QUEUE_STATE_CACHE_TTL_SECONDS",
+    "QueueState",
+    "QueueStateCache",
     "_dispatch_batch",
+    "_paused_queues",
     "_resolve_queue_modes",
-    "invalidate_queue_mode_caches",
+    "invalidate_queue_state_caches",
+    "set_queue_paused",
 ]
 
 
-QUEUE_MODE_CACHE_TTL_SECONDS: Final[float] = 30.0
-"""How long a worker-side queue-mode resolution stays fresh.
+QUEUE_STATE_CACHE_TTL_SECONDS: Final[float] = 30.0
+"""How long a worker-side queue-state resolution stays fresh.
 
-Bounds the trade the cache makes: a mode flip (strict_fifo ↔ round_robin)
-reaches an out-of-band worker within this many seconds, and in exchange
-the per-dispatch-round resolve statement disappears, a notify-driven
-fleet dispatches many times per second, so the round trip it removes is
-paid far more often than the staleness it can cause. A stale mode is a
-bounded fairness degradation, never a correctness one: the strict-FIFO
-variant is the round-robin CTE with no-op fairness ranks, so a batch
-dispatched under a stale strict mode still admits and orders by
-priority/scheduled_at, only cohort interleaving waits out the TTL.
-Deliberately several times the notify fallback poll cadence
-(notify_poll_interval, 5 s at the default): a TTL equal to that cadence
-expires on the same jittered boundary the idle poll arrives on, so about
-half of a fleet's idle polls missed the cache and re-ran the ``queues``
-read. 30 s keeps the resolve off the idle poll path entirely while a
-mode flip still lands inside one dispatch round of the next refill.
+Bounds the trade the cache makes: a queue-config change (a mode flip,
+strict_fifo ↔ round_robin, or a pause/resume) reaches an out-of-band
+worker within this many seconds, and in exchange the per-dispatch-round
+resolve statement disappears, a notify-driven fleet dispatches many
+times per second, so the round trip it removes is paid far more often
+than the staleness it can cause. A stale state is never a correctness
+hole: the dispatch statement itself reads ``queues.paused_at`` (see
+``_dispatch_sql._QUEUE_PAUSED_GATE_SQL``) and a stale mode is a bounded
+fairness degradation, the strict-FIFO variant being the round-robin CTE
+with no-op fairness ranks, so a batch dispatched under a stale strict
+mode still admits and orders by priority/scheduled_at, only cohort
+interleaving waits out the TTL. Deliberately several times the notify
+fallback poll cadence (notify_poll_interval, 5 s at the default): a TTL
+equal to that cadence expires on the same jittered boundary the idle
+poll arrives on, so about half of a fleet's idle polls missed the cache
+and re-ran the ``queues`` read. 30 s keeps the resolve off the idle poll
+path entirely while a change still lands inside one dispatch round of
+the next refill.
 """
 
-_live_queue_mode_caches: "weakref.WeakSet[QueueModeCache]" = weakref.WeakSet()
+_live_queue_state_caches: "weakref.WeakSet[QueueStateCache]" = weakref.WeakSet()
 """Every cache a live backend instance owns, so the queue-ops seam can
 clear them all without holding backend references. Weak: a backend's
 cache must not outlive (or keep alive) the backend that owns it."""
@@ -107,13 +120,31 @@ constant factor, never its depth coupling.
 """
 
 
-class QueueModeCache:
-    """Per-backend-instance TTL cache of resolved queue modes.
+@dataclass(frozen=True, slots=True)
+class QueueState:
+    """One queue's dispatch-relevant configuration.
+
+    ``mode`` orders the round; ``paused`` gates it. One query against the
+    same row resolves both, so the two can never describe different
+    moments.
+    """
+
+    mode: str
+    paused: bool
+
+
+class QueueStateCache:
+    """Per-backend-instance TTL cache of resolved queue configuration.
 
     Owned by one :class:`~taskq.backend.postgres.PostgresBackend`, the
     backend the worker's single dispatch loop dispatches through, so
-    one worker's mode view never couples to another worker sharing the
+    one worker's queue view never couples to another worker sharing the
     process (two workers, two schemas, two backends).
+
+    It is an accelerator, never the authority: ``dispatch_batch`` encloses a
+    round whose every queue is paused, and the dispatch statement's own
+    ``NOT EXISTS ... paused_at`` gate stays the row's truth for any state
+    this cache has not yet observed.
 
     Concurrency: the dispatch loop is single-per-worker, and no method
     here awaits, every mutation is one event-loop step, so entries are
@@ -122,45 +153,45 @@ class QueueModeCache:
     keep an older resolve from repopulating a cleared cache.
 
     Negative caching: a queue with no ``queues`` row is cached as
-    ``strict_fifo`` (the resolver's fallback) with the same TTL, an
-    unconfigured queue must not re-pay the round trip every dispatch,
+    ``strict_fifo``/running (the resolver's fallback) with the same TTL,
+    an unconfigured queue must not re-pay the round trip every dispatch,
     or the commonest deployment (no rows at all, nothing in TaskQ seeds
     them) would get no benefit. A queue configured mid-flight is picked
-    up within the TTL, or immediately in-process via
-    :func:`invalidate_queue_mode_caches`.
+    up within the TTL, or immediately via
+    :func:`invalidate_queue_state_caches`.
     """
 
     def __init__(
         self,
         *,
-        ttl_seconds: float = QUEUE_MODE_CACHE_TTL_SECONDS,
+        ttl_seconds: float = QUEUE_STATE_CACHE_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._ttl_seconds = ttl_seconds
         self._clock = clock
-        self._entries: dict[str, tuple[str, float]] = {}
+        self._entries: dict[str, tuple[QueueState, float]] = {}
         self._generation = 0
-        _live_queue_mode_caches.add(self)
+        _live_queue_state_caches.add(self)
 
-    def resolved_modes(self, queues: list[str]) -> set[str] | None:
-        """The distinct-mode set for *queues* when every queue has a fresh
+    def resolved_states(self, queues: list[str]) -> dict[str, QueueState] | None:
+        """Per-queue state for *queues* when every queue has a fresh
         entry, else ``None``, the caller resolves the whole list through
         the query (the fallback for unknown and expired queues alike) and
         stores the result.
 
-        An empty *queues* list answers ``{"strict_fifo"}`` from the
-        resolver's own empty-list contract, without a query.
+        An empty *queues* list answers ``{}`` from the resolver's own
+        empty-list contract, without a query.
         """
         if not queues:
-            return {"strict_fifo"}
+            return {}
         now = self._clock()
-        modes: set[str] = set()
+        states: dict[str, QueueState] = {}
         for queue in queues:
             entry = self._entries.get(queue)
             if entry is None or now - entry[1] >= self._ttl_seconds:
                 return None
-            modes.add(entry[0])
-        return modes
+            states[queue] = entry[0]
+        return states
 
     @property
     def generation(self) -> int:
@@ -169,11 +200,11 @@ class QueueModeCache:
 
     def store(
         self,
-        modes_by_queue: dict[str, str],
+        states_by_queue: dict[str, QueueState],
         *,
         expected_generation: int | None = None,
     ) -> None:
-        """Record freshly resolved per-queue modes, stamped now.
+        """Record freshly resolved per-queue state, stamped now.
 
         Merges rather than replaces: a backend dispatching different
         queue lists keeps each list's entries without the others wiping
@@ -183,8 +214,8 @@ class QueueModeCache:
         if expected_generation is not None and expected_generation != self._generation:
             return
         now = self._clock()
-        for queue, mode in modes_by_queue.items():
-            self._entries[queue] = (mode, now)
+        for queue, state in states_by_queue.items():
+            self._entries[queue] = (state, now)
 
     def clear(self) -> None:
         """Drop every entry and invalidate any resolve already in flight."""
@@ -192,21 +223,58 @@ class QueueModeCache:
         self._entries.clear()
 
 
-def invalidate_queue_mode_caches() -> int:
-    """Clear every live queue-mode cache in this process.
+def invalidate_queue_state_caches() -> int:
+    """Clear every live queue-state cache in this process.
 
     Called wherever this process writes the ``queues`` table (queue ops,
-    actor-queue moves, and actor deregistration's queue purge): the
-    process that changed a mode must not keep serving it stale for a TTL.
-    Returns the number of caches cleared,
-    zero in a CLI-only process with no live backends, which is the
-    common case (operators usually run queue ops out of process).
+    actor-queue moves, and actor deregistration's queue purge) and by the
+    queue-control listener on every queue-config notification: the process
+    that changed a queue must not keep serving it stale for a TTL.
+    Returns the number of caches cleared, zero in a CLI-only process with
+    no live backends, which is the common case (operators usually run
+    queue ops out of process).
     """
     cleared = 0
-    for cache in list(_live_queue_mode_caches):
+    for cache in list(_live_queue_state_caches):
         cache.clear()
         cleared += 1
     return cleared
+
+
+async def _paused_queues(
+    dispatcher_pool: "asyncpg.Pool",
+    queue_state_cache: QueueStateCache,
+    queues: list[str],
+    schema: str,
+    *,
+    acquire_timeout: float | None = None,
+) -> set[str]:
+    """The subset of *queues* whose ``queues`` row is paused.
+
+    Answers from the backend's queue-state cache, resolving against the
+    database only when an entry is missing or stale, so a caller's pause
+    check costs no round trip in the steady state. A resolve failure
+    propagates: a read that cannot answer must not silently report "nothing
+    paused" (hiding a pause) or "everything paused" (withholding claims);
+    either guess would change what a caller does.
+
+    The dispatch round does not call this - it computes the claimable list
+    from the queue-state resolve it already runs on its own connection (see
+    :func:`_dispatch_batch`), so a round never pays a second pool checkout.
+    This is the seam for callers and for the in-memory twin's comparison.
+    """
+    if not queues:
+        return set()
+    states = queue_state_cache.resolved_states(queues)
+    if states is None:
+        generation = queue_state_cache.generation
+        async with _bounded_checkout(
+            dispatcher_pool, "paused_queues", acquire_timeout=acquire_timeout
+        ) as conn:
+            states_by_queue = await _resolve_queue_states_by_queue(conn, queues, schema)
+        queue_state_cache.store(states_by_queue, expected_generation=generation)
+        states = states_by_queue
+    return {queue for queue, state in states.items() if state.paused}
 
 
 async def _dispatch_batch(
@@ -220,7 +288,7 @@ async def _dispatch_batch(
     limit: int,
     lock_lease: timedelta,
     *,
-    queue_mode_cache: QueueModeCache | None = None,
+    queue_state_cache: QueueStateCache | None = None,
     claim_cursor: ClaimCursor | None = None,
 ) -> list[JobRow]:
     """Dispatch up to *limit* pending jobs from *queues*.
@@ -233,7 +301,7 @@ async def _dispatch_batch(
     emitted here to make the mode selection observable when queues are
     mixed unintentionally.
 
-    *queue_mode_cache* is the backend's worker-side mode cache: a hit
+    *queue_state_cache* is the backend's worker-side queue-state cache: a hit
     removes the resolve statement from this round entirely. The
     miss path re-resolves through the query and refills the cache.
     ``None`` keeps the pre-cache contract, resolve on every call, for
@@ -269,7 +337,12 @@ async def _dispatch_batch(
     # cursor binds the round at its own high-water mark, and any queue's
     # rows below the round's bound strand for at most one jitter reset
     # (the bounded trade backend/_claim_cursor.py documents).
-    _round_queues = set(queues)
+    # The queues whose cursor this round may advance: the CLAIMABLE ones
+    # (settled below, once the round's paused set is known). A paused queue
+    # is not polled, so a re-pended row carrying its label must not move its
+    # high-water mark - that would strand the queue's older rows after a
+    # resume until the jitter reset.
+    _round_queues: set[str] = set()
     # Autocommit, deliberately: the claim is one atomic UPDATE … RETURNING
     # whose row locks end with the statement, and nothing else in the round
     # needs a shared snapshot, the mode resolve and the claimable probe are
@@ -315,39 +388,64 @@ async def _dispatch_batch(
     record_pool_acquire_duration(queue_attr, time.monotonic() - acquire_started)
     try:
         try:
-            queue_modes = (
-                queue_mode_cache.resolved_modes(queues) if queue_mode_cache is not None else None
+            states_by_queue = (
+                queue_state_cache.resolved_states(queues) if queue_state_cache is not None else None
             )
-            if queue_modes is None:
+            if states_by_queue is None:
                 resolve_generation = (
-                    queue_mode_cache.generation if queue_mode_cache is not None else None
+                    queue_state_cache.generation if queue_state_cache is not None else None
                 )
-                # Mode resolution runs before the dispatch CTE is issued, so
-                # a failure here never reaches the dispatch helper's own
-                # telemetry. Recording the round here keeps the whole
-                # failure class visible: a producer whose every round dies
-                # resolving modes is otherwise silent on every metric, and
-                # reads exactly like a pod polling an idle queue.
+                # Queue-state resolution (mode AND pause) runs before the
+                # dispatch CTE is issued, so a failure here never reaches the
+                # dispatch helper's own telemetry. Recording the round here
+                # keeps the whole failure class visible: a producer whose
+                # every round dies resolving queue state is otherwise silent
+                # on every metric, and reads exactly like a pod polling an
+                # idle queue.
                 resolve_started = time.monotonic()
                 try:
-                    modes_by_queue = await _resolve_queue_modes_by_queue(conn, queues, schema)
+                    states_by_queue = await _resolve_queue_states_by_queue(conn, queues, schema)
                 except Exception:
                     record_dispatch_duration(queue_attr, time.monotonic() - resolve_started)
                     record_dispatch_failure(queue_attr)
                     raise
-                if queue_mode_cache is not None:
-                    queue_mode_cache.store(
-                        modes_by_queue,
+                if queue_state_cache is not None:
+                    queue_state_cache.store(
+                        states_by_queue,
                         expected_generation=resolve_generation,
                     )
-                # An empty queue list resolves to the strict variant (the
-                # resolver's own empty-list contract); every non-empty
-                # list yields at least one entry.
-                queue_modes = set(modes_by_queue.values()) or {"strict_fifo"}
+            # The round's CLAIMABLE queues: the same resolve that picks the SQL
+            # variant also carries each queue's pause flag, so the round hands
+            # the statement only the unpaused names (a paused queue's index
+            # range is never entered at all) and ends an all-paused round
+            # without issuing a claim. Both are accelerators over the
+            # statement's own `queues.paused_at` gate, which stays the
+            # authority for a queue this process has not observed yet.
+            claimable_queues = (
+                [queue for queue in queues if not states_by_queue[queue].paused] if queues else []
+            )
+            _round_queues = set(claimable_queues)
+            if queues and not claimable_queues:
+                # Debug, not info: an idle all-paused worker polls at the same
+                # cadence an idle unpaused one does, so info here would be the
+                # same per-poll noise the empty-round dispatch log avoids.
+                logger.debug(
+                    "dispatch-skipped-all-paused",
+                    queues=queues,
+                    worker_id=str(worker_id),
+                )
+                return []
+            # Only queues actually polled participate in the mode decision.
+            # A paused round-robin row must not change a running strict-FIFO
+            # round or disable its claim cursor. The empty-list fallback is
+            # the resolver's own strict-FIFO contract.
+            queue_modes = {states_by_queue[queue].mode for queue in claimable_queues} or {
+                "strict_fifo"
+            }
             if len(queue_modes) > 1:
                 logger.debug(
                     "dispatch-mixed-queue-modes",
-                    queues=queues,
+                    queues=claimable_queues,
                     modes=sorted(queue_modes),
                     selected_sql="round_robin",
                 )
@@ -361,7 +459,9 @@ async def _dispatch_batch(
                 # exists for them; see DISPATCH_STRICT_FIFO_CURSOR_SQL).
                 round_bound: UUID | None = None
                 if claim_cursor is not None and "round_robin" not in queue_modes:
-                    bounds = [b for q in queues if (b := claim_cursor.bound(q)) is not None]
+                    bounds = [
+                        b for q in claimable_queues if (b := claim_cursor.bound(q)) is not None
+                    ]
                     round_bound = min(bounds) if bounds else None
                 if round_bound is not None:
                     sql_stmt = sql.dispatch_strict_fifo_cursor
@@ -380,7 +480,7 @@ async def _dispatch_batch(
                 records = await dispatch_batch_helper(
                     conn,
                     sql=sql_stmt,
-                    queues=queues,
+                    queues=claimable_queues,
                     limit_n=limit,
                     worker_id=worker_id,
                     lock_lease=lock_lease,
@@ -414,10 +514,12 @@ async def _dispatch_batch(
                         # locked-out window and burn its expansion budget
                         # re-claiming the same bounded set.
                         probe_rows = await conn.fetch(
-                            sql.dispatch_claimable_probe_cursor, queues, round_bound
+                            sql.dispatch_claimable_probe_cursor, claimable_queues, round_bound
                         )
                     else:
-                        probe_rows = await conn.fetch(sql.dispatch_claimable_probe, queues)
+                        probe_rows = await conn.fetch(
+                            sql.dispatch_claimable_probe, claimable_queues
+                        )
                 except Exception:
                     record_dispatch_duration(queue_attr, time.monotonic() - probe_started)
                     record_dispatch_failure(queue_attr)
@@ -428,7 +530,7 @@ async def _dispatch_batch(
                 oversample = dispatch_oversample * (2**expansions)
                 logger.debug(
                     "dispatch-window-expansion",
-                    queues=queues,
+                    queues=claimable_queues,
                     expansion=expansions,
                     oversample=oversample,
                 )
@@ -587,14 +689,60 @@ async def _fail_corrupt_claimed_row(
     )
 
 
-async def _resolve_queue_modes_by_queue(
+async def set_queue_paused(
+    conn: ConnLike,
+    name: str,
+    paused: bool,
+    *,
+    schema: str,
+) -> asyncpg.Record:
+    """Pause (or resume) *name*'s queue row, creating it if absent.
+
+    Returns the stored row (``name, mode, max_concurrent, paused_at``).
+    UPSERT for the same reason every other queue setter is one: nothing in
+    TaskQ seeds the ``queues`` table, so a plain UPDATE is a silent no-op on
+    any queue an operator has never configured.
+
+    A repeated pause preserves the original instant: an operator controller
+    that re-asserts `paused` every minute must not keep the forgotten-pause
+    age reset at one minute, because that age is the whole point of storing
+    a timestamp instead of a flag. Resume clears it.
+
+    The operator-grade seam: it validates *name* through the same rule the
+    rest of TaskQ applies to a queue name, and it invalidates every live
+    queue-state cache in this process so the next dispatch round re-reads
+    the row. Both obligations belong HERE rather than to each caller: the
+    admin UI, the CLI and the protocol seam all write this one row, and a
+    caller that forgot to invalidate would keep its own dispatch loop on the
+    pre-write state for a whole TTL.
+    """
+    _validate_queue_name(name)
+    row = await conn.fetchrow(
+        f'INSERT INTO "{schema}".queues (name, paused_at) VALUES '  # Why: schema validated by the caller against _IDENT_RE; values are $n-bound.
+        "($1, CASE WHEN $2::boolean THEN clock_timestamp() ELSE NULL END) "
+        "ON CONFLICT (name) DO UPDATE SET "
+        "paused_at = CASE "
+        "WHEN $2::boolean AND queues.paused_at IS NOT NULL THEN queues.paused_at "
+        "WHEN $2::boolean THEN clock_timestamp() "
+        "ELSE NULL END, "
+        "updated_at = clock_timestamp() "
+        "RETURNING name, mode, max_concurrent, paused_at",
+        name,
+        paused,
+    )
+    assert row is not None  # RETURNING on an upsert always yields a row
+    invalidate_queue_state_caches()
+    return row
+
+
+async def _resolve_queue_states_by_queue(
     conn: ConnLike,
     queues: list[str],
     schema: str,
-) -> dict[str, str]:
-    """Per-queue modes for exactly *queues*, unknown queues defaulting to
-    ``strict_fifo``, the shared query core for the set-returning public
-    resolver and the cache fill.
+) -> dict[str, QueueState]:
+    """Per-queue state for exactly *queues*, unknown queues defaulting to
+    ``strict_fifo``/running, the shared query core for the state cache and
+    the all-paused check.
 
     *schema* is re-validated here rather than trusted from the caller:
     it is interpolated into SQL (asyncpg cannot bind identifiers), and
@@ -607,11 +755,25 @@ async def _resolve_queue_modes_by_queue(
     if not queues:
         return {}
     rows = await conn.fetch(
-        f'SELECT name, mode FROM "{schema}".queues WHERE name = ANY($1)',  # Why: schema re-validated against _IDENT_RE immediately above; asyncpg cannot bind identifiers as parameters.
+        f'SELECT name, mode, paused_at FROM "{schema}".queues WHERE name = ANY($1)',  # Why: schema re-validated against _IDENT_RE immediately above; asyncpg cannot bind identifiers as parameters.
         queues,
     )
-    modes_by_queue: dict[str, str] = {r["name"]: r["mode"] for r in rows}
-    return {q: modes_by_queue.get(q, "strict_fifo") for q in queues}
+    states_by_queue: dict[str, QueueState] = {
+        r["name"]: QueueState(mode=r["mode"], paused=r["paused_at"] is not None) for r in rows
+    }
+    return {q: states_by_queue.get(q, QueueState(mode="strict_fifo", paused=False)) for q in queues}
+
+
+async def _resolve_queue_modes_by_queue(
+    conn: ConnLike,
+    queues: list[str],
+    schema: str,
+) -> dict[str, str]:
+    """Per-queue modes for exactly *queues*, unknown queues defaulting to
+    ``strict_fifo``, the set-returning public resolver's query core.
+    """
+    states_by_queue = await _resolve_queue_states_by_queue(conn, queues, schema)
+    return {queue: state.mode for queue, state in states_by_queue.items()}
 
 
 async def _resolve_queue_modes(

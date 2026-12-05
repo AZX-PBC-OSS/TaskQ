@@ -140,6 +140,7 @@ from taskq.worker.queue_ops import (
     list_queues,
     set_queue_max_concurrent,
     set_queue_mode,
+    set_queue_paused,
 )
 from taskq.worker.run import worker_main as _worker_main
 
@@ -2789,7 +2790,8 @@ def workgroup_validate(
 
 def _print_queue_row(row: QueueRow) -> None:
     cap = "unlimited" if row.max_concurrent is None else str(row.max_concurrent)
-    typer.echo(f"{row.name}  mode={row.mode}  max_concurrent={cap}")
+    state = "running" if row.paused_at is None else f"paused_since={row.paused_at.isoformat()}"
+    typer.echo(f"{row.name}  mode={row.mode}  max_concurrent={cap}  state={state}")
 
 
 @queues_app.command("list")
@@ -2921,6 +2923,53 @@ async def _queues_set_max_concurrent(
             raise typer.Exit(code=1) from exc
     finally:
         await close_conn_bounded(conn, "queues-set-max-concurrent", CLOSE_TIMEOUT_SECS)
+    _print_queue_row(row)
+
+
+@queues_app.command("pause")
+def queues_pause(
+    name: Annotated[str, typer.Argument(help="Queue name.")],
+) -> None:
+    """Pause a queue: stop new claims, leave running jobs alone.
+
+    Paused work stays queued (cron keeps producing onto a paused queue), so a
+    long pause grows the backlog rather than dropping it. Takes effect on the
+    next dispatch round in every worker: the claim statement reads the pause
+    column itself, and the queue-control notification empties each worker's
+    cached view immediately. Creates the queue's row if it has none.
+
+    Re-asserting a pause is harmless and keeps the original pause instant, so
+    the reported pause age stays truthful under a controller that keeps the
+    state applied.
+    """
+    settings = TaskQSettings.load()
+    asyncio.run(_queues_set_paused(settings, name, True))
+
+
+@queues_app.command("resume")
+def queues_resume(
+    name: Annotated[str, typer.Argument(help="Queue name.")],
+) -> None:
+    """Resume a paused queue: claiming restarts on the next dispatch round.
+
+    Every worker listening on the schema's queue-control channel wakes as the
+    resume commits, so draining starts within the notification's latency
+    rather than at the next poll interval.
+    """
+    settings = TaskQSettings.load()
+    asyncio.run(_queues_set_paused(settings, name, False))
+
+
+async def _queues_set_paused(settings: TaskQSettings, name: str, paused: bool) -> None:
+    conn = await _connect_pg(settings)
+    try:
+        try:
+            row = await set_queue_paused(conn, name, paused, schema=settings.schema_name)
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from exc
+    finally:
+        await close_conn_bounded(conn, "queues-pause", CLOSE_TIMEOUT_SECS)
     _print_queue_row(row)
 
 

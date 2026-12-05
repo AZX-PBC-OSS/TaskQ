@@ -39,7 +39,7 @@ from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
-from taskq.testing.otel import setup_tracer
+from taskq.testing.otel import counter_data_points, setup_meter, setup_tracer
 from taskq.worker import cron_loop
 from taskq.worker.cron_loop import ActorFirePolicy, tick_cron
 
@@ -217,13 +217,15 @@ def _make_actor_config_row(
     retry_cap: timedelta | None = None,
     retry_backoff: str | None = None,
     retry_jitter: float | None = None,
+    queue_paused: bool = False,
 ) -> _FakeCronRecord:
     """One row of the batched ``actor_config`` ``any($1)`` SELECT result.
 
     The curve scalars default to NULL: a row predating migration
     01.00.18, so the tick resolves them to the enqueue defaults.  A real
     asyncpg Record carries every column the SELECT names, curve columns
-    included, so the fake must too even when it stores NULL."""
+    and the queue-pause join flag included, so the fake must too even
+    when it stores NULL/false."""
     return _FakeCronRecord(
         {
             "actor": actor,
@@ -235,6 +237,7 @@ def _make_actor_config_row(
             "retry_cap": retry_cap,
             "retry_backoff": retry_backoff,
             "retry_jitter": retry_jitter,
+            "queue_paused": queue_paused,
         }
     )
 
@@ -2718,3 +2721,66 @@ async def test_commit_gate_hooks_each_connection_sharing_a_pid(
 
     await first_conn.close()
     await second_conn.close()
+
+
+# ── firing onto a paused queue ─────────────────────────────────────────
+#
+# Pause holds CLAIMS, not production: the schedule keeps firing and its job
+# is enqueued onto the paused queue, so the backlog behind a pause grows by
+# design. That is deliberate, and it is also the shape that reads like a
+# runaway producer on a fire-volume panel - hence the dedicated log event and
+# counter, emitted only after the tick's writes commit.
+
+
+async def test_cron_fire_onto_a_paused_queue_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fire whose actor's queue is paused still enqueues, and reports it."""
+    import structlog
+
+    reader = setup_meter(monkeypatch)
+    row = _make_schedule_row(actor="paused_actor", next_fire_at=_NOW)
+    conn = _FakeCronConn(
+        schedule_rows=[row],
+        actor_config_rows=[
+            _make_actor_config_row(actor="paused_actor", queue="paused_q", queue_paused=True)
+        ],
+    )
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+
+    with structlog.testing.capture_logs() as captured:
+        fired = await _tick(conn, _cron_settings(), backend)
+
+    assert fired == 1, "a paused queue must not stop the schedule from firing"
+    reports = [e for e in captured if e["event"] == "cron fired to paused queue"]
+    assert len(reports) == 1, (
+        "a fire onto a paused queue is invisible without this event; a paused "
+        "queue's cron-fed backlog growing is otherwise indistinguishable from a "
+        "runaway producer"
+    )
+    assert reports[0]["kind"] == "cron_fired_to_paused_queue"
+    assert reports[0]["queue"] == "paused_q"
+    assert reports[0]["actor"] == "paused_actor"
+    counter = counter_data_points(reader, "taskq.cron.fired_to_paused_queue")
+    assert [(point.attributes["actor"], point.value) for point in counter if point.attributes] == [
+        ("paused_actor", 1)
+    ]
+
+
+async def test_cron_fire_onto_a_running_queue_is_not_reported() -> None:
+    """The report is specific to pause: an ordinary fire logs the plain
+    ``cron fired`` event and nothing else."""
+    import structlog
+
+    row = _make_schedule_row(actor="running_actor", next_fire_at=_NOW)
+    conn = _FakeCronConn(
+        schedule_rows=[row],
+        actor_config_rows=[_make_actor_config_row(actor="running_actor", queue="running_q")],
+    )
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+
+    with structlog.testing.capture_logs() as captured:
+        await _tick(conn, _cron_settings(), backend)
+
+    assert [e for e in captured if e["event"] == "cron fired to paused queue"] == []
+    assert [e for e in captured if e["event"] == "cron fired"]

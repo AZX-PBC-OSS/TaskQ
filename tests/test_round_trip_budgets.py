@@ -15,7 +15,7 @@ from typing import Any
 from uuid import UUID
 
 from taskq._ids import new_job_id, new_uuid
-from taskq.backend._dispatch import QueueModeCache, _dispatch_batch
+from taskq.backend._dispatch import QueueState, QueueStateCache, _dispatch_batch
 from taskq.backend._enqueue import _enqueue, _enqueue_batch, _enqueue_with_conn
 from taskq.backend._protocol import EnqueueArgs, JobRow
 from taskq.backend._sql_templates import render as render_sql
@@ -194,8 +194,8 @@ def _shape(wire: list[str]) -> list[str]:
 
 
 async def _dispatch(conn: _RecordingConn) -> Any:
-    cache = QueueModeCache()
-    cache.store({_QUEUE: "strict_fifo"})
+    cache = QueueStateCache()
+    cache.store({_QUEUE: QueueState(mode="strict_fifo", paused=False)})
     return await _dispatch_batch(
         _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
         _SQL,
@@ -206,7 +206,7 @@ async def _dispatch(conn: _RecordingConn) -> Any:
         [_QUEUE],
         10,
         _LEASE,
-        queue_mode_cache=cache,
+        queue_state_cache=cache,
     )
 
 

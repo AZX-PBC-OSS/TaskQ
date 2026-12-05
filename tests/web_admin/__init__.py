@@ -189,6 +189,8 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     "SELECT DISTINCT j.queue FROM": [],
     # the queues page's stranded-queue census (the unserved-queue warning)
     "SELECT r.routing_queue AS queue, count(*) AS stranded_count": [],
+    # the queues page's pause-state read (the queues table itself)
+    "SELECT name, paused_at FROM": [],
     # the workers-per-queue census (the queues page's worker counts)
     "SELECT q AS queue, count(*) AS worker_count": [],
     # jobs page: the page-list union

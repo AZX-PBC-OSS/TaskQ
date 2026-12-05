@@ -3,7 +3,7 @@
 Every ``dispatch_batch`` opened its transaction with a queue-mode resolve
 round trip (``SELECT name, mode FROM queues WHERE name = any($1)``) for
 data that changes only through queue ops. The worker-side
-:class:`~taskq.backend._dispatch.QueueModeCache` collapses that per-round
+:class:`~taskq.backend._dispatch.QueueStateCache` collapses that per-round
 statement to a per-TTL resolve. These pins hold the two halves that make
 the collapse safe:
 
@@ -41,8 +41,8 @@ import pytest
 from taskq._ids import new_base62, new_uuid
 from taskq.actor_config_ops import deregister_actor, move_actor_queue
 from taskq.backend._dispatch import (
-    QUEUE_MODE_CACHE_TTL_SECONDS,
-    QueueModeCache,
+    QUEUE_STATE_CACHE_TTL_SECONDS,
+    QueueStateCache,
     _dispatch_batch,
 )
 from taskq.backend._sql_templates import render
@@ -123,7 +123,7 @@ async def _seed_queue(
 
 async def _dispatch(
     pool: _RecordingDispatchPool,
-    cache: QueueModeCache | None,
+    cache: QueueStateCache | None,
     *,
     queues: list[str],
     schema: str = "taskq",
@@ -139,7 +139,7 @@ async def _dispatch(
         queues,
         10,
         timedelta(seconds=30),
-        queue_mode_cache=cache,
+        queue_state_cache=cache,
     )
 
 
@@ -160,7 +160,7 @@ async def test_resolve_runs_once_per_ttl_not_once_per_round(
     await _seed_queue(module_pg_pool, schema, "qm_default")
     clock = _fake_clock()
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=clock.monotonic)
+    cache = QueueStateCache(clock=clock.monotonic)
 
     for _ in range(5):
         await _dispatch(pool, cache, queues=["qm_default"], schema=schema)
@@ -183,7 +183,7 @@ async def test_mode_change_is_picked_up_within_the_ttl(
     await _seed_queue(module_pg_pool, schema, "qm_ttl_flip", mode="strict_fifo")
     clock = _fake_clock()
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=clock.monotonic)
+    cache = QueueStateCache(clock=clock.monotonic)
     tmpl = render(schema)
 
     await _dispatch(pool, cache, queues=["qm_ttl_flip"], schema=schema)
@@ -192,7 +192,7 @@ async def test_mode_change_is_picked_up_within_the_ttl(
     # Out-of-band flip on the real row - invisible to this process until
     # the TTL expires.
     await _seed_queue(module_pg_pool, schema, "qm_ttl_flip", mode="round_robin")
-    clock.advance(timedelta(seconds=QUEUE_MODE_CACHE_TTL_SECONDS + 0.1))
+    clock.advance(timedelta(seconds=QUEUE_STATE_CACHE_TTL_SECONDS + 0.1))
     await _dispatch(pool, cache, queues=["qm_ttl_flip"], schema=schema)
 
     assert pool.resolve_fetches == 2, "an expired entry must re-resolve"
@@ -213,7 +213,7 @@ async def test_idle_poll_cadence_rounds_reuse_one_resolve(
     so a TTL a poll cadence can catch up with (the miss this pins away)
     fails here.
     """
-    assert QUEUE_MODE_CACHE_TTL_SECONDS == 30.0, (
+    assert QUEUE_STATE_CACHE_TTL_SECONDS == 30.0, (
         "the queue-mode cache contract is explicitly 30 seconds; a shorter "
         "TTL can accidentally survive the five-round cadence probe"
     )
@@ -226,7 +226,7 @@ async def test_idle_poll_cadence_rounds_reuse_one_resolve(
     )
     clock = _fake_clock()
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=clock.monotonic)
+    cache = QueueStateCache(clock=clock.monotonic)
 
     for _ in range(5):
         clock.advance(poll_interval)
@@ -239,6 +239,37 @@ async def test_idle_poll_cadence_rounds_reuse_one_resolve(
         "so idle polls miss the cache and re-read the queues table"
     )
     assert pool.dispatch_fetches == 5, "every round must still dispatch"
+
+
+async def test_paused_queue_mode_does_not_select_the_running_round_variant(
+    module_pg_pool: asyncpg.Pool, module_pg_schema: ModulePgSchema
+) -> None:
+    """A paused queue is absent from the round's mode decision as well as
+    its claim list: its round-robin mode must not change how a running
+    strict-FIFO queue dispatches or disable that queue's claim cursor."""
+    schema = module_pg_schema.schema_name
+    running = "qm_running_strict"
+    paused = "qm_paused_round_robin"
+    await _seed_queue(module_pg_pool, schema, running, mode="strict_fifo")
+    await _seed_queue(module_pg_pool, schema, paused, mode="round_robin")
+    await module_pg_pool.execute(
+        f'UPDATE "{schema}".queues SET paused_at = clock_timestamp() WHERE name = $1',  # noqa: S608  # Why: schema is the fixture-derived test identifier; name is $-bound.
+        paused,
+    )
+    pool = _RecordingDispatchPool(module_pg_pool)
+
+    await _dispatch(
+        pool,
+        QueueStateCache(clock=_fake_clock().monotonic),
+        queues=[running, paused],
+        schema=schema,
+    )
+
+    tmpl = render(schema)
+    assert pool.dispatch_sqls == [tmpl.dispatch_strict_fifo], (
+        "a queue the round does not poll must not select the SQL variant; "
+        "the paused round-robin row changed the running strict-FIFO round"
+    )
 
 
 # ── Explicit invalidation at the queue-ops seam ─────────────────────────
@@ -255,7 +286,7 @@ async def test_mode_change_is_picked_up_immediately_after_queue_ops_invalidation
     await _seed_queue(module_pg_pool, schema, "qm_seam", mode="strict_fifo")
     clock = _fake_clock()
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=clock.monotonic)
+    cache = QueueStateCache(clock=clock.monotonic)
     tmpl = render(schema)
 
     await _dispatch(pool, cache, queues=["qm_seam"], schema=schema)
@@ -295,7 +326,7 @@ async def test_invalidation_during_resolve_does_not_restore_a_stale_mode(
         module_pg_pool,
         resolve_pause=(resolve_read, resume_resolve),
     )
-    cache = QueueModeCache(clock=_fake_clock().monotonic)
+    cache = QueueStateCache(clock=_fake_clock().monotonic)
     tmpl = render(schema)
 
     in_flight = asyncio.create_task(_dispatch(pool, cache, queues=[queue], schema=schema))
@@ -337,7 +368,7 @@ async def test_actor_queue_move_invalidates_a_carried_queue_mode(
         "VALUES ('qm_move_actor', 'qm_move_source')",
     )
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=_fake_clock().monotonic)
+    cache = QueueStateCache(clock=_fake_clock().monotonic)
     tmpl = render(schema)
 
     # The absent target negatively caches the strict-FIFO fallback.
@@ -383,7 +414,7 @@ async def test_actor_deregistration_invalidates_a_purged_queue_mode(
         queue,
     )
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=_fake_clock().monotonic)
+    cache = QueueStateCache(clock=_fake_clock().monotonic)
     tmpl = render(schema)
 
     await _dispatch(pool, cache, queues=[queue], schema=schema)
@@ -417,7 +448,7 @@ async def test_unknown_queue_resolves_via_the_query_and_caches_the_fallback(
     schema = module_pg_schema.schema_name
     clock = _fake_clock()
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=clock.monotonic)
+    cache = QueueStateCache(clock=clock.monotonic)
     tmpl = render(schema)
 
     missing = f"qm_missing_{new_base62()}"
@@ -432,7 +463,7 @@ async def test_unknown_queue_resolves_via_the_query_and_caches_the_fallback(
 async def test_without_a_cache_every_round_resolves(
     module_pg_pool: asyncpg.Pool, module_pg_schema: ModulePgSchema
 ) -> None:
-    """queue_mode_cache=None preserves the helper's standalone contract:
+    """queue_state_cache=None preserves the helper's standalone contract:
     resolve per call, exactly the pre-cache behaviour."""
     schema = module_pg_schema.schema_name
     await _seed_queue(module_pg_pool, schema, "qm_nocache")

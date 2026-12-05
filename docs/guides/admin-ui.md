@@ -308,7 +308,7 @@ bound, archive and truncate the table deliberately on your own schedule.
 
 ## Routes
 
-All `GET` routes are read-only HTML pages. `POST` routes (cancel, retry, schedule management, rate-limit reset) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader); the job detail page is linked from any job ID in the lists.
+All `GET` routes are read-only HTML pages. Admin-action `POST` routes are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader); the job detail page is linked from any job ID in the lists.
 
 Every route checks its database connection out with a bound: a checkout that does not arrive within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default 5 s; the pool is exhausted or Postgres is not answering) is answered with `503` and `Retry-After: 2`, and logged as `pool-acquire-timeout` with the pool's occupancy. The query itself is bounded by the pool's `command_timeout` (`taskq ui serve` sets one).
 
@@ -318,7 +318,9 @@ Redirects (302) to `/admin/queues`.
 
 ### `GET /admin/queues`
 
-Queue overview. Lists all queues that have jobs in `pending`, `scheduled`, `running`, or `failed` state. For each queue shows the count of jobs in each of those four statuses, the number of live workers subscribed to it, and a stranded count. The roll-up is capped at 200 queue labels and says so when the cap is reached; there is no pagination.
+Queue overview. Lists all queues that have jobs in `pending`, `scheduled`, `running`, or `failed` state, plus every queue that has a stored `queues` row even when it holds no active jobs (its pause state is the reason an operator opened the page). For each queue shows the count of jobs in each of those four statuses, the number of live workers subscribed to it, a stranded count, and its **State**: `Running`, or `Paused <age>` with the pause instant in the tooltip. The roll-up is capped at 200 queue labels and says so when the cap is reached; there is no pagination.
+
+The **State** column also carries the pause/resume control (`POST /admin/queues/{queue}/pause` and `/resume`, below). It renders read-only when admin actions are disabled on the deployment, like every other mutation control. Pause is intentional operator state and is shown as a neutral badge, never as a fault: it stops new claims while running jobs finish and cron keeps producing onto the queue, so a paused queue's depth climbing is expected, not starvation. See [ops.md: Pausing a queue](ops.md#pausing-a-queue).
 
 The page refreshes with exactly one transport per mode: in real-time mode the htmx poll re-renders the table fragment alone (no full-page meta refresh), so a poll tick costs one fragment request, not a whole-document reload; in polling mode the meta refresh is the page's only refresh and it keeps working without JavaScript — the two never run together (that was the double-fetch).
 
@@ -341,6 +343,14 @@ Queue detail page. Lists jobs in the named queue filtered by `status` (query par
 Returns `400` if `status` is not an allowed value, if only one of `cursor_at` / `cursor_id` is provided, or if the request carries a query parameter the page does not declare (the declared set is exactly the table above).
 
 **The undeclared-filter contract.** FastAPI silently drops query parameters a route does not declare, so a mistyped filter (`actr=` for `actor=`) would render the page 200-unfiltered — the ask ignored without a word. The jobs list, the queues overview, the queue detail page, and the batches pages refuse instead: any query parameter outside the route's declared set is a `400` naming the offending key and what the route accepts. A bookmarked URL or integration carrying an undeclared parameter receives the `400`; remove the stale parameter from the URL.
+
+### `POST /admin/queues/{queue}/pause`
+
+Pauses a queue: new claims stop on every worker's next dispatch round, running jobs finish, and cron keeps producing onto the queue. Creates the queue's `queues` row if it has none, and keeps the original pause instant on a repeated pause (so the state and `taskq.queue.paused_age_seconds` never reset under a controller that re-asserts the hold). The mutation and its `queue.pause` audit row commit in one transaction, so the queue can never change state without the record of who changed it. Returns `403` if `admin_actions_enabled` is `false` (checked before CSRF, so a disabled deployment answers the configuration message) or if the CSRF token is missing/mismatched, `400` if the queue name is not a valid queue name, and redirects (`303`) to `/admin/queues` on success. See [ops.md: Pausing a queue](ops.md#pausing-a-queue).
+
+### `POST /admin/queues/{queue}/resume`
+
+Resumes a paused queue: claiming restarts on the next dispatch round, and every worker subscribed to the queue is woken as the row commits so draining starts immediately rather than at the next poll interval. Audited as `queue.resume` in the same transaction. Same status codes and redirect as pause.
 
 ### `GET /admin/insights`
 

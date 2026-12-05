@@ -69,6 +69,7 @@ from taskq.testing.in_memory import InMemoryBackend
 _SEMANTIC_SEAMS: dict[str, str] = {
     "dispatch_batch": "tests/test_in_memory_dispatch_parity.py",
     "cancel_where": "tests/test_in_memory_dispatch_parity.py",
+    "paused_queues": "tests/test_in_memory_dispatch_parity.py",
     "heartbeat_jobs": "tests/test_heartbeat_seam_parity.py",
     "extend_reservation_leases": "tests/test_heartbeat_seam_parity.py",
     "count_pending_jobs_by_queue": "tests/test_children_count_parity.py",
@@ -140,6 +141,14 @@ _NO_SEMANTIC_SURFACE: dict[str, str] = {
     "create_schedule": "caller supplies the schedule row",
     "update_schedule": "keyed single schedule row",
     "delete_schedule": "keyed single schedule row",
+    "set_queue_paused": (
+        "keyed single queue row named by the caller. The two implementations "
+        "differ in HOW they remember the state (PG stores the pause instant, "
+        "the mirror a set), and that difference is unobservable through any "
+        "seam: ``paused_queues`` answers membership, and the pause AGE is a "
+        "PostgreSQL operator/gauge read (taskq.worker.queue_ops, the leader "
+        "sampler) that no backend seam exposes"
+    ),
     "event_prune_watermark": (
         "scalar watermark read: both backends return the int "
         "pruned-through id - in memory from ``_events_pruned_through`` "

@@ -595,7 +595,10 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # replaces the insert-wake function so an unclaimable pending row
         # (deps_pending > 0, or the __flow__ root) notifies nobody; 48_01
         # adds the dead-letter episode table and its partial indexes, 48_02
-        # installs the capture/reopen triggers (catalog-only, no jobs scan).
+        # installs the capture/reopen triggers (catalog-only, no jobs scan);
+        # 49_01 adds the queue pause timestamp (a metadata-only ADD COLUMN on
+        # the tiny queues table), 49_02 installs the queue-control notify
+        # trigger (catalog-only, no jobs scan).
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
@@ -626,6 +629,8 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.47_01:pre",
             "01.00.48_01:pre",
             "01.00.48_02:pre",
+            "01.00.49_01:pre",
+            "01.00.49_02:pre",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608

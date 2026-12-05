@@ -167,7 +167,7 @@ async def test_claim_cursor_bounds_selection_identically_on_both_backends(
     """
     import uuid_utils
 
-    from taskq.backend._dispatch import invalidate_queue_mode_caches
+    from taskq.backend._dispatch import invalidate_queue_state_caches
 
     schema = module_pg_schema.schema_name
     pg_backend = clean_jobs_app.backend
@@ -243,7 +243,7 @@ async def test_claim_cursor_bounds_selection_identically_on_both_backends(
             "default",
             "round_robin",
         )
-    invalidate_queue_mode_caches()
+    invalidate_queue_state_caches()
     set_queue_mode(mem_backend, "default", "round_robin")
 
     pg_round3 = await pg_backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
@@ -605,4 +605,313 @@ async def test_handback_of_a_never_claimed_row_switches_to_assignment_routing_on
         f"row must be claimable by the assignment queue's consumers - PG "
         f"claimed {_ids(pg_by_assignment)}, InMemory claimed "
         f"{_ids(mem_by_assignment)}."
+    )
+
+
+# ── Queue pause: the gate and its read seam ────────────────────────────
+
+
+async def test_paused_queues_seam_answers_identically_on_both_backends(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """``paused_queues`` selects a subset of the caller's list, so it owes
+    the two backends the same answer: the paused set is exactly the queues
+    whose pause state each backend's write seam recorded.
+
+    PG reads ``queues.paused_at``; the twin reads its pause set. The
+    comparison is on the returned SET, which is all a caller can observe.
+    """
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    queue_paused = "pq_paused"
+    queue_running = "pq_running"
+    queue_unconfigured = "pq_unconfigured"
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await _setup_pg_queue(conn, schema, queue_paused, "strict_fifo")
+        await _setup_pg_queue(conn, schema, queue_running, "strict_fifo")
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    await pg_backend.set_queue_paused(queue_paused, True)
+    await mem_backend.set_queue_paused(queue_paused, True)
+
+    queues = [queue_paused, queue_running, queue_unconfigured]
+    pg_paused = await pg_backend.paused_queues(queues)
+    mem_paused = await mem_backend.paused_queues(queues)
+
+    assert pg_paused == {queue_paused}, (
+        "PostgresBackend (production) reported the wrong paused set: "
+        f"{sorted(pg_paused)}. Only the queue whose row carries paused_at "
+        "may appear."
+    )
+    assert mem_paused == pg_paused, (
+        "InMemoryBackend diverged on paused_queues: PG reported "
+        f"{sorted(pg_paused)}, InMemory {sorted(mem_paused)}. An unconfigured "
+        "queue is never paused, and a resumed queue must not linger in the "
+        "twin's pause set."
+    )
+
+    await pg_backend.set_queue_paused(queue_paused, False)
+    await mem_backend.set_queue_paused(queue_paused, False)
+    assert await pg_backend.paused_queues(queues) == set()
+    assert await mem_backend.paused_queues(queues) == set()
+
+
+async def test_paused_assignment_queue_withholds_repended_rows_on_either_backend(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """Pause gates the actor's assignment, not merely the row's label."""
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_paused_assignment"
+    assignment_queue = "pause_assignment_off"
+    job_id = new_job_id()
+    args = _args(job_id=job_id, actor=actor, queue="retired_label")
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await _setup_pg_queue(conn, schema, assignment_queue, "strict_fifo")
+        await _ensure_pg_actor(conn, schema, actor, queue=assignment_queue)
+
+    await pg_backend.enqueue(args)
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    mem_backend.register_actor_config(actor=actor, queue=assignment_queue)
+    await mem_backend.enqueue(args)
+    await pg_backend.cancel_where(JobFilter(actor=actor), reason="parity")
+    await mem_backend.cancel_where(JobFilter(actor=actor), reason="parity")
+    assert await pg_backend.retry_job(job_id) is True
+    assert await mem_backend.retry_job(job_id) is True
+    await pg_backend.set_queue_paused(assignment_queue, True)
+    await mem_backend.set_queue_paused(assignment_queue, True)
+
+    pg_paused = await pg_backend.dispatch_batch(new_uuid(), [assignment_queue], 10, _LEASE)
+    mem_paused = await mem_backend.dispatch_batch(new_uuid(), [assignment_queue], 10, _LEASE)
+    assert pg_paused == []
+    assert mem_paused == []
+
+    await pg_backend.set_queue_paused(assignment_queue, False)
+    await mem_backend.set_queue_paused(assignment_queue, False)
+    pg_resumed = await pg_backend.dispatch_batch(new_uuid(), [assignment_queue], 10, _LEASE)
+    mem_resumed = await mem_backend.dispatch_batch(new_uuid(), [assignment_queue], 10, _LEASE)
+    assert _ids(pg_resumed) == [job_id], "the fixture must prove the row was claimable on resume"
+    assert _ids(mem_resumed) == _ids(pg_resumed)
+
+
+async def test_paused_round_robin_queue_does_not_disable_a_running_strict_cursor(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A paused queue's mode must not change the running queue's cursor semantics."""
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_paused_mode_cursor"
+    running_queue = "pause_mode_running_strict"
+    paused_queue = "pause_mode_paused_rr"
+    older_id, newer_id = _anti_correlated_pending_pair()
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await _setup_pg_queue(conn, schema, running_queue, "strict_fifo")
+        await _setup_pg_queue(conn, schema, paused_queue, "round_robin")
+        await _ensure_pg_actor(conn, schema, actor)
+
+    newer = _args(job_id=newer_id, actor=actor, queue=running_queue)
+    await pg_backend.enqueue(newer)
+    mem_backend = await _make_in_memory([newer], round_robin_queues=(paused_queue,))
+    clean_jobs_app.deps.settings.claim_cursor_reset_seconds = 3600.0
+    mem_backend._claim_cursor_reset_seconds = 3600.0
+
+    assert _ids(await pg_backend.dispatch_batch(new_uuid(), [running_queue], 10, _LEASE)) == [
+        newer_id
+    ]
+    assert _ids(await mem_backend.dispatch_batch(new_uuid(), [running_queue], 10, _LEASE)) == [
+        newer_id
+    ]
+    await pg_backend.set_queue_paused(paused_queue, True)
+    await mem_backend.set_queue_paused(paused_queue, True)
+
+    # This row sorts below the cursor the first claim armed. Strict FIFO
+    # defers it until the cursor resets; an erroneous round-robin round
+    # ignores that bound and claims it immediately.
+    older = _args(job_id=older_id, actor=actor, queue=running_queue)
+    await pg_backend.enqueue(older)
+    await mem_backend.enqueue(older)
+    queues = [running_queue, paused_queue]
+    pg_rows = await pg_backend.dispatch_batch(new_uuid(), queues, 10, _LEASE)
+    mem_rows = await mem_backend.dispatch_batch(new_uuid(), queues, 10, _LEASE)
+
+    assert pg_rows == [], "PostgreSQL must retain the running strict queue's cursor bound"
+    assert _ids(mem_rows) == _ids(pg_rows), (
+        "InMemory let the paused round-robin queue disable the running strict "
+        f"queue's cursor: PostgreSQL claimed {_ids(pg_rows)}, InMemory {_ids(mem_rows)}"
+    )
+
+
+async def test_paused_queue_cursor_does_not_bound_a_running_queue(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A mixed round's cursor bound comes only from claimable queues."""
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_paused_cursor_bound"
+    paused_queue = "pause_cursor_bound_off"
+    running_queue = "pause_cursor_bound_on"
+    running_id, paused_id = _anti_correlated_pending_pair()
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await _setup_pg_queue(conn, schema, paused_queue, "strict_fifo")
+        await _setup_pg_queue(conn, schema, running_queue, "strict_fifo")
+        await _ensure_pg_actor(conn, schema, actor)
+
+    args_list = [
+        _args(job_id=running_id, actor=actor, queue=running_queue),
+        _args(job_id=paused_id, actor=actor, queue=paused_queue),
+    ]
+    for args in args_list:
+        await pg_backend.enqueue(args)
+    mem_backend = await _make_in_memory(args_list)
+    clean_jobs_app.deps.settings.claim_cursor_reset_seconds = 3600.0
+    mem_backend._claim_cursor_reset_seconds = 3600.0
+
+    # Arm a high cursor on the queue that is about to pause. The running
+    # queue's older id must remain visible when both names are polled.
+    assert _ids(await pg_backend.dispatch_batch(new_uuid(), [paused_queue], 10, _LEASE)) == [
+        paused_id
+    ]
+    assert _ids(await mem_backend.dispatch_batch(new_uuid(), [paused_queue], 10, _LEASE)) == [
+        paused_id
+    ]
+    await pg_backend.set_queue_paused(paused_queue, True)
+    await mem_backend.set_queue_paused(paused_queue, True)
+
+    queues = [paused_queue, running_queue]
+    pg_rows = await pg_backend.dispatch_batch(new_uuid(), queues, 10, _LEASE)
+    mem_rows = await mem_backend.dispatch_batch(new_uuid(), queues, 10, _LEASE)
+
+    assert _ids(pg_rows) == [running_id]
+    assert _ids(mem_rows) == _ids(pg_rows), (
+        "InMemory let the paused queue's cursor hide a running queue's older "
+        f"row: PostgreSQL claimed {_ids(pg_rows)}, InMemory {_ids(mem_rows)}"
+    )
+
+
+async def test_assignment_routed_claim_does_not_advance_a_paused_labels_cursor(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A paused label earns no cursor when its row claims by assignment.
+
+    Advancing that cursor would defer the label's older producer-placed rows
+    after resume, even though no consumer polled the label while it was
+    paused. Both backends must therefore admit the older row on resume.
+    """
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_paused_label_cursor"
+    paused_label = "pause_cursor_label"
+    assignment_queue = "pause_cursor_assignment"
+    older_id, routed_id = _anti_correlated_pending_pair()
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await _setup_pg_queue(conn, schema, paused_label, "strict_fifo")
+        await _setup_pg_queue(conn, schema, assignment_queue, "strict_fifo")
+        await _ensure_pg_actor(conn, schema, actor, queue=assignment_queue)
+
+    routed = _args(job_id=routed_id, actor=actor, queue=paused_label)
+    await pg_backend.enqueue(routed)
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    mem_backend.register_actor_config(actor=actor, queue=assignment_queue)
+    await mem_backend.enqueue(routed)
+
+    # Hand back only the newer row. Its stale label remains paused_label, but
+    # assignment routing now claims it through assignment_queue.
+    assert (await pg_backend.cancel_where(JobFilter(actor=actor), reason="parity")).cancelled_ids
+    assert await pg_backend.retry_job(routed_id) is True
+    assert (await mem_backend.cancel_where(JobFilter(actor=actor), reason="parity")).cancelled_ids
+    assert await mem_backend.retry_job(routed_id) is True
+
+    older = _args(job_id=older_id, actor=actor, queue=paused_label)
+    await pg_backend.enqueue(older)
+    await mem_backend.enqueue(older)
+    await pg_backend.set_queue_paused(paused_label, True)
+    await mem_backend.set_queue_paused(paused_label, True)
+    clean_jobs_app.deps.settings.claim_cursor_reset_seconds = 3600.0
+    mem_backend._claim_cursor_reset_seconds = 3600.0
+
+    queues = [paused_label, assignment_queue]
+    pg_routed = await pg_backend.dispatch_batch(new_uuid(), queues, 10, _LEASE)
+    mem_routed = await mem_backend.dispatch_batch(new_uuid(), queues, 10, _LEASE)
+    assert _ids(pg_routed) == [routed_id]
+    assert _ids(mem_routed) == _ids(pg_routed)
+
+    await pg_backend.set_queue_paused(paused_label, False)
+    await mem_backend.set_queue_paused(paused_label, False)
+    pg_resumed = await pg_backend.dispatch_batch(new_uuid(), queues, 10, _LEASE)
+    mem_resumed = await mem_backend.dispatch_batch(new_uuid(), queues, 10, _LEASE)
+
+    assert _ids(pg_resumed) == [older_id], (
+        "PostgreSQL must not advance a paused label's cursor when the claim "
+        "arrived through the actor's running assignment queue"
+    )
+    assert _ids(mem_resumed) == _ids(pg_resumed), (
+        "InMemory advanced the paused label's cursor on an assignment-routed "
+        "claim, stranding the label's older row after resume; PostgreSQL "
+        f"claimed {_ids(pg_resumed)}, InMemory claimed {_ids(mem_resumed)}"
+    )
+
+
+async def test_paused_queue_claims_nothing_on_either_backend(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A paused queue stops new claims on both backends, and every other
+    queue in the round keeps claiming.
+
+    The paused gate is a SELECTION change at the dispatch seam, which is
+    exactly the class this registry guards: a twin that still walked the
+    paused queue's rows would report work a real worker never claims.
+    """
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_pause_claims"
+    paused_queue = "pause_gate_off"
+    running_queue = "pause_gate_on"
+
+    names: dict[JobId, str] = {}
+    args_list: list[EnqueueArgs] = []
+    for queue in (paused_queue, running_queue):
+        for index in range(2):
+            name = f"{queue}-{index}"
+            job_id = new_job_id()
+            names[job_id] = name
+            args_list.append(_args(job_id=job_id, actor=actor, queue=queue))
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await _setup_pg_queue(conn, schema, paused_queue, "strict_fifo")
+        await _setup_pg_queue(conn, schema, running_queue, "strict_fifo")
+        await _ensure_pg_actor(conn, schema, actor)
+
+    for args in args_list:
+        await pg_backend.enqueue(args)
+    mem_backend = await _make_in_memory(args_list)
+
+    await pg_backend.set_queue_paused(paused_queue, True)
+    await mem_backend.set_queue_paused(paused_queue, True)
+
+    queues = [paused_queue, running_queue]
+    pg_rows = await pg_backend.dispatch_batch(new_uuid(), queues, 10, _LEASE)
+    mem_rows = await mem_backend.dispatch_batch(new_uuid(), queues, 10, _LEASE)
+
+    assert _claimed(pg_rows, names) == {f"{running_queue}-0", f"{running_queue}-1"}, (
+        "PostgresBackend (production) claimed from a paused queue or skipped "
+        f"the running one: {sorted(_claimed(pg_rows, names))}. The pause gate "
+        "is the parity oracle, so re-derive it before trusting the twin."
+    )
+    assert _claimed(mem_rows, names) == _claimed(pg_rows, names), (
+        "InMemoryBackend diverged at the paused-queue gate: PG claimed "
+        f"{sorted(_claimed(pg_rows, names))}, InMemory "
+        f"{sorted(_claimed(mem_rows, names))}. A paused queue stops new "
+        "claims on both backends; a twin that still dispatches its rows is "
+        "greener than production."
     )

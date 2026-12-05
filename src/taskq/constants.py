@@ -55,6 +55,7 @@ __all__ = [
     "PROGRESS_CHANNEL_FMT",
     "PROGRESS_GLOBAL_CHANNEL_FMT",
     "QUEUE_CONCURRENCY_PREFIX",
+    "QUEUE_CONTROL_CHANNEL_FMT",
     "RATE_LIMIT_REDIS_TRANSIENT_RETRY_ATTEMPTS",
     "RATE_LIMIT_REDIS_TRANSIENT_RETRY_BACKOFFS_S",
     "RECLAIM_EVENT_VISIBILITY_DELAY",
@@ -81,6 +82,7 @@ __all__ = [
     "events_channel",
     "progress_channel",
     "progress_global_channel",
+    "queue_control_channel",
     "quote_ident",
     "require_schema",
     "resolve_priority_stamp",
@@ -1044,6 +1046,19 @@ Schema-tagged like every other channel: channels share one database-wide
 namespace.
 """
 
+QUEUE_CONTROL_CHANNEL_FMT: Final[str] = "taskq_qctrl_{schema_tag}"
+"""Format template for the queue-control channel.
+
+Every queue-configuration change (pause, resume, mode, concurrency cap)
+notifies here, with the queue name as the payload, so a worker can drop its
+cached queue state and wake exactly the subscribers that poll that queue.
+Deliberately NOT the fleet events channel: the admin SSE route renders every
+payload on that channel to browsers as a ``state_change`` event.
+Schema-tagged like every other channel: channels share one database-wide
+namespace. The SQL twin in the queue-control trigger (migration
+``01.00.49_02``) derives the same tag from ``TG_TABLE_SCHEMA``.
+"""
+
 LEADER_RESIGNED_EVENT: Final[str] = "leader_resigned"
 """The ``"type"`` discriminator of the leadership wake payload, the same
 JSON ``{"type": ...}`` convention the events channels carry. Receivers
@@ -1356,6 +1371,19 @@ def cron_commit_gate_channel(schema: str) -> str:
     )
 
 
+def queue_control_channel(schema: str) -> str:
+    """Return the queue-control channel for *schema*.
+
+    Every worker subscribes on its existing notify connection, so a pause
+    invalidates its cached queue state and a resume wakes the subscribers
+    that poll the resumed queue without waiting out the poll interval.
+    Raises :class:`ValueError` on an invalid schema identifier.
+    """
+    return _bounded_channel(
+        QUEUE_CONTROL_CHANNEL_FMT.format(schema_tag=schema_channel_tag(schema)), schema=schema
+    )
+
+
 def leader_wake_channel(schema: str) -> str:
     """Return the leadership wake channel for *schema*.
 
@@ -1387,3 +1415,4 @@ def check_channels_fit(schema: str) -> None:
     progress_global_channel(schema)
     cron_commit_gate_channel(schema)
     leader_wake_channel(schema)
+    queue_control_channel(schema)

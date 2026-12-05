@@ -183,7 +183,7 @@ async def _dispatch_with_counting(
         [_QUEUE],
         limit,
         _LEASE,
-        queue_mode_cache=None,
+        queue_state_cache=None,
     )
 
 
