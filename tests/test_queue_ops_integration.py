@@ -273,4 +273,29 @@ async def test_pause_validation_rejects_a_reserved_queue_name(
     schema = module_pg_schema.schema_name
     with pytest.raises(ValueError):
         await set_queue_paused(clean_pg_conn, "taskq:queue:x", True, schema=schema)
+
+
+async def test_pause_preserves_a_non_default_mode_and_cap(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Pausing is a UPSERT on an existing row, so its DO UPDATE arm must touch
+    only the pause columns: an operator who configured round-robin fairness and
+    a concurrency cap must find both intact after a pause and after a resume."""
+    schema = module_pg_schema.schema_name
+    await set_queue_mode(clean_pg_conn, "email", "round_robin", schema=schema)
+    await set_queue_max_concurrent(clean_pg_conn, "email", 7, schema=schema)
+
+    paused = await set_queue_paused(clean_pg_conn, "email", True, schema=schema)
+    assert paused.mode == "round_robin", "a pause reset the queue's ordering mode"
+    assert paused.max_concurrent == 7, "a pause reset the queue's concurrency cap"
+    assert paused.paused_at is not None
+
+    resumed = await set_queue_paused(clean_pg_conn, "email", False, schema=schema)
+    assert resumed.mode == "round_robin" and resumed.max_concurrent == 7
+    assert resumed.paused_at is None
+
+    stored = await get_queue(clean_pg_conn, "email", schema=schema)
+    assert stored is not None
+    assert (stored.mode, stored.max_concurrent, stored.paused_at) == ("round_robin", 7, None)
     assert await get_queue(clean_pg_conn, "taskq:queue:x", schema=schema) is None

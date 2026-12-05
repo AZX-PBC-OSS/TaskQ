@@ -197,6 +197,43 @@ async def test_trigger_resolves_catalog_operators_under_a_decoy_search_path(
         await clean_pg_conn.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
 
 
+async def test_trigger_resolves_catalog_types_under_a_decoy_search_path(
+    module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+) -> None:
+    """An invoker's ``search_path`` carrying a decoy ``text`` domain must not
+    hijack the trigger's local variable declaration either — every type name in
+    ``notify_queue_control()`` must be ``pg_catalog``-qualified."""
+    schema = module_pg_schema.schema_name
+    queue = f"qctrl_decoytype_{new_uuid().hex[:8]}"
+    decoy = f"qctrldecoytype_{new_uuid().hex[:8]}"
+    channel = queue_control_channel(schema)
+
+    await clean_pg_conn.execute(
+        f'CREATE SCHEMA "{decoy}"; '  # Why: decoy name is a generated test identifier.
+        f'CREATE DOMAIN "{decoy}".text AS pg_catalog.text CHECK (false)'
+    )
+    try:
+        # Control: the decoy domain really shadows unqualified `text` under
+        # this search_path, so a pass below cannot be vacuous.
+        with pytest.raises(asyncpg.CheckViolationError, match="text_check"):
+            async with clean_pg_conn.transaction():
+                await clean_pg_conn.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+                await clean_pg_conn.execute("SELECT 'x'::text")
+
+        async with _listening(module_pg_schema.pg_dsn, channel) as (received, arrived):
+            async with clean_pg_conn.transaction():
+                await clean_pg_conn.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+                await set_queue_paused(clean_pg_conn, queue, True, schema=schema)
+            await _wait_for(arrived, received)
+
+        assert received == [queue], (
+            "the trigger did not resolve its variable type through pg_catalog "
+            f"under a hostile search_path: {received!r}"
+        )
+    finally:
+        await clean_pg_conn.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
+
+
 async def test_queue_control_notification_invalidates_and_wakes_the_resumed_queue(
     clean_jobs_app: JobsApp,
     module_pg_schema: ModulePgSchema,
@@ -237,7 +274,18 @@ async def test_queue_control_notification_invalidates_and_wakes_the_resumed_queu
             writer = await asyncpg.connect(module_pg_schema.pg_dsn)
             try:
                 async with writer.transaction():
-                    await set_queue_paused(writer, resumed_queue, False, schema=schema)
+                    # Raw SQL, deliberately: set_queue_paused invalidates this
+                    # process's queue-state caches itself, which would let the
+                    # cache assertion below pass even if the listener callback
+                    # never ran. Only the trigger -> LISTEN -> callback path can
+                    # clear the cache from here. UPSERT because the fixture
+                    # seeds no queues row here (a bare UPDATE would match zero
+                    # rows and fire no trigger at all).
+                    await writer.execute(
+                        f'INSERT INTO "{schema}".queues (name, paused_at) VALUES ($1, NULL) '  # noqa: S608  # Why: schema is the fixture-derived test identifier; the name is bound.
+                        "ON CONFLICT (name) DO UPDATE SET paused_at = NULL",
+                        resumed_queue,
+                    )
             finally:
                 await writer.close()
 

@@ -14,6 +14,16 @@ The `queues` table drives three features that are otherwise unreachable:
   honoured by the next round in every worker whether or not its listener
   heard the queue-control notification.
 
+Pause scope, stated honestly: it gates the **fleet dispatch path**. Work
+claimed through :meth:`Backend.dispatch_batch` -- an ordinary worker's
+round, and a workflow node executed by the fleet
+(``taskq.workflows.run(..., execute=False)``) -- honours it. The default
+in-process workflow driver (``taskq.workflows.run(..., execute=True)``)
+claims its nodes directly in-process and does **not** read
+``queues.paused_at``, so a DAG run on the in-process driver keeps
+advancing while its queue is paused. Gating that path is a product
+decision about mid-DAG pause semantics, not an oversight.
+
 No migration seeds this table and no bootstrap step creates rows; the actor
 queue move separately carries an existing row to its target, and actor
 deregistration can purge an orphaned row. Before this module the only
@@ -218,12 +228,19 @@ async def set_queue_paused(
     deliberately, an operator pausing a queue to protect a downstream system
     wants the upstream work preserved, not dropped.
 
+    "New claims" means the fleet dispatch path: an ordinary worker round and
+    a workflow node the fleet executes (``execute=False``) both claim through
+    ``dispatch_batch`` and both honour this. The default in-process workflow
+    driver (``execute=True``) claims its nodes itself and does not read the
+    column - see the module docstring.
+
     A repeated pause keeps the original instant, so the pause age the admin UI
     and ``taskq.queue.paused_age_seconds`` report never resets under a
-    controller that re-asserts the state; a resume clears it. Workers see the
-    change on the next dispatch round: the column is what the claim statement
-    reads, and the queue-control notification an in-flight fleet receives is
-    only the latency accelerator that empties the local queue-state caches.
+    controller that re-asserts the state; a resume clears it. A pause is
+    honoured on the next dispatch round even without a notification, because
+    the claim statement reads the column. A resume wakes listening workers
+    immediately; if that notification is missed, a warm all-paused cache can
+    withhold the queue until its 30-second TTL forces an authoritative re-read.
     """
     _check_schema(schema)
     _check_queue_name(name)

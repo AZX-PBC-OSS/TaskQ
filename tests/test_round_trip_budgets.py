@@ -229,6 +229,29 @@ async def test_an_empty_dispatch_round_is_claim_then_probe() -> None:
     assert _shape(conn.wire) == ["claim", "probe"]
 
 
+async def test_a_warm_all_paused_round_spends_no_round_trip() -> None:
+    """Every polled queue paused, cache warm: the round ends before the pool
+    checkout, so the budget is zero statements - the cheap end of the same
+    scale the claim/probe pins above measure."""
+    conn = _RecordingConn()
+    cache = QueueStateCache()
+    cache.store({_QUEUE: QueueState(mode="strict_fifo", paused=True)})
+    rows = await _dispatch_batch(
+        _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
+        _SQL,
+        2,
+        5.0,
+        _SCHEMA_LABEL,
+        new_uuid(),
+        [_QUEUE],
+        10,
+        _LEASE,
+        queue_state_cache=cache,
+    )
+    assert rows == []
+    assert conn.wire == [], f"an all-paused round sent {_shape(conn.wire)}"
+
+
 # ── enqueue ───────────────────────────────────────────────────────────────
 
 

@@ -2525,7 +2525,29 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     capacity_rows = await conn.fetch(capacity_sql)
                     due_rows = await conn.fetch(due_depth_sql)
                     by_status_rows = await conn.fetch(by_status_sql)
-                    paused_rows = await conn.fetch(paused_sql)
+                    # The paused-queue gauges: sampled in this same tick (the
+                    # TaskQQueueDepthHigh exclusion and the operator surfaces
+                    # read them beside the depth gauges), behind their own try so
+                    # a failure reading ``queues`` cannot abort the tick and
+                    # freeze the four established depth/worker/utilization
+                    # gauges above. Same isolation the cancel and wf-progress
+                    # reads below take, for the same reason.
+                    try:
+                        paused_rows = await conn.fetch(paused_sql)
+                        update_queue_paused_cache(
+                            {str(row["name"]): int(row["paused"]) for row in paused_rows}
+                        )
+                        update_queue_paused_age_cache(
+                            {
+                                str(row["name"]): float(row["paused_age_seconds"])
+                                for row in paused_rows
+                                if row["paused_age_seconds"] is not None
+                            }
+                        )
+                    except Exception as exc:
+                        _sampler_read_failed(
+                            ctx, "queue_paused", "queue-paused-sampling-failed", exc
+                        )
                     # The durable cancel surface: sampled in this same
                     # tick so a cancel's scrape trace moves on the same
                     # cadence (and the same leader authority) as the
@@ -2586,16 +2608,6 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 update_queue_depth_cache(cache)
                 update_queue_depth_by_status_cache(depth_by_status)
                 update_queue_live_workers_cache(live_workers)
-                update_queue_paused_cache(
-                    {str(row["name"]): int(row["paused"]) for row in paused_rows}
-                )
-                update_queue_paused_age_cache(
-                    {
-                        str(row["name"]): float(row["paused_age_seconds"])
-                        for row in paused_rows
-                        if row["paused_age_seconds"] is not None
-                    }
-                )
                 # All four reads share the tick's connection, so the ratio
                 # describes the same moment its due-depth and live-worker
                 # operands do — a join across ticks would mix a pre-burst

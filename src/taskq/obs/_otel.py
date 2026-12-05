@@ -1545,8 +1545,10 @@ def _observe_capped_per_queue(cache: Mapping[str, float]) -> Iterable[Observatio
     not name order and not first-seen admission -- keeps the largest
     queues, the ones an operator pages on, individually visible past the
     cap. Nothing shared is mutated: `_queue_label_values` stays owned by
-    the job-side instruments. Shared by the queue-depth, live-workers and
-    utilization gauges, which the same sampler tick feeds.
+    the job-side instruments. Shared by every queue-keyed gauge the
+    sampler tick feeds - queue-depth, live-workers, utilization,
+    queue-paused and queue-paused-age - so all five carry one label
+    vocabulary and one bound.
     """
     ranked = sorted(cache.items(), key=lambda item: (-item[1], item[0]))
     admitted = ranked[:_MAX_QUEUE_LABEL_VALUES]
@@ -3060,7 +3062,8 @@ _sweep_timeouts = get_meter().create_counter(
         "and gauge-sampler reads that did not complete for ANY reason (the "
         "sampler sweep_names are queue_depth / backlog_detection / "
         "actor_backlog / reservation_slots / wf_progress / chain_barriers / "
-        "terminal_hooks / cancel_pending / retry_ladder / ratelimit_buckets), "
+        "terminal_hooks / cancel_pending / retry_ladder / ratelimit_buckets / "
+        "queue_paused), "
         "labeled by sweep_name. A non-zero rate means work is being aborted "
         "or going unobserved, not completing slowly."
     ),

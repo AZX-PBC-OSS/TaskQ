@@ -193,6 +193,14 @@ _NAME_MAP: list[tuple[str, str, str]] = [
     ("taskq.jobs.queue_wait_seconds", "taskq_jobs_queue_wait_seconds", "histogram"),  # ends in unit
     ("taskq.jobs.stranded", "taskq_jobs_stranded", "gauge"),
     ("taskq.queue.live_workers", "taskq_queue_live_workers", "gauge"),
+    # The leader-sampled pause pair: the flag the TaskQQueueDepthHigh exclusion
+    # reads and the age of the pause itself.
+    ("taskq.queue.paused", "taskq_queue_paused", "gauge"),
+    (
+        "taskq.queue.paused_age_seconds",
+        "taskq_queue_paused_age_seconds",
+        "gauge",
+    ),  # ends in unit word
     ("taskq.queue.depth_by_status", "taskq_queue_depth_by_status", "gauge"),
     ("taskq.jobs.retrying", "taskq_jobs_retrying", "gauge"),
     ("taskq.jobs.retry_headroom", "taskq_jobs_retry_headroom", "gauge"),
@@ -518,6 +526,16 @@ def _populate_all_instruments(meter: Any) -> None:
         "taskq.queue.live_workers",
         unit="1",
         callbacks=[lambda _: [Observation(1, {"queue": "q"})]],
+    )
+    meter.create_observable_gauge(
+        "taskq.queue.paused",
+        unit="1",
+        callbacks=[lambda _: [Observation(1, {"queue": "q"})]],
+    )
+    meter.create_observable_gauge(
+        "taskq.queue.paused_age_seconds",
+        unit="s",
+        callbacks=[lambda _: [Observation(600.0, {"queue": "q"})]],
     )
     meter.create_observable_gauge(
         "taskq.wf_progress_nodes_total",

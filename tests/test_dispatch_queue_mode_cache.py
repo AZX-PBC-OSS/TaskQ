@@ -37,6 +37,7 @@ from datetime import UTC, datetime, timedelta
 
 import asyncpg
 import pytest
+import structlog
 
 from taskq._ids import new_base62, new_uuid
 from taskq.actor_config_ops import deregister_actor, move_actor_queue
@@ -78,6 +79,7 @@ class _RecordingDispatchPool:
     ) -> None:
         self._pool = pool
         self._resolve_pause = resolve_pause
+        self.acquire_calls = 0
         self.resolve_fetches = 0
         self.dispatch_fetches = 0
         self.dispatch_sqls: list[str] = []
@@ -88,6 +90,7 @@ class _RecordingDispatchPool:
         **kwargs: object,  # Why: asyncpg.Pool.acquire's own kwargs forwarded verbatim.
     ) -> AsyncGenerator[asyncpg.Connection]:
         outer = self
+        self.acquire_calls += 1
         async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]
 
             class _RecordingConn:
@@ -538,3 +541,103 @@ async def test_backend_instances_cache_independently(
         "backend instances couples workers that share a process (two "
         "workers, two schemas) into one mode view"
     )
+
+
+async def test_paused_queues_reads_authoritatively_past_warm_cache(
+    module_pg_pool: asyncpg.Pool, module_pg_schema: ModulePgSchema
+) -> None:
+    """``PostgresBackend.paused_queues`` must read authoritatively from
+    ``queues`` even when ``QueueStateCache`` is warm, matching
+    ``InMemoryBackend``'s exact-read contract after an out-of-band SQL pause."""
+    from taskq.backend.postgres import PostgresBackend
+
+    schema = module_pg_schema.schema_name
+    queue = f"qm_auth_pause_{new_base62()}".lower()
+    await _seed_queue(module_pg_pool, schema, queue)
+    clock = _fake_clock()
+    pool = _RecordingDispatchPool(module_pg_pool)
+
+    class _Deps:
+        dispatcher_pool = pool
+        worker_pool = pool
+        settings = WorkerSettings.load_from_dict(
+            {"pg_dsn": module_pg_schema.pg_dsn, "schema_name": schema}
+        )
+
+    backend = PostgresBackend(  # type: ignore[arg-type]  # Why: stub deps matches BackendDeps structurally.
+        deps=_Deps(),
+        clock=clock,
+        cancellation_grace_period=timedelta(seconds=30),
+        cleanup_grace_period=timedelta(seconds=30),
+    )
+
+    # Warm QueueStateCache with the queue running.
+    await backend.dispatch_batch(
+        worker_id=new_uuid(),
+        queues=[queue],
+        limit=10,
+        lock_lease=timedelta(seconds=30),
+    )
+    assert await backend.paused_queues([queue]) == set()
+
+    # Out-of-band SQL pause (does not invalidate this process's QueueStateCache).
+    await module_pg_pool.execute(
+        f'UPDATE "{schema}".queues SET paused_at = clock_timestamp() WHERE name = $1',  # noqa: S608  # Why: schema is the fixture-derived test identifier; name is $-bound.
+        queue,
+    )
+
+    # Without advancing TTL, paused_queues must see the authoritative DB state.
+    assert await backend.paused_queues([queue]) == {queue}, (
+        "PostgresBackend.paused_queues returned a stale QueueStateCache view "
+        "after an out-of-band SQL pause instead of reading the queues table authoritatively"
+    )
+
+
+async def test_warm_all_paused_round_skips_pool_checkout_and_sql(
+    module_pg_pool: asyncpg.Pool, module_pg_schema: ModulePgSchema
+) -> None:
+    """Once ``QueueStateCache`` is warm and every polled queue is paused,
+    ``_dispatch_batch`` must short-circuit before checking out a pool
+    connection or issuing any SQL, while an unpaused control round still
+    acquires and dispatches."""
+    schema = module_pg_schema.schema_name
+    paused_q = f"qm_all_paused_{new_base62()}".lower()
+    running_q = f"qm_all_running_{new_base62()}".lower()
+    await module_pg_pool.execute(
+        f'INSERT INTO "{schema}".queues (name, paused_at) '  # noqa: S608  # Why: schema is the fixture-derived test identifier; names are $-bound.
+        "VALUES ($1, clock_timestamp()), ($2, NULL) "
+        "ON CONFLICT (name) DO UPDATE SET paused_at = EXCLUDED.paused_at",
+        paused_q,
+        running_q,
+    )
+    clock = _fake_clock()
+    pool = _RecordingDispatchPool(module_pg_pool)
+    cache = QueueStateCache(clock=clock.monotonic)
+
+    # Cold round acquires once to resolve, then short-circuits with zero claim SQL.
+    await _dispatch(pool, cache, queues=[paused_q], schema=schema)
+    assert pool.acquire_calls == 1
+    assert pool.resolve_fetches == 1
+    assert pool.dispatch_fetches == 0
+
+    # Steady-state warm all-paused rounds must not even check out a connection.
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(3):
+            await _dispatch(pool, cache, queues=[paused_q], schema=schema)
+
+    assert [entry["event"] for entry in logs].count("dispatch-skipped-all-paused") == 3, (
+        "a skipped all-paused round must stay observable on the debug line: an "
+        "idle paused worker and an idle running one are otherwise identical in the logs"
+    )
+    assert all(entry["queues"] == [paused_q] for entry in logs if "queues" in entry)
+    assert pool.acquire_calls == 1, (
+        f"expected 0 additional pool checkouts on 3 warm all-paused rounds "
+        f"(total acquire_calls=1), got {pool.acquire_calls}"
+    )
+    assert pool.resolve_fetches == 1
+    assert pool.dispatch_fetches == 0
+
+    # Control: an unpaused queue still checks out a connection and dispatches.
+    await _dispatch(pool, cache, queues=[running_q], schema=schema)
+    assert pool.acquire_calls == 2
+    assert pool.dispatch_fetches == 1

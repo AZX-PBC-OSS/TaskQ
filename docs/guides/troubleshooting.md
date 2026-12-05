@@ -809,6 +809,13 @@ The finding is the diagnosis — that is what `doctor` is for. Re-run it
 after acting to confirm the shape cleared; the single-window verdicts
 become decisive when they persist across windows.
 
+A **paused** queue is reported as `PAUSED`, never as any of the five
+above: a pause stops claims while cron and producers keep filling the
+queue, so depth, oldest-due age and the drain eta all grow by design.
+`doctor` suppresses the starvation, strand, drain and overprovisioning
+arms for it and names the resume command instead, which is why a paused
+queue's growing backlog is never a capacity finding.
+
 ### Fix
 
 - **`STARVED` / `STRANDED WORK`**: the only two levers that add dispatch
@@ -827,6 +834,10 @@ become decisive when they persist across windows.
   budget), or add workers for the actor (raise its `max_concurrent` so
   more fires clear per wave). Those are the only two honest levers; the
   backlog itself is never the thing to delete.
+- **`PAUSED`**: nothing is wrong. `taskq queues resume <queue>` (or the
+  admin UI's Resume control) when the downstream can take work again;
+  the backlog dispatches on its own. See [ops.md: Pausing a
+  queue](ops.md#pausing-a-queue).
 
 ---
 

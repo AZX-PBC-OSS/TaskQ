@@ -4,11 +4,11 @@
 functions.  :class:`~taskq.backend.postgres.PostgresBackend` methods
 are thin wrappers that delegate.
 
-The worker-side :class:`QueueStateCache` also lives here: the resolver it
-caches is defined one screen above it, and the queue-writing operator
-seams reach it through :func:`invalidate_queue_state_caches` rather than
-holding a backend reference, worker → backend is the correct layer
-direction.
+The worker-side :class:`QueueStateCache` also lives here, next to the
+:func:`_resolve_queue_states_by_queue` resolver it caches, and the
+queue-writing operator seams reach it through
+:func:`invalidate_queue_state_caches` rather than holding a backend
+reference, worker → backend is the correct layer direction.
 """
 
 import asyncio
@@ -33,6 +33,7 @@ from taskq.backend._protocol import (
     ConnLike,
     JobId,
     JobRow,
+    QueueMode,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name rule lives with QueueName; a second copy here would drift from the reservation-namespace ban it encodes.
 )
 from taskq.backend._records import (
@@ -129,7 +130,7 @@ class QueueState:
     moments.
     """
 
-    mode: str
+    mode: QueueMode
     paused: bool
 
 
@@ -243,38 +244,38 @@ def invalidate_queue_state_caches() -> int:
 
 async def _paused_queues(
     dispatcher_pool: "asyncpg.Pool",
-    queue_state_cache: QueueStateCache,
     queues: list[str],
     schema: str,
     *,
     acquire_timeout: float | None = None,
 ) -> set[str]:
-    """The subset of *queues* whose ``queues`` row is paused.
+    """The subset of *queues* whose ``queues`` row is paused, read
+    authoritatively from the store on every call.
 
-    Answers from the backend's queue-state cache, resolving against the
-    database only when an entry is missing or stale, so a caller's pause
-    check costs no round trip in the steady state. A resolve failure
-    propagates: a read that cannot answer must not silently report "nothing
-    paused" (hiding a pause) or "everything paused" (withholding claims);
-    either guess would change what a caller does.
+    Deliberately not served from :class:`QueueStateCache`: this is the
+    operator-facing read half of the pause contract, and a caller asking
+    "is this queue paused right now" must not be told the answer this
+    process last observed up to a TTL ago (an out-of-band SQL pause, or a
+    dropped queue-control LISTEN, leaves that cache arbitrarily stale).
+    That is also the in-memory twin's exact-membership contract.
+
+    A resolve failure propagates: a read that cannot answer must not
+    silently report "nothing paused" (hiding a pause) or "everything
+    paused" (withholding claims); either guess would change what a caller
+    does.
 
     The dispatch round does not call this - it computes the claimable list
     from the queue-state resolve it already runs on its own connection (see
-    :func:`_dispatch_batch`), so a round never pays a second pool checkout.
-    This is the seam for callers and for the in-memory twin's comparison.
+    :func:`_dispatch_batch`), so a round never pays a second pool checkout
+    and keeps the cache on its hot path.
     """
     if not queues:
         return set()
-    states = queue_state_cache.resolved_states(queues)
-    if states is None:
-        generation = queue_state_cache.generation
-        async with _bounded_checkout(
-            dispatcher_pool, "paused_queues", acquire_timeout=acquire_timeout
-        ) as conn:
-            states_by_queue = await _resolve_queue_states_by_queue(conn, queues, schema)
-        queue_state_cache.store(states_by_queue, expected_generation=generation)
-        states = states_by_queue
-    return {queue for queue, state in states.items() if state.paused}
+    async with _bounded_checkout(
+        dispatcher_pool, "paused_queues", acquire_timeout=acquire_timeout
+    ) as conn:
+        states_by_queue = await _resolve_queue_states_by_queue(conn, queues, schema)
+    return {queue for queue, state in states_by_queue.items() if state.paused}
 
 
 async def _dispatch_batch(
@@ -302,8 +303,9 @@ async def _dispatch_batch(
     mixed unintentionally.
 
     *queue_state_cache* is the backend's worker-side queue-state cache: a hit
-    removes the resolve statement from this round entirely. The
-    miss path re-resolves through the query and refills the cache.
+    removes the resolve statement from this round entirely, and an all-paused
+    round ends before the pool checkout (nothing left to gate on a connection).
+    The miss path re-resolves through the query and refills the cache.
     ``None`` keeps the pre-cache contract, resolve on every call, for
     standalone callers that want fresh resolution.
 
@@ -343,6 +345,27 @@ async def _dispatch_batch(
     # high-water mark - that would strand the queue's older rows after a
     # resume until the jitter reset.
     _round_queues: set[str] = set()
+    # Queue-state resolution (mode AND pause) rides the cache first, before
+    # the pool checkout is even attempted: a warm all-paused round has
+    # nothing left to say to the database, so it must not check a connection
+    # out, pay a pool-acquire wait, or emit a pool-acquire observation. An
+    # idle paused worker polls at the same cadence an idle running one does,
+    # and a steady-state paused deployment polling forever with zero SQL is
+    # exactly the shape that must stay free.
+    states_by_queue = (
+        queue_state_cache.resolved_states(queues) if queue_state_cache is not None else None
+    )
+    if (
+        states_by_queue is not None
+        and queues
+        and not any(not state.paused for state in states_by_queue.values())
+    ):
+        logger.debug(
+            "dispatch-skipped-all-paused",
+            queues=queues,
+            worker_id=str(worker_id),
+        )
+        return []
     # Autocommit, deliberately: the claim is one atomic UPDATE … RETURNING
     # whose row locks end with the statement, and nothing else in the round
     # needs a shared snapshot, the mode resolve and the claimable probe are
@@ -388,9 +411,6 @@ async def _dispatch_batch(
     record_pool_acquire_duration(queue_attr, time.monotonic() - acquire_started)
     try:
         try:
-            states_by_queue = (
-                queue_state_cache.resolved_states(queues) if queue_state_cache is not None else None
-            )
             if states_by_queue is None:
                 resolve_generation = (
                     queue_state_cache.generation if queue_state_cache is not None else None
@@ -429,6 +449,11 @@ async def _dispatch_batch(
                 # Debug, not info: an idle all-paused worker polls at the same
                 # cadence an idle unpaused one does, so info here would be the
                 # same per-poll noise the empty-round dispatch log avoids.
+                #
+                # Only the cold-cache (or cacheless) round reaches this arm:
+                # the warm all-paused round already returned before the
+                # checkout. The connection was unavoidable here because the
+                # pause state was not known until the resolve ran.
                 logger.debug(
                     "dispatch-skipped-all-paused",
                     queues=queues,
@@ -715,10 +740,17 @@ async def set_queue_paused(
     admin UI, the CLI and the protocol seam all write this one row, and a
     caller that forgot to invalidate would keep its own dispatch loop on the
     pre-write state for a whole TTL.
+
+    *schema* is re-validated here rather than trusted from the caller, the
+    same per-site rule every schema-interpolating helper in this module
+    follows (architecture.md §Key Invariants 4): asyncpg cannot bind an
+    identifier, so the name reaching the SQL below must be checked at the
+    site that interpolates it.
     """
     _validate_queue_name(name)
+    require_schema(schema)
     row = await conn.fetchrow(
-        f'INSERT INTO "{schema}".queues (name, paused_at) VALUES '  # Why: schema validated by the caller against _IDENT_RE; values are $n-bound.
+        f'INSERT INTO "{schema}".queues (name, paused_at) VALUES '  # Why: schema re-validated against _IDENT_RE immediately above; values are $n-bound.
         "($1, CASE WHEN $2::boolean THEN clock_timestamp() ELSE NULL END) "
         "ON CONFLICT (name) DO UPDATE SET "
         "paused_at = CASE "

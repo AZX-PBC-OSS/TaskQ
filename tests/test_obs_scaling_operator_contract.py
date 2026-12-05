@@ -69,6 +69,7 @@ from taskq.worker._leader_shared import (  # pyright: ignore[reportPrivateUsage]
 from taskq.worker._leader_sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: as above, for the templates the sweeps module owns.
     _QUERY_QUEUE_ACTOR_CAPACITY_SQL_TEMPLATE,
     _QUERY_QUEUE_LIVE_WORKERS_SQL_TEMPLATE,
+    _QUERY_QUEUE_PAUSED_SQL_TEMPLATE,
     _queue_utilization,
 )
 
@@ -487,3 +488,29 @@ async def test_sampler_reads_report_the_twin_s_ratio_for_the_same_fleet(
     assert "uncapped" not in gauge and twin["uncapped"]["utilization"] is None
     assert gauge["multi"] > 1 and twin["multi"]["utilization"] > 1
     assert gauge["armed"] == twin["armed"]["utilization"]
+
+
+@pytest.mark.integration
+async def test_paused_sampler_reads_the_queues_table(
+    fleet_env: tuple[Any, str],
+) -> None:
+    """The paused-queue sampler's own rows: a paused queue flags 1 with the age
+    of its pause, a configured running queue flags 0 with NO age (a 0 age would
+    read as "just paused"), and a queue with no ``queues`` row serves no series
+    at all (the unconfigured-queue majority, where the gauge is absent rather
+    than 0 - the fail-safe shape the TaskQQueueDepthHigh exclusion relies on).
+    """
+    conn, schema = fleet_env
+    await conn.execute(
+        f'INSERT INTO "{schema}".queues (name, paused_at) VALUES '
+        "('held', statement_timestamp() - interval '90 seconds'), ('running', NULL)"
+    )
+
+    rows = await conn.fetch(_QUERY_QUEUE_PAUSED_SQL_TEMPLATE.format(schema=schema))
+    by_queue = {str(row["name"]): row for row in rows}
+
+    assert int(by_queue["held"]["paused"]) == 1
+    assert float(by_queue["held"]["paused_age_seconds"]) == pytest.approx(90.0, abs=5.0)
+    assert int(by_queue["running"]["paused"]) == 0
+    assert by_queue["running"]["paused_age_seconds"] is None
+    assert "multi" not in by_queue, "an unconfigured queue must serve no paused series"

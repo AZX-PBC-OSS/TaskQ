@@ -622,7 +622,6 @@ class PostgresBackend:
         assert self._dispatcher_pool is not None, "dispatcher_pool must be set before paused_queues"
         return await _paused_queues(
             self._dispatcher_pool,
-            self._queue_state_cache,
             list(queues),
             self._schema_name,
             acquire_timeout=self._deps.settings.dispatcher_command_timeout,

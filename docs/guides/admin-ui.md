@@ -239,6 +239,8 @@ What is recorded per mutation:
 | `POST /schedules/{id}/run` | `schedule.run` | `schedule` | detail: the enqueued job id |
 | `POST /actors/{actor}/deregister` | `actor.deregister` | `actor` | detail: the `force` / `purge_queue` flags, and the purge's scope (the queue name, whether its definition row was purged, jobs cancelled, schedules disabled, terminal jobs left) |
 | `POST /rate-limits/{bucket}/reset` | `rate_limit.reset` | `rate_limit_bucket` | only when reset is enabled (`TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true`) |
+| `POST /queues/{queue}/pause` | `queue.pause` | `queue` | detail: `paused=true` |
+| `POST /queues/{queue}/resume` | `queue.resume` | `queue` | detail: `paused=false` |
 
 Semantics worth knowing:
 
@@ -254,8 +256,9 @@ Semantics worth knowing:
   512 characters. A buggy or hostile auth dependency therefore cannot write
   an unbounded row, forge a log/page structure, or break the text bind -
   it also cannot block the mutation it arrived on.
-- **Same transaction where possible.** The schedule mutations and actor
-  deregistration write their mutation and audit row in one transaction: an
+- **Same transaction where possible.** The schedule mutations, actor
+  deregistration, and the queue pause/resume routes write their mutation and
+  audit row in one transaction: an
   audit insert that fails rolls the mutation back (pinned against real
   PostgreSQL, including a COMMIT that fails after both statements
   succeeded - both roll back). The job cancel/retry
@@ -350,7 +353,7 @@ Pauses a queue: new claims stop on every worker's next dispatch round, running j
 
 ### `POST /admin/queues/{queue}/resume`
 
-Resumes a paused queue: claiming restarts on the next dispatch round, and every worker subscribed to the queue is woken as the row commits so draining starts immediately rather than at the next poll interval. Audited as `queue.resume` in the same transaction. Same status codes and redirect as pause.
+Resumes a paused queue: every worker listening on the queue-control channel is woken as the row commits, so draining starts within the notification's latency rather than at the next poll interval. A worker that misses the notification picks the resume up when the 30-second queue-state cache TTL expires. Audited as `queue.resume` in the same transaction. Same status codes and redirect as pause.
 
 ### `GET /admin/insights`
 

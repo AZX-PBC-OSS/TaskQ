@@ -2816,7 +2816,7 @@ async def _queues_list(settings: TaskQSettings) -> None:
     if not rows:
         typer.echo(
             "no configured queues (all queues run on defaults: "
-            "mode=strict_fifo, max_concurrent=unlimited)"
+            "mode=strict_fifo, max_concurrent=unlimited, not paused)"
         )
         return
     for row in rows:
@@ -2841,7 +2841,7 @@ async def _queues_get(settings: TaskQSettings, name: str) -> None:
     if row is None:
         typer.echo(
             f"queue {name!r} has no stored row; it runs on defaults "
-            "(mode=strict_fifo, max_concurrent=unlimited). "
+            "(mode=strict_fifo, max_concurrent=unlimited, not paused). "
             "fairness_key has NO effect on a strict_fifo queue."
         )
         return
@@ -2950,11 +2950,12 @@ def queues_pause(
 def queues_resume(
     name: Annotated[str, typer.Argument(help="Queue name.")],
 ) -> None:
-    """Resume a paused queue: claiming restarts on the next dispatch round.
+    """Resume a paused queue: claiming restarts after the state propagates.
 
     Every worker listening on the schema's queue-control channel wakes as the
     resume commits, so draining starts within the notification's latency
-    rather than at the next poll interval.
+    rather than at the next poll interval. A missed notification falls back to
+    the 30-second queue-state cache TTL.
     """
     settings = TaskQSettings.load()
     asyncio.run(_queues_set_paused(settings, name, False))
@@ -2969,7 +2970,9 @@ async def _queues_set_paused(settings: TaskQSettings, name: str, paused: bool) -
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from exc
     finally:
-        await close_conn_bounded(conn, "queues-pause", CLOSE_TIMEOUT_SECS)
+        await close_conn_bounded(
+            conn, "queues-pause" if paused else "queues-resume", CLOSE_TIMEOUT_SECS
+        )
     _print_queue_row(row)
 
 

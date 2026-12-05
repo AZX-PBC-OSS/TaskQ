@@ -187,11 +187,21 @@ def test_paused_gauges_are_capped_like_the_depth_gauge(
     so every queue-keyed gauge shares one label vocabulary and one bound."""
     flags = {f"q-{i}": (1 if i % 2 else 0) for i in range(_CAP + 30)}
     obs_mod.update_queue_paused_cache(flags)
-    ages = {name: 60.0 for name, flag in flags.items() if flag}
+    # The age gauge gets its own over-cap population (every queue paused), since
+    # only half of *flags* is paused and the cap assertion needs an overflow.
+    ages = {f"q-{i}": float(60 + i) for i in range(_CAP + 30)}
     obs_mod.update_queue_paused_age_cache(ages)
 
     flag_points = _points(paused_reader, "taskq.queue.paused")
     assert len(flag_points) == _CAP + 1
     assert sum(int(dp.value) for dp in flag_points if dp.attributes) == sum(flags.values()), (
         "the capped partition must preserve the reported total"
+    )
+
+    age_points = _points(paused_reader, "taskq.queue.paused_age_seconds")
+    assert len(age_points) == _CAP + 1, (
+        "the age series must share the pause gauge's cap and one _other_ bucket"
+    )
+    assert sum(float(dp.value) for dp in age_points if dp.attributes) == pytest.approx(
+        sum(ages.values())
     )

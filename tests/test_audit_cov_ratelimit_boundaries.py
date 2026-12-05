@@ -434,6 +434,15 @@ def test_resolve_queue_modes_by_queue_empty_queues_short_circuits() -> None:
     assert asyncio.run(_resolve_queue_modes_by_queue(None, [], "taskq_test")) == {}  # type: ignore[arg-type]
 
 
+def test_set_queue_paused_refuses_an_invalid_schema() -> None:
+    """Every schema-interpolating helper validates its schema independently
+    (architecture.md §Key Invariants 4), before touching the connection."""
+    from taskq.backend._dispatch import set_queue_paused
+
+    with pytest.raises(ValueError, match="invalid schema identifier"):
+        asyncio.run(set_queue_paused(None, "q", True, schema="bad schema; drop table"))  # type: ignore[arg-type]
+
+
 # ── the keyed bucket publish's failure arm ──────────────────────────────
 
 

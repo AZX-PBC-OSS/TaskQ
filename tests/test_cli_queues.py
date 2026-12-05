@@ -81,7 +81,8 @@ def test_list_on_a_fresh_deployment_reports_defaults_not_an_error(
 ) -> None:
     """No stored rows is the normal state of a fresh deployment: queues are
     implicit and created by enqueueing. The command must say so (and that
-    the defaults are strict_fifo / uncapped), not print nothing."""
+    the defaults are strict_fifo / uncapped / not paused), not print
+    nothing."""
     _patch_conn(monkeypatch, _FakeConn(rows=[]))
 
     result = runner.invoke(app, ["queues", "list"])
@@ -90,6 +91,7 @@ def test_list_on_a_fresh_deployment_reports_defaults_not_an_error(
     assert "no configured queues" in plain_cli_output(result.output)
     assert "strict_fifo" in plain_cli_output(result.output)
     assert "unlimited" in plain_cli_output(result.output)
+    assert "not paused" in plain_cli_output(result.output)
 
 
 def test_list_renders_each_stored_row_with_its_cap(
@@ -128,6 +130,7 @@ def test_get_absent_row_says_the_queue_runs_on_defaults(
     assert result.exit_code == 0
     assert "no stored row" in plain_cli_output(result.output)
     assert "strict_fifo" in plain_cli_output(result.output)
+    assert "not paused" in plain_cli_output(result.output)
     assert "fairness_key has NO effect" in plain_cli_output(result.output)
 
 

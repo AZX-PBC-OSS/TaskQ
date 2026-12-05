@@ -991,12 +991,14 @@ _EMITTER_PROBE = '''
 sweep-abort pair (Postgres aborting a bounded prune batch collides
 with the worker's own retry ladder), the cron skipped-slots counter
 (no live run reaches it: the 1-hour default catch-up window swallows the
-probes' staged 2-minute backlog), and the wf-progress gauge (an
-observable gauge the MAINTENANCE LEADER samples on the admin's surface -
-the worker probes scrape the worker exposition, which never carries it;
-the emission path is the real public update_wf_progress_cache API the
-leader's sampler calls) - families whose emission paths are real public
-API - and dumps the exposition their series actually serve."""
+probes' staged 2-minute backlog), the queue-paused pair (an observable
+gauge the MAINTENANCE LEADER samples from the ``queues`` table, so a
+worker probe with no paused row never carries it), and the wf-progress
+gauge (an observable gauge the MAINTENANCE LEADER samples on the admin's
+surface - the worker probes scrape the worker exposition, which never
+carries it; the emission path is the real public update_wf_progress_cache
+API the leader's sampler calls) - families whose emission paths are real
+public API - and dumps the exposition their series actually serve."""
 
 import asyncio
 import os
@@ -1020,6 +1022,8 @@ from taskq.obs import (  # noqa: E402
     record_lease_renewal_skipped,
     record_sweep_timeout,
     record_sweep_unexpected_error,
+    update_queue_paused_age_cache,
+    update_queue_paused_cache,
     update_wf_progress_cache,
 )
 from taskq.obs import _otel as otel_mod  # noqa: E402
@@ -1034,6 +1038,13 @@ record_cron_skipped_slots("probe_fail_actor", 1)
 # concurrent transaction holding a due row). Driven through the same public
 # hook, so the rule's operand is bound to a name the real emitter serves.
 record_lease_renewal_skipped(1, at_risk=True)
+# the leader's sampler's own write to the queue-paused pair - the caches the
+# observable gauges read out. One pause-flag sample per queue (a running queue
+# carries 0, not an absent series) plus the age of the paused one, which is
+# the state a stale-cache dispatch window and the TaskQQueueDepthHigh
+# exclusion are both about.
+update_queue_paused_cache({"probe_queue": 0, "probe_paused_queue": 1})
+update_queue_paused_age_cache({"probe_paused_queue": 600.0})
 # the leader's sampler's own write to the wf-progress gauge (the typed node view) - the
 # (workflow, state)-keyed cache the observable gauge reads out. The fed
 # values are the promtool cases' fed label values' source of truth.

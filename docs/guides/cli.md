@@ -1000,7 +1000,7 @@ default  mode=strict_fifo  max_concurrent=unlimited  state=running
 email  mode=round_robin  max_concurrent=8  state=paused_since=2026-01-02T03:04:05+00:00
 ```
 
-Queues absent from this list are not missing - queues are implicit and are created by enqueueing onto them. An absent queue runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect) and no concurrency cap. An empty table prints `no configured queues (all queues run on defaults: mode=strict_fifo, max_concurrent=unlimited)`.
+Queues absent from this list are not missing - queues are implicit and are created by enqueueing onto them. An absent queue runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect), no concurrency cap, and not paused. An empty table prints `no configured queues (all queues run on defaults: mode=strict_fifo, max_concurrent=unlimited, not paused)`.
 
 ### `taskq queues get`
 
@@ -1090,7 +1090,9 @@ as the row commits.
 
 ### `taskq queues resume`
 
-Resumes a paused queue: claiming restarts on the next dispatch round.
+Resumes a paused queue. Listening workers wake as the resume commits; a worker
+that misses the notification picks it up when the 30-second queue-state cache
+TTL expires.
 
 ```shell
 taskq queues resume email

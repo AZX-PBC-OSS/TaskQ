@@ -55,7 +55,8 @@
                       action="{{ base_path }}/queues/{{ q.queue | urlencode }}/{{ 'resume' if q.paused_at else 'pause' }}"
                       class="inline ml-2">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <button type="submit" class="px-2 py-1 text-xs font-medium border border-slate-300 dark:border-slate-600 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">
+                    <button type="submit" class="px-2 py-1 text-xs font-medium border border-slate-300 dark:border-slate-600 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                            aria-label="{{ 'Resume' if q.paused_at else 'Pause' }} queue {{ q.queue }}">
                         {{ 'Resume' if q.paused_at else 'Pause' }}
                     </button>
                 </form>
@@ -123,7 +124,7 @@
     {% endcall %}
 {% endcall %}
 {% if truncated %}
-<p class="text-xs text-slate-500 dark:text-slate-400 mt-2">Showing the first {{ page_size }} queues; queues beyond the cap are visible in the jobs table directly.</p>
+<p class="text-xs text-slate-500 dark:text-slate-400 mt-2">Showing the first {{ page_size }} queues (paused and active queues first); run <code class="font-mono">taskq queues list</code> to see every configured queue.</p>
 {% endif %}
 {% else %}
 <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-12 text-center">

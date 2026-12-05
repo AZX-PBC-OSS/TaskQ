@@ -582,12 +582,20 @@ def set_queue_paused(backend: "InMemoryBackend", queue_name: str, paused: bool) 
     Validates the name through the same rule the PostgreSQL operator seam
     applies, so the twin cannot be driven into a state production could not
     reach (a ``:`` name is a reservation-namespace collision there).
+
+    A resume wakes the subscribers that serve the queue, mirroring the
+    queue-control notification's wake half on PostgreSQL: a dispatch loop
+    parked on its idle wait has no other reason to look at the queue until
+    its next scheduled poll.
     """
     _validate_queue_name(queue_name)
     if paused:
         backend._paused_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern as set_queue_mode above.
     else:
         backend._paused_queues.discard(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern as set_queue_mode above.
+        for event, queues in backend._wake_queues.items():  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern; the queue-scoped wake registry.
+            if queues is None or queue_name in queues:
+                event.set()
 
 
 # ── Event and archive accessors ────────────────────────────────────────

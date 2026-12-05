@@ -54,6 +54,7 @@ from taskq.testing._runner import set_queue_mode
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.worker.queue_ops import get_queue
 
 if TYPE_CHECKING:
     import asyncpg
@@ -658,6 +659,41 @@ async def test_paused_queues_seam_answers_identically_on_both_backends(
     assert await mem_backend.paused_queues(queues) == set()
 
 
+async def test_in_memory_resume_wakes_exactly_the_resumed_queues_subscribers() -> None:
+    """The twin's resume sets the wake event of the subscribers polling that
+    queue - the wake half PostgreSQL emits through the queue-control
+    notification when the pause row clears.
+
+    Without it a test that pauses and resumes an in-memory queue leaves its
+    dispatch loop parked on the idle wait until the next scheduled poll, which
+    is the one behaviour the PG seam's own resume is pinned to avoid
+    (tests/test_queue_control_trigger_pg.py). A pause is not a wake: it only
+    stops claims.
+    """
+    queue = "pause_wake_q"
+    other_queue = "pause_other_q"
+    backend = await _make_in_memory(
+        [_args(job_id=new_job_id(), actor="pause_wake_actor", queue=queue)]
+    )
+
+    async with (
+        backend.subscribe_wake(queues=[queue]) as resumed_wake,
+        backend.subscribe_wake(queues=[other_queue]) as other_wake,
+    ):
+        await backend.set_queue_paused(queue, True)
+        assert not resumed_wake.is_set(), "a pause stopped claims but woke a poller as if resumed"
+
+        await backend.set_queue_paused(queue, False)
+        assert resumed_wake.is_set(), (
+            "the twin's resume did not wake the queue's pollers; a paused-then-resumed "
+            "in-memory queue would wait out a full poll interval before draining"
+        )
+    assert not other_wake.is_set(), (
+        "the resume woke a subscriber that does not poll the resumed queue; the wake "
+        "must carry the PG notification's queue filter"
+    )
+
+
 async def test_paused_assignment_queue_withholds_repended_rows_on_either_backend(
     module_pg_schema: ModulePgSchema,
     clean_jobs_app: JobsApp,
@@ -729,6 +765,18 @@ async def test_paused_round_robin_queue_does_not_disable_a_running_strict_cursor
     ]
     await pg_backend.set_queue_paused(paused_queue, True)
     await mem_backend.set_queue_paused(paused_queue, True)
+    # The premise, read back: pausing is an UPSERT on an existing row, and its
+    # DO UPDATE arm must touch only the pause columns. A pause that reset the
+    # mode would make every assertion below pass while proving nothing about a
+    # paused round-robin queue.
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        paused_row = await get_queue(conn, paused_queue, schema=schema)
+    assert paused_row is not None and paused_row.mode == "round_robin", (
+        f"pausing cleared the queue's round-robin mode: {paused_row!r}"
+    )
+    assert mem_backend._queues.get(paused_queue) == "round_robin", (  # pyright: ignore[reportPrivateUsage]  # Why: the twin stores modes in its private map; the parity premise is that the pause left it untouched.
+        "the in-memory twin's pause changed the queue's mode"
+    )
 
     # This row sorts below the cursor the first claim armed. Strict FIFO
     # defers it until the cursor resets; an erroneous round-robin round

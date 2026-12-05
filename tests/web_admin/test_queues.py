@@ -20,9 +20,10 @@ from fastapi import FastAPI  # Why: importorskip guard must precede.
 
 from taskq._ids import new_uuid
 from taskq.testing.fixtures import ModulePgSchema
-from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import create_router
 
 from . import _StubPool
+from ._fixtures import admin_app
 
 # ── Queue routes: discovery and registration ───────────────────────────
 
@@ -30,16 +31,8 @@ from . import _StubPool
 pytestmark = [pytest.mark.fastapi]
 
 
-def _admin_app(pool: asyncpg.Pool, schema: str) -> FastAPI:
-    bundle = create_router(pool, schema=schema, base_path="")
-    app = FastAPI()
-    setup_admin_state(app, bundle)
-    app.include_router(bundle.router)
-    return app
-
-
 async def _render_queues_page(pool: asyncpg.Pool, schema: str) -> str:
-    app = _admin_app(pool, schema)
+    app = admin_app(pool, schema)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -739,20 +732,16 @@ def _mutable_admin_app(
     *,
     admin_actions_enabled: bool = True,
 ) -> FastAPI:
-    """Bare admin app with actions toggled - the actors suite's shape.
+    """The shared admin app with the actions toggle set for this test.
 
-    setenv must precede create_router: it loads TaskQSettings internally.
-    The Secure-cookie override is required because httpx (like a browser)
-    will not store a Secure cookie over http://test.
+    Only the toggle is set here: the suite's autouse ``_dev_env`` fixture
+    already answers the dev environment and the Secure-cookie override httpx
+    needs over http://test, and the shared builder owns the app wiring. The
+    setenv must precede the build: ``create_router`` loads ``TaskQSettings``
+    internally.
     """
-    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true" if admin_actions_enabled else "false")
-    monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
-    bundle = create_router(pool, schema=schema, base_path="")
-    app = FastAPI()
-    setup_admin_state(app, bundle)
-    app.include_router(bundle.router)
-    return app
+    return admin_app(pool, schema)
 
 
 async def _post_with_csrf(app: FastAPI, url: str) -> httpx.Response:
@@ -958,3 +947,67 @@ async def test_queue_overview_omits_controls_when_actions_are_disabled(
 
     assert "readonly-q" in html
     assert "/queues/readonly-q/pause" not in html
+
+
+async def test_queue_overview_prioritizes_active_and_paused_queues_over_idle_configured_overflow(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When idle unpaused configured queues fill the 200-row cap, active
+    job-bearing queues and paused queues (with their Resume control) must
+    still be surfaced ahead of idle unpaused configured rows."""
+    schema = module_pg_schema.schema_name
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name) '  # Why: fixture-derived schema.
+        "SELECT 'a-cfg-' || lpad(g::text, 3, '0') FROM generate_series(1, 200) AS g"
+    )
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, paused_at) '  # Why: fixture-derived schema.
+        "VALUES ('z-paused', clock_timestamp() - interval '1 hour')"
+    )
+    await _seed_pending_job(clean_pg_conn, schema, queue="z-backlog")
+
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = (await client.get("/queues")).text
+
+    assert 'href="/queues/z-backlog"' in html, (
+        "active job-bearing queue was hidden behind 200 idle configured rows"
+    )
+    assert 'href="/queues/z-paused"' in html, (
+        "paused queue was hidden behind 200 idle configured rows"
+    )
+    assert 'action="/queues/z-paused/resume"' in html, (
+        "paused queue Resume control was hidden behind 200 idle configured rows"
+    )
+    assert "taskq queues list" in html, (
+        "truncation notice must direct operators to `taskq queues list` for omitted queues"
+    )
+
+
+async def test_queue_overview_pause_and_resume_buttons_carry_accessible_names(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated Pause/Resume buttons across rows must expose distinct
+    accessible names naming both the action and the target queue."""
+    schema = module_pg_schema.schema_name
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, paused_at) '  # Why: fixture-derived schema.
+        "VALUES ('paused-q', clock_timestamp()), ('running-q', NULL)"
+    )
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = (await client.get("/queues")).text
+
+    assert 'aria-label="Resume queue paused-q"' in html
+    assert 'aria-label="Pause queue running-q"' in html

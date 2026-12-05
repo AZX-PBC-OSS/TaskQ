@@ -6,7 +6,7 @@ in-process ``SELECT 1`` health-check with bounded exponential-backoff
 reconnect so the listener survives connection loss without crashing the
 worker.
 
-Three channels are subscribed per worker (names from ``taskq.constants``,
+Six channels are subscribed per worker (names from ``taskq.constants``,
 each carrying the schema's fixed-width tag rather than the schema name):
   - ``wake_channel(schema)``: dispatchable-work wakeup (payload names the routing queue; empty means wake everything)
   - ``events_channel(schema)``: fleet-wide worker events with JSON payload
@@ -29,6 +29,10 @@ then wakes the subscribers polling that queue: a resume starts draining
 immediately instead of waiting out one poll interval. The claim statement
 reads ``queues.paused_at`` itself, so a missed notification costs latency,
 never a wrongly withheld or wrongly claimed job.
+
+The workflow emit-capacity channel, ``wf_emit_capacity_channel(schema)``, arms
+the current fenced leader's drain event; its reconnect backfill re-reads the
+durable pending intents rather than trusting a notification across the gap.
 
 The reconnect backoff carries multiplicative jitter (±25% around the
 doubled delay). Without it, a large worker fleet that loses PG
@@ -214,13 +218,17 @@ def _make_queue_control_callback(
     ) -> None:
         invalidate_queue_state_caches()
         wake(conn, pid, channel, payload)
-        logger.debug(
-            "queue_control_received",
-            kind="queue_control_received",
-            channel=channel,
-            pid=pid,
-            queue=payload,
-        )
+        # Guarded like the wake callback above it: every queue-config write
+        # in the schema lands here, and structlog runs its whole processor
+        # chain before the stdlib level check drops the record.
+        if logger.is_enabled_for(logging.DEBUG):
+            logger.debug(
+                "queue_control_received",
+                kind="queue_control_received",
+                channel=channel,
+                pid=pid,
+                queue=payload,
+            )
 
     return _on_queue_control
 

@@ -188,6 +188,15 @@ __all__ = [
 #     WorkflowRetryRequiredError. An older implementation silently re-pends
 #     those rows without the workflow root lock, closure reopen, or run-epoch
 #     advance, so this existing-member contract change folds into v3 too.
+#     set_queue_paused and paused_queues added (required), the per-queue
+#     pause seam: a pre-v3 implementation lacks both methods, and a caller
+#     gating admission on a pause would raise AttributeError (loud) rather
+#     than silently admitting into a deliberately stopped queue.
+#     dispatch_batch gained the pause-refusal obligation: it must not claim a
+#     row whose queue row has paused_at set. A pre-v3 implementation has no
+#     pause concept and keeps claiming, so a queue an operator paused
+#     silently drains instead of holding - exactly the silent misbehaviour
+#     the bump rule covers.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
@@ -2094,8 +2103,10 @@ class Backend(Protocol):
         The read half of the pause contract ``dispatch_batch`` honours: an
         implementation answers from its own store (the ``queues`` table on
         PostgreSQL, the mirror's pause set in memory), so a caller never has
-        to know which store backs a backend. An accelerator only, never the
-        authority: the claim statement's own gate decides what is claimed.
+        to know which store backs a backend. The answer is read
+        authoritatively on every call rather than served from a cache: a
+        caller asking whether a queue is paused now must not be told what the
+        process last observed up to a TTL ago.
         """
         ...
 

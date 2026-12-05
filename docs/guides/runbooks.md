@@ -25,6 +25,7 @@ instead of subtracting in your own clock domain.
 
 **How to confirm.**
 
+- A **paused** queue is excluded from this rule (`unless on(queue) (taskq_queue_paused == 1)`), because a pause grows pending age on purpose. If the alert still fires for a queue an operator believed paused, read `taskq_queue_paused{queue="..."}`: `0` or absent means the queue is not paused as far as the leader's sample can see (an unconfigured queue serves no series at all), so treat the alert as real; the paused-queue checklist is under [ops.md: Pausing a queue](ops.md#pausing-a-queue).
 - Metric: `taskq_jobs_oldest_pending_age_seconds{actor="...", queue="..."}` climbing while the same queue's other actors stay flat is the misroute-or-starvation shape; the whole queue rising together is shared capacity. Read `taskq_queue_live_workers{queue="..."}` beside it: a zero there is the never-consumed case, which [TaskQQueueUnserved](#taskqqueueunserved) owns.
 - SQL: the pending head of every (actor, queue) pair right now:
 
@@ -44,7 +45,8 @@ instead of subtracting in your own clock domain.
 1. No live worker subscribes to the queue: add the queue to some worker's `TASKQ_QUEUES` and restart it, or run a worker that serves it. The pile dispatches on its own once a consumer exists; nothing was lost.
 2. Live workers present and draining slowly: the queue is under-provisioned. Add workers or raise `TASKQ_MAX_CONCURRENCY` on the fleet that serves it.
 3. One actor aging while its queue-mates drain: check for a damper holding its rows back, the actor's own `max_concurrent` or a queue cap from `taskq queues set-max-concurrent`; the alert shows the head's age, the cap is the cause.
-4. Confirm recovery: the age falls under the threshold and the depth drains.
+4. A queue that is (or should be) paused: `taskq queues resume <queue>` when the work should start again. The rule silences itself while the pause is visible to the leader's sample; the paused-queue runbook is under [ops.md: Pausing a queue](ops.md#pausing-a-queue).
+5. Confirm recovery: the age falls under the threshold and the depth drains.
 
 Do not clear the gauge by deleting or re-enqueueing the pending pile: the rows are eligible work that dispatches in order once capacity exists, and re-enqueueing duplicates them.
 
@@ -176,7 +178,7 @@ Extra workers consume `pending` jobs faster but promote nothing.
 
 ## TaskQSweepTimeouts
 
-**What fired.** `rate(taskq_maintenance_leader_sweep_timeouts_total[5m]) > 0` for 5 minutes: sweep batches are being aborted by deadlines (`TimeoutError` on the client) or server-side cancels (`QueryCanceledError` from `statement_timeout`): the database cannot finish bounded batches, or a gauge sampler's read did not complete. The `sweep_name` label says which: sweep names are aborted batches; the sampler names (`queue_depth`, `backlog_detection`, `actor_backlog`, `reservation_slots`, `wf_progress`, `chain_barriers`, `terminal_hooks`, `cancel_pending`, `retry_ladder`, `ratelimit_buckets`) are reads that did not happen, counted for every failure class; a dead sampler's gauges go stale or absent while nothing else names the loss, and the per-actor backlog read dying resolves `TaskQQueueDepthHigh` at the exact moment the incident it alerts on is killing the read, which is why that failure must land here. `wf_progress` is the sampler behind `TaskQWorkflowBlockedStuck`, `chain_barriers` behind the two armed-barrier gauges, `terminal_hooks` behind the two terminal-hook backlog gauges, and `cancel_pending` behind `taskq_jobs_cancel_pending`: while a sampler is dead its alert is reading a frozen (or absent) series, not a cleared one.
+**What fired.** `rate(taskq_maintenance_leader_sweep_timeouts_total[5m]) > 0` for 5 minutes: sweep batches are being aborted by deadlines (`TimeoutError` on the client) or server-side cancels (`QueryCanceledError` from `statement_timeout`): the database cannot finish bounded batches, or a gauge sampler's read did not complete. The `sweep_name` label says which: sweep names are aborted batches; the sampler names (`queue_depth`, `backlog_detection`, `actor_backlog`, `reservation_slots`, `wf_progress`, `chain_barriers`, `terminal_hooks`, `cancel_pending`, `retry_ladder`, `ratelimit_buckets`, `queue_paused`) are reads that did not happen, counted for every failure class; a dead sampler's gauges go stale or absent while nothing else names the loss, and the per-actor backlog read dying resolves `TaskQQueueDepthHigh` at the exact moment the incident it alerts on is killing the read, which is why that failure must land here. `wf_progress` is the sampler behind `TaskQWorkflowBlockedStuck`, `chain_barriers` behind the two armed-barrier gauges, `terminal_hooks` behind the two terminal-hook backlog gauges, `cancel_pending` behind `taskq_jobs_cancel_pending`, and `queue_paused` behind `taskq_queue_paused` / `taskq_queue_paused_age_seconds` (whose failure leaves the `TaskQQueueDepthHigh` pause exclusion reading a frozen flag): while a sampler is dead its alert is reading a frozen (or absent) series, not a cleared one.
 
 **How to confirm.**
 

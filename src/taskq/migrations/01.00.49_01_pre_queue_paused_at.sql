@@ -10,6 +10,15 @@
 -- queue and is never part of a hot path's write set, so no maintenance
 -- window is warranted and no index is built here (the dispatch gate reads
 -- the PK rows it already seeks, and the table is tiny).
+--
+-- READS ARE A DIFFERENT STORY SINCE THIS RELEASE: the dispatch statement
+-- now probes "{schema}".queues on its admission path, so an ACCESS
+-- EXCLUSIVE held here makes in-flight dispatch rounds wait: claims queue
+-- behind the lock for its duration rather than failing. The SHARE ROW
+-- EXCLUSIVE that 01.00.49_02's CREATE TRIGGER takes does NOT block those
+-- ordinary ACCESS SHARE reads; it blocks queue-configuration writes. The
+-- catalog update itself is brief, but lock QUEUING is the reason this pair
+-- is worth watching on a busy fleet. See docs/guides/upgrading.md §01.00.49.
 
 -- NULL means running; non-NULL is the instant the queue was paused. A
 -- timestamp rather than a boolean because the operator needs the age of a

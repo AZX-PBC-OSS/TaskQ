@@ -41,6 +41,7 @@ from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it.
 )
 from taskq.migrate import apply_pending
+from tests._dispatch_explain import plan_nodes
 
 pytestmark = pytest.mark.integration
 
@@ -144,34 +145,18 @@ def _jobs_row_work(plan: dict[str, Any]) -> float:
     count, so the product is that node's exact row work - deterministic for a
     fixed seed. Rows rejected by a filter count as work too.
     """
-    total = 0.0
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
-        if node.get("Relation Name") == "jobs":
-            loops = int(node.get("Actual Loops", 1) or 1)
-            rows = float(node.get("Actual Rows", 0) or 0)
-            rows += float(node.get("Rows Removed by Filter", 0) or 0)
-            rows += float(node.get("Rows Removed by Join Filter", 0) or 0)
-            total += rows * loops
-        stack.extend(node.get("Plans") or [])
-    return total
+    return sum(
+        (node.rows + node.rows_removed) * node.loops
+        for node in plan_nodes(plan)
+        if node.relation == "jobs"
+    )
 
 
 def _widest_node(plan: dict[str, Any]) -> tuple[float, str]:
-    widest = (0.0, "none")
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
-        work = float(node.get("Actual Rows", 0) or 0) * int(node.get("Actual Loops", 1) or 1)
-        relation = node.get("Relation Name")
-        label = str(node.get("Node Type", "unknown node"))
-        if relation is not None:
-            label = f"{label} on {relation}"
-        if work > widest[0]:
-            widest = (work, label)
-        stack.extend(node.get("Plans") or [])
-    return widest
+    return max(
+        ((node.rows * node.loops, node.label) for node in plan_nodes(plan)),
+        default=(0.0, "none"),
+    )
 
 
 async def _explain(
@@ -393,6 +378,75 @@ async def test_mixed_round_skips_a_paused_actors_cohorts(
         await conn.close()
 
 
+@pytest.mark.parametrize(("variant", "sql"), _VARIANTS, ids=[v for v, _ in _VARIANTS])
+async def test_mixed_round_skips_paused_label_cohorts_without_walking_them(
+    pg_dsn: str, paused_schema: str, variant: str, sql: str
+) -> None:
+    """In a stale-cache mixed round (one paused queue + one running queue),
+    neither ``_PA_KEYS_CTE`` nor ``_RR_KEYS_CTE`` may walk paused label
+    cohorts on the paused queue.
+
+    Seeds 500 distinct producer-placed cohorts on the paused queue (distinct
+    actors AND distinct ``fairness_key`` values so both the strict-FIFO
+    ``(queue, actor)`` walk and the round-robin ``(actor, queue, fkey)`` walk
+    are stressed) plus one due job on the running queue. The round must claim
+    the running job while keeping ``jobs`` row work bounded by a small
+    constant rather than scaling with the 500 paused cohorts.
+    """
+    cohort_count = 500
+    conn = await asyncpg.connect(pg_dsn)
+    queues = (_RUNNING_QUEUE, _QUEUE)
+    try:
+        await conn.execute(f'TRUNCATE TABLE "{paused_schema}".jobs CASCADE')
+        await conn.execute(
+            f'INSERT INTO "{paused_schema}".jobs '
+            "(id, actor, queue, payload, status, priority, scheduled_at, "
+            "max_attempts, retry_kind, assignment_routed, fairness_key) "
+            "SELECT gen_random_uuid(), 'paused_cohort_' || g::text, $1, "
+            "'{\"v\": 1}'::jsonb, 'pending', 1::smallint, "
+            "clock_timestamp() - interval '1 minute', 3, 'transient', false, "
+            "'fk_' || g::text "
+            "FROM generate_series(1, $2::int) AS g",
+            _QUEUE,
+            cohort_count,
+        )
+        await _insert_due_row(
+            conn,
+            paused_schema,
+            actor=_RUNNING_ACTOR,
+            queue=_RUNNING_QUEUE,
+            assignment_routed=False,
+        )
+        await conn.execute(f'VACUUM (ANALYZE) "{paused_schema}".jobs')
+
+        plan = await _explain(conn, sql.format(schema=paused_schema), queues)
+        work = _jobs_row_work(plan)
+        assert work <= _MIXED_ROUND_ROW_BOUND, (
+            f"{variant}: a stale-cache mixed round visited {work:.0f} jobs rows "
+            f"for {cohort_count} paused label cohorts (bound {_MIXED_ROUND_ROW_BOUND}); "
+            "the label-routed keys walk enumerated paused cohorts it could never claim"
+        )
+
+        # Control: the running queue's due row was actually claimed and every
+        # paused-queue row remained pending.
+        running_remaining = await conn.fetchval(
+            f'SELECT count(*) FROM "{paused_schema}".jobs '  # Why: fixture-owned schema identifier.
+            "WHERE queue = $1 AND status = 'pending'",
+            _RUNNING_QUEUE,
+        )
+        paused_remaining = await conn.fetchval(
+            f'SELECT count(*) FROM "{paused_schema}".jobs '  # Why: fixture-owned schema identifier.
+            "WHERE queue = $1 AND status = 'pending'",
+            _QUEUE,
+        )
+        assert running_remaining == 0, f"{variant}: the running queue's due job was not claimed"
+        assert paused_remaining == cohort_count, (
+            f"{variant}: {cohort_count - paused_remaining} paused-queue row(s) were claimed"
+        )
+    finally:
+        await conn.close()
+
+
 async def test_paused_queue_round_claims_nothing(pg_dsn: str, paused_schema: str) -> None:
     """The claimable probe also answers "no" for a paused queue, and the
     round itself leaves every row pending.
@@ -461,27 +515,32 @@ async def test_paused_queue_leaves_running_jobs_untouched(pg_dsn: str, paused_sc
         )
         # Claim one job BEFORE the pause (the queue is paused in the fixture,
         # so lift it briefly) - then pause and confirm the running row's lease
-        # and status survive a round.
+        # and status survive a round. The lift is restored in a finally: the
+        # fixture's schema is module-scoped, so a failure between the lift and
+        # the re-pause would otherwise leave every later test in this module
+        # running against an unpaused queue.
         assert claimed == []
-        await conn.execute(
-            f'UPDATE "{paused_schema}".queues SET paused_at = NULL WHERE name = $1',  # Why: fixture-owned schema identifier; name bound.
-            _QUEUE,
-        )
-        claimed = await conn.fetch(
-            DISPATCH_STRICT_FIFO_SQL.format(schema=paused_schema),
-            [_QUEUE],
-            _LIMIT_N,
-            worker_id,
-            _LOCK_LEASE,
-            _OVERSAMPLE,
-        )
-        assert len(claimed) == 1
-        running_id: UUID = claimed[0]["id"]
-        await conn.execute(
-            f'UPDATE "{paused_schema}".queues SET paused_at = clock_timestamp() '  # Why: fixture-owned schema identifier.
-            "WHERE name = $1",
-            _QUEUE,
-        )
+        try:
+            await conn.execute(
+                f'UPDATE "{paused_schema}".queues SET paused_at = NULL WHERE name = $1',  # Why: fixture-owned schema identifier; name bound.
+                _QUEUE,
+            )
+            claimed = await conn.fetch(
+                DISPATCH_STRICT_FIFO_SQL.format(schema=paused_schema),
+                [_QUEUE],
+                _LIMIT_N,
+                worker_id,
+                _LOCK_LEASE,
+                _OVERSAMPLE,
+            )
+            assert len(claimed) == 1
+            running_id: UUID = claimed[0]["id"]
+        finally:
+            await conn.execute(
+                f'UPDATE "{paused_schema}".queues SET paused_at = clock_timestamp() '  # Why: fixture-owned schema identifier.
+                "WHERE name = $1",
+                _QUEUE,
+            )
         await conn.fetch(
             DISPATCH_STRICT_FIFO_SQL.format(schema=paused_schema),
             [_QUEUE],

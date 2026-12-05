@@ -26,25 +26,33 @@
 -- ----------
 -- CREATE OR REPLACE FUNCTION and CREATE TRIGGER are catalog writes. The
 -- whole file runs in the migration runner's single transaction. No backfill,
--- index build, validation scan, or destructive statement exists.
+-- index build, validation scan, or destructive statement exists. The
+-- CREATE TRIGGER takes SHARE ROW EXCLUSIVE on "{schema}".queues, which
+-- blocks writes to that table for the statement's own duration. It does not
+-- block the dispatch statement's pause-gate SELECTs, which take ACCESS SHARE.
+-- See docs/guides/upgrading.md §01.00.49.
 --
 -- SEARCH_PATH SAFETY
 -- ------------------
 -- The function runs with invoker rights, so a caller's search_path can
--- shadow an unqualified operator or built-in. The channel name is derived
--- with pg_catalog-qualified calls only (the same sha224/left/encode
--- derivation the wake trigger uses, so both halves of this conversation
--- agree), the string concatenation is OPERATOR(pg_catalog.||), and the tag
--- comparison is OPERATOR(pg_catalog.=). A decoy schema that defines ||, =,
--- or left() must never be reached by this trigger; the regression pin lives
--- in tests/test_queue_control_trigger_pg.py.
+-- shadow an unqualified operator, built-in, or type name. The channel name
+-- is derived with pg_catalog-qualified calls only (the same
+-- sha224/left/encode derivation the wake trigger uses, so both halves of
+-- this conversation agree), the string concatenation is
+-- OPERATOR(pg_catalog.||), the tag comparison is OPERATOR(pg_catalog.=),
+-- and every type name is pg_catalog-qualified - including the local
+-- variable's, because a decoy schema defining a ``text`` domain would
+-- otherwise hijack the declaration and fail every ``queues`` write with a
+-- domain check violation. A decoy schema that defines ||, =, left(), or
+-- text must never be reached by this trigger; the regression pins live in
+-- tests/test_queue_control_trigger_pg.py.
 
 CREATE OR REPLACE FUNCTION "{schema}".notify_queue_control()
 RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
 AS $qctrl$
 DECLARE
-    v_queue text;
+    v_queue pg_catalog.text;
 BEGIN
     IF TG_OP OPERATOR(pg_catalog.=) 'DELETE' THEN
         v_queue := OLD.name;

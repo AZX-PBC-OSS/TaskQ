@@ -54,7 +54,15 @@ _QUEUE_ROW_CAP: int = 200
 # a pause state an operator must be able to see and clear), and a queue with
 # jobs may have no row at all (it runs on the defaults, unpaused). The two
 # are merged by name below.
-_QUEUE_CONFIG_SQL = 'SELECT name, paused_at FROM "{schema}".queues ORDER BY name LIMIT {cap}'
+#
+# PAUSED FIRST, alphabetical within each half: this read is capped, and a
+# plain name order let 200 idle unpaused configured rows push a paused queue
+# (and its Resume control) off the page entirely - the one state on this
+# page an operator must be able to clear. The merged list below applies its
+# own active/paused-first ranking for the same reason.
+_QUEUE_CONFIG_SQL = (
+    'SELECT name, paused_at FROM "{schema}".queues ORDER BY (paused_at IS NULL), name LIMIT {cap}'
+)
 
 _QUEUE_OVERVIEW_SQL = (
     "SELECT queue, "
@@ -179,6 +187,22 @@ _QUEUE_DETAIL_SQL_CURSOR_BACKWARD = (
 )
 
 
+def _overview_rank(row: dict[str, Any]) -> tuple[int, int, str]:
+    """Display-and-priority rank for one merged overview row: rows that are
+    ACTIVE (any live job) or PAUSED first, then idle list-only rows; paused
+    ahead of active inside the first tier; alphabetical within each tier.
+
+    One key for both jobs - the display order and the ``_QUEUE_ROW_CAP`` cut -
+    so the page can never show a differently-ordered subset than it kept.
+    """
+    active = any(
+        int(row[key] or 0) > 0
+        for key in ("pending_count", "scheduled_count", "running_count", "failed_count")
+    )
+    paused = row.get("paused_at") is not None
+    return (0 if (active or paused) else 1, 0 if paused else 1, str(row["queue"]))
+
+
 def register(router: APIRouter) -> None:
     """Attach queue overview and queue detail routes to *router*."""
 
@@ -231,17 +255,29 @@ def register(router: APIRouter) -> None:
                         "failed_count": 0,
                     }
                 )
-        queues.sort(key=lambda q: str(q["queue"]))
+        # Every row (jobs-derived or config-only) carries its pause state
+        # before the ranking, because the rank - not just the template - reads
+        # it.
+        for q in queues:
+            q["paused_at"] = paused_by_queue.get(str(q["queue"]))
         # The merged population can exceed either read's own cap; the page's
         # contract is one bounded table that says when it truncated, so the
         # cap applies to the MERGED list and the notice fires when any of the
         # three reads (jobs census, config census, merge) hit it.
+        #
+        # The cut keeps the rows an operator came for: active job-bearing
+        # queues and paused queues rank ahead of idle unpaused configured
+        # rows, so 200 idle configured queues cannot bury a backlog or a
+        # Resume control. Residual bound, stated: the jobs census itself is
+        # `ORDER BY queue LIMIT _QUEUE_ROW_CAP`, so this ranks two populations
+        # of at most the cap each - it does not promise that more than the cap
+        # simultaneously active queues fit on one page.
         truncated = (
             len(rows) == _QUEUE_ROW_CAP
             or len(config_rows) == _QUEUE_ROW_CAP
             or len(queues) > _QUEUE_ROW_CAP
         )
-        queues = queues[:_QUEUE_ROW_CAP]
+        queues = sorted(queues, key=_overview_rank)[:_QUEUE_ROW_CAP]
         orphan_queues: frozenset[str] = frozenset(str(r["queue"]) for r in orphan_rows)
         live_by_queue: dict[str, int] = {
             str(r["queue"]): int(r["worker_count"]) for r in worker_rows
@@ -252,7 +288,6 @@ def register(router: APIRouter) -> None:
         for q in queues:
             q["live_workers"] = live_by_queue.get(str(q["queue"]), 0)
             q["stranded_count"] = stranded_by_queue.get(str(q["queue"]), 0)
-            q["paused_at"] = paused_by_queue.get(str(q["queue"]))
         realtime_mode, mode_label = realtime_ctx
         # The jobs page's partial-poll pattern, split by mode so both
         # refresh transports never fire at once (the double-fetch defect: both
@@ -336,7 +371,6 @@ def register(router: APIRouter) -> None:
     @router.post("/queues/{queue:path}/pause")
     async def queue_pause(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         queue: str,
-        request: Request,
         _actions: None = Depends(require_actions_enabled),
         _csrf: None = Depends(validate_csrf),
         pool: BoundedPool = Depends(get_admin_pool),
@@ -356,7 +390,6 @@ def register(router: APIRouter) -> None:
     @router.post("/queues/{queue:path}/resume")
     async def queue_resume(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         queue: str,
-        request: Request,
         _actions: None = Depends(require_actions_enabled),
         _csrf: None = Depends(validate_csrf),
         pool: BoundedPool = Depends(get_admin_pool),

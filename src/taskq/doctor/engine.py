@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import difflib
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Final, cast
@@ -299,6 +299,7 @@ def _imbalance_findings(
     wait_rows: Sequence[Mapping[str, Any]],
     stored_by_actor: Mapping[str, ActorConfigRow],
     window: timedelta,
+    paused_queues: Collection[str],
 ) -> list[str]:
     """The IMBALANCE family, read from ``fetch_queue_imbalance`` (the
     per-queue depth / armed wave / live workers / effective capacity /
@@ -329,6 +330,14 @@ def _imbalance_findings(
     deliberately-stopped drain mode, which the stored-capacity section's
     own line names (``max_concurrent=0, DRAIN MODE``) — neither is
     reported twice.
+
+    A queue in *paused_queues* never reaches either arm. Pausing is a
+    deliberate stop: cron and producers keep filling the queue while
+    admission is off, so BOTH arms' inputs (depth past capacity, oldest due
+    age past the persistence floor) grow by design, and their remedy
+    sentence would tell an operator to add workers to a queue they just
+    stopped on purpose. The paused line says what is actually happening and
+    names the one action that changes it.
     """
     label = insights_window_label(window)
     p95_by_queue = {
@@ -341,6 +350,19 @@ def _imbalance_findings(
         queue = str(row["queue"])
         utilization = row.get("utilization")
         age = row.get("oldest_due_age_s")
+        if queue in paused_queues:
+            held = (
+                f"{row['depth']} due job(s), the oldest waited {float(age):.0f}s"
+                if age is not None
+                else f"{row['depth']} due job(s)"
+            )
+            findings.append(
+                f"queue {queue!r}: PAUSED, holding {held} because admission is stopped, not "
+                "because capacity is short — a pause keeps cron and producers filling the "
+                "queue while no round may claim from it. Resume it with "
+                f"`taskq queues resume {queue}` when the work should start again."
+            )
+            continue
         if (
             utilization is not None
             and float(utilization) > _IMBALANCE_UTILIZATION_HIGH
@@ -373,6 +395,7 @@ def _imbalance_findings(
 def _overprovisioning_findings(
     overprovisioning_rows: Sequence[Mapping[str, Any]],
     window: timedelta,
+    paused_queues: Collection[str],
 ) -> list[str]:
     """The OVERPROVISIONING family, read from ``fetch_overprovisioning``:
     the statement's own verdict (live workers, ZERO due depth, fewer
@@ -380,7 +403,13 @@ def _overprovisioning_findings(
     one completion per worker). The remedy is consolidation in the
     workgroup config; a destructive suggestion (drop the queue, purge the
     rows) would destroy the very history that proves the verdict, so the
-    finding says explicitly that nothing is deleted."""
+    finding says explicitly that nothing is deleted.
+
+    A paused queue is never reported: its workers are idle on an empty queue
+    precisely because an operator stopped it, and consolidating them away
+    from a queue about to resume is the same misdiagnosis the paused
+    imbalance line exists to prevent.
+    """
     label = insights_window_label(window)
     return [
         f"queue {row['queue']!r}: OVERPROVISIONED, {row['live_workers']} live worker(s) with "
@@ -390,7 +419,7 @@ def _overprovisioning_findings(
         "[[workers]] entries or a smaller fleet on the queue's subscriber list); nothing "
         "is deleted — the queue's rows and history are untouched."
         for row in overprovisioning_rows
-        if row.get("overprovisioned")
+        if row.get("overprovisioned") and row["queue"] not in paused_queues
     ]
 
 
@@ -398,6 +427,7 @@ def _drain_findings(
     drain_rows: Sequence[Mapping[str, Any]],
     imbalance_rows: Sequence[Mapping[str, Any]],
     window: timedelta,
+    paused_queues: Collection[str],
 ) -> list[str]:
     """The DRAIN family, read from ``fetch_drain_estimates``.
 
@@ -426,6 +456,11 @@ def _drain_findings(
     no-traffic window renders no drain finding; the widening-the-window
     advice lives in docs/guides/insights.md, and the empty queue is what
     the overprovisioning family exists to catch.
+
+    A paused queue is never reported: in-flight completions keep
+    ``has_traffic`` true while cron and producers grow the backlog, so the
+    eta grows by design and a ``SLOW DRAIN`` line would contradict the
+    paused line in the same report.
     """
     label = insights_window_label(window)
     window_s = window.total_seconds()
@@ -437,6 +472,8 @@ def _drain_findings(
     findings: list[str] = []
     for row in drain_rows:
         if not row.get("has_traffic"):
+            continue
+        if str(row["queue"]) in paused_queues:
             continue
         eta = row.get("eta_seconds")
         if eta is None or float(eta) <= window_s:
@@ -467,6 +504,7 @@ def _drain_findings(
 def _cron_lag_findings(
     cron_rows: Sequence[Mapping[str, Any]],
     window: timedelta,
+    paused_actors: Collection[str],
 ) -> list[str]:
     """The CRON LAG family, read from ``fetch_cron_ledger``: one finding
     per schedule whose fan-out outruns its clearance, naming the
@@ -474,6 +512,11 @@ def _cron_lag_findings(
     add workers for the actor).
 
     Two trigger arms:
+
+    A schedule whose actor is assigned to a paused queue is excluded: its
+    fires continue by design while clearances stop, and the queue's PAUSED
+    finding already names the resume remedy. Reporting CRON LAG beside it
+    would recommend capacity that cannot drain the hold.
 
     * ``runaway_trending`` — the statement's own verdict: fires >
       cleared in both the current and the prior window.  One window is a
@@ -502,6 +545,8 @@ def _cron_lag_findings(
     for row in cron_rows:
         if not row.get("enabled"):
             continue  # A disabled schedule fires nothing new; its ledger is historical.
+        if str(row["actor"]) in paused_actors:
+            continue
         runaway = bool(row.get("runaway_trending"))
         outstanding = int(row["outstanding"])
         capacity = max(int(row["cleared_window"]), int(row["cleared_prior"]))
@@ -817,15 +862,27 @@ def doctor_report(ctx: DoctorContext) -> DoctorReport:
     # docs guide documents (taskq/insights.py): the live-shape conditions
     # the stored-config families above cannot see, because they are about
     # traffic, not config.  Every read is a SELECT — the read-only
-    # contract holds here exactly as it holds above.
+    # contract holds here exactly as it holds above.  A paused queue turns
+    # into depth and age by design, so all three traffic families consult
+    # this one set rather than each inventing a pause rule.
+    paused_queues = {q.name for q in reads.queues if q.paused_at is not None}
     findings.extend(
         _imbalance_findings(
-            reads.imbalance_rows, reads.wait_rows, stored_by_actor, ctx.insights_window
+            reads.imbalance_rows,
+            reads.wait_rows,
+            stored_by_actor,
+            ctx.insights_window,
+            paused_queues,
         )
     )
-    findings.extend(_overprovisioning_findings(reads.overprovisioning_rows, ctx.insights_window))
-    findings.extend(_drain_findings(reads.drain_rows, reads.imbalance_rows, ctx.insights_window))
-    findings.extend(_cron_lag_findings(reads.cron_rows, ctx.insights_window))
+    findings.extend(
+        _overprovisioning_findings(reads.overprovisioning_rows, ctx.insights_window, paused_queues)
+    )
+    findings.extend(
+        _drain_findings(reads.drain_rows, reads.imbalance_rows, ctx.insights_window, paused_queues)
+    )
+    paused_actors = {name for name, row in stored_by_actor.items() if row.queue in paused_queues}
+    findings.extend(_cron_lag_findings(reads.cron_rows, ctx.insights_window, paused_actors))
 
     grace_findings, confirmations = _platform_grace_check(
         ctx.platform_grace_seconds, ctx.worst_case_shutdown_seconds

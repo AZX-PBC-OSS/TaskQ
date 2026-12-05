@@ -291,15 +291,57 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
     ),
     "taskq.backend._dispatch_sql:_RR_KEYS_CTE": (
         ("taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",),
-        None,
+        "j3.queue = ANY(ARRAY(SELECT cq.name",
         "a CTE fragment, never a statement; interpolated verbatim into the "
-        "round-robin dispatch variant",
+        "round-robin dispatch variant. The marker pins the seed's filtered "
+        "queue array specifically (the raw fragment carries the "
+        "__UNPAUSED_QUEUES__ token, so verbatim containment cannot be the "
+        "tripwire, and a generic 'pa_keys AS (' needle would survive a "
+        "removal because the capacity probe's unnest spells the array too). "
+        "It covers the seed; the recursive step's copy is pinned behaviourally "
+        "by tests/test_dispatch_paused_backlog_bound.py's EXPLAIN oracle",
     ),
     "taskq.backend._dispatch_sql:_PA_KEYS_CTE": (
         ("taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",),
-        None,
+        "j3.queue = ANY(ARRAY(SELECT cq.name",
         "a CTE fragment, never a statement; interpolated verbatim into the "
-        "strict-FIFO dispatch variant",
+        "strict-FIFO dispatch variant. The marker pins the seed's filtered "
+        "queue array specifically (see the _RR_KEYS_CTE note); the recursive "
+        "step's copy is pinned behaviourally by "
+        "tests/test_dispatch_paused_backlog_bound.py's EXPLAIN oracle",
+    ),
+    "taskq.backend._dispatch_sql:_QUEUE_PAUSED_GATE_SQL": (
+        (
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",
+        ),
+        "AND pz.paused_at IS NOT NULL",
+        "a pause-gate fragment, never a statement; _queue_paused_gate specializes "
+        "its {queue_expr} slot before the dispatch render substitutes it at one "
+        "admission site per queue expression",
+    ),
+    "taskq.backend._dispatch_sql:_UNPAUSED_QUEUES_ARRAY_SQL": (
+        (
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",
+        ),
+        "ARRAY(SELECT cq.name FROM unnest($1::text[])",
+        "the pause-filtered queue-array InitPlan, never a statement; "
+        "__UNPAUSED_QUEUES__ expands it into each dispatch variant's keys "
+        "walks and capacity probe",
+    ),
+    "taskq.backend._dispatch_sql:_RR_TAIL_CLAIMABLE_SQL": (
+        (
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",
+        ),
+        "AND rrk.queue = ANY($1::text[])",
+        "the re-pended walk's claimability predicate, never a statement; "
+        "__RR_TAIL_CLAIMABLE__(...) specializes its {actor_expr} slot into "
+        "both dispatch variants' cohort walks",
     ),
     "taskq.backend._dispatch_sql:_STRICT_FIFO_CANDIDATES_LATERAL": (
         (

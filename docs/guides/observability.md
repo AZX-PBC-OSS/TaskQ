@@ -509,7 +509,7 @@ you *which* jobs absorbed them.
 | `taskq.archived.jobs` | `1` | `status` | Same prune-sweep event, status-only view (no actor dimension). | yes |
 | `taskq.expired_archive.jobs` | `1` | `status` | Jobs hard-deleted from `jobs_archive` by the archive expiry sweep (Sweep 6). | yes |
 | `taskq.maintenance_leader.sweep_rows` | n/a | `sweep_name` | Rows affected per sweep tick. | yes |
-| `taskq.maintenance_leader.sweep_timeouts` | `1` | `sweep_name` | Sweep calls aborted by a deadline or server-side statement cancel, and gauge-sampler reads that did not complete for ANY reason (the sampler `sweep_name`s are `queue_depth` / `backlog_detection` / `actor_backlog` / `reservation_slots` / `wf_progress` / `chain_barriers` / `terminal_hooks` / `cancel_pending` / `retry_ladder` / `ratelimit_buckets`). A non-zero rate means work is being aborted or going unobserved, not completing slowly. | yes |
+| `taskq.maintenance_leader.sweep_timeouts` | `1` | `sweep_name` | Sweep calls aborted by a deadline or server-side statement cancel, and gauge-sampler reads that did not complete for ANY reason (the sampler `sweep_name`s are `queue_depth` / `backlog_detection` / `actor_backlog` / `reservation_slots` / `wf_progress` / `chain_barriers` / `terminal_hooks` / `cancel_pending` / `retry_ladder` / `ratelimit_buckets` / `queue_paused`). A non-zero rate means work is being aborted or going unobserved, not completing slowly. | yes |
 | `taskq.leader.lock_contention` | `1` | `lock` | Advisory-lock acquisitions lost to another session, recorded by the losing side. | yes |
 | `taskq.cron.lock_contention` | `1` | n/a | Cron ticks that returned without firing because another session held the cron advisory lock. A sustained rate equal to the tick rate means cron is not running anywhere (a partitioned holder never releasing the transaction-scoped lock); a brief low rate is leader-handover overlap. | yes |
 | `taskq.cron.budget_deferrals` | `1` | `actor` | Cron fires deferred because the tick's funded factory budget had no fundable grant left for them: a schedule planned ahead consumed the budget, or the leftover fell below the minimum fundable grant. A brief burst is catch-up draining in tick-sized batches; a SUSTAINED rate means one schedule's payload factory is monopolizing the tick budget every tick: a slow-but-successful factory never strikes and never auto-disables, so its peers retry every tick without ever being funded (delayed, not lost; the deferral advances `next_fire_at` one leader tick). Per-schedule attribution is on the `cron-fire-budget-deferred` log line; the operator resolution (tighten `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` below the monopolizer's duration, or raise `TASKQ_DISPATCHER_COMMAND_TIMEOUT`) is the cron guide's tick-budget section and the `TaskQCronBudgetDeferrals` runbook. The `actor` label is capped like `taskq.cron.consecutive_failures`. | yes |
@@ -751,6 +751,15 @@ in `_other_` with no live workers in `_other_` - compares unrelated sets.
 falls off the top-100 on both gauges at once has no per-queue signal by
 design, and per-queue attribution for it lives on the span attributes and
 log lines.
+
+The pause gauges share that cap, so read them as bookkeeping too: the
+`taskq_queue_paused` `_other_` series is a COUNT of overflow queues that are
+paused, never one queue's flag. `TaskQQueueDepthHigh`'s exclusion is therefore
+written `unless on(queue) (taskq_queue_paused == 1)` - a per-queue join - and
+not as a filter on the pause gauge's label set. It is deliberately `unless` and
+not an equality gate (`... and on(queue) (taskq_queue_paused == 0)`): an
+unconfigured queue serves no pause series at all, and an equality gate would
+mute the starvation alert for the commonest deployment shape.
 
 The cron counter's `actor` label is the exception, and it is capped the same
 way `queue` is: `create_schedule` accepts any string actor at creation time
