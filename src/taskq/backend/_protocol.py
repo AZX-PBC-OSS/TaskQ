@@ -52,6 +52,14 @@ from taskq.constants import (
     check_max_attempts_domain,
     check_priority_domain,
 )
+from taskq.dlq import (
+    DeadLetterEntry,
+    DeadLetterFilter,
+    DeadLetterPage,
+    DiscardBatchResult,
+    RedriveBatchResult,
+    RedriveOutcome,
+)
 from taskq.exceptions import MaxPendingExceededError
 
 __all__ = [
@@ -1897,12 +1905,13 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    46 async methods plus two sync methods (``subscribe_wake`` and
-    ``subscribe_cancel_wake``) (48 methods total) covering enqueue,
-    dispatch, heartbeat, terminal writes, attempt history, cancel
-    signals, scheduling / sweeps, read, NOTIFY hook, schedule CRUD,
-    and batch operations. Method order grouped for review-grep
-    ergonomics.
+    52 async methods plus four sync methods (``subscribe_wake``,
+    ``subscribe_cancel_wake``, ``subscribe_leader_wake``, and
+    ``subscribe_wf_emit_capacity``) and two class-level capability flags
+    (58 public members) covering enqueue, dispatch, heartbeat, terminal
+    writes, attempt history, cancel signals, scheduling / sweeps, read,
+    NOTIFY hooks, schedule CRUD, batch operations, and the dead-letter
+    queue. Method order grouped for review-grep ergonomics.
 
     Why monomorphic (no ``Generic[P, R]``): the backend is the DB
     adapter boundary. Payloads are stored as ``dict[str, object]`` (the
@@ -2633,6 +2642,134 @@ class Backend(Protocol):
         non-terminal (``True``) or terminal (``False``) statuses ,
         'unfinished' here means 'not yet finished' (pending, scheduled, or
         running).  See :class:`JobFilter` for details.
+        """
+        ...
+
+    # ── Dead-letter queue ───────────────────────────────────────────────
+    async def list_dead_letters(
+        self,
+        filters: DeadLetterFilter,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> DeadLetterPage:
+        """Page open dead letters, newest first.
+
+        Every returned entry is an immutable reference to a terminal job;
+        read the job itself through :meth:`get` (which falls back to the
+        archive tier) when the operator UI needs the payload or error text.
+        ``cursor`` is the opaque keyset token from the previous page's
+        :attr:`DeadLetterPage.next_cursor`; it encodes
+        ``(entered_at, dead_letter_id)``. The list is always scoped to
+        ``state = 'open'``: closed episodes are history and are read through
+        the audit trail, not this queue.
+        """
+        ...
+
+    async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
+        """One dead-letter episode by id, ``None`` when it never existed.
+
+        Unlike :meth:`list_dead_letters`, this answers closed episodes too,
+        so an operator can inspect what happened after they redrove or
+        discarded an entry.
+        """
+        ...
+
+    async def redrive_dead_letter(
+        self,
+        dead_letter_id: UUID,
+        *,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+    ) -> RedriveOutcome:
+        """Redrive one open entry by cloning its source job.
+
+        The source row is never mutated: a fresh ``pending`` row is created
+        with a fresh attempt counter, a fresh ceiling (explicit
+        *max_attempts*, else the actor's stored ``max_attempts``, else the
+        source's), and metadata linking it back to this episode. The entry
+        transitions to ``redriven`` in the same transaction as the clone.
+
+        *request_id* is the caller's idempotency token: replaying it against
+        an entry already redriven by that request returns
+        ``already_redriven`` with the recorded clone id instead of creating
+        a second clone. *time_budget* sets the clone's
+        ``schedule_to_close``; without it, an already-elapsed deadline is
+        cleared (a still-future one survives) so the clone is claimable.
+
+        Hard refusals are reported, never attempted: a workflow-owned node, a
+        batch member, or an indefinite-retry row whose deadline elapsed
+        without an explicit *time_budget*. A source missing from both tiers
+        (or whose current episode no longer matches the entry) fails closed as
+        ``source_unavailable``; a still-active singleton for the actor reports
+        ``skipped_singleton_active`` without aborting the caller's batch.
+        """
+        ...
+
+    async def redrive_dead_letters(
+        self,
+        filters: DeadLetterFilter,
+        *,
+        limit: int = 100,
+        batch_size: int = 100,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+        dry_run: bool = False,
+    ) -> RedriveBatchResult:
+        """Redrive up to *limit* open entries matching *filters*.
+
+        The work is executed as bounded committed batches of *batch_size*
+        entries, so a mid-operation failure leaves earlier batches committed
+        and a re-run continues where it stopped. Every examined entry gets
+        one :class:`RedriveOutcome`; refusals and unavailable sources are
+        reported and left open rather than silently skipped.
+
+        *request_id* is recorded as audit provenance on every entry this call
+        redrives. It is not a bulk replay token: a single request id cannot
+        identify which entries a previous filtered run already covered, so
+        only :meth:`redrive_dead_letter` uses it for idempotent replay.
+        ``dry_run`` evaluates the same refusals and returns ``would_redrive``
+        outcomes without writing.
+        """
+        ...
+
+    async def discard_dead_letters(
+        self,
+        target: DeadLetterFilter | Sequence[UUID],
+        *,
+        reason: str,
+        actor_by: str | None = None,
+        limit: int = 100,
+        batch_size: int = 100,
+        dry_run: bool = False,
+    ) -> DiscardBatchResult:
+        """Close open entries as discarded, without redriving them.
+
+        *target* is either a filter (bulk discard) or an explicit id list.
+        *reason* is operator text recorded on every closed entry. The work is
+        bounded and committed in batches exactly like
+        :meth:`redrive_dead_letters`; ``dry_run`` returns the ids that would
+        be discarded without writing.
+        """
+        ...
+
+    async def prune_closed_dead_letters(
+        self,
+        retention: timedelta,
+        *,
+        batch_size: int = 1000,
+    ) -> int:
+        """Delete one bounded batch of closed episodes older than *retention*.
+
+        ``closed_at`` is the age anchor, and ``state <> 'open'`` is the whole
+        safety contract: an open episode is never age-deleted, however old it
+        is. Returns the number of rows deleted; the caller repeats the call to
+        drain a deeper backlog. The leader sweep that will drive this lands
+        with the operator surface in the DLQ's second work item.
         """
         ...
 

@@ -45,6 +45,18 @@ from taskq.backend.statemachine import (
     VALID_TRANSITIONS,
     assert_valid_transition,
 )
+from taskq.dlq import (
+    DeadLetterEntry,
+    DeadLetterFilter,
+    DeadLetterOwnerKind,
+    DeadLetterPage,
+    DeadLetterReason,
+    DeadLetterState,
+    DiscardBatchResult,
+    RedriveBatchResult,
+    RedriveOutcome,
+    RedriveStatus,
+)
 
 
 def __getattr__(name: str) -> object:
@@ -66,6 +78,13 @@ __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ l
     "BackendDeps",
     "BulkCancelResult",
     "CancelFlag",
+    "DeadLetterEntry",
+    "DeadLetterFilter",
+    "DeadLetterOwnerKind",
+    "DeadLetterPage",
+    "DeadLetterReason",
+    "DeadLetterState",
+    "DiscardBatchResult",
     "DstStrategy",
     "EnqueueArgs",
     "ErrorInfo",
@@ -76,6 +95,9 @@ __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ l
     "JobStatus",
     "LongRunningJobEventsWriter",
     "PostgresBackend",
+    "RedriveBatchResult",
+    "RedriveOutcome",
+    "RedriveStatus",
     "ScheduleRecord",
     "SnoozeOutcome",
     "assert_valid_transition",

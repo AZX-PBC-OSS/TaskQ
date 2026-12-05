@@ -55,10 +55,14 @@ production behavior named here:
   sweep's bounded batch (see ``_post_sweep_result_view``).
 - Hypertable/Timescale archive modes: only vanilla-Postgres semantics
   are modeled.
+- Dead-letter capture/redrive models vanilla jobs only: ``JobRow`` carries
+  no ``step_key``, so a workflow-owned failure's ``owner_kind`` and the
+  ``skipped_workflow_owned`` refusal exist only on PG (pinned against the
+  real table). Every other DLQ state, reason, and redrive path is mirrored.
 """
 
 import asyncio
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -111,6 +115,14 @@ from taskq.constants import (
     DEFAULT_RECLAIM_POLL_LIMIT,
     MAX_RESULT_BYTES,
 )
+from taskq.dlq import (
+    DeadLetterEntry,
+    DeadLetterFilter,
+    DeadLetterPage,
+    DiscardBatchResult,
+    RedriveBatchResult,
+    RedriveOutcome,
+)
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
 from taskq.testing._batch import (
     _abort_batch,
@@ -126,6 +138,17 @@ from taskq.testing._batch import (
 )
 from taskq.testing._cancel_bulk import _cancel_where
 from taskq.testing._dispatch import _dispatch_batch, _set_queue_mode
+from taskq.testing._dlq import (
+    _discard_dead_letters,
+    _get_dead_letter,
+    _list_dead_letters,
+    _prune_closed_dead_letters,
+    _redrive_dead_letter,
+    _redrive_dead_letters,
+)
+from taskq.testing._dlq import (
+    capture_transition as _capture_dlq_transition,
+)
 from taskq.testing._enqueue import (
     _enqueue,
     _enqueue_batch,
@@ -257,11 +280,23 @@ class _JobStore(dict[JobId, JobRow]):
     def __init__(self, clock: Clock) -> None:
         super().__init__()
         self._clock = clock
+        self._on_transition: Callable[[JobRow | None, JobRow], None] | None = None
+
+    def observe_transitions(self, callback: Callable[[JobRow | None, JobRow], None]) -> None:
+        """Install the post-write observer (the dead-letter capture seam).
+
+        The store stays the single choke point every row write shares; the
+        backend, which owns the DLQ state, decides what a transition means.
+        """
+        self._on_transition = callback
 
     def __setitem__(self, key: JobId, row: JobRow) -> None:
+        old = self.get(key)
         if row.status == "running" and row.lock_expires_at is None:
             row = replace(row, lock_expires_at=self._clock.now() + _STORE_STAMP_LEASE)
         super().__setitem__(key, row)
+        if self._on_transition is not None:
+            self._on_transition(old, row)
 
 
 class InMemoryBackend:
@@ -319,7 +354,13 @@ class InMemoryBackend:
         self._claim_cursor_reset_seconds: float = 0.0
         self._worker_id: UUID = new_uuid()
 
+        # Dead-letter storage. The open-source index is the twin of the
+        # partial unique index: at most one open episode per source row.
+        self._dead_letters: dict[UUID, DeadLetterEntry] = {}
+        self._dead_letter_open_by_source: dict[JobId, UUID] = {}
+
         self._jobs: _JobStore = _JobStore(clock)
+        self._jobs.observe_transitions(self._observe_job_transition)
         # The claim cursor: this backend's per-queue high-water mark of
         # successfully-claimed ids, the twin of PostgresBackend's (see
         # backend/_claim_cursor.py). Clocked by the backend's own clock so
@@ -435,6 +476,15 @@ class InMemoryBackend:
 
     def register_cancel_event(self, job_id: JobId, event: asyncio.Event) -> None:
         _register_cancel_event(self, job_id, event)
+
+    def _observe_job_transition(self, old: JobRow | None, new: JobRow) -> None:
+        """The store's post-write hook: capture/reopen dead-letter episodes.
+
+        Runs for every row write in the twin, which is what makes the
+        mirror observe the same transitions as the PG trigger regardless of
+        which writer produced them.
+        """
+        _capture_dlq_transition(self, old, new)
 
     # ── Event and attempt helpers ────────────────────────
 
@@ -1036,6 +1086,90 @@ class InMemoryBackend:
 
     async def list_jobs(self, filters: JobFilter) -> list[JobRow]:
         return await _list_jobs(self, filters)
+
+    # ── Dead-letter queue ───────────────────────────────────────────────
+
+    async def list_dead_letters(
+        self,
+        filters: DeadLetterFilter,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> DeadLetterPage:
+        return await _list_dead_letters(self, filters, limit=limit, cursor=cursor)
+
+    async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
+        return await _get_dead_letter(self, dead_letter_id)
+
+    async def redrive_dead_letter(
+        self,
+        dead_letter_id: UUID,
+        *,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+    ) -> RedriveOutcome:
+        return await _redrive_dead_letter(
+            self,
+            dead_letter_id,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+        )
+
+    async def redrive_dead_letters(
+        self,
+        filters: DeadLetterFilter,
+        *,
+        limit: int = 100,
+        batch_size: int = 100,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+        dry_run: bool = False,
+    ) -> RedriveBatchResult:
+        return await _redrive_dead_letters(
+            self,
+            filters,
+            limit=limit,
+            batch_size=batch_size,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+            dry_run=dry_run,
+        )
+
+    async def discard_dead_letters(
+        self,
+        target: DeadLetterFilter | Sequence[UUID],
+        *,
+        reason: str,
+        actor_by: str | None = None,
+        limit: int = 100,
+        batch_size: int = 100,
+        dry_run: bool = False,
+    ) -> DiscardBatchResult:
+        return await _discard_dead_letters(
+            self,
+            target,
+            reason=reason,
+            actor_by=actor_by,
+            limit=limit,
+            batch_size=batch_size,
+            dry_run=dry_run,
+        )
+
+    async def prune_closed_dead_letters(
+        self,
+        retention: timedelta,
+        *,
+        batch_size: int = 1000,
+    ) -> int:
+        return await _prune_closed_dead_letters(self, retention, batch_size=batch_size)
 
     async def count_pending_jobs(self, actors: list[str]) -> dict[str, int]:
         return await _count_pending_jobs(self, actors)

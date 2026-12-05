@@ -3,9 +3,10 @@
 Covers the Definition of Done items:
 - Protocol is @runtime_checkable
 - BACKEND_PROTOCOL_VERSION == 3
-- All 51 public members present (47 async methods + 3 sync
-  subscribe_wake/subscribe_cancel_wake/subscribe_leader_wake +
-  supports_transactional_simulation + supports_progress_stream)
+- All 58 public members present (52 async methods + 4 sync
+  subscribe_wake/subscribe_cancel_wake/subscribe_leader_wake/
+  subscribe_wf_emit_capacity + supports_transactional_simulation +
+  supports_progress_stream)
 - Five bool-returning terminal-write methods have bool return annotations
 - mark_snoozed returns tri-state Literal; mark_retry_after returns cause-specific failed Literal
 - mark_failed_or_retry returns JobRow; write_attempt returns None
@@ -139,6 +140,12 @@ class TestProtocolVersion:
         backend written against v2 silently returns wrong rows for both
         shapes (0 rows for ``status=[...]``; ``active`` ignored), which is
         exactly the silent drift this constant exists to prevent.
+        The dead-letter methods (``list_dead_letters``, ``get_dead_letter``,
+        ``redrive_dead_letter``, ``redrive_dead_letters``,
+        ``discard_dead_letters``, ``prune_closed_dead_letters``) are new
+        members, not changes to an existing contract; an implementation that
+        lacks them fails loudly with ``AttributeError`` when used, so they
+        fold into the same unreleased v3 without a bump.
 
         Bump this constant whenever a change alters an existing protocol
         member's observable contract such that an implementation written
@@ -217,9 +224,9 @@ class TestRuntimeCheckable:
 
 
 class TestMethodCount:
-    def test_exactly_fifty_two_public_members(self) -> None:
+    def test_exactly_fifty_eight_public_members(self) -> None:
         public = [m for m in dir(Backend) if not m.startswith("_")]
-        assert len(public) == 52, f"Expected 52 public members, got {len(public)}: {public}"
+        assert len(public) == 58, f"Expected 58 public members, got {len(public)}: {public}"
 
     def test_all_member_names_present(self) -> None:
         expected = {
@@ -275,6 +282,12 @@ class TestMethodCount:
             "list_batches",
             "count_batch_non_terminal",
             "prune_old_batches",
+            "list_dead_letters",
+            "get_dead_letter",
+            "redrive_dead_letter",
+            "redrive_dead_letters",
+            "discard_dead_letters",
+            "prune_closed_dead_letters",
         }
         actual = {m for m in dir(Backend) if not m.startswith("_")}
         assert actual == expected

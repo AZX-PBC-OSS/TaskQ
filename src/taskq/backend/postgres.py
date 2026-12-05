@@ -17,7 +17,7 @@ signals, NOTIFY, and schedule CRUD wiring.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -85,6 +85,16 @@ from taskq.backend._dispatch import (
 )
 from taskq.backend._dispatch import (
     _dispatch_batch as _dispatch,
+)
+from taskq.backend._dlq import (
+    _discard_dead_letters,
+    _prune_closed_dead_letters,
+    _redrive_dead_letter,
+    _redrive_dead_letters,
+)
+from taskq.backend._dlq_read import (
+    _get_dead_letter,
+    _list_dead_letters,
 )
 from taskq.backend._enqueue import (
     DEFAULT_IDEMPOTENCY_LOCK_TIMEOUT_MS,
@@ -208,6 +218,14 @@ from taskq.constants import (
     RECLAIM_EVENT_VISIBILITY_DELAY,
     require_schema,
     wake_channel,
+)
+from taskq.dlq import (
+    DeadLetterEntry,
+    DeadLetterFilter,
+    DeadLetterPage,
+    DiscardBatchResult,
+    RedriveBatchResult,
+    RedriveOutcome,
 )
 from taskq.exceptions import WorkflowCancellationRequiredError, WorkflowRetryRequiredError
 from taskq.obs import (
@@ -1421,6 +1439,104 @@ class PostgresBackend:
 
     async def list_jobs(self, filters: JobFilter) -> list[JobRow]:
         return await _list_jobs(self._worker_pool, self._schema_name, filters)
+
+    # ── Dead-letter queue ───────────────────────────────────────────────
+
+    async def list_dead_letters(
+        self,
+        filters: DeadLetterFilter,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> DeadLetterPage:
+        return await _list_dead_letters(
+            self._worker_pool, self._schema_name, filters, limit=limit, cursor=cursor
+        )
+
+    async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
+        return await _get_dead_letter(self._worker_pool, self._schema_name, dead_letter_id)
+
+    async def redrive_dead_letter(
+        self,
+        dead_letter_id: UUID,
+        *,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+    ) -> RedriveOutcome:
+        return await _redrive_dead_letter(
+            self._worker_pool,
+            self._schema_name,
+            dead_letter_id,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+        )
+
+    async def redrive_dead_letters(
+        self,
+        filters: DeadLetterFilter,
+        *,
+        limit: int = 100,
+        batch_size: int = 100,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+        dry_run: bool = False,
+    ) -> RedriveBatchResult:
+        return await _redrive_dead_letters(
+            self._worker_pool,
+            self._schema_name,
+            filters,
+            limit=limit,
+            batch_size=batch_size,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+            dry_run=dry_run,
+            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+        )
+
+    async def discard_dead_letters(
+        self,
+        target: DeadLetterFilter | Sequence[UUID],
+        *,
+        reason: str,
+        actor_by: str | None = None,
+        limit: int = 100,
+        batch_size: int = 100,
+        dry_run: bool = False,
+    ) -> DiscardBatchResult:
+        return await _discard_dead_letters(
+            self._worker_pool,
+            self._schema_name,
+            target,
+            reason=reason,
+            actor_by=actor_by,
+            limit=limit,
+            batch_size=batch_size,
+            dry_run=dry_run,
+            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+        )
+
+    async def prune_closed_dead_letters(
+        self,
+        retention: timedelta,
+        *,
+        batch_size: int = 1000,
+    ) -> int:
+        return await _prune_closed_dead_letters(
+            self._worker_pool,
+            self._schema_name,
+            retention,
+            batch_size=batch_size,
+            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+        )
 
     async def count_pending_jobs(self, actors: list[str]) -> dict[str, int]:
         return await _count_pending_jobs(self._worker_pool, self._sql, actors)

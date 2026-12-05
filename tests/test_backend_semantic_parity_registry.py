@@ -73,6 +73,11 @@ _SEMANTIC_SEAMS: dict[str, str] = {
     "extend_reservation_leases": "tests/test_heartbeat_seam_parity.py",
     "count_pending_jobs_by_queue": "tests/test_children_count_parity.py",
     "count_pending_children_by_queue": "tests/test_children_count_parity.py",
+    "list_dead_letters": "tests/test_dlq_parity_pg.py",
+    "redrive_dead_letter": "tests/test_dlq_parity_pg.py",
+    "redrive_dead_letters": "tests/test_dlq_parity_pg.py",
+    "discard_dead_letters": "tests/test_dlq_parity_pg.py",
+    "prune_closed_dead_letters": "tests/test_dlq_parity_pg.py",
 }
 
 #: Seams that SELECT or ORDER rows and are not yet pinned by a parity test.
@@ -112,6 +117,7 @@ _NO_SEMANTIC_SURFACE: dict[str, str] = {
     # no selection decision either backend could make differently.
     "get": "caller supplies the job id; no selection or ordering",
     "get_batch": "caller supplies the batch id; no selection or ordering",
+    "get_dead_letter": "caller supplies the dead-letter id; no selection or ordering",
     "get_actor_max_pending": "caller supplies the actor; scalar return",
     "get_actor_queues": "whole-table read, no caller-named selection or ordering",
     "enqueue": "caller supplies the row; dedup predicates pinned separately",
