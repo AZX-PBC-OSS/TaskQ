@@ -290,6 +290,23 @@ class DeadLetterFilter:
     owner_kind: DeadLetterOwnerKind | None = None
     source_job_id: JobId | None = None
 
+    def has_predicates(self) -> bool:
+        """Whether at least one predicate narrows the open set.
+
+        The operator surfaces use it to reject a bulk redrive/discard that
+        named no target at all. New predicate fields MUST be added here and
+        in ``taskq.backend._dlq_read._filter_conditions``; the two are kept
+        in sync manually, the :meth:`JobFilter.has_predicates` contract.
+        """
+        return (
+            self.actor is not None
+            or self.queue is not None
+            or self.error_class is not None
+            or self.dlq_reason is not None
+            or self.owner_kind is not None
+            or self.source_job_id is not None
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class DeadLetterPage:

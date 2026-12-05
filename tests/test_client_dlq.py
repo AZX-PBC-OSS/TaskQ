@@ -31,6 +31,7 @@ from taskq.testing.in_memory import InMemoryBackend
 from taskq.worker._leader_shared import prune_terminal_jobs
 
 from ._dlq_fixtures import (
+    elapse_schedule_to_close,
     enqueue_and_claim,
     ensure_worker,
     fail_running_job,
@@ -393,12 +394,7 @@ class TestJobsClientPostgres:
         deadline_job = await enqueue_and_claim(backend, worker_id, retry_kind="indefinite")
         conn = await asyncpg.connect(module_pg_schema.pg_dsn)
         try:
-            await conn.execute(
-                f'UPDATE "{module_pg_schema.schema_name}".jobs '  # noqa: S608
-                "SET schedule_to_close = clock_timestamp() - interval '1 second' "
-                "WHERE id = $1",
-                deadline_job,
-            )
+            await elapse_schedule_to_close(conn, module_pg_schema.schema_name, deadline_job)
         finally:
             await conn.close()
         await fail_running_job(backend, deadline_job, worker_id)

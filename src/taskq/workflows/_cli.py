@@ -23,7 +23,6 @@ future ``taskq explain <job_id>`` calls for the per-node why-stuck arm —
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -32,6 +31,7 @@ from typing import Any, Final, cast
 from pydantic import BaseModel, ValidationError
 
 from taskq._json import loads as _json_loads
+from taskq._text import bounded_line as _bounded_line
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED, CANCEL_ORIGIN_PEER_FAILURE
 from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER
@@ -144,33 +144,6 @@ def derive_flow_status(nodes: Sequence[FlowNodeRow]) -> WorkflowStatus:
     """The run's status — the derivation's output (never a re-derivation
     here; the row→NodeView conversion is the only CLI-side code)."""
     return derive_workflow_status(tuple(n.view() for n in nodes))
-
-
-_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;]*[a-zA-Z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
-
-
-def _bounded_line(text: object, limit: int = 120) -> str:
-    """Strip ANSI CSI/OSC escapes and nonprintable characters, collapse whitespace, and cap length.
-
-    ``strip_controls(mode="nonprintable")`` collapses C0/DEL, C1
-    (``U+0080-U+009F``), line/paragraph separators, bidi/format controls, and
-    non-ASCII spaces -- a DB-sourced or workflow-authored string can carry any
-    of them into a terminal line -- and neutralizes a lone surrogate to
-    ``U+FFFD`` (collapsed by the same pass) instead of letting it reach a
-    UTF-8 renderer.
-    """
-    if text is None:
-        return ""
-    from tors import strip_controls
-
-    cleaned = " ".join(
-        strip_controls(_ANSI_ESCAPE_RE.sub("", str(text)), mode="nonprintable").split()
-    )
-    if len(cleaned) <= limit:
-        return cleaned
-    remaining = len(cleaned) - limit
-    suffix = f"... (+{remaining} characters)"
-    return cleaned[: limit - len(suffix)] + suffix
 
 
 def stuck_lines(

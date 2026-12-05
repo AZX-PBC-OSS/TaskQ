@@ -21,7 +21,6 @@ import asyncio
 import contextlib
 import importlib
 import os
-import re
 import signal
 import sys
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
@@ -46,6 +45,15 @@ from typer.core import TyperGroup
 from taskq import doctor as doctor_mod
 from taskq import migrate as migrate_mod
 from taskq._advisory import DEADLINE_ERRORS
+from taskq._cli_common import (
+    cli_client,
+    duration_flag,
+    format_max_attempts,
+)
+from taskq._cli_common import (
+    cli_principal as _cli_principal,
+)
+from taskq._cli_dlq import dlq_app
 from taskq._close import (
     CLOSE_TIMEOUT_SECS,
     close_conn_bounded,
@@ -58,6 +66,7 @@ from taskq._forkguard import guarded_connection_class
 from taskq._humantime import humanize_age
 from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
+from taskq._text import bounded_line
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_FIELDS
 from taskq.actor_config_ops import (
@@ -85,10 +94,9 @@ from taskq.backend._filter_sql import (
     build_filter_conditions,  # pyright: ignore[reportPrivateUsage]  # Why: the one filter-to-WHERE builder shared by the client's list and cancel_where; the cancel-where dry-run must preview the exact predicate set the write will apply, so re-deriving the conditions in the CLI would let the two drift.
 )
 from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
-from taskq.backend._protocol import JobFilter, JobId, parse_retry_kind
+from taskq.backend._protocol import JobFilter, JobId
 from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
 from taskq.backend.statemachine import TERMINAL_STATUSES
-from taskq.client import TaskQ
 from taskq.connections import (
     ConnFactory,
     PoolFactory,
@@ -268,6 +276,11 @@ flows_app = typer.Typer(
     help="Inspect and operate on workflow runs (status, holds, resolve, cancel, retry).",
 )
 app.add_typer(flows_app, name="flows")
+
+# The dead-letter operator surface: what is open, what happened to one
+# episode, put it back, or close it for good. The group lives in its own
+# module (taskq._cli_dlq) so this file stops growing per new command.
+app.add_typer(dlq_app, name="dlq")
 
 
 def _import_ref(ref: str, *, example: str) -> Any:
@@ -3496,16 +3509,8 @@ the blob by name.
 
 
 def _format_max_attempts(max_attempts: int, retry_kind: str) -> str:
-    """The ``max_attempts`` display for a job row.
-
-    Under ``retry_kind='indefinite'`` the stored ceiling is inert, the
-    retry path never consults it, so printing the number would claim a
-    budget the job does not carry. Render the inertness instead, the same
-    framing the retries guide gives the field on an indefinite job.
-    """
-    if parse_retry_kind(retry_kind) == "indefinite":
-        return "— (indefinite)"
-    return str(max_attempts)
+    """The ``max_attempts`` display for a job row (shared with ``taskq dlq show``)."""
+    return format_max_attempts(max_attempts, retry_kind)
 
 
 @job_app.command("show")
@@ -3593,14 +3598,9 @@ async def _job_show(
     if row["error_class"] is not None:
         # error_class is written by the ladder/reaper paths as a class name,
         # but the column is text — a hand-crafted or legacy row's value flows
-        # to the tty here raw (multi-line, ansi-carrying, unbounded). The same
-        # `_bounded_line` law the wf CLI's error-class seat carries (collapse +
-        # the 60-class bound — one home, never a second implementation).
-        from taskq.workflows._cli import (
-            _bounded_line,  # pyright: ignore[reportPrivateUsage]  # Why: the bound's one home is the wf CLI's own private — the discipline is imported, never duplicated.
-        )
-
-        typer.echo(f"error_class: {_bounded_line(row['error_class'], 60)}")
+        # to the tty here raw (multi-line, ansi-carrying, unbounded). The
+        # shared `bounded_line` rule (collapse + the 60-class bound).
+        typer.echo(f"error_class: {bounded_line(row['error_class'], 60)}")
         # the DB-SOURCED text's discipline (the class seat: the job-show's
         # own face) — the collapse + the bound, never a raw multi-line or
         # escape-carrying blob in a line-oriented shell surface.
@@ -3734,25 +3734,10 @@ def _print_blob_field(name: str, value: Any) -> None:
 # signalling. A short-lived TaskQ client (the public facade that owns
 # the pool + PostgresBackend + JobsClient wiring) is the connection
 # lifecycle here -- a bare asyncpg connection cannot run the backend's
-# pooled drain machinery.
+# pooled drain machinery. The lifecycle itself is shared with the
+# `taskq dlq` commands (see taskq._cli_common.cli_client).
 
-
-@contextlib.asynccontextmanager
-async def _job_ops_client(settings: TaskQSettings) -> AsyncGenerator[TaskQ, None]:
-    """Open a short-lived client for the job write commands, close it after.
-
-    A whole client for one command is heavier than the read commands'
-    single ``asyncpg.connect``: the write paths run on the backend, and
-    the backend is pool-shaped (its drain batches on pooled connections,
-    its NOTIFY targets a dispatcher pool). One command's lifetime bounds
-    the cost; the pool stays at the client's small defaults.
-    """
-    tq = TaskQ(dsn=str(settings.pg_dsn), schema=settings.schema_name)
-    await tq.open()
-    try:
-        yield tq
-    finally:
-        await tq.close()
+_job_ops_client = cli_client
 
 
 @job_app.command("cancel")
@@ -3890,31 +3875,7 @@ async def _job_retry(settings: TaskQSettings, job_id: str) -> None:
 def _parse_older_than(text: str) -> timedelta:
     """Parse a ``--older-than`` duration: ``45`` (seconds), ``30m``, ``2h``,
     ``7d``, ``2w``."""
-    match = re.fullmatch(r"(\d+)([smhdw]?)", text.strip())
-    if match is None:
-        typer.echo(
-            f"invalid --older-than duration: {text!r} (expected e.g. 45, 30m, 2h, 7d, 2w)",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-    seconds = int(match.group(1))
-    unit = match.group(2) or "s"
-    unit_secs = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
-    # A regex-valid duration can still outrun timedelta's own range
-    # (999999999 days): the multiplication is exact, the constructor is
-    # what overflows, and the raw OverflowError would surface as a
-    # traceback instead of this function's clean one-line usage error.
-    # The magnitude is rejected here, with the same shape of message the
-    # non-matching form above emits, so junk is a usage error at the door
-    # whichever way it fails the grammar.
-    try:
-        return timedelta(seconds=seconds * unit_secs)
-    except OverflowError:
-        typer.echo(
-            f"invalid --older-than duration: {text!r} (the duration is too large)",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
+    return duration_flag(text, flag="--older-than")
 
 
 def _cancel_where_predicates_text() -> str:
@@ -4178,13 +4139,8 @@ traceback-truncation convention at timeline scale."""
 def _format_event_detail(detail: Any) -> str:
     """Render an event's detail jsonb as one bounded line: whitespace
     collapsed, terminal escape sequences (CSI/ESC/BEL, OSC included)
-    neutralised, and truncated with the dropped-character count named —
-    the wf CLI's ``_bounded_line`` law, imported from its one home."""
-    from taskq.workflows._cli import (
-        _bounded_line,  # pyright: ignore[reportPrivateUsage]  # Why: the bound's one home is the wf CLI's own private — the discipline is imported, never duplicated.
-    )
-
-    return _bounded_line(detail, _EVENT_DETAIL_LINE_LIMIT)
+    neutralised, and truncated with the dropped-character count named."""
+    return bounded_line(detail, _EVENT_DETAIL_LINE_LIMIT)
 
 
 # ── flows: the workflow-run surface ───────────────────────────────
@@ -4200,23 +4156,6 @@ def _format_event_detail(detail: Any) -> str:
 # "who did this" is a row for every surface, the shell included.
 
 _FLOWS_LIST_LIMIT: Final[int] = 20
-
-
-def _cli_principal() -> str:
-    """Resolve the CLI audit principal from ``os.getuid()`` via ``pwd``,
-    never from environment variables. ``getpass.getuser()`` reads
-    ``LOGNAME``/``USER`` first, which lets the calling shell spoof the
-    audit principal. The uid is attested by the kernel; if the uid has no
-    passwd entry (e.g. inside a container), fall back to ``uid<N>``."""
-    import os
-
-    try:
-        import pwd
-
-        name = pwd.getpwuid(os.getuid()).pw_name
-    except (ImportError, KeyError):
-        name = f"uid{os.getuid()}"
-    return f"cli:{name}"
 
 
 def _flows_guard(settings: TaskQSettings) -> None:

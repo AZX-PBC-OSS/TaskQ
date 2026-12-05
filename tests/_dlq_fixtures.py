@@ -3,9 +3,10 @@
 Every helper drives the real production path (``enqueue`` → ``dispatch_batch``
 → a terminal write / a raw status UPDATE that impersonates a writer's final
 statement). They exist so the DLQ suites do not each re-grow the same
-five-step job setup; the SQL they do carry is confined to the writes whose
-*trigger* behaviour is under test (a crash stamp, a workflow node's
-``step_key``), which no public backend method exposes directly.
+five-step job setup; the SQL they do carry is confined to the column states
+whose *capture or deadline* behaviour is under test (a crash stamp, a
+workflow node's ``step_key``, an elapsed ``schedule_to_close``), none of
+which a public backend method exposes directly.
 """
 
 from __future__ import annotations
@@ -87,12 +88,13 @@ async def fail_running_job(
     worker_id: UUID,
     *,
     error_class: str = "ValueError",
+    error_message: str = "boom",
     retry_delay: timedelta | None = None,
 ) -> None:
     await backend.mark_failed_or_retry(
         job_id,
         worker_id,
-        ErrorInfo(error_class=error_class, error_message="boom", error_traceback=None),
+        ErrorInfo(error_class=error_class, error_message=error_message, error_traceback=None),
         retry_delay,
         attempt=1,
         claim_epoch=1,
@@ -103,11 +105,13 @@ async def failed_job(
     backend: PostgresBackend,
     worker_id: UUID,
     *,
+    actor: str = DEFAULT_ACTOR,
     metadata: dict[str, object] | None = None,
     max_attempts: int = 3,
     retry_kind: RetryKind = "transient",
     schedule_to_close: datetime | None = None,
     error_class: str = "ValueError",
+    error_message: str = "boom",
     identity_key: str | None = None,
     fairness_key: str | None = None,
     idempotency_key: str | None = None,
@@ -119,6 +123,7 @@ async def failed_job(
     job_id = await enqueue_and_claim(
         backend,
         worker_id,
+        actor=actor,
         metadata=metadata,
         max_attempts=max_attempts,
         retry_kind=retry_kind,
@@ -130,7 +135,9 @@ async def failed_job(
         priority=priority,
         tags=tags,
     )
-    await fail_running_job(backend, job_id, worker_id, error_class=error_class)
+    await fail_running_job(
+        backend, job_id, worker_id, error_class=error_class, error_message=error_message
+    )
     return job_id
 
 
@@ -167,6 +174,22 @@ async def stamp_terminal_status(
     await conn.execute(
         f'UPDATE "{schema}".jobs SET {", ".join(assignments)} WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema name; every caller value is a $N bind.
         *params,
+    )
+
+
+async def elapse_schedule_to_close(conn: asyncpg.Connection, schema: str, job_id: JobId) -> None:
+    """Move a job's ``schedule_to_close`` into the past.
+
+    The deadline predicates (the redrive refusal and the deadline sweep) read
+    ``schedule_to_close <= clock_timestamp()`` on the server, so a suite that
+    needs an elapsed budget stamps the column the same way a slow attempt
+    would have left it. Real time cannot produce this within a test, which is
+    why the write lives here rather than in the public backend surface.
+    """
+    await conn.execute(
+        f'UPDATE "{schema}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; the id is a $1 bind.
+        "SET schedule_to_close = clock_timestamp() - interval '1 second' WHERE id = $1",
+        job_id,
     )
 
 
