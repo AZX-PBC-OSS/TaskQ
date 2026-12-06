@@ -31,13 +31,14 @@ and enabled schedules, optional forced cancellation of pending/scheduled
 jobs, optional disabling of cron schedules, and optional purging of
 orphaned queues. See :class:`DeregisterResult` for the return contract.
 
-Finally, :func:`move_actor_queue` is the one-step queue move: the
-actor's pending/scheduled backlog is rewritten onto the target queue as
+Finally, :func:`move_actor_queue` is the one-step queue move: the source
+queue's dispatch configuration is carried to the target first (when the target
+has none), then the actor's pending/scheduled backlog is rewritten onto it as
 bounded committed batches, then one final transaction locks and flips the
-stored assignment and carries the source queue's dispatch configuration to the
-target when the target has none, so old-queue strays drain through the
-target's consumers and worker boot stays consistent at every intermediate
-state of the rolling deploy. The actor's left-behind running rows are
+stored assignment, so no moved row is claimable under a configuration the
+target did not inherit, old-queue strays drain through the target's
+consumers, and worker boot stays consistent at every intermediate state of
+the rolling deploy. The actor's left-behind running rows are
 untouched; each finishes on the worker that claimed it, and any re-pend
 of one (failure retry, lease/heartbeat reclaim, operator retry) keeps the
 row's queue label as an audit trail while dispatch routes it by the
@@ -333,9 +334,13 @@ SELECT queue FROM "{schema}".actor_config WHERE actor = $1 FOR UPDATE
 # Fill-in, never overwrite: the INSERT .. SELECT carries the source queue's
 # whole dispatch configuration (mode + max_concurrent + paused_at) when the
 # target has no row; dropping the pause would silently resume the moved work.
-# ON CONFLICT DO NOTHING keeps a configured target standing. A source queue
-# with no row inserts nothing, leaving the target on the defaults, the correct
-# carry of "unconfigured" too.
+# ON CONFLICT DO NOTHING keeps a configured target standing, and makes the
+# write idempotent so a re-run after an aborted move lands on the row the
+# first attempt carried. A source queue with no row inserts nothing, leaving
+# the target on the defaults, the correct carry of "unconfigured" too. Runs
+# BEFORE the drain: each committed batch publishes rows the target's consumers
+# can claim, so the inherited configuration, pause included, must be in place
+# before the first of them lands.
 _MOVE_CARRY_QUEUE_ROW_SQL = """
 INSERT INTO "{schema}".queues (name, mode, max_concurrent, paused_at)
 SELECT $2, q.mode, q.max_concurrent, q.paused_at
@@ -426,8 +431,8 @@ class ActorQueueMoveResult:
     the actor's current stored assignment: the tail drains through the
     target queue's consumers and never strands on the retired source
     queue. ``queues_row_carried`` is ``True`` only when the target queue
-    had no row and inherited the source queue's mode and max_concurrent;
-    a configured target stands unchanged.
+    had no row and inherited the source queue's mode, max_concurrent, and
+    pause; a configured target stands unchanged.
 
     ``pending_jobs_on_old_queue`` counts the actor's pending rows still
     carrying the SOURCE queue label after the flip, the irreducible
@@ -462,9 +467,22 @@ async def move_actor_queue(
 
     This is the one-step replacement for the four-write lockstep (code
     literal + stored row + consumed-queue set + target ``queues`` row)
-    whose fail-closed half refused worker boot mid-move. Two phases:
+    whose fail-closed half refused worker boot mid-move. Three steps:
 
-    * **The backlog drain** runs first, as bounded committed batches (the
+    * **The carry** commits first, on its own: the target queue's row
+      inherits the source queue's ``mode``, ``max_concurrent``, and
+      ``paused_at`` when (and only when) the target has no row, otherwise
+      a round_robin queue's move silently degraded the actor to
+      strict_fifo, dropped its cap, and a paused source resumed its work
+      as it moved; a configured target is never overwritten, and the
+      source queue's row is never touched (other actors may still live
+      there). It runs before the drain because every drain batch publishes
+      rows the target's consumers can claim the moment that batch commits:
+      a worker polling between that commit and the flip must already find
+      the inherited configuration, pause included, on the target. The
+      write is idempotent (``ON CONFLICT DO NOTHING``), so a re-run after
+      an aborted move is a no-op here.
+    * **The backlog drain** then runs as bounded committed batches (the
       deregister force-drain doctrine: MATERIALIZED window CTE with a
       LIMIT, per-batch server-side ``statement_timeout`` with the sweeps'
       capture/restore discipline, termination on the WINDOW count so an
@@ -476,43 +494,41 @@ async def move_actor_queue(
       a row that instead re-pends keeps its original queue label as an
       audit trail but is routed at dispatch by the actor's CURRENT
       assignment (``taskq/backend/_dispatch_sql.py``'s routing contract:
-      ``started_at IS not NULL`` rows follow ``actor_config.queue``), so
+      ``assignment_routed`` rows follow ``actor_config.queue``), so
       the running-job tail drains through the target's consumers too. A
-      crash mid-drain leaves the batches already committed as partial
-      progress; a re-run continues where it stopped (the drain's queue
-      predicate skips rows earlier batches moved), and the abort itself
-      is observable, the ``actor-queue-move-aborted`` event carries the
+      crash mid-drain leaves the carried row and the batches already
+      committed as partial progress; a re-run continues where it stopped
+      (the drain's queue predicate skips rows earlier batches moved, and
+      the carry is a no-op the second time), and the abort itself is
+      observable, the ``actor-queue-move-aborted`` event carries the
       committed-so-far count.
-    * **The flip** then lands in one final transaction: the assignment row
-      is locked (``FOR UPDATE``), the target queue's row inherits the
-      source queue's ``mode`` and ``max_concurrent`` when (and only when)
-      the target has no row, otherwise a round_robin queue's move
-      silently degraded the actor to strict_fifo and dropped its cap; a
-      configured target is never overwritten, the actor's running count
-      is read, and the stored assignment is rewritten. Capacity fields,
-      ``max_attempts``/``retry_kind``, and metadata are untouched, and the
-      source queue's row is never touched (other actors may still live
-      there). The cron leader's fires follow the stored queue, so they
-      land on the target from the flip on.
+    * **The flip** lands in one final transaction: the assignment row is
+      locked (``FOR UPDATE``), the actor's running count and the
+      producer-side residual are read, and the stored assignment is
+      rewritten. Capacity fields, ``max_attempts``/``retry_kind``, and
+      metadata are untouched. The cron leader's fires follow the stored
+      queue, so they land on the target from the flip on.
 
-    The flip lands after the drain so a crash between the phases leaves a
-    re-runnable state (the stored assignment still names the source queue,
-    so a re-run re-drains and re-flips); a crash after the flip means the
-    move was already complete. Any failure after the first committed
-    batch, the drain's own aborts (a per-batch ``statement_timeout``, a
-    lost connection) and the flip's races alike, is re-raised after the
-    ``actor-queue-move-aborted`` event logs the durable state: *actor*,
-    *from_queue*, *to_queue*, *jobs_moved* (this call's committed count),
-    and *error_class*. The committed rows are real partial progress no
-    caller can see in a raised exception; the event is the operator's
-    evidence that a re-run continues rather than restarts. Preflight
-    refusals (unknown actor, same-queue no-op, invalid queue name) raise
-    before any write and log nothing. Jobs a stale producer enqueues to
-    the source queue after the flip are served by source-queue consumers
-    (see the rolling-deploy note below), never stranded, and never
-    served by the target's: producer placement governs a never-claimed
-    row's routing, which is exactly what keeps the stray contract
-    distinguishable from the re-pended tail's.
+    The carry and the drain both land before the flip so a crash before it
+    leaves a re-runnable state (the stored assignment still names the
+    source queue, so a re-run re-carries, re-drains, and re-flips); a
+    crash after the flip means the move was already complete. Any failure
+    after the carry, the drain's own aborts (a per-batch
+    ``statement_timeout``, a lost connection) and the flip's races alike,
+    is re-raised after the ``actor-queue-move-aborted`` event logs the
+    durable state: *actor*, *from_queue*, *to_queue*, *jobs_moved* (this
+    call's committed count), and *error_class*. That progress is real and
+    a raised exception cannot carry it: rows already on the target, and,
+    when the target had no row, the configuration the carry gave it (pause
+    included), so an abandoned move leaves the target held rather than
+    quietly serving. The event is the operator's evidence that a re-run
+    continues rather than restarts. Preflight refusals (unknown actor,
+    same-queue no-op, invalid queue name) raise before any write and log
+    nothing. Jobs a stale producer enqueues to the source queue after the
+    flip are served by source-queue consumers (see the rolling-deploy note
+    below), never stranded, and never served by the target's: producer
+    placement governs a never-claimed row's routing, which is exactly what
+    keeps the stray contract distinguishable from the re-pended tail's.
 
     Rolling deploys: run this before, during, or after deploying the
     matching ``@actor(queue=...)`` literal, in any order. At every
@@ -554,16 +570,35 @@ async def move_actor_queue(
             "a move onto the same queue is a no-op"
         )
 
-    # Phases 1 and 2 run under one abort reporter: every failure after
-    # the first committed batch leaves durable partial progress (the
-    # drain commits per batch; a flip failure rolls back only the flip),
-    # and a raised exception carries no count, the structured event is
-    # the operator's only evidence that a re-run continues rather than
-    # restarts. The preflight refusals above raised before any write, so
-    # they correctly never reach this handler.
+    # The carry, the drain, and the flip run under one abort reporter: every
+    # failure after the first committed write leaves durable partial progress
+    # (the carry and each drain batch commit on their own; a flip failure
+    # rolls back only the flip), and a raised exception carries no count, the
+    # structured event is the operator's only evidence that a re-run continues
+    # rather than restarts. The preflight refusals above raised before any
+    # write, so they correctly never reach this handler.
     jobs_moved = 0
     try:
-        # Phase 1, the bounded backlog drain.
+        # Step 1, the carry: the target inherits the source's dispatch
+        # configuration before the drain publishes the first claimable row
+        # onto it (see _MOVE_CARRY_QUEUE_ROW_SQL).
+        carry_status = await conn.execute(
+            _MOVE_CARRY_QUEUE_ROW_SQL.format(schema=schema),
+            from_queue,
+            new_queue,
+        )
+        queues_row_carried = _affected_count(carry_status) > 0
+        if queues_row_carried:
+            # The carry commits a queue-state write outside the queue-ops
+            # module; workers holding the target's pre-carry state would keep
+            # polling it on the old defaults until their TTL expired.
+            # lazy-imported so taskq.testing stays free of transitive asyncpg
+            # imports.
+            from taskq.backend._dispatch import invalidate_queue_state_caches
+
+            invalidate_queue_state_caches()
+
+        # Step 2, the bounded backlog drain.
         while True:
             async with bounded_batch_gucs(
                 conn, statement_timeout_ms=statement_timeout_ms, statement_count=1
@@ -581,7 +616,7 @@ async def move_actor_queue(
             if matched < batch_size:
                 break
 
-        # Phase 2, the flip, in one transaction.
+        # Step 3, the flip, in one transaction.
         async with conn.transaction():
             locked_from: str | None = await conn.fetchval(
                 _MOVE_LOCK_ASSIGNMENT_SQL.format(schema=schema),
@@ -602,13 +637,6 @@ async def move_actor_queue(
                     f"actor {actor!r}'s assignment changed while the move was "
                     f"draining ({detail}); re-run against the current assignment"
                 )
-
-            carry_status = await conn.execute(
-                _MOVE_CARRY_QUEUE_ROW_SQL.format(schema=schema),
-                from_queue,
-                new_queue,
-            )
-            queues_row_carried = _affected_count(carry_status) > 0
 
             running_left = await conn.fetchval(
                 _MOVE_COUNT_RUNNING_SQL.format(schema=schema),
@@ -641,13 +669,6 @@ async def move_actor_queue(
             error_class=type(exc).__name__,
         )
         raise
-
-    if queues_row_carried:
-        # The carry commits a queue-state write outside the queue-ops module;
-        # lazy-imported so taskq.testing stays free of transitive asyncpg imports.
-        from taskq.backend._dispatch import invalidate_queue_state_caches
-
-        invalidate_queue_state_caches()
 
     return ActorQueueMoveResult(
         actor=actor,

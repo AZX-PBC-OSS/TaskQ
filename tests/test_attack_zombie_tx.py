@@ -801,11 +801,11 @@ async def test_claim_zombie_late_write_fenced_by_restamped_epoch(pg_dsn: str) ->
         )
         await proxy.wait_sync_forwarded()
 
-        # The claim is durable (injection self-check).
-        row = await _job_state(pg_dsn, schema, args.id)
-        assert row is not None and row["status"] == "running", (
-            "the zombie claim must commit before the ack is held"
-        )
+        # The claim is durable (injection self-check). Waited for, not read
+        # once: the Sync forward above proves the server STARTED the claim's
+        # final round, so a single read races the server's COMMIT (the same
+        # reason every sibling injection in this module polls).
+        row = await _wait_status(pg_dsn, schema, args.id, "running")
         zombie_claim_epoch = row["claim_epoch"]
         zombie_attempt = row["attempt"]
 

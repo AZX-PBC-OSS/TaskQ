@@ -356,7 +356,10 @@ def register(router: APIRouter) -> None:
                 action=action,
                 target_type=TARGET_TYPE_QUEUE,
                 target_id=queue,
-                detail={"paused": paused},
+                # target_id is bounded for the audit index; keep the exact
+                # name in the detail too so maximum-length queue names (and
+                # names sharing that bounded prefix) remain distinguishable.
+                detail={"paused": paused, "queue": queue},
             )
         logger.info(
             "admin-queue-paused" if paused else "admin-queue-resumed",

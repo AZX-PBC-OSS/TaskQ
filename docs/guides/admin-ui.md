@@ -1,6 +1,6 @@
 # Admin UI
 
-The TaskQ admin UI is a read-only-by-default observability dashboard built with FastAPI and Jinja2. It shows live job, queue, worker, schedule, rate-limit, and reservation state drawn from Postgres. CSRF-protected write operations are available for job cancellation, job retry, and cron schedule management (enable, disable, skip, run-now), gated by `TASKQ_ADMIN_ACTIONS_ENABLED` (default `false`; set to `true` to enable them). The rate-limit reset endpoint is not gated by that flag: it carries its own dedicated opt-in, `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` (also default `false`) — enable just the reset knob without opening cancel/retry/run-now, or the reverse.
+The TaskQ admin UI is a read-only-by-default observability dashboard built with FastAPI and Jinja2. It shows live job, queue, worker, schedule, rate-limit, and reservation state drawn from Postgres. CSRF-protected write operations are available for job cancellation, job retry, cron schedule management (enable, disable, skip, run-now), and queue pause/resume, gated by `TASKQ_ADMIN_ACTIONS_ENABLED` (default `false`; set to `true` to enable them). The rate-limit reset endpoint is not gated by that flag: it carries its own dedicated opt-in, `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` (also default `false`) — enable just the reset knob without opening cancel/retry/run-now, or the reverse.
 
 !!! warning "Standalone `taskq ui serve` cannot cancel, retry, or run-now"
     The three backend-mediated mutation routes — `POST /admin/jobs/{job_id}/cancel`,
@@ -44,7 +44,7 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema containing TaskQ tables. |
 | `TASKQ_ENVIRONMENT` | _(none)_ | Set to `dev` or `development` to bypass the fail-closed auth check (local development only). |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | When `true` (the default), `create_router()` raises `RuntimeError` in non-dev environments if no `auth_dependency` is configured. Set to `false` to suppress the error and allow an unauthenticated admin UI behind a reverse proxy (not recommended unless you have an external auth layer). |
-| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, and schedule run-now. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, these three routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
+| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, and queue pause/resume. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Per-topic cap on concurrent SSE connections. |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | Seconds a request waits for a Postgres pool checkout or a Redis read before answering `503` (`Retry-After: 2`). A wedged pool or a black-holed broker fails the request visibly instead of hanging it and every request behind it. |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, health and metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
@@ -239,8 +239,8 @@ What is recorded per mutation:
 | `POST /schedules/{id}/run` | `schedule.run` | `schedule` | detail: the enqueued job id |
 | `POST /actors/{actor}/deregister` | `actor.deregister` | `actor` | detail: the `force` / `purge_queue` flags, and the purge's scope (the queue name, whether its definition row was purged, jobs cancelled, schedules disabled, terminal jobs left) |
 | `POST /rate-limits/{bucket}/reset` | `rate_limit.reset` | `rate_limit_bucket` | only when reset is enabled (`TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true`) |
-| `POST /queues/{queue}/pause` | `queue.pause` | `queue` | detail: `paused=true` |
-| `POST /queues/{queue}/resume` | `queue.resume` | `queue` | detail: `paused=false` |
+| `POST /queues/{queue}/pause` | `queue.pause` | `queue` | detail: `paused=true` and the exact queue name (preserved even when `target_id` is truncated) |
+| `POST /queues/{queue}/resume` | `queue.resume` | `queue` | detail: `paused=false` and the exact queue name (preserved even when `target_id` is truncated) |
 
 Semantics worth knowing:
 

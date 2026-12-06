@@ -472,10 +472,11 @@ Two viable ownership postures; pick one deliberately:
    document that.
 
 The queue assignment is operator-owned once a row exists: move an actor between queues
-with `taskq actor-config move-queue ACTOR NEW_QUEUE`: the actor's pending/scheduled
-backlog moves to the target queue in bounded batches, then one final transaction flips
-the stored assignment and carries the old queue's mode/cap to the target (when the
-target has no row of its own), so old-queue strays drain through the target's consumers.
+with `taskq actor-config move-queue ACTOR NEW_QUEUE`: the target inherits the old queue's
+mode, cap, and pause first (when it has no row of its own) and only then does the actor's
+pending/scheduled backlog move to it in bounded batches, so no moved row can be claimed
+there under a configuration the target has not inherited; one final transaction flips
+the stored assignment, and old-queue strays drain through the target's consumers.
 Workers boot on either side of the matching code deploy (a
 stale literal logs `actor-config-queue-override` and adopts the stored queue); ensure
 workers consume the new queue, and keep consuming the old one until every producer runs

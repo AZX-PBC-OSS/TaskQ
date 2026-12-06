@@ -4,6 +4,7 @@
 # identifier, and every value is $-bound (the tests/web_admin/test_batch_detail_pg.py
 # header's own rule for the real-PG seeding this file carries).
 
+import json
 import re
 from collections.abc import Callable
 from typing import Any
@@ -791,6 +792,33 @@ async def test_pause_post_pauses_the_queue_and_audits_it(
     assert [(r["action"], r["target_type"], r["target_id"]) for r in audit] == [
         ("queue.pause", "queue", "email")
     ]
+
+
+async def test_pause_post_preserves_the_full_queue_name_in_its_audit_detail(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A maximum-length queue name must remain identifiable in its audit row.
+
+    ``target_id`` is deliberately bounded, so the action detail carries the
+    exact name as well; otherwise two valid names sharing the bounded prefix
+    are indistinguishable in the trail.
+    """
+    schema = module_pg_schema.schema_name
+    queue = "q" + "x" * 254  # 255 characters: the queue-name boundary, not an invalid input.
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    resp = await _post_with_csrf(app, f"/queues/{queue}/pause")
+
+    assert resp.status_code == 303, resp.text
+    audit = await _audit_rows(clean_pg_conn, schema)
+    assert len(audit) == 1
+    detail = audit[0]["detail"]
+    if isinstance(detail, str):
+        detail = json.loads(detail)
+    assert detail["queue"] == queue
 
 
 async def test_pause_post_rolls_back_when_the_audit_write_fails(

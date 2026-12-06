@@ -424,10 +424,11 @@ taskq actor-config move-queue <ACTOR> <NEW_QUEUE>
 ```
 
 The actor's pending/scheduled backlog is rewritten onto the target queue as
-bounded committed batches, then one final transaction locks the stored
-assignment, carries the old queue's `queues` row (mode + `max_concurrent`) to
-the target when the target has no row of its own, and flips it;
-old-queue strays drain through the target's consumers, and a crash mid-drain
+bounded committed batches, and one final transaction flips the stored
+assignment; the target inherits the old queue's `queues` row (mode +
+`max_concurrent` + pause) first, when it has no row of its own, so no moved row
+is claimable under a configuration the target has not inherited.
+Old-queue strays drain through the target's consumers, and a crash mid-drain
 re-runs cleanly (the abort logs `actor-queue-move-aborted` with the count
 already committed). Running jobs finish on the workers that claimed them;
 any that re-pend instead (failure retry, crash reclaim, operator retry) keep

@@ -538,79 +538,52 @@ wf_exec_capable AS (
 # Why the anti-join is on the queue and not on the jobs rows: a row-level
 # ``paused_at`` predicate inside a bounded probe still visits a paused queue's
 # index entries to reject them. Here the refusal is one primary-key probe on
-# the (tiny) queues table, taken per admitted (actor, queue) pair, before any
-# jobs row is read for that pair.
+# the (tiny) queues table per polled queue, before any jobs row is read.
 #
-# Two mechanisms, two jobs, and both are needed:
-#   * This gate, at the admission sites, is the *authority*: it is what makes
-#     a stale cache or a missed notification cost nothing but a wasted probe,
-#     never a claim from a paused queue.
-#   * __UNPAUSED_QUEUES__ (below), at the cohort-enumeration walks, is the
-#     *accelerator*: it keeps the walks that FAN OUT over the round's queues
-#     depth- and cohort-independent while a cache is stale, by removing a
-#     paused queue from the array they iterate before any jobs range is
-#     entered. Without it a mixed round (one paused + one running queue) still
-#     pays one index seek per paused cohort on the paused queue, so its cost
-#     grows with the paused backlog's cohort count -- measured at 507 jobs rows
-#     for 500 paused cohorts, pinned by
-#     tests/test_dispatch_paused_backlog_bound.py::test_mixed_round_skips_paused_label_cohorts_without_walking_them.
+# Where the claim statement applies it: exactly once, in the top-level
+# ``params`` CTE, which turns the round's polled queues into the claimable
+# array every downstream CTE reads. One filter carries both roles at once:
+# it is the *authority* (a stale cache or a missed notification costs a
+# wasted round, never a claim from a paused queue) and the *accelerator* (no
+# fan-out or cohort walk is ever offered a paused queue, so a paused
+# backlog's depth and cohort count cost the round nothing). Filtering once
+# there is transactionally identical to repeating the gate per site -- every
+# CTE in one ``WITH ... UPDATE`` shares one READ COMMITTED snapshot, and
+# PostgreSQL materializes ``params`` once -- and it leaves one anti-join
+# subtree in the plan, with its one set of LLVM JIT functions, instead of one
+# per site. A mixed round's per-paused-cohort cost is paid by that filter,
+# measured at 507 jobs rows for 500 paused cohorts, pinned by
+# tests/test_dispatch_paused_backlog_bound.py::test_mixed_round_skips_paused_label_cohorts_without_walking_them.
+#
+# The two ``DISPATCH_CLAIMABLE_PROBE_*SQL`` statements carry no ``params`` CTE,
+# so they apply the gate directly at their fan-out and assignment sites.
 _QUEUE_PAUSED_GATE_SQL = """\
 NOT EXISTS (SELECT 1 FROM "{schema}".queues pz
             WHERE pz.name = {queue_expr} AND pz.paused_at IS NOT NULL)"""
 
-# The round's polled queues minus the paused ones, as one uncorrelated scalar
-# InitPlan: ``ARRAY(subquery)`` whose subquery is a constant-table unnest, so
-# the planner evaluates it once per statement (O(|polled queues|), one primary
-# key probe each) and every ``x = ANY(<this>)`` that carries it reuses that
-# one result.
-#
-# Why an InitPlan and not a second bound parameter: the parameter would carry
-# Python's cached view of which queues are paused -- precisely the stale view
-# these sites exist to defend against.
-#
-# Why not a row-level pause predicate beside ``x = ANY($1::text[])``: the
-# paused queue stays inside the ScalarArrayOp's index ranges, so the walk
-# visits every pending index entry of the paused queue and discards them with
-# ``Rows Removed by Filter`` -- O(paused backlog depth), the exact
-# depth-proportional read the dispatch walks must never do.
-#
-# Why not its own CTE in __KEYS_CTE__: the recursive terms of pa_keys/rr_keys
-# may reference a sibling CTE (the documented recursive restriction is on
-# correlating the recursive term to an outer query), but a CTE referenced by
-# both a seed and a recursive step is materialized (PG 12+ default) and would
-# add a second entry to the template's __KEYS_CTE__ composition slot. Keeping
-# the filter inline keeps the pause scope local to the fragment that needs it
-# and reuses the ``cq.name`` gate token already registered below.
-_UNPAUSED_QUEUES_ARRAY_SQL = """\
-ARRAY(SELECT cq.name FROM unnest($1::text[]) AS cq(name)
-                    WHERE __QUEUE_PAUSED_GATE__(cq.name))"""
-
-# The gate's call sites, keyed by the token each fragment carries. The queue
-# expressions that exist are the label-routed fan-out's ``sq``, the
-# assignment-routed registry read's ``ac``, the per-actor capacity probe's and
-# the claimable probes' ``pq``, the re-pended cohort walk's pre-scan guard's
-# ``cq``, and the walk's own per-actor claimability probe's ``rrk``. A
-# dictionary rather than one substring replace so a missing or renamed site is
-# visible in one place.
+# The gate's call sites, keyed by the token each fragment carries. Three
+# queue expressions remain: ``cq.name`` for the ``params.queues`` filter the
+# claim statements read everywhere, and ``pq.q`` / ``ac.queue`` for the two
+# ``DISPATCH_CLAIMABLE_PROBE_*SQL`` statements, which have no ``params`` CTE.
+# A dictionary rather than one substring replace so a missing or renamed site
+# is visible in one place.
 _QUEUE_PAUSED_GATE_SITES: Final[dict[str, str]] = {
-    "__QUEUE_PAUSED_GATE__(sq.queue_name)": "sq.queue_name",
     "__QUEUE_PAUSED_GATE__(ac.queue)": "ac.queue",
     "__QUEUE_PAUSED_GATE__(pq.q)": "pq.q",
     "__QUEUE_PAUSED_GATE__(cq.name)": "cq.name",
-    "__QUEUE_PAUSED_GATE__(rrk.queue)": "rrk.queue",
 }
 
 # "Can this actor be claimed from this round at all?" - the walk's form of the
-# exact test ``repend_capacity`` applies to a re-pended actor: the assignment is
-# one of the round's polled queues and that queue is not paused. Both sites
-# spell the same two conditions and share the pause gate itself; keep them in
-# step (the walk over-walking an actor costs bounded keys, while skipping a
-# claimable one merely defers its rows to the next round, so drift is not a
-# correctness bug - but it is a performance bug in one direction).
+# exact test ``repend_capacity`` applies to a re-pended actor: the actor's
+# stored assignment is one of the round's polled queues, and ``p.queues`` is
+# already the pause-filtered array, so that one membership test carries both
+# conditions. Both sites spell the same test; keep them in step (the walk
+# over-walking an actor costs bounded keys, while skipping a claimable one
+# merely defers its rows to the next round, so drift is not a correctness bug
+# - but it is a performance bug in one direction).
 _RR_TAIL_CLAIMABLE_SQL = """\
 EXISTS (SELECT 1 FROM "{schema}".actor_config rrk
-        WHERE rrk.actor = {actor_expr} AND rrk.queue = ANY($1::text[])
-          AND __QUEUE_PAUSED_GATE__(rrk.queue))"""
+        WHERE rrk.actor = {actor_expr} AND rrk.queue = ANY(p.queues))"""
 
 # The walk's claimability probes, one per actor expression it carries (the
 # seed's row and the recursive step's next row).
@@ -630,10 +603,9 @@ def _substitute_queue_paused_gate(sql: str) -> str:
     """Replace every pause-gate token in *sql* with its specialized form.
 
     The composite fragments are expanded first (their own text carries
-    pause-gate tokens): the re-pended walk's claimability probes, then the
-    unpaused-queues array. Only then are the gates themselves expanded.
+    pause-gate tokens): here, the re-pended walk's claimability probes. Only
+    then are the gates themselves expanded.
     """
-    sql = sql.replace("__UNPAUSED_QUEUES__", _UNPAUSED_QUEUES_ARRAY_SQL)
     for actor_expr in _RR_TAIL_CLAIMABLE_SITES:
         sql = sql.replace(
             f"__RR_TAIL_CLAIMABLE__({actor_expr})",
@@ -642,6 +614,31 @@ def _substitute_queue_paused_gate(sql: str) -> str:
     for token, queue_expr in _QUEUE_PAUSED_GATE_SITES.items():
         sql = sql.replace(token, _queue_paused_gate(queue_expr))
     return sql
+
+
+# The round's claimable queues, as a set the fan-outs join: one row per polled
+# queue that is not paused, so a paused queue's (actor, queue) pair is never
+# constructed and its index range is never entered.
+#
+# Why the SRF is over the bound parameter and not over ``unnest(p.queues)``: a
+# custom plan folds ``$1`` to the round's real queue count, where the CTE column
+# keeps PostgreSQL's opaque SRF default and every downstream nested loop is
+# costed at ten phantom fan-out rows per queue (measured: it arms JIT at the
+# 30k depth oracle).
+#
+# Why the pause qual is an uncorrelated scalar subquery and not ``p.queues`` off
+# a ``CROSS JOIN params p``: joining the params row into an arm makes PostgreSQL
+# price the whole per-actor chain far lower and the arm's estimate collapses with
+# it (measured on the fleet-scope fixture: 5 estimated rows against 120 real,
+# flipping the later ranked/jobs join to a filtered nested loop that moves 7,260
+# rows where the hash join moves 120; this form estimates 70 and keeps the hash
+# join). The cast is required: without it PostgreSQL parses ``= ANY((SELECT
+# queues FROM params))`` as a quantified row comparison of text against text[]
+# and fails to resolve the operator.
+_ROUND_QUEUES_SQL = (
+    "SELECT u.q AS queue_name FROM unnest($1::text[]) AS u(q) "
+    "WHERE u.q = ANY((SELECT queues FROM params)::text[])"
+)
 
 
 # Shared dispatch CTE template.  ``{schema}`` is left intact so callers
@@ -655,7 +652,16 @@ _DISPATCH_SQL_TEMPLATE = """\
 -- variants.
 WITH RECURSIVE params AS (
   SELECT
-    $1::text[]   AS queues,
+    -- The round's polled queues minus the paused ones, computed ONCE for
+    -- the whole statement: every CTE below reads this array, so the pause
+    -- filter is one anti-join subtree rather than one per admission site.
+    -- Every CTE in one ``WITH ... UPDATE`` shares one READ COMMITTED
+    -- snapshot, and ``params`` is read by many of them, so a single filter
+    -- is transactionally identical to repeating it and keeps an operator's
+    -- raw ``UPDATE queues SET paused_at = now()`` authoritative while the
+    -- caller's cache is stale.
+    ARRAY(SELECT cq.name FROM unnest($1::text[]) AS cq(name)
+          WHERE __QUEUE_PAUSED_GATE__(cq.name)) AS queues,
     $2::int      AS limit_n,
     $3::uuid     AS worker_id,
     $4::interval AS lock_lease,
@@ -711,9 +717,10 @@ rr_tail_keys AS (
   -- they keep a paused queue's re-pended backlog from costing the round its
   -- depth:
   --   * The guard below refutes a round whose polled queues are ALL paused.
-  --     It is an uncorrelated EXISTS, so the planner evaluates it once,
-  --     before the scan: a stale process polling nothing but paused queues
-  --     pays zero jobs pages at any re-pended depth.
+  --     ``cardinality(p.queues) > 0`` reads the already-filtered params row
+  --     as the seed lateral's outer relation, so the planner gates the scan
+  --     before entering it: a stale process polling nothing but paused
+  --     queues pays zero jobs pages at any re-pended depth.
   --   * Each emitted key carries its ACTOR's claimability (the same test
   --     repend_capacity applies: a polled, unpaused assignment queue), and
   --     an unclaimable actor's whole cohort range is jumped in ONE seek
@@ -726,17 +733,18 @@ rr_tail_keys AS (
   -- a lazy branch, so a claimable actor's cohort walk pays ONE registry
   -- probe for the whole walk, not one per cohort.
   (
-    SELECT j5.actor, COALESCE(j5.fairness_key, '__null__') AS fkey,
-           __RR_TAIL_CLAIMABLE__(j5.actor) AS claimable
-    FROM "{schema}".jobs j5
-    WHERE j5.status = 'pending'
-      AND j5.deps_pending = 0 AND j5.assignment_routed
-      AND EXISTS (
-        SELECT 1 FROM unnest($1::text[]) AS cq(name)
-        WHERE __QUEUE_PAUSED_GATE__(cq.name)
-      )
-    ORDER BY j5.actor, COALESCE(j5.fairness_key, '__null__')
-    LIMIT 1
+    SELECT s.actor, s.fkey, s.claimable
+    FROM params p
+    CROSS JOIN LATERAL (
+      SELECT j5.actor, COALESCE(j5.fairness_key, '__null__') AS fkey,
+             __RR_TAIL_CLAIMABLE__(j5.actor) AS claimable
+      FROM "{schema}".jobs j5
+      WHERE j5.status = 'pending'
+        AND j5.deps_pending = 0 AND j5.assignment_routed
+      ORDER BY j5.actor, COALESCE(j5.fairness_key, '__null__')
+      LIMIT 1
+    ) s
+    WHERE cardinality(p.queues) > 0
   )
   UNION ALL
   -- One recursive term (Postgres allows exactly one recursive reference),
@@ -746,11 +754,20 @@ rr_tail_keys AS (
   --   * unclaimable actor: the actor's first key, sought on the index's
   --     LEADING column alone, so one entry leaves the actor however many
   --     cohorts it holds.
+  -- The trailing LIMIT 1 is load-bearing for the ESTIMATE, not the result:
+  -- both branches are LIMIT 1 and their guards are logical complements, so
+  -- at most one can emit a row, but the planner cannot prove mutual
+  -- exclusivity across a UNION ALL and prices the Append at 2 rows per step.
+  -- That doubling propagates through the Recursive Union into every
+  -- downstream CTE that reads rr_tail_keys (capped_running drives its
+  -- correlated count subplan off the estimate), so the unbounded form costs
+  -- ~49% of the statement's estimated cost on a populated database.
   SELECT nxt.actor, nxt.fkey,
          CASE WHEN nxt.actor = cur.actor
               THEN cur.claimable
               ELSE __RR_TAIL_CLAIMABLE__(nxt.actor) END
   FROM rr_tail_keys cur
+  CROSS JOIN params p
   CROSS JOIN LATERAL (
     (
       SELECT j6.actor, COALESCE(j6.fairness_key, '__null__') AS fkey
@@ -773,6 +790,7 @@ rr_tail_keys AS (
       ORDER BY j7.actor, COALESCE(j7.fairness_key, '__null__')
       LIMIT 1
     )
+    LIMIT 1
   ) nxt
 ),
 -- The round's precomputed per-actor RUNNING counts, CAPPED ACTORS ONLY
@@ -1152,7 +1170,6 @@ per_actor_capacity AS (
       -- next round; self-correcting), never the claim's liveness.
       ac.last_claimed_at AS actor_claimed_at
     FROM pa_actors pa
-    CROSS JOIN params p
     CROSS JOIN LATERAL (
       SELECT ac.max_concurrent, ac.last_claimed_at
       FROM "{schema}".actor_config ac
@@ -1167,26 +1184,20 @@ per_actor_capacity AS (
     ) ac
     CROSS JOIN LATERAL (
       SELECT 1 AS has_pending
-      -- The round's queues from params, with the pause anti-join in front of
-      -- the jobs probe: the same unnest + queue_gate shape as the candidates
-      -- laterals and both claimable probes, so no fan-out site can drift into
-      -- probing a paused queue's index. The gate costs a primary-key probe on
-      -- the tiny queues table per (actor, queue) pair -- the same probe
-      -- candidates' queue_gate already pays one CTE below -- so uniformity
-      -- here buys spent-work immunity, not a new cost class. Spelling the
-      -- array as __UNPAUSED_QUEUES__ instead would fold it into one InitPlan,
-      -- but leaves this the only fan-out without the uniform explicit gate and
-      -- repeats the array fragment in every rendered dispatch statement.
-      FROM unnest(p.queues) AS pq(q)
-      CROSS JOIN LATERAL (
-        SELECT 1 AS claimable
-        WHERE __QUEUE_PAUSED_GATE__(pq.q)
-      ) queue_gate
+      -- One fan-out step per claimable queue (see _ROUND_QUEUES_SQL): a paused
+      -- queue is absent, so the probe below never enters its index range. That
+      -- matters because this probe answers an admission-capacity question, not
+      -- a claim, so nothing downstream would catch it reading a paused queue's
+      -- rows anyway (pinned by
+      -- tests/test_dispatch_paused_backlog_bound.py::test_capacity_probe_never_enters_the_paused_queues_index).
+      FROM (
+        __ROUND_QUEUES__
+      ) pq
       CROSS JOIN LATERAL (
         SELECT 1
         FROM "{schema}".jobs j
         WHERE j.actor = pa.actor
-          AND j.queue = pq.q
+          AND j.queue = pq.queue_name
           AND NOT j.assignment_routed
           AND j.status = 'pending'
           AND j.deps_pending = 0
@@ -1231,12 +1242,12 @@ per_actor_capacity AS (
 -- params column (a plain text[] value), NOT a subquery -- =
 -- ANY(subquery) iterates the subquery's ROWS, and a one-row
 -- array-valued subquery would compare the label against the whole
--- array; the column form is the array membership test. The pause gate
--- beside it drops an actor whose assignment queue is paused before any
--- of its re-pended rows is probed, and it is the same two-condition
--- test the cohort walk applies per actor before enumerating (see
--- _RR_TAIL_CLAIMABLE_SQL) - the gate here is the authority, the walk's
--- copy is the accelerator.
+-- array; the column form is the array membership test. That membership
+-- test is the whole pause gate for this arm: it drops an actor whose
+-- assignment queue is paused before any of its re-pended rows is probed, and
+-- it is the same test the cohort walk applies per actor before enumerating
+-- (see _RR_TAIL_CLAIMABLE_SQL) - against the already pause-filtered
+-- ``p.queues``, so one comparison carries both conditions.
 repend_capacity AS (
   SELECT
     base.actor,
@@ -1283,7 +1294,6 @@ repend_capacity AS (
       LIMIT 1
     ) ac
     WHERE ac.queue = ANY(p.queues)
-      AND __QUEUE_PAUSED_GATE__(ac.queue)
   ) base
   LEFT JOIN reservation_headroom rh ON rh.actor = base.actor
 ),
@@ -1304,21 +1314,12 @@ candidates AS (
           j.priority, j.scheduled_at, pac.residual, pac.actor_claimed_at,
           pac.max_concurrent
   FROM per_actor_capacity pac
-  -- unnest of the $1 parameter directly, not of a (SELECT queues FROM
-  -- params) subquery: in a custom plan the bound parameter folds to a
-  -- constant array and the planner estimates the unnest at the array's
-  -- true length, where the subquery form keeps the opaque default
-  -- guess and every downstream nested loop is costed at ten phantom
-  -- fan-out rows per actor. A paused queue is refuted by the pause gate
-  -- between the fan-out and the jobs probe (see _QUEUE_PAUSED_GATE_SQL):
-  -- the gate is a one-row lateral over the queue's own row, so a paused
-  -- queue annihilates its (actor, queue) pair before the probe below can
-  -- run, and the fan-out's own estimate stays the folded array length.
-  CROSS JOIN LATERAL unnest($1::text[]) AS sq(queue_name)
+  -- One fan-out step per claimable queue (see _ROUND_QUEUES_SQL), which keeps
+  -- the arm priced at the round's real queue count and refutes a paused queue
+  -- before the probe below can enter its index range.
   CROSS JOIN LATERAL (
-    SELECT 1 AS claimable
-    WHERE __QUEUE_PAUSED_GATE__(sq.queue_name)
-  ) queue_gate
+    __ROUND_QUEUES__
+  ) sq
   CROSS JOIN LATERAL (
 __CANDIDATES_LATERAL__
   ) j
@@ -1656,21 +1657,21 @@ RETURNING j.*;
 # to any cohort's depth.
 #
 # The recursive term cannot be correlated to an outer query, but it can
-# reference a sibling CTE and read the round's bound parameters -- and $1
-# is the queue list -- so the walk scopes itself to the round's own
-# queues rather than enumerating the whole table's cohorts. That scoping
+# reference a sibling CTE and read the round's bound parameters, so the walk
+# scopes itself to the round's own queues through ``params.queues`` rather
+# than enumerating the whole table's cohorts (it carries ``params`` into the
+# step with a CROSS JOIN, one row either way). That scoping
 # is essential, not an optimization: an unscoped walk takes one
 # enumeration step per pending cohort anywhere in the fleet, so a
 # round's cost grows with other teams' cohort counts and every queue's
 # dispatch latency couples to fleet-wide backlog.
 #
-# The predicate rides __UNPAUSED_QUEUES__ rather than $1 directly: a
-# paused queue's cohorts are enumerated by nobody, so a stale-cache
-# mixed round (one paused queue among running ones) must not pay one
-# cohort seek per paused cohort. The filter is an uncorrelated InitPlan
-# evaluated once per statement, so it does not reintroduce a per-step
-# cost, and its wire goes through the same gate the admission sites use
-# (see _QUEUE_PAUSED_GATE_SQL's authority/accelerator note). It also
+# The predicate rides the pause-filtered ``params.queues`` rather than $1
+# directly: a paused queue's cohorts are enumerated by nobody, so a
+# stale-cache mixed round (one paused queue among running ones) must not pay
+# one cohort seek per paused cohort. Because the array is computed once in
+# ``params``, every step of the walk reads one filter result -- no per-step
+# cost beyond the ScalarArrayOp on the index's leading column. It also
 # narrows the walk to producer-placed rows (not assignment_routed),
 # because this enumeration feeds only the label-routed arm; re-pended
 # cohorts are walked by rr_tail_keys. The candidates lateral below still
@@ -1688,25 +1689,31 @@ RETURNING j.*;
 _RR_KEYS_CTE = """\
 rr_keys AS (
   (
-    SELECT j3.actor, j3.queue,
-           COALESCE(j3.fairness_key, '__null__') AS fkey
-    FROM "{schema}".jobs j3
-    WHERE j3.status = 'pending'
-      AND NOT j3.assignment_routed
-      AND j3.queue = ANY(__UNPAUSED_QUEUES__)
-    ORDER BY j3.actor, j3.queue, COALESCE(j3.fairness_key, '__null__')
-    LIMIT 1
+    SELECT s.actor, s.queue, s.fkey
+    FROM params p
+    CROSS JOIN LATERAL (
+      SELECT j3.actor, j3.queue,
+             COALESCE(j3.fairness_key, '__null__') AS fkey
+      FROM "{schema}".jobs j3
+      WHERE j3.status = 'pending'
+        AND NOT j3.assignment_routed
+        AND j3.queue = ANY(p.queues)
+      ORDER BY j3.actor, j3.queue, COALESCE(j3.fairness_key, '__null__')
+      LIMIT 1
+    ) s
+    WHERE cardinality(p.queues) > 0
   )
   UNION ALL
   SELECT nxt.actor, nxt.queue, nxt.fkey
   FROM rr_keys cur
+  CROSS JOIN params p
   CROSS JOIN LATERAL (
     SELECT j4.actor, j4.queue,
            COALESCE(j4.fairness_key, '__null__') AS fkey
     FROM "{schema}".jobs j4
     WHERE j4.status = 'pending'
       AND NOT j4.assignment_routed
-      AND j4.queue = ANY(__UNPAUSED_QUEUES__)
+      AND j4.queue = ANY(p.queues)
       AND (j4.actor, j4.queue, COALESCE(j4.fairness_key, '__null__'))
           > (cur.actor, cur.queue, cur.fkey)
     ORDER BY j4.actor, j4.queue, COALESCE(j4.fairness_key, '__null__')
@@ -1735,31 +1742,36 @@ rr_keys AS (
 # re-pended rows costs the walk nothing; re-pended actors enter the
 # round through repend_capacity instead.
 #
-# The queue predicate rides __UNPAUSED_QUEUES__, not $1: paused queues
-# are dropped from the ScalarArrayOp's index ranges before the walk
-# starts, so a stale-cache mixed round never takes an enumeration step
-# per paused (queue, actor) cohort (see _QUEUE_PAUSED_GATE_SQL's
-# authority/accelerator note).
+# The queue predicate rides the pause-filtered ``params.queues``, not $1:
+# paused queues are dropped from the ScalarArrayOp's index ranges before the
+# walk starts, so a stale-cache mixed round never takes an enumeration step
+# per paused (queue, actor) cohort (see _QUEUE_PAUSED_GATE_SQL).
 _PA_KEYS_CTE = """\
 pa_keys AS (
   (
-    SELECT j3.queue, j3.actor
-    FROM "{schema}".jobs j3
-    WHERE j3.status = 'pending'
-      AND NOT j3.assignment_routed
-      AND j3.queue = ANY(__UNPAUSED_QUEUES__)
-    ORDER BY j3.queue, j3.actor
-    LIMIT 1
+    SELECT s.queue, s.actor
+    FROM params p
+    CROSS JOIN LATERAL (
+      SELECT j3.queue, j3.actor
+      FROM "{schema}".jobs j3
+      WHERE j3.status = 'pending'
+        AND NOT j3.assignment_routed
+        AND j3.queue = ANY(p.queues)
+      ORDER BY j3.queue, j3.actor
+      LIMIT 1
+    ) s
+    WHERE cardinality(p.queues) > 0
   )
   UNION ALL
   SELECT nxt.queue, nxt.actor
   FROM pa_keys cur
+  CROSS JOIN params p
   CROSS JOIN LATERAL (
     SELECT j4.queue, j4.actor
     FROM "{schema}".jobs j4
     WHERE j4.status = 'pending'
       AND NOT j4.assignment_routed
-      AND j4.queue = ANY(__UNPAUSED_QUEUES__)
+      AND j4.queue = ANY(p.queues)
       AND (j4.queue, j4.actor) > (cur.queue, cur.actor)
     ORDER BY j4.queue, j4.actor
     LIMIT 1
@@ -2152,6 +2164,9 @@ def _render_dispatch_sql(
     return _substitute_queue_paused_gate(
         strip_sql_comments(
             template.replace("__FAIRNESS_RANK_COLUMN__", fairness_rank_column)
+            # The round's claimable queues: one definition, both fan-outs (the
+            # per-actor capacity probe and the label-routed candidates arm).
+            .replace("__ROUND_QUEUES__", _ROUND_QUEUES_SQL)
             .replace("__KEYS_CTE__", keys_cte)
             .replace("__KEYS_SOURCE__", keys_source)
             .replace("__CANDIDATES_LATERAL__", candidates_lateral)

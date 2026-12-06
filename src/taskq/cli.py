@@ -1426,10 +1426,10 @@ def actor_config_move_queue(
 ) -> None:
     """Move an actor to a different queue in one operator action.
 
-    Rewrites the stored queue assignment, carries the old queue's mode and
-    max_concurrent to the target when the target has no row of its own, and
-    moves the actor's pending/scheduled backlog onto the target (bounded
-    batches, then one final transaction for the flip) so old-queue strays
+    Carries the old queue's mode, max_concurrent, and pause to the target when
+    the target has no row of its own, moves the actor's pending/scheduled
+    backlog onto the target (bounded batches, then one final transaction for
+    the flip), and rewrites the stored queue assignment, so old-queue strays
     drain through the target's consumers. Running jobs finish on the
     workers that claimed them; any that re-pend instead (failure retry,
     crash reclaim, operator retry) keep their old queue label as an audit
@@ -1508,11 +1508,11 @@ def queue_migrate(
 ) -> None:
     """Move an actor onto a different queue, and report the residual.
 
-    Applies the coordinated writes of a move, the stored assignment and
-    the target `queues` row carrying the source's mode and cap, in one
-    transaction, so a failure leaves the deployment exactly where it
-    started rather than half-moved. The actor's pending/scheduled backlog
-    is rewritten onto the target first, as bounded committed batches.
+    Carries the source's mode, cap, and pause to an unconfigured target
+    before rewriting the actor's pending/scheduled backlog in bounded
+    committed batches, then flips the stored assignment in one final
+    transaction. An abort leaves the carried row and committed batches in
+    place; re-running the command continues from that durable progress.
 
     The target is named by `--to` rather than positionally: the two
     arguments of a move are an actor and a queue, both plain strings, and

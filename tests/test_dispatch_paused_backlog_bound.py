@@ -35,6 +35,7 @@ from taskq.backend._dispatch_sql import (
     DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL,
     DISPATCH_CLAIMABLE_PROBE_SQL,
     DISPATCH_ROUND_ROBIN_SQL,
+    DISPATCH_STRICT_FIFO_CURSOR_SQL,
     DISPATCH_STRICT_FIFO_SQL,
 )
 from taskq.constants import (
@@ -79,6 +80,18 @@ _VARIANTS = (
     ("round_robin", DISPATCH_ROUND_ROBIN_SQL),
     ("strict_fifo", DISPATCH_STRICT_FIFO_SQL),
 )
+
+_ALL_CLAIM_VARIANTS = (
+    ("round_robin", DISPATCH_ROUND_ROBIN_SQL, False),
+    ("strict_fifo", DISPATCH_STRICT_FIFO_SQL, False),
+    ("strict_fifo_cursor", DISPATCH_STRICT_FIFO_CURSOR_SQL, True),
+)
+
+#: PostgreSQL prices a recursive CTE as one seed row plus ten steps of the
+#: recursive term's own estimate: ``1 + 10 * 10`` for a loose index scan whose
+#: step emits one row, and ``1 + 10 * 20`` once a step's two ``UNION ALL``
+#: branches are priced as two.
+_RR_TAIL_ESTIMATED_ROWS = 1 + 10 * 10
 
 
 @pytest.fixture(scope="module")
@@ -180,19 +193,37 @@ async def _explain(
     conn: asyncpg.Connection,
     sql: str,
     queues: tuple[str, ...] = (_QUEUE,),
+    *,
+    claim_cursor: UUID | None = None,
 ) -> dict[str, Any]:
-    rows = await conn.fetch(
-        f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}",
+    args: tuple[Any, ...] = (
         list(queues),
         _LIMIT_N,
         new_uuid(),
         _LOCK_LEASE,
         _OVERSAMPLE,
     )
+    if claim_cursor is not None:
+        args = (*args, claim_cursor)
+    rows = await conn.fetch(
+        f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}",
+        *args,
+    )
     raw = rows[0]["QUERY PLAN"]
     document: Any = json.loads(raw) if isinstance(raw, str) else raw
     plan: dict[str, Any] = document[0]["Plan"]
     return plan
+
+
+def _find_subplan(plan: dict[str, Any], subplan_name: str) -> dict[str, Any] | None:
+    """Return the first plan node with ``Subplan Name == subplan_name``."""
+    stack: list[dict[str, Any]] = [plan]
+    while stack:
+        node = stack.pop()
+        if node.get("Subplan Name") == subplan_name:
+            return node
+        stack.extend(node.get("Plans") or [])
+    return None
 
 
 async def _assert_claimable_probes_read_no_jobs(conn: asyncpg.Connection, schema: str) -> None:
@@ -310,7 +341,9 @@ async def test_paused_assignment_routed_backlog_costs_zero_jobs_pages(
     the assignment arm's cohort enumeration before the scan. That walk is the
     one jobs read in the round that cannot be scoped by the round's queues
     from the row (a re-pended row's queue is its actor's assignment), so the
-    refusal is an uncorrelated guard the planner evaluates once.
+    refusal is the ``cardinality(p.queues) > 0`` guard on the seed lateral's
+    outer ``params`` relation, which the planner evaluates once, before the
+    scan.
     """
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -666,5 +699,142 @@ async def test_paused_queue_leaves_running_jobs_untouched(pg_dsn: str, paused_sc
         assert row["locked_by_worker"] == worker_id
         assert row["lock_expires_at"] is not None
         assert row["lock_expires_at"] > datetime.now(UTC) - timedelta(seconds=1)
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("variant", "sql", "uses_cursor"),
+    _ALL_CLAIM_VARIANTS,
+    ids=[v for v, _, _ in _ALL_CLAIM_VARIANTS],
+)
+async def test_dispatch_claim_evaluates_queue_pause_filter_once(
+    pg_dsn: str, paused_schema: str, variant: str, sql: str, uses_cursor: bool
+) -> None:
+    """Every dispatch claim statement reads ``queues`` once per round.
+
+    The pause filter belongs in the top-level ``params`` CTE: one anti-join
+    producing the round's claimable queues, which every downstream CTE then
+    reads. Repeating it per site multiplies ``queues`` scan subtrees in the
+    compiled plan (and their LLVM JIT functions) without adding a single
+    safety property, because every CTE in one ``WITH ... UPDATE`` shares one
+    READ COMMITTED snapshot. The claim control below proves the single filter
+    still refuses the paused queue's rows and admits the running queue's.
+    """
+    conn = await asyncpg.connect(pg_dsn)
+    queues = (_RUNNING_QUEUE, _QUEUE)
+    try:
+        await _seed_due_backlog(conn, paused_schema, 1)
+        await _insert_due_row(
+            conn,
+            paused_schema,
+            actor=_RUNNING_ACTOR,
+            queue=_RUNNING_QUEUE,
+            assignment_routed=False,
+        )
+        plan = await _explain(
+            conn,
+            sql.format(schema=paused_schema),
+            queues,
+            claim_cursor=UUID(int=0) if uses_cursor else None,
+        )
+        queues_scans = [node for node in plan_nodes(plan) if node.relation == "queues"]
+        assert len(queues_scans) == 1, (
+            f"{variant}: dispatch claim plan scanned the queues table "
+            f"{len(queues_scans)} times ({[n.label for n in queues_scans]}); "
+            "the pause filter must execute once in the materialized params CTE "
+            "rather than repeating anti-joins across downstream CTEs"
+        )
+        # Behavioural control: the single pause filter still claims the running
+        # queue's row while leaving the paused queue's row pending.
+        running_pending = await conn.fetchval(
+            f'SELECT count(*) FROM "{paused_schema}".jobs '  # Why: fixture-owned schema identifier.
+            "WHERE queue = $1 AND status = 'pending'",
+            _RUNNING_QUEUE,
+        )
+        paused_pending = await conn.fetchval(
+            f'SELECT count(*) FROM "{paused_schema}".jobs '  # Why: fixture-owned schema identifier.
+            "WHERE queue = $1 AND status = 'pending'",
+            _QUEUE,
+        )
+        assert running_pending == 0, f"{variant}: running queue row was not claimed"
+        assert paused_pending == 1, f"{variant}: paused queue row was claimed"
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("variant", "sql", "uses_cursor"),
+    _ALL_CLAIM_VARIANTS,
+    ids=[v for v, _, _ in _ALL_CLAIM_VARIANTS],
+)
+async def test_paused_claim_stays_closed_under_a_generic_plan(
+    pg_dsn: str, paused_schema: str, variant: str, sql: str, uses_cursor: bool
+) -> None:
+    """The params-row guard refuses paused work without custom-plan folding.
+
+    A generic plan cannot fold the polled array to a constant. The filtered
+    params row must still annihilate every seed and fan-out before a jobs
+    probe runs, including the cursor render's extra bound.
+    """
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _seed_due_backlog(conn, paused_schema, _SHALLOW_DEPTH)
+        await conn.execute("SET plan_cache_mode = force_generic_plan")
+        plan = await _explain(
+            conn,
+            sql.format(schema=paused_schema),
+            claim_cursor=UUID(int=0) if uses_cursor else None,
+        )
+        assert _jobs_row_work(plan) == 0, (
+            f"{variant}: a generic-plan round read paused jobs before the "
+            "params queue filter refused the round"
+        )
+        remaining = await conn.fetchval(
+            f"SELECT count(*) FROM \"{paused_schema}\".jobs WHERE status = 'pending'"
+        )
+        assert remaining == _SHALLOW_DEPTH
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("variant", "sql", "uses_cursor"),
+    _ALL_CLAIM_VARIANTS,
+    ids=[v for v, _, _ in _ALL_CLAIM_VARIANTS],
+)
+async def test_repended_cohort_walk_estimate_stays_single_row_per_step(
+    pg_dsn: str, paused_schema: str, variant: str, sql: str, uses_cursor: bool
+) -> None:
+    """``rr_tail_keys`` must estimate one emitted row per recursive step.
+
+    The recursive step's two ``UNION ALL`` branches (claimable actor vs
+    unclaimable-actor skip) are mutually exclusive, but without an outer
+    ``LIMIT 1`` PostgreSQL estimates the ``Append`` at 2 rows per step and
+    doubles the ``Recursive Union`` estimate from 101 (1 seed + 10 estimated
+    steps) to 201. That doubles every downstream CTE that sizes itself off
+    this one, including ``capped_running``'s per-actor count subplan, which
+    measured +49% on the statement's total estimated cost against a populated
+    database.
+    """
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _seed_due_backlog(conn, paused_schema, 1, assignment_routed=True)
+        plan = await _explain(
+            conn,
+            sql.format(schema=paused_schema),
+            (_RUNNING_QUEUE, _QUEUE),
+            claim_cursor=UUID(int=0) if uses_cursor else None,
+        )
+        rr_tail = _find_subplan(plan, "CTE rr_tail_keys")
+        assert rr_tail is not None, f"{variant}: CTE rr_tail_keys missing from plan"
+        estimated_rows = float(rr_tail.get("Plan Rows", 0))
+        assert estimated_rows <= _RR_TAIL_ESTIMATED_ROWS, (
+            f"{variant}: CTE rr_tail_keys estimated {estimated_rows:.0f} rows "
+            f"(expected <= {_RR_TAIL_ESTIMATED_ROWS} for a 1-row-per-step "
+            "recursive loose index scan); an unbounded mutually-exclusive "
+            "UNION ALL lateral doubles the recursive estimate and cascades "
+            "into capped_running's total cost"
+        )
     finally:
         await conn.close()
