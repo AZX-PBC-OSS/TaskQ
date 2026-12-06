@@ -194,11 +194,15 @@ async def refresh_subscribed_queue_caps(
     """One refresh pass on one checked-out connection: read, apply, reconcile.
 
     A successful pass returns with the registry and every changed bucket
-    aligned. If a slot write fails, the registry returns to its pre-pass state
-    so the next wake retries rather than mistaking the registry change for a
-    completed reconcile. A pass that changed nothing issues the read alone:
-    ``queue_control_channel`` also carries pauses and mode changes, and those
-    owe the slot table no write.
+    aligned. Each queue is reconciled and synced on its own — a bucket's
+    slot write commits independently — so a failure mid-pass reverts only
+    the queue whose write did not land: buckets already committed in
+    PostgreSQL keep their new registry entries (reverting those would
+    decouple the registry from committed truth, and the next pass would
+    skip re-syncing them), while the failed and unattempted queues return
+    to their pre-pass state for the next wake to retry. A pass that
+    changed nothing issues the read alone: ``queue_control_channel`` also
+    carries pauses and mode changes, and those owe the slot table no write.
 
     *acquire_timeout* bounds the checkout (``None`` waits unboundedly, which a
     saturated pool turns into a hang); every worker caller passes its
@@ -206,28 +210,29 @@ async def refresh_subscribed_queue_caps(
     """
     async with pool.acquire(timeout=acquire_timeout) as conn:
         caps = await read_queue_caps(conn, queues, schema=schema)
-        previous = {
-            queue: registry.get_reservation(queue_concurrency_reservation_name(queue))
-            for queue in queues
-            if registry.has_reservation(queue_concurrency_reservation_name(queue))
-        }
-        targets = reconcile_queue_cap_registry(registry, queues, caps, lease=lease, schema=schema)
-        if targets:
+        applied_targets: list[SlotSyncTarget] = []
+        for queue in queues:
+            bucket = queue_concurrency_reservation_name(queue)
+            old = registry.get_reservation(bucket) if registry.has_reservation(bucket) else None
             try:
-                await sync_slots_with_conn(conn, targets, schema=schema)
+                targets = reconcile_queue_cap_registry(
+                    registry, (queue,), caps, lease=lease, schema=schema
+                )
+                if targets:
+                    await sync_slots_with_conn(conn, targets, schema=schema)
             except BaseException:
-                # The registry is the next pass's change detector. Restore its
-                # pre-pass state synchronously so an interrupted write is retried
-                # rather than looking applied merely because its registry moved.
-                for queue in queues:
-                    bucket = queue_concurrency_reservation_name(queue)
-                    old = previous.get(queue)
-                    if old is None:
-                        registry.unregister_queue_cap_reservation(bucket)
-                    else:
-                        registry.upsert_queue_cap_reservation(old)
+                # The registry is the next pass's change detector. Reverting
+                # only THIS queue leaves committed buckets' entries in place
+                # (their slot rows are already the new truth) and restores the
+                # failed one so its write is retried rather than looking
+                # applied merely because its registry moved.
+                if old is None:
+                    registry.unregister_queue_cap_reservation(bucket)
+                else:
+                    registry.upsert_queue_cap_reservation(old)
                 raise
-    return targets
+            applied_targets.extend(targets)
+    return tuple(applied_targets)
 
 
 async def reconcile_drifted_queue_caps(

@@ -64,11 +64,16 @@
             </td>
             <td class="px-4 py-2.5">
                 {# The stored cap, the slots it is spending, and the surplus a
-                   shrink or clear has marked for retirement. A held slot is
-                   work running under the cap; a draining slot is work running
-                   ABOVE it that will not be replaced as it finishes. The
-                   draining badge renders only when some exists: a zero there
-                   would read as a state an operator has to act on. #}
+                   shrink or clear has marked for retirement — read-only here,
+                   because this table re-renders every 2 s and an inline editor
+                   would have its focus and typed value destroyed mid-edit; the
+                   Edit link hands off to the queue detail page's
+                   #queue-capacity editor, which suppresses auto-refresh. A
+                   held slot is work running under the cap; a draining slot is
+                   work running ABOVE it that will not be replaced as it
+                   finishes. The draining badge renders only when some exists:
+                   a zero there would read as a state an operator has to act
+                   on. #}
                 {% set cap = q.max_concurrent %}
                 {% set draining = q.draining_count | default(0) %}
                 <div class="flex items-center gap-1 whitespace-nowrap">
@@ -76,36 +81,18 @@
                     <span class="font-semibold text-slate-700 dark:text-slate-300" title="Fleet-wide leased-slot cap for this queue">{{ cap }}</span>
                     <span class="text-xs text-slate-500 dark:text-slate-400">{{ q.held_count | default(0) }} held</span>
                     {% else %}
-                    <span class="text-xs text-slate-400">unlimited</span>
+                    <span class="text-xs text-slate-600 dark:text-slate-400">unlimited</span>
                     {% endif %}
                     {% if draining > 0 %}
                     <span class="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300"
                           title="Jobs still running above the current cap, because they started before it shrank or was cleared. They are never replaced as they finish.">{{ draining }} draining</span>
                     {% endif %}
+                    {% if admin_actions_enabled | default(false) %}
+                    <a href="{{ base_path }}/queues/{{ q.queue | urlencode }}#queue-capacity"
+                       class="px-2 py-1 text-xs font-medium border border-slate-300 dark:border-slate-600 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                       aria-label="Edit max concurrent for queue {{ q.queue }}">Edit</a>
+                    {% endif %}
                 </div>
-                {% if admin_actions_enabled %}
-                {# Two submit buttons, one form: the number field plus Set is
-                   the ordinary path (Enter in the field takes it), and
-                   Unlimited is the explicit clear. Each accessible name
-                   starts with the button's visible text (WCAG Label in Name)
-                   and adds the queue, so the repeated controls across rows
-                   stay distinguishable to a screen reader and a voice user. #}
-                <form method="post"
-                      action="{{ base_path }}/queues/{{ q.queue | urlencode }}/max-concurrent"
-                      class="mt-1 flex items-center gap-1">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <label class="sr-only" for="cap-{{ q.queue }}">Max concurrent for queue {{ q.queue }}</label>
-                    <input id="cap-{{ q.queue }}" type="number" name="max_concurrent" min="1"
-                           value="{{ cap or '' }}"
-                           class="w-20 px-2 py-1 text-xs border border-slate-300 dark:border-slate-600 rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-300">
-                    <button type="submit" name="action" value="set"
-                            class="px-2 py-1 text-xs font-medium border border-slate-300 dark:border-slate-600 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                            aria-label="Set max concurrent for queue {{ q.queue }}">Set</button>
-                    <button type="submit" name="action" value="clear"
-                            class="px-2 py-1 text-xs font-medium border border-slate-300 dark:border-slate-600 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                            aria-label="Unlimited: remove the max concurrent cap from queue {{ q.queue }}">Unlimited</button>
-                </form>
-                {% endif %}
             </td>
             <td class="px-4 py-2.5">
                 {% if orphan_queues and q.queue in orphan_queues and q.pending_count > 0 %}

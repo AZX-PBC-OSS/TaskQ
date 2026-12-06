@@ -1168,6 +1168,34 @@ async def test_peek_counts_the_real_rows_after_acquires(
     assert released == {"free_count": 5, "total_slots": 6, "held_count": 1}
 
 
+async def test_peek_counts_a_free_draining_row_as_held_not_free(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A draining row is capacity the bucket is not offering even once its
+    holder has released: peek() must count it held, not free.
+
+    The state is the window a shrink leaves behind - a marked row whose
+    holder released before the next reconcile deleted it. Counting it free
+    would read the drain as capacity an operator could admit into."""
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+
+    res = ConcurrencyReservation(name=bucket, slots=2, lease=_LEASE, schema=schema)
+    await res.ensure_slots(module_pg_pool)
+
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{schema}".reservation_slots '
+            "SET draining = true "
+            "WHERE bucket_name = $1 AND slot_index = 0",
+            bucket,
+        )
+
+    result = await res.peek(pool=module_pg_pool)
+    assert result == {"free_count": 1, "held_count": 1, "total_slots": 2}
+
+
 async def test_peek_never_touched_bucket_falls_back_to_defaults(
     module_pg_schema: ModulePgSchema,
     module_pg_pool: asyncpg.Pool,

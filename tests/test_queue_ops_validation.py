@@ -21,7 +21,7 @@ import pytest
 from typer.testing import CliRunner
 
 from taskq.cli import app
-from taskq.constants import INTEGER_MAX
+from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.testing.assertions import plain_cli_output
 from taskq.worker.queue_ops import set_queue_max_concurrent, set_queue_mode
@@ -56,9 +56,8 @@ class _RecordingConn:
     async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
         self.statements.append(query)
         self.calls.append((query, args))
-        # The slot reconcile: one row, no pre-existing indices, nothing
-        # inserted or deleted.
-        return [{"existing": [], "inserted": [], "deleted": []}]
+        # The slot reconcile: one row, nothing inserted, deleted or held-back.
+        return [{"inserted": [], "deleted": [], "skipped_held": []}]
 
 
 # ── ops tier ─────────────────────────────────────────────────────────────
@@ -96,23 +95,6 @@ async def test_one_and_none_pass_validation() -> None:
     await set_queue_max_concurrent(conn, "q", 1)
     await set_queue_max_concurrent(conn, "q", None)
     assert len(conn.statements) == 4, conn.statements
-
-
-async def test_rejects_a_cap_above_the_column_ceiling_without_writing() -> None:
-    """``queues.max_concurrent`` is ``integer``: a larger value cannot be
-    stored (the driver would answer a DataError traceback) and the reconcile
-    would try to materialise that many slot rows, so the seam refuses it
-    before either.
-
-    The ceiling itself is inside the domain: the boundary is inclusive."""
-    conn = _RecordingConn()
-    with pytest.raises(ValueError, match="max_concurrent"):
-        await set_queue_max_concurrent(conn, "q", INTEGER_MAX + 1)
-    assert conn.statements == []
-
-    conn = _RecordingConn()
-    await set_queue_max_concurrent(conn, "q", INTEGER_MAX)
-    assert len(conn.statements) == 2, conn.statements
 
 
 async def test_set_max_concurrent_reconciles_the_slot_bucket_in_the_same_call() -> None:
@@ -226,20 +208,6 @@ def test_cli_zero_max_concurrent_rejected_before_any_db_call(
     assert "set" not in captured, "0 must be rejected before any DB write"
 
 
-def test_cli_cap_above_the_column_ceiling_rejected_before_any_db_call(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A cap the ``integer`` column cannot store is an argument error too, so
-    the operator gets the option's range rather than a driver traceback."""
-    captured = _patch_db(monkeypatch)
-    result = runner.invoke(
-        app,
-        ["queues", "set-max-concurrent", "q", "--max-concurrent", str(INTEGER_MAX + 1)],
-    )
-    assert result.exit_code != 0, f"stdout: {result.output}"
-    assert "set" not in captured, "an out-of-range cap must be rejected before any DB write"
-
-
 def test_cli_ops_value_error_exits_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     """A ValueError from the ops layer (e.g. an invalid schema identifier)
     must print the reason and exit 1 - mirroring `_queues_set_mode`'s
@@ -300,3 +268,35 @@ def test_cli_set_mode_rejects_a_colon_queue_name_actionably(
     assert "A-Za-z0-9_.-" in plain_cli_output(result.stderr), result.stderr
     assert isinstance(result.exception, SystemExit)
     assert "Traceback" not in plain_cli_output(result.output)
+
+
+async def test_rejects_a_cap_above_the_practical_ceiling_without_writing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Caps above the practical 10,000-slot ceiling are refused at both the
+    backend seam and the CLI parser before touching PostgreSQL, while the
+    ceiling itself remains inside the domain (the boundary is inclusive)."""
+    conn = _RecordingConn()
+    with pytest.raises(ValueError, match="max_concurrent"):
+        await set_queue_max_concurrent(conn, "q", MAX_QUEUE_MAX_CONCURRENT + 1)
+    assert conn.statements == []
+
+    conn = _RecordingConn()
+    await set_queue_max_concurrent(conn, "q", MAX_QUEUE_MAX_CONCURRENT)
+    assert len(conn.statements) == 2, conn.statements
+
+    captured = _patch_db(monkeypatch)
+    cli_result = runner.invoke(
+        app,
+        [
+            "queues",
+            "set-max-concurrent",
+            "q",
+            "--max-concurrent",
+            str(MAX_QUEUE_MAX_CONCURRENT + 1),
+        ],
+    )
+    assert cli_result.exit_code == 2, f"output: {cli_result.output}"
+    assert "set" not in captured, (
+        "a cap above the practical ceiling must be rejected before any DB write"
+    )

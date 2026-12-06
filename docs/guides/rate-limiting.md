@@ -343,14 +343,18 @@ ON CONFLICT (name) DO UPDATE SET max_concurrent = EXCLUDED.max_concurrent, updat
 The column is nullable: `NULL` means uncapped. This deliberately diverges from the
 `actor_config.max_concurrent` convention at one point: the actor setting accepts `0`
 as an emergency-drain mode, but a queue cap of `0` is rejected (minimum `1`, maximum
-`2147483647`, the column's `integer` range); for a
+`10,000`, the practical leased-slot ceiling — every cap materialises one slot row
+per unit, and the reconcile stays inside its statement timeouts at that bound;
+queues needing more concurrent work run uncapped with per-actor controls); for a
 queue, uncapped is `NULL`, and a hard stop belongs at the actor level. This is DB
 configuration, not a decorator argument, deliberately: a per-worker
 settings/env-var approach was considered and rejected because it risks configuration drift
 across a fleet during rolling deploys (two workers disagreeing on a queue's cap would make
 `RateLimitRegistry.register()`'s idempotency check raise `ValueError`). A single
 Postgres-resident value avoids that drift, mirroring how `queues.mode`
-already works for dispatch fairness.
+already works for dispatch fairness. A cap stored above `10,000` by an older
+release keeps enforcing on every worker read and can be lowered or cleared
+through the normal seams — the ceiling bounds new writes only.
 
 ### At worker startup
 

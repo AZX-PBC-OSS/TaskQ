@@ -64,6 +64,7 @@ from taskq.web.admin._factory import (
     get_schema,
     get_settings,
     get_templates,
+    refresh_db_clock_offset,
     require_actions_enabled,
     require_dlq_redrive_enabled,
     validate_csrf,
@@ -681,6 +682,9 @@ def register(router: APIRouter) -> None:
         view = await _read_list(
             backend, filters, limit=page_limit, cursor=None, base_path=base_path
         )
+        # The response renders entered-at ages, and the router-level
+        # dependency skips POST: refresh the offset here, before the render.
+        await refresh_db_clock_offset(pool)
         return _render_list(
             tmpl,
             view=view,
@@ -751,6 +755,9 @@ def register(router: APIRouter) -> None:
         view = await _read_list(
             backend, filters, limit=page_limit, cursor=None, base_path=base_path
         )
+        # The response renders entered-at ages, and the router-level
+        # dependency skips POST: refresh the offset here, before the render.
+        await refresh_db_clock_offset(pool)
         return _render_list(
             tmpl,
             view=view,

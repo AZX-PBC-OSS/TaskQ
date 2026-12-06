@@ -4,6 +4,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
 import asyncpg
 import structlog
@@ -16,7 +17,7 @@ from taskq.backend._dispatch import (
     set_queue_paused,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-pause seam (validation + cache invalidation live with the row write); importing the worker's wrapper instead would make the admin package depend on taskq.worker (test_no_worker_import).
 )
 from taskq.backend._protocol import _validate_queue_name  # pyright: ignore[reportPrivateUsage]  # Why: the HTTP boundary applies the canonical queue-name rule before checking out a connection.
-from taskq.constants import INTEGER_MAX
+from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
@@ -296,11 +297,13 @@ def _parse_max_concurrent_form(form: Mapping[str, Any]) -> int | None:
     click rather than the shape of a half-filled form.
 
     Deliberately stricter than :func:`int`: only a bounded ASCII digit string
-    inside the column's own ``integer`` range is a cap, so ``+8``, ``8.0``,
-    ``1_0``, unicode digits and values too large to store are 400s rather than
-    silently coerced values or a driver error. The bound is checked before the
-    conversion because CPython refuses to convert a very long digit string
-    (``ValueError``, i.e. a 500) rather than returning a number.
+    inside the practical leased-slot ceiling
+    (:data:`~taskq.constants.MAX_QUEUE_MAX_CONCURRENT`) is a cap, so ``+8``,
+    ``8.0``, ``1_0``, unicode digits and values too large to materialise as
+    slot rows are 400s rather than silently coerced values or a driver
+    error. The bound is checked before the conversion because CPython
+    refuses to convert a very long digit string (``ValueError``, i.e. a
+    500) rather than returning a number.
     """
     action = form.get("action")
     if action == "clear":
@@ -312,15 +315,15 @@ def _parse_max_concurrent_form(form: Mapping[str, Any]) -> int | None:
         )
     raw = form.get("max_concurrent")
     text = raw.strip() if isinstance(raw, str) else ""
-    if text.isascii() and text.isdigit() and len(text) <= len(str(INTEGER_MAX)):
+    if text.isascii() and text.isdigit() and len(text) <= len(str(MAX_QUEUE_MAX_CONCURRENT)):
         cap = int(text)
-        if 1 <= cap <= INTEGER_MAX:
+        if 1 <= cap <= MAX_QUEUE_MAX_CONCURRENT:
             return cap
     shown = text if len(text) <= 32 else f"{text[:32]}..."
     raise HTTPException(
         status_code=400,
         detail=(
-            f"max_concurrent must be a whole number between 1 and {INTEGER_MAX} "
+            f"max_concurrent must be a whole number between 1 and {MAX_QUEUE_MAX_CONCURRENT} "
             f"(got {shown!r}); use the Unlimited button to remove the cap"
         ),
     )
@@ -580,7 +583,10 @@ def register(router: APIRouter) -> None:
             queue=queue,
             max_concurrent=max_concurrent,
         )
-        return RedirectResponse(url=f"{base_path}/queues", status_code=303)
+        # Back to the detail page the operator submitted from: it shows the
+        # stored cap, held and draining counts, so the change is verifiable in
+        # place rather than requiring a second navigation.
+        return RedirectResponse(url=f"{base_path}/queues/{quote(queue, safe='')}", status_code=303)
 
     @router.get("/queues/{queue:path}", response_class=HTMLResponse)
     async def queue_detail(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
@@ -591,6 +597,7 @@ def register(router: APIRouter) -> None:
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
         settings: TaskQSettings = Depends(get_settings),
+        csrf_token: str = Depends(get_csrf_token),
         status: str = Query(default="pending"),
         cursor_at: str | None = Query(default=None),
         cursor_id: str | None = Query(default=None),
@@ -614,6 +621,12 @@ def register(router: APIRouter) -> None:
         has_worker_sql = _QUEUE_HAS_ALIVE_WORKER_SQL.format(
             schema=schema, live_secs=settings.admin_worker_liveness_seconds
         )
+        # The overview page's own state and occupancy reads, re-bound to this
+        # one queue: the detail page's #queue-capacity section shows the same
+        # stored cap, held and draining numbers the overview's Capacity column
+        # does, with zero duplicated SQL and zero extra checkouts.
+        state_sql = _QUEUE_STATE_SQL.format(schema=schema)
+        cap_slots_sql = _QUEUE_CAP_SLOTS_SQL.format(schema=schema)
 
         if cursor_at == "":
             cursor_at = None
@@ -646,8 +659,14 @@ def register(router: APIRouter) -> None:
 
         rows: list[asyncpg.Record] = []
         has_alive_worker: bool = False
+        state: asyncpg.Record | None = None
+        cap_slots: asyncpg.Record | None = None
         async with pool.acquire() as conn:
             has_alive_worker = await conn.fetchval(has_worker_sql, queue) or False
+            state = await conn.fetchrow(state_sql, [queue])
+            cap_slots = await conn.fetchrow(
+                cap_slots_sql, [queue_concurrency_reservation_name(queue)]
+            )
             if parsed_at is not None and parsed_id is not None:
                 rows = await conn.fetch(
                     detail_cursor_sql,
@@ -711,5 +730,16 @@ def register(router: APIRouter) -> None:
             has_alive_worker=has_alive_worker,
             realtime_mode=realtime_mode,
             mode_label=mode_label,
+            paused_at=state["paused_at"] if state is not None else None,
+            max_concurrent=state["max_concurrent"] if state is not None else None,
+            held_count=int(cap_slots["held_count"]) if cap_slots is not None else 0,
+            draining_count=int(cap_slots["draining_count"]) if cap_slots is not None else 0,
+            csrf_token=csrf_token,
+            admin_actions_enabled=settings.admin_actions_enabled,
+            max_queue_cap=MAX_QUEUE_MAX_CONCURRENT,
+            # This page owns the cap editor (a typed input): auto-refresh
+            # would destroy focus and text mid-edit, the detail pages'
+            # established contract (job_detail, dead_letters, workflows).
+            suppress_refresh=True,
         )
         return HTMLResponse(content=html)

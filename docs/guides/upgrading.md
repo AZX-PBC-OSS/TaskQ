@@ -690,10 +690,11 @@ cap headroom over it, every acquire and release writes a row, and heartbeats
 extend leases - so what can actually hurt is the *wait to acquire*: the request
 queues behind in-flight holders, and every later statement queues behind it.
 The runner's `ddl_lock_timeout` (30 s default) bounds that wait and fails the
-migration loudly with nothing applied, so a busy fleet retries rather than
-self-terminating. Apply it in a quiet moment, and treat a failure as "retry",
-not "skip": a worker on this release refuses to boot against a schema missing
-the migration.
+migration loudly with nothing applied. The abort is not a self-retrying
+operation: find the lock holder in `pg_stat_activity` / `pg_locks`, end it or
+wait for it, then re-run `taskq migrate up` (or raise the wait with
+`--ddl-lock-timeout`). Treat a failure as "retry", not "skip": a worker on
+this release refuses to boot against a schema missing the migration.
 
 **What changes at runtime:** a queue's `max_concurrent` is now live. The
 operator setters (CLI and Admin UI) write the `queues` row and reconcile its
@@ -705,6 +706,13 @@ cannot serve the retired surplus, so no rolling-restart dance is needed to make
 a cap change land. Anything that told you to restart workers after
 `taskq queues set-max-concurrent` no longer applies.
 
+**Persisted caps above the new ceiling keep working.** The operator surfaces
+now refuse a cap above `10,000` (each cap materialises one slot row per unit,
+and the reconcile stays inside its statement timeouts at that bound). The
+ceiling is a write boundary only: a cap stored above `10,000` by an older
+release keeps enforcing on every worker read unchanged, and can be lowered to
+any value in `1..10,000` or cleared to unlimited through the normal seams.
+
 **Rolling deploys:** apply the migration first (the runner refuses to boot a
 worker with a pending `pre` migration), then roll the fleet and make cap
 changes after the roll completes. The column is inert for an older worker - it
@@ -713,14 +721,23 @@ worker's acquire statement has no `draining` filter: it can still take a
 retired surplus row if that row is free (one an older holder released without
 deleting). The exact shrink/clear guarantee therefore holds once every worker
 serving the queue runs this release, the same "takes effect pod by pod" shape
-as the pause gate above.
+as the pause gate above. Confirm fleet uniformity before relying on the exact
+guarantee: your deployment tooling's rollout status (all replicas on the new
+image digest, none in `CrashLoopBackOff` holding an old spec) is the check;
+the Admin UI's workers page can cross-check queue subscriptions and heartbeat
+liveness, but it does not report the worker's release version.
 
 **Rollback order is binaries first.** A binary built after this release names
 `draining` in its acquire, release and sweep statements, so dropping the
-column first breaks every new worker. Revert the application image, then either
-leave the column in place (an older worker ignores it) or drop it. It is the
-expand phase of a normal expand/contract change, not something to contract in
-the same deploy.
+column first breaks every new worker. Revert the application image, then leave
+the column in place - an older worker ignores it. Do **not** drop the column
+while `01.00.50_01:pre` remains recorded in `schema_migrations`: the ledger
+says the migration is applied, so a later `taskq migrate up` (or a boot's
+pending-migration check) sees nothing to re-add, while the next release's
+binaries fail on every statement that names a column that no longer exists.
+Restoring from backup is the other safe path, because it takes the ledger
+with it. It is the expand phase of a normal expand/contract change, not
+something to contract in the same deploy.
 
 **Verifying:** `taskq queues get <queue>` shows the stored cap;
 `SELECT bucket_name, count(*) FILTER (WHERE job_id IS NOT NULL) AS held,
@@ -2949,8 +2966,8 @@ error, not a crash, but a caller that exceeded the bound will now fail.
 
 | Surface | New bound | Failure |
 | --- | --- | --- |
-| `taskq queues set-max-concurrent --max-concurrent` | `>= 1` (was `>= 0`) | typer argument-parsing error, exit 2 |
-| `taskq.worker.queue_ops.set_queue_max_concurrent` | `>= 1` or `None` (was `>= 0`) | `ValueError` |
+| `taskq queues set-max-concurrent --max-concurrent` | `1..10,000` (was `>= 1`, unbounded above) | typer argument-parsing error, exit 2 |
+| `taskq.worker.queue_ops.set_queue_max_concurrent` | `1..10,000` or `None` (was `>= 1` or `None`, unbounded above) | `ValueError` |
 | `SubJobEnqueuer.enqueue_batch(items)` | at least 1 item | `ValueError` |
 | `BatchFilter(limit=...)` | `<= 500` (default 100, `0` still means "no rows") | `ValueError` at construction |
 | Admin `/jobs`, `/jobs/count`, `/history` (`status`) | values outside the closed status set | HTTP 400 |

@@ -1726,3 +1726,64 @@ async def test_row_action_buttons_have_unique_action_plus_entry_names(
         assert f'for="{control}"' in resp.text
     assert "poison" in resp.text
     assert "deadline_exceeded" in resp.text
+
+
+@pytest.mark.parametrize(
+    ("path", "form"),
+    [
+        pytest.param(
+            "/dead-letters/redrive",
+            {"confirm_all_open": "on", "limit": "1"},
+            id="bulk-redrive",
+        ),
+        pytest.param(
+            "/dead-letters/discard",
+            {"confirm_all_open": "on", "limit": "1", "reason": "obsolete"},
+            id="bulk-discard",
+        ),
+    ],
+)
+async def test_bulk_post_refreshes_db_clock_offset_before_rendering_ages(
+    path: str,
+    form: dict[str, str],
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTML-returning bulk DLQ POST routes must refresh an expired DB clock
+    offset before rendering ``time_ago`` ages so stale drift is not displayed."""
+    import taskq.web.admin._factory as factory
+
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    await failed_job(backend, worker_id)
+    await failed_job(backend, worker_id)
+
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    # Seed an expired, stale +5 min offset (simulating a tab left open past
+    # the 30 s offset TTL after clock drift). A fresh probe re-measures ~0 s.
+    monkeypatch.setattr(
+        factory,
+        "_db_clock_offset",
+        factory._DbClockOffset(seconds=300.0, expires_at=0.0),
+    )
+
+    resp = await _post(app, path, form, token=token)
+
+    assert resp.status_code == 200
+    remaining = await _open_entries(backend)
+    assert len(remaining) == 1
+    assert str(remaining[0].dead_letter_id) in resp.text, (
+        "the remaining open dead letter must render in the returned HTML list"
+    )
+    assert ">5 minutes ago</td>" not in resp.text, (
+        "HTML-returning DLQ bulk POST rendered a just-created row using an "
+        "expired, stale clock offset instead of refreshing it"
+    )
+    assert ">now</td>" in resp.text

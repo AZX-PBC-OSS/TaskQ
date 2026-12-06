@@ -262,8 +262,10 @@ async def _refresh_clock_offset(
     """Keep the app-to-database clock offset fresh for read-page renders.
 
     Mutation responses are redirects, JSON, or the timestamp-free error page,
-    so they need no clock offset. Skipping their probe also keeps each route's
-    own input validation ahead of every database checkout.
+    so they need no clock offset - except the two DLQ bulk POST routes, which
+    re-render the list page and refresh the offset explicitly before doing
+    so. Skipping the probe on POST also keeps each route's own input
+    validation ahead of every database checkout.
     """
     if request.method not in {"GET", "HEAD"}:
         return

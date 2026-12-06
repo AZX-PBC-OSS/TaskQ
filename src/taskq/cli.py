@@ -114,7 +114,7 @@ from taskq.connections import (
 )
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex for defence-in-depth schema validation at this SQL interpolation site, the queue_ops convention.
-    INTEGER_MAX,
+    MAX_QUEUE_MAX_CONCURRENT,
 )
 from taskq.exceptions import (
     ActorConfigDriftList,
@@ -2901,8 +2901,11 @@ def queues_set_max_concurrent(
         typer.Option(
             "--max-concurrent",
             min=1,
-            max=INTEGER_MAX,
-            help=(f"New per-queue leased-slot cap (1..{INTEGER_MAX}; pass --clear for uncapped)."),
+            max=MAX_QUEUE_MAX_CONCURRENT,
+            help=(
+                f"New per-queue leased-slot cap "
+                f"(1..{MAX_QUEUE_MAX_CONCURRENT}; pass --clear for uncapped)."
+            ),
         ),
     ] = None,
     clear: Annotated[bool, typer.Option("--clear", help="Remove the cap (unlimited).")] = False,

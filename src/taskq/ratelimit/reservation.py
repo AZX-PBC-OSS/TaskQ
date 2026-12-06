@@ -236,12 +236,12 @@ SELECT slot_index FROM "{schema}".reservation_slots
 WHERE bucket_name = $1
 ORDER BY slot_index"""
 
-# One statement, one bucket, four row sets: pre-statement rows, true inserts,
-# marked (draining) excess rows, and deleted excess rows. The upsert attempts
-# EVERY desired row in slot order, matching ensure_slots: it reports inserts,
-# converges ``keyed`` toward false, clears a stale ``draining`` mark when the
-# cap grows back over a row (held or free), and refreshes staleness whenever
-# either side is keyed.
+# One statement, one bucket, three row sets: true inserts, held (marked)
+# excess rows, and deleted excess rows. The upsert attempts EVERY desired row
+# in slot order, matching ensure_slots: it reports inserts, converges
+# ``keyed`` toward false, clears a stale ``draining`` mark when the cap grows
+# back over a row (held or free), and refreshes staleness whenever either
+# side is keyed.
 #
 # The conflict arm is also the concurrency guard. Every production grower (this
 # statement and ensure_slots) locks existing rows, so a grower either commits
@@ -284,12 +284,6 @@ authorized AS MATERIALIZED (
         AND (SELECT a.max_concurrent FROM authority a)
             IS NOT DISTINCT FROM NULLIF($2::int, 0)
     ) AS matches
-),
-snapshot AS (
-    SELECT coalesce(array_agg(slot_index), array[]::int[]) AS existing
-    FROM "{schema}".reservation_slots
-    WHERE bucket_name = $1
-      AND (SELECT matches FROM authorized)
 ),
 excess AS MATERIALIZED (
     SELECT slot_index,
@@ -337,11 +331,12 @@ upserted AS (
     WHERE reservation_slots.keyed OR EXCLUDED.keyed OR reservation_slots.draining
     RETURNING slot_index, OLD.slot_index IS NULL AS was_inserted
 )
-SELECT snapshot.existing,
-       (SELECT coalesce(array_agg(slot_index), array[]::int[])
+SELECT (SELECT coalesce(array_agg(slot_index ORDER BY slot_index), array[]::int[])
         FROM upserted WHERE was_inserted) AS inserted,
-       (SELECT coalesce(array_agg(slot_index), array[]::int[]) FROM deleted) AS deleted
-FROM snapshot"""
+       (SELECT coalesce(array_agg(slot_index ORDER BY slot_index), array[]::int[])
+        FROM deleted) AS deleted,
+       (SELECT coalesce(array_agg(slot_index ORDER BY slot_index), array[]::int[])
+        FROM excess WHERE NOT releasable) AS skipped_held"""
 
 # Reclaim a bounded name slice WHOLE or not at all. ``expected`` makes
 # SKIP LOCKED safe: any skipped row vetoes the bucket instead of letting free
@@ -499,12 +494,11 @@ def plan_slot_sync(
 
     ``kept`` is what the CALLER knows about survival, which is all that
     differs between the two backends: the in-memory table names the excess
-    rows a live lease holds, while the PG statement applies the delete
-    itself in one round trip and then names the excess rows its delete did
-    not remove (:func:`skipped_held_after_delete`). Everything else - the
-    excess boundary, what counts as excess at all, and the report the caller
-    gets - is this function's, so the two backends cannot drift apart on
-    which rows a shrink leaves alone.
+    rows a live lease holds, while the PG statement locks and classifies
+    every excess row itself and reports the non-releasable ones directly.
+    Everything else - the excess boundary, what counts as excess at all,
+    and the report the caller gets - is this function's, so the two
+    backends cannot drift apart on which rows a shrink leaves alone.
 
     ``skipped_held`` is what the caller marks ``draining``: a live holder is
     never preempted, but its slot stops being capacity the moment the cap
@@ -517,24 +511,6 @@ def plan_slot_sync(
         delete=tuple(i for i in excess if i not in kept),
         skipped_held=tuple(i for i in excess if i in kept),
     )
-
-
-def skipped_held_after_delete(
-    existing: Iterable[int],
-    deleted: Iterable[int],
-    desired_slots: int,
-) -> tuple[int, ...]:
-    """The excess rows a delete left in place (the PG path's shrink report).
-
-    The PG statement applies the delete itself and returns what it removed, so
-    the rows it did *not* remove are the ones still holding capacity back: a
-    row a concurrent acquire won under the statement (EPQ re-checked and
-    skipped) and, transiently, one a concurrent reconcile already deleted.
-    Reading the report this way needs none of the planner's insert list - the
-    statement has already done the insert.
-    """
-    removed = set(deleted)
-    return tuple(i for i in _excess_indices(existing, desired_slots) if i not in removed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1320,17 +1296,16 @@ async def sync_slots_with_conn(
     as ``skipped_held``. Such a hold (``job_id`` set,
     ``lease_expires_at IS NULL``) is kept and marked rather than deleted,
     matching the in-memory table. Treating expired-lease rows as held would
-    let a dead worker's
-    leaked slots defeat a shrink indefinitely, the rows stay acquirable, so
-    the old larger cap would keep being honored.
+    let a dead worker's leaked slots defeat a shrink indefinitely, the rows
+    stay acquirable, so the old larger cap would keep being honored.
 
     ``skipped_held`` therefore names the excess rows THIS call marked and
-    left in place: a row an acquire won under the statement's row lock (it
-    is reported held, and marked draining, so it can never be re-acquired
-    once released), and also - transiently, until the next sync reports the
-    clean table - one a concurrent reconcile of the same bucket had already
-    removed. The report never hides a row that is genuinely holding capacity
-    back, which is the direction an operator acts on.
+    left in place - the ``excess`` rows the statement's own locked
+    classification found non-releasable - a row an acquire won under the
+    statement's row lock (it is reported held, and marked draining, so it
+    can never be re-acquired once released). The report never hides a row
+    that is genuinely holding capacity back, which is the direction an
+    operator acts on.
     """
     targets = list(targets)
     if not targets:
@@ -1346,18 +1321,15 @@ async def sync_slots_with_conn(
             if target.name.startswith(QUEUE_CONCURRENCY_PREFIX)
             else None
         )
-        # Exactly one row: the snapshot CTE is an ungrouped aggregate.
+        # Exactly one row: the final SELECT is a FROM-less aggregate.
         (row,) = await conn.fetch(sync_sql, target.name, target.slots, target.keyed, queue)
 
-        existing = [int(i) for i in row["existing"]]
         inserted = sorted(int(i) for i in row["inserted"])
         deleted = sorted(int(i) for i in row["deleted"])
-        # The statement applied the delete, so what survived it is the
-        # shrink's report: the excess rows this call left in place. The insert
-        # list is the statement's own outcome too, so the PG path needs none of
-        # the planner's tuple (only its excess boundary, via
-        # skipped_held_after_delete).
-        skipped = list(skipped_held_after_delete(existing, deleted, target.slots))
+        # The statement classified every excess row under its row lock, so
+        # the ones it marked rather than deleted are the shrink's report -
+        # no pre-statement snapshot is needed to derive them.
+        skipped = sorted(int(i) for i in row["skipped_held"])
 
         all_inserted.extend((target.name, i) for i in inserted)
         all_deleted.extend((target.name, i) for i in deleted)

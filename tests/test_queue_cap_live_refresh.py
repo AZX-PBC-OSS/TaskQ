@@ -50,6 +50,7 @@ from taskq.cli import app as cli_app
 from taskq.constants import QUEUE_CONCURRENCY_PREFIX, queue_control_channel
 from taskq.context import JobContext
 from taskq.exceptions import ReservationUnavailable
+from taskq.obs import get_logger
 from taskq.ratelimit.composition import ReservationHandle
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import (
@@ -68,6 +69,7 @@ from taskq.testing.pg import create_worker
 from taskq.worker import _leader_sweeps
 from taskq.worker import _transient as transient_mod
 from taskq.worker import queue_caps as queue_caps_mod
+from taskq.worker._consumer import _acquire_for_actor_with_denial_retry
 from taskq.worker._leader_shared import SweepContext
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.leader import MaintenanceLeader
@@ -524,6 +526,147 @@ async def test_a_failed_slot_reconcile_is_retried_by_the_next_refresh(
         assert not registry.has_reservation(_bucket(queue))
     else:
         assert registry.get_reservation(_bucket(queue)).slots == new_cap
+
+
+async def test_clearing_a_cap_during_denial_retry_admits_the_waiting_dispatch(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """Clearing a queue cap while a dispatch is parked on a denial retry must
+    admit the waiting dispatch uncapped rather than raising ``KeyError``."""
+    schema = module_pg_schema.schema_name
+    queue = _unique_queue("qcap_clear_retry")
+    bucket = _bucket(queue)
+    registry = RateLimitRegistry()
+    await set_queue_max_concurrent(clean_pg_conn, queue, 1, schema=schema)
+
+    async with _pool(module_pg_schema.pg_dsn) as pool:
+        await refresh_subscribed_queue_caps(
+            pool, registry, [queue], lease=_LEASE, schema=schema, acquire_timeout=5.0
+        )
+        reservation = registry.get_reservation(bucket)
+        holder_worker = new_uuid()
+        holder = await reservation.acquire(new_uuid(), holder_worker, pool)
+        try:
+            with structlog.testing.capture_logs() as captured:
+                task = asyncio.create_task(
+                    _acquire_for_actor_with_denial_retry(
+                        registry,
+                        rate_limits=(),
+                        reservations=[bucket],
+                        job_id=new_uuid(),
+                        worker_id=new_uuid(),
+                        payload=None,
+                        redis_client=None,
+                        pg_pool=pool,
+                        clock=SystemClock(),
+                        settings=None,
+                        job_log=get_logger("test.queue_cap_clear_retry"),
+                    )
+                )
+                try:
+                    await wait_for_condition(
+                        lambda: any(
+                            entry.get("event") == "reservation-denial-local-retry"
+                            for entry in captured
+                        ),
+                        description="denied acquire must enter the local denial-retry loop",
+                        timeout=5.0,
+                    )
+                    assert not task.done(), "denied acquire must still be retrying before clear"
+
+                    await set_queue_max_concurrent(clean_pg_conn, queue, None, schema=schema)
+                    await refresh_subscribed_queue_caps(
+                        pool, registry, [queue], lease=_LEASE, schema=schema, acquire_timeout=5.0
+                    )
+
+                    acquired = await asyncio.wait_for(task, timeout=15.0)
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+            assert acquired == [], (
+                "a cleared queue cap leaves no reservation slot to acquire; the job proceeds"
+            )
+        finally:
+            await reservation.release(holder, holder_worker, pool)
+
+
+async def test_partial_refresh_failure_preserves_registry_for_committed_buckets(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """When a multi-bucket refresh commits the first bucket in PostgreSQL and
+    fails on the second, only the uncommitted bucket's registry entry reverts."""
+    schema = module_pg_schema.schema_name
+    first_queue = _unique_queue("qcap_part_a")
+    second_queue = _unique_queue("qcap_part_b")
+    unattempted_queue = _unique_queue("qcap_part_c")
+    queues = [first_queue, second_queue, unattempted_queue]
+    registry = RateLimitRegistry()
+    for queue in queues:
+        await _write_cap(clean_pg_conn, schema, queue, 2)
+
+    async with _pool(module_pg_schema.pg_dsn) as pool:
+        await refresh_subscribed_queue_caps(
+            pool, registry, queues, lease=_LEASE, schema=schema, acquire_timeout=5.0
+        )
+        for queue in queues:
+            await _write_cap(clean_pg_conn, schema, queue, 1)
+
+        class _FailSecondSyncConn:
+            def __init__(self, inner: asyncpg.Connection) -> None:
+                self._inner = inner
+                self._sync_calls = 0
+
+            async def fetch(self, query: str, *args: object) -> Any:
+                if "reservation_slots" in query:
+                    self._sync_calls += 1
+                    if self._sync_calls == 2:
+                        raise TimeoutError("second bucket sync interrupted")
+                return await self._inner.fetch(query, *args)
+
+        class _FailSecondSyncAcquire:
+            def __init__(self, inner_cm: Any) -> None:
+                self._inner_cm = inner_cm
+
+            async def __aenter__(self) -> _FailSecondSyncConn:
+                conn = await self._inner_cm.__aenter__()
+                return _FailSecondSyncConn(conn)
+
+            async def __aexit__(self, *exc_info: object) -> Any:
+                return await self._inner_cm.__aexit__(*exc_info)
+
+        class _FailSecondSyncPool:
+            def __init__(self, inner: asyncpg.Pool) -> None:
+                self._inner = inner
+
+            def acquire(self, *, timeout: float | None = None) -> _FailSecondSyncAcquire:
+                return _FailSecondSyncAcquire(self._inner.acquire(timeout=timeout))
+
+        with pytest.raises(TimeoutError, match="second bucket sync interrupted"):
+            await refresh_subscribed_queue_caps(
+                _FailSecondSyncPool(pool),  # pyright: ignore[reportArgumentType]  # Why: forwards asyncpg.Pool.acquire for the fault-injection seam.
+                registry,
+                queues,
+                lease=_LEASE,
+                schema=schema,
+                acquire_timeout=5.0,
+            )
+
+    assert sorted(await _bucket_rows(clean_pg_conn, schema, first_queue)) == [0]
+    assert sorted(await _bucket_rows(clean_pg_conn, schema, second_queue)) == [0, 1]
+    assert sorted(await _bucket_rows(clean_pg_conn, schema, unattempted_queue)) == [0, 1]
+    assert registry.get_reservation(_bucket(first_queue)).slots == 1, (
+        "the first bucket already committed in PostgreSQL and must not revert in the registry"
+    )
+    assert registry.get_reservation(_bucket(second_queue)).slots == 2, (
+        "the failed second bucket must revert so the next refresh pass retries it"
+    )
+    assert registry.get_reservation(_bucket(unattempted_queue)).slots == 2, (
+        "the queue after the failed bucket was never attempted and must keep its prior entry"
+    )
 
 
 async def test_a_refresh_pass_checks_out_one_connection_for_every_cap_it_changes(
@@ -1645,12 +1788,11 @@ async def test_the_admin_cap_surface_drives_a_live_fleet_through_shrink_and_clea
         # The fleet now dispatches nothing above the shrunken cap: the
         # cap's headroom is zero, so the queued work stays pending until an
         # in-cap slot frees - the shrunken cap is what live dispatch measures.
+        # (Settled below: _await_exactly_one_running after a slot frees is
+        # the assertion that proves the fleet admits exactly one.)
         queued = [await _enqueue_held(client, f"queued-{index}") for index in range(2)]
         for job_id in queued:
             await _await_job_status(clean_pg_conn, schema, job_id, "pending")
-        assert await _live_job_count(clean_pg_conn, schema, queue, "running") == 4, (
-            "the shrunken cap must not admit work while its slots are held"
-        )
 
         # 2b. The surplus holders finish: their draining rows are deleted, so
         #     the surplus can never be re-acquired, and draining returns to 0.

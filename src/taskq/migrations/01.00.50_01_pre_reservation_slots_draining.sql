@@ -19,13 +19,21 @@
 -- and a holding worker's heartbeat extends its leases), so the request
 -- queues behind in-flight holders and every new arrival queues behind IT
 -- until the lock is granted or the runner's ddl_lock_timeout gives up —
--- loudly, transaction rolled back, nothing applied, so the run is retried.
+-- loudly, transaction rolled back, nothing applied. Nothing retries
+-- itself: re-run `taskq migrate up` once the lock holder is gone (find it
+-- in pg_stat_activity / pg_locks), or raise the wait with
+-- `--ddl-lock-timeout`.
 --
 -- ROLLBACK ORDER: this column is the expand phase of a live cap change —
 -- application binaries that read or write "draining" ship after it. To
--- roll back, revert the application binaries FIRST, then remove the
--- column (or restore from backup); dropping the column first would break
--- the new binaries whose statements name it.
+-- roll back, revert the application binaries FIRST and leave the column
+-- in place (an older worker ignores it). Do NOT drop the column while
+-- this migration stays recorded in schema_migrations: a later
+-- `taskq migrate up` would see nothing to re-add while every binary that
+-- names "draining" fails on a column that no longer exists. Restoring
+-- from backup is the other safe path — it takes the ledger with it. See
+-- docs/guides/upgrading.md, "Live queue caps and DB-authoritative slot
+-- draining (01.00.50)", for the full rollback and lock-wait playbook.
 
 -- FALSE means the slot is owned by the cap and may be acquired; TRUE means
 -- the slot is marked non-reacquirable because the queue's max_concurrent

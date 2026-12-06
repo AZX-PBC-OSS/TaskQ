@@ -589,27 +589,41 @@ async def test_new_reservation_slots_default_to_draining_false(
 async def test_draining_migration_does_not_backfill_existing_reservation_slots(
     pg_conn: asyncpg.Connection, settings: TaskQSettings
 ) -> None:
-    """Upgrading a populated schema adds the default without rewriting rows."""
-    await migrate_mod.apply_pending(pg_conn, schema=settings.schema_name, target="01.00.49_02")
+    """Upgrading a populated schema adds the default without rewriting rows.
+
+    The ctid alone cannot prove that: a full table rewrite renumbers from
+    (0,1), so an unchanged ctid masquerades as "no rewrite" even when every
+    row was rewritten. The catalog carries the real proof: a rewrite hands
+    the table a new ``relfilenode``, and the metadata-only fast path leaves
+    the default in ``pg_attribute`` (``atthasmissing`` with the constant
+    ``false`` as the missing value) instead of stamping it into rows.
+    """
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.49_02")
     await pg_conn.execute(
-        f'INSERT INTO "{settings.schema_name}".reservation_slots'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        f'INSERT INTO "{schema}".reservation_slots'  # noqa: S608  # Why: schema is a fixture-provided identifier.
         "(bucket_name, slot_index) VALUES ($1, 0)",
         "draining_upgrade_probe",
     )
     before = await pg_conn.fetchrow(
-        f'SELECT ctid::text AS ctid FROM "{settings.schema_name}".reservation_slots'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        f'SELECT ctid::text AS ctid FROM "{schema}".reservation_slots'  # noqa: S608  # Why: schema is a fixture-provided identifier.
         " WHERE bucket_name = $1 AND slot_index = 0",
         "draining_upgrade_probe",
     )
     assert before is not None
-
-    applied = await migrate_mod.apply_pending(
-        pg_conn, schema=settings.schema_name, target="01.00.50_01"
+    relfilenode_before = await pg_conn.fetchval(
+        "SELECT c.relfilenode FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'reservation_slots'",
+        schema,
     )
+    assert relfilenode_before is not None
+
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.50_01")
 
     assert [migration.key for migration in applied] == ["01.00.50_01:pre"]
     after = await pg_conn.fetchrow(
-        f'SELECT ctid::text AS ctid, draining FROM "{settings.schema_name}".reservation_slots'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        f'SELECT ctid::text AS ctid, draining FROM "{schema}".reservation_slots'  # noqa: S608  # Why: schema is a fixture-provided identifier.
         " WHERE bucket_name = $1 AND slot_index = 0",
         "draining_upgrade_probe",
     )
@@ -618,6 +632,31 @@ async def test_draining_migration_does_not_backfill_existing_reservation_slots(
     assert after["ctid"] == before["ctid"], (
         "the upgrade rewrote an existing slot; a constant-default ADD COLUMN "
         "must leave its row version untouched"
+    )
+    relfilenode_after = await pg_conn.fetchval(
+        "SELECT c.relfilenode FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'reservation_slots'",
+        schema,
+    )
+    assert relfilenode_after == relfilenode_before, (
+        "the table's storage identity changed: the migration rewrote rows "
+        "rather than adding the column in the catalog"
+    )
+    attribute = await pg_conn.fetchrow(
+        "SELECT a.atthasmissing, a.attmissingval::text AS missing "
+        "FROM pg_attribute a "
+        "JOIN pg_class c ON a.attrelid = c.oid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'reservation_slots' "
+        "AND a.attname = 'draining'",
+        schema,
+    )
+    assert attribute is not None
+    # "{f}" is PostgreSQL's catalog rendering of the one-element missing
+    # value false — the constant default the metadata-only path stores.
+    assert attribute["atthasmissing"] is True and attribute["missing"] == "{f}", (
+        "the default must live in the catalog as the constant false, not be stamped into every row"
     )
 
 

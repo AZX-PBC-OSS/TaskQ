@@ -56,7 +56,7 @@ class _FakeConn:
         self.executed.append(query)
         if "generate_series" in query:
             # The queue-cap slot reconcile's report row.
-            return [{"existing": [], "inserted": [], "deleted": []}]
+            return [{"inserted": [], "deleted": [], "skipped_held": []}]
         return list(self._rows)
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:

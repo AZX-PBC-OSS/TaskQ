@@ -667,6 +667,45 @@ def test_unregister_queue_cap_reservation_rejects_a_foreign_name() -> None:
     assert reg.has_reservation("user-reservation")
 
 
+async def test_unregistering_a_queue_cap_wakes_a_waiter_parked_on_its_release_event() -> None:
+    """A cap clear IS a release for a denial-retry waiter parked on that
+    bucket: the retry is waiting for capacity, and the clear just removed
+    the cap, so the waiter must wake immediately rather than park out the
+    fixed backoff before discovering the bucket is gone."""
+    reg = RateLimitRegistry()
+    cap_name = queue_concurrency_reservation_name("orders")
+    reg.register_queue_cap_reservation(_reservation(cap_name, slots=1))
+    # The parked-waiter seam the consumer's retry loop uses.
+    waiter = asyncio.create_task(reg.bucket_release_event(cap_name).wait())
+
+    assert reg.unregister_queue_cap_reservation(cap_name) is True
+
+    await asyncio.wait_for(waiter, timeout=5.0)
+
+
+async def test_a_retired_queue_cap_does_not_skip_the_actors_own_reservations() -> None:
+    """A cap that disappears between dispatch and acquire is uncapped only
+    for the queue: the rest of the actor's composition must still be acquired."""
+    reg = RateLimitRegistry()
+    cap_name = queue_concurrency_reservation_name("orders")
+    reg.register_queue_cap_reservation(_reservation(cap_name, slots=1))
+    actor_reservation = _reservation("actor-database", slots=1)
+    reg.register(actor_reservation)
+    assert reg.unregister_queue_cap_reservation(cap_name) is True
+
+    acquired = await reg.acquire_for_actor(
+        rate_limits=[],
+        reservations=[cap_name, actor_reservation.name],
+        job_id=new_uuid(),
+        worker_id=new_uuid(),
+    )
+
+    assert [handle.name for handle in acquired] == [actor_reservation.name]
+    assert (await actor_reservation.peek())["held_count"] == 1
+    await reg.release_for_actor(acquired)
+    assert (await actor_reservation.peek())["free_count"] == 1
+
+
 async def test_a_replaced_queue_cap_leaves_in_flight_handles_releasable() -> None:
     """A shrink must not strand the jobs already holding a slot.
 

@@ -45,7 +45,7 @@ from taskq.connections import (
     _bounded_release,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded pool release (bounded reset, never raises); the dispatch round acquires explicitly to time its wait, so it borrows only the release half.
 )
 from taskq.constants import (
-    INTEGER_MAX,
+    MAX_QUEUE_MAX_CONCURRENT,
     require_schema,
 )
 from taskq.exceptions import CorruptJobDataError
@@ -808,19 +808,23 @@ async def set_queue_max_concurrent(
     rest of TaskQ applies to a queue name, rejects a cap the table's CHECK
     would only reject after the round trip (``>= 1`` or ``None``; an
     emergency drain to 0 belongs to ``actor_config.max_concurrent``), bounds
-    it by the column's own ``integer`` ceiling - above which the value cannot
-    be stored and the reconcile would try to materialise that many slot rows
-    - and invalidates every live queue-state cache in this process. All three
-    obligations belong here rather than to each caller, the same doctrine as
+    it by the practical row-per-slot ceiling
+    (:data:`~taskq.constants.MAX_QUEUE_MAX_CONCURRENT`) - above which the
+    reconcile's one-statement slot materialisation would outlive the
+    leader's and the Admin UI's statement timeouts - and invalidates every
+    live queue-state cache in this process. All three obligations belong
+    here rather than to each caller, the same doctrine as
     :func:`set_queue_paused`: the CLI and the admin UI both write this row,
     and neither should be able to store a name the rest of TaskQ rejects or
     keep its own dispatch loop on a stale cached view.
     """
     _validate_queue_name(name)
-    if max_concurrent is not None and not 1 <= max_concurrent <= INTEGER_MAX:
+    if max_concurrent is not None and not 1 <= max_concurrent <= MAX_QUEUE_MAX_CONCURRENT:
         msg = (
-            f"max_concurrent must be between 1 and {INTEGER_MAX} (the "
-            "queues.max_concurrent column's range) or None (NULL = uncapped), "
+            f"max_concurrent must be between 1 and {MAX_QUEUE_MAX_CONCURRENT} (the "
+            "practical leased-slot ceiling; a queue needing more concurrent "
+            "work belongs on NULL/unlimited plus per-actor controls) or None "
+            "(NULL = uncapped), "
             f"got {max_concurrent!r}; an emergency drain to 0 belongs to "
             "actor_config.max_concurrent"
         )

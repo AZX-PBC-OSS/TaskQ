@@ -23,7 +23,7 @@ from fastapi import FastAPI  # Why: importorskip guard must precede.
 from taskq._ids import new_uuid
 from taskq.audit import ACTION_QUEUE_SET_MAX_CONCURRENT
 from taskq.backend._dispatch import set_queue_max_concurrent
-from taskq.constants import INTEGER_MAX
+from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router
@@ -975,7 +975,9 @@ async def test_queue_overview_omits_controls_when_actions_are_disabled(
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A read-only deployment renders the state without a dead button."""
+    """A read-only deployment renders the state without a dead button: no
+    pause control, no cap Edit link on the overview, and no cap form on the
+    queue detail page - only the read-only capacity the state shows."""
     schema = module_pg_schema.schema_name
     await clean_pg_conn.execute(
         f"INSERT INTO \"{schema}\".queues (name) VALUES ('readonly-q')",  # Why: fixture-derived schema.
@@ -986,11 +988,22 @@ async def test_queue_overview_omits_controls_when_actions_are_disabled(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         html = (await client.get("/queues")).text
+        detail = (await client.get("/queues/readonly-q")).text
 
     assert "readonly-q" in html
     assert "/queues/readonly-q/pause" not in html
     assert "/queues/readonly-q/max-concurrent" not in html, (
-        "the cap control is a mutation too: a read-only deployment renders the state without it"
+        "the cap control is a mutation too: a read-only deployment renders the "
+        "state without it, on the overview and the detail page alike"
+    )
+    assert "/queues/readonly-q#queue-capacity" not in html, (
+        "the Edit link leads to a mutation surface: a read-only deployment must not offer it"
+    )
+    assert 'id="queue-capacity"' in detail, (
+        "the detail page still shows the queue's capacity read-only"
+    )
+    assert "/queues/readonly-q/max-concurrent" not in detail, (
+        "the detail page's capacity section must render no mutation form on a read-only deployment"
     )
 
 
@@ -1169,15 +1182,16 @@ async def test_queue_overview_renders_unlimited_for_a_queue_without_a_stored_row
     assert "unlimited" in html
 
 
-async def test_queue_overview_cap_controls_carry_accessible_names(
+async def test_queue_detail_cap_controls_carry_accessible_names(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Both submit buttons name the action and the queue, and the number field
-    carries an associated label pre-filled with the stored cap, so repeated
-    controls across rows stay distinguishable and operable by keyboard."""
+    """The detail-page cap editor's submit buttons name the action and the
+    queue, and the number field carries an associated label pre-filled with
+    the stored cap and bounded by the practical ceiling, so the control is
+    operable by keyboard and voice and cannot submit an over-ceiling value."""
     schema = module_pg_schema.schema_name
     await _seed_queue_cap(clean_pg_conn, schema, "capped-q", 3)
     app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
@@ -1185,16 +1199,20 @@ async def test_queue_overview_cap_controls_carry_accessible_names(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        html = (await client.get("/queues")).text
+        html = (await client.get("/queues/capped-q")).text
 
+    assert 'id="queue-capacity"' in html
+    assert 'action="/queues/capped-q/max-concurrent"' in html
     assert 'aria-label="Set max concurrent for queue capped-q"' in html
     assert 'aria-label="Unlimited: remove the max concurrent cap from queue capped-q"' in html, (
         "each accessible name must start with its visible text (WCAG Label in Name) "
         "and name the queue"
     )
-    assert '<label class="sr-only" for="cap-capped-q">' in html
+    assert 'for="cap-capped-q"' in html, (
+        "the number field's label must be associated with it (for= matches the input id)"
+    )
     assert 'id="cap-capped-q"' in html
-    assert 'action="/queues/capped-q/max-concurrent"' in html
+    assert f'max="{MAX_QUEUE_MAX_CONCURRENT}"' in html
     assert 'value="3"' in html, "the field must start from the stored cap"
 
 
@@ -1237,7 +1255,10 @@ async def test_set_max_concurrent_post_sets_the_cap_and_audits_it(
         )
 
     assert resp.status_code == 303, resp.text
-    assert resp.headers["location"] == "/queues"
+    assert resp.headers["location"] == "/queues/email", (
+        "the POST must land the operator back on the queue's detail page, "
+        "where the new cap and its occupancy are visible"
+    )
     assert [e["event"] for e in captured if e.get("kind") == "admin_queue_set_max_concurrent"] == [
         "admin-queue-max-concurrent-set"
     ]
@@ -1301,7 +1322,8 @@ async def test_clear_max_concurrent_post_writes_null_and_drains_the_bucket(
         pytest.param({"action": "set", "max_concurrent": "1_0"}, id="digit-separator"),
         pytest.param({"action": "set", "max_concurrent": "\u0663"}, id="non-ascii-digit"),
         pytest.param(
-            {"action": "set", "max_concurrent": str(INTEGER_MAX + 1)}, id="above-column-range"
+            {"action": "set", "max_concurrent": str(MAX_QUEUE_MAX_CONCURRENT + 1)},
+            id="above-practical-ceiling",
         ),
         pytest.param({"action": "set", "max_concurrent": "9" * 5000}, id="over-int-limit"),
         pytest.param({"action": "set"}, id="missing-value"),
@@ -1316,8 +1338,9 @@ async def test_set_max_concurrent_post_rejects_an_invalid_form_before_writing(
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A cap that is not a whole number inside the column's own range - and any
-    form that does not say set-or-clear - is a 400 with zero database writes.
+    """A cap that is not a whole number inside the practical leased-slot
+    ceiling - and any form that does not say set-or-clear - is a 400 with
+    zero database writes.
 
     ``over-int-limit`` is the case that must not become a 500: CPython refuses
     to convert a very long digit string, so the bound has to be checked before
@@ -1450,3 +1473,52 @@ async def test_set_max_concurrent_post_rolls_back_the_row_and_the_bucket_togethe
         assert len(await _bucket_slots(clean_pg_conn, schema, "email")) == 2, (
             "the slot bucket survived its failed audit transaction"
         )
+
+
+async def test_cap_editor_lives_on_non_polling_queue_detail_and_overview_links_to_it(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The overview keeps live auto-refresh with read-only capacity plus an
+    Edit link, while the queue detail page owns the cap editor with auto-refresh
+    suppressed so typing is never wiped mid-edit."""
+    schema = module_pg_schema.schema_name
+    await _seed_queue_cap(clean_pg_conn, schema, "capped-q", 5)
+    await _hold_slots(clean_pg_conn, schema, "capped-q", [0, 1, 3, 4])
+    await _seed_queue_cap(clean_pg_conn, schema, "capped-q", 3)
+    await _seed_pending_job(clean_pg_conn, schema, queue="uncapped-q")
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        overview = await client.get("/queues")
+        detail = await client.get("/queues/capped-q")
+
+    assert overview.status_code == 200
+    assert '<meta http-equiv="refresh"' in overview.text, (
+        "the overview page must retain live auto-refresh in polling mode"
+    )
+    assert 'action="/queues/capped-q/max-concurrent"' not in overview.text, (
+        "the editable cap form must not live inside the auto-refreshed overview table"
+    )
+    assert "/queues/capped-q#queue-capacity" in overview.text, (
+        "the overview must link operators to the queue detail capacity editor"
+    )
+    assert "unlimited" in overview.text
+    assert '<span class="text-xs text-slate-400">unlimited</span>' not in overview.text, (
+        "the unlimited state label must meet normal-text contrast, not use text-slate-400"
+    )
+
+    assert detail.status_code == 200
+    assert 'http-equiv="refresh"' not in detail.text, (
+        "queue detail carries the cap editor and must suppress meta refresh"
+    )
+    assert 'id="queue-capacity"' in detail.text
+    assert 'action="/queues/capped-q/max-concurrent"' in detail.text
+    assert 'max="10000"' in detail.text
+    assert "4 held" in detail.text
+    badge = QUEUE_DRAINING_BADGE_RE.search(detail.text)
+    assert badge is not None and badge.group(1) == "2"

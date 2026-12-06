@@ -26,9 +26,12 @@ same connection and the same registry entry shape, so it costs no extra PG
 connection and is re-LISTENed and unregistered by the shared reconnect /
 teardown paths. Its callback empties the process's queue-state caches and
 then wakes the subscribers polling that queue: a resume starts draining
-immediately instead of waiting out one poll interval. The claim statement
-reads ``queues.paused_at`` itself, so a missed notification costs latency,
-never a wrongly withheld or wrongly claimed job.
+immediately instead of waiting out one poll interval. It also wakes the
+worker's queue-cap refresh loop (``worker.queue_caps``), so a
+``max_concurrent`` change re-reads its stored cap without waiting out the
+fallback poll. The claim statement reads ``queues.paused_at`` itself, so a
+missed notification costs latency, never a wrongly withheld or wrongly
+claimed job.
 
 The workflow emit-capacity channel, ``wf_emit_capacity_channel(schema)``, arms
 the current fenced leader's drain event; its reconnect backfill re-reads the

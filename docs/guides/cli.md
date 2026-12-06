@@ -1269,7 +1269,7 @@ Exactly one of `--max-concurrent` and `--clear` is required; passing both or nei
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `--max-concurrent` | `int` | `None` | New per-queue leased-slot cap. Must be between `1` and `2147483647` (the `queues.max_concurrent` column's `integer` range; an out-of-range value is rejected by the option parser as a usage error). |
+| `--max-concurrent` | `int` | `None` | New per-queue leased-slot cap. Must be between `1` and `10000` (the practical leased-slot ceiling — every cap materialises one slot row per unit; an out-of-range value is rejected by the option parser as a usage error). |
 | `--clear` | flag | off | Remove the cap (unlimited): writes NULL. |
 
 There is no 0 state: NULL (via `--clear`) is uncapped, and an emergency drain to 0 belongs to `actor-config set --max-concurrent 0`, which is per-actor. The write is live: it commits the `queues` row and the queue's slot bucket in one transaction, and the queue-control notification it fires makes every worker serving the queue re-read the cap. A shrink or clear also marks the surplus slots `draining`, so a worker that has not refreshed yet still cannot serve them - the slot rows are the authority, not the in-memory value. A worker that misses the notification converges on the bounded fallback poll (`TASKQ_QUEUE_CAP_REFRESH_INTERVAL`, default 30 s). See [rate-limiting.md: Queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap) for the mechanism.
@@ -1280,7 +1280,7 @@ There is no 0 state: NULL (via `--clear`) is uncapped, and an emergency drain to
 |---|---|
 | `0` | Row written and printed |
 | `1` | Both `--max-concurrent` and `--clear` given, neither given, or the queue name is not a valid queue name |
-| `2` | `--max-concurrent` outside `1..2147483647` (option range check, before any database access) |
+| `2` | `--max-concurrent` outside `1..10000` (option range check, before any database access) |
 
 ### `taskq queues pause`
 
