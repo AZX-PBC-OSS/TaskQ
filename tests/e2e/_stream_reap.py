@@ -18,10 +18,10 @@ finalization deterministically, and every outcome is retrieved - a
 finalizer that died with a real exception is a finding, never a silent
 give-up. Finalizer tasks are AWAITED, never cancelled: cancelling one
 aborts the unwind mid-way and the cascade re-mints a wave later (measured
-in the web_progress module). The sse-starlette ``_shutdown_watcher`` is
-cancelled by name; a subprocess server's watcher lives on the subprocess
-loop and cannot appear here, but the branch keeps this helper safe for
-in-process ASGI streams too.
+in the web_progress module). A subprocess server's own shutdown watcher
+lives on the subprocess's loop and cannot appear here, so this reap
+serves the client-side cascade only (an in-process stream's watcher is
+ended by the driving helper's settle, ``tests/_sse_asgi``).
 
 The reap must run while the test's consuming frame is already dead: a
 frame still holding the abandoned chain keeps it reachable, and a
@@ -42,19 +42,15 @@ async def _reap_stream_teardown_tasks(
 ) -> None:
     """Reap every task the stream interaction minted, inside the call phase.
 
-    See the module docstring for the two task shapes (the dropped
-    sse-starlette shutdown watcher and the abandoned-``aiter_lines``
-    finalization cascade) and why neither can be awaited by reference.
-    Bounded by *reap_timeout*; loud (AssertionError) on survivors, so a
-    stream teardown that does not reach quiescence fails the test instead
-    of leaking into the next one.
+    See the module docstring for the abandoned-``aiter_lines``
+    finalization cascade's shape and why it cannot be awaited by
+    reference. Bounded by *reap_timeout*; loud (AssertionError) on
+    survivors, so a stream teardown that does not reach quiescence fails
+    the test instead of leaking into the next one.
     """
     loop = asyncio.get_running_loop()
     current = asyncio.current_task()
     deadline = loop.time() + reap_timeout
-
-    def _is_shutdown_watcher(task: asyncio.Task[object]) -> bool:
-        return getattr(task.get_coro(), "__name__", None) == "_shutdown_watcher"
 
     async def _reap_one_wave(wave: list[asyncio.Task[object]]) -> None:
         """Await one cascade wave to completion, outcomes retrieved.
@@ -65,16 +61,11 @@ async def _reap_stream_teardown_tasks(
         when this frame returns, so the driver's next ``gc.collect()``
         sees the chain's next generator actually garbage.
         """
-        # The shutdown watcher parks forever; it only finishes cancelled.
-        # The finalizer tasks are awaited, never cancelled (see module docstring).
-        for task in wave:
-            if _is_shutdown_watcher(task):
-                task.cancel()
         done, pending = await asyncio.wait(wave, timeout=max(deadline - loop.time(), 0.001))
         crashes: list[str] = []
         for task in done:
             if task.cancelled():
-                continue  # the watcher's expected cancellation delivery
+                continue  # a cancelled task's outcome is its cancellation; nothing here cancels
             exc = task.exception()
             if exc is not None:
                 crashes.append(f"  - task {task.get_name()!r} died with: {exc!r}")

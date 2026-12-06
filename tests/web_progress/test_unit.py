@@ -11,6 +11,7 @@ specific marker and then close the connection.
 """
 
 import asyncio
+import contextlib
 import functools
 import json
 from collections.abc import Awaitable, Callable
@@ -41,6 +42,7 @@ from taskq.web.progress import (
     _serialize_progress_state,  # pyright: ignore[reportPrivateUsage]  # Why: unit tests import private symbols to exercise them directly.
     create_router,
 )
+from tests._sse_asgi import settled_sse_shutdown_watcher
 
 pytestmark = [pytest.mark.fastapi]
 _SCHEMA_LABEL = "taskq"
@@ -206,12 +208,15 @@ class _RaisingPool:
 def _make_stream_endpoint(
     pg_pool: Any,
     pubsub: _StubPubSub,
+    *,
+    max_sse_connections: int | None = None,
 ) -> Callable[..., Awaitable[Any]]:
     """Build the router and return the raw ``progress_stream`` endpoint.
 
     Driving the handler body directly (instead of via TestClient) lets async
     tests wrap the call in ``asyncio.timeout`` so a hung cleanup wedges the
-    RED state fast instead of blocking a portal thread.
+    RED state fast instead of blocking a portal thread. *max_sse_connections*
+    tightens the stream budget for the admission-sensitive pins.
     """
     redis = _StubRedis(pubsub)
     router = create_router(
@@ -219,6 +224,7 @@ def _make_stream_endpoint(
         redis,
         schema=_SCHEMA_LABEL,
         sse_heartbeat_interval=_HEARTBEAT,
+        max_sse_connections=max_sse_connections,
     )
     for route in router.routes:
         if isinstance(route, APIRoute) and route.path.endswith("/progress/stream"):
@@ -940,6 +946,101 @@ async def test_cleanup_called_on_generator_exit() -> None:
     assert pubsub.closed is True
 
 
+@pytest.mark.asyncio
+async def test_generator_releases_sse_slot_only_after_pubsub_cleanup() -> None:
+    """A closing stream must not admit its replacement while Redis is still open."""
+    from taskq.web._sse_limit import SlotLease
+
+    events: list[str] = []
+
+    class _RecordingPubSub(_StubPubSub):
+        async def unsubscribe(self, channel: str | bytes) -> None:
+            events.append("unsubscribe")
+            await super().unsubscribe(channel)
+
+        async def aclose(self) -> None:
+            events.append("close")
+            await super().aclose()
+
+    semaphore = asyncio.Semaphore(1)
+    await semaphore.acquire()
+    lease = SlotLease(semaphore, on_release=lambda: events.append("release"))
+    pubsub = _RecordingPubSub([])
+    generator = _event_generator(
+        pubsub=pubsub,
+        channel=progress_channel(_SCHEMA_LABEL, _JOB_ID),
+        job_id=_JOB_ID,
+        is_terminal=True,
+        progress_seq=5,
+        progress_data="{}",
+        resolved_last_event_id=None,
+        heartbeat_secs=_HEARTBEAT.total_seconds(),
+        sse_slot_semaphore=lease,
+    )
+
+    async for _event in generator:
+        pass
+
+    assert events == ["unsubscribe", "close", "release"]
+
+
+@pytest.mark.asyncio
+async def test_client_disconnect_during_response_cleans_up_pubsub() -> None:
+    """A disconnect after the first frame still unsubscribes and closes Redis."""
+
+    class _YieldingPubSub(_StubPubSub):
+        async def get_message(
+            self,
+            *,
+            ignore_subscribe_messages: bool = True,
+            timeout: float = 0,  # noqa: ASYNC109  # Why: mirrors redis-py PubSub.get_message.
+        ) -> dict[str, Any] | None:
+            await asyncio.sleep(0)  # let the ASGI disconnect task run between keepalives
+            return None
+
+    pubsub = _YieldingPubSub([])
+    app = FastAPI()
+    app.include_router(
+        create_router(
+            _StubPool(_pg_row()),
+            _StubRedis(pubsub),
+            sse_heartbeat_interval=_HEARTBEAT,
+        ),
+        prefix="/jobs",
+    )
+    disconnect = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body" and message.get("more_body"):
+            disconnect.set()
+
+    path = f"/jobs/api/job/{_JOB_ID}/progress/stream"
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"test")],
+        "client": ("test", 1234),
+        "server": ("test", 80),
+    }
+    async with asyncio.timeout(2):
+        async with settled_sse_shutdown_watcher():
+            await app(scope, receive, send)
+
+    assert pubsub.unsubscribed is True
+    assert pubsub.closed is True
+
+
 # ── Reconnect: no catch-up, resume live from cursor ─────────────────────
 
 
@@ -1364,6 +1465,161 @@ async def test_job_not_found_bounds_hung_pubsub_close(
     assert pubsub.unsubscribed is True
     assert pubsub.aclose_calls == 1
     _assert_web_progress_timeout_event(captured)
+
+
+# ── A cancellation between subscribe and the response ──────────────
+
+
+class _BlockedFirstSubscribePubSub(_StubPubSub):
+    """PubSub double whose first ``subscribe`` parks until cancelled: the
+    broker-slow-to-accept shape. Later subscribes behave normally."""
+
+    def __init__(self, messages: list[dict[str, Any] | object | None]) -> None:
+        super().__init__(messages)
+        self.entered = asyncio.Event()
+
+    async def subscribe(self, channel: str | bytes) -> None:
+        if not self.subscribed_channels:
+            self.entered.set()
+            await asyncio.Event().wait()  # parks until the cancellation lands
+        await super().subscribe(channel)
+
+
+class _BlockedFirstCheckoutPool(_StubPool):
+    """Pool double whose first checkout parks until cancelled: the
+    pool-slow-to-acquire shape. Later checkouts behave normally."""
+
+    def __init__(self, row: dict[str, Any] | None) -> None:
+        super().__init__(row)
+        self.entered = asyncio.Event()
+        self._checkouts = 0
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self._checkouts += 1
+        if self._checkouts == 1:
+            return _BlockedAcquireCtx(self.entered, self._row)
+        return super().acquire(timeout=timeout)
+
+
+class _BlockedAcquireCtx:
+    """Checkout context whose ``__aenter__`` parks until cancelled."""
+
+    def __init__(self, entered: asyncio.Event, row: dict[str, Any] | None) -> None:
+        self._entered = entered
+        self._row = row
+
+    async def __aenter__(self) -> Any:
+        self._entered.set()
+        await asyncio.Event().wait()  # parks until the cancellation lands
+        raise AssertionError(
+            "unreachable"
+        )  # pragma: no cover  # Why: the await above only returns by cancellation.
+
+    async def __aexit__(self, *args: object) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blocking_step",
+    ["subscribe", "pool_checkout"],
+)
+async def test_cancellation_between_subscribe_and_response_gives_pubsub_and_slot_back(
+    blocking_step: str,
+) -> None:
+    """A cancellation landing while the handler is still building the stream
+    (a broker slow to accept the subscribe, a pool slow to check out) must
+    give the pubsub subscription and the SSE slot back: the BaseException
+    arms run the bounded cleanup and re-raise, where an Exception-only arm
+    would skip the subscription cleanup and strand a broker subscription
+    per cancelled request."""
+    import taskq.web._sse_limit as sse_limit_mod
+
+    if blocking_step == "subscribe":
+        blocking_pubsub = _BlockedFirstSubscribePubSub([])
+        pubsub: _StubPubSub = blocking_pubsub
+        pool = _StubPool(_pg_row())
+        blocker = blocking_pubsub.entered
+    else:
+        pubsub = _StubPubSub([])
+        blocking_pool = _BlockedFirstCheckoutPool(_pg_row())
+        pool = blocking_pool
+        blocker = blocking_pool.entered
+
+    endpoint = _make_stream_endpoint(pool, pubsub, max_sse_connections=1)
+    task = asyncio.create_task(
+        endpoint(job_id=_JOB_ID, request=_mock_request(), last_event_id=None)
+    )
+    try:
+        await asyncio.wait_for(blocker.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert pubsub.unsubscribed is True, (
+            f"cancellation during {blocking_step} leaked the Redis pubsub subscription"
+        )
+        assert pubsub.closed is True, (
+            f"cancellation during {blocking_step} failed to close the Redis pubsub"
+        )
+        # The sole SSE permit came back with the subscription: the next
+        # stream is admitted at the limit of one.
+        await sse_limit_mod.acquire_sse_slot("progress-stream", 1)
+    finally:
+        task.cancel()
+        # Only the task's own cancellation is contained here: any other
+        # exception out of the endpoint must fail the test loudly.
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        # Scoped registry cleanup: this test's tight (family, limit) key must
+        # not outlive it (the process-global map is shared across modules).
+        sse_limit_mod._SEMAPHORES.pop(("progress-stream", 1), None)  # pyright: ignore[reportPrivateUsage]  # Why: same process-global registry isolation the caps module's autouse fixture performs, scoped to this test's own key.
+
+
+@pytest.mark.asyncio
+async def test_repeat_cancellation_during_pre_response_cleanup_still_closes_pubsub() -> None:
+    """A second cancel during cleanup must not strand the broker subscription."""
+    import taskq.web._sse_limit as sse_limit_mod
+
+    class _GatedUnsubscribePubSub(_StubPubSub):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.unsubscribe_started = asyncio.Event()
+            self.allow_unsubscribe = asyncio.Event()
+            self.close_finished = asyncio.Event()
+
+        async def unsubscribe(self, channel: str | bytes) -> None:
+            self.unsubscribe_started.set()
+            await self.allow_unsubscribe.wait()
+            await super().unsubscribe(channel)
+
+        async def aclose(self) -> None:
+            await super().aclose()
+            self.close_finished.set()
+
+    pubsub = _GatedUnsubscribePubSub()
+    pool = _BlockedFirstCheckoutPool(_pg_row())
+    endpoint = _make_stream_endpoint(pool, pubsub, max_sse_connections=1)
+    task = asyncio.create_task(
+        endpoint(job_id=_JOB_ID, request=_mock_request(), last_event_id=None)
+    )
+    try:
+        await asyncio.wait_for(pool.entered.wait(), timeout=2.0)
+        task.cancel()
+        await asyncio.wait_for(pubsub.unsubscribe_started.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        pubsub.allow_unsubscribe.set()
+        await asyncio.wait_for(pubsub.close_finished.wait(), timeout=1.0)
+        await sse_limit_mod.acquire_sse_slot("progress-stream", 1)
+    finally:
+        pubsub.allow_unsubscribe.set()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        sse_limit_mod._SEMAPHORES.pop(("progress-stream", 1), None)  # pyright: ignore[reportPrivateUsage]  # Why: isolate this test's process-global budget key.
 
 
 # ── Post-subscribe snapshot region gives the subscription back ────

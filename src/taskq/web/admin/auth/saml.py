@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from taskq.constants import (
     require_schema,
 )
+from taskq.web.admin._state import resolve_state_optional
 from taskq.web.admin.auth._session import (
     AuthBundle,
     IdentityClaims,
@@ -259,7 +260,8 @@ class _InProcessSamlReplayStore:
     """Process-local fallback for the two shared gates.
 
     Used only when the request's app carries no admin pool (``app.state``
-    without both ``pg_pool`` and ``schema``): an embedder mounting this
+    without both ``taskq_pg_pool`` and ``taskq_schema``, or their legacy
+    ``pg_pool`` / ``schema`` fallbacks): an embedder mounting this
     router on a bare FastAPI app of its own, and the test suite's bare
     fixtures. The shipped wiring (``taskq ui serve``, through
     ``setup_admin_state``) always sets both keys, so every deployment that
@@ -292,10 +294,12 @@ class _PostgresSamlReplayStore:
     Closes the cross-replica replay the process-local records could not see:
     a captured, correctly-signed response re-POSTed to a SIBLING process now
     hits the same rows the accepting process wrote. The pool and schema come
-    from the admin app's per-request state (``app.state.pg_pool`` /
-    ``app.state.schema``, the same keys every admin route resolves
-    dependencies from), so a credential rotation that swaps the pool is
-    picked up on the next request and nothing here outlives a request.
+    from the admin app's per-request state (``app.state.taskq_pg_pool`` /
+    ``app.state.taskq_schema``, with the legacy ``pg_pool`` / ``schema``
+    keys as fallback — the same resolution rule every admin route's
+    dependencies use, shared through ``admin/_state.py``), so a credential
+    rotation that swaps the pool is picked up on the next request and
+    nothing here outlives a request.
 
     Atomicity: the consume and the answered-record write are one statement,
     ``INSERT ... ON CONFLICT (kind, id) DO UPDATE ... WHERE <row expired>
@@ -382,14 +386,15 @@ class _PostgresSamlReplayStore:
 def _replay_store_for(request: Request, fallback: _SamlReplayStore) -> _SamlReplayStore:
     """The shared Postgres store when the app carries the admin pool, else *fallback*.
 
-    The admin app always populates ``app.state.pg_pool`` and
-    ``app.state.schema`` (``setup_admin_state``) before its first request, so
-    every SAML callback served through it shares one store. Bare apps --
-    embedders and the test fixtures -- carry neither key and keep the
-    bundle's in-process store.
+    The admin app populates ``app.state.taskq_pg_pool`` and
+    ``app.state.taskq_schema`` via ``setup_admin_state`` (falling back to
+    legacy ``pg_pool`` / ``schema`` attributes when absent), so every SAML
+    callback served through it shares one store. Bare apps carry neither key
+    and keep the bundle's in-process store.
     """
-    pool = getattr(request.app.state, "pg_pool", None)
-    schema = getattr(request.app.state, "schema", None)
+    state = request.app.state
+    pool = resolve_state_optional(state, "taskq_pg_pool", "pg_pool", None)
+    schema = resolve_state_optional(state, "taskq_schema", "schema", None)
     if pool is not None and isinstance(schema, str):
         return _PostgresSamlReplayStore(pool, schema)
     return fallback
@@ -467,7 +472,9 @@ class _PendingAuthnRequests:
         self._issued.discard(request_id)
 
 
-def create_saml_auth(config: SAMLAuthConfig, *, base_path: str = "") -> AuthBundle:
+def create_saml_auth(
+    config: SAMLAuthConfig, *, base_path: str = "", include_in_schema: bool = False
+) -> AuthBundle:
     """Build a SAML :class:`AuthBundle` (login/callback/metadata/logout + dependency)."""
     try:
         from onelogin.saml2.auth import OneLogin_Saml2_Auth
@@ -500,7 +507,7 @@ def create_saml_auth(config: SAMLAuthConfig, *, base_path: str = "") -> AuthBund
     # apps without one. The pending map below is in-process by design.
     in_process_replay_store = _InProcessSamlReplayStore()
     pending_requests = _PendingAuthnRequests()
-    router = APIRouter(tags=["sso-saml"])
+    router = APIRouter(tags=["sso-saml"], include_in_schema=include_in_schema)
 
     @router.get("/login")
     async def login(request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.

@@ -95,7 +95,7 @@ import re
 import subprocess
 import sys
 import textwrap
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1865,6 +1865,138 @@ async def test_guard_passes_a_genuinely_fixture_owned_task() -> None:
         fixture_owned.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await fixture_owned
+
+
+# ── The SSE library watcher settle ──────────────────────────────────
+#
+# tests/_sse_asgi ends sse-starlette's per-thread shutdown watcher
+# through the library's public application-exit contract, so the leak
+# guard needs no private-implementation classifier and the SSE-driving
+# helpers own the lifecycle in-call. These pins drive the real
+# machinery: a real EventSourceResponse-family stream minted by a
+# direct ASGI GET must leave nothing pending when the drive wrapper
+# exits, and the public flag must come back to its prior value - also
+# when two settles overlap in flight.
+
+
+async def test_sse_watcher_settle_ends_the_minted_watcher_and_restores_the_flag() -> None:
+    """A direct ASGI GET of an ``EventSourceResponse``-family response
+    mints the library's shutdown watcher; the drive wrapper must end it
+    inside the call - nothing the drive minted stays pending, which is
+    exactly what the leak guard would otherwise fail - and restore the
+    public application-exit flag (a flag left set ends every later SSE
+    stream in the process the moment it starts)."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("sse_starlette")
+    from sse_starlette.event import ServerSentEvent
+    from sse_starlette.sse import AppStatus
+
+    from taskq.web._sse_limit import ManagedEventSourceResponse
+    from tests._sse_asgi import settled_sse_shutdown_watcher
+
+    async def _one_event() -> AsyncGenerator[ServerSentEvent, None]:
+        yield ServerSentEvent(data="settled")
+
+    response = ManagedEventSourceResponse(_one_event())
+    body: list[bytes] = []
+    request_delivered = False
+
+    async def receive() -> dict[str, Any]:
+        # The first call hands the listener its request message; every
+        # later call parks until the finished stream's task group cancels
+        # the listener (a never-suspending receive would busy-spin it and
+        # starve the loop).
+        nonlocal request_delivered
+        if not request_delivered:
+            request_delivered = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await asyncio.Event().wait()
+        raise AssertionError(
+            "unreachable"
+        )  # pragma: no cover  # Why: the park above only returns by cancellation, when the finished stream's task group cancels the listener.
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body" and message.get("body"):
+            body.append(bytes(message["body"]))
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/",
+        "raw_path": b"/",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"test")],
+        "client": ("127.0.0.1", 1234),
+        "server": ("test", 80),
+    }
+
+    flag_before = AppStatus.should_exit
+    before = asyncio.all_tasks()
+    async with settled_sse_shutdown_watcher():
+        await response(scope, receive, send)
+
+    assert b"".join(body), "the drive must have streamed the event"
+    pending = {task for task in asyncio.all_tasks() - before if not task.done()}
+    assert not pending, (
+        f"the drive left task(s) pending - the watcher settle is load-bearing: {pending!r}"
+    )
+    assert AppStatus.should_exit is flag_before, (
+        "the settle must restore the public application-exit flag"
+    )
+
+
+async def test_sse_watcher_settle_restores_the_flag_when_settles_overlap() -> None:
+    """Two settles in flight at once - one still waiting when the second
+    enters, the shape a drive whose stream left a task behind produces -
+    must keep the flag set until the LAST settle finishes and then
+    restore the flight's recorded prior value. A per-settle save/restore
+    exits the first finisher with the flag already down and the last with
+    the True the second entrant observed; either way the flag is wrong
+    for the rest of the process, and a flag stuck set ends every later
+    SSE stream the moment it starts."""
+    pytest.importorskip("sse_starlette")
+    from sse_starlette.sse import AppStatus
+
+    from tests._sse_asgi import settle_sse_library_watcher
+
+    release_a = asyncio.Event()
+    release_b = asyncio.Event()
+
+    async def _gated(release: asyncio.Event) -> None:
+        await release.wait()
+
+    probe_a = asyncio.create_task(_gated(release_a), name="hygiene-settle-overlap-a")
+    probe_b = asyncio.create_task(_gated(release_b), name="hygiene-settle-overlap-b")
+
+    # Entrant A: records the flag's prior value, sets it, waits on probe_a.
+    since_a = frozenset(asyncio.all_tasks() - {probe_a})
+    settle_a = asyncio.create_task(settle_sse_library_watcher(since_a))
+    await asyncio.sleep(0)
+    assert AppStatus.should_exit is True, "entrant A must be in flight"
+
+    # Entrant B joins the open flight and observes the already-set flag;
+    # that value must not become the flight's baseline.
+    since_b = frozenset(asyncio.all_tasks() - {probe_b})
+    settle_b = asyncio.create_task(settle_sse_library_watcher(since_b))
+    await asyncio.sleep(0)
+
+    # The first finisher must not restore while the flight is open.
+    release_a.set()
+    await settle_a
+    assert AppStatus.should_exit is True, (
+        "the first settle to finish must not restore while the flight is open"
+    )
+
+    release_b.set()
+    await settle_b
+    assert AppStatus.should_exit is False, (
+        "the last settle to finish must restore the flight's recorded prior "
+        "value - a flag left set ends every later SSE stream as it starts"
+    )
 
 
 # ── The soak's stage-2 residue reap, against its contract ───────────

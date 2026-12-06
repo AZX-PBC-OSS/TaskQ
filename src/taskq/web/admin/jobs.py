@@ -4,6 +4,7 @@ Also includes the /jobs list page with live/archived tabs
 to ensure route registration order (static paths before {job_id}).
 """
 
+import asyncio
 import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, replace
@@ -11,10 +12,13 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 import asyncpg
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
+from taskq._close import CLOSE_TIMEOUT_SECS
+from taskq._shield import shield_with_retrieval
 from taskq._text import truncate_with_dropped_count
 from taskq.backend._cursor import CursorValue, JobOrdering, SortColumn
 from taskq.backend._protocol import Backend, JobId
@@ -23,9 +27,17 @@ from taskq.backend._sql_fragments import (
     workflow_retry_excluded_row,
 )
 from taskq.exceptions import WorkflowCancellationRequiredError
+from taskq.obs import record_sse_connection_closed
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
-from taskq.web._sse_limit import acquire_sse_slot, release_after
+from taskq.web._sse_limit import (
+    ADMIN_SSE_BUDGET_KEY,
+    ADMIN_SSE_RETRY_AFTER,
+    ManagedEventSourceResponse,
+    SlotLease,
+    acquire_pool_listen_slot,
+    acquire_sse_slot,
+)
 from taskq.web.admin._audit import (
     ACTION_JOB_CANCEL,
     TARGET_TYPE_JOB,
@@ -38,6 +50,7 @@ from taskq.web.admin._constants import (
     _FETCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _TERMINAL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
+    MAX_STREAM_CONSECUTIVE_FAILURES,
     parse_job_statuses,
     parse_job_tags,
     parse_text_filter,
@@ -58,6 +71,8 @@ from taskq.web.admin._factory import (
     validate_csrf,
 )
 from taskq.web.admin._jsonb import decode_jsonb
+
+logger = structlog.get_logger("taskq.web.admin.jobs")
 
 # ── Jobs list page constants ─────────────────────────────────────────────
 
@@ -1105,7 +1120,6 @@ def register(router: APIRouter) -> None:
         never imports ``taskq.workflows`` at module scope.
         """
         from sse_starlette.event import ServerSentEvent
-        from sse_starlette.sse import EventSourceResponse as _EventSourceResponse
 
         from taskq.workflows._progress_read import progress_stream_generator
         from taskq.workflows.engine import render_workflow_sql
@@ -1137,47 +1151,97 @@ def register(router: APIRouter) -> None:
 
         wsql = render_workflow_sql(schema)
 
-        # each stream pins a poll loop + a socket for as long as the client
-        # holds it — the uncapped scan's guard (the SSE-cap law) refuses an
-        # endpoint without this, and a burst of open streams would exhaust
-        # exactly what the cap bounds. The slot is taken here (after the cheap
-        # 400 guards) and ownership transfers to the wrapped generator on the
-        # success path only; release_after releases exactly once, in the
-        # generator's own finally.
-        sse_slot = await acquire_sse_slot(
-            "flow-progress-stream", settings.admin_max_sse_connections, surface="admin"
-        )
+        # All admin SSE routes share one global concurrency budget so concurrent
+        # streams cannot multiply across endpoints. Every permit below is a
+        # SlotLease released exactly once: by this handler's except-arm on the
+        # exits that never returned a response, or by the managed response's
+        # finalizer once ASGI owns it.
+        leases: list[SlotLease] = []
+        try:
+            sse_semaphore = await acquire_sse_slot(
+                ADMIN_SSE_BUDGET_KEY,
+                settings.admin_max_sse_connections,
+                surface="admin",
+                status_code=503,
+                headers={"Retry-After": ADMIN_SSE_RETRY_AFTER},
+                metric_topic="flow-progress-stream",
+            )
+            sse_lease = SlotLease(
+                sse_semaphore,
+                on_release=lambda: record_sse_connection_closed("admin", "flow-progress-stream"),
+            )
+            leases.append(sse_lease)
+            # ProgressListener is an optional latency accelerator on top of
+            # progress_stream_generator's 1s bounded poll. Only reserve a
+            # dedicated LISTEN connection when the pool has safe headroom;
+            # otherwise the acquire degrades loudly to short-lived
+            # BoundedPool reads with zero held connections across idle ticks.
+            listen_lease = await acquire_pool_listen_slot(
+                request.app.state,
+                pool.pool,
+                topic="flow-progress-stream",
+                fail_fast=False,
+            )
+            if listen_lease is not None:
+                leases.append(listen_lease)
 
-        # The long-lived stream manages its OWN checkouts (bounded polls —
-        # the guard's stream-resolver exception), so the generator takes
-        # the raw pool the BoundedPool wraps: the bound stays on every
-        # handler-side checkout, the stream's own poll acquire is its own.
-        #
-        # the ProgressListener (the HitlListener's sibling) rides the same
-        # LISTEN/NOTIFY transport — the write's own knock wakes the replay,
-        # sub-poll latency; the 1s poll stays as the fallback belt. the
-        # capacity tax (the listener's own docstring): this stream now holds
-        # two connections for its life — the poll/belt checkouts + the
-        # listener's dedicated LISTEN connection; the SSE cap above bounds both
-        # faces.
-        async def _frames() -> AsyncGenerator[ServerSentEvent, None]:
-            from taskq.workflows.api._progress_listen import ProgressListener
+            async def _frames() -> AsyncGenerator[ServerSentEvent, None]:
+                listener: Any = None
+                try:
+                    if listen_lease is not None:
+                        from taskq.workflows.api._progress_listen import ProgressListener
 
-            listener = ProgressListener(pool.pool, schema, flow_id=JobId(flow_id))
-            await listener.start()
-            try:
-                async for frame in progress_stream_generator(
-                    pool.pool,
-                    wsql,
-                    flow_id=JobId(flow_id),
-                    last_event_id=cursor,
-                    listener=listener,
-                ):
-                    yield ServerSentEvent(event=frame["event"], id=frame["id"], data=frame["data"])
-            finally:
-                await listener.stop()
+                        listener = ProgressListener(
+                            pool.pool,
+                            schema,
+                            flow_id=JobId(flow_id),
+                            max_consecutive_failures=MAX_STREAM_CONSECUTIVE_FAILURES,
+                        )
+                        await listener.start()
+                    async for frame in progress_stream_generator(
+                        cast("asyncpg.Pool", pool),
+                        wsql,
+                        flow_id=JobId(flow_id),
+                        last_event_id=cursor,
+                        listener=listener,
+                    ):
+                        yield ServerSentEvent(
+                            event=frame["event"], id=frame["id"], data=frame["data"]
+                        )
+                except HTTPException as exc:
+                    if exc.status_code == 503:
+                        logger.warning("flow-progress-stream-pool-exhausted", flow_id=str(flow_id))
+                        return
+                    raise
+                finally:
+                    if listener is not None:
+                        # Bounded and shielded: the pump stop is what returns
+                        # the dedicated LISTEN connection, so it must survive
+                        # the cancellation that can land on this teardown.
+                        # The LISTEN lease itself is the managed response's
+                        # innermost finally — after this close completes — so
+                        # a stop that fails or hangs past the bound can never
+                        # strand the permit.
+                        try:
+                            await shield_with_retrieval(
+                                asyncio.wait_for(listener.stop(), timeout=CLOSE_TIMEOUT_SECS)
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "flow-progress-listener-stop-failed",
+                                flow_id=str(flow_id),
+                                error_type=type(exc).__name__,
+                                error=str(exc),
+                            )
 
-        return _EventSourceResponse(
-            release_after(sse_slot, _frames(), "flow-progress-stream", surface="admin"),
-            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
-        )
+            return ManagedEventSourceResponse(
+                _frames(),
+                leases=leases,
+                headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+            )
+        except BaseException:
+            for lease in leases:
+                lease.release()
+            raise

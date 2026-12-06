@@ -98,17 +98,18 @@ def _replica(config: SAMLAuthConfig, dsn: str, schema: str) -> FastAPI:
     """One replica: its own pool over the same database and schema.
 
     The lifespan wires exactly the keys the admin app's ``setup_admin_state``
-    sets (``pg_pool`` + ``schema``), which is the wiring the store resolution
-    in saml.py reads. TestClient runs each app in its own event loop, so each
-    replica owns its pool the way a replica owns its process.
+    sets (``taskq_pg_pool`` + ``taskq_schema``), which is the wiring the
+    store resolution in saml.py reads. TestClient runs each app in its own
+    event loop, so each replica owns its pool the way a replica owns its
+    process.
     """
     bundle = create_saml_auth(config, base_path="/admin")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         pool = await asyncpg.create_pool(dsn, min_size=1, max_size=2)
-        app.state.pg_pool = pool
-        app.state.schema = schema
+        app.state.taskq_pg_pool = pool
+        app.state.taskq_schema = schema
         try:
             yield
         finally:
@@ -358,13 +359,16 @@ def test_store_selection_wires_postgres_only_when_the_admin_pool_is_present(
 ) -> None:
     """Pins the wiring decision.
 
-    The admin app always populates ``app.state.pg_pool`` and
-    ``app.state.schema`` (``setup_admin_state``) before its first request, so
-    every SAML callback served through it shares the Postgres store. Bare
-    apps -- embedders mounting the router on their own app, and the bare test
-    fixtures -- carry neither key and keep the bundle-local in-process store.
-    A pool without a schema does not half-share: it stays in-process rather
-    than guessing a schema.
+    The admin app always populates ``app.state.taskq_pg_pool`` and
+    ``app.state.taskq_schema`` (``setup_admin_state``) before its first
+    request, so every SAML callback served through it shares the Postgres
+    store. Bare apps -- embedders mounting the router on their own app, and
+    the bare test fixtures -- carry neither key and keep the bundle-local
+    in-process store. A pool without a schema does not half-share: it stays
+    in-process rather than guessing a schema. The legacy un-namespaced
+    keys still select the shared store (the fallback keeps hand-assembled
+    ``app.state`` setups working), and when both sets exist the namespaced
+    keys win.
     """
     from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the selection under test is the wiring; these are not public API.
         _InProcessSamlReplayStore,
@@ -379,13 +383,32 @@ def test_store_selection_wires_postgres_only_when_the_admin_pool_is_present(
         "a bare app (no admin state) must keep the in-process store"
     )
 
-    wired = _request_with_state(pg_pool=object(), schema=saml_schema)
+    wired = _request_with_state(taskq_pg_pool=object(), taskq_schema=saml_schema)
     store = _replay_store_for(wired, fallback)
     assert isinstance(store, _PostgresSamlReplayStore), (
-        "the admin app's state shape must select the shared Postgres store"
+        "the admin app's namespaced state shape must select the shared Postgres store"
     )
 
-    half_wired = _request_with_state(pg_pool=object())
+    legacy = _request_with_state(pg_pool=object(), schema=saml_schema)
+    assert isinstance(_replay_store_for(legacy, fallback), _PostgresSamlReplayStore), (
+        "the legacy un-namespaced keys must keep selecting the shared store"
+    )
+
+    both = _request_with_state(
+        taskq_pg_pool=object(),
+        taskq_schema=saml_schema,
+        pg_pool=object(),
+        schema="legacy_schema",
+    )
+    namespaced_pool = both.app.state.taskq_pg_pool
+    selected = _replay_store_for(both, fallback)
+    assert isinstance(selected, _PostgresSamlReplayStore)
+    assert selected._pool is namespaced_pool, (  # pyright: ignore[reportPrivateUsage]  # Why: the precedence pin reads the store's own pool member; there is no other observable.
+        "when both key sets exist, the namespaced keys must win"
+    )
+    assert selected._schema == saml_schema  # pyright: ignore[reportPrivateUsage]  # Why: the schema half of the same precedence contract.
+
+    half_wired = _request_with_state(taskq_pg_pool=object())
     assert isinstance(_replay_store_for(half_wired, fallback), _InProcessSamlReplayStore), (
         "a pool without a schema must not half-share; the store needs both keys"
     )

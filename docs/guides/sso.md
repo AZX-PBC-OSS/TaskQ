@@ -369,6 +369,13 @@ identical. SSO sub-configs are separate `DotEnvConfig` classes with their own
 `settings.oidc.issuer`, `settings.saml.entity_id`, etc. The env var names are
 unchanged from the flat-field layout.
 
+The SSO routes (login/callback/logout, and SAML's metadata endpoint) stay
+out of the host app's OpenAPI schema by default; opt in with
+`include_in_schema=True` on `create_oidc_auth(...)` / `create_saml_auth(...)`
+itself. The same flag on `create_router(...)` governs only the admin and
+nested progress routes — the SSO bundle is mounted from its own factory, so
+its schema visibility is set there.
+
 ---
 
 ## Session handling
@@ -409,8 +416,9 @@ replayed against a sibling process is refused there the same as on the
 accepting process, and no flood of valid assertions can evict a consumed
 record (rows expire by TTL, never by pressure). The store needs the admin
 app's Postgres pool, which `taskq ui serve` always wires; mounting the SAML
-router on a bare app of your own (no `pg_pool`/`schema` in `app.state`)
-falls back to per-process records with exactly the old limits. Over HTTPS a
+router on a bare app of your own (no `taskq_pg_pool`/`taskq_schema` in
+`app.state` — the legacy un-namespaced keys work too) falls back to
+per-process records with exactly the old limits. Over HTTPS a
 captured POST still implies a compromised client, a MITM, or a TLS break,
 each of which already yields session theft directly.
 

@@ -24,10 +24,12 @@ pytest.importorskip("jinja2")
 import structlog.testing
 from fastapi import FastAPI, HTTPException, Request
 
+import taskq.web._sse_limit as _sse_limit_mod
 import taskq.web.admin.sse as _sse_mod
+from taskq.web._sse_limit import ADMIN_SSE_BUDGET_KEY
 from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin.auth._session import IdentityClaims
-from taskq.web.admin.sse import _TOPIC_SEMAPHORES, _sse_generator
+from taskq.web.admin.sse import _sse_generator
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -269,18 +271,18 @@ async def test_admin_sse_stream_opened_before_revocation_ends_after_recheck(
         )
 
         await asyncio.sleep(0.05)
-        # The topic semaphore ("jobs") must have its permit back. The map
-        # is keyed (topic, limit) - one budget per mount's own cap - so
-        # the lookup scans by topic, agnostic to the configured limit.
+        # The global admin SSE semaphore must have its permit back.
         semaphore = next(
-            sem for (topic, _limit), sem in _TOPIC_SEMAPHORES.items() if topic == "jobs"
+            sem
+            for (key, _limit), sem in _sse_limit_mod._SEMAPHORES.items()  # pyright: ignore[reportPrivateUsage]
+            if key == ADMIN_SSE_BUDGET_KEY
         )
         assert semaphore.locked() is False, (
             "CONTRACT: the ended stream's semaphore slot must be released, or "
-            "every revocation leaks one slot from the topic cap"
+            "every revocation leaks one slot from the admin SSE cap"
         )
     finally:
-        _TOPIC_SEMAPHORES.clear()
+        _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
         if not task.done():
             task.cancel()
             with contextlib.suppress(BaseException):

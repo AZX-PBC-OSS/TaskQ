@@ -245,6 +245,12 @@ _NAME_MAP: list[tuple[str, str, str]] = [
     ("taskq.ratelimit.bucket_tokens", "taskq_ratelimit_bucket_tokens", "gauge"),
     ("taskq.admin.sse.connections", "taskq_admin_sse_connections", "gauge"),
     ("taskq.admin.sse.rejections", "taskq_admin_sse_rejections_total", "counter"),
+    ("taskq.admin.sse.listen_connections", "taskq_admin_sse_listen_connections", "gauge"),
+    (
+        "taskq.admin.sse.listen_degradations",
+        "taskq_admin_sse_listen_degradations_total",
+        "counter",
+    ),
     ("taskq.jobs.cancels_actored", "taskq_jobs_cancels_actored_total", "counter"),
     (
         "taskq.worker.loop_stall_attributions",
@@ -488,7 +494,15 @@ def _populate_all_instruments(meter: Any) -> None:
         callbacks=[lambda _: [Observation(2, {"topic": "jobs", "surface": "admin"})]],
     )
     meter.create_counter("taskq.admin.sse.rejections", unit="1").add(
-        1, {"topic": "jobs", "surface": "admin"}
+        1, {"topic": "jobs", "surface": "admin", "reason": "sse_cap"}
+    )
+    meter.create_observable_gauge(
+        "taskq.admin.sse.listen_connections",
+        unit="1",
+        callbacks=[lambda _: [Observation(1, {"topic": "jobs"})]],
+    )
+    meter.create_counter("taskq.admin.sse.listen_degradations", unit="1").add(
+        1, {"topic": "jobs", "reason": "listen_cap"}
     )
     meter.create_counter("taskq.jobs.cancels_actored", unit="1").add(1, {"actor": "a"})
     meter.create_observable_gauge(

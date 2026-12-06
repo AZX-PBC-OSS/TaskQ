@@ -258,7 +258,9 @@ def _extract_groups(claim_value: object) -> frozenset[str]:
     return frozenset()
 
 
-def create_oidc_auth(config: OIDCAuthConfig, *, base_path: str = "") -> AuthBundle:
+def create_oidc_auth(
+    config: OIDCAuthConfig, *, base_path: str = "", include_in_schema: bool = False
+) -> AuthBundle:
     """Build an OIDC :class:`AuthBundle` (login/callback/logout router + dependency)."""
     try:
         import httpx2 as httpx
@@ -286,7 +288,7 @@ def create_oidc_auth(config: OIDCAuthConfig, *, base_path: str = "") -> AuthBund
     # exactly one.
     callback_path = f"{base_path}/callback"
     metadata_cache = _OIDCMetadataCache()
-    router = APIRouter(tags=["sso-oidc"])
+    router = APIRouter(tags=["sso-oidc"], include_in_schema=include_in_schema)
 
     async def _fetch_discovery() -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=10.0) as http:

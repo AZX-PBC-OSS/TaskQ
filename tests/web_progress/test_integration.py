@@ -51,6 +51,7 @@ from taskq.migrate import apply_pending
 from taskq.progress._events import ProgressEvent
 from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
 from taskq.web.progress import create_router
+from tests._sse_asgi import settle_sse_library_watcher
 
 pytestmark = [pytest.mark.fastapi]
 pytestmark = [pytest.mark.integration, pytest.mark.redis]
@@ -214,14 +215,14 @@ async def _reap_stream_teardown_tasks(
     Streaming one SSE response over ``httpx.ASGITransport`` leaves loop
     tasks the test cannot hold a reference to:
 
-    - sse-starlette's ``_shutdown_watcher``: minted by raw
+    - sse-starlette's shutdown watcher: minted by raw
       ``loop.create_task`` the first time an ``EventSourceResponse``
-      streams and dropped (no reference survives), it parks until a
-      uvicorn shutdown flag that no in-process test ever sets. It only
-      finishes when cancelled. The autouse join in
-      ``tests/web_progress/conftest.py`` reaps it at FIXTURE teardown -
-      the module-loop guard's call-window snapshot correctly scores that
-      as too late, so the reap belongs in the call.
+      streams and dropped (no reference survives), it parks until the
+      application-exit signal no in-process test sends on its own. It is
+      ended FIRST, through the library's public application-exit
+      contract (:func:`tests._sse_asgi.settle_sse_library_watcher`), so
+      the wave loop below never waits behind a task that cannot complete
+      and no private implementation detail is tracked to recognize it.
     - the abandoned-``aiter_lines`` finalization cascade: ``break`` out
       of ``resp.aiter_lines()`` leaves the httpx generator chain
       (aiter_lines → aiter_text → aiter_bytes → aiter_raw → the response
@@ -232,30 +233,30 @@ async def _reap_stream_teardown_tasks(
       waves - measured here: one wave per loop turn for four waves, and
       a wave minted only after the previous one's unwind ran.
 
-    Neither kind can be awaited by reference, so the reap is a set diff
+    Neither kind can be awaited by reference, so the work is a set diff
     against *baseline* (everything pending when the interaction began:
-    fixture-owned tasks, the caller's TaskGroup workers) driven to
-    quiescence: ``gc.collect()`` forces each wave's finalization
-    deterministically, and every outcome is retrieved - a finalizer that
-    died with a real exception is a finding, never a silent give-up.
+    fixture-owned tasks, the caller's TaskGroup workers): the settle
+    ends the watcher under the public flag, and the remaining cascade is
+    driven to quiescence with ``gc.collect()`` forcing each wave's
+    finalization deterministically and every outcome retrieved - a
+    finalizer that died with a real exception is a finding, never a
+    silent give-up.
 
-    The two kinds are reaped DIFFERENTLY, and the difference is the
-    whole mechanism: a finalizer task is AWAITED, never cancelled. Its
-    coroutine throws ``GeneratorExit`` into the suspended generator and
-    the unwind is await-free, so the task completes within a loop turn -
-    but cancelling it aborts the unwind mid-way, the released generator
+    A finalizer task is AWAITED, never cancelled. Its coroutine throws
+    ``GeneratorExit`` into the suspended generator and the unwind is
+    await-free, so the task completes within a loop turn - but
+    cancelling it aborts the unwind mid-way, the released generator
     stays suspended, and the cascade re-mints one wave later (measured:
     the cancelled variant left the fourth wave pending at pytest
-    teardown, exactly the residue the guard names). The watcher, by
-    contrast, parks forever and is cancelled by name - the same
-    identification the conftest join uses.
+    teardown, exactly the residue the guard names).
     """
     loop = asyncio.get_running_loop()
     current = asyncio.current_task()
+    # The shutdown watcher parks until the application-exit signal; end
+    # it through the public contract before the wave loop, so no wave
+    # waits behind a task that cannot complete on its own.
+    await settle_sse_library_watcher(baseline)
     deadline = loop.time() + reap_timeout
-
-    def _is_shutdown_watcher(task: asyncio.Task[object]) -> bool:
-        return getattr(task.get_coro(), "__name__", None) == "_shutdown_watcher"
 
     async def _reap_one_wave(wave: list[asyncio.Task[object]]) -> None:
         """Await one cascade wave to completion, outcomes retrieved.
@@ -266,16 +267,11 @@ async def _reap_stream_teardown_tasks(
         when this frame returns, so the driver's next ``gc.collect()``
         sees the chain's next generator actually garbage.
         """
-        # The shutdown watcher parks forever; it only finishes cancelled.
-        # The finalizer tasks are awaited, never cancelled (see above).
-        for task in wave:
-            if _is_shutdown_watcher(task):
-                task.cancel()
         done, pending = await asyncio.wait(wave, timeout=max(deadline - loop.time(), 0.001))
         crashes: list[str] = []
         for task in done:
             if task.cancelled():
-                continue  # the watcher's expected cancellation delivery
+                continue  # a cancelled task's outcome is its cancellation; nothing here cancels
             exc = task.exception()
             if exc is not None:
                 crashes.append(f"  - task {task.get_name()!r} died with: {exc!r}")

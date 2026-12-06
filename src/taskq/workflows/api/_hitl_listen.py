@@ -221,6 +221,7 @@ class HitlListener(_BroadcastListener[HoldEvent]):
     _log = logger
     _task_name = "taskq-hitl-listener"
     _reconnect_event = "hitl-listener-reconnect"
+    _give_up_event = "hitl-listener-give-up"
     _overflow_event = "hitl-listener-queue-overflow-drop-oldest"
     _closed_message = "the HITL listener's connection was closed underneath the pump"
 
@@ -233,6 +234,7 @@ class HitlListener(_BroadcastListener[HoldEvent]):
         backoff_initial: float = 1.0,
         backoff_max: float = 30.0,
         acquire_timeout: float = 5.0,
+        max_consecutive_failures: int | None = None,
     ) -> None:
         super().__init__(
             pool,
@@ -241,6 +243,7 @@ class HitlListener(_BroadcastListener[HoldEvent]):
             backoff_initial=backoff_initial,
             backoff_max=backoff_max,
             acquire_timeout=acquire_timeout,
+            max_consecutive_failures=max_consecutive_failures,
         )
         self._backfilled: set[str] = set()
 

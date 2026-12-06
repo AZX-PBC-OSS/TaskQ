@@ -568,22 +568,18 @@ async def test_ctx_progress_fences_a_stale_attempts_epoch() -> None:
 
 
 def test_admin_sse_semaphore_budget_is_scoped_to_the_limit() -> None:
-    """A mount's semaphore budget is its own, not the first mount's.
+    """A mount's global admin SSE semaphore budget is scoped to its configured limit."""
+    from taskq.web import _sse_limit
 
-    The map is module-global and outlives any one mount; keyed by topic
-    alone, the first mount's ``admin_max_sse_connections`` silently
-    governed every later mount of the same topic at a different limit
-    (the exact failure taskq.web._sse_limit's (key, limit) fix documents).
-    """
-    import taskq.web.admin.sse as sse
-
-    sse._TOPIC_SEMAPHORES.clear()
+    _sse_limit._SEMAPHORES.clear()
     try:
-        tight = sse._get_semaphore("jobs", 2)
-        loose = sse._get_semaphore("jobs", 50)
+        tight = _sse_limit._semaphore(_sse_limit.ADMIN_SSE_BUDGET_KEY, 2)
+        loose = _sse_limit._semaphore(_sse_limit.ADMIN_SSE_BUDGET_KEY, 50)
         assert loose is not tight, "the first mount's limit governed a later mount"
         assert tight._value == 2
         assert loose._value == 50
-        assert sse._get_semaphore("jobs", 2) is tight, "equal limits share one budget"
+        assert _sse_limit._semaphore(_sse_limit.ADMIN_SSE_BUDGET_KEY, 2) is tight, (
+            "equal limits share one budget"
+        )
     finally:
-        sse._TOPIC_SEMAPHORES.clear()
+        _sse_limit._SEMAPHORES.clear()

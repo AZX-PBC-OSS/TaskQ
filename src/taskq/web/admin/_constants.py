@@ -1,4 +1,4 @@
-"""Shared constants and helpers for admin list pages with keyset pagination."""
+"""Shared constants for the admin package's list pages and SSE streams."""
 
 from collections.abc import Collection
 from datetime import UTC, datetime
@@ -21,6 +21,14 @@ _ACTIVE_STATUSES: frozenset[str] = ACTIVE_STATUSES
 _ALL_STATUSES: frozenset[str] = _TERMINAL_STATUSES | _ACTIVE_STATUSES
 _PAGE_SIZE: int = 50
 _FETCH_SIZE: int = _PAGE_SIZE + 1
+
+#: Consecutive LISTEN/poll failures before an admin SSE stream terminates
+#: instead of spinning indefinitely on keepalives while holding its SSE
+#: slot. One shared bound for every admin stream tail (the state feed's
+#: LISTEN reconnects, the flow progress listener, the run stream's bounded
+#: polls) — the "how long do we keep a degraded stream alive" policy is one
+#: decision, not three that drift apart.
+MAX_STREAM_CONSECUTIVE_FAILURES: int = 3
 
 # ── The one source for the status colors ────────────────────────────────
 # Both renderers of a status's color read these: the server (job_card's

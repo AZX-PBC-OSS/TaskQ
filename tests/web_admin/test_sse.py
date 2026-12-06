@@ -1,7 +1,7 @@
 """Tests for the SSE endpoint and template scaffold in taskq.web.admin.sse."""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Any
 
 import pytest
@@ -9,10 +9,13 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
+import taskq.web._sse_limit as _sse_limit_mod
 import taskq.web.admin.sse as _sse_mod
+from taskq.web._sse_limit import ADMIN_SSE_BUDGET_KEY, SlotLease
 from taskq.web.admin import create_router
-from taskq.web.admin.sse import _TOPIC_SEMAPHORES, _sse_generator
+from taskq.web.admin.sse import _sse_generator
 from tests._import_discipline import couples_to_at_import_time, has_future_annotations
+from tests._sse_asgi import settled_sse_shutdown_watcher
 
 from . import _StubPool
 
@@ -22,7 +25,7 @@ pytestmark = [pytest.mark.fastapi]
 
 
 async def _finite_sse_generator(
-    semaphore: asyncio.Semaphore,
+    semaphore: asyncio.Semaphore | SlotLease,
     resolve_pool: Callable[[], object | None],
     schema: str | None,
     session_verifier: Callable[[], object] | None = None,
@@ -32,6 +35,8 @@ async def _finite_sse_generator(
         sentinel_data = '{"status": "awaiting_progress_backend"}'
         yield f"event: status\ndata: {sentinel_data}\n\n"
     finally:
+        # The lease (production) owns the gauge step; releasing here hands
+        # the slot back exactly as the real generator's finally does.
         semaphore.release()
 
 
@@ -129,28 +134,37 @@ def test_sse_endpoint_sentinel_in_response_body(
     assert "awaiting_progress_backend" in response.text  # pyright: ignore[reportUnknownVariableType]
 
 
-# ── SSE 429 on semaphore exhaustion ────────────────────────────────────
+# ── SSE 503 on global semaphore exhaustion ─────────────────────────────
 
 
-async def test_sse_429_when_semaphore_exhausted(
-    monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any]
+async def test_sse_503_when_global_budget_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """GET /sse/{topic} returns HTTP 429 when the connection limit is reached.
+    """GET /sse/{topic} returns HTTP 503 with Retry-After when the global admin
+    SSE connection budget is exhausted across topics."""
+    import httpx
 
-    The semaphore is exhausted by directly holding a permit (simulating a
-    held-open connection), then verifying the endpoint rejects the next
-    request with 429.
-    """
-    _TOPIC_SEMAPHORES.clear()
+    from tests.web_admin._fixtures import admin_app
+
+    _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]  # Why: isolate process-global semaphore registry.
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
-    client = make_app()
-    semaphore = _sse_mod._get_semaphore("queues", 1)  # pyright: ignore[reportPrivateUsage]  # Why: need to access the module's semaphore to simulate a held connection; no public accessor exists.
+    app = admin_app(_StubPool(), schema="taskq")
+    semaphore = _sse_limit_mod._semaphore(ADMIN_SSE_BUDGET_KEY, 1)  # pyright: ignore[reportPrivateUsage]  # Why: hold the sole permit to simulate an active stream on another topic.
     await semaphore.acquire()
-    response = client.get("/sse/queues")  # pyright: ignore[reportUnknownVariableType]  # Why: TestClient.get return type is Any.
-    assert response.status_code == 429  # pyright: ignore[reportUnknownVariableType]
-    semaphore.release()
-    _TOPIC_SEMAPHORES.clear()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get("/sse/queues")
+            assert response.status_code == 503
+            assert response.headers.get("retry-after") == "2"
+            other_topic = await client.get("/sse/jobs")
+            assert other_topic.status_code == 503
+            assert other_topic.headers.get("retry-after") == "2"
+    finally:
+        semaphore.release()
+        _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
 
 
 # ── SSE template scaffold ──────────────────────────────────────────────
@@ -249,3 +263,864 @@ def test_sse_endpoint_unknown_topic_returns_400(
     response = client.get("/sse/bogus_topic")  # pyright: ignore[reportUnknownMemberType]  # Why: TestClient.get return type is Any.
     assert response.status_code == 400  # pyright: ignore[reportUnknownMemberType]
     assert "unknown SSE topic" in response.text  # pyright: ignore[reportUnknownMemberType]
+
+
+# ── Global admin SSE budget & pool starvation guards ────────────────────
+
+
+async def test_global_sse_budget_caps_across_topics_and_releases_on_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single global budget bounds concurrent admin SSE connections across all
+    topics, rejects excess connections with 503 + Retry-After, and releases
+    slots cleanly when streams close."""
+    import httpx
+
+    from tests.web_admin._fixtures import admin_app
+
+    _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "2")
+
+    started = asyncio.Event()
+    release_gate = asyncio.Event()
+    opened_count = 0
+
+    async def _gated_gen(
+        semaphore: asyncio.Semaphore | SlotLease,
+        resolve_pool: Callable[[], object | None],
+        schema: str | None,
+        session_verifier: Callable[[], object] | None = None,
+        topic: str = "",
+    ) -> AsyncIterator[str]:
+        nonlocal opened_count
+        try:
+            opened_count += 1
+            if opened_count >= 2:
+                started.set()
+            yield 'event: status\ndata: {"status":"awaiting_progress_backend"}\n\n'
+            await release_gate.wait()
+        finally:
+            # The lease (production) owns the gauge step; releasing here hands
+            # the slot back exactly as the real generator's finally does.
+            semaphore.release()
+
+    monkeypatch.setattr(_sse_mod, "_sse_generator", _gated_gen)
+
+    app = admin_app(_StubPool(), schema="taskq")
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            t1 = asyncio.create_task(client.get("/sse/queues"))
+            t2 = asyncio.create_task(client.get("/sse/jobs"))
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+
+            # Third stream on a DIFFERENT topic must fail fast with 503.
+            overflow = await client.get("/sse/workers")
+            assert overflow.status_code == 503
+            assert overflow.headers.get("retry-after") == "2"
+
+            # Release the two open streams; slots must return cleanly.
+            release_gate.set()
+            r1, r2 = await asyncio.gather(t1, t2)
+            assert r1.status_code == 200
+            assert r2.status_code == 200
+
+            # Subsequent stream succeeds once slots are released.
+            after = await client.get("/sse/history")
+            assert after.status_code == 200
+    finally:
+        release_gate.set()
+        _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_global_sse_budget_is_shared_with_workflow_and_flow_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workflow run stream and flow progress stream draw from the same global
+    admin SSE budget as /sse/{topic}, failing fast with 503 when exhausted."""
+    import httpx
+
+    from taskq._ids import new_uuid
+    from tests.web_admin._fixtures import admin_app
+
+    _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
+
+    pool = _StubPool()
+    pool.scripts["SELECT 1 FROM"] = 1
+    app = admin_app(pool, schema="taskq")
+
+    sem = _sse_limit_mod._semaphore(ADMIN_SSE_BUDGET_KEY, 1)  # pyright: ignore[reportPrivateUsage]
+    await sem.acquire()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            run_id = new_uuid()
+
+            flow_resp = await client.get(f"/api/flow/{run_id}/progress/stream")
+            assert flow_resp.status_code == 503
+            assert flow_resp.headers.get("retry-after") == "2"
+
+            wf_resp = await client.get(f"/api/runs/{run_id}/stream")
+            assert wf_resp.status_code == 503
+            assert wf_resp.headers.get("retry-after") == "2"
+    finally:
+        sem.release()
+        _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+
+
+class _SizedPool(_StubPool):
+    """Pool duck-type exposing asyncpg's get_max_size / get_size / get_idle_size."""
+
+    def __init__(self, *, max_size: int, size: int = 1, idle: int = 1) -> None:
+        super().__init__()
+        self._max_size = max_size
+        self._size = size
+        self._idle = idle
+
+    def get_max_size(self) -> int:
+        return self._max_size
+
+    def get_size(self) -> int:
+        return self._size
+
+    def get_idle_size(self) -> int:
+        return self._idle
+
+
+async def test_pool_aware_listen_budget_reserves_capacity_for_page_renders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a modest pool (max_size=4), at most max_size // 2 = 2 dedicated
+    LISTEN streams are admitted even when admin_max_sse_connections is high;
+    further streams fail fast with 503 + Retry-After and release global slots."""
+    import httpx
+
+    import taskq.obs._otel as otel_mod
+    from tests.web_admin._fixtures import admin_app
+
+    _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "50")
+    monkeypatch.setattr(otel_mod, "_sse_listen_cache", {})
+    rejections: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        _sse_limit_mod,
+        "record_sse_rejection",
+        lambda surface, topic, *, reason="sse_cap": rejections.append((surface, topic, reason)),
+    )
+
+    two_open = asyncio.Event()
+    release_gate = asyncio.Event()
+    active = 0
+
+    async def _gated_gen(
+        semaphore: asyncio.Semaphore | SlotLease,
+        resolve_pool: Callable[[], object | None],
+        schema: str | None,
+        session_verifier: Callable[[], object] | None = None,
+        topic: str = "",
+    ) -> AsyncIterator[str]:
+        nonlocal active
+        try:
+            active += 1
+            if active >= 2:
+                two_open.set()
+            yield 'event: status\ndata: {"status":"awaiting_progress_backend"}\n\n'
+            await release_gate.wait()
+        finally:
+            # The lease (production) owns the gauge step; releasing here hands
+            # the slot back exactly as the real generator's finally does.
+            semaphore.release()
+
+    monkeypatch.setattr(_sse_mod, "_sse_generator", _gated_gen)
+
+    pool = _SizedPool(max_size=4, size=2, idle=2)
+    app = admin_app(pool, schema="taskq")
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            t1 = asyncio.create_task(client.get("/sse/queues"))
+            t2 = asyncio.create_task(client.get("/sse/jobs"))
+            await asyncio.wait_for(two_open.wait(), timeout=2.0)
+            assert otel_mod._sse_listen_cache == {"queues": 1, "jobs": 1}  # pyright: ignore[reportPrivateUsage]  # Why: route-driven proof that admitted streams publish their LISTEN occupancy.
+
+            # Pool max_size=4 reserves 2 slots for page renders: 3rd LISTEN stream 503s.
+            third = await client.get("/sse/workers")
+            assert third.status_code == 503
+            assert third.headers.get("retry-after") == "2"
+            assert rejections == [("admin", "workers", "listen_cap")]
+
+            # Global SSE semaphore must not have leaked the rejected 3rd permit.
+            global_sem = _sse_limit_mod._semaphore(ADMIN_SSE_BUDGET_KEY, 50)  # pyright: ignore[reportPrivateUsage]
+            assert global_sem._value == 48  # pyright: ignore[reportPrivateUsage]
+
+            release_gate.set()
+            r1, r2 = await asyncio.gather(t1, t2)
+            assert r1.status_code == 200
+            assert r2.status_code == 200
+            assert global_sem._value == 50  # pyright: ignore[reportPrivateUsage]
+            assert otel_mod._sse_listen_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: the closed streams must also remove their occupancy series.
+
+            # LISTEN slot released cleanly too; new stream succeeds.
+            reopened = await client.get("/sse/workers")
+            assert reopened.status_code == 200
+    finally:
+        release_gate.set()
+        _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("max_size", "size", "idle"),
+    [
+        (4, 4, 0),  # saturated pool: zero idle connections at max_size
+        (1, 1, 1),  # single-connection pool: cannot dedicate a LISTEN slot
+    ],
+    ids=["saturated_pool", "single_connection_pool"],
+)
+def test_sse_fails_fast_503_on_saturated_or_tiny_pool_without_leaking_slot(
+    max_size: int,
+    size: int,
+    idle: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the pool is saturated or too small for LISTEN, /sse/{topic} returns
+    503 + Retry-After immediately and releases the global SSE slot."""
+    from fastapi.testclient import TestClient
+
+    from tests.web_admin._fixtures import admin_app
+
+    _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
+
+    rejections: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        _sse_limit_mod,
+        "record_sse_rejection",
+        lambda surface, topic, *, reason="sse_cap": rejections.append((surface, topic, reason)),
+    )
+
+    pool = _SizedPool(max_size=max_size, size=size, idle=idle)
+    app = admin_app(pool, schema="taskq")
+
+    try:
+        client = TestClient(app)
+        first = client.get("/sse/jobs")
+        assert first.status_code == 503
+        assert first.headers.get("retry-after") == "2"
+        assert rejections == [("admin", "jobs", "pool_saturated")]
+
+        # Slot must have been returned (not leaked on early refusal).
+        sem = _sse_limit_mod._semaphore(ADMIN_SSE_BUDGET_KEY, 1)  # pyright: ignore[reportPrivateUsage]
+        assert sem._value == 1  # pyright: ignore[reportPrivateUsage]
+    finally:
+        _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_sse_generator_terminates_after_bounded_pool_exhaustion_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When pool.acquire() repeatedly times out (pool exhaustion), _sse_generator
+    stops after bounded retries instead of spinning on keepalives indefinitely,
+    and releases its semaphore slot."""
+    monkeypatch.setattr(_sse_mod, "_RECONNECT_BACKOFF_INITIAL", 0.005)
+    monkeypatch.setattr(_sse_mod, "_RECONNECT_BACKOFF_MAX", 0.01)
+    monkeypatch.setattr(_sse_mod, "MAX_STREAM_CONSECUTIVE_FAILURES", 3)
+
+    attempts = 0
+
+    class _ExhaustedPool:
+        async def acquire(self) -> object:
+            nonlocal attempts
+            attempts += 1
+            raise TimeoutError("pool exhausted")
+
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    pool = _ExhaustedPool()
+    gen = _sse_generator(sem, lambda: pool, "taskq", topic="jobs")  # pyright: ignore[reportArgumentType]
+
+    frames: list[str] = []
+    async with asyncio.timeout(2.0):
+        async for frame in gen:
+            frames.append(frame)
+
+    assert attempts == 3
+    # Sentinel + at most 2 keepalives before the 3rd failure terminates the stream.
+    assert frames[0].startswith("event: status")
+    assert len(frames) == 3
+    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_holds_generator_terminates_after_bounded_pool_exhaustion_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When HitlListener cannot acquire a connection from an exhausted pool,
+    _holds_generator terminates after bounded retries instead of spinning on
+    keepalives forever, and releases its semaphore slot."""
+    import taskq.workflows.api._hitl_listen as hitl_mod
+    from taskq.web.admin.sse import _holds_generator
+
+    monkeypatch.setattr(_sse_mod, "MAX_STREAM_CONSECUTIVE_FAILURES", 2)
+    monkeypatch.setattr(_sse_mod, "_KEEPALIVE_INTERVAL", 0.05)
+
+    attempts = 0
+
+    class _ExhaustedPool:
+        async def acquire(self) -> object:
+            nonlocal attempts
+            attempts += 1
+            raise TimeoutError("pool exhausted")
+
+    real_cls = hitl_mod.HitlListener
+
+    def _fast_backoff_listener(pool: Any, schema: str, **kwargs: Any) -> Any:
+        kwargs.setdefault("backoff_initial", 0.005)
+        kwargs.setdefault("backoff_max", 0.01)
+        return real_cls(pool, schema=schema, **kwargs)
+
+    monkeypatch.setattr(hitl_mod, "HitlListener", _fast_backoff_listener)
+
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    pool = _ExhaustedPool()
+    gen = _holds_generator(sem, lambda: pool, "taskq", topic="holds")  # pyright: ignore[reportArgumentType]
+
+    frames: list[str] = []
+    async with asyncio.timeout(2.0):
+        async for frame in gen:
+            frames.append(frame)
+
+    assert attempts == 2
+    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_wf_run_stream_terminates_cleanly_on_pool_exhaustion_without_spin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_stream_generator exits cleanly on repeated PostgresConnectionError or
+    BoundedPool 503 timeout instead of spinning indefinitely on keepalives."""
+    from contextlib import asynccontextmanager
+
+    import asyncpg
+    from fastapi import HTTPException
+
+    import taskq.web.admin._wf_actions as wf_actions
+    from taskq._ids import new_uuid
+
+    monkeypatch.setattr(wf_actions, "_STREAM_POLL_S", 0.005)
+
+    class _FailingPool:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+            self.calls = 0
+            self.pool = self
+
+        @asynccontextmanager
+        async def acquire(self) -> AsyncGenerator[Any]:
+            self.calls += 1
+            raise self._exc
+            yield  # pragma: no cover
+
+    # 1. BoundedPool 503 checkout timeout terminates immediately on first tick.
+    pool_503 = _FailingPool(HTTPException(status_code=503, detail="pool exhausted"))
+    memo1 = wf_actions._RevisionMemo(ttl=0.0, clock=lambda: 0.0)  # pyright: ignore[reportPrivateUsage]
+    frames_503: list[str] = []
+    async with asyncio.timeout(2.0):
+        async for frame in wf_actions._stream_generator(  # pyright: ignore[reportPrivateUsage]
+            pool_503,  # pyright: ignore[reportArgumentType]
+            "taskq",
+            new_uuid(),
+            0,
+            memo=memo1,
+        ):
+            frames_503.append(frame)
+    assert pool_503.calls == 1
+    assert frames_503 == []
+
+    # 2. Repeated PostgresConnectionError terminates after bounded retries.
+    pool_pg = _FailingPool(asyncpg.exceptions.PostgresConnectionError("lost"))
+    memo2 = wf_actions._RevisionMemo(ttl=0.0, clock=lambda: 0.0)  # pyright: ignore[reportPrivateUsage]
+    frames_pg: list[str] = []
+    async with asyncio.timeout(2.0):
+        async for frame in wf_actions._stream_generator(  # pyright: ignore[reportPrivateUsage]
+            pool_pg,  # pyright: ignore[reportArgumentType]
+            "taskq",
+            new_uuid(),
+            0,
+            memo=memo2,
+        ):
+            frames_pg.append(frame)
+    assert pool_pg.calls == 3
+    assert frames_pg == [": keepalive\n\n", ": keepalive\n\n"]
+
+
+# ── Pre-first-chunk ASGI disconnect, HEAD, and pool rotation budget ─────
+
+
+def _asgi_http_scope(path: str, *, method: str = "GET") -> dict[str, Any]:
+    """Minimal ASGI 2.3 HTTP scope matching uvicorn's advertised spec version."""
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"test")],
+        "client": ("127.0.0.1", 1234),
+        "server": ("test", 80),
+    }
+
+
+async def _abort_before_first_chunk(app: Any, path: str) -> None:
+    """Drive an ASGI GET whose client disconnects before the first body chunk."""
+    first_receive = True
+
+    async def receive() -> dict[str, Any]:
+        nonlocal first_receive
+        if first_receive:
+            first_receive = False
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        raise OSError("client disconnected")
+
+    with pytest.raises(BaseException):  # noqa: B017  # Why: Starlette/anyio may surface OSError or ClientDisconnect; release on any abort is what is tested.
+        async with settled_sse_shutdown_watcher():
+            await app(_asgi_http_scope(path), receive, send)
+
+
+async def _open_stream_status(
+    app: Any,
+    path: str,
+    *,
+    hold_until: asyncio.Event | None = None,
+    opened: asyncio.Event | None = None,
+) -> int:
+    """Drive an ASGI GET on an SSE route, returning its HTTP status code.
+
+    When *hold_until* is provided, holds the stream open after receiving the
+    first body chunk until *hold_until* is set, then delivers ``http.disconnect``
+    so the response tears down cleanly. Otherwise disconnects immediately after
+    the first body chunk (or returns the non-200 status immediately).
+    """
+    status_code = 0
+    first_receive = True
+    ready_to_disconnect = hold_until if hold_until is not None else asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        nonlocal first_receive
+        if first_receive:
+            first_receive = False
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await ready_to_disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+            if status_code != 200:
+                if opened is not None:
+                    opened.set()
+                if hold_until is None:
+                    ready_to_disconnect.set()
+        elif message["type"] == "http.response.body" and status_code == 200:
+            if opened is not None:
+                opened.set()
+            if hold_until is None:
+                ready_to_disconnect.set()
+            else:
+                await hold_until.wait()
+
+    async with settled_sse_shutdown_watcher():
+        await app(_asgi_http_scope(path), receive, send)
+    return status_code
+
+
+async def test_pre_first_chunk_disconnect_releases_sse_and_listen_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Aborts before the first streamed chunk must release both global SSE and
+    pool LISTEN permits as well as the open-connections gauge."""
+    import taskq.obs._otel as otel_mod
+    from tests.web_admin._fixtures import admin_app
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "2")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    monkeypatch.setattr(otel_mod, "_sse_connections_cache", {})
+
+    app = admin_app(_SizedPool(max_size=4, size=1, idle=1), schema="taskq")
+
+    # Three pre-first-chunk aborts exceed both the global limit (2) and the
+    # pool LISTEN limit (max_size // 2 == 2).
+    for _ in range(3):
+        await _abort_before_first_chunk(app, "/sse/queues")
+
+    # Both budgets must remain full: two concurrent streams are admitted
+    # simultaneously (catching even a single leaked permit), and no stale
+    # open-connection gauge entries remain after they close.
+    hold = asyncio.Event()
+    opened_1 = asyncio.Event()
+    opened_2 = asyncio.Event()
+    t1 = asyncio.create_task(
+        _open_stream_status(app, "/sse/queues", hold_until=hold, opened=opened_1)
+    )
+    t2 = asyncio.create_task(
+        _open_stream_status(app, "/sse/jobs", hold_until=hold, opened=opened_2)
+    )
+    try:
+        await asyncio.wait_for(asyncio.gather(opened_1.wait(), opened_2.wait()), timeout=2.0)
+    finally:
+        hold.set()
+        statuses = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+    assert statuses == [200, 200], (
+        f"pre-first-chunk disconnects leaked SSE or LISTEN capacity: {statuses}"
+    )
+
+    assert otel_mod._sse_connections_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: confirms open-connection gauge decremented on every aborted request.
+
+
+async def test_sibling_admin_sse_streams_release_slots_on_pre_first_chunk_abort_and_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sibling admin SSE endpoints (flow progress EventSourceResponse and
+    workflow-run StreamingResponse) must release permits on HEAD and on
+    pre-first-chunk ASGI disconnects."""
+    import httpx
+
+    from taskq._ids import new_uuid
+    from tests.web_admin._fixtures import admin_app
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+
+    pool = _SizedPool(max_size=2, size=1, idle=1)
+    pool.scripts["SELECT 1 FROM"] = 1
+    app = admin_app(pool, schema="taskq")
+    run_id = new_uuid()
+
+    # 1. HEAD on EventSourceResponse (/api/flow/{id}/progress/stream) short-circuits
+    #    without iterating its body generator; both SSE and LISTEN slots must still release.
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        head_resp = await client.head(f"/api/flow/{run_id}/progress/stream")
+        assert head_resp.status_code == 200
+
+    assert await asyncio.wait_for(_open_stream_status(app, "/sse/queues"), timeout=2.0) == 200, (
+        "HEAD on flow_progress_stream leaked global SSE or pool LISTEN capacity"
+    )
+
+    # 2. Pre-first-chunk abort on /api/flow/{id}/progress/stream must release both slots.
+    await _abort_before_first_chunk(app, f"/api/flow/{run_id}/progress/stream")
+    assert await asyncio.wait_for(_open_stream_status(app, "/sse/queues"), timeout=2.0) == 200, (
+        "pre-first-chunk abort on flow_progress_stream leaked SSE or LISTEN capacity"
+    )
+
+    # 3. Pre-first-chunk abort on /api/runs/{id}/stream must release the global SSE slot.
+    await _abort_before_first_chunk(app, f"/api/runs/{run_id}/stream")
+    assert await asyncio.wait_for(_open_stream_status(app, "/sse/queues"), timeout=2.0) == 200, (
+        "pre-first-chunk abort on workflow run_stream leaked global SSE capacity"
+    )
+
+    # 4. HEAD on the two StreamingResponse endpoints short-circuits the body
+    #    (the base class would stream it forever, wedging the permits until
+    #    the client hangs up); the SSE — and on /sse/{topic} the pool LISTEN —
+    #    permits must still release, or the follow-up stream 503s.
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        head_state_feed = await client.head("/sse/queues")
+        assert head_state_feed.status_code == 200
+        head_run_stream = await client.head(f"/api/runs/{run_id}/stream")
+        assert head_run_stream.status_code == 200
+    assert await asyncio.wait_for(_open_stream_status(app, "/sse/queues"), timeout=2.0) == 200, (
+        "HEAD on the StreamingResponse endpoints leaked global SSE or pool LISTEN capacity"
+    )
+
+
+async def test_pool_rotation_preserves_listen_budget_across_live_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rotating app.state.taskq_pg_pool to a new pool with the same max_size
+    must not mint a second LISTEN semaphore while surviving streams still hold
+    permits (which would exceed max_size // 2 once they reconnect)."""
+    import httpx
+
+    from tests.web_admin._fixtures import admin_app
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "10")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    monkeypatch.setattr(_sse_mod, "_RECONNECT_BACKOFF_INITIAL", 0.005)
+    monkeypatch.setattr(_sse_mod, "_RECONNECT_BACKOFF_MAX", 0.01)
+
+    app = admin_app(_SizedPool(max_size=4, size=1, idle=1), schema="taskq")
+    hold = asyncio.Event()
+    opened_1 = asyncio.Event()
+    opened_2 = asyncio.Event()
+
+    t1 = asyncio.create_task(
+        _open_stream_status(app, "/sse/queues", hold_until=hold, opened=opened_1)
+    )
+    t2 = asyncio.create_task(
+        _open_stream_status(app, "/sse/jobs", hold_until=hold, opened=opened_2)
+    )
+    try:
+        await asyncio.wait_for(asyncio.gather(opened_1.wait(), opened_2.wait()), timeout=2.0)
+
+        # Rotate the live pool to a replacement with the same max_size (limit=2).
+        app.state.taskq_pg_pool = _SizedPool(max_size=4, size=1, idle=1)
+
+        # Both LISTEN permits are still held by the two live streams; a 3rd
+        # stream must fail fast with 503 instead of oversubscribing the new pool.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            overflow = await client.get("/sse/workers")
+            assert overflow.status_code == 503, (
+                "pool rotation minted a fresh LISTEN budget while 2 live streams held permits"
+            )
+            assert overflow.headers.get("retry-after") == "2"
+    finally:
+        hold.set()
+        statuses = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+        assert statuses == [200, 200]
+
+    # Once the surviving streams close, the shared LISTEN budget releases cleanly.
+    reopened = await asyncio.wait_for(_open_stream_status(app, "/sse/workers"), timeout=2.0)
+    assert reopened == 200
+
+
+def _flow_progress_frames_double(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    hold_first: bool = False,
+) -> Callable[[], Any]:
+    """Replace the flow progress stream's bounded poll with a stub double.
+
+    Every stream yields one frame and completes, except the first when
+    *hold_first* is set: it keeps yielding frames until its client
+    disconnects (a live stream holding its LISTEN permit). Returns a
+    zero-argument callable counting the streams the route served."""
+    import taskq.workflows._progress_read as progress_read_mod
+
+    served = {"n": 0}
+
+    async def _frames(
+        pool: Any, wsql: str, *, flow_id: Any, last_event_id: int, listener: Any = None
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        served["n"] += 1
+        if hold_first and served["n"] == 1:
+            yield {"event": "progress", "id": "1", "data": "{}"}
+            await asyncio.Event().wait()  # hold until the client disconnects
+        yield {"event": "progress", "id": "2", "data": "{}"}
+
+    monkeypatch.setattr(progress_read_mod, "progress_stream_generator", _frames)
+    return lambda: served["n"]
+
+
+async def test_flow_progress_stream_degrades_to_polling_loudly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A flow progress stream on a pool with no capacity for a dedicated
+    LISTEN connection degrades to bounded polling loudly: the structured
+    warning and the degradation counter fire, and no rejection is recorded
+    — the stream still serves, so a refusal counter would misread a
+    slowdown as a refusal."""
+    import httpx
+    import structlog.testing
+
+    import taskq.web._sse_limit as sse_limit_mod
+    from tests.web_admin._fixtures import admin_app
+
+    served = _flow_progress_frames_double(monkeypatch)
+    degradations: list[tuple[str, str]] = []
+    rejections: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        sse_limit_mod,
+        "record_sse_listen_degraded",
+        lambda topic, *, reason: degradations.append((topic, reason)),
+    )
+    monkeypatch.setattr(
+        sse_limit_mod,
+        "record_sse_rejection",
+        lambda surface, topic, **_: rejections.append((surface, topic)),
+    )
+
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "10")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    # Saturated (size at max_size, nothing idle): no LISTEN capacity to spare.
+    app = admin_app(_SizedPool(max_size=4, size=4, idle=0), schema="taskq")
+
+    with structlog.testing.capture_logs() as logs:
+        async with (
+            settled_sse_shutdown_watcher(),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client,
+        ):
+            from taskq._ids import new_uuid
+
+            response = await client.get(f"/api/flow/{new_uuid()}/progress/stream")
+
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers.get("content-type", "")
+    assert served() == 1
+    assert degradations == [("flow-progress-stream", "pool_saturated")], (
+        f"the degraded stream must count exactly one listen degradation, got {degradations}"
+    )
+    assert rejections == [], "a degraded stream still serves; no rejection may be counted"
+    degraded = [e for e in logs if e["event"] == "admin-sse-listen-degraded-to-polling"]
+    assert degraded and degraded[0]["topic"] == "flow-progress-stream"
+    assert degraded[0]["reason"] == "pool_saturated"
+
+
+async def test_flow_progress_stream_holds_its_listen_slot_for_the_streams_life(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flow progress stream's dedicated LISTEN permit is held for the
+    stream's life and handed back exactly when it ends: a second
+    concurrent stream degrades to polling while the first is live, and a
+    stream opened after the first ended takes the LISTEN permit again —
+    no second degradation."""
+    import httpx
+
+    import taskq.workflows.api._progress_listen as progress_listen_mod
+    from tests.web_admin._fixtures import admin_app
+
+    served = _flow_progress_frames_double(monkeypatch, hold_first=True)
+
+    class _IdleProgressListener:
+        """A listener double: the pin is the LISTEN permit's lifecycle, not
+        the pump's (the real listener has its own coverage)."""
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(progress_listen_mod, "ProgressListener", _IdleProgressListener)
+
+    degradations: list[str] = []
+    import taskq.web._sse_limit as sse_limit_mod
+
+    monkeypatch.setattr(
+        sse_limit_mod,
+        "record_sse_listen_degraded",
+        lambda topic, *, reason: degradations.append(reason),
+    )
+
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "10")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    # max_size=2 -> a LISTEN budget of exactly one permit.
+    app = admin_app(_SizedPool(max_size=2, size=1, idle=1), schema="taskq")
+    from taskq._ids import new_uuid
+
+    path = f"/api/flow/{new_uuid()}/progress/stream"
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    first = asyncio.create_task(_open_stream_status(app, path, hold_until=hold, opened=opened))
+    try:
+        await asyncio.wait_for(opened.wait(), timeout=2.0)
+
+        # The live stream holds the sole LISTEN permit: a concurrent stream
+        # must degrade rather than oversubscribe the pool.
+        async with (
+            settled_sse_shutdown_watcher(),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client,
+        ):
+            degraded = await client.get(path)
+            assert degraded.status_code == 200
+        assert degradations == ["listen_cap"], (
+            f"the concurrent stream must degrade on the held LISTEN budget, got {degradations}"
+        )
+    finally:
+        hold.set()
+        assert await asyncio.wait_for(first, timeout=2.0) == 200
+
+    # The ended stream handed its permit back: the next stream takes the
+    # LISTEN budget again instead of degrading a second time.
+    async with (
+        settled_sse_shutdown_watcher(),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        admitted = await client.get(path)
+    assert admitted.status_code == 200
+    assert served() == 3
+    assert degradations == ["listen_cap"], "the reclaimed LISTEN permit must serve the next stream"
+
+
+async def test_flow_progress_stream_terminates_when_the_bounded_pool_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the bounded poll behind the flow progress stream cannot check a
+    connection out (BoundedPool's 503), the stream terminates with a
+    warning instead of spinning on keepalives forever, and hands its SSE
+    permit back — the next stream is admitted."""
+    import httpx
+    import structlog.testing
+    from fastapi import HTTPException
+
+    import taskq.workflows._progress_read as progress_read_mod
+    from tests.web_admin._fixtures import admin_app
+
+    async def _pool_exhausted(
+        pool: Any, wsql: str, *, flow_id: Any, last_event_id: int, listener: Any = None
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        raise HTTPException(status_code=503, detail="pool exhausted")
+        yield  # pragma: no cover  # Why: the double raises before the first frame; the yield makes it the generator the route awaits.
+
+    monkeypatch.setattr(progress_read_mod, "progress_stream_generator", _pool_exhausted)
+
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    app = admin_app(_SizedPool(max_size=4, size=4, idle=0), schema="taskq")
+    from taskq._ids import new_uuid
+
+    path = f"/api/flow/{new_uuid()}/progress/stream"
+    with structlog.testing.capture_logs() as logs:
+        async with (
+            settled_sse_shutdown_watcher(),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client,
+        ):
+            terminated = await client.get(path)
+            assert terminated.status_code == 200
+            assert terminated.text == "", (
+                "the exhausted-pool stream must end without frames, not hang"
+            )
+
+            # The terminated stream handed its (sole) SSE permit back.
+            admitted = await client.get(path)
+            assert admitted.status_code == 200, (
+                f"the pool-exhausted stream leaked its SSE permit; follow-up got "
+                f"{admitted.status_code}"
+            )
+
+    assert any(e["event"] == "flow-progress-stream-pool-exhausted" for e in logs), (
+        "the pool-exhausted termination must warn, never spin silently"
+    )

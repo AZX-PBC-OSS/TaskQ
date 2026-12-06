@@ -139,6 +139,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
     _log = logger
     _task_name = "taskq-progress-listener"
     _reconnect_event = "progress-listener-reconnect"
+    _give_up_event = "progress-listener-give-up"
     _overflow_event = "progress-listener-queue-overflow-drop-oldest"
     _closed_message = "the progress listener's connection was closed underneath the pump"
 
@@ -152,6 +153,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
         backoff_initial: float = 1.0,
         backoff_max: float = 30.0,
         acquire_timeout: float = 5.0,
+        max_consecutive_failures: int | None = None,
         wsql: WorkflowSql | None = None,
     ) -> None:
         super().__init__(
@@ -161,6 +163,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
             backoff_initial=backoff_initial,
             backoff_max=backoff_max,
             acquire_timeout=acquire_timeout,
+            max_consecutive_failures=max_consecutive_failures,
         )
         self._flow_id = str(flow_id)
         if wsql is not None:

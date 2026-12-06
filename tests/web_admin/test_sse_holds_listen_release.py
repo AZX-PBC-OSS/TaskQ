@@ -128,8 +128,12 @@ def _print_diagnostics(label: str, facts: dict[str, object]) -> None:
 
 
 def _spy_metric_closes(monkeypatch: pytest.MonkeyPatch) -> list[tuple[SseSurface, str]]:
-    """Delegating spy on the sse module's metric-close call site: records each
-    (surface, topic) close and delegates to the real recorder untouched."""
+    """Delegating spy on the generator-exit metric-close call site (the
+    shared ``release_stream_slot`` in ``taskq.web._sse_limit``, where the
+    generators' finally resolves it): records each (surface, topic) close
+    and delegates to the real recorder untouched."""
+    import taskq.web._sse_limit as sse_limit_mod
+
     closes: list[tuple[SseSurface, str]] = []
     real_closed = record_sse_connection_closed
 
@@ -137,7 +141,7 @@ def _spy_metric_closes(monkeypatch: pytest.MonkeyPatch) -> list[tuple[SseSurface
         closes.append((surface, topic))
         real_closed(surface, topic)
 
-    monkeypatch.setattr(sse_mod, "record_sse_connection_closed", _counting_closed)
+    monkeypatch.setattr(sse_limit_mod, "record_sse_connection_closed", _counting_closed)
     return closes
 
 

@@ -734,12 +734,18 @@ async def _fail_on_leaked_asyncio_tasks(request: pytest.FixtureRequest) -> Async
     then cancel-and-await, bounded by ``_DRAIN_BUDGET_SECONDS``. A
     drained leak is allowed only when it is the benign release-tail
     class (the installed asyncpg pool release); it is named in the
-    report's warnings section. Any other task the test left pending at
-    call end fails the test even when the drain completed it: a task
-    that outlives the assertions can write shared state after they ran.
-    Tasks that survive the bound fail too. The drain is the class-wide
-    containment: a missed task cannot outlive its test and poison the
-    next one.
+    report's warnings section. Nothing else is exempt: the loop task a
+    real SSE drive mints (sse-starlette's per-thread shutdown watcher)
+    is ended where it is minted — the SSE-driving helpers wrap their
+    drives in ``tests._sse_asgi.settled_sse_shutdown_watcher`` /
+    ``settle_sse_library_watcher``, the library's public
+    application-exit contract — and a watcher that reaches this guard is
+    a leak like any other task. Any task the test left
+    pending at call end fails the test even when the drain completed it:
+    a task that outlives the assertions can write shared state after
+    they ran. Tasks that survive the bound fail too. The drain is the
+    class-wide containment: a missed task cannot outlive its test and
+    poison the next one.
 
     Baseline-snapshot diff, not an absolute check: tasks that were already
     pending when the test started (a module-scoped fixture's long-lived
@@ -815,7 +821,9 @@ async def _fail_on_leaked_asyncio_tasks(request: pytest.FixtureRequest) -> Async
             benign += [t for t in drained if _is_benign_release_tail(t)]
             not_benign = [t for t in drained if not _is_benign_release_tail(t)]
             if benign:
-                drained_warning = "\n".join(
+                drained_warning = (
+                    drained_warning + "\n" if drained_warning is not None else ""
+                ) + "\n".join(
                     f"  - task {t.get_name()!r} drained (release tail); coroutine: {t.get_coro()!r}"
                     for t in benign
                 )

@@ -6,6 +6,7 @@ keepalive loop, and connection cleanup against a real Postgres container.
 """
 
 import asyncio
+import contextlib
 from unittest.mock import AsyncMock, MagicMock
 
 import asyncpg
@@ -303,6 +304,39 @@ async def test_a_cancelled_close_still_releases_the_connection() -> None:
     await asyncio.wait_for(released.wait(), timeout=3.0)
 
 
+async def test_cancellation_as_pool_acquire_completes_releases_the_connection() -> None:
+    """Cancellation racing a successful pool acquire must not orphan its connection."""
+    pool = MagicMock()
+    conn = _open_conn()
+    requester: asyncio.Task[object] | None = None
+    cancel_requested = False
+
+    async def _return_connection() -> object:
+        return conn
+
+    def _cancel_after_acquire(_: asyncio.Task[object]) -> None:
+        nonlocal cancel_requested
+        cancel_requested = True
+        assert requester is not None
+        requester.cancel()
+
+    def _acquire() -> asyncio.Task[object]:
+        acquisition = asyncio.create_task(_return_connection())
+        acquisition.add_done_callback(_cancel_after_acquire)
+        return acquisition
+
+    pool.acquire = _acquire
+    pool.release = AsyncMock()
+    gen = listen_with_reconnect(lambda: pool, "chan", keepalive_interval=0.05)
+    requester = asyncio.create_task(gen.__anext__())
+
+    with contextlib.suppress(asyncio.CancelledError):
+        await requester
+
+    assert cancel_requested
+    pool.release.assert_awaited_once_with(conn)
+
+
 async def test_listen_reconnect_is_reported_with_its_cause() -> None:
     """An SSE feed that keeps failing to LISTEN (a pool that cannot connect,
     a bouncer that rejects session commands) degrades to keepalives only;
@@ -333,3 +367,61 @@ async def test_listen_reconnect_is_reported_with_its_cause() -> None:
         "RuntimeError",
     ]
     assert all(log["log_level"] == "warning" and log["channel"] == "chan" for log in reconnects)
+
+
+async def test_listen_gives_up_after_bounded_consecutive_failures_with_a_terminal_warning() -> None:
+    """The terminal failure ends the feed with its own warning: after
+    max_consecutive_failures consecutive failures the stream stops (no
+    backoff will be slept), and the last failure reports as
+    ``listen-give-up`` naming the channel, the attempt count and the
+    cause — never as one more ``listen-reconnect`` carrying a backoff
+    that never happens, which would read as a recovering feed exactly
+    when it died."""
+    pool = MagicMock()
+    pool.acquire = AsyncMock(side_effect=asyncpg.PostgresConnectionError("lost"))
+    pool.release = AsyncMock()
+
+    gen = listen_with_reconnect(
+        lambda: pool,
+        "chan",
+        keepalive_interval=0.05,
+        backoff_initial=0.01,
+        backoff_max=0.05,
+        max_consecutive_failures=3,
+    )
+    with structlog.testing.capture_logs() as logs, pytest.raises(StopAsyncIteration):
+        while True:
+            await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+
+    assert pool.acquire.call_count == 3
+    give_up = [log for log in logs if log["event"] == "listen-give-up"]
+    assert len(give_up) == 1
+    assert give_up[0]["log_level"] == "warning"
+    assert give_up[0]["channel"] == "chan"
+    assert give_up[0]["attempts"] == 3
+    assert give_up[0]["error_type"] == "PostgresConnectionError"
+    assert "backoff" not in give_up[0], "the give-up is not a reconnect; no backoff is slept"
+    reconnects = [log for log in logs if log["event"] == "listen-reconnect"]
+    assert len(reconnects) == 2, (
+        f"only the recoverable failures may log a reconnect; the terminal one "
+        f"must not — saw {len(reconnects)}"
+    )
+
+
+def test_fanout_end_displaces_oldest_event_when_subscriber_queue_is_full() -> None:
+    """A slow subscriber with a full queue must still observe termination.
+
+    Backfill or a notification burst can fill the bounded queue before the pump
+    gives up. The terminal sentinel must displace the oldest queued event just
+    as normal fan-out overflow does; otherwise the subscriber waits forever.
+    """
+    from taskq.workflows.api._listen_pump import _FanOut  # pyright: ignore[reportPrivateUsage]  # Why: direct unit seam for the subscriber-queue termination contract.
+
+    fanout = _FanOut[str](maxsize=1)
+    queue = fanout.subscribe()
+    fanout.emit("stale-backlog")
+
+    fanout.end()
+
+    assert queue.get_nowait() is None
+    assert queue.empty()

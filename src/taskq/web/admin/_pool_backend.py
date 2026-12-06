@@ -9,7 +9,7 @@ use -- the keyset DLQ pagination, the filter SQL, the ``jobs`` ->
 the operator surfaces and there is no second query implementation to maintain.
 
 The adapter owns no resources and resolves the pool on every checkout, exactly
-like the long-lived admin routes: ``taskq ui serve`` swaps ``app.state.pg_pool``
+like the long-lived admin routes: ``taskq ui serve`` swaps ``app.state.taskq_pg_pool``
 on a credential rotation, and an adapter that captured the pool it was built
 with would keep reading from a closed one.
 """

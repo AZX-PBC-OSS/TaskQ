@@ -10,7 +10,7 @@ The dead-letter queue is the third such surface: `GET /admin/dead-letters` lists
     dead-letter `POST /admin/dead-letters/...` redrive/discard routes — answer **503 `Backend not
     configured for admin operations`** from the standalone `taskq ui serve` process once their
     configuration and CSRF gates pass (redrive needs both opt-ins): `_ui_serve` never configures a Backend, and
-    `create_router(backend=None)` keeps `None` on `app.state.backend` (see the `backend` parameter
+    `create_router(backend=None)` keeps `None` on `app.state.taskq_backend` (see the `backend` parameter
     row below). The pages know the bundle: with no Backend (or with
     `TASKQ_ADMIN_ACTIONS_ENABLED=false`, the default) the buttons do not render at all — a button
     that can only answer an error is not rendered. The pool-mediated mutations (schedule
@@ -51,7 +51,7 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_ENVIRONMENT` | _(none)_ | Set to `dev` or `development` to bypass the fail-closed auth check (local development only). |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | When `true` (the default), `create_router()` raises `RuntimeError` in non-dev environments if no `auth_dependency` is configured. Set to `false` to suppress the error and allow an unauthenticated admin UI behind a reverse proxy (not recommended unless you have an external auth layer). |
 | `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, queue pause/resume, and queue concurrency caps. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
-| `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Per-topic cap on concurrent SSE connections. |
+| `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Global cap on concurrent admin SSE connections across all admin topics and stream endpoints (returns `503` with `Retry-After: 2` when exhausted). Dedicated Postgres `LISTEN` streams are additionally capped at half of the pool's `max_size`. |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | Seconds a request waits for a Postgres pool checkout or a Redis read before answering `503` (`Retry-After: 2`). A wedged pool or a black-holed broker fails the request visibly instead of hanging it and every request behind it. |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, health and metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
 | `TASKQ_HEALTH_REQUIRE_TOKEN` | `true` | When `true` (the default), `taskq ui serve` raises `RuntimeError` if `TASKQ_HEALTH_TOKEN` is empty in a non-dev environment, failing closed. Set to `false` to allow unauthenticated health/metrics in non-dev (e.g. when relying on network policy). |
@@ -484,11 +484,11 @@ The job detail page includes a **Cancel** button (for non-terminal jobs) and a *
 
 ### `POST /admin/jobs/{job_id}/cancel`
 
-Cancels a non-terminal job by writing a cancel request via `backend.write_cancel_request`. The heartbeat loop will observe the cancel flag and drive the three-phase cancellation protocol. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is already in a terminal state **or is a non-terminal workflow row** (the body names the run and the door that owns it — cancel the run), and `503` when no Backend is configured on `app.state.backend` — which is always the case under the standalone `taskq ui serve`. Redirects to the job detail page on success.
+Cancels a non-terminal job by writing a cancel request via `backend.write_cancel_request`. The heartbeat loop will observe the cancel flag and drive the three-phase cancellation protocol. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is already in a terminal state **or is a non-terminal workflow row** (the body names the run and the door that owns it — cancel the run), and `503` when no Backend is configured on `app.state.taskq_backend` — which is always the case under the standalone `taskq ui serve`. Redirects to the job detail page on success.
 
 ### `POST /admin/jobs/{job_id}/retry`
 
-Puts a job that has come to rest back to `pending` via `backend.retry_job`, allowing it to be re-dispatched by a worker. Every resting state is a valid source (`failed`, `crashed`, `cancelled`, `abandoned` and `succeeded`), so the replay path after a bad deploy and the put-back path after a worker restart are both supported. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is `running` (re-pending a live attempt could run it twice), already queued as `pending`/`scheduled`, **or is a workflow graph node / `__flow__` root** (the body names the run and, for a failed node in a non-cancelled run, `taskq flows retry <run_id> <node_key>`; other terminal node states, cancelled runs, and roots require a new run), and `503` when no Backend is configured on `app.state.backend` — always the case under the standalone `taskq ui serve` (the CLI's `taskq job retry` is the standalone path). Redirects to the job detail page on success. The retry leaves `attempt` where it is and raises `max_attempts` just enough to fund one more run, clears error fields and any stored result, and sets `status='pending'`. It also clears `schedule_to_close` **only when that deadline has already elapsed**; dispatch never claims a row whose deadline has passed, so keeping a stale deadline would leave the retried row undispatchable (swept back to `failed` on the next tick) even though the retry reported success. A still-future `schedule_to_close` is preserved unchanged: the original time budget still applies to the re-run.
+Puts a job that has come to rest back to `pending` via `backend.retry_job`, allowing it to be re-dispatched by a worker. Every resting state is a valid source (`failed`, `crashed`, `cancelled`, `abandoned` and `succeeded`), so the replay path after a bad deploy and the put-back path after a worker restart are both supported. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is `running` (re-pending a live attempt could run it twice), already queued as `pending`/`scheduled`, **or is a workflow graph node / `__flow__` root** (the body names the run and, for a failed node in a non-cancelled run, `taskq flows retry <run_id> <node_key>`; other terminal node states, cancelled runs, and roots require a new run), and `503` when no Backend is configured on `app.state.taskq_backend` — always the case under the standalone `taskq ui serve` (the CLI's `taskq job retry` is the standalone path). Redirects to the job detail page on success. The retry leaves `attempt` where it is and raises `max_attempts` just enough to fund one more run, clears error fields and any stored result, and sets `status='pending'`. It also clears `schedule_to_close` **only when that deadline has already elapsed**; dispatch never claims a row whose deadline has passed, so keeping a stale deadline would leave the retried row undispatchable (swept back to `failed` on the next tick) even though the retry reported success. A still-future `schedule_to_close` is preserved unchanged: the original time budget still applies to the re-run.
 
 ### `GET /admin/jobs/count`
 
@@ -561,7 +561,7 @@ Advances `next_fire_at` to the next computed fire time after the current one. Re
 
 ### `POST /admin/schedules/{schedule_id}/run`
 
-Enqueues a job for the schedule's actor immediately, using the schedule's `payload_factory` and the actor's stored `actor_config` row for queue, `max_attempts`, and `retry_kind`. Returns `403` if `admin_actions_enabled` is `false`, `404` if the schedule does not exist, `303` redirect with an error query parameter if the payload factory fails or the actor is not configured, and `503` when no Backend is configured on `app.state.backend` — always the case under the standalone `taskq ui serve`. A per-process 10-second cooldown prevents rapid re-triggering of the same schedule.
+Enqueues a job for the schedule's actor immediately, using the schedule's `payload_factory` and the actor's stored `actor_config` row for queue, `max_attempts`, and `retry_kind`. Returns `403` if `admin_actions_enabled` is `false`, `404` if the schedule does not exist, `303` redirect with an error query parameter if the payload factory fails or the actor is not configured, and `503` when no Backend is configured on `app.state.taskq_backend` — always the case under the standalone `taskq ui serve`. A per-process 10-second cooldown prevents rapid re-triggering of the same schedule.
 
 !!! warning "Singleton parity needs the actor registry in the admin process"
     The stored `actor_config` row cannot carry code-declared actor flags, so
@@ -667,7 +667,7 @@ command); `422` for a blank discard reason; `503` when the host configured no Ba
 
 ### `GET /admin/sse/{topic}`
 
-SSE (Server-Sent Events) endpoint over a PG `LISTEN` on the schema's events channel. `topic` is one of `jobs`, `workers`, `queues`, `history`, `holds` (anything else is `400`). The first four are state feeds: on connect they emit an initial `event: status` frame with `{"status": "awaiting_progress_backend"}`, then `event: state_change` frames as NOTIFY payloads arrive and `: keepalive` comments every 30 seconds — the jobs page is that feed's only page consumer. `holds` is the HITL broadcast face: the typed listener's events (`HoldCreated` / `HoldResolved` / `HoldExpired` / `Backfilled`) as `hold` frames, with the open holds BACKFILLED at subscribe (a page render sees the pending approvals without a poll); the `Backfilled` reconcile snapshot drops any hold card a later outage disowned. The resolve/deliver door is unchanged — this is the read face only. Capped per topic by `TASKQ_ADMIN_MAX_SSE_CONNECTIONS`; see [How pages refresh](#how-pages-refresh) below.
+SSE (Server-Sent Events) endpoint over a PG `LISTEN` on the schema's events channel. `topic` is one of `jobs`, `workers`, `queues`, `history`, `holds` (anything else is `400`). The first four are state feeds: on connect they emit an initial `event: status` frame with `{"status": "awaiting_progress_backend"}`, then `event: state_change` frames as NOTIFY payloads arrive and `: keepalive` comments every 30 seconds — the jobs page is that feed's only page consumer. `holds` is the HITL broadcast face: the typed listener's events (`HoldCreated` / `HoldResolved` / `HoldExpired` / `Backfilled`) as `hold` frames, with the open holds BACKFILLED at subscribe (a page render sees the pending approvals without a poll); the `Backfilled` reconcile snapshot drops any hold card a later outage disowned. The resolve/deliver door is unchanged — this is the read face only. Shares the global admin SSE budget (`TASKQ_ADMIN_MAX_SSE_CONNECTIONS`) and the pool-aware `LISTEN` cap (`503` with `Retry-After: 2` when exhausted); see [SSE connection limits](#sse-connection-limits) below.
 
 ### `GET /admin/sse/mode`
 
@@ -843,19 +843,35 @@ All pages remain fully functional; data is just slightly less fresh than in real
 |---|---|---|
 | `TASKQ_REDIS_URL` | _(none)_ | When set, per-job progress streams over Redis pub/sub and the rate-limits page shows live Redis state. Must be a valid Redis URL (e.g. `redis://localhost:6379/0`). |
 | `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` | `2.0` | Page refresh interval (seconds). Minimum: 0.1 s. |
-| `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Per-topic cap on concurrent `GET /admin/sse/{topic}` connections. |
+| `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Global cap on concurrent admin SSE connections across all `/sse/{topic}` topics and admin workflow/flow streams. |
 | `TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` | `50` | Cap on concurrent per-job progress streams in this process. |
 
 ### SSE connection limits
 
-`GET /admin/sse/{topic}` bounds concurrent connections per topic with an
-independent `asyncio.Semaphore` sized to `TASKQ_ADMIN_MAX_SSE_CONNECTIONS`.
-Valid topics are `jobs`, `workers`, `queues`, `history`, and `holds`; each
-gets its own semaphore. When the semaphore is full, new connections receive
-`429 Too Many Requests` immediately. The per-job progress stream is capped the
-same way by `TASKQ_PROGRESS_MAX_SSE_CONNECTIONS`. Every stream holds a Postgres
-`LISTEN` connection or a Redis pub/sub subscription and an asyncio task for as
-long as the client stays connected, which is what the caps bound.
+All admin SSE endpoints — `GET /admin/sse/{topic}` (across all five topics:
+`jobs`, `workers`, `queues`, `history`, and `holds`),
+`GET /admin/api/flow/{flow_id}/progress/stream`, and
+`GET /admin/api/runs/{run_id}/stream` — share a single global concurrency
+budget sized to `TASKQ_ADMIN_MAX_SSE_CONNECTIONS`. When the global budget is
+exhausted, new connections fail fast with `503 Service Unavailable` and
+`Retry-After: 2` instead of queueing or spinning on keepalives.
+
+To prevent long-lived Postgres `LISTEN` streams from starving page renders or
+host application queries on a modestly sized `asyncpg` pool, dedicated `LISTEN`
+streams are additionally bounded to at most half of the pool's `max_size`
+(`max_size // 2`, leaving at least half of the pool available for regular
+queries) and fail fast with `503 Service Unavailable` (`Retry-After: 2`) when
+that budget is full or the pool is already saturated (`size >= max_size` with
+zero idle connections). Mid-stream, repeated database acquisition failures
+terminate the stream after a small bounded retry count and release all SSE
+slots cleanly rather than spinning indefinitely on keepalives. Flow progress
+streams degrade cleanly to short-lived `BoundedPool` polling when no dedicated
+`LISTEN` slot is available.
+
+The per-job progress stream (`GET /admin/jobs/api/job/{job_id}/progress/stream`)
+releases its Postgres connection immediately after the initial snapshot read
+and streams over Redis pub/sub, capped independently by
+`TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` (`429 Too Many Requests` when full).
 
 ---
 
@@ -970,13 +986,15 @@ If you have an existing FastAPI application, you can mount the admin router dire
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq.web.admin import create_router
 
-router = create_router(
+bundle = create_router(
     pg_pool,
     schema="taskq",
     redis_client=None,  # pass a redis.asyncio.Redis instance to enable live Redis state
     auth_dependency=None,  # pass a FastAPI dependency callable to protect all routes
     base_path="/admin",
     backend=None,  # pass your TaskQ client's backend (tq.backend) to enable the cancel/retry/run-now buttons
+    include_in_schema=False,  # default: keep admin HTML/SSE/progress routes out of host /openapi.json
+    redirect_bare_prefix=False,  # set True when mounting ahead of an SPA catch-all (/{full_path:path})
 )
 ```
 
@@ -987,7 +1005,9 @@ router = create_router(
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to all routes. If `None` and `TASKQ_ENVIRONMENT` is not `dev`/`development`, `create_router()` raises `RuntimeError` (default fail-closed). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` to suppress the error and allow unauthenticated access behind a reverse proxy. |
 | `base_path` | `str` | `""` | Must match the prefix passed to `include_router`. Injected as a Jinja2 global so templates build correct URLs. |
-| `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). The read pages, including `/dead-letters`, still render: they read through the shared read-only PostgreSQL adapter over `pg_pool`, which implements only the three reads those pages use. Pass an explicit Backend to enable the mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
+| `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.taskq_backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). The read pages, including `/dead-letters`, still render: they read through the shared read-only PostgreSQL adapter over `pg_pool`, which implements only the three reads those pages use. Pass an explicit Backend to enable the mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
+| `include_in_schema` | `bool` | `False` | Controls whether admin HTML, SSE, and nested progress routes appear in the host app's `/openapi.json`. Defaults to `False` so embedding the admin UI does not pollute host API specs or generated API clients. Pass `True` to opt in. |
+| `redirect_bare_prefix` | `bool` | `False` | When `True` and `base_path` is a non-empty relative path (for example `"/taskq"`), registers a bare-prefix `GET`/`HEAD` route that redirects `{base_path}` to `{base_path}/` (`307`, preserving query strings). Useful when the host app mounts an SPA catch-all (`/{full_path:path}`) after the admin router, which would otherwise swallow requests to `{base_path}` without a trailing slash. Ignored for root mounts (`base_path=""`); raises `ValueError` if `base_path` is not a safe relative same-origin path. |
 
 `create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it inside your lifespan so the pool is already open, then populate `app.state` via `setup_admin_state()` and mount the router:
 
@@ -1010,8 +1030,9 @@ async def lifespan(app: FastAPI):
             redis_client=None,  # pass a redis.asyncio.Redis instance for live state
             auth_dependency=None,  # pass a FastAPI dependency to protect all routes
             base_path="/admin",
+            redirect_bare_prefix=True,  # optional: redirect /admin -> /admin/ ahead of SPA catch-alls
         )
-        setup_admin_state(app, bundle)  # populates app.state.pg_pool, .schema, etc.
+        setup_admin_state(app, bundle)  # populates app.state.taskq_* attributes
         app.include_router(bundle.router, prefix="/admin")
         yield
     finally:
@@ -1021,23 +1042,46 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 ```
 
-`setup_admin_state()` writes `pg_pool`, `schema`, `redis_client`, `templates`, `settings`, `base_path`, and `backend` onto `app.state`. Route handlers resolve these via `Depends(get_pg_pool)`, `Depends(get_templates)`, etc. You do not need to set `app.state` manually; `setup_admin_state()` handles it.
+### Host `app.state` isolation and OpenAPI hygiene
 
-!!! note "When the host already writes `app.state.settings`"
-    `setup_admin_state()` overwrites `app.state.settings` with TaskQ's
-    `TaskQSettings`. A host application that keeps its own settings object
-    under that key (its auth or config code reads it per request) must not
-    call `setup_admin_state()`. Set every other key from the bundle
-    individually, install the bundle's settings only for the portal's own
-    dependency, and skip the collision:
+`setup_admin_state()` stores all TaskQ admin state under TaskQ-namespaced
+attributes on `app.state`: `taskq_pg_pool`, `taskq_schema`,
+`taskq_redis_client`, `taskq_templates`, `taskq_settings`, `taskq_base_path`,
+`taskq_backend`, `taskq_rate_limit_registry`, `taskq_actor_fire_policies`,
+`taskq_session_verifier`, and `taskq_workflow_app`. A host application that
+stores its own `app.state.settings`, `app.state.templates`, `app.state.pg_pool`,
+or `app.state.backend` can call `setup_admin_state(app, bundle)` directly
+without clobbering any host attributes.
 
-    ```python no-exec — not executed: excerpt of a larger listing (does not stand alone)
-    for key in ("pg_pool", "schema", "redis_client", "templates", "base_path", "backend"):
-        setattr(app.state, key, getattr(bundle, key))
-    app.dependency_overrides[get_settings] = lambda: bundle.settings
-    ```
+For backwards compatibility with manual wiring that does not call
+`setup_admin_state()`, the `get_*` dependencies fall back to the legacy
+unnamespaced attribute names when the corresponding `taskq_*` attribute is
+absent. `get_settings` falls back to `app.state.settings` only if that value is
+actually a `TaskQSettings` instance, so a foreign host settings object is never
+misread as TaskQ configuration.
 
-    Route handlers read the other keys off `app.state` exactly as documented,
-    and the portal's `get_settings` dependency serves `TaskQSettings` only to
-    the admin pages.
+Admin routes (HTML pages, fragments, SSE endpoints, static assets, and the
+nested progress routes) default to `include_in_schema=False`, keeping your
+host application's `/openapi.json` and generated API clients clean. Pass
+`include_in_schema=True` to `create_router()` if you explicitly want them
+included. The SSO routes (login/callback/logout, and SAML's metadata
+endpoint) are governed by the same parameter on **their own factories** —
+`create_oidc_auth(include_in_schema=True)` / `create_saml_auth(include_in_schema=True)`
+— because they are mounted from the SSO bundle, not from the admin router;
+setting the flag on `create_router()` alone does not reach them. The
+standalone `taskq ui serve` follows the same default: its admin and SSO
+routes stay out of the served app's OpenAPI schema unless the operator
+composes a host app and opts in.
+
+Treat the opt-in as for API explorers, not codegen: the streaming
+endpoints' SSE wire shape is not expressible as a JSON schema, and the
+GET/HEAD route pairs that serve browsers emit duplicate-`operationId`
+warnings in some OpenAPI tooling, so generated clients are not a supported
+target for `include_in_schema=True`.
+
+When your host app registers an SPA catch-all route such as
+`GET /{full_path:path}`, mount `bundle.router` before the catch-all with
+`redirect_bare_prefix=True` so navigating to `/admin` (without a trailing
+slash) redirects (`307`) to `/admin/` (preserving any query string) instead of
+falling through to the SPA 404.
 

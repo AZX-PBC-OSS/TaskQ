@@ -288,7 +288,7 @@ async def test_two_pools_never_share_an_answer_for_the_same_run() -> None:
     """The key is ``(pool, schema, run_id)``, not ``(schema, run_id)``.
 
     One admin process can front more than one database, and a credential
-    rotation swaps ``app.state.pg_pool`` for a pool that answers from a
+    rotation swaps ``app.state.taskq_pg_pool`` for a pool that answers from a
     different server. A revision cached against the first pool must never be
     handed to a viewer reading through the second - that stream would then
     hold a revision no row in its own database produces, and the two viewers
