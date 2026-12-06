@@ -105,18 +105,21 @@ class JobContext[P: BaseModel]:
         *,
         on_error: Literal["collect", "raise"] = "collect",
         max_failures: int | None = None,
+        abort_on: type[BaseException] | tuple[type[BaseException], ...] = (),
     ) -> ItemOutcomes[T]:
         """Run *fn* over *items* with per-item fault isolation.
 
         Delegates to the production loop, so the harness answers exactly as
         the documented :meth:`taskq.context.JobContext.for_each` does,
-        including the control-flow signals that always escape."""
+        including ``abort_on`` and the control-flow signals that always
+        escape."""
         return await _for_each(
             items,
             fn,
             check_cancelled=self.check_cancelled,
             on_error=on_error,
             max_failures=max_failures,
+            abort_on=abort_on,
         )
 
     async def progress(

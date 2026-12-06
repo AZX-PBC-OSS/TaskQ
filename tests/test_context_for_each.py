@@ -273,14 +273,17 @@ async def test_max_failures_zero_reraises_the_first_failure() -> None:
 
 
 @pytest.mark.parametrize(
-    ("on_error", "max_failures"),
+    ("on_error", "max_failures", "abort_on"),
     [
-        pytest.param("raise", None, id="on-error-raise"),
-        pytest.param("collect", 0, id="failure-bound"),
+        pytest.param("raise", None, (), id="on-error-raise"),
+        pytest.param("collect", 0, (), id="failure-bound"),
+        pytest.param("collect", None, ValueError, id="abort-on"),
     ],
 )
 async def test_reraise_preserves_the_original_failure_traceback(
-    on_error: str, max_failures: int | None
+    on_error: str,
+    max_failures: int | None,
+    abort_on: type[BaseException] | tuple[type[BaseException], ...],
 ) -> None:
     """Re-raising adds no new raise site ahead of the callback's traceback."""
     ctx = make_progress_context(None)
@@ -296,7 +299,13 @@ async def test_reraise_preserves_the_original_failure_traceback(
     ]
 
     with pytest.raises(ValueError) as excinfo:
-        await ctx.for_each([1], process, on_error=on_error, max_failures=max_failures)
+        await ctx.for_each(
+            [1],
+            process,
+            on_error=on_error,
+            max_failures=max_failures,
+            abort_on=abort_on,
+        )
 
     reraised_frames = [
         (frame.filename, frame.lineno, frame.name)
@@ -308,6 +317,234 @@ async def test_reraise_preserves_the_original_failure_traceback(
     # _for_each raise site between the delegate and the original frames.
     assert len(reraised_frames) == len(original_frames) + 2
     assert reraised_frames[-len(original_frames) - 1][2] == "for_each"
+
+
+# ── abort_on ────────────────────────────────────────────────────────────
+
+
+async def test_abort_on_single_exception_propagates_and_stops_remaining_items() -> None:
+    ctx = make_progress_context(None)
+    seen: list[int] = []
+    outage = ConnectionError("upstream unreachable")
+
+    async def process(item: int) -> None:
+        seen.append(item)
+        if item == 2:
+            raise outage
+
+    with pytest.raises(ConnectionError) as excinfo:
+        await ctx.for_each([1, 2, 3], process, abort_on=ConnectionError)
+
+    assert excinfo.value is outage
+    assert seen == [1, 2]
+
+
+async def test_abort_on_matches_subclasses_via_isinstance() -> None:
+    ctx = make_progress_context(None)
+    seen: list[int] = []
+    reset = ConnectionResetError("peer reset")
+
+    async def process(item: int) -> None:
+        seen.append(item)
+        if item == 2:
+            raise reset
+
+    with pytest.raises(ConnectionResetError) as excinfo:
+        await ctx.for_each([1, 2, 3], process, abort_on=OSError)
+
+    assert excinfo.value is reset
+    assert seen == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        pytest.param(lambda: ConnectionError("dropped"), id="first-member"),
+        pytest.param(lambda: TimeoutError("timed out"), id="second-member"),
+        pytest.param(lambda: ConnectionResetError("reset"), id="subclass-of-member"),
+    ],
+)
+async def test_abort_on_tuple_propagates_any_listed_exception_or_subclass(
+    make_error: Callable[[], Exception],
+) -> None:
+    ctx = make_progress_context(None)
+    seen: list[int] = []
+    raised = make_error()
+
+    async def process(item: int) -> None:
+        seen.append(item)
+        if item == 2:
+            raise raised
+
+    with pytest.raises(type(raised)) as excinfo:
+        await ctx.for_each([1, 2, 3], process, abort_on=(ConnectionError, TimeoutError))
+
+    assert excinfo.value is raised
+    assert seen == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "max_failures",
+    [pytest.param(None, id="unbounded"), pytest.param(10, id="high-bound")],
+)
+async def test_abort_on_fires_immediately_in_mixed_stream_regardless_of_max_failures(
+    max_failures: int | None,
+) -> None:
+    """Earlier successes and collected failures do not mask an ``abort_on`` match;
+    the matching error re-raises immediately and later items never start."""
+    ctx = make_progress_context(None)
+    seen: list[int] = []
+    outage = ConnectionError("service down")
+
+    async def process(item: int) -> None:
+        seen.append(item)
+        if item == 2:
+            raise ValueError("bad item")
+        if item == 3:
+            raise outage
+
+    with pytest.raises(ConnectionError) as excinfo:
+        await ctx.for_each(
+            [1, 2, 3, 4],
+            process,
+            max_failures=max_failures,
+            abort_on=ConnectionError,
+        )
+
+    assert excinfo.value is outage
+    assert seen == [1, 2, 3]
+
+
+async def test_abort_on_empty_tuple_collects_ordinary_exceptions() -> None:
+    ctx = make_progress_context(None)
+    conn_error = ConnectionError("blip")
+    value_error = ValueError("bad")
+
+    async def process(item: int) -> None:
+        if item == 1:
+            raise conn_error
+        if item == 2:
+            raise value_error
+
+    outcomes = await ctx.for_each([1, 2, 3], process, abort_on=())
+
+    assert outcomes.total == 3
+    assert outcomes.succeeded == 1
+    assert outcomes.failed == [(1, conn_error), (2, value_error)]
+
+
+async def test_abort_on_leaves_non_matching_exceptions_on_normal_error_paths() -> None:
+    ctx = make_progress_context(None)
+    first = ValueError("first")
+    second = ValueError("second")
+    seen_collect: list[int] = []
+
+    async def process_collect(item: int) -> None:
+        seen_collect.append(item)
+        if item == 1:
+            raise first
+        if item == 3:
+            raise second
+
+    with pytest.raises(ValueError) as collect_exc:
+        await ctx.for_each(
+            [1, 2, 3, 4],
+            process_collect,
+            max_failures=1,
+            abort_on=ConnectionError,
+        )
+
+    assert collect_exc.value is second
+    assert seen_collect == [1, 2, 3]
+
+    seen_raise: list[int] = []
+
+    async def process_raise(item: int) -> None:
+        seen_raise.append(item)
+        if item == 1:
+            raise first
+
+    with pytest.raises(ValueError) as raise_exc:
+        await ctx.for_each(
+            [1, 2],
+            process_raise,
+            on_error="raise",
+            abort_on=ConnectionError,
+        )
+
+    assert raise_exc.value is first
+    assert seen_raise == [1]
+
+
+@pytest.mark.parametrize(
+    "make_signal",
+    [
+        pytest.param(lambda: Snooze(timedelta(seconds=5)), id="snooze"),
+        pytest.param(lambda: RetryAfter(timedelta(seconds=5)), id="retry-after"),
+        pytest.param(
+            lambda: ReservationUnavailable("bucket", timedelta(seconds=5)),
+            id="reservation-unavailable",
+        ),
+        pytest.param(asyncio.CancelledError, id="cancelled-error"),
+        pytest.param(KeyboardInterrupt, id="keyboard-interrupt"),
+    ],
+)
+async def test_custom_abort_on_never_suppresses_builtin_signals_or_base_exceptions(
+    make_signal: Callable[[], BaseException],
+) -> None:
+    ctx = make_progress_context(None)
+    signal = make_signal()
+    seen: list[int] = []
+
+    async def process(item: int) -> None:
+        seen.append(item)
+        if item == 2:
+            raise signal
+
+    with pytest.raises(type(signal)) as excinfo:
+        await ctx.for_each([1, 2, 3], process, abort_on=ConnectionError)
+
+    assert excinfo.value is signal
+    assert seen == [1, 2]
+
+
+async def test_abort_on_accepts_base_exception_subclass_and_propagates_it() -> None:
+    """``BaseException`` subclasses are accepted in ``abort_on`` and continue
+    to propagate natively without being caught as ordinary item failures."""
+
+    class _CustomBaseSignal(BaseException):
+        pass
+
+    ctx = make_progress_context(None)
+    seen: list[int] = []
+    signal = _CustomBaseSignal("halt")
+
+    async def process(item: int) -> None:
+        seen.append(item)
+        if item == 2:
+            raise signal
+
+    with pytest.raises(_CustomBaseSignal) as excinfo:
+        await ctx.for_each([1, 2, 3], process, abort_on=_CustomBaseSignal)
+
+    assert excinfo.value is signal
+    assert seen == [1, 2]
+
+    outcomes = await ctx.for_each([], process, abort_on=(_CustomBaseSignal, ConnectionError))
+    assert outcomes == ItemOutcomes(total=0, succeeded=0, failed=[])
+
+
+async def test_custom_abort_on_still_refuses_sync_callable() -> None:
+    ctx = make_progress_context(None)
+    seen: list[int] = []
+
+    def sync_process(item: int) -> None:
+        seen.append(item)
+
+    with pytest.raises(TypeError, match=r"ctx\.for_each"):
+        await ctx.for_each([1, 2], sync_process, abort_on=ConnectionError)
+
+    assert seen == [1]
 
 
 # ── Control-flow signals ────────────────────────────────────────────────
@@ -542,6 +779,35 @@ async def test_invalid_arguments_are_refused_before_any_item_runs(
             on_error=on_error,
             max_failures=max_failures,
         )
+
+    assert called is False
+
+
+@pytest.mark.parametrize(
+    "bad_abort_on",
+    [
+        pytest.param(int, id="non-exception-class"),
+        pytest.param(ValueError("boom"), id="non-class-non-tuple"),
+        pytest.param((ConnectionError, int), id="tuple-with-non-exception-class"),
+        pytest.param((ConnectionError, TimeoutError("x")), id="tuple-with-non-class"),
+    ],
+)
+@pytest.mark.parametrize(
+    "items",
+    [pytest.param([], id="empty"), pytest.param([1], id="nonempty")],
+)
+async def test_invalid_abort_on_is_refused_before_any_item_runs(
+    bad_abort_on: object, items: list[int]
+) -> None:
+    ctx = make_progress_context(None)
+    called = False
+
+    async def process(item: int) -> None:
+        nonlocal called
+        called = True
+
+    with pytest.raises(TypeError, match=r"abort_on.*exception class"):
+        await ctx.for_each(items, process, abort_on=bad_abort_on)
 
     assert called is False
 

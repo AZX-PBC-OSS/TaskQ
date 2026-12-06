@@ -1184,6 +1184,7 @@ Doctrine: put each failure class where it belongs:
 | Malformed payload, schema violations, bad arguments | terminal (`PayloadValidationError` is auto-terminal) | deterministic: retries reproduce it |
 | Auth failures, permission denied, "unknown resource" for the **job's whole subject** | terminal via `non_retryable_exceptions` or classifier `kind="non_retryable"` | the condition will not heal |
 | **Per-item** faults inside a fan-out (one deleted file in a 500-item page) | per-item fault, skip and continue, **not** a job failure | one unreadable item must never fail the whole page/run; record it and move on. [`ctx.for_each()`](actors.md#per-item-fault-isolation-ctxfor_each) is the primitive |
+| **Run-level** faults inside a fan-out (auth failure, upstream outage across a page) | re-raise out of the pass via `ctx.for_each(..., abort_on=...)` | stop iterating immediately and let the actor's retry policy or classifier fail or retry the whole job rather than collecting every remaining item as a per-item failure |
 | Downstream 429 / `Retry-After` | transient with **the server's delay**: [`RetryAfter`](#7-waiting-politely-rate-limits-snooze-retryafter-retry-after) or classifier `RetryOverride(delay=...)` | retrying *now* makes it worse; retrying *then* succeeds |
 | 5xx, timeouts, connection resets | `transient` with bounded `max_attempts` | healable, but bound the budget |
 | "Down until Tuesday" (maintenance window) | `Snooze` (no budget consumed) or `kind="indefinite"` + `time_budget` | known-duration waits should not burn attempts |
@@ -1721,7 +1722,8 @@ mechanics of each item: [deployment.md: Production Checklist](deployment.md#prod
 - [ ] **Timeouts**: `TASKQ_DEFAULT_START_TO_CLOSE` set as a safety net; every long-runner declares
       its own `start_to_close`; every `kind="indefinite"` actor has a `time_budget`
 - [ ] **Failure classification**: terminal exception types listed in `non_retryable_exceptions`
-      (or classified via `retry_classifier`); per-item faults skip-and-continue; default
+      (or classified via `retry_classifier`); per-item fan-out faults skip-and-continue while
+      run-level faults abort the pass via `ctx.for_each(..., abort_on=...)`; default
       `RetryPolicy()` (3 attempts) reviewed per actor; no actor catches failures and returns
 - [ ] **Dedup**: batch-shaped work chunked ([§5](#5-fan-out-at-scale-chunks-cursors-idempotency));
       chunk/continuation jobs carry stable, dimension-complete `idempotency_key`s; self-continuations
