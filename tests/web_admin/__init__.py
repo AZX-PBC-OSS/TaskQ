@@ -207,6 +207,8 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     "SELECT id, actor, queue, status, created_at, scheduled_at": [],
     # the history page's list union (its shared column list opens with these)
     "SELECT id, actor, queue, status, finished_at, created_at, started_at": [],
+    # history page: the bounded error-class facet (the filter's suggestions)
+    "SELECT DISTINCT error_class FROM": [],
     # history page: the per-status summary (a row per status)
     "SELECT status, count(*) AS cnt": [],
     # batch detail: the member listing
