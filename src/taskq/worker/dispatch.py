@@ -265,11 +265,13 @@ def _effective_reservations(
 ) -> Sequence[str | KeyedReservationRef | ConcurrencyReservation]:
     """Prepend the fleet-wide queue-cap reservation name, if one is registered.
 
-    If the job's queue has a fleet-wide cap registered (set via the
-    ``max_concurrent`` column on the queues table, read at worker startup and
-    re-read live on every queue-control notification, see
-    ``taskq.worker.queue_caps``), its reservation name is prepended to the
-    actor-declared reservations so
+    If the admission queue has a fleet-wide cap registered (the claim-time
+    routing queue the caller resolves as ``job.claimed_routing_queue or
+    job.queue``: the actor's stored assignment for a re-pended row, the
+    row's own label otherwise; set via the ``max_concurrent`` column on
+    the queues table, read at worker startup and re-read live on every
+    queue-control notification, see ``taskq.worker.queue_caps``), its
+    reservation name is prepended to the actor-declared reservations so
     :meth:`RateLimitRegistry.acquire_for_actor` acquires a slot before the
     actor runs. This caps total concurrent jobs for this queue across all
     workers, not just this one. Transparent to actor code, no ``@actor``
@@ -831,8 +833,15 @@ async def dispatch_one_job(
                         # Fleet-wide per-queue concurrency cap (see
                         # _effective_reservations): O(1) membership test, no
                         # per-job dict/list copies on the no-cap fast path.
+                        # The cap binds to the queue the row was ROUTED
+                        # through at claim time: after a queue move a
+                        # re-pended row keeps its historical label for the
+                        # audit trail but runs under the actor's current
+                        # queue's cap. The label stays what the actor,
+                        # logs, and metrics see.
+                        admission_queue = job.claimed_routing_queue or job.queue
                         effective_reservations = _effective_reservations(
-                            actor_ref.reservations, job.queue, rl_registry
+                            actor_ref.reservations, admission_queue, rl_registry
                         )
 
                         result = await consume_one_job(

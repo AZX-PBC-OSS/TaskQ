@@ -251,6 +251,14 @@ def _job_row_from_record(rec: "asyncpg.Record") -> JobRow:
     raw_identity = rec["identity_key"]
     raw_idempotency = rec["idempotency_key"]
     raw_scope = rec["idempotency_scope"]
+    # Claim-scoped: only the dispatch claim's RETURNING projects this
+    # synthetic column (see the routing contract in _dispatch_sql.py), so
+    # an ordinary SELECT/RETURNING record has no such key. Key presence is
+    # the discriminator, and a record that carries the key always carries
+    # a value.
+    claimed_routing_queue: str | None = None
+    if "claimed_routing_queue" in rec:
+        claimed_routing_queue = rec["claimed_routing_queue"]
     return JobRow(
         id=JobId(rec["id"]),
         actor=rec["actor"],
@@ -309,10 +317,9 @@ def _job_row_from_record(rec: "asyncpg.Record") -> JobRow:
         assignment_routed=rec["assignment_routed"],
         claim_epoch=rec["claim_epoch"],
         # The fan-out ledger, read back on every row read, hot and
-        # archive tiers alike (the archive mirror carries the column) —
-        # the F2 review fix: the column was write-only on PG, written by
-        # enqueue and dropped by every read.
+        # archive tiers alike (the archive mirror carries the column).
         parent_id=rec["parent_id"],
+        claimed_routing_queue=claimed_routing_queue,
     )
 
 

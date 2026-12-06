@@ -35,7 +35,9 @@ Two scoping rules extend the contract:
   sibling tenant's jobs complete).
 * QUEUE-CAP buckets fold per (actor, queue), not per actor: the
   fleet-wide queue cap binds per queue, so queue X's saturation must not
-  zero the same actor's claims on queue Y.
+  zero the same actor's claims on queue Y. Both routing arms carry the
+  fold: a re-pended row is damped on the queue its actor's assignment
+  routes it through, never on its historical label.
 """
 
 from __future__ import annotations
@@ -346,6 +348,77 @@ async def test_queue_cap_saturation_scopes_to_its_queue(pg_dsn: str) -> None:
         await cap.release(slot, pod.worker_id, pod.deps.worker_pool)
         claimed_after = await pod.claim([_QUEUE, _QUEUE_ALT], 10)
         assert gated_ids <= {job.id for job in claimed_after}
+
+
+_REPENDED_LABEL = "headroom_repended_label_q"
+
+
+@pytest.mark.parametrize("mode", ["strict_fifo", "round_robin"])
+async def test_queue_cap_fold_damps_re_pended_rows_on_the_routing_queue(
+    pg_dsn: str, mode: str
+) -> None:
+    """A holder actor sitting at the target queue's cap is damped on its
+    RE-PENDED rows too, under both dispatch variants.
+
+    A re-pended row routes through the actor's current assignment, not its
+    historical label, so the queue-cap fold in ``repend_capacity`` must key
+    on the assignment queue: otherwise the holder's re-pended rows are
+    claimed straight into a saturated cap and each churns a consumer slot
+    into a denial. The queue's cap is per (actor, queue), never per actor:
+    a non-holder actor whose rows route through the same queue has no
+    holding there and still makes first-claim progress.
+    """
+    schema = f"headroom_qcap_repend_{mode}_{new_base62()}".lower()
+    async with open_fleet(
+        pg_dsn,
+        schema=schema,
+        pods=("pod-1",),
+        actors=((_SATURATED, _QUEUE), (_HEALTHY, _QUEUE)),
+    ) as fleet:
+        pod = fleet.pod("pod-1")
+        await fleet.fetch(
+            'INSERT INTO "{schema}".queues (name, mode) VALUES ($1, $2) '
+            "ON CONFLICT (name) DO UPDATE SET mode = $2",
+            _QUEUE,
+            mode,
+        )
+        cap = await _held_reservation(
+            fleet,
+            slots=1,
+            name=queue_concurrency_reservation_name(_QUEUE),
+        )
+
+        # The holder runs one job on the queue and takes its only cap slot.
+        (holder_id,) = await fleet.enqueue(1, actor=_SATURATED, queue=_QUEUE)
+        first = await pod.claim([_QUEUE], 4)
+        assert [job.id for job in first] == [holder_id]
+        slot = await cap.acquire(holder_id, pod.worker_id, pod.deps.worker_pool)
+
+        # Both actors' re-pended rows carry a foreign historical label:
+        # only the actor's assignment makes them candidates this round.
+        holder_repended = set(await fleet.enqueue(3, actor=_SATURATED, queue=_REPENDED_LABEL))
+        healthy_repended = set(await fleet.enqueue(2, actor=_HEALTHY, queue=_REPENDED_LABEL))
+        await fleet.fetch(
+            'UPDATE "{schema}".jobs SET assignment_routed = true, '
+            "started_at = clock_timestamp() WHERE id = ANY($1::uuid[])",
+            sorted(holder_repended | healthy_repended),
+        )
+
+        claimed = await pod.claim([_QUEUE], 10)
+        assert {job.id for job in claimed} == healthy_repended, (
+            "a holder actor's re-pended rows were claimed while its queue-cap "
+            "bucket was full: the queue-cap fold in repend_capacity must key "
+            "on the actor's routing queue, and a non-holder actor sharing "
+            "that queue must still make first-claim progress"
+        )
+        assert all(job.queue == _REPENDED_LABEL for job in claimed), (
+            "the claim must keep the re-pended row's historical queue label"
+        )
+
+        # Capacity frees: the damped holder rows flow again, no inversion.
+        await cap.release(slot, pod.worker_id, pod.deps.worker_pool)
+        claimed_after = await pod.claim([_QUEUE], 10)
+        assert holder_repended <= {job.id for job in claimed_after}
 
 
 async def test_queue_cap_fold_covers_the_round_robin_arm(pg_dsn: str) -> None:

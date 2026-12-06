@@ -707,6 +707,15 @@ class InMemoryBackend:
         queue: str = "default",
         metadata: dict[str, object] | None = None,
     ) -> None:
+        """Register one actor configuration row, the mirror of ``actor_config``.
+
+        ``queue`` is the actor's stored routing assignment: dispatch routes
+        re-pended (``assignment_routed``) rows through it, damps their
+        queue-cap headroom against it, and projects it as
+        ``JobRow.claimed_routing_queue`` on claims — the in-memory twin of
+        the PostgreSQL gate's ``actor_config.queue`` read. Only ``metadata``
+        is stored for future use.
+        """
         _register_actor_config(
             self,
             actor=actor,

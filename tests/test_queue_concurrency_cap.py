@@ -10,12 +10,15 @@ All tests use in-memory backends (``FakeClock``-backed ``ConcurrencyReservation`
 """
 
 import asyncio
+import contextlib
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from pydantic import BaseModel
 
 from taskq._ids import new_uuid
+from taskq.backend._protocol import JobFilter, JobId
 from taskq.exceptions import ReservationUnavailable
 from taskq.ratelimit.composition import ReservationHandle
 from taskq.ratelimit.registry import (
@@ -25,7 +28,12 @@ from taskq.ratelimit.registry import (
 )
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.ratelimit.token_bucket import TokenBucket
+from taskq.retry import RetryPolicy
+from taskq.testing.actor import StubActorConfig
 from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing.jobs import make_enqueue_args
+from tests._dispatch_admission import FakeWorkerDeps, QueueObservingHandler, dispatch_claimed_row
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 _RESERVED_PREFIX = QUEUE_CONCURRENCY_PREFIX
@@ -540,6 +548,185 @@ async def test_queue_cap_saturation_snoozes_with_operator_visible_awaiting() -> 
     snooze_call = backend.mark_snoozed_calls[0]
     assert snooze_call["metadata_update"] == {"awaiting": "reservation:taskq:global:queue:orders"}
     assert snooze_call["outcome"] == "reservation_denied"
+
+
+# ── Admission binds the cap to the claim-time routing queue ─────────────
+#
+# A moved actor's re-pended row keeps its historical placement label while
+# dispatch routes it through the actor's current assignment, so the cap it is
+# admitted against is the assignment queue's. Driving the worker's own
+# ``dispatch_one_job`` keeps the whole path real: the prepend, the registry
+# acquire, the denial write, and the release.
+
+_MOVED_ACTOR = "moved_actor"
+_LABEL_QUEUE = "moved_retired_q"
+_TARGET_QUEUE = "moved_assigned_q"
+_LEASE = timedelta(minutes=5)
+
+
+async def test_in_memory_moved_actor_admission_enforces_the_routing_queues_cap() -> None:
+    """After a move, a re-pended job is admitted against its claim-time
+    routing queue's cap, never its historical label's.
+
+    The actor's rows are labelled with the retired queue and route through the
+    new assignment. With the assignment capped at one slot, one run executes,
+    the second is denied against the ASSIGNMENT queue's bucket, the freed slot
+    admits the third, and a saturated cap on the retired label never throttles
+    any of them. The actor keeps seeing the label throughout.
+    """
+    clock = FakeClock(_START)
+    backend = InMemoryBackend(clock=clock)
+    backend.register_actor_config(actor=_MOVED_ACTOR, queue=_LABEL_QUEUE)
+    worker_id = new_uuid()
+    # The WorkerDeps duck type the DI dispatch path reads, Any-typed at the
+    # crossing (the _as_deps pattern). One consumer slot keeps the denial's
+    # local re-probe budget (two attempts per slot) short and deterministic.
+    deps: Any = FakeWorkerDeps(settings_overrides={"TASKQ_MAX_CONCURRENCY": "1"})
+
+    job_ids: list[JobId] = []
+    for _ in range(4):
+        enqueued = await backend.enqueue(
+            make_enqueue_args(actor=_MOVED_ACTOR, queue=_LABEL_QUEUE, scheduled_at=_START)
+        )
+        job_ids.append(enqueued.id)
+
+    running = await backend.dispatch_batch(worker_id, [_LABEL_QUEUE], 10, _LEASE)
+    assert {row.id for row in running} == set(job_ids)
+
+    # The move: the twin's stored assignment is its actor_config row. The
+    # running rows are then handed back through the production re-pend seam,
+    # so each keeps its label and routes through the assignment.
+    backend.register_actor_config(actor=_MOVED_ACTOR, queue=_TARGET_QUEUE)
+    for row in running:
+        outcome = await backend.mark_retry_after(
+            row.id, worker_id, timedelta(0), attempt=row.attempt, claim_epoch=row.claim_epoch
+        )
+        assert outcome == "scheduled"
+
+    registry = RateLimitRegistry()
+    registry.register_queue_cap_reservation(
+        _reservation(
+            queue_concurrency_reservation_name(_TARGET_QUEUE),
+            slots=1,
+            lease=timedelta(minutes=5),
+            clock=clock,
+        )
+    )
+
+    claimed = await backend.dispatch_batch(worker_id, [_TARGET_QUEUE], 10, _LEASE)
+    assert {row.id for row in claimed} == set(job_ids)
+    assert {row.queue for row in claimed} == {_LABEL_QUEUE}
+    assert {row.claimed_routing_queue for row in claimed} == {_TARGET_QUEUE}
+    holder, denied, later, label_capped = claimed
+
+    handler = QueueObservingHandler(hold_job_id=holder.id)
+    holder_task = asyncio.create_task(
+        dispatch_claimed_row(
+            backend=backend,
+            deps=deps,
+            job=holder,
+            worker_id=worker_id,
+            actor_name=_MOVED_ACTOR,
+            actor_queue=_LABEL_QUEUE,
+            handler=handler,
+            registry=registry,
+            clock=clock,
+            actor_config=StubActorConfig(retry=RetryPolicy()),
+        )
+    )
+    try:
+        await asyncio.wait_for(handler.holding.wait(), timeout=10.0)
+
+        denied_outcome = await dispatch_claimed_row(
+            backend=backend,
+            deps=deps,
+            job=denied,
+            worker_id=worker_id,
+            actor_name=_MOVED_ACTOR,
+            actor_queue=_LABEL_QUEUE,
+            handler=handler,
+            registry=registry,
+            clock=clock,
+            actor_config=StubActorConfig(retry=RetryPolicy()),
+        )
+        assert denied_outcome == "scheduled", (
+            "a second job on the capped routing queue must be denied and rescheduled, not run"
+        )
+
+        handler.release.set()
+        holder_outcome = await asyncio.wait_for(holder_task, timeout=10.0)
+        assert holder_outcome == "succeeded"
+    finally:
+        if not holder_task.done():
+            handler.release.set()
+            holder_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await holder_task
+
+    stored_denied = await backend.get(denied.id)
+    assert stored_denied is not None
+    assert stored_denied.metadata.get("awaiting") == (
+        f"reservation:{queue_concurrency_reservation_name(_TARGET_QUEUE)}"
+    ), (
+        "the denial must name the ROUTING queue's cap bucket; naming the "
+        "retired label's bucket is the queue-cap bypass this pins"
+    )
+    assert stored_denied.rate_limit_blocked_count == 1
+
+    later_outcome = await dispatch_claimed_row(
+        backend=backend,
+        deps=deps,
+        job=later,
+        worker_id=worker_id,
+        actor_name=_MOVED_ACTOR,
+        actor_queue=_LABEL_QUEUE,
+        handler=handler,
+        registry=registry,
+        clock=clock,
+        actor_config=StubActorConfig(retry=RetryPolicy()),
+    )
+    assert later_outcome == "succeeded"
+
+    # A tight, saturated cap on the retired label must not throttle a row
+    # that routes through the assignment.
+    retired_cap = _reservation(
+        queue_concurrency_reservation_name(_LABEL_QUEUE),
+        slots=1,
+        lease=timedelta(minutes=5),
+        clock=clock,
+    )
+    registry.register_queue_cap_reservation(retired_cap)
+    await retired_cap.acquire(new_uuid(), new_uuid())
+    label_capped_outcome = await dispatch_claimed_row(
+        backend=backend,
+        deps=deps,
+        job=label_capped,
+        worker_id=worker_id,
+        actor_name=_MOVED_ACTOR,
+        actor_queue=_LABEL_QUEUE,
+        handler=handler,
+        registry=registry,
+        clock=clock,
+        actor_config=StubActorConfig(retry=RetryPolicy()),
+    )
+    assert label_capped_outcome == "succeeded", (
+        "a saturated cap on the retired label throttled a row routed through "
+        "the actor's current assignment"
+    )
+
+    assert handler.peak == 1, (
+        f"{handler.peak} moved-actor jobs ran concurrently against {_TARGET_QUEUE!r}'s one-slot cap"
+    )
+    assert set(handler.observed_queue) == {holder.id, later.id, label_capped.id}
+    assert set(handler.observed_queue.values()) == {_LABEL_QUEUE}, (
+        "the job context must keep the row's historical queue label"
+    )
+    assert {
+        row.queue for row in await backend.list_jobs(JobFilter(actor=_MOVED_ACTOR, limit=10))
+    } == {_LABEL_QUEUE}, (
+        "the stored rows' queue label is the immutable historical placement "
+        "and must never be rewritten by dispatch or admission"
+    )
 
 
 # ── Reserved prefix protection (Fix 2) ──────────────────────────────

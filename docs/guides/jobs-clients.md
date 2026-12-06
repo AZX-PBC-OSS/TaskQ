@@ -309,6 +309,10 @@ queue that will claim the row. The queue that **will** claim it is the actor's c
 assignment: the same routing queue the stranded-jobs detectors and the queues overview group
 by.
 
+Fleet-wide queue-cap admission follows that same claim-time routing queue: the cap a re-pended
+row is admitted against is its actor's current assignment's cap, never the historical label's —
+see [Rate Limiting: At dispatch time](rate-limiting.md#at-dispatch-time) for the full rule.
+
 Concretely: `enqueue(ref, payload, queue="gpu")` for an actor whose home queue is `default` puts
 the first attempt in front of `gpu` consumers, and, if that attempt fails, the retry is
 claimable by `default` consumers only. The override is **not** a durable affinity: it does not

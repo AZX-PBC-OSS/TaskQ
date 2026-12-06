@@ -203,11 +203,12 @@ oversample factor, the same best-effort doctrine the cap-gated running
 count in per_actor_capacity documents for max_concurrent, and
 self-corrects on the next round when the over-claimed jobs fill the
 slots. Static buckets ride the
-per-actor fold directly. Queue-cap buckets ride it scoped to the queue
-being probed (``queue_cap_headroom``, folded into each candidates
-lateral's per-(actor, queue) admission LIMIT), a fleet-wide queue
-cap binds per queue, so queue X's saturation must not zero the same
-actor's admission on queue Y. Keyed buckets ride NOTHING here,
+per-actor fold directly. Queue-cap buckets ride it scoped to the routing
+queue: ``queue_cap_headroom`` folds into each label-routed candidates
+lateral's per-(actor, queue) admission LIMIT and into repend_capacity on
+the actor's assignment queue. A fleet-wide queue cap binds per queue, so
+queue X's saturation must not zero the same actor's admission on queue Y.
+Keyed buckets ride NOTHING here,
 deliberately: their concrete names are payload-derived per job and
 resolvable only in-process, so the claim cannot know which key a
 pending row needs, one saturated tenant must not block every other
@@ -324,7 +325,7 @@ logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 # Filter does not let a LIMIT stop a scan. A standing held backlog that sorts
 # ahead of the routable rows is therefore visited and discarded on every
 # round, and the statement's row work is proportional to that held backlog,
-# not to the round's bound. That is the accepted trade of issue #748 (the
+# not to the round's bound. That is the accepted trade this fence makes (the
 # fence is what stops a stamped row being re-claimed), measured by
 # tests/test_dispatch_fence_hold_backlog_depth.py; the depth contract holds
 # for the population the depth oracles seed (vanilla and routable rows).
@@ -870,7 +871,7 @@ capped_running AS MATERIALIZED (
               ELSE (SELECT count(*) FROM "{schema}".jobs rj
                     WHERE rj.actor = live.actor
                       AND rj.status = 'running')
-                   -- #747: a flow ROOT is a cache, never work (the fence's
+                   -- A flow ROOT is a cache, never work (the fence's
                    -- ROOT-MARKER leg), so it holds no unit of the cap. Every
                    -- root the engine writes lives on 'wf' (FlowEntryShim.actor).
                    -- Uncorrelated on purpose: an InitPlan is priced once per
@@ -1272,24 +1273,29 @@ repend_capacity AS (
   SELECT
     base.actor,
     base.max_concurrent,
-    -- The same reservation-headroom fold as per_actor_capacity (STATIC
-    -- half only): a re-pended row of a reservation-saturated actor (a
-    -- denied job coming back through the snooze/promote path routes
-    -- here by its assignment_routed marker) is no more runnable than a
-    -- producer-placed one, claiming it would churn a consumer slot
-    -- into another denial. The queue-cap half is deliberately NOT
-    -- folded here: this arm's rows carry any queue label (the marker
-    -- population is label-agnostic), and the queue-cap acquire that
-    -- decides each row post-claim uses that row's OWN label: no
-    -- single queue's cap could gate the arm without gating rows it
-    -- does not bind. The post-claim acquire stays the authority for
-    -- that half; the damper for re-pended rows is the static fold.
-    LEAST(base.residual, rh.headroom) AS residual,
+    -- The same reservation-headroom fold as per_actor_capacity, plus the
+    -- matching queue-cap fold on the actor's CURRENT assignment
+    -- (``base.routing_queue`` = ``ac.queue``): every row of this arm
+    -- routes through that assignment, so the cap the consumer will
+    -- acquire against post-claim is the assignment queue's, never the
+    -- historical label the row still carries. Folding it here keeps a
+    -- holder actor's re-pended rows from churning consumer slots into
+    -- denials on a saturated target queue. Both folds are dampers; the
+    -- consumer's post-claim acquire on ``claimed_routing_queue`` stays
+    -- the admission authority, and NULL headroom (no live holding) is
+    -- ignored by LEAST, so a first claim is never gated.
+    LEAST(
+      base.residual,
+      rh.headroom,
+      (SELECT qc.headroom FROM queue_cap_headroom qc
+        WHERE qc.actor = base.actor AND qc.queue = base.routing_queue)
+    ) AS residual,
     base.actor_claimed_at
   FROM (
     SELECT
       ta.actor,
       ac.max_concurrent,
+      ac.queue AS routing_queue,
       CASE WHEN ac.max_concurrent IS NULL
            THEN (SELECT limit_n FROM params)
            ELSE GREATEST(
@@ -1655,7 +1661,20 @@ WHERE j.id = ANY(ARRAY(SELECT id FROM eligible))
   AND j.status = 'pending'
   AND j.deps_pending = 0
 __WF_FENCE_J__
-RETURNING j.*;
+-- The claim-time routing queue: the queue this row is actually routed
+-- through, resolved once here so the consumer's admission gate reads a
+-- projection instead of re-resolving the actor's assignment (a worker
+-- holds caps only for its own subscribed queues). A re-pended row
+-- follows the actor's CURRENT assignment; its own label stays the
+-- immutable historical placement label. The correlated probe is a
+-- primary-key lookup and CASE evaluates only the selected arm, so
+-- producer-placed rows pay none and re-pended rows pay at most one per
+-- claimed row. The InitPlan UPDATE shape above is untouched.
+RETURNING j.*,
+  CASE WHEN j.assignment_routed THEN COALESCE(
+    (SELECT ac.queue FROM "{schema}".actor_config ac WHERE ac.actor = j.actor),
+    j.queue
+  ) ELSE j.queue END AS claimed_routing_queue;
 """
 
 # Round-robin cohort enumeration: a recursive loose index scan over the
@@ -2299,7 +2318,7 @@ DISPATCH_ROUND_ROBIN_SQL: str = _render_dispatch_sql(
 # probe is a LIMIT-1 index read that stops at the first matching entry,
 # so the probe's work is bounded by registered actors x round queues,
 # never by backlog depth, except standing held rows (pending, due when
-# untimed), which the fence filters after a heap visit (issue #748). The
+# untimed), which the fence filters after a heap visit. The
 # inner probes carry no ORDER BY: any
 # single matching row answers the question, so the cheapest first match
 # is the correct one.

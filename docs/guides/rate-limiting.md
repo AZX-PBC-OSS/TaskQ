@@ -399,15 +399,18 @@ either. The leader reconciles every stored queue in bounded rotation batches; se
 
 ### At dispatch time
 
-If a job's queue has a registered cap, the worker prepends that reservation to the job's
-acquire list before running the actor, transparent to actor code, no `@actor` argument
-needed. This is the "implicit, not per-actor opt-in" behavior the issue asked for.
+If a job's claim-time routing queue has a registered cap, the worker prepends that
+reservation to the job's acquire list before running the actor, transparent to actor code,
+no `@actor` argument needed. For a producer-placed row, the routing queue is its `jobs.queue`
+label. For a re-pended row whose actor has moved queues, it is the actor's current assignment;
+the historical label remains on the row and in the job context, logs, and metrics, but its cap
+does not govern admission.
 
-The claim's reservation-headroom gate also reads queue-cap occupancy, but scoped per queue:
-an actor whose running jobs hold a queue's cap slots is admitted nothing **on that queue**
-while the cap bucket is full, while its claims on every other queue flow untouched. An actor
-holding nothing in the cap bucket is never gated by it (the first-claim doctrine:
-post-claim acquire stays the admission authority).
+The claim's reservation-headroom gate also reads queue-cap occupancy, scoped to the same
+routing queue: an actor whose running jobs hold a queue's cap slots is admitted nothing **on
+that queue** while the cap bucket is full, while its claims on every other queue flow
+untouched. An actor holding nothing in the cap bucket is never gated by it (the first-claim
+doctrine: post-claim acquire stays the admission authority).
 
 #### Workflow rows honor the same cap (the one-mechanism law)
 

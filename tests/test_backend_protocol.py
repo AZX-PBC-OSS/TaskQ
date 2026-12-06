@@ -663,19 +663,10 @@ class TestJobRowRoundTrip:
         assert flds["status"].type is JobStatus
 
     def test_field_count(self) -> None:
-        # field list + tags + the two denial/snooze counters
-        # (snooze_count, rate_limit_blocked_count) + the interrupt counter
-        # (interrupt_count) + the claim-epoch fence (claim_epoch, the
-        # non-saturating claim identity the terminal writes fence on) +
-        # the four retry-curve scalars read back off
-        # the jobs row (retry_base/retry_cap/retry_backoff/retry_jitter -
-        # the reclaim sweep's policy source) + the assignment-routed
-        # marker (re-pend routing by the actor's stored assignment) +
-        # the archive-tier marker (archived, issue #314's jobs-then-
-        # archive read fallback) + the fan-out ledger (parent_id, LIB-2
-        # issue #670: the enqueuing parent's job id, a plain column, no
-        # FK — see 01.00.23_01_pre_jobs_parent_id.sql).
-        expected = 49
+        # Includes the claim-epoch fence, retry-curve scalars,
+        # assignment-routed marker, archive-tier marker, fan-out parent
+        # ledger, and claim-scoped routing queue.
+        expected = 50
         assert len(fields(JobRow)) == expected
 
     def test_frozen(self) -> None:

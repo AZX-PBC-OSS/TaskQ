@@ -127,6 +127,7 @@ async def test_backend_get_returns_the_archived_row(
     assert row.id == job_id
     assert row.status == "succeeded"
     assert row.archived is True
+    assert row.claimed_routing_queue is None
 
 
 @pytest.mark.integration

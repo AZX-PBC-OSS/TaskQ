@@ -41,15 +41,26 @@ admits and which it defers - is the observable both backends owe each
 other, and it is exactly what each divergence changed. The registry in
 ``tests/test_backend_semantic_parity_registry.py`` walks the two backends'
 shared surface so the next divergence fails on arrival.
+
+The same equivalence is owed at the claim-time routing seam: a re-pended
+row keeps its historical label and routes through the actor's current
+assignment, so both backends must project the same claim-scoped
+``claimed_routing_queue`` (and leave it ``None`` on every non-claim read)
+while damping a holder actor's re-pended claims on a saturated
+assignment-queue cap.
 """
 
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 import pytest
 
 from taskq._ids import new_job_id, new_uuid
-from taskq.backend._protocol import EnqueueArgs, JobFilter, JobId, JobRow
+from taskq.actor_config_ops import move_actor_queue
+from taskq.backend._protocol import Backend, EnqueueArgs, JobFilter, JobId, JobRow
+from taskq.ratelimit.registry import queue_concurrency_reservation_name
+from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.testing._runner import set_queue_mode
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
@@ -963,3 +974,414 @@ async def test_paused_queue_claims_nothing_on_either_backend(
         "claims on both backends; a twin that still dispatches its rows is "
         "greener than production."
     )
+
+
+# ── Claim-time routing queue: projection, labels, and the routing cap ──
+#
+# A re-pended (``assignment_routed``) row keeps its historical placement
+# label and routes through the actor's current assignment. Both backends owe
+# the same claim-scoped ``claimed_routing_queue`` projection for it and for a
+# producer-placed row, and both owe the same claim-time damping of a holder
+# actor's re-pended rows on a saturated assignment-queue cap.
+
+
+async def _claim_rows(
+    backend: Backend,
+    args_list: list[EnqueueArgs],
+    *,
+    queue: str,
+    worker_id: UUID,
+) -> list[JobRow]:
+    """Enqueue *args_list* and claim them from *queue* - the state a worker
+    leaves behind before its rows either finish or are handed back."""
+    for args in args_list:
+        await backend.enqueue(args)
+    claimed = await backend.dispatch_batch(worker_id, [queue], len(args_list), _LEASE)
+    assert {row.id for row in claimed} == {args.id for args in args_list}, (
+        "setup: the claim round must take every seeded row"
+    )
+    return claimed
+
+
+async def _hand_back(
+    backend: Backend,
+    rows: list[JobRow],
+    *,
+    worker_id: UUID,
+    label_queue: str,
+) -> None:
+    """Return *rows* to the pending pool through the production re-pend
+    seam: each keeps *label_queue* and now routes by the actor's assignment."""
+    for row in rows:
+        outcome = await backend.mark_retry_after(
+            row.id, worker_id, timedelta(0), attempt=row.attempt, claim_epoch=row.claim_epoch
+        )
+        assert outcome == "scheduled", (
+            f"setup: the hand-back must reschedule the row, got {outcome}"
+        )
+        stored = await backend.get(row.id)
+        assert stored is not None and stored.status == "pending"
+        assert stored.queue == label_queue, "a re-pend keeps the historical placement label"
+        assert stored.assignment_routed, "a re-pend routes by the actor's current assignment"
+
+
+async def test_claim_routing_queue_projection_matches_pg(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """``dispatch_batch`` projects the same claim-time routing queue on both
+    backends, and neither stores it.
+
+    A moved actor's re-pended rows carry the retired label and route through
+    the new assignment; a producer-placed row routes by its own label, which
+    for a post-move stray is neither the label nor the assignment. Both
+    backends must agree on the claimed set, on each row's untouched ``queue``,
+    on each row's ``claimed_routing_queue``, and on leaving the projection
+    ``None`` on ``get``/``list`` - the claim-scoped half of the contract.
+    """
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_routing_projection"
+    label_queue = "parity_routing_label"
+    target_queue = "parity_routing_target"
+    stray_queue = "parity_routing_stray"
+    pg_worker = new_uuid()
+    mem_worker = new_uuid()
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING JobsApp shim; WorkerDeps has worker_pool at runtime.
+        for queue in (label_queue, target_queue, stray_queue):
+            await _setup_pg_queue(conn, schema, queue, "strict_fifo")
+        await _ensure_pg_actor(conn, schema, actor, queue=label_queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    mem_backend.register_actor_config(actor=actor, queue=label_queue)
+
+    # The rows that will become the moved tail: claimed while the actor still
+    # lived on the label queue, so they are running when the move lands.
+    moved_args = [_args(job_id=new_job_id(), actor=actor, queue=label_queue) for _ in range(2)]
+    pg_running = await _claim_rows(pg_backend, moved_args, queue=label_queue, worker_id=pg_worker)
+    mem_running = await _claim_rows(
+        mem_backend, moved_args, queue=label_queue, worker_id=mem_worker
+    )
+
+    # The move: PostgreSQL through the operator seam, the twin through the
+    # registry row that is its stored actor_config assignment.
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: see above.
+        await move_actor_queue(conn, actor, target_queue, schema=schema)
+    mem_backend.register_actor_config(actor=actor, queue=target_queue)
+
+    await _hand_back(pg_backend, pg_running, worker_id=pg_worker, label_queue=label_queue)
+    await _hand_back(mem_backend, mem_running, worker_id=mem_worker, label_queue=label_queue)
+
+    placed_args = [_args(job_id=new_job_id(), actor=actor, queue=target_queue) for _ in range(2)]
+    stray_args = [_args(job_id=new_job_id(), actor=actor, queue=stray_queue) for _ in range(2)]
+    for args in placed_args + stray_args:
+        await pg_backend.enqueue(args)
+        await mem_backend.enqueue(args)
+
+    # A producer-placed row routes by its own label; the moved tail routes
+    # through the assignment, which is where the two projections diverge.
+    routing = {args.id: args.queue for args in moved_args + placed_args + stray_args}
+    expected_routing = {
+        **{args.id: target_queue for args in moved_args + placed_args},
+        **{args.id: stray_queue for args in stray_args},
+    }
+    all_ids = set(routing)
+    queues = [target_queue, stray_queue]
+    pg_claimed = await pg_backend.dispatch_batch(new_uuid(), queues, 20, _LEASE)
+    mem_claimed = await mem_backend.dispatch_batch(new_uuid(), queues, 20, _LEASE)
+
+    pg_by_id = {row.id: row for row in pg_claimed}
+    assert set(pg_by_id) == all_ids, (
+        "PostgreSQL (production) did not claim the moved tail beside the "
+        f"producer-placed rows: claimed {sorted(map(str, pg_by_id))}. The "
+        "parity oracle itself is wrong - re-derive it before trusting the "
+        "InMemory comparison."
+    )
+    for job_id, row in pg_by_id.items():
+        assert row.queue == routing[job_id], (
+            "PostgreSQL (production) rewrote a row's historical placement label"
+        )
+        assert row.claimed_routing_queue == expected_routing[job_id], (
+            "PostgreSQL (production) projected the wrong claim-time routing "
+            f"queue for {job_id}: expected {expected_routing[job_id]!r}, got "
+            f"{row.claimed_routing_queue!r}"
+        )
+
+    mem_by_id = {row.id: row for row in mem_claimed}
+    assert set(mem_by_id) == set(pg_by_id), (
+        "InMemoryBackend and PostgresBackend selected different rows from the "
+        f"same moved-actor job set: PG claimed {len(pg_by_id)} row(s), "
+        f"InMemory claimed {len(mem_by_id)}"
+    )
+    for job_id, pg_row in pg_by_id.items():
+        mem_row = mem_by_id[job_id]
+        assert (mem_row.queue, mem_row.claimed_routing_queue) == (
+            pg_row.queue,
+            pg_row.claimed_routing_queue,
+        ), (
+            "InMemoryBackend diverged on the claim-time routing projection for "
+            f"{job_id}: PG returned (queue={pg_row.queue!r}, "
+            f"claimed_routing_queue={pg_row.claimed_routing_queue!r}), InMemory "
+            f"returned (queue={mem_row.queue!r}, "
+            f"claimed_routing_queue={mem_row.claimed_routing_queue!r}). A "
+            "re-pended row routes through the actor's assignment while a "
+            "producer-placed row routes by its own label"
+        )
+
+    # The projection is claim-scoped: no non-claim read may fabricate it, and
+    # no read may have rewritten the historical label.
+    for job_id, pg_row in pg_by_id.items():
+        pg_read = await pg_backend.get(job_id)
+        mem_read = await mem_backend.get(job_id)
+        assert pg_read is not None and mem_read is not None
+        assert pg_read.queue == pg_row.queue
+        assert pg_read.claimed_routing_queue is None, (
+            "PostgreSQL (production) fabricated a routing queue on a non-claim "
+            "read; get() is not claim-scoped"
+        )
+        assert mem_read.claimed_routing_queue is None, (
+            "InMemoryBackend stored the claim-time routing projection: get() "
+            f"returned {mem_read.claimed_routing_queue!r} for {job_id}, so a "
+            "pending re-pended row reads back as routed before any claim"
+        )
+        assert mem_read.queue == pg_read.queue
+
+    pg_listed = await pg_backend.list_jobs(JobFilter(actor=actor, limit=20))
+    mem_listed = await mem_backend.list_jobs(JobFilter(actor=actor, limit=20))
+    assert len(pg_listed) == len(all_ids)
+    assert all(row.claimed_routing_queue is None for row in pg_listed)
+    assert all(row.claimed_routing_queue is None for row in mem_listed), (
+        "InMemoryBackend's list_jobs fabricated a claim-time routing projection"
+    )
+
+
+@pytest.mark.parametrize("mode", ["strict_fifo", "round_robin"])
+async def test_saturated_routing_queue_cap_damps_repended_claims_identically(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+    mode: str,
+) -> None:
+    """A holder actor's re-pended rows are damped on its assignment queue's
+    saturated cap on both backends, and released identically.
+
+    The holder's rows route through ``target_queue`` while carrying the
+    retired label; one of them holds the target's only cap slot. Neither
+    backend may claim the holder's tail while that slot is live, both must
+    still claim a non-holder actor's re-pended rows on the same queue, and
+    both must claim the damped tail once the slot frees. Both dispatch
+    variants carry the fold, so the pin runs under each.
+    """
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    holder = "parity_routing_cap_holder"
+    healthy = "parity_routing_cap_healthy"
+    label_queue = f"parity_cap_label_{mode}"
+    target_queue = f"parity_cap_target_{mode}"
+    pg_worker = new_uuid()
+    mem_worker = new_uuid()
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING JobsApp shim; WorkerDeps has worker_pool at runtime.
+        for queue in (label_queue, target_queue):
+            await _setup_pg_queue(conn, schema, queue, mode)
+        # The holder still lives on the label queue when it takes the cap
+        # slot; the healthy actor is already assigned to the target.
+        await _ensure_pg_actor(conn, schema, holder, queue=label_queue)
+        await _ensure_pg_actor(conn, schema, healthy, queue=target_queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    for queue in (label_queue, target_queue):
+        set_queue_mode(mem_backend, queue, mode)
+    mem_backend.register_actor_config(actor=holder, queue=label_queue)
+    mem_backend.register_actor_config(actor=healthy, queue=target_queue)
+
+    holder_args = [_args(job_id=new_job_id(), actor=holder, queue=label_queue) for _ in range(3)]
+    healthy_args = [_args(job_id=new_job_id(), actor=healthy, queue=label_queue) for _ in range(2)]
+    pg_holder_running = await _claim_rows(
+        pg_backend, holder_args, queue=label_queue, worker_id=pg_worker
+    )
+    mem_holder_running = await _claim_rows(
+        mem_backend, holder_args, queue=label_queue, worker_id=mem_worker
+    )
+    pg_healthy_running = await _claim_rows(
+        pg_backend, healthy_args, queue=label_queue, worker_id=pg_worker
+    )
+    mem_healthy_running = await _claim_rows(
+        mem_backend, healthy_args, queue=label_queue, worker_id=mem_worker
+    )
+
+    # The target's only cap slot is held by one of the holder's running rows.
+    cap_bucket = queue_concurrency_reservation_name(target_queue)
+    pg_cap = ConcurrencyReservation(
+        name=cap_bucket,
+        slots=1,
+        lease=timedelta(minutes=10),
+        schema=schema,
+    )
+    pg_pool = clean_jobs_app.deps.worker_pool  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING JobsApp shim; the real WorkerDeps pool is what the reservation statements run on.
+    await pg_cap.ensure_slots(pg_pool)
+    pg_slot = await pg_cap.acquire(
+        pg_holder_running[0].id,
+        pg_worker,
+        pg_pool,
+    )
+    mem_table = mem_backend.slot_table
+    mem_table.ensure_slots(cap_bucket, 1)
+    mem_slot = mem_table.acquire(
+        cap_bucket,
+        mem_holder_running[0].id,
+        mem_worker,
+        timedelta(minutes=10),
+        _IN_MEMORY_NOW,
+    )
+    assert mem_slot >= 0
+
+    # The move lands while the holder's rows run, then both populations are
+    # handed back: every row routes through the target from here on while
+    # still carrying the retired label.
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: see above.
+        await move_actor_queue(conn, holder, target_queue, schema=schema)
+    mem_backend.register_actor_config(actor=holder, queue=target_queue)
+    await _hand_back(pg_backend, pg_holder_running, worker_id=pg_worker, label_queue=label_queue)
+    await _hand_back(mem_backend, mem_holder_running, worker_id=mem_worker, label_queue=label_queue)
+    await _hand_back(pg_backend, pg_healthy_running, worker_id=pg_worker, label_queue=label_queue)
+    await _hand_back(
+        mem_backend, mem_healthy_running, worker_id=mem_worker, label_queue=label_queue
+    )
+
+    holder_ids = {args.id for args in holder_args}
+    healthy_ids = {args.id for args in healthy_args}
+    pg_claimed = await pg_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+    mem_claimed = await mem_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+
+    assert {row.id for row in pg_claimed} == healthy_ids, (
+        "PostgreSQL (production) claimed a holder actor's re-pended row into "
+        "its saturated assignment-queue cap, or skipped the non-holder "
+        "actor's: the repend_capacity fold must damp the holder on the "
+        "routing queue only"
+    )
+    assert {row.id for row in mem_claimed} == {row.id for row in pg_claimed}, (
+        "InMemoryBackend diverged from PostgresBackend on the re-pended "
+        f"queue-cap damper: PG claimed {len(pg_claimed)} row(s), InMemory "
+        f"claimed {len(mem_claimed)}. A holder actor sitting at its "
+        "assignment queue's cap must be damped there in both backends, and "
+        "a non-holder actor sharing the queue must still take first claims"
+    )
+    for rows in (pg_claimed, mem_claimed):
+        for row in rows:
+            assert row.queue == label_queue, "a re-pended row keeps its historical label"
+            assert row.claimed_routing_queue == target_queue, (
+                "a claimed re-pended row must project its claim-time routing queue"
+            )
+
+    # Capacity frees: both backends claim the damped tail, no inversion.
+    await pg_cap.release(pg_slot, pg_worker, pg_pool)
+    assert mem_table.release(cap_bucket, mem_slot, mem_worker)
+    pg_after = await pg_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+    mem_after = await mem_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+    assert {row.id for row in pg_after} == holder_ids
+    assert {row.id for row in mem_after} == {row.id for row in pg_after}, (
+        "InMemoryBackend diverged from PostgresBackend after the cap slot "
+        f"freed: PG claimed {len(pg_after)} damped row(s), InMemory claimed "
+        f"{len(mem_after)}"
+    )
+
+
+@pytest.mark.parametrize("mode", ["strict_fifo", "round_robin"])
+async def test_partial_routing_queue_headroom_bounds_repended_claims_identically(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+    mode: str,
+) -> None:
+    """One free slot admits one oversampled re-pended candidate window.
+
+    The holder remains running with one of two routing-queue slots occupied.
+    Its four pending re-pended rows share one fairness cohort, so both backends
+    must admit exactly ``headroom * dispatch_oversample`` (two), neither clamp
+    partial capacity to zero nor claim the whole tail.
+    """
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_routing_partial_holder"
+    label_queue = f"parity_partial_label_{mode}"
+    target_queue = f"parity_partial_target_{mode}"
+    pg_worker = new_uuid()
+    mem_worker = new_uuid()
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING JobsApp shim; WorkerDeps has worker_pool at runtime.
+        for queue in (label_queue, target_queue):
+            await _setup_pg_queue(conn, schema, queue, mode)
+        await _ensure_pg_actor(conn, schema, actor, queue=label_queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    for queue in (label_queue, target_queue):
+        set_queue_mode(mem_backend, queue, mode)
+    mem_backend.register_actor_config(actor=actor, queue=label_queue)
+
+    args_list = [_args(job_id=new_job_id(), actor=actor, queue=label_queue) for _ in range(5)]
+    pg_running = await _claim_rows(pg_backend, args_list, queue=label_queue, worker_id=pg_worker)
+    mem_running = await _claim_rows(mem_backend, args_list, queue=label_queue, worker_id=mem_worker)
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: see above.
+        await move_actor_queue(conn, actor, target_queue, schema=schema)
+    mem_backend.register_actor_config(actor=actor, queue=target_queue)
+    await _hand_back(pg_backend, pg_running, worker_id=pg_worker, label_queue=label_queue)
+    await _hand_back(mem_backend, mem_running, worker_id=mem_worker, label_queue=label_queue)
+
+    # Reclaim the moved tail through its assignment, then leave one row running
+    # as the cap holder and hand the other four back for the measured round.
+    pg_routed = await pg_backend.dispatch_batch(pg_worker, [target_queue], 10, _LEASE)
+    mem_routed = await mem_backend.dispatch_batch(mem_worker, [target_queue], 10, _LEASE)
+    assert (
+        {row.id for row in pg_routed}
+        == {row.id for row in mem_routed}
+        == {args.id for args in args_list}
+    )
+    holder_id = args_list[0].id
+    await _hand_back(
+        pg_backend,
+        [row for row in pg_routed if row.id != holder_id],
+        worker_id=pg_worker,
+        label_queue=label_queue,
+    )
+    await _hand_back(
+        mem_backend,
+        [row for row in mem_routed if row.id != holder_id],
+        worker_id=mem_worker,
+        label_queue=label_queue,
+    )
+
+    cap_bucket = queue_concurrency_reservation_name(target_queue)
+    pg_cap = ConcurrencyReservation(
+        name=cap_bucket,
+        slots=2,
+        lease=timedelta(minutes=10),
+        schema=schema,
+    )
+    pg_pool = clean_jobs_app.deps.worker_pool  # type: ignore[union-attr]  # Why: the real WorkerDeps pool is what the reservation statements run on.
+    await pg_cap.ensure_slots(pg_pool)
+    pg_slot = await pg_cap.acquire(holder_id, pg_worker, pg_pool)
+    mem_table = mem_backend.slot_table
+    mem_table.ensure_slots(cap_bucket, 2)
+    mem_slot = mem_table.acquire(
+        cap_bucket,
+        holder_id,
+        mem_worker,
+        timedelta(minutes=10),
+        _IN_MEMORY_NOW,
+    )
+    assert mem_slot >= 0
+
+    pg_claimed = await pg_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+    mem_claimed = await mem_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+
+    assert len(pg_claimed) == 2, (
+        "PostgreSQL must bound the holder's one-cohort re-pended window to "
+        "one free slot times the default oversample of two"
+    )
+    assert {row.id for row in mem_claimed} == {row.id for row in pg_claimed}
+    for rows in (pg_claimed, mem_claimed):
+        assert all(row.queue == label_queue for row in rows)
+        assert all(row.claimed_routing_queue == target_queue for row in rows)
+
+    await pg_cap.release(pg_slot, pg_worker, pg_pool)
+    assert mem_table.release(cap_bucket, mem_slot, mem_worker)
