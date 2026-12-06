@@ -831,8 +831,15 @@ async def dispatch_one_job(
                         # Fleet-wide per-queue concurrency cap (see
                         # _effective_reservations): O(1) membership test, no
                         # per-job dict/list copies on the no-cap fast path.
+                        # The cap binds to the queue the row was ROUTED
+                        # through at claim time: after a queue move a
+                        # re-pended row keeps its historical label for the
+                        # audit trail but runs under the actor's current
+                        # queue's cap. The label stays what the actor,
+                        # logs, and metrics see.
+                        admission_queue = job.claimed_routing_queue or job.queue
                         effective_reservations = _effective_reservations(
-                            actor_ref.reservations, job.queue, rl_registry
+                            actor_ref.reservations, admission_queue, rl_registry
                         )
 
                         result = await consume_one_job(

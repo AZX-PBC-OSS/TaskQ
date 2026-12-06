@@ -345,6 +345,22 @@ def test_scalar_payload_decodes_verbatim_through_the_row_decode() -> None:
     assert _job_row_from_record(null_rec).payload == {}  # pyright: ignore[reportArgumentType]  # Why: SQL NULL keeps its empty-dict normalization.
 
 
+def test_claim_scoped_routing_queue_decodes_only_when_projected() -> None:
+    """``claimed_routing_queue`` is a claim-scoped synthetic column: the
+    dispatch claim's RETURNING projects it, every ordinary
+    ``SELECT */RETURNING *`` read does not, and both shapes decode.
+
+    Pinning the absent-key arm is the point: the adapter reads the column
+    conditionally, so a get/list/enqueue record (no such key) decodes to
+    None rather than raising KeyError and failing the read.
+    """
+    plain = _record()
+    assert _job_row_from_record(plain).claimed_routing_queue is None  # pyright: ignore[reportArgumentType]  # Why: duck-typed dict, see above.
+
+    routed = _record(claimed_routing_queue="target_queue")
+    assert _job_row_from_record(routed).claimed_routing_queue == "target_queue"  # pyright: ignore[reportArgumentType]  # Why: duck-typed dict, see above.
+
+
 # ── the claim path: fail-visible per row, round ticks on ─────────────
 
 

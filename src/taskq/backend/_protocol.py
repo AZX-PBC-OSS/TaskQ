@@ -1186,6 +1186,19 @@ class JobRow:
     default: rows materialised before the column existed read None, as
     does every row enqueued outside a parent context.
     """
+    claimed_routing_queue: str | None = None
+    """The queue a claimed row was ROUTED through: the actor's stored
+    assignment for a re-pended (``assignment_routed``) row, the row's own
+    ``queue`` label otherwise.  Claim-scoped, not a column: only a
+    ``dispatch_batch`` round projects it, and every other read (``get``,
+    ``list``, the archive fallback, ``enqueue``) leaves it None.
+    Consumers resolve their admission queue as
+    ``claimed_routing_queue or queue``; ``queue`` remains the immutable
+    historical first-placement label everywhere else (job context, logs,
+    metrics, claim-cursor advancement). Trailing default: a row read
+    outside a claim carries no routing projection and falls back to its
+    label.
+    """
 
 
 @dataclass(frozen=True, slots=True)

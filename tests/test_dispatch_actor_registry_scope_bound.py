@@ -139,9 +139,7 @@ def _actor_config_scan_work(plan: dict[str, Any]) -> float:
     )
 
 
-async def _explain_row_work(
-    conn: asyncpg.Connection, sql: str, worker_id: UUID
-) -> tuple[float, int, list[tuple[float, str]], float]:
+async def _explain_dispatch(conn: asyncpg.Connection, sql: str, worker_id: UUID) -> dict[str, Any]:
     rows = await conn.fetch(
         f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}",
         list(_POLLED_QUEUES),
@@ -152,7 +150,13 @@ async def _explain_row_work(
     )
     raw = rows[0]["QUERY PLAN"]
     document: Any = json.loads(raw) if isinstance(raw, str) else raw
-    top: dict[str, Any] = document[0]
+    return document[0]
+
+
+async def _explain_row_work(
+    conn: asyncpg.Connection, sql: str, worker_id: UUID
+) -> tuple[float, int, list[tuple[float, str]], float]:
+    top = await _explain_dispatch(conn, sql, worker_id)
     plan: dict[str, Any] = top["Plan"]
     execution_ms = float(top["Execution Time"])
     buffers = int(plan.get("Shared Hit Blocks", 0) or 0) + int(
@@ -218,5 +222,54 @@ async def test_dispatch_round_cost_is_scoped_to_registered_actor_count(
             f"{buffers_by_size[_REGISTRY_SIZES[-1]]}. A dispatch round must probe "
             "actor_config for its own actors, never scan the whole registry."
         )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize(("variant", "sql"), _VARIANTS, ids=[v for v, _ in _VARIANTS])
+async def test_claim_routing_projection_uses_one_bounded_probe_per_routed_claim(
+    pg_dsn: str, registry_schema: str, variant: str, sql: str
+) -> None:
+    """The claim projection is inert for producer-placed rows and performs
+    exactly one primary-key probe for each claimed assignment-routed row."""
+    rendered = sql.format(schema=registry_schema)
+    worker_id = new_uuid()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        for routed in (False, True):
+            await _seed(conn, registry_schema, _REGISTRY_SIZES[-1])
+            if routed:
+                await conn.execute(f'UPDATE "{registry_schema}".jobs SET assignment_routed = true')
+
+            top = await _explain_dispatch(conn, rendered, worker_id)
+            plan: dict[str, Any] = top["Plan"]
+            assert int(plan.get("Actual Rows") or 0) == _LIMIT_N
+
+            probes: list[dict[str, Any]] = []
+            actor_config_nodes: list[dict[str, Any]] = []
+            stack: list[dict[str, Any]] = [plan]
+            while stack:
+                node = stack.pop()
+                if node.get("Relation Name") == "actor_config":
+                    actor_config_nodes.append(node)
+                    if node.get("Parent Relationship") == "SubPlan" and "j.actor" in str(
+                        node.get("Index Cond", node.get("Filter", ""))
+                    ):
+                        probes.append(node)
+                stack.extend(node.get("Plans") or [])
+
+            actor_config_summary = [
+                (node.get("Node Type"), node.get("Alias"), node.get("Actual Loops"))
+                for node in actor_config_nodes
+            ]
+            assert len(probes) == 1, (
+                f"{variant}: missing or ambiguous claim routing probe; "
+                f"actor_config nodes: {actor_config_summary!r}"
+            )
+            probe = probes[0]
+            assert probe.get("Index Name") == "actor_config_pkey"
+            assert int(probe.get("Actual Loops") or 0) == (_LIMIT_N if routed else 0), (
+                f"{variant}: routed={routed}, claim routing probe actuals: {probe!r}"
+            )
     finally:
         await conn.close()

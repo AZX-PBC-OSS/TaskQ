@@ -1039,6 +1039,7 @@ class DiffSide:
             "retry_jitter": row.retry_jitter,
             "assignment_routed": row.assignment_routed,
             "archived": row.archived,
+            "claimed_routing_queue": row.claimed_routing_queue,
             # The fan-out ledger's pointer, serialized raw (a plain UUID):
             # linkage is a fact the differential must see even when the
             # parent is dangling — the parent's own row need not be a
@@ -1391,9 +1392,7 @@ async def test_job_observable_projects_every_jobrow_field() -> None:
 
     The differential can only catch PG↔memory divergence in fields the
     projection serializes - a field added to ``JobRow`` but never projected
-    here is a silent blind spot (the retry-curve scalars, ``interrupt_count``,
-    ``assignment_routed`` and the LIB-2 ``parent_id`` ledger were exactly
-    that). The field list derives
+    here is a silent blind spot. The field list derives
     from the dataclass itself - one source of truth - so adding a
     ``JobRow`` field without projecting it fails this test. The planted
     row carries non-default values for the then-unprojected fields
@@ -1427,8 +1426,7 @@ async def test_job_observable_projects_every_jobrow_field() -> None:
         claim_epoch=7,
         assignment_routed=True,
         archived=True,
-        # The LIB-2 ledger: a non-default pointer — a default-valued
-        # field proves nothing about the projection.
+        # Non-default values prove value fidelity, not just key presence.
         parent_id=fanout_parent,
     )
     memory._jobs[JobId(planted.id)] = planted  # pyright: ignore[reportPrivateUsage]  # Why: test-only private seeding, the established same-module pattern (DiffSide.plant).
@@ -1457,6 +1455,7 @@ async def test_job_observable_projects_every_jobrow_field() -> None:
     assert obs["claim_epoch"] == 7
     assert obs["assignment_routed"] is True
     assert obs["parent_id"] == fanout_parent
+    assert obs["claimed_routing_queue"] is None
 
 
 def test_bucket_ms_absorbs_in_span_runner_latency_and_preserves_planted_durations() -> None:
