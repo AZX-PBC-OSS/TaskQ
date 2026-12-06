@@ -108,11 +108,13 @@ from taskq.worker._leader_shared import (
     prune_terminal_jobs,
 )
 from taskq.worker._transient import TRANSIENT_PG_ERRORS, UnexpectedLoopErrorGuard
+from taskq.worker.queue_caps import reconcile_drifted_queue_caps
 
 __all__ = [
     "_archive_expiry_loop",
     "_backlog_detection_loop",
     "_prune_loop",
+    "_queue_caps_loop",
     "_queue_depth_loop",
     "_ratelimit_buckets_loop",
     "_reservation_slots_loop",
@@ -372,6 +374,48 @@ def _sampler_read_failed(
     )
 
 
+async def _sampled_sweep_batch(
+    ctx: SweepContext,
+    *,
+    sweep_name: str,
+    call: Callable[[], Awaitable[int]],
+    warn_event: str,
+    warn_kind: str,
+) -> tuple[bool, int | None]:
+    """Run one committed maintenance batch under the sweep sample discipline.
+
+    Duration is sampled on EVERY path (the ``finally``); the row count and the
+    success stamp only when the awaited call returned, so a timed-out batch
+    cannot masquerade as an empty one. A tolerated PG error is logged and
+    counted (``record_sweep_timeout`` on the deadline family) and reported as
+    ``(False, None)``; anything outside the transient set propagates to the
+    caller's own backstop.
+
+    Returns ``(clean, rows)``.
+    """
+    start = time.monotonic()
+    rows: int | None = None
+    clean = True
+    try:
+        rows = await call()
+    except TRANSIENT_PG_ERRORS as exc:
+        clean = False
+        if _is_deadline_family(exc):
+            record_sweep_timeout(sweep_name)
+        log.warning(
+            warn_event,
+            kind=warn_kind,
+            worker_id=str(ctx.worker_id),
+            error=repr(exc),
+        )
+    finally:
+        _metric_duration(sweep_name, start)
+        if rows is not None:
+            _metric_rows(sweep_name, rows)
+            record_sweep_success(sweep_name)
+    return clean, rows
+
+
 async def _drain_bounded(
     ctx: SweepContext,
     shutdown: asyncio.Event,
@@ -380,6 +424,7 @@ async def _drain_bounded(
     call: Callable[[], Awaitable[int]],
     warn_event: str,
     warn_kind: str,
+    liveness_name: str = "leader.sweep",
 ) -> bool:
     """Drain additional committed batches after a non-empty sweep call.
 
@@ -399,30 +444,17 @@ async def _drain_bounded(
         if shutdown.is_set() or not ctx.deps.leading():
             break
         # Ticking between calls keeps detector 2 from ageing the loop out
-        # during a long drain; name and period match the loop's outer tick.
-        ctx.deps.liveness.tick("leader.sweep", period=ctx.deps.settings.sweep_interval)
-        start = time.monotonic()
-        rows: int | None = None
-        try:
-            rows = await call()
-        except TRANSIENT_PG_ERRORS as exc:
-            if _is_deadline_family(exc):
-                record_sweep_timeout(sweep_name)
-            log.warning(
-                warn_event,
-                kind=warn_kind,
-                worker_id=str(ctx.worker_id),
-                error=repr(exc),
-            )
+        # during a long drain; name and period match the caller's outer tick.
+        ctx.deps.liveness.tick(liveness_name, period=ctx.deps.settings.sweep_interval)
+        clean, rows = await _sampled_sweep_batch(
+            ctx,
+            sweep_name=sweep_name,
+            call=call,
+            warn_event=warn_event,
+            warn_kind=warn_kind,
+        )
+        if not clean:
             return False
-        finally:
-            # Same sample discipline as the parent sweep call: duration
-            # always; rows only when the awaited call returned, so a
-            # timed-out drain call cannot masquerade as an empty one.
-            _metric_duration(sweep_name, start)
-            if rows is not None:
-                _metric_rows(sweep_name, rows)
-                record_sweep_success(sweep_name)
         if rows == 0:
             break
     return True
@@ -3293,6 +3325,109 @@ async def _reservation_slots_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
                     ctx, "reservation_slots", "reservation-slots-sampling-failed", exc
                 )
         await _sleep_interruptible(shutdown, ctx.deps.settings.reservation_slots_interval)
+
+
+async def _queue_caps_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
+    """Reconcile stored queue caps against their slot buckets, in rotation.
+
+    The backstop behind the operator seam and the workers' live refresh: a
+    direct ``UPDATE queues SET max_concurrent = ...`` fires the
+    queue-control notification (so live workers refresh their registries) but
+    touches no ``reservation_slots`` row, and a queue no live worker consumes
+    has nobody to notice either. This loop is that writer — it measures every
+    stored ``queues`` row's bucket and reconciles the drifted ones through
+    the shared ``sync_slots_with_conn`` seam (the same one the operator setter
+    and the worker's live refresh use), which is also what retires expired
+    ``draining`` rows: a free or expired excess row is deleted, a live-held
+    one stays marked and non-acquirable.
+
+    Bounded like every maintenance arm: one rotation slice of
+    ``event_writer_batch_size`` queue rows per batch, up to
+    ``sweep_drain_batches`` batches per tick, and each drifted bucket
+    reconciled in its own short transaction under
+    ``event_writer_statement_timeout_ms``
+    (:func:`~taskq.backend._txn_gucs.bounded_batch_gucs`). A slice that sorts
+    only live-held surplus — drift the reconcile cannot retire yet — rotates
+    past on the next batch instead of starving the queues behind it.
+
+    Telemetry follows the sweep discipline (``_sampled_sweep_batch``): the row
+    count — buckets reconciled, the unit this arm's write set is bounded in —
+    and the success stamp on the success path, the duration and the timeout
+    counter on every path including the failure one.
+    """
+    schema = ctx.deps.settings.schema_name
+    if not _IDENT_RE.match(schema):
+        # Why error, not warning: a malformed schema mutes this arm for the
+        # process lifetime while the worker keeps running normally, the same
+        # silent-safety-net-loss rationale as _queue_depth_loop above.
+        log.error(
+            "queue-caps-reconcile-disabled",
+            kind="queue_caps_reconcile_disabled",
+            schema=schema,
+            reason="schema name failed identifier validation",
+        )
+        return
+    settings = ctx.deps.settings
+    batch_size = settings.event_writer_batch_size
+    statement_timeout_ms = int(settings.event_writer_statement_timeout_ms)
+    # The rotation cursor: the last queue examined by the previous batch. It
+    # lives for the loop (not the leadership term) because a successor's first
+    # batch starting at the beginning of the name order is exactly right.
+    cursor = ""
+
+    async def reconcile_batch() -> int:
+        nonlocal cursor
+        async with ctx.deps.dispatcher_pool.acquire(
+            timeout=settings.dispatcher_command_timeout
+        ) as conn:
+            rows, cursor = await reconcile_drifted_queue_caps(
+                conn,
+                batch_size=batch_size,
+                after=cursor,
+                schema=schema,
+                statement_timeout_ms=statement_timeout_ms,
+            )
+        return rows
+
+    guard = UnexpectedLoopErrorGuard("leader.queue_caps")
+    try:
+        while not shutdown.is_set():
+            ctx.deps.liveness.tick("leader.queue_caps", period=settings.sweep_interval)
+            if ctx.deps.leading():
+                iteration_clean = True
+                try:
+                    clean, rows = await _sampled_sweep_batch(
+                        ctx,
+                        sweep_name="queue_caps",
+                        call=reconcile_batch,
+                        warn_event="sweep-queue-caps-failed",
+                        warn_kind="sweep_queue_caps_failed",
+                    )
+                    iteration_clean = clean
+                    if clean and rows:
+                        iteration_clean = await _drain_bounded(
+                            ctx,
+                            shutdown,
+                            sweep_name="queue_caps",
+                            call=reconcile_batch,
+                            warn_event="sweep-queue-caps-failed",
+                            warn_kind="sweep_queue_caps_failed",
+                            liveness_name="leader.queue_caps",
+                        )
+                except Exception as exc:
+                    # The loop's own backstop (see _transient.py): a
+                    # non-transient error here is a bug, not a PG moment —
+                    # loud, counted, tolerated briefly, then deliberately
+                    # fatal. An unguarded escape would tear the whole worker
+                    # down on the first hit, and a silent retry forever is
+                    # the zombie-tick state the guard exists to end.
+                    guard.unexpected(exc)
+                else:
+                    if iteration_clean:
+                        guard.ok()
+            await _sleep_interruptible(shutdown, settings.sweep_interval)
+    finally:
+        ctx.deps.liveness.forget("leader.queue_caps")
 
 
 async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:

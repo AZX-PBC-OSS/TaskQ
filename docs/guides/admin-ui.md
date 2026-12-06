@@ -1,6 +1,6 @@
 # Admin UI
 
-The TaskQ admin UI is a read-only-by-default observability dashboard built with FastAPI and Jinja2. It shows live job, queue, worker, schedule, rate-limit, and reservation state drawn from Postgres. CSRF-protected write operations are available for job cancellation, job retry, cron schedule management (enable, disable, skip, run-now), and queue pause/resume, gated by `TASKQ_ADMIN_ACTIONS_ENABLED` (default `false`; set to `true` to enable them). The rate-limit reset endpoint is not gated by that flag: it carries its own dedicated opt-in, `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` (also default `false`) — enable just the reset knob without opening cancel/retry/run-now, or the reverse.
+The TaskQ admin UI is a read-only-by-default observability dashboard built with FastAPI and Jinja2. It shows live job, queue, worker, schedule, rate-limit, and reservation state drawn from Postgres. CSRF-protected write operations are available for job cancellation, job retry, cron schedule management (enable, disable, skip, run-now), queue pause/resume, and queue concurrency caps, gated by `TASKQ_ADMIN_ACTIONS_ENABLED` (default `false`; set to `true` to enable them). The rate-limit reset endpoint is not gated by that flag: it carries its own dedicated opt-in, `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` (also default `false`) — enable just the reset knob without opening cancel/retry/run-now, or the reverse.
 
 The dead-letter queue is the third such surface: `GET /admin/dead-letters` lists open episodes and `GET /admin/dead-letters/{dead_letter_id}` explains one, while the redrive routes carry a second opt-in, `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` (default `false`), on top of the actions gate. Discard rides the actions gate alone, because it only closes an episode and never re-runs work.
 
@@ -14,9 +14,9 @@ The dead-letter queue is the third such surface: `GET /admin/dead-letters` lists
     row below). The pages know the bundle: with no Backend (or with
     `TASKQ_ADMIN_ACTIONS_ENABLED=false`, the default) the buttons do not render at all — a button
     that can only answer an error is not rendered. The pool-mediated mutations (schedule
-    enable/disable/skip, actor deregister, rate-limit reset) work standalone, and so do the
-    `/dead-letters` read pages, which read through the shared PostgreSQL read adapter over
-    the admin pool.
+    enable/disable/skip, actor deregister, rate-limit reset, queue pause/resume, and queue
+    concurrency caps) work standalone, and so do the `/dead-letters` read pages, which read
+    through the shared PostgreSQL read adapter over the admin pool.
     Drive cancel/retry/run-now/dead-letter mutations through the CLI (`taskq job cancel`,
     `taskq job retry`, `taskq dlq`) or mount the router into a host app with an explicit
     `backend=` (the embedding contract below).
@@ -50,7 +50,7 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema containing TaskQ tables. |
 | `TASKQ_ENVIRONMENT` | _(none)_ | Set to `dev` or `development` to bypass the fail-closed auth check (local development only). |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | When `true` (the default), `create_router()` raises `RuntimeError` in non-dev environments if no `auth_dependency` is configured. Set to `false` to suppress the error and allow an unauthenticated admin UI behind a reverse proxy (not recommended unless you have an external auth layer). |
-| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, and queue pause/resume. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
+| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, queue pause/resume, and queue concurrency caps. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Per-topic cap on concurrent SSE connections. |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | Seconds a request waits for a Postgres pool checkout or a Redis read before answering `503` (`Retry-After: 2`). A wedged pool or a black-holed broker fails the request visibly instead of hanging it and every request behind it. |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, health and metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
@@ -267,6 +267,7 @@ What is recorded per mutation:
 | `POST /rate-limits/{bucket}/reset` | `rate_limit.reset` | `rate_limit_bucket` | only when reset is enabled (`TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true`) |
 | `POST /queues/{queue}/pause` | `queue.pause` | `queue` | detail: `paused=true` and the exact queue name (preserved even when `target_id` is truncated) |
 | `POST /queues/{queue}/resume` | `queue.resume` | `queue` | detail: `paused=false` and the exact queue name (preserved even when `target_id` is truncated) |
+| `POST /queues/{queue}/max-concurrent` | `queue.set_max_concurrent` | `queue` | detail: `max_concurrent` (the new cap, `null` when cleared to unlimited) and the exact queue name (preserved even when `target_id` is truncated) |
 | `POST /dead-letters/{id}/redrive` | `dlq.redrive` | `dead_letter` | detail: the outcome status and, when a clone was queued, its `redriven_job_id` |
 | `POST /dead-letters/{id}/discard` | `dlq.discard` | `dead_letter` | the operator's reason from the discard form |
 | `POST /dead-letters/redrive` (bulk) | `dlq.redrive` | `dead_letter` | one summary row per run: the target (`target_id` is the filter criteria, or `all-open` for the whole-queue confirmation), `limit`, and the `examined` / `redriven` / refusal-breakdown counts |
@@ -287,7 +288,7 @@ Semantics worth knowing:
   an unbounded row, forge a log/page structure, or break the text bind -
   it also cannot block the mutation it arrived on.
 - **Same transaction where possible.** The schedule mutations, actor
-  deregistration, and the queue pause/resume routes write their mutation and
+  deregistration, the queue pause/resume routes, and the queue cap route write their mutation and
   audit row in one transaction: an
   audit insert that fails rolls the mutation back (pinned against real
   PostgreSQL, including a COMMIT that fails after both statements
@@ -360,9 +361,11 @@ Redirects (302) to `/admin/queues`.
 
 ### `GET /admin/queues`
 
-Queue overview. Lists all queues that have jobs in `pending`, `scheduled`, `running`, or `failed` state, plus every queue that has a stored `queues` row even when it holds no active jobs (its pause state is the reason an operator opened the page). For each queue shows the count of jobs in each of those four statuses, the number of live workers subscribed to it, a stranded count, and its **State**: `Running`, or `Paused <age>` with the pause instant in the tooltip. The roll-up is capped at 200 queue labels and says so when the cap is reached; there is no pagination.
+Queue overview. Lists all queues that have jobs in `pending`, `scheduled`, `running`, or `failed` state, plus every queue that has a stored `queues` row even when it holds no active jobs (its pause state and its concurrency cap are the reason an operator opened the page). For each queue shows the count of jobs in each of those four statuses, the number of live workers subscribed to it, a stranded count, its **State** (`Running`, or `Paused <age>` with the pause instant in the tooltip), and its **Capacity**: the stored `queues.max_concurrent` and how many of its slot rows are currently **held**, plus a `draining` badge when the cap shrank or was cleared while jobs were still running above it. A queue with no stored cap reads `unlimited`. The draining count is the operator's signal that a retired surplus is still winding down: those slots will never be handed out again, and they disappear as their holders finish. The roll-up is capped at 200 queue labels and says so when the cap is reached; there is no pagination.
 
 The **State** column also carries the pause/resume control (`POST /admin/queues/{queue}/pause` and `/resume`, below). It renders read-only when admin actions are disabled on the deployment, like every other mutation control. Pause is intentional operator state and is shown as a neutral badge, never as a fault: it stops new claims while running jobs finish and cron keeps producing onto the queue, so a paused queue's depth climbing is expected, not starvation. See [ops.md: Pausing a queue](ops.md#pausing-a-queue).
+
+The **Capacity** column is read-only: the overview re-renders every 2 s, and an inline editor would have its focus and typed value destroyed mid-edit. It carries an **Edit** link to the queue detail page's `#queue-capacity` section (`GET /admin/queues/{queue}`, below), which owns the cap editor on a page that suppresses auto-refresh, so typing is never wiped. The link renders only when admin actions are enabled on the deployment, like the pause control.
 
 The page refreshes with exactly one transport per mode: in real-time mode the htmx poll re-renders the table fragment alone (no full-page meta refresh), so a poll tick costs one fragment request, not a whole-document reload; in polling mode the meta refresh is the page's only refresh and it keeps working without JavaScript — the two never run together (that was the double-fetch).
 
@@ -373,6 +376,8 @@ The **Stranded** column counts pending and scheduled rows whose routing queue ca
 ### `GET /admin/queues/{queue}`
 
 Queue detail page. Lists jobs in the named queue filtered by `status` (query parameter; allowed values: `pending`, `scheduled`, `running`, `failed`, `crashed`, `abandoned`, `cancelled`, `succeeded` — anything else is `400`; default: `pending`). Results are paginated at 100 rows using keyset pagination on `(scheduled_at, id)`.
+
+The page also carries the queue's **capacity section** (`#queue-capacity`): the stored `queues.max_concurrent` with how many of its slot rows are **held**, a `draining` badge when a shrink or clear has retired surplus slots that are still finishing, an accessible `unlimited` label for a queue with no stored cap, and a paused badge when the queue is paused. The cap editor lives here rather than on the overview because this page suppresses auto-refresh, so focus and typed text survive editing. When admin actions are enabled, the section carries the cap form (`POST /admin/queues/{queue}/max-concurrent`, below): a number field pre-filled with the stored cap and bounded `1..10000`, an associated label, and **Set** / **Unlimited** buttons whose accessible names name the action and the queue (WCAG Label in Name). On a deployment with actions disabled the section renders read-only, with no form.
 
 **Query parameters:**
 
@@ -393,6 +398,10 @@ Pauses a queue: new claims stop on every worker's next dispatch round, running j
 ### `POST /admin/queues/{queue}/resume`
 
 Resumes a paused queue: every worker listening on the queue-control channel is woken as the row commits, so draining starts within the notification's latency rather than at the next poll interval. A worker that misses the notification picks the resume up when the 30-second queue-state cache TTL expires. Audited as `queue.resume` in the same transaction. Same status codes and redirect as pause.
+
+### `POST /admin/queues/{queue}/max-concurrent`
+
+Sets or clears a queue's fleet-wide leased-slot concurrency cap. The form carries `action=set` with a `max_concurrent` whole number between `1` and `10000` (the practical leased-slot ceiling — every cap materialises one slot row per unit), or `action=clear` for unlimited. The write is transactional and live: the `queues` row and the queue's slot bucket in `reservation_slots` are reconciled in one transaction together with the `queue.set_max_concurrent` audit row (an audit failure rolls back all three), and the queue-control notification makes every worker serving the queue re-read the cap as it commits. A shrink or clear marks the surplus slots `draining`, so even a worker that has not refreshed yet cannot serve them; they retire as their holders finish. There is no `0` state - `0` is a `400`; an emergency drain to zero belongs to `taskq actor-config set --max-concurrent 0`, which is per-actor. Returns `403` if `admin_actions_enabled` is `false` (checked before CSRF, so a disabled deployment answers the configuration message) or if the CSRF token is missing/mismatched, `400` if the queue name is not a valid queue name or the submitted cap is not a whole number inside that range (validated before any connection is checked out, so a malformed submission writes nothing), and redirects (`303`) to `/admin/queues/{queue}` on success, landing the operator back on the detail page where the new cap and its occupancy are visible. See [rate-limiting.md: Queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap).
 
 ### `GET /admin/insights`
 
@@ -586,7 +595,7 @@ Rate-limit state page. Reads all rows from `rate_limit_buckets` (bucket name, ki
 
 ### `GET /admin/reservations`
 
-Reservation slot summary. For each `bucket_name` in `reservation_slots`, shows the count of held slots (where `job_id IS NOT NULL`), free slots, and total slots.
+Reservation slot summary. For each `bucket_name` in `reservation_slots`, shows the count of held slots (where `job_id IS NOT NULL OR draining`), free slots (where `job_id IS NULL AND NOT draining`), and total slots. A free draining row counts as held because it is retired capacity, not an acquirable slot.
 
 ### `GET /admin/actors`
 

@@ -14,12 +14,15 @@ the uncapped state; an emergency drain to 0 belongs to
 it.
 """
 
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
 from taskq.cli import app
+from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
+from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.testing.assertions import plain_cli_output
 from taskq.worker.queue_ops import set_queue_max_concurrent, set_queue_mode
 
@@ -27,19 +30,34 @@ runner = CliRunner()
 
 
 class _RecordingConn:
-    """Stub connection: any statement execution is a test failure."""
+    """Stub connection: records every statement a call issues and answers it
+    plausibly, so a guard that fails to fire shows up as a write here rather
+    than as a downstream error.
+
+    The ``queues`` upsert (``fetchrow``) and the slot reconcile
+    (``fetch``) are the two shapes the operator setters reach.
+    """
 
     def __init__(self) -> None:
         self.statements: list[str] = []
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+
+    def transaction(self) -> Any:
+        """The real setters open one; a stub transaction is a no-op scope."""
+        return nullcontext()
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, object]:
-        assert "max_concurrent" in query, (
-            f"_RecordingConn models the stored-queue read only; got {query[:120]!r}"
-        )
         self.statements.append(query)
+        self.calls.append((query, args))
         # A plausible stored row, so a call that misses the guard fails on
         # "did not raise" rather than on a downstream assert.
         return {"name": "q", "mode": "strict_fifo", "max_concurrent": 0, "paused_at": None}
+
+    async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+        self.statements.append(query)
+        self.calls.append((query, args))
+        # The slot reconcile: one row, nothing inserted, deleted or held-back.
+        return [{"inserted": [], "deleted": [], "skipped_held": []}]
 
 
 # ── ops tier ─────────────────────────────────────────────────────────────
@@ -76,7 +94,37 @@ async def test_one_and_none_pass_validation() -> None:
     conn = _RecordingConn()
     await set_queue_max_concurrent(conn, "q", 1)
     await set_queue_max_concurrent(conn, "q", None)
-    assert len(conn.statements) == 2
+    assert len(conn.statements) == 4, conn.statements
+
+
+async def test_set_max_concurrent_reconciles_the_slot_bucket_in_the_same_call() -> None:
+    """The cap IS its slot bucket, so one call must write the ``queues`` row
+    and reconcile ``reservation_slots``: a committed cap whose bucket says
+    something else is a queue whose cap lies. Clearing drains the bucket
+    (``slots=0``) rather than registering a cap that can never admit."""
+    conn = _RecordingConn()
+    await set_queue_max_concurrent(conn, "q", 4)
+
+    assert len(conn.calls) == 2, conn.calls
+    upsert, reconcile = conn.calls
+    assert "INSERT INTO" in upsert[0] and "max_concurrent" in upsert[0], upsert[0]
+    assert upsert[1] == ("q", 4)
+    bucket = queue_concurrency_reservation_name("q")
+    assert reconcile[1][:2] == (bucket, 4), (
+        "the bucket must be reconciled to the new cap in the same call"
+    )
+    assert "generate_series" in reconcile[0], (
+        "the reconcile must stay set-based (one statement, generate_series), "
+        "never a per-slot Python loop"
+    )
+
+    conn = _RecordingConn()
+    await set_queue_max_concurrent(conn, "q", None)
+    upsert, reconcile = conn.calls
+    assert upsert[1] == ("q", None)
+    assert reconcile[1][:2] == (bucket, 0), (
+        "clearing a cap must drain the bucket, not register a zero-slot cap"
+    )
 
 
 # ── queue name charset ───────────────────────────────────────────────────
@@ -122,7 +170,7 @@ async def test_relaxed_charset_still_passes() -> None:
     conn = _RecordingConn()
     await set_queue_mode(conn, "2024-backfill.eu", "round_robin")
     await set_queue_max_concurrent(conn, "_default", 4)
-    assert len(conn.statements) == 2
+    assert len(conn.statements) == 3
 
 
 # ── CLI tier ─────────────────────────────────────────────────────────────
@@ -220,3 +268,35 @@ def test_cli_set_mode_rejects_a_colon_queue_name_actionably(
     assert "A-Za-z0-9_.-" in plain_cli_output(result.stderr), result.stderr
     assert isinstance(result.exception, SystemExit)
     assert "Traceback" not in plain_cli_output(result.output)
+
+
+async def test_rejects_a_cap_above_the_practical_ceiling_without_writing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Caps above the practical 10,000-slot ceiling are refused at both the
+    backend seam and the CLI parser before touching PostgreSQL, while the
+    ceiling itself remains inside the domain (the boundary is inclusive)."""
+    conn = _RecordingConn()
+    with pytest.raises(ValueError, match="max_concurrent"):
+        await set_queue_max_concurrent(conn, "q", MAX_QUEUE_MAX_CONCURRENT + 1)
+    assert conn.statements == []
+
+    conn = _RecordingConn()
+    await set_queue_max_concurrent(conn, "q", MAX_QUEUE_MAX_CONCURRENT)
+    assert len(conn.statements) == 2, conn.statements
+
+    captured = _patch_db(monkeypatch)
+    cli_result = runner.invoke(
+        app,
+        [
+            "queues",
+            "set-max-concurrent",
+            "q",
+            "--max-concurrent",
+            str(MAX_QUEUE_MAX_CONCURRENT + 1),
+        ],
+    )
+    assert cli_result.exit_code == 2, f"output: {cli_result.output}"
+    assert "set" not in captured, (
+        "a cap above the practical ceiling must be rejected before any DB write"
+    )

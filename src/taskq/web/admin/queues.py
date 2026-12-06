@@ -1,8 +1,10 @@
 """Queue overview and queue detail admin pages with keyset pagination."""
 
 import uuid
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
 import asyncpg
 import structlog
@@ -11,13 +13,18 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
 from taskq.backend._dispatch import (
+    set_queue_max_concurrent,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-cap seam (name rule, cap guard, row + slot-bucket transaction and cache invalidation live with the write); the worker's wrapper would make the admin package depend on taskq.worker (test_no_worker_import).
     set_queue_paused,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-pause seam (validation + cache invalidation live with the row write); importing the worker's wrapper instead would make the admin package depend on taskq.worker (test_no_worker_import).
 )
+from taskq.backend._protocol import _validate_queue_name  # pyright: ignore[reportPrivateUsage]  # Why: the HTTP boundary applies the canonical queue-name rule before checking out a connection.
+from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
+from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._audit import (
     ACTION_QUEUE_PAUSE,
     ACTION_QUEUE_RESUME,
+    ACTION_QUEUE_SET_MAX_CONCURRENT,
     TARGET_TYPE_QUEUE,
     record_admin_action,
 )
@@ -48,12 +55,12 @@ _FETCH_SIZE: int = _PAGE_SIZE + 1
 # the same cap: high queue-label cardinality is unbounded otherwise.
 _QUEUE_ROW_CAP: int = 200
 
-# The queues table's pause state, one row per CONFIGURED queue. Read
-# separately from the jobs-derived census below because the two populations
-# differ both ways: a configured queue may hold no active jobs (it still has
-# a pause state an operator must be able to see and clear), and a queue with
-# jobs may have no row at all (it runs on the defaults, unpaused). The two
-# are merged by name below.
+# The configured-queue census: one row per CONFIGURED queue, paused first.
+# Read separately from the jobs-derived census below because the two
+# populations differ both ways: a configured queue may hold no active jobs (it
+# still has a pause state and a cap an operator must be able to see and
+# change), and a queue with jobs may have no row at all (it runs on the
+# defaults, unpaused and uncapped). The two are merged by name below.
 #
 # PAUSED FIRST, alphabetical within each half: this read is capped, and a
 # plain name order let 200 idle unpaused configured rows push a paused queue
@@ -62,6 +69,39 @@ _QUEUE_ROW_CAP: int = 200
 # own active/paused-first ranking for the same reason.
 _QUEUE_CONFIG_SQL = (
     'SELECT name, paused_at FROM "{schema}".queues ORDER BY (paused_at IS NULL), name LIMIT {cap}'
+)
+
+# The stored state of exactly the queues the merged list will render. The
+# census above is bounded and contributes the population (and the pause state
+# that ranks it); this read is what the page actually shows, keyed by the
+# displayed names, so a queue that fell outside the census still renders its
+# real pause state and cap instead of a default that disagrees with the table.
+_QUEUE_STATE_SQL = (
+    'SELECT name, paused_at, max_concurrent FROM "{schema}".queues WHERE name = ANY($1::text[])'
+)
+
+# Occupancy of those queues' cap buckets. A cap IS a leased-slot bucket named
+# by ``queue_concurrency_reservation_name``, so this read is keyed by those
+# bucket names (equality on the reservation_slots primary key's leading
+# column) rather than by parsing a prefix back out of ``bucket_name``. One
+# grouped read for the whole page - a per-queue query would be N+1 against the
+# same table. No LIMIT: the bucket-name bind is already bounded by the page's
+# own cap, so the grouped result cannot exceed it.
+#
+# ``held_count`` is capacity in use; ``draining_count`` is the subset that a
+# shrunken or cleared cap has marked non-reacquirable. They are reported
+# separately because they mean opposite things to an operator: a held slot is
+# work running under the cap, a draining slot is work running ABOVE the new
+# cap that retires as it finishes. A free marked row (its holder released
+# before the next reconcile deleted it) is not capacity and never counts here.
+_QUEUE_CAP_SLOTS_SQL = (
+    "SELECT bucket_name, "
+    "count(*) FILTER (WHERE job_id IS NOT NULL) AS held_count, "
+    "count(*) FILTER (WHERE job_id IS NOT NULL AND draining) AS draining_count "
+    'FROM "{schema}".reservation_slots '
+    "WHERE bucket_name = ANY($1::text[]) "
+    "AND (job_id IS NOT NULL OR draining) "
+    "GROUP BY bucket_name"
 )
 
 _QUEUE_OVERVIEW_SQL = (
@@ -203,6 +243,92 @@ def _overview_rank(row: dict[str, Any]) -> tuple[int, int, str]:
     return (0 if (active or paused) else 1, 0 if paused else 1, str(row["queue"]))
 
 
+def _merge_queue_rows(
+    job_rows: Sequence[asyncpg.Record],
+    config_rows: Sequence[asyncpg.Record],
+) -> tuple[list[dict[str, Any]], bool]:
+    """The page's one queue list, merged, ranked and cut to ``_QUEUE_ROW_CAP``.
+
+    Two populations: queues with active jobs, and configured queues that hold
+    none (their pause state and cap are why an operator opened the page). The
+    census's pause state rides each row because the RANK reads it; the caller
+    replaces both stored fields with the exact read for the rows it keeps.
+
+    Returns the rows that will render and whether a cap bit. The cut keeps the
+    rows an operator came for: active job-bearing queues and paused queues rank
+    ahead of idle unpaused configured rows, so 200 idle configured queues
+    cannot bury a backlog or a Resume control. Residual bound, stated: the jobs
+    census is itself ``ORDER BY queue LIMIT _QUEUE_ROW_CAP``, so this ranks two
+    populations of at most the cap each - it does not promise that more than
+    the cap simultaneously active queues fit on one page.
+    """
+    queues = [dict(r) for r in job_rows]
+    paused_by_queue: dict[str, datetime | None] = {
+        str(r["name"]): r["paused_at"] for r in config_rows
+    }
+    seen = {str(q["queue"]) for q in queues}
+    for name in paused_by_queue:
+        if name not in seen:
+            queues.append(
+                {
+                    "queue": name,
+                    "pending_count": 0,
+                    "scheduled_count": 0,
+                    "running_count": 0,
+                    "failed_count": 0,
+                }
+            )
+    for q in queues:
+        q["paused_at"] = paused_by_queue.get(str(q["queue"]))
+    truncated = (
+        len(job_rows) == _QUEUE_ROW_CAP
+        or len(config_rows) == _QUEUE_ROW_CAP
+        or len(queues) > _QUEUE_ROW_CAP
+    )
+    return sorted(queues, key=_overview_rank)[:_QUEUE_ROW_CAP], truncated
+
+
+def _parse_max_concurrent_form(form: Mapping[str, Any]) -> int | None:
+    """The cap the operator submitted, or ``None`` for clear-to-unlimited.
+
+    ``None`` is only ever the explicit ``action=clear`` button, never an empty
+    field: raising a queue to unlimited is a capacity increase that can
+    overwhelm whatever the cap was protecting, so it must be a deliberate
+    click rather than the shape of a half-filled form.
+
+    Deliberately stricter than :func:`int`: only a bounded ASCII digit string
+    inside the practical leased-slot ceiling
+    (:data:`~taskq.constants.MAX_QUEUE_MAX_CONCURRENT`) is a cap, so ``+8``,
+    ``8.0``, ``1_0``, unicode digits and values too large to materialise as
+    slot rows are 400s rather than silently coerced values or a driver
+    error. The bound is checked before the conversion because CPython
+    refuses to convert a very long digit string (``ValueError``, i.e. a
+    500) rather than returning a number.
+    """
+    action = form.get("action")
+    if action == "clear":
+        return None
+    if action != "set":
+        raise HTTPException(
+            status_code=400,
+            detail="unsupported max-concurrent action; submit action=set or action=clear",
+        )
+    raw = form.get("max_concurrent")
+    text = raw.strip() if isinstance(raw, str) else ""
+    if text.isascii() and text.isdigit() and len(text) <= len(str(MAX_QUEUE_MAX_CONCURRENT)):
+        cap = int(text)
+        if 1 <= cap <= MAX_QUEUE_MAX_CONCURRENT:
+            return cap
+    shown = text if len(text) <= 32 else f"{text[:32]}..."
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            f"max_concurrent must be a whole number between 1 and {MAX_QUEUE_MAX_CONCURRENT} "
+            f"(got {shown!r}); use the Unlimited button to remove the cap"
+        ),
+    )
+
+
 def register(router: APIRouter) -> None:
     """Attach queue overview and queue detail routes to *router*."""
 
@@ -226,58 +352,47 @@ def register(router: APIRouter) -> None:
         live_workers_sql = _QUEUE_LIVE_WORKERS_SQL.format(schema=schema)
         stranded_sql = _QUEUE_STRANDED_SQL.format(schema=schema)
         config_sql = _QUEUE_CONFIG_SQL.format(schema=schema, cap=_QUEUE_ROW_CAP)
+        state_sql = _QUEUE_STATE_SQL.format(schema=schema)
+        cap_slots_sql = _QUEUE_CAP_SLOTS_SQL.format(schema=schema)
         rows: list[asyncpg.Record] = []
         orphan_rows: list[asyncpg.Record] = []
         worker_rows: list[asyncpg.Record] = []
         stranded_rows: list[asyncpg.Record] = []
         config_rows: list[asyncpg.Record] = []
+        state_rows: list[asyncpg.Record] = []
+        cap_slot_rows: list[asyncpg.Record] = []
         async with pool.acquire() as conn:
             rows = await conn.fetch(overview_sql)
+            config_rows = await conn.fetch(config_sql)
+            # Merge, rank and cut BEFORE the remaining reads: the state and
+            # occupancy reads below are keyed by exactly the queues that will
+            # render, so the page cannot show a capped queue as unlimited (or
+            # a paused one as running) just because a census capped out.
+            queues, truncated = _merge_queue_rows(rows, config_rows)
+            names = [str(q["queue"]) for q in queues]
+            if names:
+                state_rows = await conn.fetch(state_sql, names)
+                cap_slot_rows = await conn.fetch(
+                    cap_slots_sql,
+                    [queue_concurrency_reservation_name(name) for name in names],
+                )
             orphan_rows = await conn.fetch(orphan_sql)
             worker_rows = await conn.fetch(live_workers_sql, settings.admin_worker_liveness_seconds)
             stranded_rows = await conn.fetch(stranded_sql, settings.admin_worker_liveness_seconds)
-            config_rows = await conn.fetch(config_sql)
-        queues = [dict(r) for r in rows]
-        paused_by_queue: dict[str, datetime | None] = {
-            str(r["name"]): r["paused_at"] for r in config_rows
+        state_by_queue: dict[str, asyncpg.Record] = {str(r["name"]): r for r in state_rows}
+        cap_slots_by_bucket: dict[str, asyncpg.Record] = {
+            str(r["bucket_name"]): r for r in cap_slot_rows
         }
-        # A configured queue with no active jobs still belongs on this page:
-        # its pause state is the reason an operator opened it.
-        seen = {str(q["queue"]) for q in queues}
-        for name in paused_by_queue:
-            if name not in seen:
-                queues.append(
-                    {
-                        "queue": name,
-                        "pending_count": 0,
-                        "scheduled_count": 0,
-                        "running_count": 0,
-                        "failed_count": 0,
-                    }
-                )
-        # Every row (jobs-derived or config-only) carries its pause state
-        # before the ranking, because the rank - not just the template - reads
-        # it.
+        # The rows that render carry the stored state the tables actually hold.
+        # A queue with no stored row runs on the defaults: unpaused, uncapped.
         for q in queues:
-            q["paused_at"] = paused_by_queue.get(str(q["queue"]))
-        # The merged population can exceed either read's own cap; the page's
-        # contract is one bounded table that says when it truncated, so the
-        # cap applies to the MERGED list and the notice fires when any of the
-        # three reads (jobs census, config census, merge) hit it.
-        #
-        # The cut keeps the rows an operator came for: active job-bearing
-        # queues and paused queues rank ahead of idle unpaused configured
-        # rows, so 200 idle configured queues cannot bury a backlog or a
-        # Resume control. Residual bound, stated: the jobs census itself is
-        # `ORDER BY queue LIMIT _QUEUE_ROW_CAP`, so this ranks two populations
-        # of at most the cap each - it does not promise that more than the cap
-        # simultaneously active queues fit on one page.
-        truncated = (
-            len(rows) == _QUEUE_ROW_CAP
-            or len(config_rows) == _QUEUE_ROW_CAP
-            or len(queues) > _QUEUE_ROW_CAP
-        )
-        queues = sorted(queues, key=_overview_rank)[:_QUEUE_ROW_CAP]
+            name = str(q["queue"])
+            state = state_by_queue.get(name)
+            q["paused_at"] = state["paused_at"] if state is not None else None
+            q["max_concurrent"] = state["max_concurrent"] if state is not None else None
+            slots = cap_slots_by_bucket.get(queue_concurrency_reservation_name(name))
+            q["held_count"] = int(slots["held_count"]) if slots is not None else 0
+            q["draining_count"] = int(slots["draining_count"]) if slots is not None else 0
         orphan_queues: frozenset[str] = frozenset(str(r["queue"]) for r in orphan_rows)
         live_by_queue: dict[str, int] = {
             str(r["queue"]): int(r["worker_count"]) for r in worker_rows
@@ -409,6 +524,70 @@ def register(router: APIRouter) -> None:
             principal=principal,
         )
 
+    @router.post("/queues/{queue:path}/max-concurrent")
+    async def queue_set_max_concurrent(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        queue: str,
+        request: Request,
+        _actions: None = Depends(require_actions_enabled),
+        _csrf: None = Depends(validate_csrf),
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        base_path: str = Depends(get_base_path),
+        principal: Any = Depends(get_principal),
+    ) -> RedirectResponse:
+        """Set or clear a queue's fleet-wide leased-slot cap.
+
+        The write and its audit row commit in ONE transaction: the cap IS its
+        slot bucket in ``reservation_slots``, and ``set_queue_max_concurrent``
+        reconciles the bucket inside the caller's transaction (its own block is
+        a savepoint here), so an audit failure rolls back both the ``queues``
+        row and the slot rows. A committed cap whose slots disagree with it, or
+        a trail-less cap change, are the two states this shape makes
+        unrepresentable.
+        """
+        # Everything is validated before a connection is checked out, so a
+        # malformed submission never reaches the database at all. The queue
+        # name reaches the audit row's target_id (a text bind) as well as the
+        # mutation: the NUL guard every other audited text applies, and then
+        # the canonical queue-name rule - a %00 or a name the rest of TaskQ
+        # rejects is a clean 400, never an opaque mirror error.
+        parse_text_filter(queue, "queue")
+        try:
+            _validate_queue_name(queue)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        max_concurrent = _parse_max_concurrent_form(await request.form())
+        async with pool.acquire() as conn, conn.transaction():
+            try:
+                await set_queue_max_concurrent(conn, queue, max_concurrent, schema=schema)
+            except ValueError as exc:
+                # The seam's own cap guard (the same rule, authoritative for
+                # every caller): a value this boundary somehow let through is
+                # still a client error, and nothing has been written.
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            await record_admin_action(
+                conn,
+                schema=schema,
+                principal=principal,
+                action=ACTION_QUEUE_SET_MAX_CONCURRENT,
+                target_type=TARGET_TYPE_QUEUE,
+                target_id=queue,
+                # target_id is bounded for the audit index; keep the exact
+                # name and the new cap in the detail, so the trail answers
+                # "what did this button set" without replaying a later one.
+                detail={"max_concurrent": max_concurrent, "queue": queue},
+            )
+        logger.info(
+            "admin-queue-max-concurrent-set",
+            kind="admin_queue_set_max_concurrent",
+            queue=queue,
+            max_concurrent=max_concurrent,
+        )
+        # Back to the detail page the operator submitted from: it shows the
+        # stored cap, held and draining counts, so the change is verifiable in
+        # place rather than requiring a second navigation.
+        return RedirectResponse(url=f"{base_path}/queues/{quote(queue, safe='')}", status_code=303)
+
     @router.get("/queues/{queue:path}", response_class=HTMLResponse)
     async def queue_detail(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         queue: str,
@@ -418,6 +597,7 @@ def register(router: APIRouter) -> None:
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
         settings: TaskQSettings = Depends(get_settings),
+        csrf_token: str = Depends(get_csrf_token),
         status: str = Query(default="pending"),
         cursor_at: str | None = Query(default=None),
         cursor_id: str | None = Query(default=None),
@@ -441,6 +621,12 @@ def register(router: APIRouter) -> None:
         has_worker_sql = _QUEUE_HAS_ALIVE_WORKER_SQL.format(
             schema=schema, live_secs=settings.admin_worker_liveness_seconds
         )
+        # The overview page's own state and occupancy reads, re-bound to this
+        # one queue: the detail page's #queue-capacity section shows the same
+        # stored cap, held and draining numbers the overview's Capacity column
+        # does, with zero duplicated SQL and zero extra checkouts.
+        state_sql = _QUEUE_STATE_SQL.format(schema=schema)
+        cap_slots_sql = _QUEUE_CAP_SLOTS_SQL.format(schema=schema)
 
         if cursor_at == "":
             cursor_at = None
@@ -473,8 +659,14 @@ def register(router: APIRouter) -> None:
 
         rows: list[asyncpg.Record] = []
         has_alive_worker: bool = False
+        state: asyncpg.Record | None = None
+        cap_slots: asyncpg.Record | None = None
         async with pool.acquire() as conn:
             has_alive_worker = await conn.fetchval(has_worker_sql, queue) or False
+            state = await conn.fetchrow(state_sql, [queue])
+            cap_slots = await conn.fetchrow(
+                cap_slots_sql, [queue_concurrency_reservation_name(queue)]
+            )
             if parsed_at is not None and parsed_id is not None:
                 rows = await conn.fetch(
                     detail_cursor_sql,
@@ -538,5 +730,16 @@ def register(router: APIRouter) -> None:
             has_alive_worker=has_alive_worker,
             realtime_mode=realtime_mode,
             mode_label=mode_label,
+            paused_at=state["paused_at"] if state is not None else None,
+            max_concurrent=state["max_concurrent"] if state is not None else None,
+            held_count=int(cap_slots["held_count"]) if cap_slots is not None else 0,
+            draining_count=int(cap_slots["draining_count"]) if cap_slots is not None else 0,
+            csrf_token=csrf_token,
+            admin_actions_enabled=settings.admin_actions_enabled,
+            max_queue_cap=MAX_QUEUE_MAX_CONCURRENT,
+            # This page owns the cap editor (a typed input): auto-refresh
+            # would destroy focus and text mid-edit, the detail pages'
+            # established contract (job_detail, dead_letters, workflows).
+            suppress_refresh=True,
         )
         return HTMLResponse(content=html)

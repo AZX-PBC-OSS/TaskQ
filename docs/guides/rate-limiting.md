@@ -342,14 +342,19 @@ ON CONFLICT (name) DO UPDATE SET max_concurrent = EXCLUDED.max_concurrent, updat
 
 The column is nullable: `NULL` means uncapped. This deliberately diverges from the
 `actor_config.max_concurrent` convention at one point: the actor setting accepts `0`
-as an emergency-drain mode, but a queue cap of `0` is rejected (minimum `1`); for a
+as an emergency-drain mode, but a queue cap of `0` is rejected (minimum `1`, maximum
+`10,000`, the practical leased-slot ceiling — every cap materialises one slot row
+per unit, and the reconcile stays inside its statement timeouts at that bound;
+queues needing more concurrent work run uncapped with per-actor controls); for a
 queue, uncapped is `NULL`, and a hard stop belongs at the actor level. This is DB
 configuration, not a decorator argument, deliberately: a per-worker
 settings/env-var approach was considered and rejected because it risks configuration drift
 across a fleet during rolling deploys (two workers disagreeing on a queue's cap would make
 `RateLimitRegistry.register()`'s idempotency check raise `ValueError`). A single
-Postgres-resident value read at worker startup avoids that drift, mirroring how `queues.mode`
-already works for dispatch fairness.
+Postgres-resident value avoids that drift, mirroring how `queues.mode`
+already works for dispatch fairness. A cap stored above `10,000` by an older
+release keeps enforcing on every worker read and can be lowered or cleared
+through the normal seams — the ceiling bounds new writes only.
 
 ### At worker startup
 
@@ -357,13 +362,40 @@ For every queue in `settings.queues` with a non-null `max_concurrent`, the worke
 `ConcurrencyReservation` named via the internal `queue_concurrency_reservation_name(queue)`
 helper (which returns `f"taskq:global:queue:{queue}"`) and pre-allocates its slots, reusing
 the exact same distributed, leased-slot machinery as any other `ConcurrencyReservation`
-(Postgres `FOR UPDATE SKIP LOCKED`, heartbeat-renewed leases), not a new mechanism.
+(Postgres `FOR UPDATE SKIP LOCKED`, heartbeat-renewed leases), not a new mechanism. It is the
+same pass the live refresh runs (see below), so boot and a live cap change cannot diverge.
 
 If the slot-sync step fails, **worker startup crashes loudly** rather than continuing: the cap
 is registered before its slot rows are synced, and dispatch has no retry path, so a
 warn-and-continue would leave every dispatch on that queue denied until a manual restart. A
 crashed worker is retried by the process supervisor, and the sync is idempotent: the next boot
 reconciles the rows.
+
+### Live updates (no worker restart)
+
+A cap change reaches running workers through the `queue_control_channel` notification every
+`queues` write already broadcasts. Each worker's queue-cap refresh loop re-reads the stored
+caps for its own `settings.queues` and applies them: a new or resized cap replaces the
+registry's reservation and reconciles the bucket, and a cleared cap retires the reservation and
+drains the bucket. The wake rides the worker's existing NOTIFY connection, so live refresh costs
+no extra PostgreSQL connection; a bounded fallback poll
+(`TASKQ_QUEUE_CAP_REFRESH_INTERVAL`, default 30 s) covers a missed notification and the
+reconnect backfill re-reads immediately after the listener reconnects.
+
+For a cap a worker already holds, admission does not depend on that worker having heard the
+latest change. The `reservation_slots` rows are the authority: a shrink marks the surplus
+`draining`, every acquire and every headroom probe skips a marked row, and a marked row is
+deleted when its holder releases. A worker still running the pre-change cap therefore cannot
+serve the retired surplus; a cleared cap whose reservation it has not yet dropped can only
+under-admit. A newly created cap is the propagation boundary: until a worker's first refresh
+learns it, that worker has no reservation to acquire. The notification and fallback poll bound
+that convergence window.
+
+The maintenance leader's `leader.queue_caps` loop is the backstop for edits that move no slot
+row: a direct `UPDATE queues SET max_concurrent = ...` notifies the fleet (so workers refresh
+their registries) but reconciles nothing, and a queue no worker consumes has nobody to notice
+either. The leader reconciles every stored queue in bounded rotation batches; see
+[maintenance-sweeps.md](maintenance-sweeps.md#1-what-the-sweeps-are).
 
 ### At dispatch time
 

@@ -45,6 +45,7 @@ from taskq.connections import (
     _bounded_release,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded pool release (bounded reset, never raises); the dispatch round acquires explicitly to time its wait, so it borrows only the release half.
 )
 from taskq.constants import (
+    MAX_QUEUE_MAX_CONCURRENT,
     require_schema,
 )
 from taskq.exceptions import CorruptJobDataError
@@ -56,6 +57,8 @@ from taskq.obs import (
     record_pool_acquire_duration,
 )
 from taskq.obs._redact_exc import safe_exception_message
+from taskq.ratelimit.registry import queue_concurrency_reservation_name
+from taskq.ratelimit.reservation import SlotSyncTarget, sync_slots_with_conn
 
 if TYPE_CHECKING:
     import asyncpg
@@ -70,6 +73,7 @@ __all__ = [
     "_paused_queues",
     "_resolve_queue_modes",
     "invalidate_queue_state_caches",
+    "set_queue_max_concurrent",
     "set_queue_paused",
 ]
 
@@ -763,6 +767,89 @@ async def set_queue_paused(
         paused,
     )
     assert row is not None  # RETURNING on an upsert always yields a row
+    invalidate_queue_state_caches()
+    return row
+
+
+async def set_queue_max_concurrent(
+    conn: ConnLike,
+    name: str,
+    max_concurrent: int | None,
+    *,
+    schema: str,
+) -> asyncpg.Record:
+    """Set (or clear, with ``None``) *name*'s leased-slot concurrency cap.
+
+    Returns the stored row (``name, mode, max_concurrent, paused_at``).
+
+    The cap IS its slot bucket (``taskq:global:queue:<name>`` in
+    ``reservation_slots``), so the row and the bucket are written in ONE
+    transaction: the dispatch headroom fold and every acquire read the slot
+    rows, and a committed ``max_concurrent`` without matching slot rows is a
+    queue whose cap says ``N`` while its capacity says something else - zero
+    for a fresh ``None -> N`` (every dispatch on it would deny until a
+    worker booted), stale for a shrink. ``pg_notify`` is delivered at
+    COMMIT, so no worker can hear about the new cap before the slot rows it
+    enforces are visible.
+
+    The transaction is opened with ``conn.transaction()``, which is a
+    SAVEPOINT when the caller already holds one: a caller that needs its own
+    write (an audit row, say) in the same transaction still owns the
+    rollback, and a caller with no transaction gets a real one bounded to
+    this call.
+
+    Clearing the cap drains the bucket (``SlotSyncTarget.drained``): held
+    rows are marked ``draining`` and free ones are deleted, so the rows stop
+    admitting work immediately and disappear as their holders finish.
+    Growing it materialises the missing indices and clears the mark from the
+    rows the larger cap covers again.
+
+    The operator-grade seam: it validates *name* through the same rule the
+    rest of TaskQ applies to a queue name, rejects a cap the table's CHECK
+    would only reject after the round trip (``>= 1`` or ``None``; an
+    emergency drain to 0 belongs to ``actor_config.max_concurrent``), bounds
+    it by the practical row-per-slot ceiling
+    (:data:`~taskq.constants.MAX_QUEUE_MAX_CONCURRENT`) - above which the
+    reconcile's one-statement slot materialisation would outlive the
+    leader's and the Admin UI's statement timeouts - and invalidates every
+    live queue-state cache in this process. All three obligations belong
+    here rather than to each caller, the same doctrine as
+    :func:`set_queue_paused`: the CLI and the admin UI both write this row,
+    and neither should be able to store a name the rest of TaskQ rejects or
+    keep its own dispatch loop on a stale cached view.
+    """
+    _validate_queue_name(name)
+    if max_concurrent is not None and not 1 <= max_concurrent <= MAX_QUEUE_MAX_CONCURRENT:
+        msg = (
+            f"max_concurrent must be between 1 and {MAX_QUEUE_MAX_CONCURRENT} (the "
+            "practical leased-slot ceiling; a queue needing more concurrent "
+            "work belongs on NULL/unlimited plus per-actor controls) or None "
+            "(NULL = uncapped), "
+            f"got {max_concurrent!r}; an emergency drain to 0 belongs to "
+            "actor_config.max_concurrent"
+        )
+        raise ValueError(msg)
+    require_schema(schema)
+    async with conn.transaction():
+        row = await conn.fetchrow(
+            f'INSERT INTO "{schema}".queues (name, max_concurrent) VALUES ($1, $2) '  # Why: schema re-validated against _IDENT_RE immediately above; values are $n-bound.
+            "ON CONFLICT (name) DO UPDATE SET max_concurrent = EXCLUDED.max_concurrent, "
+            "updated_at = clock_timestamp() "
+            "RETURNING name, mode, max_concurrent, paused_at",
+            name,
+            max_concurrent,
+        )
+        assert row is not None  # RETURNING on an upsert always yields a row
+        bucket = queue_concurrency_reservation_name(name)
+        await sync_slots_with_conn(
+            conn,
+            [
+                SlotSyncTarget.drained(bucket)
+                if max_concurrent is None
+                else SlotSyncTarget(name=bucket, slots=max_concurrent)
+            ],
+            schema=schema,
+        )
     invalidate_queue_state_caches()
     return row
 

@@ -11,6 +11,15 @@ hold's own lifecycle stamp — a fresh acquisition and a dead-root steal stamp i
 a re-entrant acquisition by the same run preserves it, and every release clears
 it.
 
+The bucket's ``draining`` mark (a cap that shrank below the row's slot index, or
+was cleared) is honoured on this surface exactly as on the leased one: a
+``draining`` row is never free capacity, so neither the free arm nor the steal
+takes one, and a release DELETES it rather than freeing it. A run already
+holding its own marked row keeps using it — re-entry is not a new acquisition —
+and the mark survives re-entry, so its release still retires the row. One
+bucket consumed by both surfaces therefore cannot resurrect a shrunken cap one
+released seat at a time.
+
 The canonical lock order the whole module obeys is
 ``jobs(own live root) -> jobs(children) -> reservation_slots ORDER BY
 (bucket_name, slot_index)``: the acquire takes the acquiring run's own root row
@@ -39,7 +48,7 @@ from taskq.workflows._sql_status import (
 
 #: The structural self-deadlock check a DENIED child flow runs before it
 #: concedes to ordinary backoff: does the ancestor chain that is WAITING on this
-#: flow hold every slot of the bucket it was just denied?
+#: flow hold every non-draining slot of the bucket it was just denied?
 #:
 #: Three conditions, one read-only snapshot, no locks:
 #:
@@ -50,9 +59,10 @@ from taskq.workflows._sql_status import (
 #:    the chain, and the denial is then ordinary capacity contention;
 #: 2. at least one strict ancestor in that chain holds a root-coupled slot of
 #:    the denied bucket;
-#: 3. EVERY slot row of the bucket is held as a root-coupled slot by a strict
-#:    ancestor in that chain — a bucket with an unrelated holder, a leased
-#:    worker slot, or a free row is contention the waiter can outlive.
+#: 3. EVERY non-draining slot row is held as a root-coupled slot by a strict
+#:    ancestor in that chain — an unrelated covered holder, a leased worker
+#:    slot, or an acquirable free row is contention the waiter can outlive.
+#:    Draining rows are ignored: their release deletes them, never capacity.
 #:
 #: The walk is cycle-safe (a visited path stops a ``parent_flow_id`` loop) and
 #: FULL DEPTH — it is never truncated at ``DEFAULT_SPAWN_MAX_DEPTH``, because an
@@ -112,6 +122,7 @@ FROM holding h
 WHERE NOT EXISTS (
     SELECT 1 FROM {schema}.reservation_slots other
     WHERE other.bucket_name = $2
+      AND NOT other.draining
       AND (other.job_id IS NULL
            OR other.job_id NOT IN (SELECT id FROM strict_ancestors)
            OR other.held_by_worker_id IS NOT NULL
@@ -136,6 +147,12 @@ FOR UPDATE"""
 #: updating a cleared or foreign row under PostgreSQL EPQ; ``acquired_at``
 #: survives), else a free row. The caller holds the run's root lock, so the
 #: arms need no further serialization against the run's own claimants.
+#:
+#: ``draining`` rows are the surplus of a cap that shrank below their slot index:
+#: they are not free capacity, so the free arm skips them exactly as the leased
+#: statement's acquire does. The RE-ENTRANT arm deliberately does not skip them —
+#: a run that already owns the row keeps using it, and the mark survives the
+#: re-entry so its release deletes the row instead of freeing it.
 #:
 #: Dead-hold stealing is deliberately NOT inlined into this statement: under
 #: PostgreSQL ``READ COMMITTED``, EvalPlanQual refreshes only the locked
@@ -177,6 +194,7 @@ free_slot AS MATERIALIZED (
     FROM {schema}.reservation_slots rs
     WHERE rs.bucket_name = $1
       AND rs.job_id IS NULL
+      AND NOT rs.draining
       AND NOT EXISTS (SELECT 1 FROM held)
     ORDER BY rs.slot_index
     LIMIT 1
@@ -201,13 +219,18 @@ SELECT slot_index FROM claimed"""
 #: Statement 1 of the acquire-time steal fallback: lock one candidate row
 #: (preferring a row freed between snapshots over a dead-run hold) using
 #: ``FOR UPDATE OF rs SKIP LOCKED`` and skipping slot indexes already checked in
-#: this acquire attempt. Locks ONLY ``reservation_slots`` — never a dead
-#: holder's root row — preserving the canonical lock order.
+#: this acquire attempt. A ``draining`` row is never a candidate: it is the
+#: surplus of a shrunk cap, so claiming it would hand a run a seat the operator
+#: removed and keep the row from the deletion its release owes — and locking it
+#: here would block that row's own release until this savepoint ends. Locks ONLY
+#: ``reservation_slots`` — never a dead holder's root row — preserving the
+#: canonical lock order.
 RUN_RESERVATION_LOCK_STEAL_CANDIDATE_SQL = (
     """\
 SELECT rs.slot_index
 FROM {schema}.reservation_slots rs
 WHERE rs.bucket_name = $1
+  AND NOT rs.draining
   AND NOT (rs.slot_index = ANY($2::int[]))
   AND (
       rs.job_id IS NULL
@@ -227,6 +250,9 @@ FOR UPDATE OF rs SKIP LOCKED"""
 #: snapshot on the single ``(bucket_name, slot_index)`` row already locked by
 #: :data:`RUN_RESERVATION_LOCK_STEAL_CANDIDATE_SQL`, claiming it only if it is
 #: still free or still satisfies :func:`run_coupled_dead_hold_predicate`.
+#: The ``draining`` exclusion belongs to Statement 1 and only there: this
+#: statement runs on the row that statement already locked, so the mark cannot
+#: change under it and re-testing it here would be an unreachable branch.
 RUN_RESERVATION_CLAIM_LOCKED_SLOT_SQL = (
     """\
 UPDATE {schema}.reservation_slots rs
@@ -249,11 +275,14 @@ WHERE rs.bucket_name = $1
 RETURNING rs.slot_index"""
 )
 
-#: One bucket's materialised row count — the acquire's shortfall probe. Denial is
-#: ordinary contention: the heal only runs when the bucket actually holds fewer
-#: rows than its registration declares (the fleet's idle-row reclaim deletes a
-#: keyed bucket's rows out from under it once every holder is gone, and a
-#: registered bucket is never re-materialised by the registry alone).
+#: One bucket's materialised row count — the acquire's empty-bucket probe. Denial is
+#: ordinary contention: the heal only runs when the bucket holds NO row at all
+#: (the fleet's idle-row reclaim deletes a keyed bucket's rows out from under it
+#: once every holder is gone, and a registered bucket is never re-materialised by
+#: the registry alone). A bucket that holds fewer rows than the caller's
+#: registration declares is a cap that SHRANK, so healing it would recreate the
+#: indices a ``draining`` reconcile deleted and hand the run a seat the operator
+#: removed.
 RUN_RESERVATION_SLOT_COUNT_SQL = """\
 SELECT count(*)::int AS slot_rows
 FROM {schema}.reservation_slots
@@ -288,10 +317,17 @@ SELECT EXISTS (
 #: transaction (e.g. ``cancel_workflow_run``), which pins the root state against
 #: concurrent retry; standalone callers without a root lock use the
 #: two-statement lock-then-verify pair below instead.
+#:
+#: A ``draining`` row is the surplus of a cap that shrank below its slot index, so
+#: the release DELETES it instead of freeing it: a freed surplus row would be
+#: reacquirable by the next run and let the cap creep back one released seat at a
+#: time. ``victims`` locks every target (canonical ``(bucket_name, slot_index)``
+#: order) and returns the locked ``draining`` value, so the two write arms are
+#: classified under the lock and are disjoint.
 RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL = (
     """\
 WITH victims AS MATERIALIZED (
-    SELECT rs.bucket_name, rs.slot_index
+    SELECT rs.bucket_name, rs.slot_index, rs.draining
     FROM {schema}.reservation_slots rs
     WHERE rs.job_id = ANY($1::uuid[])
       AND """
@@ -299,6 +335,14 @@ WITH victims AS MATERIALIZED (
     + """
     ORDER BY rs.bucket_name, rs.slot_index
     FOR UPDATE OF rs SKIP LOCKED
+),
+purged AS (
+    DELETE FROM {schema}.reservation_slots rs
+    USING victims v
+    WHERE rs.bucket_name = v.bucket_name
+      AND rs.slot_index = v.slot_index
+      AND v.draining
+    RETURNING rs.bucket_name, rs.slot_index
 )
 UPDATE {schema}.reservation_slots rs
 SET job_id = NULL,
@@ -309,6 +353,7 @@ SET job_id = NULL,
 FROM victims v
 WHERE rs.bucket_name = v.bucket_name
   AND rs.slot_index = v.slot_index
+  AND NOT v.draining
 RETURNING rs.bucket_name, rs.slot_index"""
 )
 
@@ -351,28 +396,54 @@ FOR UPDATE OF rs SKIP LOCKED"""
 #: transaction, clearing only holds that are still dead and drained. Because
 #: the rows are already locked, no newly created live run or retried live run
 #: can be wiped out by a stale READ COMMITTED snapshot.
+#:
+#: The two write arms split on the allocated row's own ``draining`` mark and
+#: are therefore disjoint: a surplus row is DELETED (freeing it would hand the
+#: next run a seat the shrunken cap no longer has), every other row is freed.
+#: ``victims`` evaluates the dead-hold predicate once per row and pins the mark
+#: the two arms split on; the rows are already locked by the caller's first
+#: statement, so its ``FOR UPDATE`` is a re-lock, not a wait. Both arms count
+#: into ``reclaimed``, so the sweep's progress report keeps meaning "seats the
+#: bucket got back plus surplus rows retired".
 RECLAIM_LOCKED_DEAD_RUN_SLOTS_SQL = (
     """\
 WITH locked(bucket_name, slot_index) AS (
     SELECT * FROM unnest($1::text[], $2::int[])
 ),
-reclaimed AS (
+victims AS MATERIALIZED (
+    SELECT rs.bucket_name, rs.slot_index, rs.draining
+    FROM {schema}.reservation_slots rs
+    JOIN locked l
+      ON rs.bucket_name = l.bucket_name
+     AND rs.slot_index = l.slot_index
+    WHERE rs.job_id IS NOT NULL
+      AND """
+    + run_coupled_dead_hold_predicate("rs")
+    + """
+    FOR UPDATE OF rs
+),
+purged AS (
+    DELETE FROM {schema}.reservation_slots rs
+    USING victims v
+    WHERE rs.bucket_name = v.bucket_name
+      AND rs.slot_index = v.slot_index
+      AND v.draining
+    RETURNING rs.slot_index
+),
+freed AS (
     UPDATE {schema}.reservation_slots rs
     SET job_id = NULL,
         held_by_worker_id = NULL,
         acquired_at = NULL,
         lease_expires_at = NULL,
         last_used_at = clock_timestamp()
-    FROM locked l
-    WHERE rs.bucket_name = l.bucket_name
-      AND rs.slot_index = l.slot_index
-      AND rs.job_id IS NOT NULL
-      AND """
-    + run_coupled_dead_hold_predicate("rs")
-    + """
+    FROM victims v
+    WHERE rs.bucket_name = v.bucket_name
+      AND rs.slot_index = v.slot_index
+      AND NOT v.draining
     RETURNING rs.slot_index
 )
-SELECT count(*)::int AS reclaimed FROM reclaimed"""
+SELECT ((SELECT count(*) FROM purged) + (SELECT count(*) FROM freed))::int AS reclaimed"""
 )
 
 #: One boolean over a ``reservation_slots`` row: is this run-coupled hold due

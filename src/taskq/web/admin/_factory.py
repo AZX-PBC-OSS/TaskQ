@@ -255,8 +255,20 @@ def get_admin_pool(
     return BoundedPool(pool, acquire_timeout=settings.admin_acquire_timeout, role="admin")
 
 
-async def _refresh_clock_offset(pool: BoundedPool = Depends(get_admin_pool)) -> None:
-    """Router-level dependency: keep the app-to-database clock offset fresh."""
+async def _refresh_clock_offset(
+    request: Request,
+    pool: BoundedPool = Depends(get_admin_pool),
+) -> None:
+    """Keep the app-to-database clock offset fresh for read-page renders.
+
+    Mutation responses are redirects, JSON, or the timestamp-free error page,
+    so they need no clock offset - except the two DLQ bulk POST routes, which
+    re-render the list page and refresh the offset explicitly before doing
+    so. Skipping the probe on POST also keeps each route's own input
+    validation ahead of every database checkout.
+    """
+    if request.method not in {"GET", "HEAD"}:
+        return
     await refresh_db_clock_offset(pool)
 
 

@@ -81,9 +81,9 @@ Queue mode is a column on the `{schema}.queues` table, defaulting to `strict_fif
 |---|---|---|---|
 | `@actor(max_concurrent=N)` | per actor, fleet-wide | best-effort damper, not a hard cap | immediately - dispatch re-reads `actor_config` every round |
 | `@actor(max_pending=N)` | per actor, enqueue-side | hard rejection (`MaxPendingExceededError`) | within seconds - enqueue-side processes hold a TTL-bounded capacity cache (5 s default staleness) |
-| `taskq queues set-max-concurrent` | per queue, fleet-wide | strict leased slots (physical rows) | at the next worker restart - each worker reads the cap into memory at startup |
+| `taskq queues set-max-concurrent` | per queue, fleet-wide | strict leased slots (physical rows) | immediately - the queue-control notification re-reads the cap fleet-wide, and the slot rows bind a worker that has not refreshed yet |
 
-The `max_pending` cache is what makes the cap cheap: a producer re-counts the actor's pending depth from the database at most once per TTL instead of per enqueue, so a live retune via `taskq actor-config set` propagates fleet-wide in seconds with no redeploy. The cap change asymmetry (actor caps live, queue caps restart-bound) is in [deployment.md: `max_concurrent` and `max_pending`](deployment.md#max_concurrent-and-max_pending).
+The `max_pending` cache is what makes the cap cheap: a producer re-counts the actor's pending depth from the database at most once per TTL instead of per enqueue, so a live retune via `taskq actor-config set` propagates fleet-wide in seconds with no redeploy. Both cap surfaces are live; how far a change has propagated is in [rate-limiting.md: Queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap), and the damper-vs-strict distinction is in [deployment.md: `max_concurrent` and `max_pending`](deployment.md#max_concurrent-and-max_pending).
 
 ### Dispatch oversample
 

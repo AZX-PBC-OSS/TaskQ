@@ -51,6 +51,7 @@ __all__ = [
     "MAX_ATTEMPTS_SMALLINT_CEILING",
     "MAX_ENQUEUABLE_MAX_ATTEMPTS",
     "MAX_IDEMPOTENCY_KEY_BYTES",
+    "MAX_QUEUE_MAX_CONCURRENT",
     "MAX_RESULT_BYTES",
     "MIN_DEFERRAL_INTERVAL",
     "PROGRESS_CHANNEL_FMT",
@@ -742,6 +743,25 @@ BIGINT_MAX: Final[int] = 2**63 - 1
 The ``map_index`` record identity widens to ``bigint`` on all five
 carriers via the POST migration; this is the activated upper bound the
 engine resolves from the live schema once that migration commits.
+"""
+
+MAX_QUEUE_MAX_CONCURRENT: Final[int] = 10_000
+"""Practical ceiling on a queue's ``max_concurrent`` leased-slot cap.
+
+A cap IS its slot bucket: ``reservation_slots`` holds one row per slot, so
+a cap of N materialises N rows in one statement and keeps them scanned by
+the dispatch headroom fold and the Admin occupancy read. 10,000 slots keeps
+that materialisation comfortably inside the leader's 1.75 s event-writer
+statement timeout and the Admin UI's 5 s command timeout while staying far
+past any real queue's fleet-wide leased-slot need; a queue that genuinely
+needs more concurrent work than that belongs on ``NULL`` (unlimited) plus
+per-actor and per-worker concurrency controls, which bound execution where
+it is actually spent.
+
+Persisted-state compatibility: a cap stored above this ceiling by an older
+release keeps enforcing on every worker read unchanged — the ceiling is a
+write-boundary, not a read-validation — and can be lowered to any value in
+``1..10_000`` or cleared to unlimited through the normal operator seams.
 """
 
 SMALLINT_MAX: Final[int] = 32767

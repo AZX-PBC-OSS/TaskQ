@@ -21,6 +21,7 @@ run against the fake connection, so the commands' rendering and error paths
 are pinned end-to-end while Postgres behavior stays out of scope.
 """
 
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
@@ -46,8 +47,16 @@ class _FakeConn:
         self._rows = rows or []
         self._stored_row = stored_row
 
+    def transaction(self) -> Any:
+        """The cap setter opens one to keep the row and its slot bucket
+        together; the stand-in's scope has nothing to commit."""
+        return nullcontext()
+
     async def fetch(self, query: str, *args: object) -> list[dict[str, Any]]:
         self.executed.append(query)
+        if "generate_series" in query:
+            # The queue-cap slot reconcile's report row.
+            return [{"inserted": [], "deleted": [], "skipped_held": []}]
         return list(self._rows)
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
@@ -208,6 +217,32 @@ def test_set_max_concurrent_writes_and_renders_the_row(
 
     assert result.exit_code == 0
     assert "max_concurrent=4" in plain_cli_output(result.output)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["queues", "set-max-concurrent", "q", "--max-concurrent", "4"],
+        ["queues", "set-max-concurrent", "q", "--clear"],
+    ],
+)
+def test_set_and_clear_reach_the_transactional_setter_that_reconciles_the_bucket(
+    argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A queue's cap IS its slot bucket, so the CLI must go through the setter
+    that writes the ``queues`` row and reconciles ``reservation_slots``
+    together: a bare ``queues`` UPDATE would leave the bucket enforcing the old
+    cap (or nothing at all for a fresh ``None -> N``)."""
+    conn = _FakeConn(stored_row=_stored("q", "strict_fifo", 4))
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 0, result.output
+    assert any("INSERT INTO" in q for q in conn.executed), "the queues row is an UPSERT"
+    assert any("generate_series" in q for q in conn.executed), (
+        "the CLI must reach the slot reconcile, not just write the queues row"
+    )
 
 
 def test_clear_max_concurrent_renders_the_uncapped_state(

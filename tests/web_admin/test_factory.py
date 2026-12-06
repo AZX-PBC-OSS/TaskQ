@@ -479,6 +479,67 @@ async def test_clock_offset_probe_failure_is_reported_and_backed_off(
     assert factory._db_clock_offset.expires_at > 0
 
 
+# ── _refresh_clock_offset: the router-level method gate ──────────────────
+
+
+def _clock_offset_probe_app(stub_pool: _StubPool) -> Any:
+    """A minimal app whose /probe route carries the real router-level
+    ``_refresh_clock_offset`` dependency exactly as ``create_router``
+    installs it, so the method gate is tested through the request path."""
+    from fastapi import APIRouter, Depends, FastAPI
+
+    from taskq.settings import TaskQSettings
+
+    app = FastAPI()
+    app.state.pg_pool = stub_pool
+    app.state.settings = TaskQSettings()
+    router = APIRouter(dependencies=[Depends(_factory_mod._refresh_clock_offset)])
+
+    @router.api_route("/probe", methods=["GET", "HEAD", "POST"])
+    async def probe() -> dict[str, bool]:
+        return {"ok": True}
+
+    app.include_router(router)
+    return app
+
+
+def test_refresh_clock_offset_probes_on_read_methods(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """GET and HEAD refresh the DB clock offset: those responses render
+    ``time_ago`` ages against it."""
+    probes: list[str] = []
+
+    async def spy_probe(pool: Any) -> None:
+        probes.append("probe")
+
+    monkeypatch.setattr(_factory_mod, "refresh_db_clock_offset", spy_probe)
+    client = TestClient(_clock_offset_probe_app(stub_pool))
+
+    assert client.get("/probe").status_code == 200
+    assert client.head("/probe").status_code == 200
+    assert len(probes) == 2, "both read methods must refresh the offset"
+
+
+def test_refresh_clock_offset_skips_post(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """A POST never probes through the router dependency: each route's own
+    validation stays ahead of every database checkout, and the two
+    HTML-returning DLQ bulk POST routes refresh the offset explicitly at
+    their render site instead."""
+    probes: list[str] = []
+
+    async def spy_probe(pool: Any) -> None:
+        probes.append("probe")
+
+    monkeypatch.setattr(_factory_mod, "refresh_db_clock_offset", spy_probe)
+    client = TestClient(_clock_offset_probe_app(stub_pool))
+
+    assert client.post("/probe").status_code == 200
+    assert probes == [], "a POST must not check out a connection for the clock probe"
+
+
 # ── : SSE session re-check derivation (#316) ──────────────────────────
 
 

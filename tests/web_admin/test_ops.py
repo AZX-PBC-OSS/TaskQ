@@ -1491,6 +1491,45 @@ async def test_reservations_page_with_configured_reservations(
     )
 
 
+async def test_reservations_page_does_not_offer_a_free_draining_slot_as_capacity(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_rl_registry: Any,
+) -> None:
+    """A free row marked draining is retired capacity, never an available slot.
+
+    During a rolling deploy an older worker can release a marked row without
+    deleting it, leaving exactly this persisted shape until the new leader
+    reconciles it. The page's free count must agree with the acquire path.
+    """
+    schema = module_pg_schema.schema_name
+    bucket = f"draining-orphan-{new_base62()}".lower()
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".reservation_slots '
+        "(bucket_name, slot_index, job_id, draining) VALUES ($1, 0, NULL, true)",
+        bucket,
+    )
+    app = _ops_app(module_pg_pool, schema)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.get("/reservations")
+
+    assert resp.status_code == 200
+    body = resp.text
+    assert bucket in body
+    free_chip = re.search(r"bg-red-100 text-red-700[^>]*>(\d+)</span>", body)
+    assert free_chip is not None and free_chip.group(1) == "0", (
+        "a free draining row was offered as acquirable capacity"
+    )
+    held_chip = re.search(r"bg-yellow-100 text-yellow-700[^>]*>(\d+)</span>", body)
+    assert held_chip is not None and held_chip.group(1) == "1", (
+        "held and free must remain complementary counts of the stored rows"
+    )
+
+
 async def test_reservations_page_names_a_root_coupled_run_hold(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,

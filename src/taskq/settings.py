@@ -594,7 +594,8 @@ class TaskQSettings(DotEnvConfig):
         default=False,
         description="TASKQ_ADMIN_ACTIONS_ENABLED. When True, the admin UI permits "
         "state-changing actions: run schedule now, enable/disable/skip a "
-        "schedule, retry job, cancel job. "
+        "schedule, retry job, cancel job, pause/resume a queue, and set or "
+        "clear a queue's max_concurrent cap. "
         "Default False - prevents on-demand triggering of registered business "
         "logic, and silent suppression of scheduled work, via the admin UI "
         "without explicit opt-in. Separate from "
@@ -1977,6 +1978,21 @@ class WorkerSettings(TaskQSettings):
         description="TASKQ_RESERVATION_SLOTS_INTERVAL (seconds). Period "
         "between reservation-slot metrics sampling iterations.",
         validator=_finite_float,
+    )
+    queue_cap_refresh_interval: float = Field(
+        default=30.0,
+        ge=1.0,
+        description="TASKQ_QUEUE_CAP_REFRESH_INTERVAL (seconds). Fallback "
+        "poll cadence for a worker's live queue max_concurrent refresh "
+        "(taskq.worker.queue_caps.queue_config_refresh_loop). The primary "
+        "trigger is the queue_control_channel notification, which rides the "
+        "worker's existing NOTIFY connection; this interval bounds how long "
+        "a MISSED notification (a listener-less deployment, or window in "
+        "which the connection was down) can keep a worker on a stale cap. "
+        "For a cap the worker already holds, the slot rows remain the "
+        "admission authority across a stale shrink; a newly created cap takes "
+        "effect at that worker's next refresh.",
+        validator=_positive_finite_float,
     )
     stranded_jobs_interval: float = Field(
         default=60.0,

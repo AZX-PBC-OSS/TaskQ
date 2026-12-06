@@ -285,12 +285,49 @@ async def test_sync_slots_skips_held() -> None:
         assert slot.job_id is not None
 
 
+async def test_stale_reservation_does_not_recreate_a_released_draining_slot() -> None:
+    """The public in-memory acquire path honours a shrink just as PG does.
+
+    A stale reservation still carries its old slot count. Once a surplus
+    holder releases and its draining row is deleted, acquiring again must not
+    re-materialise that row as fresh capacity.
+    """
+    clock = FakeClock(_START)
+    reservation = _reservation(name="gpu", slots=3, clock=clock)
+    workers = [new_uuid() for _ in range(3)]
+    leases = [await reservation.acquire(new_uuid(), worker, pool=None) for worker in workers]
+    reservation.table.sync_slots("gpu", 1, keyed=False)
+
+    await reservation.release(leases[2], workers[2], pool=None)
+
+    with pytest.raises(ReservationUnavailable):
+        await reservation.acquire(new_uuid(), new_uuid(), pool=None)
+    assert reservation.table.get_slot_indices("gpu") == [0, 1]
+
+
+async def test_keyed_reservation_still_heals_an_empty_in_memory_bucket() -> None:
+    """First-use materialisation does not remove keyed reclamation healing."""
+    clock = FakeClock(_START)
+    reservation = ConcurrencyReservation(
+        name="session:a", slots=1, lease=_LEASE, clock=clock, keyed=True
+    )
+    worker = new_uuid()
+    lease = await reservation.acquire(new_uuid(), worker, pool=None)
+    await reservation.release(lease, worker, pool=None)
+    reservation.table.sync_slots("session:a", 0, keyed=True)
+
+    healed = await reservation.acquire(new_uuid(), new_uuid(), pool=None)
+
+    assert int(healed) == 0
+    slot = reservation.table.get_slot("session:a", 0)
+    assert slot is not None and slot.keyed is True
+
+
 async def test_sync_slots_all_excess_live_held_shrink_deletes_nothing() -> None:
     """Shrink below current in-flight: ALL excess slots live-held → nothing
     deleted, both reported skipped_held, table stays at 4. The new cap
     takes effect as holders drain - a live holder is never preempted, and
-    the above-cap rows remain acquirable-on-release until the next sync,
-    which is the documented drain semantics of a shrink."""
+    each above-cap row is marked draining so its release deletes it."""
     clock = FakeClock(_START)
     table = _InMemorySlotTable(clock)
     table.ensure_slots("gpu", 4)
@@ -462,6 +499,23 @@ async def test_extend_leases_only_extends_matching_worker_held_slots() -> None:
     assert slot_free.job_id is None
 
 
+async def test_extending_a_draining_lease_does_not_restore_capacity() -> None:
+    """Heartbeat renewal keeps the row's non-acquirable drain verdict."""
+    clock = FakeClock(_START)
+    table = _InMemorySlotTable(clock)
+    table.ensure_slots("gpu", 1)
+    worker = new_uuid()
+    table.acquire("gpu", new_uuid(), worker, _LEASE)
+    table.sync_slots("gpu", 0, keyed=False)
+
+    assert table.extend_leases(worker, timedelta(seconds=30)) == 1
+
+    slot = table.get_slot("gpu", 0)
+    assert slot is not None and slot.draining is True
+    with pytest.raises(ReservationUnavailable):
+        table.acquire("gpu", new_uuid(), new_uuid(), _LEASE)
+
+
 async def test_extend_leases_no_held_slots_returns_zero() -> None:
     """extend_leases() with no matching held slots returns 0."""
     clock = FakeClock(_START)
@@ -609,6 +663,22 @@ async def test_peek_in_memory_reports_free_total_held() -> None:
 # double answering the peek's row) converted to the real fixture in
 # tests/test_ratelimit_reservation_pg.py
 # (test_peek_counts_the_real_rows_after_acquires, and its no-row default).
+
+
+async def test_peek_total_slots_tracks_rows_left_by_a_shrink() -> None:
+    """In-memory ``total_slots`` is the stored row count, as it is on PG."""
+    clock = FakeClock(_START)
+    reservation = _reservation(name="gpu", slots=3, clock=clock)
+    workers = [new_uuid() for _ in range(3)]
+    leases = [await reservation.acquire(new_uuid(), worker, pool=None) for worker in workers]
+    reservation.table.sync_slots("gpu", 1, keyed=False)
+    await reservation.release(leases[2], workers[2], pool=None)
+
+    assert await reservation.peek(pool=None) == {
+        "free_count": 0,
+        "total_slots": 2,
+        "held_count": 2,
+    }
 
 
 async def test_peek_invalid_mutated_schema_raises_value_error() -> None:

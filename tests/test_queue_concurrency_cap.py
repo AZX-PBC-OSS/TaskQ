@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq.exceptions import ReservationUnavailable
+from taskq.ratelimit.composition import ReservationHandle
 from taskq.ratelimit.registry import (
     QUEUE_CONCURRENCY_PREFIX,
     RateLimitRegistry,
@@ -604,3 +605,129 @@ def test_register_queue_cap_reservation_raises_for_unprefixed_name() -> None:
 
     with pytest.raises(ValueError, match="requires a name starting with"):
         reg.register_queue_cap_reservation(res)
+
+
+# ── Live refresh API: upsert / unregister ────────────────────────────────
+
+
+def test_upsert_queue_cap_reservation_replaces_a_changed_slot_count() -> None:
+    """The live-refresh seam replaces the stored cap instead of refusing it.
+
+    ``register()`` raises on a differing config so two declarations cannot
+    silently disagree; here the stored column is the authority, so the new
+    value wins and the caller learns the entry changed.
+    """
+    reg = RateLimitRegistry()
+    cap_name = queue_concurrency_reservation_name("orders")
+    reg.register_queue_cap_reservation(_reservation(cap_name, slots=3))
+    grown = _reservation(cap_name, slots=8)
+
+    assert reg.upsert_queue_cap_reservation(grown) is True
+    assert reg.reservations[cap_name] is grown
+    assert reg.reservations[cap_name].slots == 8
+
+
+def test_upsert_queue_cap_reservation_is_a_no_op_for_the_same_config() -> None:
+    """An unchanged cap reports no change, so a caller owes the bucket no write."""
+    reg = RateLimitRegistry()
+    cap_name = queue_concurrency_reservation_name("orders")
+    first = _reservation(cap_name, slots=3)
+    reg.register_queue_cap_reservation(first)
+
+    assert reg.upsert_queue_cap_reservation(_reservation(cap_name, slots=3)) is False
+    assert reg.reservations[cap_name] is first
+
+
+def test_upsert_queue_cap_reservation_rejects_a_foreign_name() -> None:
+    """The reserved namespace stays gated: a user reservation cannot land here."""
+    reg = RateLimitRegistry()
+
+    with pytest.raises(ValueError, match="requires a name starting with"):
+        reg.upsert_queue_cap_reservation(_reservation("user-reservation", slots=2))
+
+
+def test_unregister_queue_cap_reservation_reports_whether_one_was_registered() -> None:
+    """Retiring a cap is idempotent and answers whether it did anything."""
+    reg = RateLimitRegistry()
+    cap_name = queue_concurrency_reservation_name("orders")
+    reg.register_queue_cap_reservation(_reservation(cap_name, slots=2))
+
+    assert reg.unregister_queue_cap_reservation(cap_name) is True
+    assert not reg.has_reservation(cap_name)
+    assert reg.unregister_queue_cap_reservation(cap_name) is False
+
+
+def test_unregister_queue_cap_reservation_rejects_a_foreign_name() -> None:
+    """Unregistering outside the reserved namespace raises, never a silent miss."""
+    reg = RateLimitRegistry()
+    reg.register(_reservation("user-reservation", slots=2))
+
+    with pytest.raises(ValueError, match="requires a name starting with"):
+        reg.unregister_queue_cap_reservation("user-reservation")
+    assert reg.has_reservation("user-reservation")
+
+
+async def test_unregistering_a_queue_cap_wakes_a_waiter_parked_on_its_release_event() -> None:
+    """A cap clear IS a release for a denial-retry waiter parked on that
+    bucket: the retry is waiting for capacity, and the clear just removed
+    the cap, so the waiter must wake immediately rather than park out the
+    fixed backoff before discovering the bucket is gone."""
+    reg = RateLimitRegistry()
+    cap_name = queue_concurrency_reservation_name("orders")
+    reg.register_queue_cap_reservation(_reservation(cap_name, slots=1))
+    # The parked-waiter seam the consumer's retry loop uses.
+    waiter = asyncio.create_task(reg.bucket_release_event(cap_name).wait())
+
+    assert reg.unregister_queue_cap_reservation(cap_name) is True
+
+    await asyncio.wait_for(waiter, timeout=5.0)
+
+
+async def test_a_retired_queue_cap_does_not_skip_the_actors_own_reservations() -> None:
+    """A cap that disappears between dispatch and acquire is uncapped only
+    for the queue: the rest of the actor's composition must still be acquired."""
+    reg = RateLimitRegistry()
+    cap_name = queue_concurrency_reservation_name("orders")
+    reg.register_queue_cap_reservation(_reservation(cap_name, slots=1))
+    actor_reservation = _reservation("actor-database", slots=1)
+    reg.register(actor_reservation)
+    assert reg.unregister_queue_cap_reservation(cap_name) is True
+
+    acquired = await reg.acquire_for_actor(
+        rate_limits=[],
+        reservations=[cap_name, actor_reservation.name],
+        job_id=new_uuid(),
+        worker_id=new_uuid(),
+    )
+
+    assert [handle.name for handle in acquired] == [actor_reservation.name]
+    assert (await actor_reservation.peek())["held_count"] == 1
+    await reg.release_for_actor(acquired)
+    assert (await actor_reservation.peek())["free_count"] == 1
+
+
+async def test_a_replaced_queue_cap_leaves_in_flight_handles_releasable() -> None:
+    """A shrink must not strand the jobs already holding a slot.
+
+    The handle captures the reservation instance it acquired from, so it keeps
+    releasing into the same bucket after the registry's entry is replaced.
+    """
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    cap_name = queue_concurrency_reservation_name("orders")
+    original = _reservation(cap_name, slots=2, clock=clock)
+    reg.register_queue_cap_reservation(original)
+    job_id, worker_id = new_uuid(), new_uuid()
+    acquired = await reg.acquire_for_actor(
+        reservations=[cap_name], rate_limits=[], job_id=job_id, worker_id=worker_id
+    )
+    (handle,) = acquired
+    assert isinstance(handle, ReservationHandle)
+
+    reg.upsert_queue_cap_reservation(_reservation(cap_name, slots=1, clock=clock))
+    assert reg.get_reservation(cap_name).slots == 1
+
+    await handle.release()
+    # The slot is free again on the original bucket, and the shrunk cap is what
+    # the next claimant sees.
+    assert (await original.peek())["free_count"] == 2

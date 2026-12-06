@@ -1041,16 +1041,26 @@ _SWEEP_4_SQL = """\
 -- Bounded batch + MATERIALIZED + the STABLE-bound ORDER BY on
 -- reservation_slots_lease_expires_idx (partial on job_id IS NOT NULL,
 -- keyed on lease_expires_at): same rationale as _SWEEP_1_SQL's comment
--- block; no keyset cursor — every windowed row is nulled by this same
--- statement, so the eligible set shrinks monotonically per committed
--- batch.
+-- block; no keyset cursor — every windowed row is released or deleted by
+-- this same statement, so the eligible set shrinks monotonically per
+-- committed batch.
 --
--- The outer re-check of job_id IS NOT NULL keeps a concurrent duplicate
--- sweep (possible during a rolling deploy before the leader lock names
--- converge) a no-op rather than a count-inflating rewrite: a row another
--- leader nulled between window and UPDATE falls out here, so the
--- affected-row count stays the number of rows this call actually
--- released, same shape as _SWEEP_RESULT_TTL_SQL.
+-- The window's rows split by `draining`: a non-draining expired row is
+-- freed (its holder is gone, the slot goes back to the cap), while a
+-- draining expired row is DELETED. Expiry must never make a draining row
+-- acquirable — it is surplus to a cap that shrank below it, and reviving it
+-- would hand the old, larger cap back after a single crash. The two arms are
+-- disjoint on the row's current `draining` value, which EPQ re-checks when
+-- a concurrent reconcile commits while the write waits for its row lock.
+--
+-- The main SELECT returns the batch's total, because a batch split across a
+-- DELETE and an UPDATE has no single command tag that reports it (the
+-- caller reads this row instead).
+--
+-- The outer re-checks of job_id and lease expiry keep concurrent writers
+-- safe: a row another leader freed falls out, and a heartbeat that renewed
+-- the lease while this statement waited is no longer eligible. The returned
+-- count therefore stays the number of rows this call actually acted on.
 WITH expired AS MATERIALIZED (
     SELECT bucket_name, slot_index
     FROM "{schema}".reservation_slots
@@ -1058,15 +1068,30 @@ WITH expired AS MATERIALIZED (
       AND job_id IS NOT NULL
     ORDER BY lease_expires_at
     LIMIT $1
+),
+purged AS (
+    DELETE FROM "{schema}".reservation_slots r
+    USING expired
+    WHERE (r.bucket_name, r.slot_index) = (expired.bucket_name, expired.slot_index)
+      AND r.job_id IS NOT NULL
+      AND r.lease_expires_at < statement_timestamp()
+      AND r.draining
+    RETURNING r.slot_index
+),
+freed AS (
+    UPDATE "{schema}".reservation_slots r
+    SET job_id            = NULL,
+        held_by_worker_id = NULL,
+        acquired_at       = NULL,
+        lease_expires_at  = NULL
+    FROM expired
+    WHERE (r.bucket_name, r.slot_index) = (expired.bucket_name, expired.slot_index)
+      AND r.job_id IS NOT NULL
+      AND r.lease_expires_at < statement_timestamp()
+      AND NOT r.draining
+    RETURNING r.slot_index
 )
-UPDATE "{schema}".reservation_slots r
-SET job_id            = NULL,
-    held_by_worker_id = NULL,
-    acquired_at       = NULL,
-    lease_expires_at  = NULL
-FROM expired
-WHERE (r.bucket_name, r.slot_index) = (expired.bucket_name, expired.slot_index)
-  AND r.job_id IS NOT NULL"""
+SELECT (SELECT count(*) FROM purged) + (SELECT count(*) FROM freed) AS released"""
 
 _SWEEP_RESULT_TTL_GUARD_SQL = """\
       -- THE WORKFLOW-LIVENESS GUARD (the expiry-eats-children face): a
@@ -2212,19 +2237,29 @@ async def _run_single_statement_sweep(
     sql_template: str,
     name: str,
     batch_size: int,
+    count_from_result_row: bool = False,
 ) -> int:
     """Shared body of the single-statement sweeps: validate the schema
     identifier and the batch size, render the statement (the cached
     ``_render_sweep_sql`` path), run it bound to ``batch_size``, parse the
     rowcount, and emit the sweep's debug log when the statement did work.
     ``name`` is both the log event and its ``kind`` field, the convention
-    both callers pin."""
+    both callers pin.
+
+    ``count_from_result_row`` runs the statement through ``fetchval`` and
+    reads the integer it returns instead of the command tag: a sweep whose
+    batch is split across a DELETE and an UPDATE (the leaked-slot reclaim,
+    which deletes drained rows and frees the rest) has no single tag that
+    reports the whole batch.
+    """
     require_schema(schema)
     validate_positive("batch_size", batch_size)
 
     sql = _render_sweep_sql(sql_template, schema)
-    tag = await conn.execute(sql, batch_size)
-    count = parse_rowcount(tag)
+    if count_from_result_row:
+        count = int(await conn.fetchval(sql, batch_size) or 0)
+    else:
+        count = parse_rowcount(await conn.execute(sql, batch_size))
     if count > 0:
         logger.debug(
             name,
@@ -2244,15 +2279,19 @@ async def sweep_leaked_reservation_slots(
     """Sweep 4: release reservation slots whose lease has expired, one
     bounded batch per call.
 
-    One call clears ``job_id``, ``held_by_worker_id``, ``acquired_at``,
-    and ``lease_expires_at`` on at most ``batch_size`` slots in one short
-    statement; repeated calls drain the eligible backlog a committed
-    batch at a time. No ``job_attempts`` or ``job_events`` writes ,
+    One call frees at most ``batch_size`` slots whose holder died, deleting
+    the ones a shrunken cap no longer covers and returning the rest to the
+    cap; repeated calls drain the eligible backlog a committed batch at a
+    time. No ``job_attempts`` or ``job_events`` writes ,
     reservation slots are not job-state transitions, so the
     trailing-watermark visibility margin does not bind the batch size;
     the bound exists because the write set scales with the expired-lease
     population, and one constant-size statement per call keeps each
     tick's cost independent of that backlog.
+
+    A ``draining`` row is never made acquirable by expiry: its holder is
+    gone and the cap has already dropped below it, so the row leaves the
+    table instead of being freed (see ``_SWEEP_4_SQL``).
 
     PG uses server-side ``statement_timestamp()`` for the lease range
     bound (STABLE, so ``reservation_slots_lease_expires_idx`` serves it
@@ -2261,7 +2300,7 @@ async def sweep_leaked_reservation_slots(
     Filter over the whole held-slot population); this function takes no
     ``now`` argument.
 
-    Returns the count of released slots.
+    Returns the count of slots acted on (freed plus deleted).
     """
     return await _run_single_statement_sweep(
         conn,
@@ -2269,6 +2308,7 @@ async def sweep_leaked_reservation_slots(
         sql_template=_SWEEP_4_SQL,
         name="sweep_leaked_reservation_slots",
         batch_size=batch_size,
+        count_from_result_row=True,
     )
 
 

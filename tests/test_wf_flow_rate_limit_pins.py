@@ -57,10 +57,11 @@ from taskq.ratelimit.registry import (
     RateLimitRegistry,
     queue_concurrency_reservation_name,
 )
-from taskq.ratelimit.reservation import ConcurrencyReservation, sync_slots
+from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.worker.deps import WorkerDeps
+from taskq.worker.queue_ops import set_queue_max_concurrent
 from taskq.worker.run import _dispatch_flow_job, _flow_rate_limit_gate
 from taskq.workflows import (
     FlowRunner,
@@ -139,19 +140,18 @@ def _deps(real_pool: asyncpg.Pool, schema: str) -> WorkerDeps:
 async def _capped_registry(
     pin: str, slots: int, clock: Clock, schema: str, pool: asyncpg.Pool
 ) -> RateLimitRegistry:
+    queue_name = _queue(pin)
+    async with pool.acquire() as conn, conn.transaction():
+        await set_queue_max_concurrent(conn, queue_name, slots, schema=schema)
     registry = RateLimitRegistry()
     reservation = ConcurrencyReservation(
-        name=queue_concurrency_reservation_name(_queue(pin)),
+        name=queue_concurrency_reservation_name(queue_name),
         slots=slots,
         lease=timedelta(seconds=30),
         clock=clock,
         schema=schema,
     )
     registry.register_queue_cap_reservation(reservation)
-    # the slot rows materialize at worker startup — the acquire has no
-    # ensure-slots retry, so the pin performs the boot's sync before the gate
-    # runs.
-    await sync_slots([reservation], pool, schema=schema)
     return registry
 
 

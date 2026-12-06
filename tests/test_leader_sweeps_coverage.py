@@ -37,6 +37,7 @@ from taskq._ids import new_uuid
 from taskq.testing.assertions import wait_for, wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.worker import _leader_sweeps
+from taskq.worker import _transient as transient_mod
 from taskq.worker._leader_shared import SweepContext
 from taskq.worker.deps import WorkerDeps
 from tests._leader_sweep_fixtures import (
@@ -1040,6 +1041,181 @@ async def test_reservation_slots_loop_invalid_schema_returns_early() -> None:
     task = asyncio.create_task(leader._reservation_slots_loop(shutdown))
     # Awaiting the task is the bounded wait for its immediate return.
     await asyncio.wait_for(task, timeout=2.0)
+
+
+async def test_queue_caps_loop_records_duration_and_timeout_on_the_failure_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deadline abort records duration AND the timeout counter - never a row
+    sample that would read as an empty batch.
+
+    The ``finally`` placement is the contract: the failure path is the one an
+    operator has to see, and a duration sampled on the line after the awaited
+    work would never be reached.
+    """
+    events: list[tuple[str, str, int]] = []
+    monkeypatch.setattr(
+        _leader_sweeps, "_metric_duration", lambda n, s: events.append(("duration", n, 0))
+    )
+    monkeypatch.setattr(_leader_sweeps, "_metric_rows", lambda n, c: events.append(("rows", n, c)))
+    monkeypatch.setattr(
+        _leader_sweeps, "record_sweep_success", lambda n, **k: events.append(("success", n, 0))
+    )
+    monkeypatch.setattr(
+        _leader_sweeps, "record_sweep_timeout", lambda n: events.append(("timeout", n, 0))
+    )
+
+    async def _timed_out(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        raise asyncpg.QueryCanceledError("canceling statement due to statement timeout")
+
+    monkeypatch.setattr(_leader_sweeps, "reconcile_drifted_queue_caps", _timed_out)
+
+    leader = _make_leader(
+        backend=_mem_backend(), deps=_make_deps(is_leader=True, sweep_interval=0.01)
+    )
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._queue_caps_loop(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: events.count(("timeout", "queue_caps", 0)) >= 2,
+                description="a timed-out batch must be counted and the leader kept alive",
+                timeout=15.0,
+            )
+        finally:
+            await _stop_loop(task, shutdown)
+
+    assert ("duration", "queue_caps", 0) in events
+    assert ("rows", "queue_caps", 0) not in events, (
+        "a timed-out batch must not report a row sample: 0 would read as an empty sweep"
+    )
+    assert ("success", "queue_caps", 0) not in events
+    warnings = [entry for entry in captured if entry.get("event") == "sweep-queue-caps-failed"]
+    assert len(warnings) >= 2
+    assert warnings[0].get("kind") == "sweep_queue_caps_failed"
+    assert warnings[0].get("worker_id") == str(leader._worker_id)  # pyright: ignore[reportPrivateUsage]  # Why: the warning's worker attribution is part of the pinned log schema.
+
+
+async def test_queue_caps_loop_backstop_tolerates_then_goes_fatal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-transient error is tolerated briefly, then kills the loop on purpose.
+
+    A bug (not a PG moment) must never retry forever into a leader that keeps
+    ticking and reconciles nothing, and it must never tear the worker down on
+    the first hit either.
+    """
+    monkeypatch.setattr(transient_mod, "DEFAULT_MAX_CONSECUTIVE_UNEXPECTED", 3)
+    calls = 0
+
+    async def _buggy(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        raise ValueError("this is a bug, not a PG moment")
+
+    monkeypatch.setattr(_leader_sweeps, "reconcile_drifted_queue_caps", _buggy)
+    leader = _make_leader(
+        backend=_mem_backend(), deps=_make_deps(is_leader=True, sweep_interval=0.01)
+    )
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader._queue_caps_loop(shutdown))
+    try:
+        with (
+            structlog.testing.capture_logs() as captured,
+            pytest.raises(ValueError, match="this is a bug"),
+        ):
+            await asyncio.wait_for(task, timeout=15.0)
+    finally:
+        shutdown.set()
+
+    unexpected = [entry for entry in captured if entry.get("event") == "loop-unexpected-error"]
+    assert [entry.get("consecutive") for entry in unexpected] == [1, 2, 3]
+    assert calls == 3
+    assert "leader.queue_caps" not in leader._deps.liveness.ages()  # pyright: ignore[reportPrivateUsage]  # Why: the arm's liveness entry must be released on the fatal exit too.
+
+
+async def test_queue_caps_drain_ticks_its_own_liveness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A multi-batch queue-cap drain must not age out its own watchdog entry."""
+    deps = _make_deps(is_leader=True, sweep_interval=0.01)
+    leader = _make_leader(backend=_mem_backend(), deps=deps)
+    shutdown = asyncio.Event()
+    calls = 0
+
+    async def _reconcile(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            shutdown.set()
+            return 0, "queue"
+        return 1, "queue"
+
+    ticks: list[str] = []
+    real_tick = deps.liveness.tick
+
+    def _record_tick(name: str, *, period: float) -> None:
+        ticks.append(name)
+        real_tick(name, period=period)
+
+    monkeypatch.setattr(_leader_sweeps, "reconcile_drifted_queue_caps", _reconcile)
+    monkeypatch.setattr(deps.liveness, "tick", _record_tick)
+
+    await asyncio.wait_for(leader._queue_caps_loop(shutdown), timeout=15.0)
+
+    assert calls == 2
+    assert ticks == ["leader.queue_caps", "leader.queue_caps"], (
+        "ticking another loop leaves leader.queue_caps stale during a long drain"
+    )
+
+
+async def test_queue_caps_loop_is_leader_gated_and_forgets_its_liveness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A follower does no queue-cap work and leaves no stale liveness entry."""
+    calls: list[int] = []
+
+    async def _reconcile(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        calls.append(1)
+        return 0, ""
+
+    monkeypatch.setattr(_leader_sweeps, "reconcile_drifted_queue_caps", _reconcile)
+    deps = _make_deps(is_leader=False, sweep_interval=0.01)
+    leader = _make_leader(backend=_mem_backend(), deps=deps)
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader._queue_caps_loop(shutdown))
+    try:
+        await wait_for_condition(
+            lambda: "leader.queue_caps" in deps.liveness.ages(),
+            description="the follower's arm must reach its tick without doing work",
+        )
+    finally:
+        await _stop_loop(task, shutdown)
+
+    assert calls == []
+    assert "leader.queue_caps" not in deps.liveness.ages(), (
+        "a loop that ticked must forget its detector-2 entry when it exits"
+    )
+
+
+async def test_queue_caps_loop_invalid_schema_logs_error_disabled() -> None:
+    """An invalid schema permanently mutes the queue-cap backstop.
+
+    Same error-level ``*-disabled`` rationale as the sibling samplers: the
+    worker keeps running normally with no writer reconciling direct SQL edits,
+    which is a silent loss of a safety net, not a skipped tick.
+    """
+    leader = _make_leader(backend=_mem_backend(), deps=_make_deps(is_leader=True))
+    leader._deps.settings.schema_name = "bad;schema"  # type: ignore[reportPrivateUsage]  # Why: test mutates the deps the leader was constructed with.
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._queue_caps_loop(shutdown))
+        await asyncio.wait_for(task, timeout=2.0)
+
+    disabled = [e for e in captured if e["event"] == "queue-caps-reconcile-disabled"]
+    assert disabled, "an invalid schema must log an error-level reconcile-disabled event"
+    assert disabled[0]["log_level"] == "error"
+    assert disabled[0]["schema"] == "bad;schema"
 
 
 async def test_reservation_slots_loop_invalid_schema_logs_error_disabled() -> None:

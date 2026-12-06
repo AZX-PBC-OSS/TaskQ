@@ -190,13 +190,17 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     # queues page: the per-queue census + the overview aggregates
     "SELECT queue, count(*) FILTER (WHERE status": [],
     "u.actor,": [],  # the per-actor/queue census join (the u.* aggregate)
-    "count(*) FILTER (WHERE job_id IS NOT NULL)": [],  # the reservations summary
+    # reservations page: the per-bucket slot summary (its unique column)
+    "AS free_count": [],
     # the pages' queue-filter dropdown: the distinct live-queue probe
     "SELECT DISTINCT j.queue FROM": [],
     # the queues page's stranded-queue census (the unserved-queue warning)
     "SELECT r.routing_queue AS queue, count(*) AS stranded_count": [],
-    # the queues page's pause-state read (the queues table itself)
-    "SELECT name, paused_at FROM": [],
+    # the queues page's queues-table reads: the population census and the
+    # stored-state read for the rows that render
+    "SELECT name, paused_at": [],
+    # the queues page's queue-cap occupancy read (the held AND draining counts)
+    "AND (job_id IS NOT NULL OR draining)": [],
     # the workers-per-queue census (the queues page's worker counts)
     "SELECT q AS queue, count(*) AS worker_count": [],
     # jobs page: the page-list union

@@ -192,12 +192,12 @@ def queue_concurrency_reservation_name(queue: str) -> str:
     """Return the registry name for the fleet-wide concurrency cap of *queue*.
 
     The ``taskq:global:queue:`` prefix namespaces these internally-generated
-    reservations apart from user-declared ones.  A reservation only exists
-    in the registry for a queue if that queue's ``max_concurrent`` column
-    was set in the ``queues`` table (read from Postgres at worker startup);
-    there is no other config source. All workers sharing the schema
-    register and acquire against the same PG ``reservation_slots`` rows,
-    giving a true fleet-wide cap per queue.
+    reservations apart from user-declared ones. A reservation only exists in
+    the registry for a queue if that queue's ``max_concurrent`` column was set
+    in the ``queues`` table (read from Postgres at worker startup and re-read
+    live on each queue-control notification); there is no other config source.
+    All workers sharing the schema register and acquire against the same PG
+    ``reservation_slots`` rows, giving a true fleet-wide cap per queue.
     """
     return f"{QUEUE_CONCURRENCY_PREFIX}{queue}"
 
@@ -728,9 +728,10 @@ class RateLimitRegistry:
     ) -> None:
         """Register a fleet-wide queue-cap reservation in the reserved namespace.
 
-        This is the only way to register a reservation whose name starts with
-        :data:`QUEUE_CONCURRENCY_PREFIX`. The public :meth:`register` rejects
-        such names to prevent users from accidentally shadowing internal
+        This is the strict registration path for a reservation whose name starts
+        with :data:`QUEUE_CONCURRENCY_PREFIX`; a live database-driven replacement
+        uses :meth:`upsert_queue_cap_reservation`. The public :meth:`register`
+        rejects such names to prevent users from accidentally shadowing internal
         queue caps. Idempotency and conflict detection are identical to
         :meth:`register` (duplicate-name-with-different-config →
         ``ValueError``; duplicate-name-with-same-config → idempotent no-op).
@@ -741,6 +742,79 @@ class RateLimitRegistry:
                 f"{QUEUE_CONCURRENCY_PREFIX!r}, got {reservation.name!r}"
             )
         self._register_reservation_unchecked(reservation)
+
+    def upsert_queue_cap_reservation(
+        self,
+        reservation: ConcurrencyReservation,
+    ) -> bool:
+        """Install a queue cap's current slot count, replacing any earlier copy.
+
+        Returns whether the registry changed. The live-refresh half of the
+        reserved-namespace API: a stored ``queues.max_concurrent`` change must
+        reach a running process's registry, and the difference is the whole
+        point — the public :meth:`register` (and
+        :meth:`register_queue_cap_reservation`, which keeps its strict
+        duplicate rule) raises on a differing config precisely so a user's two
+        declarations cannot silently disagree. Here the database is the single
+        authority and the new value is simply the truth.
+
+        Replacing the dict entry never touches a job already in flight: an
+        acquired slot's :class:`~taskq.ratelimit.composition.ReservationHandle`
+        captured the reservation instance it acquired from, so its release
+        runs against that instance's bucket, not the replaced entry's config.
+        The bucket's rows are the authority for what can still be acquired
+        (``reservation_slots.draining`` marks the surplus), so a stale copy
+        can never re-open capacity a shrink closed.
+        """
+        if not reservation.name.startswith(QUEUE_CONCURRENCY_PREFIX):
+            raise ValueError(
+                f"upsert_queue_cap_reservation() requires a name starting with "
+                f"{QUEUE_CONCURRENCY_PREFIX!r}, got {reservation.name!r}"
+            )
+        existing = self._reservations.get(reservation.name)
+        if (
+            existing is not None
+            and existing.schema == reservation.schema
+            and _same_config(existing, reservation)
+        ):
+            logger.debug(
+                "registry-register-idempotent-noop",
+                kind="reservation",
+                name=reservation.name,
+            )
+            return False
+        self._reservations[reservation.name] = reservation
+        logger.info(
+            "registry-queue-cap-upserted",
+            name=reservation.name,
+            slots=reservation.slots,
+            prior_slots=existing.slots if existing is not None else None,
+        )
+        return True
+
+    def unregister_queue_cap_reservation(self, name: str) -> bool:
+        """Drop a queue cap's reservation; returns whether one was registered.
+
+        The retire half of the live-refresh API: a cap cleared to unlimited
+        (or a queue this worker no longer consumes) must stop being prepended
+        to dispatch (``worker.dispatch._effective_reservations``), or every
+        job on that queue keeps acquiring a slot the operator retired. Jobs
+        already holding a slot release through their captured
+        :class:`~taskq.ratelimit.composition.ReservationHandle`, so removing
+        the entry strands nothing.
+        """
+        if not name.startswith(QUEUE_CONCURRENCY_PREFIX):
+            raise ValueError(
+                f"unregister_queue_cap_reservation() requires a name starting with "
+                f"{QUEUE_CONCURRENCY_PREFIX!r}, got {name!r}"
+            )
+        removed = self._reservations.pop(name, None)
+        if removed is not None:
+            # A waiter parked on this bucket's release event is waiting for
+            # capacity that no longer exists: the clear IS the wake.
+            self._notify_bucket_release(name)
+            logger.info("registry-queue-cap-unregistered", name=name)
+        return removed is not None
 
     def get_rate_limit(self, name: str) -> TokenBucket | SlidingWindow:
         try:
@@ -1475,7 +1549,16 @@ class RateLimitRegistry:
         ``.name`` up front, the instance must already be registered,
         e.g. by the worker bootstrap's actor-declaration collection
         pass; an unregistered instance raises ``KeyError`` exactly like
-        an unknown name). ``rate_limits`` entries may likewise be plain
+        an unknown name). One deliberate exception: a
+        :data:`QUEUE_CONCURRENCY_PREFIX` name that is no longer
+        registered is a queue cap cleared to unlimited between the
+        caller's ``has_reservation`` snapshot and this acquire, so it is
+        skipped rather than raising — the job proceeds uncapped on that
+        queue and every remaining reservation and rate limit is still
+        acquired. ``register`` refuses user-declared names with that
+        prefix, so only a live queue-cap clear can produce this state.
+
+        ``rate_limits`` entries may likewise be plain
         names, :class:`KeyedRateLimitRef` instances, or
         :class:`TokenBucket` / :class:`SlidingWindow` instances.
         ``payload`` is required if any entry is a ``KeyedReservationRef``
@@ -1515,7 +1598,18 @@ class RateLimitRegistry:
                 res_name = await self._resolve_reservation_name(
                     res_ref, payload, pg_pool=pg_pool, settings=settings
                 )
-                reservation = self._reservations[res_name]
+                reservation = self._reservations.get(res_name)
+                if reservation is None:
+                    if res_name.startswith(QUEUE_CONCURRENCY_PREFIX):
+                        # The cap was cleared while this composition was being
+                        # built (dispatch snapshots ``has_reservation`` before
+                        # the first await, and a clear can retire the entry in
+                        # that window). ``register`` refuses every
+                        # user-declared name with this prefix, so a missing
+                        # prefixed bucket can only be a retired queue cap: it
+                        # no longer constrains this job, acquire the rest.
+                        continue
+                    raise KeyError(res_name)
                 slot_index = await self._acquire_reservation_slot_with_heal(
                     reservation,
                     job_id=job_id,
@@ -1713,8 +1807,8 @@ class RateLimitRegistry:
         - the bucket is STATIC (untracked), no keyed lifecycle, no
           cross-worker row-deletion hazard, and the hot path pays only
           one dict lookup;
-        - no PG pool, the in-memory backend's acquire already re-ensures
-          its rows on every call;
+        - no PG pool, the in-memory backend's acquire already heals an empty
+          keyed bucket;
         - inside ``_KEYED_RECLAIM_HEAL_WINDOW`` of the last attempt, a
           genuinely busy bucket denies constantly, and probing it per
           denial would put a PG round trip on the hottest path; the
@@ -1960,13 +2054,15 @@ class RateLimitRegistry:
     def _notify_bucket_release(self, bucket_name: str) -> None:
         """Wake every local retry parked on *bucket_name*'s release event.
 
-        Called after a successful reservation release: a slot this process
+        Called after a successful reservation release (a slot this process
         freed is a slot a denied consumer's next acquire can win, and the
         wake is what lets that retry win the race against a fresh claimant's
-        acquire (the retry starts ~1 loop turn after the release, the fresh
-        claimant's path is a get plus DI resolution away). Events are
-        created here on demand; a bucket nobody retried on has no event and
-        this is one dict probe.
+        acquire — the retry starts ~1 loop turn after the release, the fresh
+        claimant's path is a get plus DI resolution away) and when a live
+        queue cap is unregistered (a waiter parked on that bucket is waiting
+        for capacity the clear just removed, so the clear is its wake).
+        Events are created here on demand; a bucket nobody retried on has no
+        event and this is one dict probe.
         """
         event = self._reservation_release_events.get(bucket_name)
         if event is not None:

@@ -194,6 +194,31 @@ async def test_keyed_full_bucket_does_not_gate() -> None:
     )
 
 
+async def test_static_sync_retires_a_keyed_mark_for_the_headroom_fold() -> None:
+    """A static reconcile makes a formerly keyed bucket gate like static PG rows."""
+    backend = _make_backend()
+    _register(backend, "sat")
+    await _enqueue(backend, actor="sat")
+    first = await backend.dispatch_batch(backend._worker_id, ["q"], 1, _LOCK_LEASE)  # pyright: ignore[reportPrivateUsage]  # Why: the fixture worker identity, same seam the backend's own tests use.
+    holder = first[0]
+
+    table = backend.slot_table
+    table.ensure_slots("session:a", 1, keyed=True)
+    acquired = table.acquire(
+        "session:a", holder.id, backend._worker_id, timedelta(minutes=10), _START
+    )  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+    assert acquired >= 0
+    table.sync_slots("session:a", 1, _START, keyed=False)
+
+    await _enqueue(backend, actor="sat")
+    claimed = await backend.dispatch_batch(backend._worker_id, ["q"], 10, _LOCK_LEASE)  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+
+    assert claimed == [], (
+        "the static reconcile retired the keyed mark, so the twin must include "
+        "the bucket in the static headroom fold just as PostgreSQL does"
+    )
+
+
 async def test_static_full_bucket_gates_across_queues() -> None:
     """The static fold is per ACTOR: a full static bucket gates the
     actor's claims on every queue, the complement of the queue-cap

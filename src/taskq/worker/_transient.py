@@ -198,7 +198,7 @@ _unexpected_loop_errors = get_meter().create_counter(
     unit="1",
     description="Unexpected (non-transient) errors tolerated by a long-lived "
     "loop's backstop, labelled by loop: the leader maintenance loops, the "
-    "worker producer loop, and the progress flush loop. Anything above zero "
+    "worker producer, queue-cap refresh, and progress flush loops. Anything above zero "
     "warrants investigation: either PG produced a shape the transient set "
     "should learn, or the loop has a bug.",
 )

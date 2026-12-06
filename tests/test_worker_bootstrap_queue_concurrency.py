@@ -420,22 +420,16 @@ async def test_queue_cap_sync_slots_failure_crashes_bootstrap(
 
     settings = _settings_for(pg_dsn, schema, queues=queue_name)
 
-    import taskq.ratelimit as ratelimit_mod
+    import taskq.worker.queue_caps as queue_caps_mod
+    from taskq.ratelimit.reservation import sync_slots_with_conn
 
-    real_sync_slots = ratelimit_mod.sync_slots
-
-    async def _raise_for_queue_caps(
-        reservations: list[Any],
-        pool: Any,
-        *,
-        schema: str,
-        timeout: "float | None" = None,  # noqa: ASYNC109  # Why: mirrors the production sync_slots signature this double replaces.
-    ) -> Any:
-        if any(r.name.startswith(QUEUE_CONCURRENCY_PREFIX) for r in reservations):
+    async def _raise_for_queue_cap_buckets(conn: Any, targets: Any, *, schema: str) -> Any:
+        target_list = list(targets)
+        if any(target.name.startswith(QUEUE_CONCURRENCY_PREFIX) for target in target_list):
             raise RuntimeError("sync_slots boom")
-        return await real_sync_slots(reservations, pool, schema=schema)
+        return await sync_slots_with_conn(conn, target_list, schema=schema)
 
-    monkeypatch.setattr("taskq.ratelimit.sync_slots", _raise_for_queue_caps)
+    monkeypatch.setattr(queue_caps_mod, "sync_slots_with_conn", _raise_for_queue_cap_buckets)
 
     cap_name = queue_concurrency_reservation_name(queue_name)
 
@@ -466,7 +460,7 @@ async def test_queue_cap_sync_slots_failure_crashes_bootstrap(
         assert isinstance(exc, RuntimeError), (
             f"expected RuntimeError, got {type(exc).__name__}: {exc}"
         )
-        assert "failed to sync slot rows for queue-cap reservations" in str(exc)
+        assert "failed to reconcile queue-cap slot rows" in str(exc)
         assert cap_name in str(exc)
         assert "sync_slots boom" in str(exc)
     finally:

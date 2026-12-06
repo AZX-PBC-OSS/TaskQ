@@ -1,6 +1,6 @@
 # Worker
 
-The TaskQ worker is a long-running asyncio process that polls a Postgres-backed job queue, dispatches jobs to registered actor handlers, and keeps the cluster healthy through heartbeating, leader election, and graceful shutdown. Every worker process runs a single `asyncio.TaskGroup` containing a fixed set of sibling coroutines that live for the lifetime of the process: a heartbeat loop, a NOTIFY listener, a maintenance-leader loop, a producer stub, and `max_concurrency` consumer loops. All siblings observe a shared `shutdown_event`; when it is set every sibling returns cleanly and the process exits.
+The TaskQ worker is a long-running asyncio process that polls a Postgres-backed job queue, dispatches jobs to registered actor handlers, and keeps the cluster healthy through heartbeating, leader election, and graceful shutdown. Every worker process runs a single `asyncio.TaskGroup` whose long-lived siblings include a heartbeat loop, a NOTIFY listener, a maintenance-leader loop, a queue-cap refresh loop, a producer stub, and `max_concurrency` consumer loops. All siblings observe a shared `shutdown_event`; when it is set every sibling returns cleanly and the process exits.
 
 ## Prerequisites
 
@@ -31,7 +31,7 @@ SELECT pg_notify('taskq_wake_' || left(encode(sha224('taskq'::bytea), 'hex'), 10
 
 In Python, `taskq.constants.wake_channel(schema)` returns the same name.
 
-**Maintenance leader.** One worker per schema wins a Postgres advisory lock (`pg_try_advisory_lock`) and becomes the maintenance leader. The leader runs eleven cooperative sub-loops inside a single `asyncio.TaskGroup`: `_election_loop`, `_watchdog_loop`, `_scheduled_wake_loop`, `_cron_loop`, `_sweep_loop`, `_prune_loop`, `_archive_expiry_loop`, `_queue_depth_loop`, `_backlog_detection_loop`, `_reservation_slots_loop`, and `_stranded_jobs_loop`. Non-leader workers re-attempt election each `heartbeat_interval`. See [maintenance-sweeps.md](maintenance-sweeps.md) for what the sweep loops do and why their database work is bounded.
+**Maintenance leader.** One worker per schema wins a Postgres advisory lock (`pg_try_advisory_lock`) and becomes the maintenance leader. The leader runs fourteen cooperative sub-loops inside a single `asyncio.TaskGroup`: `_election_loop`, `_watchdog_loop`, `_scheduled_wake_loop`, `_cron_loop`, `_sweep_loop`, `_wf_emit_capacity_drain_loop`, `_prune_loop`, `_archive_expiry_loop`, `_queue_depth_loop`, `_backlog_detection_loop`, `_reservation_slots_loop`, `_stranded_jobs_loop`, `_queue_caps_loop`, and `_ratelimit_buckets_loop`. Non-leader workers re-attempt election each `heartbeat_interval`. See [maintenance-sweeps.md](maintenance-sweeps.md) for what the sweep loops do and why their database work is bounded.
 
 **Cancel controller.** Runs inside the heartbeat transaction on each tick that owes job statements. Polls `jobs.cancel_phase` for all jobs owned by this worker. Drives three phases: cooperative observation (set `cancel_event`, record timestamp), forced escalation (write `cancel_phase=2` to Postgres, then `task.cancel()`), and abandonment queuing (hand the job ID to `_pending_abandons` for post-transaction cleanup). Phase-3 terminal writes run in `run_post_tx` after the transaction releases its row locks to avoid deadlock.
 
@@ -319,7 +319,7 @@ for the wrong one is the most common configuration mistake in production.
 | Layer | Knob | Scope | Strict? | Change takes effect |
 |---|---|---|---|---|
 | **Process** | `TASKQ_MAX_CONCURRENCY` | One worker process | Per-process only | Worker restart |
-| **Queue** | `queues.max_concurrent` (`taskq queues set-max-concurrent`) | Fleet-wide, per queue | **Yes** (leased slots) | Worker restart (read at startup) |
+| **Queue** | `queues.max_concurrent` (`taskq queues set-max-concurrent`) | Fleet-wide, per queue | **Yes** (leased slots) | Immediately - the queue-control notification re-reads the cap fleet-wide, and the slot rows bind even an unrefreshed worker |
 | **Actor** | `actor_config.max_concurrent` (`taskq actor-config set`) | Fleet-wide, per actor | **No** (best-effort) | Next dispatch cycle |
 | **Resource** | `@actor(reservations=[...])` ([`ConcurrencyReservation`])(rate-limiting.md#concurrencyreservation) | Fleet-wide, per named slot bucket | **Yes** (leased slots) | Worker restart |
 

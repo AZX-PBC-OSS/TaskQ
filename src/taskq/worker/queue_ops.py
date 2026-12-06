@@ -6,8 +6,10 @@ The `queues` table drives three features that are otherwise unreachable:
   and round-robin fairness engages only when it is ``round_robin`` -- so
   a job's ``fairness_key`` is carried through the dispatch CTE and then
   discarded unless a row here says otherwise.
-* ``max_concurrent`` is the per-queue leased-slot concurrency cap, read
-  once at worker startup.
+* ``max_concurrent`` is the per-queue leased-slot concurrency cap, read by
+  every worker at startup and re-read live on each queue-control
+  notification (see ``taskq.worker.queue_caps``), so setting or clearing it
+  reaches a running fleet without a restart.
 * ``paused_at`` stops new claims on the queue without touching the jobs
   already running (``NULL`` = running, non-``NULL`` = paused since that
   instant). The dispatch statement reads the column itself, so a pause is
@@ -44,6 +46,9 @@ from typing import TYPE_CHECKING, Final, cast
 
 from taskq.backend._dispatch import (
     invalidate_queue_state_caches,
+)
+from taskq.backend._dispatch import (
+    set_queue_max_concurrent as _set_queue_max_concurrent_sql,
 )
 from taskq.backend._dispatch import (
     set_queue_paused as _set_queue_paused_sql,
@@ -180,39 +185,19 @@ async def set_queue_max_concurrent(
 ) -> QueueRow:
     """Set (or clear, with ``None``) a queue's leased-slot concurrency cap.
 
-    Unlike ``actor_config.max_concurrent``, this is read once at worker
-    startup, so a change needs a worker restart to take effect.
+    ``None`` is the uncapped state; a 0 "emergency drain" belongs to
+    ``actor_config.max_concurrent`` (per-actor), which legitimately allows
+    it, so the backend helper rejects ``0`` before the table's CHECK would
+    answer with a raw asyncpg ``CheckViolationError``.
 
-    ``max_concurrent`` must be ``>= 1`` or ``None``, the table's CHECK
-    constraint (``max_concurrent IS NULL or max_concurrent >= 1``)
-    enforces the same, but rejecting here saves the operator from a raw
-    asyncpg ``CheckViolationError`` traceback. ``None`` is the uncapped
-    state; a 0 "emergency drain" belongs to
-    ``actor_config.max_concurrent`` (per-actor), which legitimately
-    allows it.
+    The backend helper owns the whole write
+    (``taskq.backend._dispatch.set_queue_max_concurrent``): the ``queues``
+    row and the queue's slot bucket in one transaction, the name rule, the
+    cap guard, and the process cache invalidation. The cap is enforced from
+    the slot rows themselves, so it also binds a worker whose registered
+    reservation still carries the old slot count.
     """
-    _check_schema(schema)
-    _check_queue_name(name)
-    if max_concurrent is not None and max_concurrent < 1:
-        msg = (
-            f"max_concurrent must be >= 1 or None (NULL = uncapped), got {max_concurrent!r}; "
-            "an emergency drain to 0 belongs to actor_config.max_concurrent"
-        )
-        raise ValueError(msg)
-    row = await conn.fetchrow(
-        f'INSERT INTO "{schema}".queues (name, max_concurrent) VALUES ($1, $2) '  # noqa: S608  # Why: schema validated against _IDENT_RE above and double-quoted; values are $n-bound.
-        "ON CONFLICT (name) DO UPDATE SET max_concurrent = EXCLUDED.max_concurrent, "
-        f"updated_at = clock_timestamp() RETURNING {_QUEUE_SELECT_COLS}",
-        name,
-        max_concurrent,
-    )
-    assert row is not None
-    # Clearing the queue-state caches here is not strictly required (this
-    # upsert never touches `mode` or `paused_at`, and a fresh row's
-    # defaults equal the resolver's miss fallback), but every queues-table
-    # write in this module invalidates, and that keeps the cache correct
-    # without assuming those facts stay coupled as more setters arrive.
-    invalidate_queue_state_caches()
+    row = await _set_queue_max_concurrent_sql(conn, name, max_concurrent, schema=schema)
     return _row_view(row)
 
 

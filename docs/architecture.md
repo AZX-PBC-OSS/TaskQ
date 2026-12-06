@@ -744,7 +744,10 @@ round; `taskq queues set-mode` / `set-max-concurrent` / `pause` / `resume`
 (`set_queue_paused`) invalidate every live cache in the process that wrote, and
 the queue-control notification does the same in every listening process, so a
 mode or pause flip reaches the fleet within the TTL even when a notification is
-lost. (`max_concurrent` remains startup-read, as the CLI guide documents.)
+lost. (`max_concurrent` is live too, but through the cap's own path rather than
+the cache: its slot rows in `reservation_slots` are the authority, and the queue
+control channel wakes the queue-cap refresh loop - see [Queue-level concurrency
+cap](guides/rate-limiting.md#queue-level-concurrency-cap).)
 Queues absent from the table default to `strict_fifo` and unpaused.
 
 Mode selection uses the CLAIMABLE queues only - a paused round-robin row must
@@ -1211,7 +1214,7 @@ keeps winning.
 
 ### What the leader does
 
-`MaintenanceLeader` runs eleven cooperative loops in a `TaskGroup`:
+`MaintenanceLeader` runs fourteen cooperative loops in a `TaskGroup`:
 
 1. **Election loop**: claims and renews the leadership lease.
 2. **Watchdog**: detects a lost connection to Postgres on a dedicated monitor
@@ -1253,14 +1256,15 @@ keeps winning.
    `sweep_drain_batches` batches per tick before leaving the remainder to the
    next tick (see [Maintenance Sweeps](guides/maintenance-sweeps.md) for the
    derivation).
-6. **Prune (Sweep 5)**: runs daily (default 03:00 UTC). Moves terminal jobs
+6. **Emit-capacity drain**: wakes on the emit-capacity channel and drains durable pending intents; the channel is an accelerator, while the bounded maintenance selection remains the authority.
+7. **Prune (Sweep 5)**: runs daily (default 03:00 UTC). Moves terminal jobs
    (`succeeded`, `failed`, `cancelled`, `crashed`, `abandoned`) from `jobs` to
    `jobs_archive` once their per-status retention period has elapsed. Batched at
    10 000 rows per CTE; atomic move+delete within each batch. After job pruning
    completes, `prune_old_batches` deletes completed batch rows past the same
    cutoff (see [Batch Subsystem](#batch-subsystem)). Controlled by
    `TASKQ_PRUNE_*` settings.
-7. **Archive expiry (Sweep 6)**: runs daily (default 04:00 UTC, 1 hour after
+8. **Archive expiry (Sweep 6)**: runs daily (default 04:00 UTC, 1 hour after
    prune). Hard-deletes rows from `jobs_archive` once their `expire_at` has
    passed. Cascades to `job_attempts_archive` (vanilla Postgres only: under
    hypertables the foreign key is dropped — no table may reference a
@@ -1268,16 +1272,16 @@ keeps winning.
    registering policies from the same `archive_retention_period`, see
    [timescaledb.md](guides/timescaledb.md#what-the-conversion-does)).
    Controlled by `TASKQ_ARCHIVE_EXPIRY_*` settings.
-8. **Queue-depth sampling**: samples queue counts every 15 seconds for OTel
+9. **Queue-depth sampling**: samples queue counts every 15 seconds for OTel
    gauges.
-9. **Reservation sampling**: samples reservation-slot usage every 15 seconds
+10. **Reservation sampling**: samples reservation-slot usage every 15 seconds
    for OTel gauges.
-10. **Backlog detection**: samples jobs-by-status and oldest-due-age gauges
+11. **Backlog detection**: samples jobs-by-status and oldest-due-age gauges
     every `queue_depth_interval`. Deliberately **not** leader-gated, unlike
     every sibling sampler: a detector hosted behind the leadership gate emits
     nothing under the very failure (election loss, another schema holding the
     old-style lock) it exists to expose, so every worker samples.
-11. **Stranded-jobs detector**: runs every 60 s. Warns about pending/scheduled
+12. **Stranded-jobs detector**: runs every 60 s. Warns about pending/scheduled
     rows that cannot make progress, with four distinct meanings on the `reason`
     label: `no_actor_config` (the actor has no `actor_config` row — e.g. the
     actor was removed from the registry but jobs remain enqueued; the row is
@@ -1290,6 +1294,8 @@ keeps winning.
     `__flow__` root row — no claim fence admits it, since the body resolves
     from the root's stamp, and the run cannot progress; control-plane data
     corruption, the runbook owns the remedy).
+13. **Queue-cap reconciliation**: reconciles stored `queues.max_concurrent` values against their slot buckets in bounded rotation batches, catching direct SQL edits and queues no live worker consumes.
+14. **Rate-limit bucket sampling**: samples rate-limit bucket state for OTel gauges.
 
 Failover SLA: a graceful stop resigns the row, so a follower's next election
 cycle already finds it free, and the leader gap is `heartbeat_interval` plus
@@ -1876,9 +1882,10 @@ via `create_router(..., rate_limit_registry=)` → `app.state.rate_limit_registr
 worker's own registry (not leader-gated) since eviction is process-local
 bookkeeping.
 
-In addition to actor-declared reservations, the worker registers a fleet-wide
-`ConcurrencyReservation` per queue at startup when the `queues.max_concurrent` column is set
-(via `queue_concurrency_reservation_name(queue)`), and prepends it to the acquire list at
+In addition to actor-declared reservations, the worker registers and keeps live a fleet-wide
+`ConcurrencyReservation` per queue while the `queues.max_concurrent` column is set
+(via `queue_concurrency_reservation_name(queue)`) - refreshed on every queue-control
+notification and on a bounded fallback poll - and prepends it to the acquire list at
 dispatch time; see the [Queue-level concurrency cap](guides/rate-limiting.md#queue-level-concurrency-cap)
 guide section for details.
 

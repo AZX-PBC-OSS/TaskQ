@@ -64,6 +64,13 @@ _HORIZON = timedelta(hours=1)
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 _LOCK_LEASE = timedelta(seconds=30)
 
+#: The slot reconcile statement's opening text: its identity in
+#: ``pg_stat_activity`` when it blocks on a concurrent writer. The INSERT arm
+#: that takes the conflicting lock sits well past the default
+#: ``track_activity_query_size``, and several other statements touch the same
+#: table, so the statement's own first line is the marker.
+_RECONCILE_SQL_MARKER = "WITH authority AS%"
+
 
 class _SessionPayload(BaseModel):
     session_id: str
@@ -627,7 +634,8 @@ async def test_fleet_sweep_does_not_partially_delete_a_concurrently_growing_buck
                     "SELECT count(*) FROM pg_stat_activity "
                     "WHERE datname = current_database() "
                     "  AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' "
-                    f"  AND query LIKE '%INSERT INTO \"{schema}\".reservation_slots%'",
+                    "  AND query LIKE $1",
+                    _RECONCILE_SQL_MARKER,
                 )
                 if waiting:
                     break
@@ -993,7 +1001,8 @@ async def test_static_sync_claims_rows_concurrently_inserted_by_keyed_owner(
                     "SELECT count(*) FROM pg_stat_activity "
                     "WHERE datname = current_database() "
                     "  AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' "
-                    f"  AND query LIKE '%INSERT INTO \"{schema}\".reservation_slots%'",
+                    "  AND query LIKE $1",
+                    _RECONCILE_SQL_MARKER,
                 )
                 if waiting:
                     break
@@ -1096,7 +1105,8 @@ async def test_static_sync_completes_with_rows_when_worker_reclaim_wins_conflict
                 "SELECT count(*) FROM pg_stat_activity "
                 "WHERE datname = current_database() "
                 "  AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' "
-                f"  AND query LIKE '%INSERT INTO \"{schema}\".reservation_slots%'",
+                "  AND query LIKE $1",
+                _RECONCILE_SQL_MARKER,
             )
             if waiting:
                 break
@@ -1306,7 +1316,8 @@ async def test_static_sync_completes_with_rows_when_fleet_reclaim_wins_conflict(
                 "SELECT count(*) FROM pg_stat_activity "
                 "WHERE datname = current_database() "
                 "  AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' "
-                f"  AND query LIKE '%INSERT INTO \"{schema}\".reservation_slots%'",
+                "  AND query LIKE $1",
+                _RECONCILE_SQL_MARKER,
             )
             if waiting:
                 break
@@ -1455,7 +1466,8 @@ async def test_worker_pending_reclaim_does_not_partially_delete_a_growing_bucket
                 "SELECT count(*) FROM pg_stat_activity "
                 "WHERE datname = current_database() "
                 "  AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' "
-                f"  AND query LIKE '%INSERT INTO \"{schema}\".reservation_slots%'",
+                "  AND query LIKE $1",
+                _RECONCILE_SQL_MARKER,
             )
             if waiting:
                 break

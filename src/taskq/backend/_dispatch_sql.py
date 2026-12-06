@@ -1000,8 +1000,9 @@ reservation_holdings AS (
 -- per QUEUE, not per actor: an actor with running jobs on two queues
 -- must not have queue X's saturation close the gate on queue Y's
 -- claims. The free predicate is the acquire statement's own
--- (job_id IS NULL OR lease expired, an expired lease is the design's
--- abandonment signal and is acquirable on the spot), again on
+-- (NOT draining, and job_id IS NULL or lease expired - an expired lease
+-- is the design's abandonment signal and is acquirable on the spot,
+-- while a draining row is surplus to its cap and never is), again on
 -- statement_timestamp(). Each probe is a primary-key-prefix range over
 -- one bucket's rows, bounded by the bucket's slot count, never by
 -- backlog depth. An actor holding nothing is absent here, and
@@ -1015,6 +1016,7 @@ reservation_headroom AS (
     SELECT count(*) AS free_slots
     FROM "{schema}".reservation_slots rs2
     WHERE rs2.bucket_name = h.bucket_name
+      AND NOT rs2.draining
       AND (rs2.job_id IS NULL OR rs2.lease_expires_at < statement_timestamp())
   ) f
   WHERE left(h.bucket_name, __QUEUE_CAP_PREFIX_LEN__) <> '__QUEUE_CAP_PREFIX__'
@@ -1034,18 +1036,36 @@ reservation_headroom AS (
 -- holding nothing in it are absent here, so the first claim on the
 -- queue is never gated (the damper, not authority, doctrine the static
 -- fold keeps).
+--
+-- The count excludes draining rows, the same exclusion the acquire makes:
+-- a queue whose cap an operator shrank must report zero headroom for the
+-- slots the cap no longer covers, even when their current holders' leases
+-- have lapsed (the crash-expiry sweep deletes them; until it does they are
+-- still not capacity). Counting them would admit claims that the consumer's
+-- acquire can only deny, the churn the fold exists to prevent.
+--
+-- A bucket with NO active rows is the different state: the cap was CLEARED,
+-- so every surviving holder is draining and the registry no longer acquires
+-- this reservation at all. Emitting a zero-headroom row there would keep the
+-- old holders' actors wedged until every one finished, contradicting the
+-- clear-to-unlimited transition. The active-row count rides the aggregate
+-- already being computed; it adds no probe, join, or scan.
 queue_cap_headroom AS (
   SELECT h.actor,
          substring(h.bucket_name from __QUEUE_CAP_QUEUE_START__) AS queue,
          MIN(f.free_slots) AS headroom
   FROM reservation_holdings h
   CROSS JOIN LATERAL (
-    SELECT count(*) AS free_slots
+    SELECT count(*) FILTER (
+             WHERE NOT rs3.draining
+               AND (rs3.job_id IS NULL OR rs3.lease_expires_at < statement_timestamp())
+           ) AS free_slots,
+           count(*) FILTER (WHERE NOT rs3.draining) AS active_slots
     FROM "{schema}".reservation_slots rs3
     WHERE rs3.bucket_name = h.bucket_name
-      AND (rs3.job_id IS NULL OR rs3.lease_expires_at < statement_timestamp())
   ) f
   WHERE left(h.bucket_name, __QUEUE_CAP_PREFIX_LEN__) = '__QUEUE_CAP_PREFIX__'
+    AND f.active_slots > 0
   GROUP BY h.actor, substring(h.bucket_name from __QUEUE_CAP_QUEUE_START__)
 ),
 -- Per-actor admission for the label-routed arm. The driver is pa_actors

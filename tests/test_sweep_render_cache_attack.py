@@ -189,8 +189,8 @@ class _RecordingConn:
         fail-closed-exempt: the render-cache ATTACK injection: a poisoned render seam (a statement shape no honest caller issues)
 
     ``fetch`` answers the batch GUC capture (a mapping row) and returns no
-    sweep rows; ``execute`` returns a zero-change tag, so each sweep runs its
-    full render path and stops.
+    sweep rows; ``execute`` returns a zero-change tag and ``fetchval`` a zero
+    count, so each sweep runs its full render path and stops.
     """
 
     def __init__(self) -> None:
@@ -228,6 +228,13 @@ class _RecordingConn:
     async def execute(self, sql: str, *args: object) -> str:
         self.sqls.append(sql)
         return "UPDATE 0"
+
+    async def fetchval(self, sql: str, *args: object) -> int:
+        # The sweeps whose batch is split across a DELETE and an UPDATE read
+        # their total from the statement's returned row instead of the
+        # command tag.
+        self.sqls.append(sql)
+        return 0
 
 
 #: The public sweeps whose conn surface ``_RecordingConn`` satisfies,

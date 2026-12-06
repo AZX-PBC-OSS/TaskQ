@@ -23,6 +23,7 @@ served pages.
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -68,6 +69,19 @@ def _dev_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) ->
     path = getattr(request, "path", None)
     if path is None or not Path(path).is_relative_to(_WEB_ADMIN_DIR):
         return
+    set_admin_test_env(monkeypatch)
+
+
+def set_admin_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Set the environment the real admin router needs under test.
+
+    One definition for every suite that builds ``create_router`` outside
+    ``tests/web_admin/`` (whose autouse fixture cannot reach it): dev bypasses
+    the fail-closed auth default, actions-enabled opens the mutation routes,
+    and ``TASKQ_ADMIN_UI_SECURE_COOKIES=false`` lets httpx store the CSRF
+    cookie over ``http://test``. A test asserting on the Secure flag itself
+    overrides that variable after this call.
+    """
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")
     monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
@@ -238,3 +252,26 @@ async def admin_audit_rows(pool: Any, schema: str, action: str) -> list[Any]:
                 action,
             )
         )
+
+
+# ── The /queues capacity cell: one definition of its markup ──────────────
+#
+# The live queue-cap tests live in two modules (the admin page suite and the
+# worker live-refresh suite); both assert the same rendered cell, so the
+# matchers live here rather than as copies that drift with the template.
+
+#: The draining badge, e.g. ``"2 draining"``, in the capacity cell.
+QUEUE_DRAINING_BADGE_RE = re.compile(r"(\d+) draining</span>")
+
+
+def queue_cap_cell_markup(cap: int) -> str:
+    """The capacity cell's stored-cap markup for *cap*."""
+    return f'title="Fleet-wide leased-slot cap for this queue">{cap}</span>'
+
+
+async def render_queues_page(app: FastAPI) -> str:
+    """GET ``/queues`` through *app* and return the rendered HTML."""
+    async with admin_client(app) as client:
+        response = await client.get("/queues")
+    assert response.status_code == 200, response.text
+    return response.text

@@ -266,8 +266,10 @@ def _effective_reservations(
     """Prepend the fleet-wide queue-cap reservation name, if one is registered.
 
     If the job's queue has a fleet-wide cap registered (set via the
-    ``max_concurrent`` column on the queues table, read at worker startup),
-    its reservation name is prepended to the actor-declared reservations so
+    ``max_concurrent`` column on the queues table, read at worker startup and
+    re-read live on every queue-control notification, see
+    ``taskq.worker.queue_caps``), its reservation name is prepended to the
+    actor-declared reservations so
     :meth:`RateLimitRegistry.acquire_for_actor` acquires a slot before the
     actor runs. This caps total concurrent jobs for this queue across all
     workers, not just this one. Transparent to actor code, no ``@actor``

@@ -166,6 +166,11 @@ _NO_SEMANTIC_SURFACE: dict[str, str] = {
         "seam's subscription: a hinted event whose durable pending intents "
         "and bounded maintenance selection remain the correctness authority)"
     ),
+    "subscribe_queue_control_wake": (
+        "notification plumbing; returns no rows (the queue-configuration "
+        "NOTIFY seam's subscription: a hinted event whose table read remains "
+        "the authority, with the worker's fallback poll as the loss bound)"
+    ),
 }
 
 

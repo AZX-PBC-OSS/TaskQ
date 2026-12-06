@@ -114,6 +114,7 @@ from taskq.connections import (
 )
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex for defence-in-depth schema validation at this SQL interpolation site, the queue_ops convention.
+    MAX_QUEUE_MAX_CONCURRENT,
 )
 from taskq.exceptions import (
     ActorConfigDriftList,
@@ -2900,17 +2901,24 @@ def queues_set_max_concurrent(
         typer.Option(
             "--max-concurrent",
             min=1,
-            help="New per-queue leased-slot cap (>= 1; pass --clear for uncapped).",
+            max=MAX_QUEUE_MAX_CONCURRENT,
+            help=(
+                f"New per-queue leased-slot cap "
+                f"(1..{MAX_QUEUE_MAX_CONCURRENT}; pass --clear for uncapped)."
+            ),
         ),
     ] = None,
     clear: Annotated[bool, typer.Option("--clear", help="Remove the cap (unlimited).")] = False,
 ) -> None:
     """Set or clear a queue's fleet-wide leased-slot concurrency cap.
 
-    Unlike `actor-config set --max-concurrent`, this is read once at worker
-    startup, so it needs a worker restart to take effect. There is no 0
-    state: NULL (via --clear) is uncapped, and an emergency drain to 0
-    belongs to `actor-config set --max-concurrent 0`, which is per-actor.
+    Live: the write commits the `queues` row and the queue's slot bucket in
+    one transaction, and the queue-control notification it fires makes every
+    worker serving the queue re-read it. A shrink or clear marks the surplus
+    slots `draining`, so a worker that has not refreshed yet still cannot
+    serve them. There is no 0 state: NULL (via --clear) is uncapped, and an
+    emergency drain to 0 belongs to `actor-config set --max-concurrent 0`,
+    which is per-actor.
     """
     if clear and max_concurrent is not None:
         typer.echo("pass either --max-concurrent or --clear, not both", err=True)
