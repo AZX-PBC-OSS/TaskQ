@@ -23,6 +23,7 @@ on both backends.
 
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal, get_args
@@ -41,6 +42,7 @@ __all__ = [
     "DEAD_LETTER_SOURCE_STATUSES",
     "DEAD_LETTER_STATES",
     "REDRIVE_METADATA_STRIP_KEYS",
+    "WORKFLOW_RETRY_COMMAND_PLACEHOLDER",
     "DeadLetterEntry",
     "DeadLetterFilter",
     "DeadLetterOwnerKind",
@@ -62,6 +64,7 @@ __all__ = [
     "parse_dead_letter_source_status",
     "parse_dead_letter_state",
     "validate_redrive_arguments",
+    "workflow_retry_command",
 ]
 
 
@@ -153,6 +156,32 @@ The clone starts clean, the same strip the PG ``retry_job`` statement
 applies. Shared so the PG SQL renderer and the in-memory mirror cannot
 drift apart on which keys an episode owns.
 """
+
+_WORKFLOW_RETRY_VERB: Final[tuple[str, ...]] = ("taskq", "flows", "retry")
+
+WORKFLOW_RETRY_COMMAND_PLACEHOLDER: Final[str] = " ".join(
+    (*_WORKFLOW_RETRY_VERB, "<flow_id>", "<step_key>")
+)
+"""The workflow-retry verb with its arguments unquoted.
+
+A refusal that cannot name the episode's flow and step still has to name the
+verb that owns it. Built from the same tokens as
+:func:`workflow_retry_command` (never ``shlex.join`` of the placeholders,
+which would quote ``<flow_id>`` into a command that cannot be pasted).
+"""
+
+
+def workflow_retry_command(flow_id: str | None, step_key: str | None) -> str | None:
+    """The copy-pastable verb that retries one workflow node.
+
+    ``None`` when the episode names no node: a caller then falls back to
+    :data:`WORKFLOW_RETRY_COMMAND_PLACEHOLDER` rather than printing a command
+    with a hole in it. Ids are arbitrary text (a flow id can carry a space or
+    a shell metacharacter), so the command is shell-quoted.
+    """
+    if flow_id is None or step_key is None:
+        return None
+    return shlex.join((*_WORKFLOW_RETRY_VERB, flow_id, step_key))
 
 
 def _parse_closed(value: str, allowed: frozenset[str], what: str) -> str:
@@ -347,6 +376,21 @@ class RedriveOutcome:
     def ok(self) -> bool:
         """Whether this outcome represents a live or already-completed redrive."""
         return self.status in ("redriven", "already_redriven")
+
+    @property
+    def is_preview(self) -> bool:
+        """Whether this outcome is a dry run's answer, not a mutation."""
+        return self.status == "would_redrive"
+
+    @property
+    def is_refusal(self) -> bool:
+        """Whether the queue was left untouched because the episode is not redrivable.
+
+        The complement of :attr:`ok` and :attr:`is_preview`, so an operator
+        surface asks the outcome what happened instead of re-listing the
+        status literals (``not_found`` is refused here too: nothing was done).
+        """
+        return not self.ok and not self.is_preview
 
 
 @dataclass(frozen=True, slots=True)

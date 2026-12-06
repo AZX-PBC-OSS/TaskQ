@@ -28,8 +28,9 @@ import dataclasses
 import shlex
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import timedelta
-from typing import Annotated, Final, NoReturn
+from typing import Annotated, Any, Final, NoReturn
 from uuid import UUID
 
 import typer
@@ -48,14 +49,13 @@ from taskq.dlq import (
     DEAD_LETTER_REASONS,
     DeadLetterEntry,
     DeadLetterFilter,
-    DeadLetterOwnerKind,
-    DeadLetterReason,
     RedriveBatchResult,
     RedriveOutcome,
     decode_dead_letter_cursor,
     parse_dead_letter_owner_kind,
     parse_dead_letter_reason,
     validate_redrive_arguments,
+    workflow_retry_command,
 )
 from taskq.settings import TaskQSettings
 
@@ -73,7 +73,6 @@ dlq_app = typer.Typer(
 _MAX_LIMIT: Final = 1000
 _DEFAULT_PAGE_LIMIT: Final = 50
 _DEFAULT_BULK_LIMIT: Final = 100
-_REDRIVE_PREVIEW_STATUS: Final = "would_redrive"
 #: Caps for DB-sourced text on the ``dlq`` text surfaces: a class name is
 #: an identifier (the ``taskq job show`` bound), an error or close reason is
 #: free text (the timeline bound). One printable line each, so a legacy or
@@ -84,8 +83,9 @@ _ERROR_TEXT_LINE_LIMIT: Final = 120
 # ── options ────────────────────────────────────────────────────────────
 #
 # ``Annotated`` aliases keep the flag surface — names and help — declared
-# once for the four commands that share it. A new filter flag added to
-# ``DeadLetterFilter`` is added here once and reaches every command.
+# once for the four commands that share it. Everything that has to agree about
+# a filter reads :data:`_FILTER_FLAGS` below; only the Typer signatures of
+# ``dlq_list``/``dlq_redrive``/``dlq_discard`` restate the option names.
 
 
 def _one_of(values: frozenset[str]) -> str:
@@ -142,37 +142,78 @@ def _fail(message: str) -> NoReturn:
     raise typer.Exit(code=1)
 
 
-def _closed_choice[T](value: str | None, parse: Callable[[str], T], *, flag: str) -> T | None:
-    """Narrow a closed-set flag through the domain parser that owns its vocabulary."""
-    if value is None:
-        return None
-    try:
-        return parse(value)
-    except ValueError as exc:
-        _fail(f"{flag}: {exc}")
+@dataclass(frozen=True, slots=True)
+class _FilterFlag:
+    """One filter's CLI surface: its option, the predicate field it fills, its parser.
+
+    ``parse`` is ``None`` for a free-text filter (the value is passed through
+    as the operator typed it) and the domain parser for a closed vocabulary,
+    so a mistyped ``--reason`` names the flag and the accepted set.
+    """
+
+    param: str
+    field: str
+    flag: str
+    parse: Callable[[str], Any] | None = None
+
+    def narrow(self, raw: str | None) -> Any:
+        """The narrowed predicate value, or ``None`` when the flag was omitted."""
+        if raw is None or self.parse is None:
+            return raw
+        try:
+            return self.parse(raw)
+        except ValueError as exc:
+            _fail(f"{self.flag}: {exc}")
 
 
-def _dead_letter_filter(
+#: Every filter flag, in the order the commands document them. Filter parsing,
+#: the supplied-flag check, the next-page hint, and the no-target error all
+#: read this one table, so a new filter is one row here plus the option
+#: parameter in the three command signatures.
+_FILTER_FLAGS: Final[tuple[_FilterFlag, ...]] = (
+    _FilterFlag("actor", "actor", "--actor"),
+    _FilterFlag("queue", "queue", "--queue"),
+    _FilterFlag("error_class", "error_class", "--error-class"),
+    _FilterFlag("reason", "dlq_reason", "--reason", parse_dead_letter_reason),
+    _FilterFlag("owner_kind", "owner_kind", "--owner-kind", parse_dead_letter_owner_kind),
+)
+
+_FILTER_TARGET_HINT: Final[str] = ", ".join(spec.flag for spec in _FILTER_FLAGS)
+
+
+def _supplied_filters(
     *,
     actor: str | None,
     queue: str | None,
     error_class: str | None,
     reason: str | None,
     owner_kind: str | None,
-) -> DeadLetterFilter:
-    dlq_reason: DeadLetterReason | None = _closed_choice(
-        reason, parse_dead_letter_reason, flag="--reason"
-    )
-    parsed_owner: DeadLetterOwnerKind | None = _closed_choice(
-        owner_kind, parse_dead_letter_owner_kind, flag="--owner-kind"
-    )
+) -> dict[str, str | None]:
+    """The raw option values a command declares, keyed by option parameter.
+
+    The one place the option aliases' parameter names are restated, so
+    :data:`_FILTER_FLAGS` can map a parameter to its predicate field without
+    either of them knowing the other's vocabulary.
+    """
+    return {
+        "actor": actor,
+        "queue": queue,
+        "error_class": error_class,
+        "reason": reason,
+        "owner_kind": owner_kind,
+    }
+
+
+def _dead_letter_filter(supplied: Mapping[str, str | None]) -> DeadLetterFilter:
+    """Build the filter every command's flags describe."""
     return DeadLetterFilter(
-        actor=actor,
-        queue=queue,
-        error_class=error_class,
-        dlq_reason=dlq_reason,
-        owner_kind=parsed_owner,
+        **{spec.field: spec.narrow(supplied.get(spec.param)) for spec in _FILTER_FLAGS}
     )
+
+
+def _supplied_filter_flags(supplied: Mapping[str, str | None]) -> list[str]:
+    """The filter flags the operator actually supplied, by flag name."""
+    return [spec.flag for spec in _FILTER_FLAGS if supplied.get(spec.param) is not None]
 
 
 def _bounded_limit(limit: int) -> int:
@@ -254,13 +295,6 @@ def _source_summary(row: JobRow) -> dict[str, object]:
     }
 
 
-def _workflow_retry_command(flow_id: str | None, step_key: str | None) -> str | None:
-    """The verb that owns a workflow node, or ``None`` when the outcome names no node."""
-    if flow_id is None or step_key is None:
-        return None
-    return shlex.join(("taskq", "flows", "retry", flow_id, step_key))
-
-
 def _blocking(outcome: RedriveOutcome) -> bool:
     """Whether this outcome must fail the command.
 
@@ -268,14 +302,14 @@ def _blocking(outcome: RedriveOutcome) -> bool:
     did (or would do) what the operator asked; everything else — refusal,
     missing episode, unreadable source — leaves the queue unchanged.
     """
-    return not outcome.ok and outcome.status != _REDRIVE_PREVIEW_STATUS
+    return outcome.is_refusal
 
 
 def _outcome_line(outcome: RedriveOutcome) -> str:
     cells = [str(outcome.dead_letter_id), outcome.status]
     if outcome.redriven_job_id is not None:
         cells.append(f"redriven_job_id {outcome.redriven_job_id}")
-    command = _workflow_retry_command(outcome.flow_id, outcome.step_key)
+    command = workflow_retry_command(outcome.flow_id, outcome.step_key)
     if command is not None:
         cells.append(f"next: {command}")
     elif outcome.step_key is not None:
@@ -287,7 +321,7 @@ def _redrive_document(outcomes: Sequence[RedriveOutcome], *, dry_run: bool) -> d
     rows: list[dict[str, object]] = []
     for outcome in outcomes:
         row: dict[str, object] = dataclasses.asdict(outcome)
-        row["retry_command"] = _workflow_retry_command(outcome.flow_id, outcome.step_key)
+        row["retry_command"] = workflow_retry_command(outcome.flow_id, outcome.step_key)
         rows.append(row)
     return {"dry_run": dry_run, "outcomes": rows}
 
@@ -302,7 +336,7 @@ def _blocked_line(blocked: Sequence[RedriveOutcome], *, examined: int, dry_run: 
         {
             command
             for command in (
-                _workflow_retry_command(outcome.flow_id, outcome.step_key) for outcome in blocked
+                workflow_retry_command(outcome.flow_id, outcome.step_key) for outcome in blocked
             )
             if command is not None
         }
@@ -340,15 +374,10 @@ def _next_page_command(filters: DeadLetterFilter, *, limit: int, cursor: str) ->
     pipe, hence the quoting.
     """
     parts = ["taskq", "dlq", "list"]
-    for flag, value in (
-        ("--actor", filters.actor),
-        ("--queue", filters.queue),
-        ("--error-class", filters.error_class),
-        ("--reason", filters.dlq_reason),
-        ("--owner-kind", filters.owner_kind),
-    ):
+    for spec in _FILTER_FLAGS:
+        value = getattr(filters, spec.field)
         if value is not None:
-            parts.extend((flag, shlex.quote(str(value))))
+            parts.extend((spec.flag, shlex.quote(str(value))))
     parts.extend(("--limit", str(limit), "--cursor", shlex.quote(cursor)))
     return " ".join(parts)
 
@@ -374,9 +403,10 @@ def dlq_list(
     json_output: _JsonOption = False,
 ) -> None:
     """List open dead-letter episodes, newest first."""
-    filters = _dead_letter_filter(
+    supplied = _supplied_filters(
         actor=actor, queue=queue, error_class=error_class, reason=reason, owner_kind=owner_kind
     )
+    filters = _dead_letter_filter(supplied)
     page_limit = _bounded_limit(limit)
     page_cursor = _cursor(cursor)
     settings = TaskQSettings.load()
@@ -465,7 +495,7 @@ def _render_entry(entry: DeadLetterEntry) -> None:
     typer.echo(f"has_batch_id: {'yes' if entry.has_batch_id else 'no'}")
     typer.echo(f"flow_id: {entry.flow_id or '(none)'}")
     typer.echo(f"step_key: {entry.step_key or '(none)'}")
-    workflow_retry = _workflow_retry_command(entry.flow_id, entry.step_key)
+    workflow_retry = workflow_retry_command(entry.flow_id, entry.step_key)
     if workflow_retry is not None:
         typer.echo(f"workflow_retry: {workflow_retry}")
     typer.echo(f"request_id: {entry.request_id or '(none)'}")
@@ -544,20 +574,16 @@ def dlq_redrive(
     has elapsed are refused rather than cloned: each has an owner of its
     own, and the refusal names it. Any refusal exits non-zero.
     """
-    filters = _dead_letter_filter(
+    supplied = _supplied_filters(
         actor=actor, queue=queue, error_class=error_class, reason=reason, owner_kind=owner_kind
     )
+    filters = _dead_letter_filter(supplied)
     parsed_id = None if dead_letter_id is None else _dead_letter_id(dead_letter_id)
     budget = None if time_budget is None else duration_flag(time_budget, flag="--time-budget")
     parsed_request = _request_id(request_id)
     _redrive_bounds(max_attempts, budget)
 
-    bulk_flags = _supplied_flags(
-        ("--actor", actor is not None),
-        ("--queue", queue is not None),
-        ("--error-class", error_class is not None),
-        ("--reason", reason is not None),
-        ("--owner-kind", owner_kind is not None),
+    bulk_flags = _supplied_filter_flags(supplied) + _supplied_flags(
         ("--all", all_),
         ("--limit", limit is not None),
         ("--dry-run", dry_run),
@@ -583,7 +609,7 @@ def dlq_redrive(
     if not all_ and not filters.has_predicates():
         _fail(
             "redrive needs a target: one dead-letter id, at least one filter "
-            "(--actor, --queue, --error-class, --reason, --owner-kind), or --all"
+            f"({_FILTER_TARGET_HINT}), or --all"
         )
     bulk_limit = _bounded_limit(limit if limit is not None else _DEFAULT_BULK_LIMIT)
     settings = TaskQSettings.load()
@@ -660,13 +686,12 @@ def _report_bulk_redrive(result: RedriveBatchResult, *, json_output: bool) -> No
         for outcome in result.outcomes:
             typer.echo(_outcome_line(outcome))
         completed = sum(1 for outcome in result.outcomes if outcome.ok)
-        previewed = sum(
-            1 for outcome in result.outcomes if outcome.status == _REDRIVE_PREVIEW_STATUS
-        )
+        previewed = sum(1 for outcome in result.outcomes if outcome.is_preview)
+        refused = sum(1 for outcome in result.outcomes if outcome.is_refusal)
         label = "would redrive" if result.dry_run else "redriven"
         typer.echo(
             f"examined: {len(result.outcomes)}  {label}: {completed + previewed}  "
-            f"refused: {len(result.outcomes) - completed - previewed}"
+            f"refused: {refused}"
         )
     blocked = [outcome for outcome in result.outcomes if _blocking(outcome)]
     if blocked:
@@ -708,17 +733,13 @@ def dlq_discard(
     purged from both tiers, the data is poison, or the work is obsolete.
     """
     reason_record = _reason_text(reason_text)
-    filters = _dead_letter_filter(
+    supplied = _supplied_filters(
         actor=actor, queue=queue, error_class=error_class, reason=reason, owner_kind=owner_kind
     )
+    filters = _dead_letter_filter(supplied)
     ids = tuple(_dead_letter_id(value) for value in dead_letter_ids or ())
 
-    bulk_flags = _supplied_flags(
-        ("--actor", actor is not None),
-        ("--queue", queue is not None),
-        ("--error-class", error_class is not None),
-        ("--reason", reason is not None),
-        ("--owner-kind", owner_kind is not None),
+    bulk_flags = _supplied_filter_flags(supplied) + _supplied_flags(
         ("--all", all_),
         ("--limit", limit is not None),
     )
@@ -730,7 +751,7 @@ def dlq_discard(
     if not ids and not all_ and not filters.has_predicates():
         _fail(
             "discard needs a target: at least one dead-letter id, a filter "
-            "(--actor, --queue, --error-class, --reason, --owner-kind), or --all"
+            f"({_FILTER_TARGET_HINT}), or --all"
         )
 
     if ids:

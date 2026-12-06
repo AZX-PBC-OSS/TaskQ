@@ -14,7 +14,6 @@ is reported as a refusal (a ``409`` naming the operator's correct next step),
 never as a bare success redirect.
 """
 
-import shlex
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -28,10 +27,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
+from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend, JobRow
 from taskq.dlq import (
     DEAD_LETTER_OWNER_KINDS,
     DEAD_LETTER_REASONS,
+    WORKFLOW_RETRY_COMMAND_PLACEHOLDER,
     DeadLetterEntry,
     DeadLetterFilter,
     RedriveBatchResult,
@@ -40,6 +41,7 @@ from taskq.dlq import (
     decode_dead_letter_cursor,
     parse_dead_letter_owner_kind,
     parse_dead_letter_reason,
+    workflow_retry_command,
 )
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
@@ -66,6 +68,7 @@ from taskq.web.admin._factory import (
     require_dlq_redrive_enabled,
     validate_csrf,
 )
+from taskq.web.admin._pool_backend import AdminReadBackend
 
 logger = structlog.get_logger("taskq.web.admin.dead_letters")
 
@@ -79,10 +82,20 @@ _DLQ_NOT_INSTALLED_TEXT = (
     "to add it (migration 01.00.48)."
 )
 
-# The filter fields the pages declare, in the order the forms render them. The
-# list query, the bulk form bodies, and the audit rows' criteria all derive from
-# this one tuple, so a filter the UI offers is a filter the audit records.
-_FILTER_FIELDS: tuple[str, ...] = ("actor", "queue", "error_class", "dlq_reason", "owner_kind")
+# The filter fields the pages declare, and the parser that narrows each one, in
+# the order the forms render them. The list query, the bulk form bodies, and
+# the audit rows' criteria all derive from this one mapping, so a filter the UI
+# offers is a filter the audit records. The GET inputs in dead_letters.html are
+# the one manual sync point; its bulk hidden fields iterate this mapping's keys.
+_FILTER_PARSERS: Mapping[str, Callable[[str | None], Any]] = {
+    "actor": lambda value: parse_text_filter(value, "actor"),
+    "queue": lambda value: parse_text_filter(value, "queue"),
+    "error_class": lambda value: parse_text_filter(value, "error_class"),
+    "dlq_reason": lambda value: _closed_choice(value, parse_dead_letter_reason, "dlq_reason"),
+    "owner_kind": lambda value: _closed_choice(value, parse_dead_letter_owner_kind, "owner_kind"),
+}
+
+_FILTER_FIELDS: tuple[str, ...] = tuple(_FILTER_PARSERS)
 
 # Every form field each bulk operation accepts. A typo in a filter name would
 # otherwise be dropped by the parser and the operation would silently run
@@ -140,7 +153,6 @@ class _RedriveSummary:
 
     examined: int
     redriven: int
-    already_redriven: int
     refused: int
     refusals: tuple[tuple[str, int], ...]
     retry_commands: tuple[str, ...]
@@ -181,6 +193,11 @@ def _text(value: object, field: str) -> str | None:
     return value if value.strip() else None
 
 
+def _filter_values(values: Mapping[str, object]) -> dict[str, str | None]:
+    """Every declared filter field, read out of one query or form mapping."""
+    return {field: _text(values.get(field), field) for field in _FILTER_FIELDS}
+
+
 def _closed_choice[T](value: str | None, parse: Callable[[str], T], field: str) -> T | None:
     """Narrow a closed-set value through the domain parser that owns it."""
     if value is None:
@@ -198,25 +215,13 @@ def _dead_letter_filter(values: Mapping[str, str | None]) -> DeadLetterFilter:
     action targets are the same predicate set by construction.
     """
     return DeadLetterFilter(
-        actor=parse_text_filter(values.get("actor"), "actor"),
-        queue=parse_text_filter(values.get("queue"), "queue"),
-        error_class=parse_text_filter(values.get("error_class"), "error_class"),
-        dlq_reason=_closed_choice(values.get("dlq_reason"), parse_dead_letter_reason, "dlq_reason"),
-        owner_kind=_closed_choice(
-            values.get("owner_kind"), parse_dead_letter_owner_kind, "owner_kind"
-        ),
+        **{field: parse(values.get(field)) for field, parse in _FILTER_PARSERS.items()}
     )
 
 
 def _filter_criteria(filters: DeadLetterFilter) -> dict[str, str]:
     """The non-empty predicates, as the audit row and the hidden form carry them."""
-    criteria: dict[str, str | None] = {
-        "actor": filters.actor,
-        "queue": filters.queue,
-        "error_class": filters.error_class,
-        "dlq_reason": filters.dlq_reason,
-        "owner_kind": filters.owner_kind,
-    }
+    criteria: dict[str, str | None] = {field: getattr(filters, field) for field in _FILTER_FIELDS}
     return {field: value for field, value in criteria.items() if value is not None}
 
 
@@ -234,6 +239,32 @@ def _bounded_int(raw: str | None, *, field: str, default: int, maximum: int) -> 
             status_code=400, detail=f"{field} must be between 1 and {maximum}, got {value}"
         )
     return value
+
+
+def _replay_request_id(form: Mapping[str, object]) -> UUID | None:
+    """The redrive form's idempotency token, validated at the route boundary.
+
+    The rendered forms always submit a fresh UUID, so a replay of the same
+    page (a double-click, a browser retry) is recognised by the backend and
+    answers without cloning a second job. Direct callers that omit the field
+    get ``None`` -- ``Backend.redrive_dead_letter`` documents that as legal
+    (no replay detection) -- but a malformed value is refused here rather than
+    reaching the backend, where it could only be dropped or crash.
+    """
+    raw = form.get("request_id")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="request_id must be a text field")
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        return UUID(text)
+    except ValueError:
+        raise HTTPException(
+            status_code=400, detail=f"request_id must be a UUID, got {text!r}"
+        ) from None
 
 
 def _reject_unknown_form_fields(form: Mapping[str, object], allowed: frozenset[str]) -> None:
@@ -276,12 +307,6 @@ def _list_url(
 # ── outcome rendering ──────────────────────────────────────────────────
 
 
-def _workflow_retry_command(flow_id: str | None, step_key: str | None) -> str | None:
-    if flow_id is None or step_key is None:
-        return None
-    return shlex.join(("taskq", "flows", "retry", flow_id, step_key))
-
-
 def _refusal_detail(outcome: RedriveOutcome, *, base_path: str) -> str:
     """The 409 body for a hard refusal: what happened and what to do instead."""
     if outcome.status == "skipped_workflow_owned":
@@ -291,12 +316,11 @@ def _refusal_detail(outcome: RedriveOutcome, *, base_path: str) -> str:
         ]
         if outcome.flow_id is None:
             parts.append(
-                "Retry the node through the workflow engine: "
-                "taskq flows retry <flow_id> <step_key>."
+                f"Retry the node through the workflow engine: {WORKFLOW_RETRY_COMMAND_PLACEHOLDER}."
             )
             return " ".join(parts)
         parts.append(f"The run is at {base_path}/workflows/{outcome.flow_id}.")
-        command = _workflow_retry_command(outcome.flow_id, outcome.step_key)
+        command = workflow_retry_command(outcome.flow_id, outcome.step_key)
         if command is not None:
             parts.append(f"Retry the node with: {command}.")
         return " ".join(parts)
@@ -307,17 +331,12 @@ def _refusal_detail(outcome: RedriveOutcome, *, base_path: str) -> str:
 
 
 def _redrive_summary(result: RedriveBatchResult) -> _RedriveSummary:
-    statuses = Counter(outcome.status for outcome in result.outcomes)
-    refusals = {
-        status: count
-        for status, count in statuses.items()
-        if status not in ("redriven", "already_redriven", "would_redrive")
-    }
+    refusals = Counter(outcome.status for outcome in result.outcomes if outcome.is_refusal)
     commands = sorted(
         {
             command
             for command in (
-                _workflow_retry_command(outcome.flow_id, outcome.step_key)
+                workflow_retry_command(outcome.flow_id, outcome.step_key)
                 for outcome in result.outcomes
             )
             if command is not None
@@ -325,8 +344,7 @@ def _redrive_summary(result: RedriveBatchResult) -> _RedriveSummary:
     )
     return _RedriveSummary(
         examined=len(result.outcomes),
-        redriven=statuses.get("redriven", 0),
-        already_redriven=statuses.get("already_redriven", 0),
+        redriven=result.redriven,
         refused=sum(refusals.values()),
         refusals=tuple(sorted(refusals.items())),
         retry_commands=tuple(commands),
@@ -336,9 +354,9 @@ def _redrive_summary(result: RedriveBatchResult) -> _RedriveSummary:
 def _bulk_failure_detail(action: str) -> str:
     verb = "redriven" if action == "redrive" else "discarded"
     return (
-        f"The bulk {action} failed part-way through. Earlier batches may already have been "
-        f"{verb}, and this response cannot tell you how far it got: re-check the list before "
-        "retrying. This failure was logged."
+        f"The bulk {action} failed. Earlier batches may already have been {verb}, and this "
+        "response cannot tell you how far it got: re-check the list before retrying. "
+        "This failure was logged."
     )
 
 
@@ -346,7 +364,7 @@ def _bulk_failure_detail(action: str) -> str:
 
 
 async def _read_list(
-    backend: Backend,
+    backend: AdminReadBackend,
     filters: DeadLetterFilter,
     *,
     limit: int,
@@ -373,6 +391,7 @@ def _render_list(
     view: _ListView,
     filter_values: dict[str, str],
     limit: int,
+    bulk_limit: int,
     summary: _RedriveSummary | _DiscardSummary | None,
     realtime_ctx: tuple[str, str],
     csrf_token: str,
@@ -384,6 +403,7 @@ def _render_list(
         entries=view.entries,
         filter_values=filter_values,
         limit=limit,
+        bulk_limit=bulk_limit,
         page_limit_max=_PAGE_SIZE_MAX,
         next_page_url=view.next_page_url,
         dlq_installed=view.installed,
@@ -393,12 +413,20 @@ def _render_list(
         filter_fields=_FILTER_FIELDS,
         summary=summary,
         csrf_token=csrf_token,
+        # A fresh idempotency token per rendered form: resubmitting the same
+        # rendered page (a double-click, a browser retry) replays one request
+        # id instead of cloning the job twice.
+        new_request_id=new_uuid,
         admin_actions_enabled=settings.admin_actions_enabled,
         dlq_redrive_enabled=settings.admin_ui_allow_dlq_redrive,
         backend_configured=backend_configured,
-        workflow_retry_command=_workflow_retry_command,
+        workflow_retry_command=workflow_retry_command,
         realtime_mode=realtime_mode,
         mode_label=mode_label,
+        # These pages carry form input an operator types (filters, a discard
+        # reason) and a one-shot bulk summary; a meta refresh would wipe both
+        # mid-edit.
+        suppress_refresh=True,
     )
     return HTMLResponse(content=html)
 
@@ -412,14 +440,9 @@ def register(router: APIRouter) -> None:
     @router.get("/dead-letters", response_class=HTMLResponse)
     async def dead_letters_page(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         request: Request,
-        actor: str | None = None,
-        queue: str | None = None,
-        error_class: str | None = None,
-        dlq_reason: str | None = None,
-        owner_kind: str | None = None,
         limit: str | None = None,
         cursor: str | None = None,
-        backend: Backend = Depends(get_read_backend),
+        backend: AdminReadBackend = Depends(get_read_backend),
         mutation_backend: Backend | None = Depends(get_backend),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
@@ -428,15 +451,7 @@ def register(router: APIRouter) -> None:
         base_path: str = Depends(get_base_path),
     ) -> HTMLResponse:
         reject_unknown_query_params(request, (*_FILTER_FIELDS, "limit", "cursor"))
-        filters = _dead_letter_filter(
-            {
-                "actor": _text(actor, "actor"),
-                "queue": _text(queue, "queue"),
-                "error_class": _text(error_class, "error_class"),
-                "dlq_reason": _text(dlq_reason, "dlq_reason"),
-                "owner_kind": _text(owner_kind, "owner_kind"),
-            }
-        )
+        filters = _dead_letter_filter(_filter_values(request.query_params))
         page_limit = _bounded_int(
             _text(limit, "limit"),
             field="limit",
@@ -457,6 +472,9 @@ def register(router: APIRouter) -> None:
             view=view,
             filter_values=_filter_criteria(filters),
             limit=page_limit,
+            # The bulk default is independent of the GET default; a larger
+            # explicit page bound remains a valid bulk bound.
+            bulk_limit=max(page_limit, _BULK_LIMIT_DEFAULT),
             summary=None,
             realtime_ctx=realtime_ctx,
             csrf_token=csrf_token,
@@ -467,7 +485,7 @@ def register(router: APIRouter) -> None:
     @router.get("/dead-letters/{dead_letter_id}", response_class=HTMLResponse)
     async def dead_letter_detail(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
         dead_letter_id: UUID,
-        backend: Backend = Depends(get_read_backend),
+        backend: AdminReadBackend = Depends(get_read_backend),
         mutation_backend: Backend | None = Depends(get_backend),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
@@ -498,22 +516,27 @@ def register(router: APIRouter) -> None:
             source=source,
             source_unavailable=installed and entry is not None and source is None,
             workflow_retry_command=(
-                None if entry is None else _workflow_retry_command(entry.flow_id, entry.step_key)
+                None if entry is None else workflow_retry_command(entry.flow_id, entry.step_key)
             ),
             dlq_installed=installed,
             dlq_not_installed_text=_DLQ_NOT_INSTALLED_TEXT,
             csrf_token=csrf_token,
+            # The redrive form's idempotency token, minted per render so a
+            # resubmitted page replays one request id rather than cloning twice.
+            new_request_id=new_uuid,
             admin_actions_enabled=settings.admin_actions_enabled,
             dlq_redrive_enabled=settings.admin_ui_allow_dlq_redrive,
             backend_configured=mutation_backend is not None,
             realtime_mode=realtime_mode,
             mode_label=mode_label,
+            suppress_refresh=True,
         )
         return HTMLResponse(content=html)
 
     @router.post("/dead-letters/{dead_letter_id}/redrive")
     async def dead_letter_redrive(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
         dead_letter_id: UUID,
+        request: Request,
         _actions: None = Depends(require_actions_enabled),
         _redrive_gate: None = Depends(require_dlq_redrive_enabled),
         _csrf: None = Depends(validate_csrf),
@@ -527,9 +550,10 @@ def register(router: APIRouter) -> None:
             raise HTTPException(
                 status_code=503, detail="Backend not configured for admin operations"
             )
+        request_id = _replay_request_id(await request.form())
 
         outcome = await backend.redrive_dead_letter(
-            dead_letter_id, actor_by=principal_subject(principal)
+            dead_letter_id, request_id=request_id, actor_by=principal_subject(principal)
         )
         if outcome.status == "not_found":
             raise HTTPException(status_code=404, detail=f"Dead letter {dead_letter_id} not found")
@@ -648,7 +672,6 @@ def register(router: APIRouter) -> None:
                     "limit": limit,
                     "examined": summary.examined,
                     "redriven": summary.redriven,
-                    "already_redriven": summary.already_redriven,
                     "refused": dict(summary.refusals),
                 },
             )
@@ -663,6 +686,7 @@ def register(router: APIRouter) -> None:
             view=view,
             filter_values=_filter_criteria(filters),
             limit=page_limit,
+            bulk_limit=limit,
             summary=summary,
             realtime_ctx=realtime_ctx,
             csrf_token=csrf_token,
@@ -732,6 +756,7 @@ def register(router: APIRouter) -> None:
             view=view,
             filter_values=_filter_criteria(filters),
             limit=page_limit,
+            bulk_limit=limit,
             summary=_DiscardSummary(discarded=result.discarded),
             realtime_ctx=realtime_ctx,
             csrf_token=csrf_token,
@@ -762,9 +787,7 @@ def _bulk_target(
     # ignoring the page's filters"), so it replaces the submitted filters
     # rather than combining with them: a checkbox that said "ignore filters"
     # while the filters still narrowed the sweep would be a lie in the form.
-    filters = _dead_letter_filter(
-        {} if all_open else {field: _text(form.get(field), field) for field in _FILTER_FIELDS}
-    )
+    filters = _dead_letter_filter({} if all_open else _filter_values(form))
     if not all_open and not filters.has_predicates():
         raise HTTPException(status_code=400, detail=_NO_BULK_TARGET)
     limit = _bounded_int(
@@ -840,12 +863,15 @@ async def _record_bulk_failure(
     error: BaseException,
     reason: str | None = None,
 ) -> None:
-    """Record a mid-stream bulk failure truthfully, with no fabricated counts.
+    """Record a bulk failure truthfully, with no fabricated counts.
 
-    The backend commits bounded batches non-atomically, so a failure after the
-    first batch may have left mutations committed. Only the facts this call
-    holds are recorded -- the request context and the error type. The counters
-    are deliberately absent: an invented count would be worse than "unknown".
+    The backend commits bounded batches non-atomically, and a failure can land
+    before the first write (an initial checkout or statement error) or between
+    batches. This call cannot tell which: it holds only the request context
+    and the error type, so it records exactly those. The counters are
+    deliberately absent and the status says ``failed_unknown`` -- asserting
+    that earlier batches landed would be a guess, and an invented count would
+    be worse.
     """
     logger.warning(
         log_event,
@@ -863,5 +889,5 @@ async def _record_bulk_failure(
         filters=filters,
         all_open=all_open,
         reason=reason,
-        detail={"limit": limit, "status": "failed_partial", "error_type": type(error).__name__},
+        detail={"limit": limit, "status": "failed_unknown", "error_type": type(error).__name__},
     )

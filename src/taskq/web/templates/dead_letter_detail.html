@@ -177,6 +177,7 @@
             {% if dlq_redrive_enabled %}
             <form method="post" action="{{ base_path }}/dead-letters/{{ entry.dead_letter_id }}/redrive" class="flex flex-col gap-2">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="request_id" value="{{ new_request_id() }}">
                 <button type="submit" aria-label="Redrive dead letter {{ entry.dead_letter_id }}"
                         class="px-3 py-1.5 text-sm font-medium bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors">Redrive</button>
                 <p class="text-xs text-slate-500 dark:text-slate-400 max-w-xs">Queues a fresh clone of the source job; the source stays terminal.</p>

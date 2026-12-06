@@ -22,6 +22,7 @@ import asyncpg
 
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.connections import (
+    CheckoutPool,
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the shared bounded pool checkout; a local copy would drift from the release discipline.
 )
 from taskq.constants import require_schema
@@ -145,7 +146,7 @@ def _page_query(
 
 
 async def _list_dead_letters(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     schema: str,
     filters: DeadLetterFilter,
     *,
@@ -178,7 +179,7 @@ async def _list_dead_letters(
 
 
 async def _get_dead_letter(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     schema: str,
     dead_letter_id: UUID,
 ) -> DeadLetterEntry | None:

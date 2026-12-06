@@ -25,6 +25,7 @@ from taskq.backend._records import (
 )
 from taskq.backend._sql_templates import SqlTemplates
 from taskq.connections import (
+    CheckoutPool,
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
 )
 from taskq.constants import (
@@ -52,7 +53,7 @@ __all__ = [
 ]
 
 
-async def _get(pool: "asyncpg.Pool", sql: SqlTemplates, job_id: JobId) -> JobRow | None:
+async def _get(pool: CheckoutPool, sql: SqlTemplates, job_id: JobId) -> JobRow | None:
     """One job row by id, hot table first, archive tier on a hot miss.
 
     The same jobs-then-archive fallback ``taskq job show`` applies

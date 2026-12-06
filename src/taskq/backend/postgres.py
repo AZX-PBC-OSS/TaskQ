@@ -208,6 +208,7 @@ from taskq.backend._terminal import (
 )
 from taskq.backend.clock import Clock
 from taskq.connections import (
+    CheckoutPool,
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
 )
 from taskq.constants import (
@@ -251,6 +252,7 @@ __all__ = [
     "_SWEEP_IDLE_KEYED_SLOTS_SQL",
     "_SWEEP_RESULT_TTL_SQL",
     "PostgresBackend",
+    "PostgresReadBackend",
     "SweepBatchSizer",
 ]
 
@@ -270,6 +272,57 @@ if BACKEND_PROTOCOL_VERSION != _EXPECTED_PROTOCOL_VERSION:
 # fields on the ``BackendSettings`` protocol, so every settings object that
 # reaches a PostgresBackend carries them, read directly at the use sites
 # below, no per-read fallbacks.
+
+
+class PostgresReadBackend:
+    """The read-only slice of the backend the admin pages read through.
+
+    A standalone admin mount (``taskq ui serve``) supplies no ``Backend`` and
+    hands its pages its own bounded pool instead. The pages need three reads,
+    and they must be the *same* reads :class:`PostgresBackend` answers -- the
+    keyset DLQ pagination, the filter SQL, and the ``jobs`` -> ``jobs_archive``
+    fallback -- so this adapter calls the shared read seams rather than
+    re-implementing them.
+
+    It implements only those three reads on purpose: the full backend also
+    sweeps, dispatches, and writes through pools and a dispatcher this mount
+    does not configure, so exposing them would turn an honest ``503`` into a
+    runtime ``TypeError`` on the first request that reached one.
+
+    *resolve_pool* answers the pool at every checkout: the standalone mount
+    swaps its pool on a credential rotation, and an adapter that captured the
+    pool it was built with would keep reading from a closed one. *schema* is
+    validated here, at construction (startup), rather than on the first page
+    view.
+    """
+
+    __slots__ = ("_resolve_pool", "_schema_name", "_sql")
+
+    def __init__(self, resolve_pool: Callable[[], CheckoutPool], *, schema: str) -> None:
+        require_schema(schema)
+        self._resolve_pool = resolve_pool
+        self._schema_name = schema
+        # The floor bundle: these three statements are plain SELECTs, so the
+        # capability-keyed variant (PostgresBackend's ``DO SELECT`` conflict
+        # arm) never appears in them and no server probe is needed here.
+        self._sql = render(schema)
+
+    async def get(self, job_id: JobId) -> JobRow | None:
+        return await _get(self._resolve_pool(), self._sql, job_id)
+
+    async def list_dead_letters(
+        self,
+        filters: DeadLetterFilter,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> DeadLetterPage:
+        return await _list_dead_letters(
+            self._resolve_pool(), self._schema_name, filters, limit=limit, cursor=cursor
+        )
+
+    async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
+        return await _get_dead_letter(self._resolve_pool(), self._schema_name, dead_letter_id)
 
 
 class PostgresBackend:

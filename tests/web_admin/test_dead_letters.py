@@ -10,11 +10,13 @@ the route maps every refusal onto a truthful conflict rather than a success.
 
 from __future__ import annotations
 
+import asyncio
 import html as html_module
 import json
 import re
 import shlex
 from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 from typing import Any, NoReturn, cast
 from uuid import UUID
 
@@ -146,6 +148,40 @@ def _audit_detail(row: asyncpg.Record) -> dict[str, Any]:
     payload = json.loads(row["detail"])
     assert isinstance(payload, dict)
     return payload
+
+
+class _FormHiddenInputFinder(HTMLParser):
+    """Collect hidden input values from forms matching *target_action*."""
+
+    def __init__(self, target_action: str) -> None:
+        super().__init__()
+        self._target_action = target_action
+        self._in_matching_form = False
+        self.hidden_inputs: dict[str, str] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        if tag == "form":
+            method = (attr_map.get("method") or "").lower()
+            self._in_matching_form = method == "post" and attr_map.get("action") == (
+                self._target_action
+            )
+            return
+        if self._in_matching_form and tag == "input" and attr_map.get("type") == "hidden":
+            name = attr_map.get("name")
+            value = attr_map.get("value")
+            if name is not None and value is not None:
+                self.hidden_inputs[name] = value
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form":
+            self._in_matching_form = False
+
+
+def _form_hidden_inputs(body: str, action: str) -> dict[str, str]:
+    parser = _FormHiddenInputFinder(action)
+    parser.feed(body)
+    return parser.hidden_inputs
 
 
 # ── audit vocabulary ────────────────────────────────────────────────────
@@ -371,6 +407,25 @@ async def test_standalone_read_pages_answer_503_when_pool_checkout_fails(
     assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
     assert exhausted.acquire_timeouts
     assert set(exhausted.acquire_timeouts) == {5.0}
+
+
+async def test_read_pages_degrade_cleanly_when_the_schema_is_absent(
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A brand-new database with no TaskQ schema is also a not-installed
+    deployment, not an internal server error."""
+    from taskq._ids import new_base62
+
+    schema = f"dla_absent_{new_base62()}".lower()
+    app = admin_app(module_pg_pool, schema)
+
+    listing = await _get(app, "/dead-letters")
+    detail = await _get(app, f"/dead-letters/{new_uuid()}")
+
+    assert listing.status_code == 200
+    assert "taskq migrate up" in listing.text
+    assert detail.status_code == 200
+    assert "taskq migrate up" in detail.text
 
 
 async def test_read_pages_degrade_cleanly_before_the_dlq_migration(
@@ -659,6 +714,67 @@ async def test_discard_is_not_gated_by_the_redrive_knob(
     assert "CSRF" in resp.json()["detail"]
 
 
+@pytest.mark.parametrize(
+    ("redrive_enabled", "expect_redrive"),
+    [(False, False), (True, True)],
+    ids=("default-off", "knob-on"),
+)
+async def test_redrive_banner_and_controls_follow_the_knob(
+    redrive_enabled: bool,
+    expect_redrive: bool,
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shipped redrive default hides both the row/detail and the bulk
+    redrive controls behind the banner, while discard -- gated only by the
+    shared actions knob -- stays available on the same page."""
+    if redrive_enabled:
+        _enable_redrive(monkeypatch)
+    else:
+        monkeypatch.delenv("TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE", raising=False)
+    schema = module_pg_schema.schema_name
+    backend = clean_jobs_app.backend
+    entry = await _seed_failed_episode(backend)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    listing = await _get(app, "/dead-letters")
+    detail = await _get(app, f"/dead-letters/{entry.dead_letter_id}")
+    assert listing.status_code == 200
+    assert detail.status_code == 200
+
+    for label, resp in (("list", listing), ("detail", detail)):
+        banner_shown = "Dead-letter redrive is disabled on this deployment" in resp.text
+        assert banner_shown is not expect_redrive, label
+        redrive_control = f'action="/dead-letters/{entry.dead_letter_id}/redrive"' in resp.text
+        assert redrive_control is expect_redrive, label
+        assert f'action="/dead-letters/{entry.dead_letter_id}/discard"' in resp.text, label
+
+    assert ('action="/dead-letters/redrive"' in listing.text) is expect_redrive
+    assert 'action="/dead-letters/discard"' in listing.text
+
+
+async def test_bulk_forms_use_the_documented_default_limit(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rendered bulk forms default to the bulk bound (100), not the
+    smaller default used for the GET page (50)."""
+    _enable_redrive(monkeypatch)
+    backend = clean_jobs_app.backend
+    await _seed_failed_episode(backend)
+    app = admin_app(module_pg_pool, module_pg_schema.schema_name, backend=backend)
+
+    resp = await _get(app, "/dead-letters")
+
+    assert resp.status_code == 200
+    assert _form_hidden_inputs(resp.text, "/dead-letters/redrive")["limit"] == "100"
+    assert _form_hidden_inputs(resp.text, "/dead-letters/discard")["limit"] == "100"
+
+
 async def test_mutations_return_503_when_no_backend_is_configured(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
@@ -806,8 +922,10 @@ class _ScriptedRedriveBackend:
 
     def __init__(self, outcome: RedriveOutcome) -> None:
         self._outcome = outcome
+        self.calls: list[tuple[UUID, dict[str, Any]]] = []
 
     async def redrive_dead_letter(self, dead_letter_id: UUID, **kwargs: Any) -> RedriveOutcome:
+        self.calls.append((dead_letter_id, kwargs))
         return self._outcome
 
 
@@ -960,6 +1078,123 @@ async def test_single_redrive_lands_audits_and_redirects_to_the_episode(
     assert detail["redriven_job_id"] == str(closed.redriven_job_id)
 
 
+async def test_single_redrive_replay_with_form_request_id_is_idempotent(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row and detail redrive forms mint a UUID request_id; replaying the
+    submitted form answers 303 without cloning a second job or writing a
+    second audit row."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    backend = clean_jobs_app.backend
+    entry = await _seed_failed_episode(backend)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+    action = f"/dead-letters/{entry.dead_letter_id}/redrive"
+
+    listing = await _get(app, "/dead-letters")
+    detail_page = await _get(app, f"/dead-letters/{entry.dead_letter_id}")
+    assert listing.status_code == 200
+    assert detail_page.status_code == 200
+
+    row_inputs = _form_hidden_inputs(listing.text, action)
+    detail_inputs = _form_hidden_inputs(detail_page.text, action)
+    assert "request_id" in row_inputs, "row redrive form must submit a hidden request_id"
+    assert "request_id" in detail_inputs, "detail redrive form must submit a hidden request_id"
+    row_request_id = UUID(row_inputs["request_id"])
+    detail_request_id = UUID(detail_inputs["request_id"])
+    assert row_request_id != detail_request_id
+
+    first = await _post(app, action, {"request_id": str(detail_request_id)}, token=token)
+    assert first.status_code == 303
+    assert first.headers["location"] == f"/dead-letters/{entry.dead_letter_id}"
+    closed = await backend.get_dead_letter(entry.dead_letter_id)
+    assert closed is not None and closed.state == "redriven"
+    assert closed.request_id == detail_request_id
+    assert closed.redriven_job_id is not None
+    assert len(await _audit_rows(module_pg_pool, schema, "dlq.redrive")) == 1
+
+    replay = await _post(app, action, {"request_id": str(detail_request_id)}, token=token)
+    assert replay.status_code == 303
+    assert replay.headers["location"] == f"/dead-letters/{entry.dead_letter_id}"
+    after_replay = await backend.get_dead_letter(entry.dead_letter_id)
+    assert after_replay is not None and after_replay.redriven_job_id == closed.redriven_job_id
+    assert len(await _audit_rows(module_pg_pool, schema, "dlq.redrive")) == 1
+
+
+async def test_single_redrive_concurrent_replay_is_idempotent(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two submissions of one rendered form racing each other still create
+    one redrive and one audit row, rather than relying on the operator to
+    serialize a double-click."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    backend = clean_jobs_app.backend
+    entry = await _seed_failed_episode(backend)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+    action = f"/dead-letters/{entry.dead_letter_id}/redrive"
+    request_id = new_uuid()
+
+    async with admin_client(app) as client:
+        client.cookies.set("taskq_csrf_token", token)
+        responses = await asyncio.gather(
+            client.post(
+                action,
+                data={"csrf_token": token, "request_id": str(request_id)},
+            ),
+            client.post(
+                action,
+                data={"csrf_token": token, "request_id": str(request_id)},
+            ),
+        )
+
+    assert [response.status_code for response in responses] == [303, 303]
+    closed = await backend.get_dead_letter(entry.dead_letter_id)
+    assert closed is not None and closed.state == "redriven"
+    assert closed.request_id == request_id
+    assert closed.redriven_job_id is not None
+    async with module_pg_pool.acquire() as conn:
+        clone_count = await conn.fetchval(
+            f"SELECT count(*) FROM \"{schema}\".jobs WHERE metadata->>'dead_letter_id' = $1",  # noqa: S608  # Why: fixture-owned schema identifier; the id is a $1 bind.
+            str(entry.dead_letter_id),
+        )
+    assert clone_count == 1
+    assert len(await _audit_rows(module_pg_pool, schema, "dlq.redrive")) == 1
+
+
+async def test_single_redrive_rejects_malformed_request_id(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-UUID request_id is refused at the route boundary before the backend runs."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    token = await admin_csrf_token(module_pg_pool, schema)
+    entry_id = new_uuid()
+    backend = _ScriptedRedriveBackend(RedriveOutcome(dead_letter_id=entry_id, status="redriven"))
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    resp = await _post(
+        app,
+        f"/dead-letters/{entry_id}/redrive",
+        {"request_id": "not-a-uuid"},
+        token=token,
+    )
+
+    assert resp.status_code == 400
+    assert "request_id" in resp.json()["detail"]
+    assert backend.calls == []
+
+
 async def test_single_discard_closes_the_episode_and_audits_the_reason(
     clean_jobs_app: JobsApp,
     module_pg_pool: asyncpg.Pool,
@@ -1085,6 +1320,10 @@ async def test_bulk_response_paginates_with_the_list_page_cap(
 
     assert resp.status_code == 200
     assert expected_outcome in resp.text
+    # Capping the GET page must not rewrite the bulk run's own bound or make
+    # a re-run from this response silently narrower than the run just shown.
+    assert "Each run examines up to 201 newest matching open entries." in resp.text
+    assert _form_hidden_inputs(resp.text, url)["limit"] == "201"
     match = re.search(r'href="([^"]*cursor=[^"]*)"', resp.text)
     assert match is not None, resp.text
     next_url = html_module.unescape(match.group(1))
@@ -1132,6 +1371,7 @@ async def test_bulk_redrive_surfaces_counts_and_writes_one_summary_row(
     assert detail["examined"] == 3
     assert detail["redriven"] == 2
     assert detail["refused"] == {"skipped_workflow_owned": 1}
+    assert "already_redriven" not in detail
 
 
 async def test_bulk_discard_reports_an_empty_match_without_auditing(
@@ -1269,7 +1509,7 @@ class _FailsAfterTheFirstBatch:
         raise ConnectionError("simulated mid-run connection loss")
 
 
-async def test_bulk_redrive_mid_stream_failure_is_reported_partial(
+async def test_bulk_redrive_mid_stream_failure_is_reported_unknown(
     clean_jobs_app: JobsApp,
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
@@ -1290,7 +1530,8 @@ async def test_bulk_redrive_mid_stream_failure_is_reported_partial(
 
     assert resp.status_code == 503
     detail = resp.json()["detail"]
-    assert "part-way" in detail
+    assert "The bulk redrive failed." in detail
+    assert "may already have been" in detail
     assert "re-check the list" in detail
     # Exactly the first batch landed; the response never claims a total.
     assert len(await _open_entries(real_backend)) == 1
@@ -1298,7 +1539,7 @@ async def test_bulk_redrive_mid_stream_failure_is_reported_partial(
     rows = await _audit_rows(module_pg_pool, schema, "dlq.redrive")
     assert len(rows) == 1
     audited = _audit_detail(rows[0])
-    assert audited["status"] == "failed_partial"
+    assert audited["status"] == "failed_unknown"
     assert audited["error_type"] == "ConnectionError"
     assert "redriven" not in audited
 
@@ -1316,7 +1557,7 @@ class _FailsDiscardAfterTheFirstBatch:
         raise ConnectionError("simulated mid-run connection loss")
 
 
-async def test_bulk_discard_mid_stream_failure_is_reported_partial(
+async def test_bulk_discard_mid_stream_failure_is_reported_unknown(
     clean_jobs_app: JobsApp,
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
@@ -1341,7 +1582,8 @@ async def test_bulk_discard_mid_stream_failure_is_reported_partial(
 
     assert resp.status_code == 503
     detail = resp.json()["detail"]
-    assert "part-way" in detail
+    assert "The bulk discard failed." in detail
+    assert "may already have been" in detail
     assert "re-check the list" in detail
     assert len(await _open_entries(real_backend)) == 1
 
@@ -1349,12 +1591,104 @@ async def test_bulk_discard_mid_stream_failure_is_reported_partial(
     assert len(rows) == 1
     assert rows[0]["reason"] == "obsolete work"
     audited = _audit_detail(rows[0])
-    assert audited["status"] == "failed_partial"
+    assert audited["status"] == "failed_unknown"
     assert audited["error_type"] == "ConnectionError"
     assert "discarded" not in audited
 
 
+class _FailsBeforeFirstWrite:
+    """A Backend whose bulk operations fail before any batch writes."""
+
+    async def redrive_dead_letters(self, filters: DeadLetterFilter, **kwargs: Any) -> NoReturn:
+        raise ConnectionError("simulated initial checkout failure")
+
+    async def discard_dead_letters(self, filters: DeadLetterFilter, **kwargs: Any) -> NoReturn:
+        raise ConnectionError("simulated initial checkout failure")
+
+
+@pytest.mark.parametrize(
+    ("url", "extra_data", "audit_action"),
+    [
+        ("/dead-letters/redrive", {}, "dlq.redrive"),
+        ("/dead-letters/discard", {"reason": "obsolete work"}, "dlq.discard"),
+    ],
+    ids=("redrive", "discard"),
+)
+async def test_bulk_failure_before_first_write_audits_failed_unknown(
+    url: str,
+    extra_data: dict[str, str],
+    audit_action: str,
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a bulk call fails before committing anything, the audit trail must
+    record unknown progress rather than asserting partial application."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    real_backend = clean_jobs_app.backend
+    await _seed_failed_episode(real_backend)
+    assert len(await _open_entries(real_backend)) == 1
+
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=_FailsBeforeFirstWrite())
+    resp = await _post(app, url, {"confirm_all_open": "on", **extra_data}, token=token)
+
+    assert resp.status_code == 503
+    detail = resp.json()["detail"]
+    assert "part-way" not in detail
+    assert "may already have been" in detail
+    assert len(await _open_entries(real_backend)) == 1
+
+    rows = await _audit_rows(module_pg_pool, schema, audit_action)
+    assert len(rows) == 1
+    audited = _audit_detail(rows[0])
+    assert audited["status"] == "failed_unknown"
+    assert audited["error_type"] == "ConnectionError"
+    assert "redriven" not in audited
+    assert "discarded" not in audited
+
+
 # ── accessibility ───────────────────────────────────────────────────────
+
+
+async def test_dead_letter_pages_suppress_meta_refresh(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """List, detail, and bulk POST responses omit meta refresh so typed
+    filters, discard reasons, focus, and one-shot bulk summaries are not
+    destroyed every polling interval."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    backend = clean_jobs_app.backend
+    entry = await _seed_failed_episode(backend)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    listing = await _get(app, "/dead-letters")
+    detail = await _get(app, f"/dead-letters/{entry.dead_letter_id}")
+    bulk_redrive = await _post(
+        app, "/dead-letters/redrive", {"actor": "no-such-actor"}, token=token
+    )
+    bulk_discard = await _post(
+        app,
+        "/dead-letters/discard",
+        {"actor": "no-such-actor", "reason": "obsolete"},
+        token=token,
+    )
+
+    for label, resp in (
+        ("list", listing),
+        ("detail", detail),
+        ("bulk redrive", bulk_redrive),
+        ("bulk discard", bulk_discard),
+    ):
+        assert resp.status_code == 200, label
+        assert 'http-equiv="refresh"' not in resp.text, f"{label} emitted meta refresh"
 
 
 async def test_row_action_buttons_have_unique_action_plus_entry_names(

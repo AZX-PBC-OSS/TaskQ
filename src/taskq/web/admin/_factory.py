@@ -39,7 +39,7 @@ from taskq.web.admin._constants import (
     STATUS_CHIP_CLASSES,
     STATUS_TEXT_CLASSES,
 )
-from taskq.web.admin._pool_backend import postgres_backend_over_pool
+from taskq.web.admin._pool_backend import AdminReadBackend, read_backend_over_pool
 from taskq.web.admin.auth._session import current_sso_logout_token
 
 logger = structlog.get_logger("taskq.web.admin")
@@ -324,15 +324,15 @@ def get_read_backend(
     request: Request,
     schema: str = Depends(get_schema),
     settings: TaskQSettings = Depends(get_settings),
-) -> Backend:
-    """Dependency: the Backend this router's read pages read through.
+) -> AdminReadBackend:
+    """Dependency: the read backend this router's read pages read through.
 
     The host's ``backend=`` when it supplied one (the embedded deployment),
-    otherwise a ``PostgresBackend`` over the admin pool. The standalone
-    ``taskq ui serve`` mount configures no Backend -- its mutation routes fail
-    closed with ``503`` -- yet its read pages still have to render the data
-    they describe, so they read through the same backend the client and CLI
-    use rather than a second query implementation.
+    otherwise the shared PostgreSQL read adapter over the admin pool. The
+    standalone ``taskq ui serve`` mount configures no Backend -- its mutation
+    routes fail closed with ``503`` -- yet its read pages still have to render
+    the data they describe, so they read through the same read seams the
+    client and CLI use rather than a second query implementation.
 
     The adapter borrows this app's pool and owns nothing, so it is built once
     and cached on ``app.state``. It resolves ``app.state.pg_pool`` on every
@@ -346,11 +346,11 @@ def get_read_backend(
     configured: Backend | None = get_backend(request)
     if configured is not None:
         return configured
-    cached: Backend | None = getattr(request.app.state, "pool_backend", None)
+    cached: AdminReadBackend | None = getattr(request.app.state, "pool_backend", None)
     if cached is not None:
         return cached
     app = request.app
-    built = postgres_backend_over_pool(
+    built = read_backend_over_pool(
         lambda: app.state.pg_pool,
         schema=schema,
         acquire_timeout=settings.admin_acquire_timeout,

@@ -512,9 +512,9 @@ class TaskQSettings(DotEnvConfig):
     admin_ui_polling_interval_seconds: float = Field(
         default=2.0,
         ge=0.1,
-        description="TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS. How often the admin UI "
-        "polls PG in polling/degraded mode. Injected as poll_interval_ms "
-        "into every template.",
+        description="TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS. How often polling admin "
+        "pages refresh PG in polling/degraded mode (the dead-letter pages do not poll). "
+        "Injected as poll_interval_ms into every template.",
         validator=_finite_float,
     )
     admin_worker_liveness_seconds: int = Field(

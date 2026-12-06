@@ -15,7 +15,8 @@ The dead-letter queue is the third such surface: `GET /admin/dead-letters` lists
     `TASKQ_ADMIN_ACTIONS_ENABLED=false`, the default) the buttons do not render at all — a button
     that can only answer an error is not rendered. The pool-mediated mutations (schedule
     enable/disable/skip, actor deregister, rate-limit reset) work standalone, and so do the
-    `/dead-letters` read pages, which read through a `PostgresBackend` built over the admin pool.
+    `/dead-letters` read pages, which read through the shared PostgreSQL read adapter over
+    the admin pool.
     Drive cancel/retry/run-now/dead-letter mutations through the CLI (`taskq job cancel`,
     `taskq job retry`, `taskq dlq`) or mount the router into a host app with an explicit
     `backend=` (the embedding contract below).
@@ -42,8 +43,8 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_ADMIN_PORT` | `8080` | Bind port for the admin server. |
 | `TASKQ_ADMIN_URL` | `http://localhost:8080` | Public base URL as seen from a browser. Used by the example trigger app to build redirect URLs after enqueueing. Override when admin and trigger app are on different hosts or ports. |
 | `TASKQ_PG_DSN` | `postgresql://taskq:taskq@localhost:5432/taskq` | Postgres connection string. |
-| `TASKQ_REDIS_URL` | _(none)_ | Optional. When set, per-job progress streams over Redis pub/sub (the "real-time mode" badge) and the rate-limits page shows live Redis state. Page tables poll Postgres either way. |
-| `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` | `2.0` | Page refresh interval (every page polls Postgres on it). |
+| `TASKQ_REDIS_URL` | _(none)_ | Optional. When set, per-job progress streams over Redis pub/sub (the "real-time mode" badge) and the rate-limits page shows live Redis state. Pages that poll Postgres do so either way; the dead-letter pages do not poll. |
+| `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` | `2.0` | Refresh interval for pages that poll Postgres. The dead-letter pages do not poll. |
 | `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET` | `false` | When `True`, enables the reset button on the `/rate-limits` page. |
 | `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` | `false` | When `True`, enables the Redrive controls on `/dead-letters` (single and bulk) on top of `TASKQ_ADMIN_ACTIONS_ENABLED`. Discard is gated by the actions flag alone. |
 | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema containing TaskQ tables. |
@@ -268,7 +269,7 @@ What is recorded per mutation:
 | `POST /queues/{queue}/resume` | `queue.resume` | `queue` | detail: `paused=false` and the exact queue name (preserved even when `target_id` is truncated) |
 | `POST /dead-letters/{id}/redrive` | `dlq.redrive` | `dead_letter` | detail: the outcome status and, when a clone was queued, its `redriven_job_id` |
 | `POST /dead-letters/{id}/discard` | `dlq.discard` | `dead_letter` | the operator's reason from the discard form |
-| `POST /dead-letters/redrive` (bulk) | `dlq.redrive` | `dead_letter` | one summary row per run: the target (`target_id` is the filter criteria, or `all-open` for the whole-queue confirmation), `limit`, and the `examined` / `redriven` / `already_redriven` / refusal-breakdown counts |
+| `POST /dead-letters/redrive` (bulk) | `dlq.redrive` | `dead_letter` | one summary row per run: the target (`target_id` is the filter criteria, or `all-open` for the whole-queue confirmation), `limit`, and the `examined` / `redriven` / refusal-breakdown counts |
 | `POST /dead-letters/discard` (bulk) | `dlq.discard` | `dead_letter` | one summary row per run: the same target fields, `limit`, `discarded`, and the operator's reason |
 
 Semantics worth knowing:
@@ -296,18 +297,20 @@ Semantics worth knowing:
   success; a failure to record it is logged (`admin-audit-record-failed`)
   but does not fail a mutation that already landed.
 - **No success row is recorded for a no-op.** The 403 disabled paths, 404s,
-  409 conflicts, and CSRF rejections write no audit row. A cancel that lost the race (the
-  backend reports a cancel request already in flight) applied nothing itself,
-  so it writes no row and never folds its operator onto the other writer's
-  event. A dead-letter redrive that found the episode already redriven applied
-  nothing either: the row and its linkage belong to the request that actually
-  cloned the job, so the replay writes no second row. Bulk runs follow the same
+  409 conflicts, and CSRF rejections write no audit row. A single-entry redrive
+  replay (the same `request_id` resubmitted by a rendered form) is the same
+  no-op: the row and its linkage belong to the request that actually redrove
+  the episode, so the replay answers `303` and writes nothing. A cancel that
+  lost the race (the backend reports a cancel request already in flight)
+  applied nothing itself, so it writes no row and never folds its operator onto
+  the other writer's event. Bulk runs follow the same
   rule: a completed bulk run writes its one summary row only when at least one
   episode was redriven or discarded; a run that matched nothing, or whose
   matches were all refusals, writes none. A failed bulk run instead writes a
-  summary whose detail has `status="failed_partial"` and the exception's
-  `error_type`, with no invented outcome counts: earlier batches may have
-  committed even though the response cannot say how many.
+  summary whose detail has `status="failed_unknown"` and the exception's
+  `error_type`, with no invented outcome counts: the failure may have landed
+  before the first batch or between batches, and the response cannot say how
+  far it got.
 - **When the audit record itself fails, the answer depends on the transaction
   shape, and both halves are honest about it.** For the same-transaction
   mutations, fail-closed is possible and it is what happens: the mutation
@@ -636,22 +639,22 @@ Returns `404` if the batch id is unknown; renders the batches-not-installed noti
 
 ### Dead-letter routes
 
-Open episodes of the formal dead-letter queue ([ops.md §6](ops.md#6-classifying-failures-terminal-retryable-transient) for the reason ladder, [cli.md: `taskq dlq`](cli.md#taskq-dlq) for the command surface). Both pages render on every deployment, including the standalone `taskq ui serve` — they read through a `PostgresBackend` built over the admin pool — and both render a "not installed" notice instead of a `500` when the dead-letter migration has not been applied.
+Open episodes of the formal dead-letter queue ([ops.md §6](ops.md#6-classifying-failures-terminal-retryable-transient) for the reason ladder, [cli.md: `taskq dlq`](cli.md#taskq-dlq) for the command surface). Both pages render on every deployment, including the standalone `taskq ui serve` — they read through the same dead-letter read seams the client and the CLI use, over the admin pool — and both render a "not installed" notice instead of a `500` when the dead-letter migration has not been applied. Because these pages carry filter values an operator types and a one-shot bulk summary, they do not poll (`<meta http-equiv="refresh">` is suppressed).
 
 | Route | Kind | What it does |
 |---|---|---|
 | `GET /admin/dead-letters` | page | Open episodes, newest first: DB-clock age, `dlq_reason`, owner kind, actor/queue, error class, the workflow link and its retry command, the source job link, and per-row Redrive/Discard controls when the gates allow them. Filters `actor`, `queue`, `error_class`, `dlq_reason`, `owner_kind`; `limit` must be `1`-`200` (default `50`, anything else a `400`), and a keyset `cursor` walks older pages. |
 | `GET /admin/dead-letters/{dead_letter_id}` | page | One episode, open or closed: its own facts, the source job's summary (read from `jobs`, falling back to `jobs_archive`), an explicit `source_unavailable` banner when the source is purged from both tiers, the clone link when redriven, and the two mutations for an open episode. `404` when the id is unknown. |
-| `POST /admin/dead-letters/{dead_letter_id}/redrive` | mutation | Clones the source; `303` to the detail page on success, with one `dlq.redrive` audit row. |
+| `POST /admin/dead-letters/{dead_letter_id}/redrive` | mutation | Clones the source; `303` to the detail page on success, with one `dlq.redrive` audit row. Both rendered forms submit a hidden `request_id` UUID minted per render, so replaying a submitted form (a double-click, a browser retry) answers `303` with no second clone and no second audit row. |
 | `POST /admin/dead-letters/{dead_letter_id}/discard` | mutation | Closes the episode with the submitted `reason`; `303` on success, `409` when nothing was closed. |
 | `POST /admin/dead-letters/redrive` | bulk mutation | Redrives open episodes matching the submitted filters (at most `limit` of them), then re-renders the list with the examined/redriven/refused counts and every workflow retry command. |
 | `POST /admin/dead-letters/discard` | bulk mutation | The discard twin of the bulk redrive, with the operator's reason applied to every closed episode. |
 
-**Bulk targeting is fail-closed.** A bulk form must carry at least one filter predicate or the explicit "ignore filters" confirmation (which targets every open entry and replaces the submitted filters rather than combining with them); an unknown form field, or neither a predicate nor the confirmation, is a `400` — a typo must never widen a bulk operation into an unfiltered sweep. `limit` must be `1`-`1000` (default `100`), and a bulk run examines the newest matching entries, not necessarily the rows visible on a later cursor page, so the response states the bound. A completed run whose matches were all refusals or already-closed episodes re-renders with its counts (and, for a redrive, the refusal breakdown and retry commands) and writes no audit row.
+**Bulk targeting is fail-closed.** A bulk form must carry at least one filter predicate or the explicit "ignore filters" confirmation (which targets every open entry and replaces the submitted filters rather than combining with them); an unknown form field, or neither a predicate nor the confirmation, is a `400` — a typo must never widen a bulk operation into an unfiltered sweep. `limit` must be `1`-`1000` (default `100`), and a bulk run examines the newest matching entries, not necessarily the rows visible on a later cursor page, so the response states the run's own bound — and the follow-up forms keep it, so re-running from the response cannot silently narrow the sweep to the page cap. A completed run whose matches were all refusals or already-closed episodes re-renders with its counts (and, for a redrive, the refusal breakdown and retry commands) and writes no audit row.
 
-**Response codes for the mutations.** `303` for a successful single mutation; `200` for a completed bulk summary; `403` when the actions gate or the redrive opt-in is off, or the CSRF token is invalid; `404` for an unknown id on a single redrive; `409` for a single-entry refusal or a single discard
+**Response codes for the mutations.** `303` for a successful single mutation, including an idempotent single-entry redrive replay; `200` for a completed bulk summary; `403` when the actions gate or the redrive opt-in is off, or the CSRF token is invalid; `400` for a `request_id` that is not a UUID (the rendered forms always send one, so this only hits a hand-built request); `404` for an unknown id on a single redrive; `409` for a single-entry refusal or a single discard
 that closed nothing (the body names the operator's next verb, including the workflow retry
-command); `422` for a blank discard reason; `503` when the host configured no Backend, and for a bulk run that failed part-way (earlier batches may have committed, and the response says so rather than inventing counts).
+command); `422` for a blank discard reason; `503` when the host configured no Backend, and for a bulk run that failed before or between batches (the response says it cannot tell how far it got — earlier batches may or may not have committed — rather than inventing counts, and the audit row records `status: "failed_unknown"` for the same reason). The rendered redrive forms always send `request_id`; a direct caller may omit it, and then there is no replay detection.
 
 ### `GET /admin/sse/{topic}`
 
@@ -723,8 +726,10 @@ taskq ui serve
 
 ## How pages refresh
 
-Every page refreshes by **polling Postgres**; that is the source of truth in every
-configuration. Two things sit on top of it, and neither replaces it:
+Most pages refresh by **polling Postgres**; that is the source of truth in every
+configuration. The dead-letter pages are the exception: they do not poll, because polling would
+erase unsubmitted filter/discard input and one-shot bulk summaries. Two things sit on top of the
+polling pages, and neither replaces Postgres:
 
 * **The jobs page's SSE accelerator.** With the *Live refresh* toggle on, the jobs
   list also opens an `EventSource` to `GET /admin/sse/jobs`, a PG `LISTEN` on the
@@ -742,7 +747,7 @@ configuration. Two things sit on top of it, and neither replaces it:
   `GET /admin/jobs/api/job/{job_id}/state`.
 
 The polling cadence is `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` (default `2.0` s,
-minimum `0.1` s) on every page.
+minimum `0.1` s) on every page that polls.
 
 ### The mode badge
 
@@ -915,7 +920,7 @@ Every page displays a mode badge in the top-right corner of the header (set in
 | **polling mode** | `polling` | No `TASKQ_REDIS_URL` configured; per-job progress is polled |
 | **polling mode (Redis unavailable)** | `polling-degraded` | Redis configured but unreachable; per-job progress falls back to polling |
 
-Page tables refresh by polling in every mode; see [How pages refresh](#how-pages-refresh).
+Pages that poll refresh their tables in every mode; see [How pages refresh](#how-pages-refresh).
 
 The server re-checks Redis health every 5 seconds (cached per-process in
 `_factory.py:_RedisHealthCache`). The badge reflects the most recent check.
@@ -973,7 +978,7 @@ router = create_router(
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to all routes. If `None` and `TASKQ_ENVIRONMENT` is not `dev`/`development`, `create_router()` raises `RuntimeError` (default fail-closed). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` to suppress the error and allow unauthenticated access behind a reverse proxy. |
 | `base_path` | `str` | `""` | Must match the prefix passed to `include_router`. Injected as a Jinja2 global so templates build correct URLs. |
-| `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). The read pages, including `/dead-letters`, still render: they read through a `PostgresBackend` over `pg_pool`. Pass an explicit Backend to enable the mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
+| `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). The read pages, including `/dead-letters`, still render: they read through the shared read-only PostgreSQL adapter over `pg_pool`, which implements only the three reads those pages use. Pass an explicit Backend to enable the mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
 
 `create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it inside your lifespan so the pool is already open, then populate `app.state` via `setup_admin_state()` and mount the router:
 

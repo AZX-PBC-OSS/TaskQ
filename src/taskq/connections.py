@@ -42,7 +42,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from types import CoroutineType
-from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict, cast, overload
 from urllib.parse import parse_qs, unquote, urlparse
 
 if TYPE_CHECKING:
@@ -59,6 +59,7 @@ __all__ = [
     "DEFAULT_POOL_MAX_QUERIES",
     "DEFAULT_STATEMENT_CACHE_SIZE",
     "POOL_MIN_SIZE_AUTO",
+    "CheckoutPool",
     "ConnFactory",
     "DirectTlsKwargs",
     "PoolFactory",
@@ -1005,6 +1006,20 @@ class _RetryGuard:
         return _bounded_checkout(self._pool, self._operation)
 
 
+class CheckoutPool(Protocol):
+    """The pool surface a bounded checkout needs, and nothing more.
+
+    Satisfied by ``asyncpg.Pool`` (whose ``acquire()`` is both awaitable and
+    an async context manager) and by context-manager-only adapters such as
+    :class:`taskq.web._pool.BoundedPool`, which own their own acquire bound
+    and release discipline. Narrow on purpose: a read seam typed against this
+    protocol accepts either, so the standalone admin pages can read through a
+    bounded pool without claiming a full pool's write/sweep machinery.
+    """
+
+    def acquire(self) -> AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy]: ...
+
+
 async def _bounded_release(
     pool: asyncpg.Pool,
     conn: asyncpg.pool.PoolConnectionProxy,
@@ -1034,9 +1049,21 @@ async def _bounded_release(
         )
 
 
+@overload
+def _bounded_checkout(
+    pool: CheckoutPool, operation: str, *, acquire_timeout: None = None
+) -> AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy]: ...
+
+
+@overload
+def _bounded_checkout(
+    pool: asyncpg.Pool, operation: str, *, acquire_timeout: float
+) -> AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy]: ...
+
+
 @asynccontextmanager
 async def _bounded_checkout(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     operation: str,
     *,
     acquire_timeout: float | None = None,
@@ -1064,10 +1091,16 @@ async def _bounded_checkout(
        WARNING, the operator's one observable trace of the swallowed
        failure.
     """
-    acquired = (
-        pool.acquire(timeout=acquire_timeout) if acquire_timeout is not None else pool.acquire()
-    )
-    if isinstance(acquired, Awaitable):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the stubs type asyncpg's acquire() as always-awaitable (PoolAcquireContext); raw asyncpg pools take this arm, while context-manager adapters and test doubles use the else arm below.
+    # Only a raw asyncpg.Pool provides a caller-supplied acquire bound and the
+    # release half below; an adapter such as BoundedPool owns both itself, so
+    # passing one here with a bound would silently drop the bound.
+    raw_pool = cast("asyncpg.Pool", pool)
+    acquired: object
+    if acquire_timeout is None:
+        acquired = pool.acquire()
+    else:
+        acquired = raw_pool.acquire(timeout=acquire_timeout)
+    if isinstance(acquired, Awaitable):
         # asyncpg's acquire() is documented as both awaitable and an
         # async context manager; the await form is the one that lets
         # the release below carry its own timeout: the context
@@ -1077,19 +1110,14 @@ async def _bounded_checkout(
         try:
             yield conn
         finally:
-            await _bounded_release(pool, conn, operation)
+            await _bounded_release(raw_pool, conn, operation)
     else:
         # A context-manager-only pool adapter or stand-in owns its checkout
         # lifecycle. In production, BoundedPool delegates the raw asyncpg pool
         # back through this helper, so its acquire/release still take the
         # awaitable branch above; a context-only test double has no network
-        # release to bound. The cast matches the documented async-context-
-        # manager half of acquire()'s surface.
-        cm = cast(
-            "AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy]",
-            acquired,
-        )
-        async with cm as conn:
+        # release to bound.
+        async with acquired as conn:
             yield conn
 
 

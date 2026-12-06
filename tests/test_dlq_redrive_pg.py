@@ -682,6 +682,20 @@ async def test_prune_deletes_only_aged_closed_episodes_and_stays_bounded(
             "SET closed_at = clock_timestamp() - interval '10 days' "
             "WHERE state <> 'open'"
         )
+        # Seeded after the backdating above, so it stays inside the retention
+        # window: the prune is a window, not "delete everything closed".
+        recent = await _seed_entry(
+            conn,
+            module_pg_schema.schema_name,
+            actor=DEFAULT_ACTOR,
+            entered_at=datetime.now(UTC),
+        )
+        await conn.execute(
+            f'UPDATE "{module_pg_schema.schema_name}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            "SET state = 'discarded', closed_at = clock_timestamp(), closed_by = 'test' "
+            "WHERE dead_letter_id = $1",
+            recent,
+        )
     finally:
         await conn.close()
 
@@ -690,9 +704,11 @@ async def test_prune_deletes_only_aged_closed_episodes_and_stays_bounded(
     assert first == 2
     assert second == 1
     assert await backend.prune_closed_dead_letters(timedelta(days=1)) == 0
-    # The aged open episode is never deleted.
+    # Neither the aged open episode nor the recently-closed one is deleted.
     survivors = await backend.list_dead_letters(DeadLetterFilter(), limit=10)
     assert survivors.entries
+    recent_survivor = await backend.get_dead_letter(recent)
+    assert recent_survivor is not None and recent_survivor.state == "discarded"
 
 
 async def test_closed_prune_plan_uses_the_closed_at_index(

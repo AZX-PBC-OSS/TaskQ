@@ -325,6 +325,15 @@ async def test_discard_by_ids_and_prune_only_aged_closed() -> None:
         [closed_entry.dead_letter_id], reason="explicit", actor_by="ops"
     )
 
+    # A second closed episode, closed inside the retention window: the prune
+    # is a window, not "delete everything closed".
+    await _failed_job(backend)
+    recent_entry = await _single_open_entry(backend)
+    backend.advance_clock_to(_START + timedelta(days=10) - timedelta(hours=1))
+    await backend.discard_dead_letters(
+        [recent_entry.dead_letter_id], reason="recent", actor_by="ops"
+    )
+
     await _failed_job(backend)
     open_entry = await _single_open_entry(backend)
     backend.advance_clock_to(_START + timedelta(days=10))
@@ -333,4 +342,6 @@ async def test_discard_by_ids_and_prune_only_aged_closed() -> None:
     assert await backend.prune_closed_dead_letters(timedelta(days=1)) == 0
     survivor = await backend.get_dead_letter(open_entry.dead_letter_id)
     assert survivor is not None and survivor.state == "open"
+    recent_survivor = await backend.get_dead_letter(recent_entry.dead_letter_id)
+    assert recent_survivor is not None and recent_survivor.state == "discarded"
     assert await backend.get_dead_letter(closed_entry.dead_letter_id) is None
