@@ -192,6 +192,64 @@ async def get_csrf_then_post(
         return await client.post(post_url, data={"csrf_token": csrf_token, **(data or {})})
 
 
+# ── Shared unreachable-Postgres pool and server-order boot ──────────────
+#
+# The admin's branded 503 is proven by making every checkout fail the way a
+# stopped Postgres does, and the branded-page registration is proven by
+# booting the app in a server's order rather than TestClient's. Both shapes
+# are needed by more than one suite, so they live here once.
+
+
+class UnreachablePgPool:
+    """A pool whose every checkout fails the way a stopped Postgres does.
+
+    asyncpg raises a connection error before any statement reaches the
+    server: the failure the admin's branded 503 (and the machine routes'
+    ``postgres_unavailable`` envelope) exists for.
+    """
+
+    class _Connection:
+        async def __aenter__(self) -> None:
+            import asyncpg.exceptions
+
+            raise asyncpg.exceptions.ConnectionDoesNotExistError("server closed the connection")
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+    def acquire(self, **kwargs: object) -> _Connection:
+        return self._Connection()
+
+
+def drive_lifespan_scope(app: FastAPI) -> None:
+    """Deliver the lifespan scope through ``app.__call__`` the way uvicorn does.
+
+    A real server hands the app the lifespan scope before the host's lifespan
+    body runs, so Starlette builds the middleware stack before the handlers
+    ``setup_admin_state`` registers exist; TestClient instead drives the
+    lifespan on entry and would hide a stack that missed them.
+    """
+    import asyncio
+
+    async def _drive() -> None:
+        sent: list[dict[str, str]] = []
+
+        async def receive() -> dict[str, str]:
+            if not any(m["type"].startswith("lifespan.startup") for m in sent):
+                return {"type": "lifespan.startup"}
+            return {"type": "lifespan.shutdown"}
+
+        async def send(message: dict[str, str]) -> None:
+            sent.append(message)
+
+        await app({"type": "lifespan"}, receive, send)
+        assert any(m["type"] == "lifespan.startup.complete" for m in sent), (
+            f"the lifespan did not complete: {sent}"
+        )
+
+    asyncio.run(_drive())
+
+
 # ── Shared real-PostgreSQL app/client helpers ───────────────────────────
 #
 # The real-PG admin suites mount the router the way a host does. These

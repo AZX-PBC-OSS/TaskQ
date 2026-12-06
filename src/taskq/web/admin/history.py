@@ -27,8 +27,10 @@ from taskq.web.admin._constants import (
     parse_time_filter,
     reject_unknown_query_params,
 )
-from taskq.web.admin._factory import (
+from taskq.web.admin._error_handling import (
     _PG_UNAVAILABLE_FAMILY,  # pyright: ignore[reportPrivateUsage]  # Why: the admin's one declaration of the Postgres-unreachable family; private prefix scopes it within the admin package.
+)
+from taskq.web.admin._factory import (
     get_admin_pool,
     get_realtime_ctx,
     get_schema,

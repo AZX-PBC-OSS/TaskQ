@@ -2,6 +2,7 @@
 
 Covers:
 - Host ``app.state`` isolation (no clobber of ``app.state.settings`` or other host keys)
+- Host exception-handler delegation outside the admin mount
 - Backwards-compatible fallback for manual legacy ``app.state`` wiring
 - OpenAPI schema hygiene (``include_in_schema=False`` default across admin, progress, and SSO)
 - Opt-in bare-prefix redirect (``redirect_bare_prefix=True``) ahead of an SPA catch-all
@@ -9,21 +10,29 @@ Covers:
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Annotated, Any
 
+import asyncpg
 import pytest
 
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
 import structlog.types
-from fastapi import Depends, FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.testclient import TestClient
+from jinja2 import DictLoader, Environment
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from taskq.settings import TaskQSettings
 from taskq.web.admin import (
+    AdminBundle,
     create_router,
     get_base_path,
     get_pg_pool,
@@ -36,6 +45,7 @@ from taskq.web.admin import (
 from taskq.web.progress import create_router as create_progress_router
 
 from . import _StubPool
+from ._fixtures import UnreachablePgPool, drive_lifespan_scope
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -248,6 +258,485 @@ def test_get_settings_refuses_foreign_host_settings_when_taskq_settings_absent()
     client = TestClient(app, raise_server_exceptions=True)
     with pytest.raises(AttributeError, match="taskq_settings"):
         client.get("/state-check")
+
+
+# ── Host exception handling outside the admin mount ──────────────────────
+#
+# Mounting the admin router registers TaskQ's error surfaces on the host app.
+# Outside the admin base path the host's own exception handling must stay in
+# force: a host route's failure is the host's to answer (or the server's 500),
+# never the admin's "queue database is unreachable" page, and never a false
+# ``admin-postgres-unavailable`` log line.
+
+# Non-standard statuses so "the host handler answered" is unmistakable in a
+# response: no admin or Starlette surface can produce them by accident.
+_HOST_HANDLED_STATUS = 559
+_HOST_OUTER_STATUS = 560
+
+
+def _mount_admin(
+    app: FastAPI, *, base_path: str = "/admin", pool: Any | None = None
+) -> AdminBundle:
+    """Mount the admin router on *app* the way the embedding contract prescribes."""
+    bundle = create_router(
+        pool if pool is not None else _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        base_path=base_path,
+    )
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix=base_path)
+    return bundle
+
+
+def _admin_outage_logs(capture: list[structlog.types.EventDict]) -> list[Any]:
+    """Admin Postgres-outage events, whether correctly or incorrectly emitted."""
+    return [e for e in capture if e["event"] == "admin-postgres-unavailable"]
+
+
+class _AsyncCallableHandler:
+    """A handler object whose ``__call__`` is async: Starlette's other async shape."""
+
+    def __init__(self, calls: list[str], marker: str) -> None:
+        self._calls = calls
+        self._marker = marker
+
+    async def __call__(self, _request: Request, exc: Exception) -> PlainTextResponse:
+        self._calls.append(type(exc).__name__)
+        return PlainTextResponse(self._marker, _HOST_HANDLED_STATUS)
+
+
+@pytest.mark.parametrize(
+    ("handler_type", "raised"),
+    [
+        (OSError, TimeoutError),
+        (TimeoutError, TimeoutError),
+        (ConnectionError, ConnectionError),
+        (asyncpg.exceptions.InterfaceError, asyncpg.exceptions.InterfaceError),
+    ],
+    ids=["oserror-superclass", "timeout-exact", "connection-exact", "asyncpg-pool-family"],
+)
+@pytest.mark.parametrize(
+    "shape", ["sync-function", "async-function", "async-callable", "partial-async-callable"]
+)
+def test_host_handler_answers_host_failures_outside_the_admin_mount(
+    handler_type: type[Exception],
+    raised: type[Exception],
+    shape: str,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A host handler keeps answering its own routes, by exact type and by
+    superclass (``OSError`` for a ``TimeoutError``), in each handler shape
+    Starlette dispatches - instead of the admin's Postgres-outage 503 and its
+    misleading log line."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    calls: list[str] = []
+    marker = f"host-handled:{handler_type.__name__}"
+
+    def host_sync_handler(_request: Request, exc: Exception) -> PlainTextResponse:
+        calls.append(type(exc).__name__)
+        return PlainTextResponse(marker, _HOST_HANDLED_STATUS)
+
+    async def host_async_handler(_request: Request, exc: Exception) -> PlainTextResponse:
+        calls.append(type(exc).__name__)
+        return PlainTextResponse(marker, _HOST_HANDLED_STATUS)
+
+    handler: Any = {
+        "sync-function": host_sync_handler,
+        "async-function": host_async_handler,
+        "async-callable": _AsyncCallableHandler(calls, marker),
+        "partial-async-callable": partial(_AsyncCallableHandler(calls, marker)),
+    }[shape]
+
+    app = FastAPI()
+    app.add_exception_handler(handler_type, handler)
+
+    @app.get("/host/failure")
+    async def host_failure() -> None:
+        raise raised("host route failed")
+
+    _mount_admin(app)
+
+    resp = TestClient(app, raise_server_exceptions=False).get("/host/failure")
+    assert resp.status_code == _HOST_HANDLED_STATUS, resp.text[:200]
+    assert resp.text == marker
+    assert calls == [raised.__name__], "the host handler answers once, not once per wrapper"
+    assert not _admin_outage_logs(structlog_capture)
+
+
+def test_host_http_exception_handler_answers_outside_the_admin_mount(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A host's own ``HTTPException`` handler is not shadowed by the admin's."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+
+    def host_http_handler(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        return JSONResponse({"handled_by": "host"}, status_code=exc.status_code)
+
+    app = FastAPI()
+    app.add_exception_handler(StarletteHTTPException, host_http_handler)
+
+    @app.get("/host/teapot")
+    async def host_teapot() -> None:
+        raise HTTPException(status_code=418, detail="teapot")
+
+    _mount_admin(app)
+
+    resp = TestClient(app, raise_server_exceptions=False).get("/host/teapot")
+    assert resp.status_code == 418
+    assert resp.json() == {"handled_by": "host"}
+    assert not _admin_outage_logs(structlog_capture)
+
+
+def test_host_validation_error_handler_answers_outside_the_admin_mount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host's own ``RequestValidationError`` handler is not shadowed either."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+
+    def host_validation_handler(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse({"handled_by": "host"}, status_code=422)
+
+    app = FastAPI()
+    app.add_exception_handler(RequestValidationError, host_validation_handler)
+
+    @app.get("/host/validated")
+    async def host_validated(count: int) -> dict[str, int]:
+        return {"count": count}
+
+    _mount_admin(app)
+
+    resp = TestClient(app, raise_server_exceptions=False).get(
+        "/host/validated", params={"count": "not-an-int"}
+    )
+    assert resp.status_code == 422
+    assert resp.json() == {"handled_by": "host"}
+
+
+def test_sibling_prefix_of_the_admin_mount_keeps_host_error_handling(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """The admin mount's prefix is a path segment: mounted at ``/admin``, the
+    host's ``/administrator`` routes are outside it and keep their own
+    handling."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+
+    def host_os_handler(_request: Request, _exc: OSError) -> PlainTextResponse:
+        return PlainTextResponse("host-os", _HOST_HANDLED_STATUS)
+
+    app = FastAPI()
+    app.add_exception_handler(OSError, host_os_handler)
+
+    @app.get("/administrator/status")
+    async def administrator_status() -> None:
+        raise TimeoutError("administrator probe timed out")
+
+    _mount_admin(app, base_path="/admin")
+
+    resp = TestClient(app, raise_server_exceptions=False).get("/administrator/status")
+    assert resp.status_code == _HOST_HANDLED_STATUS, resp.text[:200]
+    assert resp.text == "host-os"
+    assert not _admin_outage_logs(structlog_capture)
+
+
+def test_unhandled_host_failure_answers_a_500_not_the_admin_outage_page(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """With no matching host handler, a host failure reaches
+    ``ServerErrorMiddleware`` as a plain 500 - never the admin's
+    ``503 postgres_unavailable`` envelope, and with no admin log line."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    app = FastAPI()
+
+    @app.get("/host/unhandled")
+    async def host_unhandled() -> None:
+        raise TimeoutError("host route failed")
+
+    _mount_admin(app)
+
+    resp = TestClient(app, raise_server_exceptions=False).get("/host/unhandled")
+    assert resp.status_code == 500
+    assert "postgres_unavailable" not in resp.text
+    assert "retry-after" not in resp.headers
+    assert not _admin_outage_logs(structlog_capture)
+
+
+@pytest.mark.parametrize("handler_key", [Exception, 500], ids=["exception", "status-500"])
+def test_host_outer_error_handler_is_never_claimed_by_the_admin(
+    handler_key: int | type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Starlette hands the ``Exception``/``500`` handler to
+    ``ServerErrorMiddleware``. Installing the admin must never claim that slot:
+    a Postgres-family failure the host does not handle internally still reaches
+    the host's own outer handler."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    calls: list[str] = []
+
+    def host_outer_handler(_request: Request, exc: Exception) -> PlainTextResponse:
+        calls.append(type(exc).__name__)
+        return PlainTextResponse("host-outer", _HOST_OUTER_STATUS)
+
+    app = FastAPI()
+    app.add_exception_handler(handler_key, host_outer_handler)
+
+    @app.get("/host/crash")
+    async def host_crash() -> None:
+        raise TimeoutError("host route timed out")
+
+    _mount_admin(app, pool=UnreachablePgPool())
+
+    resp = TestClient(app, raise_server_exceptions=False).get("/host/crash")
+    assert resp.status_code == _HOST_OUTER_STATUS
+    assert resp.text == "host-outer"
+    assert calls == ["TimeoutError"]
+    assert not _admin_outage_logs(structlog_capture)
+
+
+def test_host_status_code_handler_keeps_starlettes_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An integer status-code handler is Starlette's own: ``ExceptionMiddleware``
+    applies it before any exception-type handler, so a host's 404 handler
+    answers its routes and - by that precedence, not by the admin's choice -
+    an admin 404 too. The admin registers no status-code handlers; its branded
+    page covers the statuses the host has not claimed."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+
+    def host_404_handler(_request: Request, _exc: Exception) -> PlainTextResponse:
+        return PlainTextResponse("host-status-404", _HOST_HANDLED_STATUS)
+
+    app = FastAPI()
+    app.add_exception_handler(404, host_404_handler)
+    _mount_admin(app)
+
+    client = TestClient(app, raise_server_exceptions=False)
+    host_side = client.get("/no-such-host-page", headers={"Accept": "text/html"})
+    assert host_side.status_code == _HOST_HANDLED_STATUS
+    assert host_side.text == "host-status-404"
+
+    admin_side = client.get("/admin/no-such-page", headers={"Accept": "text/html"})
+    assert admin_side.status_code == _HOST_HANDLED_STATUS
+    assert admin_side.text == "host-status-404"
+
+
+def test_admin_error_surfaces_win_inside_the_admin_mount(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Even when the host installs its own handlers, admin requests keep the
+    admin's surfaces: the branded self-retrying 503 page, the machine 503
+    envelope with ``Retry-After``, branded 400/404/422 pages, and 405."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+
+    def host_os_handler(_request: Request, _exc: OSError) -> PlainTextResponse:
+        return PlainTextResponse("host-os", _HOST_HANDLED_STATUS)
+
+    def host_http_handler(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        return JSONResponse({"handled_by": "host"}, status_code=exc.status_code)
+
+    app = FastAPI()
+    app.add_exception_handler(OSError, host_os_handler)
+    app.add_exception_handler(StarletteHTTPException, host_http_handler)
+    _mount_admin(app, pool=UnreachablePgPool())
+
+    client = TestClient(app, raise_server_exceptions=False)
+
+    page = client.get("/admin/queues", headers={"Accept": "text/html"})
+    assert page.status_code == 503, page.text[:200]
+    assert "unreachable" in page.text
+    assert '<meta http-equiv="refresh"' in page.text, "the branded page must retry itself"
+    assert "host-os" not in page.text
+    assert page.headers["retry-after"] == "5"
+
+    envelope = client.get("/admin/jobs/count")
+    assert envelope.status_code == 503
+    assert envelope.json() == {"detail": "postgres_unavailable"}
+    assert envelope.headers["retry-after"] == "2"
+
+    api_envelope = client.get("/admin/api/history/stats", headers={"Accept": "text/html"})
+    assert api_envelope.status_code == 503
+    assert api_envelope.json() == {"detail": "postgres_unavailable"}
+    assert api_envelope.headers["retry-after"] == "2"
+
+    missing = client.get("/admin/no-such-page", headers={"Accept": "text/html"})
+    assert missing.status_code == 404
+    assert "TaskQ Admin" in missing.text
+
+    bad_filter = client.get(
+        "/admin/jobs", params={"status": "pendng"}, headers={"Accept": "text/html"}
+    )
+    assert bad_filter.status_code == 400
+    assert "TaskQ Admin" in bad_filter.text
+    assert "pendng" in bad_filter.text
+
+    not_allowed = client.put("/admin/queues", headers={"Accept": "text/html"})
+    assert not_allowed.status_code == 405
+    assert "handled_by" not in not_allowed.text
+
+    invalid = client.get("/admin/jobs/not-a-uuid", headers={"Accept": "text/html"})
+    assert invalid.status_code == 422
+    assert "TaskQ Admin" in invalid.text
+
+    invalid_sse = client.get("/admin/sse/bogus", headers={"Accept": "text/html"})
+    assert invalid_sse.status_code == 400
+    assert invalid_sse.json() == {"detail": "unknown SSE topic: 'bogus'"}
+
+    outages = _admin_outage_logs(structlog_capture)
+    assert len(outages) == 3, f"one log line per failing admin request, saw {len(outages)}"
+
+
+def test_repeated_setup_keeps_host_handlers_and_admin_surfaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated ``setup_admin_state`` calls neither chain wrappers nor lose the
+    host's handlers: each host failure is answered once by the host, and the
+    admin mount keeps its own surfaces."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    calls: list[str] = []
+
+    def host_os_handler(_request: Request, exc: OSError) -> PlainTextResponse:
+        calls.append(type(exc).__name__)
+        return PlainTextResponse("host-os", _HOST_HANDLED_STATUS)
+
+    app = FastAPI()
+    app.add_exception_handler(OSError, host_os_handler)
+
+    @app.get("/host/failure")
+    async def host_failure() -> None:
+        raise TimeoutError("host route failed")
+
+    bundle = _mount_admin(app, pool=UnreachablePgPool())
+    setup_admin_state(app, bundle)
+    rebuilt = create_router(UnreachablePgPool(), base_path="/admin")  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    rebuilt.templates = Environment(
+        loader=DictLoader({"error.html": "rebuilt-admin-error"}), autoescape=True
+    )
+    setup_admin_state(app, rebuilt)
+    setup_admin_state(app, rebuilt)
+
+    client = TestClient(app, raise_server_exceptions=False)
+    resp = client.get("/host/failure")
+    assert resp.status_code == _HOST_HANDLED_STATUS
+    assert resp.text == "host-os"
+    assert calls == ["TimeoutError"]
+
+    page = client.get("/admin/queues", headers={"Accept": "text/html"})
+    assert page.status_code == 503
+    assert page.text == "rebuilt-admin-error"
+
+    envelope = client.get("/admin/jobs/count")
+    assert envelope.status_code == 503
+    assert envelope.json() == {"detail": "postgres_unavailable"}
+
+
+def test_host_handler_registered_after_setup_survives_a_later_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that registers a handler between two ``setup_admin_state`` calls
+    keeps it: delegation reaches the current host handler, while the admin
+    mount still answers admin requests."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+
+    def host_connection_handler(_request: Request, _exc: ConnectionError) -> PlainTextResponse:
+        return PlainTextResponse("host-connection", _HOST_HANDLED_STATUS)
+
+    app = FastAPI()
+
+    @app.get("/host/failure")
+    async def host_failure() -> None:
+        raise ConnectionError("host route failed")
+
+    bundle = _mount_admin(app, pool=UnreachablePgPool())
+    app.add_exception_handler(ConnectionError, host_connection_handler)
+    setup_admin_state(app, bundle)
+
+    client = TestClient(app, raise_server_exceptions=False)
+    resp = client.get("/host/failure")
+    assert resp.status_code == _HOST_HANDLED_STATUS
+    assert resp.text == "host-connection"
+
+    envelope = client.get("/admin/jobs/count")
+    assert envelope.status_code == 503
+    assert envelope.json() == {"detail": "postgres_unavailable"}
+
+
+def test_a_new_bundle_moves_the_admin_mount_and_returns_the_old_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second bundle's base path becomes the active admin mount: the new
+    prefix renders the admin surfaces and the old one is the host's again."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+
+    def host_db_outage_handler(
+        _request: Request, _exc: asyncpg.exceptions.PostgresConnectionError
+    ) -> PlainTextResponse:
+        return PlainTextResponse("host-db-outage", _HOST_HANDLED_STATUS)
+
+    app = FastAPI()
+    app.add_exception_handler(asyncpg.exceptions.PostgresConnectionError, host_db_outage_handler)
+    _mount_admin(app, base_path="/admin", pool=UnreachablePgPool())
+    _mount_admin(app, base_path="/backoffice", pool=UnreachablePgPool())
+
+    client = TestClient(app, raise_server_exceptions=False)
+
+    moved = client.get("/backoffice/jobs/count")
+    assert moved.status_code == 503
+    assert moved.json() == {"detail": "postgres_unavailable"}
+
+    released = client.get("/admin/queues", headers={"Accept": "text/html"})
+    assert released.status_code == _HOST_HANDLED_STATUS, released.text[:200]
+    assert released.text == "host-db-outage"
+
+
+def test_host_delegation_survives_the_server_boot_order(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Under a server's boot order (lifespan scope first, lifespan body after)
+    the installed handlers still delegate outside the mount and render inside
+    it - including across a repeated ``setup_admin_state`` call."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+
+    app = FastAPI()
+
+    def host_os_handler(_request: Request, _exc: OSError) -> PlainTextResponse:
+        return PlainTextResponse("host-os", _HOST_HANDLED_STATUS)
+
+    app.add_exception_handler(OSError, host_os_handler)
+
+    @app.get("/host/failure")
+    async def host_failure() -> None:
+        raise TimeoutError("host route failed")
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
+        bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+            UnreachablePgPool(), base_path="/admin"
+        )
+        setup_admin_state(application, bundle)
+        application.include_router(bundle.router, prefix="/admin")
+        setup_admin_state(application, bundle)
+        yield
+
+    app.router.lifespan_context = lifespan
+    drive_lifespan_scope(app)
+
+    client = TestClient(app, raise_server_exceptions=False)
+    resp = client.get("/host/failure")
+    assert resp.status_code == _HOST_HANDLED_STATUS, resp.text[:200]
+    assert resp.text == "host-os"
+
+    envelope = client.get("/admin/jobs/count")
+    assert envelope.status_code == 503
+    assert envelope.json() == {"detail": "postgres_unavailable"}
+
+    assert len(_admin_outage_logs(structlog_capture)) == 1, (
+        "only the admin request may log an outage, and only once"
+    )
 
 
 # ── OpenAPI schema hygiene ───────────────────────────────────────────────

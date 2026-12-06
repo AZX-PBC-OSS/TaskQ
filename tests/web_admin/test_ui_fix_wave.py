@@ -50,6 +50,7 @@ from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
 
 from . import StubPool
+from ._fixtures import UnreachablePgPool, drive_lifespan_scope
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -621,29 +622,10 @@ def test_row_view_action_carries_an_accessible_name(
 # ── U1: the Postgres-unreachable handler ─────────────────────────────────
 
 
-class _DeadPoolConnection:
-    """Connection whose every checkout dies with an asyncpg connection error."""
-
-    async def __aenter__(self) -> None:
-        import asyncpg.exceptions
-
-        raise asyncpg.exceptions.ConnectionDoesNotExistError("server closed the connection")
-
-    async def __aexit__(self, *args: object) -> None:
-        pass
-
-
-class _DeadPgAppPool:
-    """A pool whose acquire raises, the docker-stop-PG shape."""
-
-    def acquire(self, **kwargs: object) -> _DeadPoolConnection:
-        return _DeadPoolConnection()
-
-
 def _make_broken_pg_app(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     """An admin app whose PG is unreachable, the deployment U1's proof runs."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    pool = _DeadPgAppPool()
+    pool = UnreachablePgPool()
     bundle = create_router(pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
     app = FastAPI()
     setup_admin_state(app, bundle)
@@ -689,29 +671,6 @@ def test_pg_down_json_routes_get_the_503_envelope(
 # pin the handlers' visibility in it.
 
 
-def _boot_like_a_server(app: FastAPI) -> None:
-    """Deliver the lifespan scope through ``app.__call__`` the way uvicorn does."""
-    import asyncio
-
-    async def _drive() -> None:
-        sent: list[dict[str, str]] = []
-
-        async def receive() -> dict[str, str]:
-            if not any(m["type"].startswith("lifespan.startup") for m in sent):
-                return {"type": "lifespan.startup"}
-            return {"type": "lifespan.shutdown"}
-
-        async def send(message: dict[str, str]) -> None:
-            sent.append(message)
-
-        await app({"type": "lifespan"}, receive, send)
-        assert any(m["type"] == "lifespan.startup.complete" for m in sent), (
-            f"the lifespan did not complete: {sent}"
-        )
-
-    asyncio.run(_drive())
-
-
 def _make_server_ordered_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     """The wiring the embedding contract prescribes (docs + admin_app.py):
     ``setup_admin_state`` runs inside the host's lifespan."""
@@ -720,7 +679,7 @@ def _make_server_ordered_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
-        bundle = create_router(_DeadPgAppPool())
+        bundle = create_router(UnreachablePgPool())
         setup_admin_state(application, bundle)
         application.include_router(bundle.router)
         yield
@@ -742,7 +701,7 @@ def test_the_branded_400_survives_the_server_boot_order(
     request is served by.
     """
     app = _make_server_ordered_app(monkeypatch)
-    _boot_like_a_server(app)
+    drive_lifespan_scope(app)
 
     # No `with`: the lifespan already ran in the server's order; the
     # request must hit the stack that scope built.
@@ -761,7 +720,7 @@ def test_the_branded_503_survives_the_server_boot_order(
     """U1 under the server's boot order: PG unreachable + a browser ask
     renders the self-retrying branded page, never the bare 500 wall."""
     app = _make_server_ordered_app(monkeypatch)
-    _boot_like_a_server(app)
+    drive_lifespan_scope(app)
 
     client = TestClient(app)
     resp = client.get("/queues", headers={"Accept": "text/html"})

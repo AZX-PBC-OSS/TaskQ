@@ -1002,8 +1002,8 @@ unstyled content on page load).
 
 ## Error pages
 
-The admin surface renders its errors; it does not answer a browser with a bare wall
-(U1/U2). `setup_admin_state()` installs the handlers on the host app when it copies the
+The admin surface renders its errors; it does not answer a browser with a bare wall.
+`setup_admin_state()` installs the handlers on the host app when it copies the
 bundle's state:
 
 - **Postgres unreachable** (the connection-failure family: `PostgresConnectionError`,
@@ -1017,11 +1017,21 @@ bundle's state:
   names the accepted set), an unparseable parameter's `422` — each renders the error
   page for a request that wants `text/html`.
 
-The API-ish routes (`/api/*`, `/jobs/count`, `/sse/*`) always keep JSON, and host routes
-outside the admin base path are never touched.
+The API-ish routes (`/api/*`, `/jobs/count`, `/sse/*`) always keep JSON.
 
-Every GET route answers `HEAD` as well (F6): a monitor's `HEAD` check against a serving
-page or endpoint reads 200, never 405.
+Those handlers answer only requests inside the admin base path. Outside it — including a
+sibling path such as `/administrator` when the admin is mounted at `/admin` — the host's
+own exception handling stays in force: its handlers for the exact exception type or a
+superclass (`OSError` for a `TimeoutError`), sync or async, still answer, as does its
+`Exception`/`500` handler, and an exception the host does not handle reaches Starlette's
+`ServerErrorMiddleware` as a 500. A host route's database failure is therefore never
+reported as the admin's 503 `postgres_unavailable`, and never logged as an admin Postgres
+outage. `setup_admin_state()` snapshots the host's handlers on
+`app.state.taskq_exception_handlers`, so calling it again (for example with a rebuilt
+bundle, or at a new base path) neither loses them nor stacks a second set of handlers.
+
+Every GET route answers `HEAD` as well: a monitor's `HEAD` check against a serving page
+or endpoint reads 200, never 405.
 
 ## `create_router()`: embedding in your own FastAPI app
 
@@ -1095,7 +1105,9 @@ attributes on `app.state`: `taskq_pg_pool`, `taskq_schema`,
 `taskq_session_verifier`, and `taskq_workflow_app`. A host application that
 stores its own `app.state.settings`, `app.state.templates`, `app.state.pg_pool`,
 or `app.state.backend` can call `setup_admin_state(app, bundle)` directly
-without clobbering any host attributes.
+without clobbering any host attributes. `taskq_exception_handlers` is its own
+internal bookkeeping (the host's snapshot of exception handlers, see
+[Error pages](#error-pages)) and is not read by any route.
 
 For backwards compatibility with manual wiring that does not call
 `setup_admin_state()`, the `get_*` dependencies fall back to the legacy
