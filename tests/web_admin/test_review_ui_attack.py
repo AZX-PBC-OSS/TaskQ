@@ -120,9 +120,11 @@ _MATRIX: dict[str, tuple[dict[str, bool], dict[str, bool]]] = {
         {"meta": True, "htmx": False, "admin.js": False, "realtime.js": False},
         {"meta": False, "htmx": True, "admin.js": False, "realtime.js": False},
     ),
+    # /queues/{queue} hosts the live max_concurrent editor (#queue-capacity) and
+    # intentionally suppresses meta-refresh so operator input is never wiped.
     "/queues/default": (
-        {"meta": True, "htmx": False, "admin.js": False, "realtime.js": False},
-        {"meta": True, "htmx": False, "admin.js": False, "realtime.js": False},
+        {"meta": False, "htmx": False, "admin.js": False, "realtime.js": False},
+        {"meta": False, "htmx": False, "admin.js": False, "realtime.js": False},
     ),
     "/jobs": (
         {"meta": False, "htmx": False, "admin.js": True, "realtime.js": False},

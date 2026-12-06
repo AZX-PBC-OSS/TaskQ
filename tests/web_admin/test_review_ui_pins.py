@@ -71,6 +71,9 @@ class _ClockConn:
         return []
 
     async def fetchrow(self, query: str, *args: object) -> StubRecord | None:
+        norm = " ".join(query.split())
+        if ".queues" in norm or ".reservation_slots" in norm:
+            return None
         return self._fetchrow
 
     async def fetchval(self, query: str, *args: object) -> object:
