@@ -247,6 +247,34 @@ async def test_latest_delivers_only_events_written_after_it_started() -> None:
     )
 
 
+async def test_latest_keeps_tailing_from_the_delivered_cursor() -> None:
+    """The startup snapshot is not refreshed after delivery begins: an event
+    written after the first live delivery must be read from the established
+    cursor, not skipped by taking a new tail snapshot."""
+    backend = _make_backend()
+    job = await _enqueue_job(backend, actor=_ALPHA, queue=_Q_ALPHA)
+    _seed_event_log(backend, [(1, job, EVENT_KIND_STATE_CHANGE)])
+    snapshotted = _signal_latest_snapshot(backend)
+
+    async def _write_after_the_snapshot() -> None:
+        await asyncio.wait_for(snapshotted.wait(), timeout=_GRACE_TIMEOUT)
+        _append_event(backend, 2, job, EVENT_KIND_STATE_CHANGE)
+
+    producer = asyncio.create_task(_write_after_the_snapshot())
+    try:
+        async with _opened(
+            _make_taskq(backend).watch_events(after_id="latest", poll_interval=0.01)
+        ) as stream:
+            first = await asyncio.wait_for(anext(stream), timeout=_GRACE_TIMEOUT)
+            await producer
+            _append_event(backend, 3, job, EVENT_KIND_STATE_CHANGE)
+            second = await asyncio.wait_for(anext(stream), timeout=_GRACE_TIMEOUT)
+    finally:
+        await producer
+
+    assert [first.event_id, second.event_id] == [2, 3]
+
+
 # ── Filters ────────────────────────────────────────────────────────
 
 

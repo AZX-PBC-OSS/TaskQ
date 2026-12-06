@@ -1083,8 +1083,9 @@ class PostgresBackend:
         consuming this must branch on backend type (or ``getattr``-probe,
         as ``taskq.client._event_cursor.probe_visibility_risk`` does).
 
-        Run automatically by every ``TaskQ.watch_reclaims`` consumer on a
-        slow cadence (``taskq.client._event_cursor.VISIBILITY_RISK_CHECK_INTERVAL``,
+        Run automatically by every ``TaskQ.watch_reclaims`` and
+        ``TaskQ.watch_events`` consumer on a slow cadence
+        (``taskq.client._event_cursor.VISIBILITY_RISK_CHECK_INTERVAL``,
         default 60s) so a violated margin assumption is loud by default;
         also callable directly from a dedicated monitoring/alerting loop
         that wants a tighter cadence or its own sink.  Either way this is

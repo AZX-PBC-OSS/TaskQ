@@ -1301,10 +1301,10 @@ def validate_event_poll_bounds(
 
 @dataclass(frozen=True, slots=True)
 class LongRunningJobEventsWriter:
-    """A transaction holding a lock on ``job_events`` for longer than a
-    ``poll_reclaim_events`` visibility-delay margin, a candidate cause of
-    a silently missed reclaim event (see
-    ``taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY``). Diagnostic only:
+    """A transaction holding a lock on ``job_events`` for longer than an
+    event stream's visibility-delay margin, a candidate cause of a silently
+    missed event (see ``taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY``).
+    Diagnostic only:
     reported by ``PostgresBackend.check_reclaim_visibility_delay_risk``,
     not a guarantee that this specific transaction will write to
     ``job_events`` again or actually cause a miss, a proxy signal for an

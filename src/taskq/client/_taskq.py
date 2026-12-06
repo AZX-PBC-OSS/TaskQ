@@ -1896,9 +1896,11 @@ class TaskQ:
         """Stream the fleet's job-lifecycle events after *after_id*.
 
         The general-purpose counterpart of :meth:`watch_reclaims`: this feed
-        carries every ``job_events`` row (state changes, cancel requests,
-        heartbeat misses, progress), filterable by ``kinds``, ``actors``,
-        ``queues`` and ``job_ids``, resumable from a persisted ``event_id``
+        carries every ``job_events`` row, whatever its ``kind`` (today's
+        writers emit state changes and cancel requests; the column also
+        documents heartbeat misses and progress for future or third-party
+        writers), filterable by ``kinds``, ``actors``, ``queues`` and
+        ``job_ids``, resumable from a persisted ``event_id``
         (``0`` replays from the oldest retained event, ``"latest"`` tails
         from now). Pure polling through the client's backend pool - no
         ``LISTEN`` connection - with full batches drained immediately.
