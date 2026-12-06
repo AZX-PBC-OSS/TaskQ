@@ -1325,8 +1325,10 @@ async def consume_one_job(
     snoozed and the actor body is not invoked.  After the actor body
     completes (success, failure, cancellation, or shutdown),
     :meth:`RateLimitRegistry.release_for_actor` is called in the
-    ``finally`` block.  Release is best-effort (not shielded) per
-    "Cancellation and shutdown boundary".
+    ``finally`` block.  Release is best-effort and bounded per handle,
+    and runs inside ``shield_with_retrieval`` so a teardown cancellation
+    detaches a release that still finishes its attempts and reports each
+    failure instead of losing it as an unretrieved task.
     """
     consumer_span = trace.get_current_span()
     if job_log is None:

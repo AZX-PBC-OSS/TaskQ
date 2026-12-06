@@ -411,7 +411,7 @@ Each consumer loop iteration follows this sequence:
 
 9. **TRANSIENT scope teardown.** Runs unconditionally after each invocation regardless of outcome.
 
-10. **Rate-limit release.** `release_for_actor` is called in the `finally` block (best-effort, not shielded).
+10. **Rate-limit release.** `release_for_actor` runs in the `finally` block inside `shield_with_retrieval`: a teardown cancellation detaches the release, which still gives every handle one attempt bounded by 5 seconds (the teardown close bound), logs and counts each failure, and releases the remaining handles. If the release is itself cancelled, it re-raises that cancellation after every handle has had its attempt.
 
 ---
 

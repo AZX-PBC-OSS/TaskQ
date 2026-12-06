@@ -8,8 +8,9 @@ the ``acquire()`` async context manager for non-job code.
 and-composition (``acquire_for_actor`` / ``release_for_actor``) implements
 reservations first in declaration order, then
 rate limits in declaration order; rollback on failure in reverse acquisition
-order; best-effort release with per-handle error catching; post-actor release
-where reservation slots are released but rate-limit tokens are consumed
+order; bounded, cancellation-safe release where each handle gets one attempt
+(per-handle failures logged and counted, siblings still released); post-actor
+release where reservation slots are released but rate-limit tokens are consumed
 permanently. Both ``reservations`` and ``rate_limits`` entries may be plain
 names (statically pre-registered) or :class:`KeyedReservationRef` /
 :class:`KeyedRateLimitRef` instances that lazily materialize a per-key
@@ -65,6 +66,7 @@ from typing import TYPE_CHECKING, Final, TypeVar
 import structlog
 from pydantic import BaseModel, ValidationError
 
+from taskq._close import CLOSE_TIMEOUT_SECS
 from taskq._validation import CURRENT_PAYLOAD_SCHEMA_VER
 from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: the eviction drain and the fleet sweep must agree exactly on which rows still hold consumed quota, one predicate, no second hand-maintained copy.
     _no_consumed_quota_sql,
@@ -89,6 +91,8 @@ from taskq.obs import (
     record_reservation_reclaim_drain_failure,
     record_reservation_reclaim_drain_rows,
     record_reservation_reclaim_heal_failure,
+    safe_exception_message,
+    safe_type_name,
     update_keyed_reclaim_pending,
 )
 from taskq.ratelimit.composition import (
@@ -328,6 +332,94 @@ def _preserves_fixed_quota_state(prim: TokenBucket | SlidingWindow) -> bool:
     losing it hands back a budget the tenant already spent.
     """
     return isinstance(prim, TokenBucket) and prim.holds_consumed_quota()
+
+
+#: Per-handle bound on one ``release()`` attempt during composition rollback
+#: or post-actor release. Matches the teardown close budget so one wedged
+#: store release cannot hold cancellation open indefinitely; an attempt that
+#: exceeds it is reported and its siblings still release.
+_HANDLE_RELEASE_TIMEOUT_SECS: float = CLOSE_TIMEOUT_SECS
+
+
+def _report_release_failure(
+    handle: AcquiredResource, exc: BaseException, *, acquired_count: int
+) -> None:
+    """Report one failed handle release: structured log plus refund counter.
+
+    The message and exception go through the project's redaction helpers, so a
+    store error cannot leak connection details. ``error_class`` is passed
+    explicitly rather than read from ambient ``sys.exception()`` state.
+    ``timeout_seconds`` is the bound the failed attempt ran under, so a timeout
+    line is actionable without reading this module's constants.
+    """
+    error_class = safe_type_name(exc)
+    backend = handle.decision.backend if isinstance(handle, RateLimitHandle) else "postgres"
+    logger.error(
+        "ratelimit-rollback-failure",
+        handle_name=handle.name,
+        operation="release",
+        error_class=error_class,
+        error=safe_exception_message(exc),
+        exc_info=exc,
+        acquired_count=acquired_count,
+        timeout_seconds=_HANDLE_RELEASE_TIMEOUT_SECS,
+    )
+    record_ratelimit_refund_failure(handle.name, backend, error_type=error_class)
+
+
+async def _release_once_bounded(handle: AcquiredResource) -> None:
+    """Run one handle release under the per-handle cleanup time bound."""
+    async with asyncio.timeout(_HANDLE_RELEASE_TIMEOUT_SECS):
+        await handle.release()
+
+
+async def _release_handles_bounded(
+    acquired: Sequence["AcquiredResource"],
+    *,
+    on_released: Callable[[AcquiredResource], None] | None = None,
+) -> asyncio.CancelledError | None:
+    """Release *acquired* in reverse order, one bounded attempt per handle.
+
+    Each ``release()`` runs in an owned task, so a cancellation of the caller
+    neither aborts a release already in flight nor lets a second attempt run:
+    every handle gets exactly one attempt, which keeps a non-idempotent token
+    refund from being applied twice. The attempt is bounded by
+    :data:`_HANDLE_RELEASE_TIMEOUT_SECS`; a failure or timeout is retrieved
+    here, reported, and the loop continues with the remaining handles instead
+    of skipping them.
+
+    Cancellations are absorbed until every handle has had its attempt, then
+    the first is returned so the caller can re-raise it unchanged; ``on_released``
+    runs after each successful release (the reservation release-wake hook).
+    """
+    cancellation: asyncio.CancelledError | None = None
+    acquired_count = len(acquired)
+    for handle in reversed(acquired):
+        release_task = asyncio.ensure_future(_release_once_bounded(handle))
+        while True:
+            # Why wait() and not shield(): wait never propagates the release
+            # task's outcome, so a failure cannot replace the caller's
+            # controlling exception, and it leaves the task running when this
+            # await is cancelled, giving the loop another pass.
+            try:
+                await asyncio.wait({release_task})
+            except asyncio.CancelledError as exc:
+                cancellation = cancellation or exc
+                continue
+            break
+        try:
+            release_task.result()
+        except asyncio.CancelledError as exc:
+            # A handle can be cancelled independently of its caller. Preserve that
+            # control signal after sibling cleanup instead of treating it as success.
+            cancellation = cancellation or exc
+            _report_release_failure(handle, exc, acquired_count=acquired_count)
+        except Exception as exc:
+            _report_release_failure(handle, exc, acquired_count=acquired_count)
+        else:
+            if on_released is not None:
+                on_released(handle)
+    return cancellation
 
 
 class RateLimitRegistry:
@@ -1576,9 +1668,16 @@ class RateLimitRegistry:
         at classification. ``SlidingWindow`` remains fixed-cost.
 
         Returns the list of ``AcquiredResource`` handles on full success.
-        Raises ``ReservationUnavailable`` on any denial, rollback is performed
-        internally before re-raising (already-acquired resources released in
-        reverse order, each failure logged at ERROR).
+        Raises ``ReservationUnavailable`` on any denial. Rollback runs
+        internally before re-raising: every handle acquired so far is
+        released in reverse order through
+        :func:`_release_handles_bounded` (one attempt per handle, bounded by
+        :data:`_HANDLE_RELEASE_TIMEOUT_SECS`, each failure logged and
+        counted). Cancellation takes the same rollback path: ``CancelledError``
+        is caught explicitly because it derives from ``BaseException``, and
+        the controlling exception or cancellation is then re-raised
+        unchanged. A cancellation that lands while unwinding an ordinary
+        denial is re-raised rather than swallowed, so it wins over the denial.
         """
         # Normalize primitive instances to their names before any use ,
         # _ref_display (below) only handles str | keyed refs and would
@@ -1726,36 +1825,18 @@ class RateLimitRegistry:
                 handle_count=len(acquired),
             )
             return acquired
-        except Exception:
-            # CancelledError deliberately bypasses this rollback:
-            # asyncio.CancelledError derives from BaseException, not
-            # Exception, so a cancellation landing mid-composition leaves
-            # any already-acquired handles in place. That is an accepted,
-            # bounded, self-healing leak, not an oversight: leaked
-            # reservation slots are reclaimed by lease expiry (the
-            # lock-expiry sweep, within ~30s), and consumed rate-limit
-            # tokens are bounded by the bucket's Redis expire TTL. Rolling
-            # back here would mean network I/O (handle.release()) while the
-            # task is being torn down, delaying cancellation, with a
-            # second cancel able to interrupt the release itself, which is
-            # worse than a leak with an existing reclaim path.
-            for handle in reversed(acquired):
-                try:
-                    await handle.release()
-                except Exception as exc:
-                    backend = (
-                        handle.decision.backend
-                        if isinstance(handle, RateLimitHandle)
-                        else "postgres"
-                    )
-                    logger.error(
-                        "ratelimit-rollback-failure",
-                        handle_name=handle.name,
-                        operation="release",
-                        error=str(exc),
-                        acquired_count=len(acquired),
-                    )
-                    record_ratelimit_refund_failure(handle.name, backend)
+        except (Exception, asyncio.CancelledError) as exc:
+            # CancelledError derives from BaseException, so an ``except Exception``
+            # rollback would leak already-spent tokens (permanent for a
+            # fixed-quota bucket) and reservation slots. The helper absorbs any
+            # cancellation that lands during the release.
+            rollback_cancellation = await _release_handles_bounded(acquired)
+            if rollback_cancellation is not None and not isinstance(exc, asyncio.CancelledError):
+                # A cancellation arriving while unwinding an ordinary denial is a
+                # live control signal, so it wins over the denial rather than
+                # being swallowed; when the composition itself was cancelled,
+                # the bare raise below preserves that original cancellation.
+                raise rollback_cancellation from exc
             raise
 
     async def _acquire_reservation_slot_with_heal(
@@ -2018,9 +2099,17 @@ class RateLimitRegistry:
         """Release acquired resources after actor completion.
 
         Sets ``refund_on_release=False`` on all ``RateLimitHandle`` instances
-        before iterating (token consumption is permanent after actor ran).
-        Releases in reverse acquisition order.  Each release failure is caught,
-        logged at ERROR, and loop continues (same pattern as rollback).
+        before any release starts (token consumption is permanent after the
+        actor ran). Handles then release in reverse acquisition order through
+        the shared bounded helper: each release gets one attempt bounded by
+        :data:`_HANDLE_RELEASE_TIMEOUT_SECS`, a failed or timed-out release is
+        logged and counted while its siblings still release, and a
+        cancellation is held until every handle has had that attempt and then
+        re-raised unchanged. A non-cancellation failure stays best-effort: this
+        method does not raise for it.
+
+        A successful ``ReservationHandle`` release wakes local retries parked
+        on that bucket (see :meth:`_notify_bucket_release`).
 
         Why *pg_pool* is unused: each handle captured the pool it needs at
         acquisition time, so ``handle.release()`` is self-contained. The
@@ -2033,23 +2122,16 @@ class RateLimitRegistry:
             if isinstance(handle, RateLimitHandle):
                 handle.refund_on_release = False
 
-        for handle in reversed(acquired):
-            try:
-                await handle.release()
-                if isinstance(handle, ReservationHandle):
-                    self._notify_bucket_release(handle.name)
-            except Exception as exc:
-                backend = (
-                    handle.decision.backend if isinstance(handle, RateLimitHandle) else "postgres"
-                )
-                logger.error(
-                    "ratelimit-rollback-failure",
-                    handle_name=handle.name,
-                    operation="release",
-                    error=str(exc),
-                    acquired_count=len(acquired),
-                )
-                record_ratelimit_refund_failure(handle.name, backend)
+        cancellation = await _release_handles_bounded(
+            acquired, on_released=self._notify_released_handle
+        )
+        if cancellation is not None:
+            raise cancellation
+
+    def _notify_released_handle(self, handle: AcquiredResource) -> None:
+        """Wake retries parked on a reservation slot this release freed."""
+        if isinstance(handle, ReservationHandle):
+            self._notify_bucket_release(handle.name)
 
     def _notify_bucket_release(self, bucket_name: str) -> None:
         """Wake every local retry parked on *bucket_name*'s release event.
