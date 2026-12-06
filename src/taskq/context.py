@@ -15,7 +15,7 @@ import threading
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
 import structlog
@@ -105,6 +105,41 @@ class _NonAwaitableResultError(TypeError):
     """
 
 
+def _normalize_abort_on(abort_on: object) -> tuple[type[BaseException], ...]:
+    """Validate and normalise ``abort_on`` into a tuple of exception classes.
+
+    Accepts any :class:`BaseException` subclass so the accepted exception-class
+    domain is uniform; non-:class:`Exception` subclasses already bypass the
+    ``except Exception`` handler in :func:`_for_each` and propagate natively.
+    """
+    if isinstance(abort_on, type):
+        if not issubclass(abort_on, BaseException):
+            raise TypeError(
+                "abort_on must be an exception class or tuple of exception classes, "
+                f"got non-exception class {abort_on.__name__!r}"
+            )
+        return (abort_on,)
+    if isinstance(abort_on, tuple):
+        validated: list[type[BaseException]] = []
+        for entry in cast(tuple[object, ...], abort_on):
+            if not isinstance(entry, type):
+                raise TypeError(
+                    "abort_on tuple entries must be exception classes, "
+                    f"got {entry!r} ({type(entry).__name__})"
+                )
+            if not issubclass(entry, BaseException):
+                raise TypeError(
+                    "abort_on tuple entries must be exception classes, "
+                    f"got non-exception class {entry.__name__!r}"
+                )
+            validated.append(entry)
+        return tuple(validated)
+    raise TypeError(
+        "abort_on must be an exception class or tuple of exception classes, "
+        f"got {type(abort_on).__name__}"
+    )
+
+
 async def _for_each[T](
     items: Iterable[T],
     fn: Callable[[T], Awaitable[object]],
@@ -112,6 +147,7 @@ async def _for_each[T](
     check_cancelled: Callable[[], None],
     on_error: Literal["collect", "raise"],
     max_failures: int | None,
+    abort_on: type[BaseException] | tuple[type[BaseException], ...] = (),
 ) -> ItemOutcomes[T]:
     """The ``for_each`` loop itself, shared with the testing context mirrors.
 
@@ -125,6 +161,8 @@ async def _for_each[T](
         raise ValueError(f"on_error must be 'collect' or 'raise', got {on_error!r}")
     if max_failures is not None and max_failures < 0:
         raise ValueError(f"max_failures must be non-negative or None, got {max_failures}")
+    extra_abort = _normalize_abort_on(abort_on)
+    abort_signals = _CONTROL_FLOW_SIGNALS + extra_abort if extra_abort else _CONTROL_FLOW_SIGNALS
 
     total = 0
     succeeded = 0
@@ -149,7 +187,7 @@ async def _for_each[T](
         except _NonAwaitableResultError:
             raise
         except Exception as exc:
-            if isinstance(exc, _CONTROL_FLOW_SIGNALS):
+            if isinstance(exc, abort_signals):
                 raise
             if on_error == "raise":
                 raise
@@ -441,6 +479,7 @@ class JobContext[P: BaseModel]:
         *,
         on_error: Literal["collect", "raise"] = "collect",
         max_failures: int | None = None,
+        abort_on: type[BaseException] | tuple[type[BaseException], ...] = (),
     ) -> ItemOutcomes[T]:
         """Run *fn* over *items* one at a time, isolating each item's failure.
 
@@ -456,8 +495,12 @@ class JobContext[P: BaseModel]:
         :class:`~taskq.exceptions.RetryAfter` and
         :class:`~taskq.exceptions.ReservationUnavailable`: raising one ends
         the pass so the consumer applies the state transition instead of the
-        actor reporting a run of item failures. Cancellation is checked before
-        every item, so a cancelled attempt stops without starting the next.
+        actor reporting a run of item failures. Exceptions matching
+        *abort_on* follow the same immediate-propagation path, letting a
+        run-level fault (such as an auth failure or upstream outage) fail or
+        retry the whole job instead of being collected per item. Cancellation
+        is checked before every item, so a cancelled attempt stops without
+        starting the next.
 
         Args:
             items: Items to process, consumed once, lazily.
@@ -471,6 +514,15 @@ class JobContext[P: BaseModel]:
             max_failures: Stop and re-raise once the number of failed items
                 exceeds this bound, counting ordinary item exceptions only.
                 ``None``, the default, never stops early.
+            abort_on: Exception class or tuple of exception classes that
+                always end the pass and re-raise immediately (matching
+                subclasses via ``isinstance``), without recording the item in
+                :attr:`ItemOutcomes.failed` or starting later items. This
+                filters raised exceptions and is separate from cancellation
+                polling (:attr:`cancellation_requested` /
+                :meth:`should_abort`). Built-in control-flow signals and
+                :class:`BaseException` subclasses always propagate regardless
+                of this setting. Defaults to ``()``.
 
         Returns:
             The pass's tally. A pass that stops early raised instead of
@@ -479,7 +531,9 @@ class JobContext[P: BaseModel]:
         Raises:
             ValueError: *on_error* is neither ``"collect"`` nor ``"raise"``,
                 or *max_failures* is negative. Raised before any item runs.
-            TypeError: *fn* returned a non-awaitable.
+            TypeError: *abort_on* is not an exception class or tuple of
+                exception classes (raised before any item runs), or *fn*
+                returned a non-awaitable.
         """
         return await _for_each(
             items,
@@ -487,6 +541,7 @@ class JobContext[P: BaseModel]:
             check_cancelled=self.check_cancelled,
             on_error=on_error,
             max_failures=max_failures,
+            abort_on=abort_on,
         )
 
     async def progress(

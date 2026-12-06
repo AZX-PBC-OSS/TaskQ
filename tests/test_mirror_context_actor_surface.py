@@ -31,6 +31,7 @@ docstring claims field-shape parity with production. Two contracts:
 
 import asyncio
 
+import pytest
 from pydantic import BaseModel
 
 from taskq.context import ItemOutcomes
@@ -161,4 +162,32 @@ async def test_for_each_isolates_item_failures_through_the_mirror(
     assert (outcomes.total, outcomes.succeeded, outcomes.failed_count) == (3, 2, 1), (
         f"the harness must isolate the item failure exactly as production does; got {outcomes}"
     )
+    assert processed == [1, 2, 3]
+
+
+async def test_for_each_abort_on_propagates_through_the_mirror(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs: InMemoryBackend,
+) -> None:
+    """``abort_on`` on the testing mirror preserves signature and behaviour
+    parity with production: matching exceptions escape immediately without
+    running later items, while earlier non-matching failures are collected."""
+    processed: list[int] = []
+    outage = ConnectionError("upstream down")
+
+    async def process(item: int) -> None:
+        processed.append(item)
+        if item == 2:
+            raise ValueError("bad item")
+        if item == 3:
+            raise outage
+
+    async def fan_out(payload: object, ctx: JobContext[BaseModel]) -> object:
+        await ctx.for_each([1, 2, 3, 4], process, abort_on=(ConnectionError, TimeoutError))
+        return {"ok": True}
+
+    with pytest.raises(ConnectionError) as excinfo:
+        await actor_runner(fan_out, {}, backend=memory_jobs)
+
+    assert excinfo.value is outage
     assert processed == [1, 2, 3]

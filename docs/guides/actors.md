@@ -510,7 +510,7 @@ the second positional parameter when they declare `ctx: JobContext[YourPayload]`
 | `progress(...)` | `async method` | Report incremental progress for this job; see [Progress reporting](#progress-reporting). |
 | `cancellation_requested` | `bool` (property) | Returns `True` when `cancel_event` is set. |
 | `check_cancelled()` | `method → None` | Raises `asyncio.CancelledError` if `cancel_event` is set. Convenience for cooperative exit inside actor loops. |
-| `for_each(items, fn, ...)` | `async method → ItemOutcomes[T]` | Per-item fault isolation for fan-out loops: collects each item's ordinary failure and continues; control-flow signals and cancellation always propagate. See [Per-item fault isolation](#per-item-fault-isolation-ctxfor_each). |
+| `for_each(items, fn, ...)` | `async method → ItemOutcomes[T]` | Per-item fault isolation for fan-out loops: collects each item's ordinary failure and continues; control-flow signals, cancellation, and run-level exceptions listed in `abort_on=` (an exception filter, distinct from cancellation polling via `should_abort()`) propagate immediately. See [Per-item fault isolation](#per-item-fault-isolation-ctxfor_each). |
 | `should_abort()` | `method → bool` | **Sync-only.** Thread-safe cooperative cancellation check. Returns `True` when cancellation has been requested. Sync actors must poll this; they cannot `await cancel_event.wait()` from a thread. |
 
 ### `cancellation_requested` property
@@ -561,20 +561,21 @@ The returned `ItemOutcomes` carries `total` and `succeeded`, and `failed` holds 
 beside the exception it raised in item order; `failed_count` is `len(failed)`. Reporting is
 yours: `for_each` logs nothing, so redaction and alerting stay where you can see them.
 
-Two keyword arguments shape the pass:
+Three keyword arguments shape the pass:
 
 | Argument | Default | Effect |
 |---|---|---|
 | `on_error` | `"collect"` | `"raise"` stops at the first ordinary failure and re-raises it, so `max_failures` can never fire (the pre-loop `ValueError` for a negative bound still applies). |
 | `max_failures` | `None` | Re-raise once failures exceed this bound (`0` fails fast on the first). Counts ordinary item exceptions only. |
+| `abort_on` | `()` | Exception class or tuple of exception classes that abort the pass and re-raise immediately (matching subclasses via `isinstance`), without recording the item in `failed` or starting later items. Use for run-level faults (auth errors, upstream outages) that should fail or retry the whole job rather than accumulate per item. Validated before iteration (`TypeError` on invalid input). |
 
-Control-flow signals always propagate, whatever `on_error` says: `asyncio.CancelledError` (the
+Control-flow signals always propagate, whatever `on_error` or `abort_on` says: `asyncio.CancelledError` (the
 pass also checks cancellation before each item, so a drain never starts the next one),
 `Snooze`, `RetryAfter`, and `ReservationUnavailable` ([Control-flow
 exceptions](#control-flow-exceptions)). The pass raises instead of returning, so outcomes
-collected before the signal are discarded, and a retry of the job restarts the actor body from
-the beginning. `BatchAbortedError` is not one of them: it is a batch
-outcome, so it is collected like any other item failure.
+collected before the signal or `abort_on` match are discarded, and a retry of the job restarts
+the actor body from the beginning. `BatchAbortedError` is not one of them: it is a batch
+outcome, so it is collected like any other item failure unless listed in `abort_on`.
 
 `fn` must be async. `for_each` never moves synchronous work to a thread: a callable that returns
 something unawaitable raises `TypeError` naming the call instead of silently blocking the event

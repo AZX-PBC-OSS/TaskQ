@@ -118,8 +118,9 @@ _CORPUS: tuple[str, ...] = (
     # red on both checkers.
     "batch_negative_types.py",
     # ``JobContext.for_each`` and ``ItemOutcomes[T]``: both None-returning and
-    # value-returning async callables stay clean while synchronous callables,
-    # invalid ``on_error`` literals, and generic item/outcome mismatches red on
+    # value-returning async callables plus valid ``abort_on`` exception classes
+    # stay clean while synchronous callables, invalid ``on_error`` literals,
+    # invalid ``abort_on`` shapes, and generic item/outcome mismatches red on
     # both checkers.
     "context_for_each_negative_types.py",
 )

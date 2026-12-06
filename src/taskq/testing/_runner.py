@@ -177,6 +177,7 @@ class _StubContext:
         *,
         on_error: Literal["collect", "raise"] = "collect",
         max_failures: int | None = None,
+        abort_on: type[BaseException] | tuple[type[BaseException], ...] = (),
     ) -> ItemOutcomes[T]:
         """Run *fn* over *items* with per-item fault isolation.
 
@@ -189,6 +190,7 @@ class _StubContext:
             check_cancelled=self.check_cancelled,
             on_error=on_error,
             max_failures=max_failures,
+            abort_on=abort_on,
         )
 
     async def progress(

@@ -337,6 +337,48 @@ async def test_stub_context_for_each_isolates_item_failures_under_the_runner() -
     assert processed == [1, 2, 3]
 
 
+async def test_stub_context_for_each_abort_on_propagates_under_the_runner() -> None:
+    """``abort_on`` on ``_StubContext`` propagates matching exceptions out of
+    ``for_each`` so the job fails instead of collecting run-level outages."""
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    processed: list[int] = []
+
+    async def process(item: int) -> None:
+        processed.append(item)
+        if item == 2:
+            raise ValueError("bad item")
+        if item == 3:
+            raise ConnectionError("upstream down")
+
+    async def fan_out(payload: object, ctx: object) -> object:
+        await ctx.for_each(  # type: ignore[attr-defined]  # Why: stub ctx is duck-typed; the pinned contract is that abort_on works under the runner.
+            [1, 2, 3, 4],
+            process,
+            abort_on=(ConnectionError, TimeoutError),
+        )
+        return {"ok": True}
+
+    backend.register_stub("fan_out", fan_out, payload_type=PassthroughPayload)
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor="fan_out",
+        queue="default",
+        payload={},
+        max_attempts=1,
+        retry_kind="transient",
+        scheduled_at=_START,
+    )
+    await backend.enqueue(args)
+    await backend.run_until_drained()
+
+    row = await backend.get(args.id)
+    assert row is not None
+    assert row.status == "failed"
+    assert row.error_class == "ConnectionError"
+    assert processed == [1, 2, 3]
+
+
 async def test_stub_context_log_is_a_usable_bound_logger() -> None:
     """``ctx.log.info(...)`` works under the runner: the stub gets a
     structlog logger bound with the job-scope fields, so actors that log
