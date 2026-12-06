@@ -52,7 +52,7 @@ dependencies = [
     # Rust benchmarks and complexity/scaling suite (`tors/benches/`,
     # `test_scaling_pins.py`, `test_gil_release.py`); TaskQ owns behavioral and
     # correctness parity only.
-    "tors>=0.23.0",
+    "tors>=0.23.2",
     "typer>=0.27.0",
     "uuid-utils>=1.0.0",
 ]
