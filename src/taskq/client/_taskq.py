@@ -1473,12 +1473,13 @@ class TaskQ:
         here like any other row.
 
         Returns ``False`` when the job was not in a retryable state, the
-        spent attempt sits at the smallint ceiling, **or the job id does
-        not exist** — those cases are indistinguishable here by design
-        (the operation is a single conditional UPDATE); when a ``False``
-        could mean a typo'd id rather than a busy job, check existence
-        first with :meth:`get`. The same conflict surfaces as a 409 on the
-        admin route.
+        spent attempt sits at the smallint ceiling, the source already has a
+        ``redriven`` dead-letter episode (the redrive clone is the re-run),
+        **or the job id does not exist** — those cases are indistinguishable
+        here by design (the operation is a single conditional UPDATE); when a
+        ``False`` could mean a typo'd id rather than a busy job, check
+        existence first with :meth:`get`. The same conflict surfaces as a 409
+        on the admin route.
         """
         return await self._require_open().backend.retry_job(job_id)
 

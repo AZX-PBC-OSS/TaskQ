@@ -709,12 +709,14 @@ def register(router: APIRouter) -> None:
 
         # The read above is only a pre-check: the write's own guard is the
         # arbiter. A False means the row left a retryable state between the
-        # two (a concurrent claim or transition won the race), or the spent
-        # attempt sits at the smallint ceiling, so the write applied to
-        # nothing and the operator must hear conflict, not success. A workflow
-        # graph node or `__flow__` root is a refusal with an owner: the
-        # backend names the run and the retry door, and the route reports it
-        # as the same conflict rather than a generic busy-row 409.
+        # two (a concurrent claim or transition won the race), the spent
+        # attempt sits at the smallint ceiling, or the source already has a
+        # redriven dead-letter episode (the redrive clone is the re-run), so
+        # the write applied to nothing and the operator must hear conflict,
+        # not success. A workflow graph node or `__flow__` root is a refusal
+        # with an owner: the backend names the run and the retry door, and the
+        # route reports it as the same conflict rather than a generic busy-row
+        # 409.
         try:
             retried = await backend.retry_job(JobId(job_id))
         except WorkflowRetryRequiredError as exc:

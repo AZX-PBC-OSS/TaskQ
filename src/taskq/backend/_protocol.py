@@ -2876,9 +2876,11 @@ class Backend(Protocol):
 
         Returns ``True`` if the job was retried, ``False`` if it was not
         in a retryable state, the smallint-bound ceiling cannot rise
-        past the spent attempt, or the job id does not exist, in which
-        case the row stays terminal rather than re-pending a job whose
-        next claim would overflow.
+        past the spent attempt, the source already has a ``redriven``
+        dead-letter episode (the redrive clone is the re-run; re-pending
+        the source as well would execute the work twice), or the job id
+        does not exist, in which case the row stays terminal rather than
+        re-pending a job whose next claim would overflow.
         """
         ...
 

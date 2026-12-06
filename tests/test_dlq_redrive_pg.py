@@ -10,6 +10,7 @@ parity lives in ``test_dlq_parity_pg.py``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -20,6 +21,7 @@ from uuid import UUID
 import asyncpg
 import pytest
 
+from taskq import WorkflowRetryRequiredError
 from taskq._ids import new_uuid
 from taskq.backend._dlq import _prune_closed_dead_letters, _redrive_dead_letters
 from taskq.backend._dlq_read import _list_dead_letters
@@ -814,3 +816,484 @@ async def test_open_page_plan_uses_the_partial_index(
 
     assert expected_index in plan, plan
     assert "Seq Scan on dead_letter_entries" not in plan, plan
+
+
+# ── Mutual exclusion with the source job's operator retry ───────────────
+#
+# Redrive closes the episode as 'redriven' and leaves the source terminal;
+# retry_job must not re-pend that source as well. The database arbitrates:
+# the guard trigger locks every 'open'/'redriven' episode for the row and
+# suppresses the UPDATE when a 'redriven' one exists. The barriers below hold
+# a lock the real operation needs so both orders are deterministic rather
+# than racing on scheduler timing.
+
+_BARRIER_TIMEOUT_S = 10.0
+
+
+async def _wait_for_relation_waiter(
+    monitor: asyncpg.Connection,
+    schema: str,
+    relation: str,
+) -> None:
+    """Block until a session queues for a lock on one relation."""
+    async with asyncio.timeout(_BARRIER_TIMEOUT_S):
+        while True:
+            waiting = await monitor.fetchval(
+                """
+                SELECT count(*)
+                FROM pg_locks l
+                JOIN pg_class c ON c.oid = l.relation
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = $1 AND c.relname = $2
+                  AND l.locktype = 'relation' AND NOT l.granted
+                """,
+                schema,
+                relation,
+            )
+            if waiting:
+                return
+            await asyncio.sleep(0.02)
+
+
+async def _wait_for_lock_waiter(monitor: asyncpg.Connection, query_fragment: str) -> None:
+    """Block until a session in this database waits on a lock running *query_fragment*."""
+    async with asyncio.timeout(_BARRIER_TIMEOUT_S):
+        while True:
+            waiting = await monitor.fetchval(
+                """
+                SELECT count(*)
+                FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND pid <> pg_backend_pid()
+                  AND wait_event_type = 'Lock'
+                  AND query LIKE $1
+                """,
+                f"%{query_fragment}%",
+            )
+            if waiting:
+                return
+            await asyncio.sleep(0.02)
+
+
+async def _pending_executions(backend: PostgresBackend) -> dict[str, int]:
+    return await backend.count_pending_jobs([DEFAULT_ACTOR])
+
+
+async def _count_redriven_clones(module_pg_schema: ModulePgSchema) -> int:
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        return int(
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{module_pg_schema.schema_name}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; no caller values.
+                "WHERE metadata ? 'redriven_from_job_id'"
+            )
+        )
+    finally:
+        await conn.close()
+
+
+async def _dismantle_barrier(
+    blocker: asyncpg.Connection,
+    monitor: asyncpg.Connection,
+    *tasks: asyncio.Task[Any] | None,
+    rollback: bool,
+) -> None:
+    """Cancel unfinished work, release the held lock, and close the connections."""
+    for task in tasks:
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    if rollback:
+        await blocker.execute("ROLLBACK")
+    await blocker.close()
+    await monitor.close()
+
+
+@pytest.mark.parametrize("source_status", ["failed", "crashed"])
+async def test_redriven_source_is_not_retried(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    source_status: str,
+) -> None:
+    """After a redrive either terminal source stays terminal; only its clone runs."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    if source_status == "failed":
+        job_id = await _failed_job(backend, worker_id)
+    else:
+        job_id = await enqueue_and_claim(backend, worker_id)
+        conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            await stamp_terminal_status(
+                conn,
+                module_pg_schema.schema_name,
+                job_id,
+                status="crashed",
+                error_class="WorkerCrashed",
+            )
+        finally:
+            await conn.close()
+    entry = await _open_entry(backend)
+
+    outcome = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert outcome.status == "redriven"
+
+    assert await backend.retry_job(job_id) is False
+
+    source = await backend.get(job_id)
+    assert source is not None and source.status == source_status
+    assert await _pending_executions(backend) == {DEFAULT_ACTOR: 1}
+    clone = await backend.get(outcome.redriven_job_id)  # type: ignore[arg-type]
+    assert clone is not None and clone.status == "pending"
+    closed = await backend.get_dead_letter(entry.dead_letter_id)
+    assert closed is not None and closed.state == "redriven"
+
+
+async def test_legacy_redriven_episode_blocks_retry_immediately(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A legacy 'redriven' row with no clone link still guards."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await conn.execute(
+            f'UPDATE "{module_pg_schema.schema_name}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            "SET state = 'redriven', closed_at = clock_timestamp(), "
+            "close_reason = 'redriven' WHERE dead_letter_id = $1",
+            entry.dead_letter_id,
+        )
+    finally:
+        await conn.close()
+
+    assert await backend.retry_job(job_id) is False
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "failed"
+
+
+async def test_discarded_episode_does_not_block_source_retry(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """Discarding closes the operator episode without disabling generic retry."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    discarded = await backend.discard_dead_letters([entry.dead_letter_id], reason="resolved")
+    assert discarded.dead_letter_ids == (entry.dead_letter_id,)
+
+    assert await backend.retry_job(job_id) is True
+
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+    closed = await backend.get_dead_letter(entry.dead_letter_id)
+    assert closed is not None and closed.state == "discarded"
+
+
+async def test_batch_redrive_refusal_leaves_the_source_retryable(
+    clean_jobs_app: JobsApp,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id, metadata={"batch_id": str(new_uuid())})
+    entry = await _open_entry(backend)
+
+    refused = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert refused.status == "skipped_batch_member"
+
+    assert await backend.retry_job(job_id) is True
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+    closed = await backend.get_dead_letter(entry.dead_letter_id)
+    assert closed is not None and closed.state == "source_reopened"
+
+
+async def test_workflow_redrive_refusal_preserves_workflow_retry_ownership(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A refused workflow redrive neither enables nor changes generic retry."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    flow_id = str(new_uuid())
+    job_id = await enqueue_and_claim(
+        backend,
+        worker_id,
+        metadata={"flow_id": flow_id},
+        fairness_key=flow_id,
+    )
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await stamp_terminal_status(
+            conn,
+            module_pg_schema.schema_name,
+            job_id,
+            step_key="ship",
+        )
+    finally:
+        await conn.close()
+    entry = await _open_entry(backend)
+
+    refused = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert refused.status == "skipped_workflow_owned"
+    with pytest.raises(WorkflowRetryRequiredError) as retry_refusal:
+        await backend.retry_job(job_id)
+
+    assert retry_refusal.value.step_key == "ship"
+    assert retry_refusal.value.flow_id == flow_id
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "failed"
+    still_open = await backend.get_dead_letter(entry.dead_letter_id)
+    assert still_open is not None and still_open.state == "open"
+
+
+async def test_singleton_redrive_refusal_leaves_the_source_retryable(
+    clean_jobs_app: JobsApp,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id, metadata={"singleton": True})
+    live_singleton = await enqueue_and_claim(backend, worker_id, metadata={"singleton": True})
+    entry = await _open_entry(backend)
+
+    refused = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert refused.status == "skipped_singleton_active"
+    still_open = await backend.get_dead_letter(entry.dead_letter_id)
+    assert still_open is not None and still_open.state == "open"
+
+    # The singleton rule is independent of the redriven guard: release the
+    # live singleton, then the refused redrive must not block the retry.
+    await fail_running_job(backend, live_singleton, worker_id)
+    assert await backend.retry_job(job_id) is True
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+
+
+async def test_elapsed_budget_redrive_refusal_leaves_the_source_retryable(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await enqueue_and_claim(backend, worker_id, retry_kind="indefinite")
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await _set_schedule_to_close(conn, module_pg_schema.schema_name, job_id, seconds=-1)
+    finally:
+        await conn.close()
+    await fail_running_job(backend, job_id, worker_id)
+    entry = await _open_entry(backend)
+
+    refused = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert refused.status == "skipped_deadline_required"
+
+    assert await backend.retry_job(job_id) is True
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+
+
+async def test_dry_run_redrive_leaves_the_source_retryable(
+    clean_jobs_app: JobsApp,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+
+    preview = await backend.redrive_dead_letters(
+        DeadLetterFilter(source_job_id=job_id), dry_run=True
+    )
+    assert [outcome.status for outcome in preview.outcomes] == ["would_redrive"]
+
+    assert await backend.retry_job(job_id) is True
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+
+
+async def test_failed_clone_can_itself_be_retried(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """The guard protects a redriven source, not the clone's own episodes."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    source_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    redriven = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert redriven.status == "redriven"
+    clone_id = redriven.redriven_job_id
+    assert clone_id is not None
+
+    claimed = await backend.dispatch_batch(
+        worker_id, [DEFAULT_QUEUE], limit=1, lock_lease=timedelta(seconds=60)
+    )
+    assert [job.id for job in claimed] == [clone_id]
+    await fail_running_job(backend, clone_id, worker_id)
+    clone_entry = next(
+        candidate
+        for candidate in (await open_entries(backend)).entries
+        if candidate.source_job_id == clone_id
+    )
+
+    assert await backend.retry_job(clone_id) is True
+
+    clone = await backend.get(clone_id)
+    assert clone is not None and clone.status == "pending"
+    source = await backend.get(source_id)
+    assert source is not None and source.status == "failed"
+    closed = await backend.get_dead_letter(clone_entry.dead_letter_id)
+    assert closed is not None and closed.state == "source_reopened"
+
+
+async def test_redrive_holding_the_episode_suppresses_a_concurrent_retry(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Single redrive wins: the retry waits in the guard and re-pends nothing."""
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+
+    blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+    monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+    redrive_task: asyncio.Task[Any] | None = None
+    retry_task: asyncio.Task[bool] | None = None
+    blocking = False
+    try:
+        # Redrive locks the episode before its clone lookup reads
+        # actor_config. Holding that unrelated table lets retry lock the
+        # source and reach the guard, where it must wait on the episode.
+        await blocker.execute("BEGIN")
+        blocking = True
+        await blocker.execute(f'LOCK TABLE "{schema}".actor_config IN ACCESS EXCLUSIVE MODE')
+        redrive_task = asyncio.create_task(backend.redrive_dead_letter(entry.dead_letter_id))
+        await _wait_for_relation_waiter(monitor, schema, "actor_config")
+
+        retry_task = asyncio.create_task(backend.retry_job(job_id))
+        await _wait_for_lock_waiter(monitor, f'UPDATE "{schema}".jobs')
+
+        await blocker.execute("ROLLBACK")
+        blocking = False
+        outcome = await asyncio.wait_for(redrive_task, _BARRIER_TIMEOUT_S)
+        retried = await asyncio.wait_for(retry_task, _BARRIER_TIMEOUT_S)
+    finally:
+        await _dismantle_barrier(blocker, monitor, redrive_task, retry_task, rollback=blocking)
+
+    assert outcome.status == "redriven"
+    assert retried is False
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "failed"
+    assert await _pending_executions(backend) == {DEFAULT_ACTOR: 1}
+    clone = await backend.get(outcome.redriven_job_id)  # type: ignore[arg-type]
+    assert clone is not None and clone.status == "pending"
+
+
+async def test_bulk_redrive_holding_the_episode_suppresses_a_concurrent_retry(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The bulk redrive's SKIP LOCKED page holds the episode the same way."""
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+
+    blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+    monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+    redrive_task: asyncio.Task[Any] | None = None
+    retry_task: asyncio.Task[bool] | None = None
+    blocking = False
+    try:
+        await blocker.execute("BEGIN")
+        blocking = True
+        await blocker.execute(f'LOCK TABLE "{schema}".actor_config IN ACCESS EXCLUSIVE MODE')
+        redrive_task = asyncio.create_task(
+            backend.redrive_dead_letters(DeadLetterFilter(), limit=1, batch_size=1)
+        )
+        await _wait_for_relation_waiter(monitor, schema, "actor_config")
+
+        retry_task = asyncio.create_task(backend.retry_job(job_id))
+        await _wait_for_lock_waiter(monitor, f'UPDATE "{schema}".jobs')
+
+        await blocker.execute("ROLLBACK")
+        blocking = False
+        result = await asyncio.wait_for(redrive_task, _BARRIER_TIMEOUT_S)
+        retried = await asyncio.wait_for(retry_task, _BARRIER_TIMEOUT_S)
+    finally:
+        await _dismantle_barrier(blocker, monitor, redrive_task, retry_task, rollback=blocking)
+
+    assert [(outcome.dead_letter_id, outcome.status) for outcome in result.outcomes] == [
+        (entry.dead_letter_id, "redriven")
+    ]
+    assert retried is False
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "failed"
+    assert await _pending_executions(backend) == {DEFAULT_ACTOR: 1}
+
+
+async def test_retry_committing_first_makes_the_redrive_lose(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Retry wins: a waiting single redrive wakes to source_reopened; the
+    bulk page skips the locked episode. Nothing is cloned twice."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+
+    retry_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+    redrive_task: asyncio.Task[Any] | None = None
+    retry_open = False
+    try:
+        # Drive the production retry statement on a connection the test can
+        # hold open, so the retry's own transaction is still uncommitted
+        # while both redrives arrive. A committing retry_job() cannot be
+        # paused between its write and its commit.
+        await retry_conn.execute("BEGIN")
+        retry_open = True
+        retry_row = await retry_conn.fetchrow(backend._sql.retry_job, job_id)  # pyright: ignore[reportPrivateUsage]
+        assert retry_row is not None, "the retry's guarded UPDATE matched no row"
+
+        redrive_task = asyncio.create_task(backend.redrive_dead_letter(entry.dead_letter_id))
+        await _wait_for_lock_waiter(
+            monitor, f'FROM "{module_pg_schema.schema_name}".dead_letter_entries'
+        )
+
+        bulk = await backend.redrive_dead_letters(DeadLetterFilter(), limit=5, batch_size=5)
+
+        await retry_conn.execute("COMMIT")
+        retry_open = False
+        outcome = await asyncio.wait_for(redrive_task, _BARRIER_TIMEOUT_S)
+    finally:
+        await _dismantle_barrier(retry_conn, monitor, redrive_task, rollback=retry_open)
+
+    assert outcome.status == "not_open"
+    assert bulk.outcomes == ()
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+    assert await _pending_executions(backend) == {DEFAULT_ACTOR: 1}
+    reopened = await backend.get_dead_letter(entry.dead_letter_id)
+    assert reopened is not None and reopened.state == "source_reopened"
+
+    clone_count = await _count_redriven_clones(module_pg_schema)
+    assert clone_count == 0

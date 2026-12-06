@@ -3767,3 +3767,88 @@ async def test_the_timer_sweep_bounds_its_scan_with_a_stable_instant(pg_dsn: str
         "the deadline is a post-scan Filter, so the sweep fetches every timer "
         f"row before applying its LIMIT: {timer_scans!r}"
     )
+
+
+# ── 7. dead-letter retry guard plan pin ───────────────────────────────
+#
+# The guard runs on every retry out of failed/crashed, so its episode lookup
+# must never walk the closed dead-letter history. The query below is the
+# statement the installed `01.00.52_02` function runs (its predicate, order
+# and row lock included); `tests/test_dlq_trigger_pg.py` pins that the
+# migration carries exactly this shape, and this pin proves the planner
+# serves it from the two tiny partial indexes.
+
+
+async def test_retry_guard_lookup_rides_the_two_partial_indexes(pg_dsn: str) -> None:
+    """The guard's `(open OR redriven)` episode lookup is a BitmapOr over
+    ``dead_letter_entries_open_source_uniq`` and
+    ``dead_letter_entries_redriven_source_idx``; the closed/discarded
+    population is never scanned."""
+    schema = f"dlq_guard_plan_{new_base62()}".lower()
+    assert _IDENT_RE.match(schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+        # A closed history that dwarfs the live set: a sequential walk here is
+        # what the missing 'redriven' arm used to cost on every retry.
+        await conn.execute(
+            f'INSERT INTO "{schema}".dead_letter_entries '  # Why: schema is this test's own identifier; nothing is interpolated from input.
+            "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, "
+            "state, entered_at, closed_at) "
+            "SELECT gen_random_uuid(), 1, 'history', 'default', 'failed', 'failed', "
+            "CASE WHEN g % 2 = 0 THEN 'discarded' ELSE 'source_reopened' END, "
+            "clock_timestamp() - interval '1 day', clock_timestamp() - interval '1 hour' "
+            "FROM generate_series(1, 20000) g"
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".dead_letter_entries '  # Why: schema is this test's own identifier; nothing is interpolated from input.
+            "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason) "
+            "SELECT gen_random_uuid(), 1, 'live', 'default', 'failed', 'failed' "
+            "FROM generate_series(1, 1000)"
+        )
+        source_job_id = await conn.fetchval(
+            f'INSERT INTO "{schema}".jobs '  # Why: schema is this test's own identifier; no caller value is interpolated.
+            "(id, actor, queue, payload, status, attempt, max_attempts, retry_kind, finished_at) "
+            "VALUES (gen_random_uuid(), 'retry_guard', 'default', '{}'::jsonb, "
+            "'failed', 1, 3, 'transient', clock_timestamp()) RETURNING id"
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".dead_letter_entries '  # Why: schema is this test's own identifier; the id is $1-bound.
+            "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason) "
+            "VALUES ($1, 1, 'retry_guard', 'default', 'failed', 'failed')",
+            source_job_id,
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".dead_letter_entries '  # Why: schema is this test's own identifier; the id is $1-bound.
+            "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, "
+            "state, closed_at) "
+            "VALUES ($1, 2, 'retry_guard', 'default', 'failed', 'failed', "
+            "'redriven', clock_timestamp())",
+            source_job_id,
+        )
+        await conn.execute(f'ANALYZE "{schema}".dead_letter_entries')
+
+        lookup = f"""\
+SELECT dle.state
+FROM "{schema}".dead_letter_entries AS dle
+WHERE dle.source_job_id = $1
+  AND (dle.state = 'open' OR dle.state = 'redriven')
+ORDER BY dle.dead_letter_id
+FOR UPDATE"""
+        plan = await _explain_json(conn, lookup, source_job_id, analyze=True)
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+    flat = _plan_nodes(plan)
+    assert not [
+        node
+        for node in flat
+        if node.get("Relation Name") == "dead_letter_entries"
+        and node.get("Node Type") == "Seq Scan"
+    ], f"the guard walks the dead-letter history: {flat!r}"
+    index_names = {node.get("Index Name") for node in flat}
+    assert "dead_letter_entries_open_source_uniq" in index_names, flat
+    assert "dead_letter_entries_redriven_source_idx" in index_names, flat
+    assert any(node.get("Node Type") == "BitmapOr" for node in flat), flat

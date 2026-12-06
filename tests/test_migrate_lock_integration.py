@@ -180,6 +180,59 @@ async def test_locked_apply_leaves_the_triage_indexes_valid(pg_dsn: str) -> None
             await cleanup.close()
 
 
+async def test_locked_apply_installs_the_dead_letter_retry_guard(pg_dsn: str) -> None:
+    """The startup path installs 01.00.52_01/_02 cleanly and idempotently:
+    the redriven-episode index is VALID and the guard trigger is enabled."""
+    schema = "lock_dlq_retry_guard"
+    try:
+        applied = await migrate_mod.apply_pending_locked(pg_dsn, schema=schema)
+        assert {"01.00.52_01:pre", "01.00.52_02:pre"} <= {m.key for m in applied}
+
+        probe = await asyncpg.connect(pg_dsn)
+        try:
+            index = await probe.fetchrow(
+                """
+                SELECT ix.indisvalid AS valid, ix.indisready AS ready,
+                       pg_get_indexdef(ix.indexrelid) AS ddl
+                FROM pg_index ix
+                JOIN pg_class i ON i.oid = ix.indexrelid
+                JOIN pg_namespace n ON n.oid = i.relnamespace
+                WHERE n.nspname = $1
+                  AND i.relname = 'dead_letter_entries_redriven_source_idx'
+                """,
+                schema,
+            )
+            trigger = await probe.fetchrow(
+                """
+                SELECT t.tgenabled::text AS enabled
+                FROM pg_trigger t
+                JOIN pg_class c ON c.oid = t.tgrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = $1
+                  AND c.relname = 'jobs'
+                  AND t.tgname = 'dead_letter_source_retry_guard'
+                """,
+                schema,
+            )
+        finally:
+            await probe.close()
+
+        assert index is not None, "the locked apply left no redriven-episode index"
+        assert index["valid"] is True and index["ready"] is True
+        assert "WHERE (state = 'redriven'::text)" in str(index["ddl"])
+        assert trigger is not None, "the locked apply left no retry guard trigger"
+        assert trigger["enabled"] == "O"
+
+        rerun = await migrate_mod.apply_pending_locked(pg_dsn, schema=schema)
+        assert rerun == []
+    finally:
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
 async def _wait_for_a_waiter(monitor: asyncpg.Connection, relname: str) -> None:
     """Block until some session is queued for a lock on *relname*."""
     async with asyncio.timeout(10):

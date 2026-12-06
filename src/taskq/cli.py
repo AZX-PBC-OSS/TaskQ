@@ -3857,11 +3857,12 @@ async def _job_retry(settings: TaskQSettings, job_id: str) -> None:
             raise typer.Exit(code=1)
         # The read above is only a pre-check: the write's own guard is the
         # arbiter (the admin route's wording). False means the row left a
-        # retryable state between the two reads, or the attempt ceiling
-        # cannot rise, so the write applied to nothing. A workflow graph node
-        # or `__flow__` root is a refusal with an owner: print the refusal's
-        # own guidance (it names the run and the verb) and exit non-zero, so a
-        # scripted retry cannot read the refusal as done.
+        # retryable state between the two reads, the attempt ceiling cannot
+        # rise, or the source already has a redriven dead-letter episode (the
+        # redrive clone is the re-run), so the write applied to nothing. A
+        # workflow graph node or `__flow__` root is a refusal with an owner:
+        # print the refusal's own guidance (it names the run and the verb) and
+        # exit non-zero, so a scripted retry cannot read the refusal as done.
         try:
             retried = await tq.retry_job(JobId(parsed))
         except WorkflowRetryRequiredError as exc:
@@ -3870,8 +3871,8 @@ async def _job_retry(settings: TaskQSettings, job_id: str) -> None:
         if not retried:
             typer.echo(
                 f"job {parsed} is not in a retryable state (it left a terminal status "
-                "between the pre-check and the write, or its attempt ceiling cannot rise); "
-                "no rows were changed",
+                "between the pre-check and the write, its attempt ceiling cannot rise, "
+                "or it already has a redriven dead-letter clone); no rows were changed",
                 err=True,
             )
             raise typer.Exit(code=1)
