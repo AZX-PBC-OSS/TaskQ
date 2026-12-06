@@ -16,10 +16,18 @@ The admission authority is the slot rows, never a registry: a worker that has
 not heard about a shrink cannot serve the surplus, because the reconcile marks
 it ``draining`` and every acquire skips it. The stale-registry test below holds
 that line with a real in-flight lease and its captured ``ReservationHandle``.
+
+The last section assembles the whole operator journey rather than one writer:
+a live ``_main`` worker fleet consuming a real queue with jobs held in flight,
+driven through the real Admin UI ``POST /queues/{queue}/max-concurrent`` route
+and the real ``taskq queues set-max-concurrent`` command against the migrated
+database, with the page's held/draining counts and the leader's direct-SQL
+backstop asserted around them.
 """
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -27,13 +35,20 @@ from typing import Any, cast
 from uuid import UUID
 
 import asyncpg
+import httpx
 import pytest
 import structlog.testing
+from pydantic import BaseModel
+from typer.testing import CliRunner
 
+from taskq import TaskQ
 from taskq._ids import new_base62, new_uuid
+from taskq.actor import actor
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
+from taskq.cli import app as cli_app
 from taskq.constants import QUEUE_CONCURRENCY_PREFIX, queue_control_channel
+from taskq.context import JobContext
 from taskq.exceptions import ReservationUnavailable
 from taskq.ratelimit.composition import ReservationHandle
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
@@ -44,7 +59,7 @@ from taskq.ratelimit.reservation import (
     sync_slots_with_conn,
 )
 from taskq.settings import WorkerSettings
-from taskq.testing.assertions import wait_for_condition
+from taskq.testing.assertions import plain_cli_output, wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.health import unique_health_sock_path
@@ -70,6 +85,14 @@ from taskq.worker.queue_caps import (
 )
 from taskq.worker.queue_ops import set_queue_max_concurrent
 from taskq.worker.run import _main
+from tests.web_admin._fixtures import (
+    QUEUE_DRAINING_BADGE_RE,
+    admin_app,
+    get_csrf_then_post,
+    queue_cap_cell_markup,
+    render_queues_page,
+    set_admin_test_env,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -1218,3 +1241,606 @@ async def test_the_leader_rotates_past_drift_it_cannot_retire(
         )
 
     assert batches < 20, "the rotation must cover the backlog in bounded batches"
+
+
+# ── The assembled operator → fleet journey ────────────────────────────────
+#
+# Every test above pins one writer. These assemble the system the operator
+# actually drives: a live ``_main`` worker fleet consuming a real queue with
+# jobs held open inside the actor body, the real Admin UI route and the real
+# CLI command against the migrated database, the page's held/draining census,
+# and the maintenance leader's backstop for a raw SQL edit. Nothing here
+# substitutes a collaborator inside the system: the database, the trigger,
+# the worker's own loops, the admin router and the CLI are all production
+# code. The only stand-ins are the actor body's release gates (a deterministic
+# "work is still running" signal) and, in the leader test, the arm's metric
+# sink, captured through the same sample helper the writer-level tests use.
+
+_LIVE_QUEUE = "qcap_e2e_live"
+_LIVE_TAG = f"{_LIVE_QUEUE}_jobs"
+
+
+class _CapHolderPayload(BaseModel):
+    marker: str = ""
+
+
+class _HoldGates:
+    """Release gates for the held actor body, keyed by job id.
+
+    Keyed state, never one shared "release everything" flag: a test retires
+    exactly the holders it means to (the surplus above a shrunken cap) and
+    leaves the others running.
+    """
+
+    def __init__(self) -> None:
+        self.release: dict[UUID, asyncio.Event] = {}
+
+    def reset(self) -> None:
+        self.release.clear()
+
+    def gate(self, job_id: UUID) -> asyncio.Event:
+        return self.release.setdefault(job_id, asyncio.Event())
+
+    def release_job(self, job_id: UUID) -> None:
+        self.gate(job_id).set()
+
+    def release_all(self) -> None:
+        for event in self.release.values():
+            event.set()
+
+
+_HOLD_GATES = _HoldGates()
+
+
+@actor(name="queue_cap_holder", queue=_LIVE_QUEUE)
+async def queue_cap_holder(
+    payload: _CapHolderPayload, ctx: JobContext[_CapHolderPayload]
+) -> dict[str, str]:
+    """A real job body the test can hold open, so its slot stays actively held."""
+    await _HOLD_GATES.gate(ctx.job_id).wait()
+    return {"marker": payload.marker}
+
+
+_LIVE_ACTORS: dict[str, Any] = {"queue_cap_holder": queue_cap_holder}
+
+
+def _live_settings(dsn: str, schema: str) -> WorkerSettings:
+    """Worker settings for a live fleet: real PG, prompt dispatch, short fallbacks."""
+    return WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": dsn,
+            "schema_name": schema,
+            "queues": _LIVE_QUEUE,
+            "max_concurrency": "6",
+            # NOTIFY is on (the default), so this is the dispatch round's
+            # fallback cadence: a small interval keeps a round prompt when only
+            # the table changed (a cap write fires the queue-control channel,
+            # not the wake channel).
+            "notify_poll_interval": "0.5",
+            # The bounded fallback poll, so a missed wake costs latency rather
+            # than hanging the test; the notification path itself is pinned by
+            # the wake tests above.
+            "queue_cap_refresh_interval": "1",
+            "sweep_interval": "1",
+            "health_socket_path": unique_health_sock_path("queue_cap_e2e"),
+        }
+    )
+
+
+@asynccontextmanager
+async def _live_worker(
+    settings: WorkerSettings, registry: RateLimitRegistry
+) -> AsyncGenerator[None, None]:
+    """Run the real worker entry point on *settings* for the test's lifetime.
+
+    ``_main`` is production's bootstrap: it registers the worker, syncs the
+    actor_config rows, opens its own pools and notify connection, and spawns
+    the producer, consumers, refresh loop and maintenance leader. Nothing
+    inside it is substituted; the registry is owned by the test so the live
+    refresh is observable.
+    """
+
+    async def _runner() -> int:
+        with contextlib.suppress(asyncio.CancelledError):
+            return await _main(settings, actor_registry=_LIVE_ACTORS, rate_limit_registry=registry)
+        return 0
+
+    task = asyncio.create_task(_runner(), name="queue-cap-e2e-worker")
+    try:
+        yield
+    finally:
+        _HOLD_GATES.release_all()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=60.0)
+
+
+async def _await_worker_registered(conn: asyncpg.Connection, schema: str, queue: str) -> None:
+    async def _registered() -> bool:
+        return bool(
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".workers '  # noqa: S608  # Why: the schema is the fixture-owned identifier; the queue is bound.
+                "WHERE queues @> ARRAY[$1::text]",
+                queue,
+            )
+        )
+
+    await wait_for_condition(
+        _registered,
+        description=f"a live worker must register itself for queue {queue!r}",
+        timeout=30.0,
+    )
+
+
+async def _await_leader_elected(conn: asyncpg.Connection, schema: str) -> None:
+    async def _elected() -> bool:
+        return bool(
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".maintenance_leader'  # noqa: S608  # Why: the schema is the fixture-owned identifier.
+            )
+        )
+
+    await wait_for_condition(
+        _elected,
+        description="the live worker must win the maintenance-leader election",
+        timeout=30.0,
+    )
+
+
+async def _enqueue_held(client: TaskQ, marker: str) -> UUID:
+    handle = await client.enqueue(
+        queue_cap_holder, _CapHolderPayload(marker=marker), tags=[_LIVE_TAG]
+    )
+    # Create the gate at enqueue time, so a job that has not started yet is
+    # still covered by a later ``release_all``: the actor finds its gate
+    # already set instead of parking on a fresh one nobody owns.
+    _HOLD_GATES.gate(handle.job_id)
+    return handle.job_id
+
+
+async def _live_job_count(conn: asyncpg.Connection, schema: str, queue: str, status: str) -> int:
+    return int(
+        await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".jobs '  # noqa: S608  # Why: the schema is the fixture-owned identifier; every value is bound.
+            "WHERE queue = $1 AND status::text = $2 AND tags @> ARRAY[$3::text]",
+            queue,
+            status,
+            _LIVE_TAG,
+        )
+    )
+
+
+async def _await_live_job_count(
+    conn: asyncpg.Connection,
+    schema: str,
+    queue: str,
+    status: str,
+    want: int,
+    *,
+    description: str,
+) -> None:
+    async def _settled() -> bool:
+        return await _live_job_count(conn, schema, queue, status) == want
+
+    await wait_for_condition(_settled, description=description, timeout=30.0)
+
+
+async def _job_status(conn: asyncpg.Connection, schema: str, job_id: UUID) -> str | None:
+    return cast(
+        "str | None",
+        await conn.fetchval(
+            f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: the schema is the fixture-owned identifier; the id is bound.
+            job_id,
+        ),
+    )
+
+
+async def _await_job_status(
+    conn: asyncpg.Connection, schema: str, job_id: UUID, status: str
+) -> None:
+    async def _settled() -> bool:
+        return await _job_status(conn, schema, job_id) == status
+
+    await wait_for_condition(
+        _settled,
+        description=f"job {job_id} must reach {status!r}",
+        timeout=30.0,
+    )
+
+
+async def _await_exactly_one_running(
+    conn: asyncpg.Connection, schema: str, job_ids: list[UUID]
+) -> None:
+    """Wait until exactly one of *job_ids* is running.
+
+    The shape a partly-free bucket produces: one admitted job. A dispatch
+    round may over-claim its admission window (the cap gate is a damper, not
+    the authority) and the loser is denied on acquire and snoozed, so the
+    settled state is one running job and no second one.
+    """
+
+    async def _settled() -> bool:
+        statuses = [await _job_status(conn, schema, job_id) for job_id in job_ids]
+        return statuses.count("running") == 1
+
+    await wait_for_condition(
+        _settled,
+        description=f"exactly one of {job_ids} must be admitted by the freed in-cap slot",
+        timeout=30.0,
+    )
+
+
+async def _await_bucket_all_held(
+    conn: asyncpg.Connection, schema: str, queue: str, indices: list[int]
+) -> None:
+    """Wait until *queue*'s bucket is exactly *indices*, all held and none draining.
+
+    A claim marks the job running before its slot acquire lands, so a bucket
+    read immediately after a running-count wait can still show a free row;
+    this is the settle point for "the cap is fully occupied".
+    """
+
+    async def _settled() -> bool:
+        rows = await _bucket_rows(conn, schema, queue)
+        return sorted(rows) == indices and all(
+            held and not draining for draining, held in rows.values()
+        )
+
+    await wait_for_condition(
+        _settled,
+        description=f"{queue!r}'s bucket must be fully held as {indices}",
+        timeout=30.0,
+    )
+
+
+async def _bucket_holders(
+    conn: asyncpg.Connection, schema: str, queue: str
+) -> dict[int, UUID | None]:
+    rows = await conn.fetch(
+        f'SELECT slot_index, job_id FROM "{schema}".reservation_slots '  # noqa: S608  # Why: the schema is the fixture-owned identifier; the bucket name is bound.
+        "WHERE bucket_name = $1 ORDER BY slot_index",
+        _bucket(queue),
+    )
+    return {int(row["slot_index"]): cast("UUID | None", row["job_id"]) for row in rows}
+
+
+async def _await_bucket_indices(
+    conn: asyncpg.Connection, schema: str, queue: str, indices: list[int]
+) -> None:
+    async def _settled() -> bool:
+        return sorted(await _bucket_rows(conn, schema, queue)) == indices
+
+    await wait_for_condition(
+        _settled,
+        description=f"{queue!r}'s bucket must hold exactly slot(s) {indices}",
+        timeout=30.0,
+    )
+
+
+async def _live_stored_cap(conn: asyncpg.Connection, schema: str, queue: str) -> int | None:
+    return cast(
+        "int | None",
+        await conn.fetchval(
+            f'SELECT max_concurrent FROM "{schema}".queues WHERE name = $1',  # noqa: S608  # Why: the schema is the fixture-owned identifier; the name is bound.
+            queue,
+        ),
+    )
+
+
+async def _cap_audit_entries(conn: asyncpg.Connection, schema: str) -> list[dict[str, Any]]:
+    """The Admin UI cap writes in ``admin_audit``, oldest first."""
+    rows = await conn.fetch(
+        f'SELECT target_id, detail FROM "{schema}".admin_audit '  # noqa: S608  # Why: the schema is the fixture-owned identifier; the action is bound.
+        "WHERE action = $1 ORDER BY id",
+        "queue.set_max_concurrent",
+    )
+    entries: list[dict[str, Any]] = []
+    for row in rows:
+        detail = row["detail"]
+        if isinstance(detail, str):
+            detail = json.loads(detail)
+        entries.append({"target_id": row["target_id"], "detail": detail})
+    return entries
+
+
+def _live_admin_app(pool: asyncpg.Pool, schema: str, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The real admin app on the module pool, with its mutation gate enabled.
+
+    ``create_router`` loads ``TaskQSettings`` itself, so the shared test
+    environment is applied before the build - ``set_admin_test_env`` is the
+    same definition the admin suite's autouse fixture calls.
+    """
+    pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
+    set_admin_test_env(monkeypatch)
+    return admin_app(pool, schema)
+
+
+async def _post_cap(app: Any, queue: str, action: str, value: int | None = None) -> httpx.Response:
+    data = {"action": action}
+    if value is not None:
+        data["max_concurrent"] = str(value)
+    return await get_csrf_then_post(app, "/queues", f"/queues/{queue}/max-concurrent", data)
+
+
+def _run_queues_cli(args: list[str]) -> Any:
+    """Invoke the real CLI app; the caller runs it off the event loop."""
+    return CliRunner().invoke(cli_app, args)
+
+
+async def test_the_admin_cap_surface_drives_a_live_fleet_through_shrink_and_clear(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One live fleet, one queue, the whole operator journey on real PostgreSQL.
+
+    The Admin UI sets a cap, four held jobs fill it, a shrink retires the two
+    surplus slots until draining is zero without re-acquiring them, a freed
+    in-cap slot still serves work, and clearing the cap makes the same
+    already-running worker fleet uncapped - no restart anywhere.
+    """
+    schema = module_pg_schema.schema_name
+    queue = _LIVE_QUEUE
+    _HOLD_GATES.reset()
+    app = _live_admin_app(module_pg_pool, schema, monkeypatch)
+    registry = RateLimitRegistry()
+    settings = _live_settings(module_pg_schema.pg_dsn, schema)
+
+    async with (
+        _live_worker(settings, registry),
+        TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as client,
+    ):
+        await _await_worker_registered(clean_pg_conn, schema, queue)
+
+        # 1. The real Admin UI route sets the cap. The audit row, the stored
+        #    row and the slot bucket must all be there afterwards: one
+        #    committed transaction, none of the three optional.
+        response = await _post_cap(app, queue, "set", 4)
+        assert response.status_code == 303, response.text
+        assert await _live_stored_cap(clean_pg_conn, schema, queue) == 4
+        assert sorted(await _bucket_rows(clean_pg_conn, schema, queue)) == [0, 1, 2, 3]
+        await _await_registry_slots(registry, queue, 4)
+
+        # Four real jobs run and hold every slot of the cap.
+        for index in range(4):
+            await _enqueue_held(client, f"hold-{index}")
+        await _await_live_job_count(
+            clean_pg_conn,
+            schema,
+            queue,
+            "running",
+            4,
+            description="four held jobs must occupy the whole cap",
+        )
+        await _await_bucket_all_held(clean_pg_conn, schema, queue, [0, 1, 2, 3])
+
+        # 2. Shrink while the surplus is actively held: the two slots above
+        #    the new cap stay with their holders and are marked draining.
+        response = await _post_cap(app, queue, "set", 2)
+        assert response.status_code == 303, response.text
+        rows = await _bucket_rows(clean_pg_conn, schema, queue)
+        assert sorted(rows) == [0, 1, 2, 3], (
+            "the shrink must keep the held surplus rows, not delete or free them"
+        )
+        assert {index for index, (draining, _held) in rows.items() if draining} == {2, 3}
+        assert all(held for _draining, held in rows.values())
+        await _await_registry_slots(registry, queue, 2)
+
+        audit = await _cap_audit_entries(clean_pg_conn, schema)
+        assert [entry["detail"] for entry in audit] == [
+            {"max_concurrent": 4, "queue": queue},
+            {"max_concurrent": 2, "queue": queue},
+        ], "the audit trail must carry each accepted cap, atomically with its write"
+        assert {entry["target_id"] for entry in audit} == {queue}
+
+        html = await render_queues_page(app)
+        assert queue_cap_cell_markup(2) in html
+        assert "4 held" in html
+        badge = QUEUE_DRAINING_BADGE_RE.search(html)
+        assert badge is not None and badge.group(1) == "2", (
+            "GET /queues must surface the two slots still held above the shrunken cap"
+        )
+
+        # The fleet now dispatches nothing above the shrunken cap: the
+        # cap's headroom is zero, so the queued work stays pending until an
+        # in-cap slot frees - the shrunken cap is what live dispatch measures.
+        queued = [await _enqueue_held(client, f"queued-{index}") for index in range(2)]
+        for job_id in queued:
+            await _await_job_status(clean_pg_conn, schema, job_id, "pending")
+        assert await _live_job_count(clean_pg_conn, schema, queue, "running") == 4, (
+            "the shrunken cap must not admit work while its slots are held"
+        )
+
+        # 2b. The surplus holders finish: their draining rows are deleted, so
+        #     the surplus can never be re-acquired, and draining returns to 0.
+        holders = await _bucket_holders(clean_pg_conn, schema, queue)
+        surplus = [holders[2], holders[3]]
+        assert all(job_id is not None for job_id in surplus)
+        for job_id in surplus:
+            _HOLD_GATES.release_job(cast("UUID", job_id))
+        await _await_bucket_indices(clean_pg_conn, schema, queue, [0, 1])
+        remaining = await _bucket_rows(clean_pg_conn, schema, queue)
+        assert remaining == {0: (False, True), 1: (False, True)}, (
+            "the released surplus must leave no row behind for a later acquire"
+        )
+
+        html = await render_queues_page(app)
+        assert QUEUE_DRAINING_BADGE_RE.search(html) is None, (
+            "the draining count must return to 0 once the surplus holders released"
+        )
+
+        # 2c. A freed in-cap slot still serves work, and it serves exactly
+        #     one: the bucket holds two rows, so the queued pair cannot both
+        #     be admitted - the fleet is enforcing the new cap, not wedged at
+        #     it and not secretly back at the old one.
+        holders = await _bucket_holders(clean_pg_conn, schema, queue)
+        _HOLD_GATES.release_job(cast("UUID", holders[0]))
+        await _await_exactly_one_running(clean_pg_conn, schema, queued)
+        assert sorted(await _bucket_rows(clean_pg_conn, schema, queue)) == [0, 1], (
+            "the shrunken bucket must never grow back to the old cap's slot set"
+        )
+
+        # 3. Clear the cap through the same Admin UI route: the stored row is
+        #    NULL, the audit row records the clear, and the live holders are
+        #    marked draining as their bucket retires.
+        response = await _post_cap(app, queue, "clear")
+        assert response.status_code == 303, response.text
+        assert await _live_stored_cap(clean_pg_conn, schema, queue) is None
+        cleared = await _bucket_rows(clean_pg_conn, schema, queue)
+        assert sorted(cleared) == [0, 1]
+        assert all(draining and held for draining, held in cleared.values()), (
+            "a cleared cap keeps its live holders marked, never free to re-acquire"
+        )
+        await _await_registry_absent(registry, queue)
+
+        audit = await _cap_audit_entries(clean_pg_conn, schema)
+        assert audit[-1]["detail"] == {"max_concurrent": None, "queue": queue}
+
+        html = await render_queues_page(app)
+        assert "unlimited" in html
+        badge = QUEUE_DRAINING_BADGE_RE.search(html)
+        assert badge is not None and badge.group(1) == "2", (
+            "a cleared cap still has work above it; the page must keep it visible"
+        )
+
+        # 3b. The same fleet is uncapped: six jobs run at once on a worker
+        #     whose local bound is six, which a still-registered two-slot cap
+        #     could never admit.
+        _HOLD_GATES.release_all()
+        await _await_live_job_count(
+            clean_pg_conn,
+            schema,
+            queue,
+            "running",
+            0,
+            description="the cleared cap's holders must finish before the burst",
+        )
+        await _await_bucket_indices(clean_pg_conn, schema, queue, [])
+        for index in range(6):
+            await _enqueue_held(client, f"uncapped-{index}")
+        await _await_live_job_count(
+            clean_pg_conn,
+            schema,
+            queue,
+            "running",
+            6,
+            description="the cleared cap must let the whole local fleet run at once",
+        )
+
+
+async def test_the_cli_grow_reaches_a_live_fleet_without_a_restart(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``taskq queues set-max-concurrent`` on the real DSN, live fleet included.
+
+    The real command loads real settings, opens its own PostgreSQL connection
+    and commits the transactional setter. The already-running worker admits
+    the two extra slots it was never restarted to learn about.
+    """
+    schema = module_pg_schema.schema_name
+    queue = _LIVE_QUEUE
+    _HOLD_GATES.reset()
+    registry = RateLimitRegistry()
+    await set_queue_max_concurrent(clean_pg_conn, queue, 2, schema=schema)
+    settings = _live_settings(module_pg_schema.pg_dsn, schema)
+    monkeypatch.setenv("TASKQ_PG_DSN", module_pg_schema.pg_dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
+
+    async with (
+        _live_worker(settings, registry),
+        TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as client,
+    ):
+        await _await_worker_registered(clean_pg_conn, schema, queue)
+        await _await_registry_slots(registry, queue, 2)
+
+        for index in range(2):
+            await _enqueue_held(client, f"held-{index}")
+        await _await_live_job_count(
+            clean_pg_conn,
+            schema,
+            queue,
+            "running",
+            2,
+            description="the seeded cap must be enforced by the live fleet",
+        )
+        await _await_bucket_all_held(clean_pg_conn, schema, queue, [0, 1])
+        # Two more jobs are queued behind the full cap; they are the work the
+        # raise below must admit. The bucket is fully held first, so a dispatch
+        # round cannot claim them into the acquire-denied path.
+        queued = [await _enqueue_held(client, f"queued-{index}") for index in range(2)]
+        for job_id in queued:
+            await _await_job_status(clean_pg_conn, schema, job_id, "pending")
+
+        cli_result = await asyncio.to_thread(
+            _run_queues_cli,
+            ["queues", "set-max-concurrent", queue, "--max-concurrent", "4"],
+        )
+
+        assert cli_result.exit_code == 0, cli_result.stderr
+        assert "max_concurrent=4" in plain_cli_output(cli_result.output)
+        assert await _live_stored_cap(clean_pg_conn, schema, queue) == 4
+        assert sorted(await _bucket_rows(clean_pg_conn, schema, queue)) == [0, 1, 2, 3]
+        await _await_registry_slots(registry, queue, 4)
+
+        await _await_live_job_count(
+            clean_pg_conn,
+            schema,
+            queue,
+            "running",
+            4,
+            description="the raised cap must admit the queued pair without a restart",
+        )
+        await _await_bucket_all_held(clean_pg_conn, schema, queue, [0, 1, 2, 3])
+        rows = await _bucket_rows(clean_pg_conn, schema, queue)
+        assert not any(draining for draining, _held in rows.values())
+
+
+async def test_the_leader_backstop_reconciles_a_direct_sql_edit_on_a_live_fleet(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A raw SQL cap edit on an unconsumed queue converges through ``leader.queue_caps``.
+
+    The live worker consumes only ``_LIVE_QUEUE``, so nothing in its refresh
+    loop reads the other queue - only the maintenance leader that
+    ``_main`` starts reconciles it. Duration and row-count telemetry are
+    captured from the arm's own sample stream.
+    """
+    schema = module_pg_schema.schema_name
+    queue = _LIVE_QUEUE
+    unconsumed = f"{queue}_idle"
+    _HOLD_GATES.reset()
+    registry = RateLimitRegistry()
+    await set_queue_max_concurrent(clean_pg_conn, queue, 1, schema=schema)
+    await set_queue_max_concurrent(clean_pg_conn, unconsumed, 3, schema=schema)
+    settings = _live_settings(module_pg_schema.pg_dsn, schema)
+    events = _record_sweep_samples(monkeypatch)
+
+    async with _live_worker(settings, registry):
+        await _await_leader_elected(clean_pg_conn, schema)
+        sampled_before = len(events)
+
+        # The raw edit no operator helper performs: no slot row moves.
+        await _write_cap(clean_pg_conn, schema, unconsumed, 1)
+        await _await_bucket_indices(clean_pg_conn, schema, unconsumed, [0])
+        # The arm samples its duration and row count in the batch's ``finally``,
+        # which runs after the reconcile call returns, so wait for the sample
+        # rather than racing it with an immediate slice.
+        await wait_for_condition(
+            lambda: ("rows", "queue_caps", 1) in events[sampled_before:],
+            description="the leader must sample the one reconciled bucket",
+            timeout=30.0,
+        )
+
+        sampled = events[sampled_before:]
+        assert any(kind == "duration" for kind, _name, _count in sampled), (
+            "the leader must sample the arm's duration on the reconcile batch"
+        )
+
+        # The worker's own subscribed bucket was already consistent, so the
+        # backstop left it alone rather than churning it.
+        assert sorted(await _bucket_rows(clean_pg_conn, schema, queue)) == [0]

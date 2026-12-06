@@ -29,7 +29,12 @@ from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router
 
 from . import _StubPool
-from ._fixtures import admin_app
+from ._fixtures import (
+    QUEUE_DRAINING_BADGE_RE,
+    admin_app,
+    queue_cap_cell_markup,
+    render_queues_page,
+)
 
 # ── Queue routes: discovery and registration ───────────────────────────
 
@@ -38,13 +43,7 @@ pytestmark = [pytest.mark.fastapi]
 
 
 async def _render_queues_page(pool: asyncpg.Pool, schema: str) -> str:
-    app = admin_app(pool, schema)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        resp = await client.get("/queues")
-    assert resp.status_code == 200
-    return resp.text
+    return await render_queues_page(admin_app(pool, schema))
 
 
 def test_queue_routes_registered_via_discovery(
@@ -1066,8 +1065,6 @@ async def test_queue_overview_pause_and_resume_buttons_carry_accessible_names(
 # read: capacity in use (held) and the surplus a shrink or clear has marked
 # (draining), which is work still running ABOVE the cap and never replaced.
 
-_DRAINING_BADGE_RE = re.compile(r"(\d+) draining</span>")
-
 
 async def _seed_queue_cap(
     conn: asyncpg.Connection, schema: str, queue: str, cap: int | None
@@ -1107,11 +1104,11 @@ async def test_queue_overview_renders_the_cap_held_and_draining_counts(
 
     html = await _render_queues_page(module_pg_pool, schema)
 
-    assert 'title="Fleet-wide leased-slot cap for this queue">3</span>' in html, (
+    assert queue_cap_cell_markup(3) in html, (
         "the cell must show the STORED cap, not the shrunk slot count or the old one"
     )
     assert "4 held" in html, "both surviving and draining holders are still capacity in use"
-    badge = _DRAINING_BADGE_RE.search(html)
+    badge = QUEUE_DRAINING_BADGE_RE.search(html)
     assert badge is not None and badge.group(1) == "2", (
         "the two slots held above the shrunken cap must render as draining, got: "
         f"{badge and badge.group(1)!r}"
@@ -1133,7 +1130,7 @@ async def test_queue_overview_omits_the_draining_badge_when_none_is_marked(
 
     assert "3 held" not in html, "the cap value must never be rendered as a held count"
     assert "1 held" in html
-    assert _DRAINING_BADGE_RE.search(html) is None
+    assert QUEUE_DRAINING_BADGE_RE.search(html) is None
 
 
 async def test_queue_overview_renders_unlimited_and_a_cleared_caps_draining_count(
@@ -1152,7 +1149,7 @@ async def test_queue_overview_renders_unlimited_and_a_cleared_caps_draining_coun
     html = await _render_queues_page(module_pg_pool, schema)
 
     assert "unlimited" in html
-    badge = _DRAINING_BADGE_RE.search(html)
+    badge = QUEUE_DRAINING_BADGE_RE.search(html)
     assert badge is not None and badge.group(1) == "2"
 
 

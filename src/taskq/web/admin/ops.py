@@ -128,8 +128,10 @@ _RATE_LIMITS_SQL = (
 
 _RESERVATIONS_SQL = (
     "SELECT bucket_name, "
-    "count(*) FILTER (WHERE job_id IS NOT NULL) AS held_count, "
-    "count(*) FILTER (WHERE job_id IS NULL) AS free_count, "
+    # Match ConcurrencyReservation.peek()'s drain accounting: a free draining
+    # row is retired capacity, so it counts as held rather than acquirable free.
+    "count(*) FILTER (WHERE job_id IS NOT NULL OR draining) AS held_count, "
+    "count(*) FILTER (WHERE job_id IS NULL AND NOT draining) AS free_count, "
     "count(*) AS total_slots "
     'FROM "{schema}".reservation_slots '
     "GROUP BY bucket_name ORDER BY bucket_name "
