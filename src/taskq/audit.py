@@ -7,12 +7,11 @@ foreign key to jobs on purpose: its targets are exactly the rows routine
 maintenance prunes, archives, and deregisters, and an audit trail that
 dies with its target is not a trail.
 
-the IMPORT LAW (the import law; the attack pins' Face C —
-``tests/test_wf_attack_cancel.py``): this module is CORE-DEPS-only —
-structlog, opentelemetry-api (a core dependency), and the taskq core;
-never the ``fastapi`` extra. The workflow engine's cancel/retry seams
-(the G4 law: "who cancelled this" is a ROW, not a log line) import FROM
-here and from nowhere else: ``taskq/workflows/`` must never import
+THE IMPORT LAW: this module is CORE-DEPS-only — structlog,
+opentelemetry-api (a core dependency), and the taskq core; never the
+``fastapi`` extra. The workflow engine's cancel/retry seams ("who
+cancelled this" is a ROW, not a log line) import FROM here and from
+nowhere else: ``taskq/workflows/`` must never import
 ``taskq.web.admin`` (whose package ``__init__`` imports the fastapi
 extra — a base ``taskq[flows]`` install would be unable to cancel).
 The admin surface's ``taskq.web.admin._audit`` is a COMPAT SHIM over

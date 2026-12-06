@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import shlex
 from collections.abc import Iterator
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -183,6 +184,8 @@ async def _workflow_node_episode(
     backend: PostgresBackend,
     module_pg_schema: ModulePgSchema,
     worker_id: UUID,
+    *,
+    step_key: str = "ship",
 ) -> DeadLetterEntry:
     """A failed workflow node's episode, carrying the run and step."""
     flow_id = str(new_uuid())
@@ -192,7 +195,7 @@ async def _workflow_node_episode(
     conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     try:
         await stamp_terminal_status(
-            conn, module_pg_schema.schema_name, source_job_id, step_key="ship"
+            conn, module_pg_schema.schema_name, source_job_id, step_key=step_key
         )
     finally:
         await conn.close()
@@ -720,6 +723,34 @@ async def test_redrive_of_a_workflow_node_names_the_workflow_retry_command(
 
 
 @pytest.mark.integration
+async def test_workflow_retry_command_shell_quotes_a_step_key_with_spaces(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The remedy must copy/paste as one command even for a spaced node key."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    step_key = "charge card"
+    node = await _workflow_node_episode(backend, module_pg_schema, worker_id, step_key=step_key)
+    _point_at(monkeypatch, module_pg_schema)
+
+    result = await _run("redrive", str(node.dead_letter_id), "--json")
+
+    assert result.exit_code == 1
+    (outcome,) = _document(result)["outcomes"]
+    assert outcome["step_key"] == step_key
+    assert shlex.split(outcome["retry_command"]) == [
+        "taskq",
+        "flows",
+        "retry",
+        node.flow_id,
+        step_key,
+    ]
+
+
+@pytest.mark.integration
 async def test_redrive_reports_a_missing_and_a_closed_episode(
     clean_jobs_app: JobsApp,
     module_pg_schema: ModulePgSchema,
@@ -852,6 +883,32 @@ async def test_bulk_redrive_dry_run_previews_and_writes_nothing(
         still_open = await backend.get_dead_letter(entry.dead_letter_id)
         assert still_open is not None
         assert still_open.state == "open"
+
+
+@pytest.mark.integration
+async def test_bulk_redrive_dry_run_exits_nonzero_when_any_entry_is_refused(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A preview must not report success when the same run would hit a refusal."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    _, refused = await _failed_episode(backend, worker_id, metadata={"batch_id": str(new_uuid())})
+    _, redrivable = await _failed_episode(backend, worker_id)
+    _point_at(monkeypatch, module_pg_schema)
+
+    result = await _run("redrive", "--all", "--dry-run", "--json")
+
+    assert result.exit_code == 1
+    assert {outcome["status"] for outcome in _document(result)["outcomes"]} == {
+        "would_redrive",
+        "skipped_batch_member",
+    }
+    for entry in (refused, redrivable):
+        still_open = await backend.get_dead_letter(entry.dead_letter_id)
+        assert still_open is not None and still_open.state == "open"
 
 
 @pytest.mark.integration

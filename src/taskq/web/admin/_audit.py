@@ -1,11 +1,11 @@
 """Admin audit trail: the admin package's COMPAT SHIM over the writer.
 
 The canonical writer is :mod:`taskq.audit` — the DEPS-FREE home (the
-import law, the import law: the workflow engine's cancel/retry seams import the
-writer from THERE, because THIS package's ``__init__`` imports the
+import law: the workflow engine's cancel/retry seams import the writer
+from THERE, because THIS package's ``__init__`` imports the
 ``fastapi`` extra — a base ``taskq[flows]`` install must be able to
-cancel a run without ever loading this package; the attack pins' Face C
-walks ``taskq/workflows/`` for exactly that import and reds on it).
+cancel a run without ever loading this package, and an import of this
+package from ``taskq/workflows/`` would load it).
 
 Every name here is the canonical object re-exported: the admin routes
 and the tests keep their ``taskq.web.admin._audit`` import path, and the

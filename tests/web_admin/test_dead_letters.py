@@ -13,6 +13,7 @@ from __future__ import annotations
 import html as html_module
 import json
 import re
+import shlex
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn, cast
 from uuid import UUID
@@ -354,6 +355,24 @@ async def test_read_pages_follow_a_rotated_admin_pool(
         await rotated_pool.close()
 
 
+async def test_standalone_read_pages_answer_503_when_pool_checkout_fails(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Pool-backed reads keep the admin's bounded-checkout failure contract."""
+    app = admin_app(module_pg_pool, module_pg_schema.schema_name)
+    exhausted = _ExhaustedPool()
+    app.state.pg_pool = exhausted
+
+    resp = await _get(app, "/dead-letters")
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    assert exhausted.acquire_timeouts
+    assert set(exhausted.acquire_timeouts) == {5.0}
+
+
 async def test_read_pages_degrade_cleanly_before_the_dlq_migration(
     pg_dsn: str,
     module_pg_pool: asyncpg.Pool,
@@ -435,7 +454,7 @@ async def test_vanilla_flow_metadata_does_not_render_a_workflow_link(
     assert f"/workflows/{flow_id}" not in detail.text
 
 
-async def test_detail_renders_workflow_retry_guidance(
+async def test_read_pages_render_shell_safe_workflow_retry_guidance(
     clean_jobs_app: JobsApp,
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
@@ -445,18 +464,24 @@ async def test_detail_renders_workflow_retry_guidance(
     worker_id = fresh_worker_id()
     await ensure_worker(backend, worker_id)
     flow_id = str(new_uuid())
+    step_key = "charge card"
     job_id = await enqueue_and_claim(
         backend, worker_id, metadata={"flow_id": flow_id}, fairness_key=flow_id
     )
     async with module_pg_pool.acquire() as conn:
-        await stamp_terminal_status(conn, schema, job_id, step_key="charge")
+        await stamp_terminal_status(conn, schema, job_id, step_key=step_key)
     [entry] = await _open_entries(backend)
+    app = admin_app(module_pg_pool, schema)
 
-    resp = await _get(admin_app(module_pg_pool, schema), f"/dead-letters/{entry.dead_letter_id}")
+    listing = await _get(app, "/dead-letters")
+    detail = await _get(app, f"/dead-letters/{entry.dead_letter_id}")
 
-    assert resp.status_code == 200
-    assert f"/workflows/{flow_id}" in resp.text
-    assert f"taskq flows retry {flow_id} charge" in resp.text
+    command = f"taskq flows retry {flow_id} '{step_key}'"
+    for resp in (listing, detail):
+        assert resp.status_code == 200
+        assert f"/workflows/{flow_id}" in resp.text
+        assert command in html_module.unescape(resp.text)
+    assert shlex.split(command) == ["taskq", "flows", "retry", flow_id, step_key]
 
 
 async def test_detail_renders_a_redriven_episode_with_the_clone_link(
@@ -868,6 +893,42 @@ async def test_single_redrive_workflow_owned_names_the_run_and_its_verb(
     assert await _audit_rows(module_pg_pool, schema, "dlq.redrive") == []
 
 
+async def test_single_redrive_workflow_guidance_shell_quotes_a_spaced_step_key(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The HTML-visible remedy preserves a spaced node key as one shell argument."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    token = await admin_csrf_token(module_pg_pool, schema)
+    entry_id = new_uuid()
+    step_key = "charge card"
+    backend = _ScriptedRedriveBackend(
+        RedriveOutcome(
+            dead_letter_id=entry_id,
+            status="skipped_workflow_owned",
+            flow_id="flow-1",
+            step_key=step_key,
+        )
+    )
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    resp = await _post(app, f"/dead-letters/{entry_id}/redrive", {}, token=token)
+
+    assert resp.status_code == 409
+    detail = resp.json()["detail"]
+    command = next(line for line in detail.splitlines() if "taskq flows retry" in line)
+    assert shlex.split(command[command.index("taskq flows retry") :].rstrip(".")) == [
+        "taskq",
+        "flows",
+        "retry",
+        "flow-1",
+        step_key,
+    ]
+
+
 # ── single mutations over real PostgreSQL ───────────────────────────────
 
 
@@ -1140,8 +1201,18 @@ async def test_bulk_discard_writes_one_summary_row_with_its_reason(
 class _ExhaustedPool:
     """Every checkout fails: the wedged-admin-pool degradation shape."""
 
-    def acquire(self) -> NoReturn:
+    def __init__(self) -> None:
+        self.acquire_timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> NoReturn:
+        self.acquire_timeouts.append(timeout)
         raise TimeoutError("pool exhausted")
+
+    def get_size(self) -> int:
+        return 0
+
+    def get_idle_size(self) -> int:
+        return 0
 
 
 async def test_redrive_lands_and_counts_when_the_audit_checkout_fails(
@@ -1230,6 +1301,57 @@ async def test_bulk_redrive_mid_stream_failure_is_reported_partial(
     assert audited["status"] == "failed_partial"
     assert audited["error_type"] == "ConnectionError"
     assert "redriven" not in audited
+
+
+class _FailsDiscardAfterTheFirstBatch:
+    """A Backend whose bulk discard commits one batch, then loses the database."""
+
+    def __init__(self, backend: Any) -> None:
+        self._backend = backend
+
+    async def discard_dead_letters(self, filters: DeadLetterFilter, **kwargs: Any) -> NoReturn:
+        kwargs.pop("limit", None)
+        kwargs.pop("batch_size", None)
+        await self._backend.discard_dead_letters(filters, limit=1, batch_size=1, **kwargs)
+        raise ConnectionError("simulated mid-run connection loss")
+
+
+async def test_bulk_discard_mid_stream_failure_is_reported_partial(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Discard names possible committed progress and audits no invented count."""
+    schema = module_pg_schema.schema_name
+    real_backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(real_backend, worker_id)
+    await failed_job(real_backend, worker_id)
+    await failed_job(real_backend, worker_id)
+    assert len(await _open_entries(real_backend)) == 2
+
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=_FailsDiscardAfterTheFirstBatch(real_backend))
+    resp = await _post(
+        app,
+        "/dead-letters/discard",
+        {"confirm_all_open": "on", "reason": "obsolete work"},
+        token=token,
+    )
+
+    assert resp.status_code == 503
+    detail = resp.json()["detail"]
+    assert "part-way" in detail
+    assert "re-check the list" in detail
+    assert len(await _open_entries(real_backend)) == 1
+
+    rows = await _audit_rows(module_pg_pool, schema, "dlq.discard")
+    assert len(rows) == 1
+    assert rows[0]["reason"] == "obsolete work"
+    audited = _audit_detail(rows[0])
+    assert audited["status"] == "failed_partial"
+    assert audited["error_type"] == "ConnectionError"
+    assert "discarded" not in audited
 
 
 # ── accessibility ───────────────────────────────────────────────────────

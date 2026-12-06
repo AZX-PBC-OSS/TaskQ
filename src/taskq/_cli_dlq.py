@@ -258,7 +258,7 @@ def _workflow_retry_command(flow_id: str | None, step_key: str | None) -> str | 
     """The verb that owns a workflow node, or ``None`` when the outcome names no node."""
     if flow_id is None or step_key is None:
         return None
-    return f"taskq flows retry {flow_id} {step_key}"
+    return shlex.join(("taskq", "flows", "retry", flow_id, step_key))
 
 
 def _blocking(outcome: RedriveOutcome) -> bool:

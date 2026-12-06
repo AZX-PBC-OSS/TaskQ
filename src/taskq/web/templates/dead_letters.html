@@ -121,7 +121,8 @@
             <td class="px-4 py-2.5 text-xs">
                 {% if entry.owner_kind == "workflow_node" and entry.flow_id %}
                 <a href="{{ base_path }}/workflows/{{ entry.flow_id }}" class="text-blue-600 dark:text-blue-400 hover:underline">{{ entry.flow_id }}</a>
-                {% if entry.step_key %}<div class="font-mono text-slate-500 dark:text-slate-400">taskq flows retry {{ entry.flow_id }} {{ entry.step_key }}</div>{% endif %}
+                {% set retry_command = workflow_retry_command(entry.flow_id, entry.step_key) %}
+                {% if retry_command %}<div class="font-mono text-slate-500 dark:text-slate-400">{{ retry_command }}</div>{% endif %}
                 {% else %}—{% endif %}
             </td>
             <td class="px-4 py-2.5 font-mono text-xs">

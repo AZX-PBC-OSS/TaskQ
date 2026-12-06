@@ -1593,7 +1593,9 @@ async def list_dead_letters(
     self, filters: DeadLetterFilter | None = None, *, limit: int = 50, cursor: str | None = None
 ) -> DeadLetterPage: ...
 
+
 async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None: ...
+
 
 async def redrive_dead_letter(
     self,
@@ -1604,6 +1606,7 @@ async def redrive_dead_letter(
     max_attempts: int | None = None,
     time_budget: timedelta | None = None,
 ) -> RedriveOutcome: ...
+
 
 async def redrive_dead_letters(
     self,
@@ -1617,6 +1620,7 @@ async def redrive_dead_letters(
     time_budget: timedelta | None = None,
     dry_run: bool = False,
 ) -> RedriveBatchResult: ...
+
 
 async def discard_dead_letters(
     self,

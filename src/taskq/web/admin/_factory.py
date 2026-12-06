@@ -323,6 +323,7 @@ def get_schema(request: Request) -> str:
 def get_read_backend(
     request: Request,
     schema: str = Depends(get_schema),
+    settings: TaskQSettings = Depends(get_settings),
 ) -> Backend:
     """Dependency: the Backend this router's read pages read through.
 
@@ -349,7 +350,11 @@ def get_read_backend(
     if cached is not None:
         return cached
     app = request.app
-    built = postgres_backend_over_pool(lambda: app.state.pg_pool, schema=schema)
+    built = postgres_backend_over_pool(
+        lambda: app.state.pg_pool,
+        schema=schema,
+        acquire_timeout=settings.admin_acquire_timeout,
+    )
     request.app.state.pool_backend = built
     return built
 

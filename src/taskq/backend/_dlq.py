@@ -658,9 +658,8 @@ async def _prune_closed_dead_letters(
     """Delete one bounded batch of closed episodes older than *retention*.
 
     ``state <> 'open'`` is the whole safety contract: a live episode is
-    never age-deleted, no matter how old it is. The caller repeats the call
-    to drain a deeper backlog; the leader sweep that drives it lands with
-    the operator surface.
+    never age-deleted, no matter how old it is. The maintenance leader's
+    ``dlq_prune`` sweep repeats the call to drain a deeper backlog.
     """
     require_schema(schema)
     validate_positive("batch_size", batch_size)

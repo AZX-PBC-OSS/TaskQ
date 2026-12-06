@@ -980,9 +980,9 @@ filter flags below. Two rules hold across the group:
 - **Everything is validated before the first round trip.** Closed-set values go through the
   domain parsers, cursors and UUIDs are decoded up front, and `--limit` is bounded, so a mistyped
   command costs a usage error rather than a connection, a lock, or a mutation.
-- **A refusal is a failure.** A redrive outcome that did not clone (or preview a clone), or a named
-  discard id that was not closed, exits `1` with the reason on stderr, so no script can read a
-  refusal as success. A bulk filter that matched nothing is an answer rather than a refusal: it
+- **A refusal is a failure.** A redrive outcome that neither completed nor previewed a redrive, or
+  a named discard id that was not closed, exits `1` with the reason on stderr, so no script can
+  read a refusal as success. A bulk filter that matched nothing is an answer rather than a refusal: it
   prints `no open dead letters match` in text mode and exits `0` (`--json` returns an empty result
   document).
 

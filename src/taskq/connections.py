@@ -1067,7 +1067,7 @@ async def _bounded_checkout(
     acquired = (
         pool.acquire(timeout=acquire_timeout) if acquire_timeout is not None else pool.acquire()
     )
-    if isinstance(acquired, Awaitable):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the stubs type asyncpg's acquire() as always-awaitable (PoolAcquireContext), so a real pool only ever takes this arm; the else arm exists because test doubles model only the context-manager half of acquire()'s documented dual surface (see below).
+    if isinstance(acquired, Awaitable):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the stubs type asyncpg's acquire() as always-awaitable (PoolAcquireContext); raw asyncpg pools take this arm, while context-manager adapters and test doubles use the else arm below.
         # asyncpg's acquire() is documented as both awaitable and an
         # async context manager; the await form is the one that lets
         # the release below carry its own timeout: the context
@@ -1079,13 +1079,12 @@ async def _bounded_checkout(
         finally:
             await _bounded_release(pool, conn, operation)
     else:
-        # A stand-in pool that models only the context-manager half of
-        # acquire()'s documented surface (an ``@asynccontextmanager``
-        # acquire, the common test-double shape): no network exists to
-        # hang a release on, so the context's own release is used
-        # verbatim and no timeout is imposed. Unreachable for a real
-        # asyncpg pool (the stubs' always-awaitable view), which is
-        # what makes the cast safe.
+        # A context-manager-only pool adapter or stand-in owns its checkout
+        # lifecycle. In production, BoundedPool delegates the raw asyncpg pool
+        # back through this helper, so its acquire/release still take the
+        # awaitable branch above; a context-only test double has no network
+        # release to bound. The cast matches the documented async-context-
+        # manager half of acquire()'s surface.
         cm = cast(
             "AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy]",
             acquired,

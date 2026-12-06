@@ -14,6 +14,7 @@ is reported as a refusal (a ``409`` naming the operator's correct next step),
 never as a bare success redirect.
 """
 
+import shlex
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -278,7 +279,7 @@ def _list_url(
 def _workflow_retry_command(flow_id: str | None, step_key: str | None) -> str | None:
     if flow_id is None or step_key is None:
         return None
-    return f"taskq flows retry {flow_id} {step_key}"
+    return shlex.join(("taskq", "flows", "retry", flow_id, step_key))
 
 
 def _refusal_detail(outcome: RedriveOutcome, *, base_path: str) -> str:
@@ -395,6 +396,7 @@ def _render_list(
         admin_actions_enabled=settings.admin_actions_enabled,
         dlq_redrive_enabled=settings.admin_ui_allow_dlq_redrive,
         backend_configured=backend_configured,
+        workflow_retry_command=_workflow_retry_command,
         realtime_mode=realtime_mode,
         mode_label=mode_label,
     )

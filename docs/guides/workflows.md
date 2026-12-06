@@ -2861,10 +2861,10 @@ merely its type. An exception the BODY raised is a BODY failure even
 when it wears a `ConnectionError` face — the loop's typed failure
 (`LoopBodyFailure`, the flow terminalized); a body cannot forge an
 infra fault (the poison-body wedge — 20 crashed rows, a `running` flow
-forever — is the rejected variant, kept failing by the attack probe). An
-infra fault raised by the DRIVER'S OWN machinery reclaims: the ledger
-says `crashed`, the ladder does NOT burn, the lease machinery re-claims
-from the ledger, the loop completes on the re-claim.
+forever — is the rejected variant `tests/test_wf_loop_pins.py` keeps
+failing). An infra fault raised by the DRIVER'S OWN machinery reclaims:
+the ledger says `crashed`, the ladder does NOT burn, the lease machinery
+re-claims from the ledger, the loop completes on the re-claim.
 
 **`until=` is AWAITED** (`Callable[[], Awaitable[bool]]`): a bare sync
 closure returning a coroutine object is TRUTHY — a verification that
