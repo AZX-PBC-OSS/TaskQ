@@ -44,6 +44,8 @@
                 identityKey: cfg.identityKey || "",
                 fairnessKey: cfg.fairnessKey || "",
                 search: cfg.search || "",
+                sort: cfg.sort || "",
+                order: cfg.order || "desc",
                 liveOn: cfg.liveOn !== false,
                 selectedStatuses: cfg.selectedStatuses || [],
                 allStatuses: cfg.allStatuses || [],
@@ -60,9 +62,11 @@
                 pageRows: cfg.totalRows || 0,
                 eventSource: null,
                 pollTimer: null,
-                // The page the operator is on, as the cursor of the last
-                // pagination click; null on the unpaged first page.
-                cursor: null,
+                // The page the operator is on. A full render seeds a
+                // deep-linked cursor; later HTMX navigation replaces it.
+                cursor: cfg.cursorId && cfg.cursorAt !== null && cfg.cursorAt !== undefined
+                    ? { at: cfg.cursorAt, id: cfg.cursorId, dir: cfg.cursorDir || "next" }
+                    : null,
 
                 init: function () {
                     this.trackPagination();
@@ -136,9 +140,13 @@
                         var cfg = evt.detail && evt.detail.requestConfig;
                         var path = (evt.detail && evt.detail.path) || (cfg && cfg.path) || "";
                         var qs = new URLSearchParams(path.split("?")[1] || "");
-                        var at = qs.get("cursor_at") || "";
+                        self.sort = qs.get("sort") || "";
+                        self.order = qs.get("order") || "desc";
+                        var at = qs.get("cursor_at");
                         var id = qs.get("cursor_id") || "";
-                        if (at && id) {
+                        // An empty value is a real seam inside a nullable
+                        // sort's NULL range, not an absent cursor.
+                        if (at !== null && id) {
                             self.cursor = { at: at, id: id, dir: qs.get("cursor_dir") || "next" };
                         } else {
                             self.cursor = null;
@@ -275,6 +283,8 @@
                     var fd = new FormData(form);
                     var params = new URLSearchParams(fd);
                     params.set("tab", this.tab);
+                    if (this.sort) params.set("sort", this.sort);
+                    params.set("order", this.order);
                     // The poll refetches the page the operator is on: the
                     // cursor synced from the last pagination click rides
                     // along, so live mode never yanks a reader back to page

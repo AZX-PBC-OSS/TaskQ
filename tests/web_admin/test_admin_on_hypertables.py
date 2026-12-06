@@ -62,10 +62,8 @@ schema and proves every surface the audit names:
    invisible-and-harmless to every other job's page.
 9. Pagination across chunk boundaries: with a synthetic 1-day chunk
    grid on ``jobs_archive``, the archive tab's keyset walk — plain and
-   with a time-window filter CARRIED THROUGH the page turns (the
-   render's own Next link drops ``time_from``/``time_to``, so the walk
-   constructs the cursor URLs the server must honor) — crosses the
-   chunk seams with no skipped rows and no duplicates, and the count
+   with a time-window filter carried through the page turns — crosses
+   the chunk seams with no skipped rows and no duplicates, and the count
    endpoint with the same window proves chunk exclusion ate nothing.
 10. The failure renderings: a missing job, a hand-edited (malformed)
     cursor, a partial/invalid history cursor, a garbage time filter, a
@@ -947,11 +945,9 @@ async def test_jobs_list_filters_are_row_identical_on_hypertable(lab: _Lab) -> N
         ),
         # identity_key exact filter.
         ("/admin/jobs?tab=live&identity_key=ik-running", [str(plan.census["running"])], True),
-        # absolute from/to window: the list page forms a window only
-        # when both bounds are present (a lone bound is ignored by
-        # _parse_time_range — pre-existing page semantics, pinned here
-        # because the differential must exercise the real shapes). The
-        # windows partition the seeds: bulk inside, census before.
+        # Absolute from/to windows partition the seeds: bulk inside,
+        # census before. Both bounds are present in these differential
+        # shapes; _parse_time_range also accepts either bound alone.
         (
             f"/admin/jobs?tab=live&time_from={quote_plus(_BASE.isoformat())}"
             f"&time_to={quote_plus((_BASE + timedelta(hours=2)).isoformat())}",
@@ -977,12 +973,8 @@ async def test_jobs_list_filters_are_row_identical_on_hypertable(lab: _Lab) -> N
             van = await _walk(lab.vanilla.app, path)
             ht = await _walk(lab.ht.app, path)
         else:
-            # Page 1 only: the pagination macro (filter_qs) does not
-            # carry time_from/time_to, so the walk's page turns silently
-            # drop the window — a pre-existing UI quirk this differential
-            # refuses to launder (the window applies to the queried page;
-            # the engines agree page-by-page either way). The expectation
-            # is the window's top page, not the whole window.
+            # The dedicated chunk-boundary walk below covers every page of
+            # these windows; this matrix compares their first pages.
             van = _ordered_job_ids(await _html(lab.vanilla.app, path))
             ht = _ordered_job_ids(await _html(lab.ht.app, path))
             expected = expected[:50]
@@ -2859,13 +2851,10 @@ async def test_archive_keyset_walk_is_exact_across_chunk_boundaries(lab: _Lab) -
 
 
 async def test_archive_walk_carries_the_time_window_through_page_turns(lab: _Lab) -> None:
-    """Operator question: the render's own Next link drops the absolute
-    ``time_from``/``time_to`` window on page turn (the pagination
-    macro's known gap) — when the window IS carried through the cursor
-    URLs the server honors, does the keyset seam survive the filter
-    across chunk boundaries, with chunk exclusion eating no in-window
-    row? Walked to exhaustion on both engines against the Python
-    oracle, plus the count endpoint with the same windows."""
+    """Does the absolute ``time_from``/``time_to`` window survive the
+    keyset seam across chunk boundaries, with chunk exclusion eating no
+    in-window row? Walked to exhaustion on both engines against the
+    Python oracle, plus the count endpoint with the same windows."""
     planted = _boundary_rows()
     conn = await asyncpg.connect(lab.dsn)
     try:
@@ -2883,10 +2872,8 @@ async def test_archive_walk_carries_the_time_window_through_page_turns(lab: _Lab
         async def _windowed_walk(
             engine: _Engine, time_from: datetime, time_to: datetime
         ) -> list[str]:
-            """Walk the archive tab carrying the window through every
-            page turn: each turn's cursor is built from the row the
-            ordering just served (the exact values the rendered Next
-            link would carry, had the macro not dropped the window)."""
+            """Carry the window through every page turn, with each cursor
+            built from the row the ordering just served."""
             q_from = quote_plus(time_from.isoformat())
             q_to = quote_plus(time_to.isoformat())
             expected = _expected_archived_order(_window_rows(time_from, time_to))

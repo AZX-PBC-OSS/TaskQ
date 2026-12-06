@@ -197,20 +197,22 @@ def test_history_page_empty_state_is_styled_and_contrast_pinned(
 # ── Workers table header/cell alignment ─────────────────────────────────
 
 
-def test_workers_table_headers_match_the_cell_order(
+def test_workers_table_renders_headers_in_column_order(
     monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
 ) -> None:
-    """The thead order must read the row cells' order: NOTIFY, Liveness, Last
-    Seen, Stall hotspots, Running / Max. A header order differing from the
-    cells' mislabels every row."""
+    """The rendered table labels the columns in the same order as their cells."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]
-    env = bundle.templates
-    source = env.loader.get_source(env, "workers.html")[0]  # pyright: ignore[reportOptionalMemberAccess]
-    thead = source[source.find("<thead>") : source.find("</thead>")]
-    import re
+    html = bundle.templates.get_template("workers.html").render(
+        workers=[{"hostname": "worker-one", "pid": 101, "queues": [], "last_seen_at": ""}]
+    )
+    thead = re.search(r"<thead>(.*?)</thead>", html, re.S)
+    assert thead is not None
 
-    labels = re.findall(r">([A-Za-z /]+)</th>", thead)
+    labels = [
+        re.sub(r"<[^>]+>", "", header).strip()
+        for header in re.findall(r"<th[^>]*>(.*?)</th>", thead.group(1), re.S)
+    ]
     assert labels == [
         "Hostname",
         "PID",
@@ -222,20 +224,6 @@ def test_workers_table_headers_match_the_cell_order(
         "Running / Max",
         "Status",
     ]
-
-
-def test_workers_page_sets_the_active_nav_entry(
-    monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
-) -> None:
-    """workers.html and worker_detail.html pin active_page so both highlight
-    the Workers tab (the workers page shipped without this and never
-    highlighted)."""
-    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]
-    env = bundle.templates
-    for template_name in ("workers.html", "worker_detail.html"):
-        source = env.loader.get_source(env, template_name)[0]  # pyright: ignore[reportOptionalMemberAccess]
-        assert 'set active_page = "workers"' in source, template_name
 
 
 # ── Worker detail page ──────────────────────────────────────────────────

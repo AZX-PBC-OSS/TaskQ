@@ -830,6 +830,13 @@ def register(router: APIRouter) -> None:
             "next_cursor_id": next_cursor_id,
             "prev_cursor_at": prev_cursor_at,
             "prev_cursor_id": prev_cursor_id,
+            # A full render can itself be a deep-linked cursor page (HTMX
+            # pushes these URLs). Seed only a cursor the server actually
+            # applied; a malformed one already fell back to page one. The
+            # nullable parser treats an omitted value as the empty NULL seam.
+            "current_cursor_at": (cursor_at or "") if page.paged_in else None,
+            "current_cursor_id": cursor_id if page.paged_in else None,
+            "current_cursor_dir": cursor_dir if page.paged_in else None,
             "cursor_dir": cursor_dir,
             "sort": sort,
             "order": order,

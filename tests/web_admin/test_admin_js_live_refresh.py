@@ -16,10 +16,13 @@ from __future__ import annotations
 # own rule for the real-PG seeding this file carries).
 import json
 import os
+import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs
 
 import asyncpg
@@ -143,6 +146,17 @@ function advance(ms) {
 }
 
 if (scenario === "starts-paused") global.window.__taskqJobConfig.liveOn = false;
+if (scenario === "poll-preserves-deep-linked-sort") {
+    global.window.__taskqJobConfig.sort = "started_at";
+    global.window.__taskqJobConfig.order = "asc";
+}
+if (scenario === "poll-preserves-deep-linked-cursor") {
+    global.window.__taskqJobConfig.cursorAt = "";
+    global.window.__taskqJobConfig.cursorId = "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e";
+    global.window.__taskqJobConfig.cursorDir = "prev";
+    global.window.__taskqJobConfig.sort = "started_at";
+    global.window.__taskqJobConfig.order = "desc";
+}
 if (scenario === "archived-htmx-swap" || scenario === "out-of-order-count-responses") {
     global.window.__taskqJobConfig.tab = "archived";
 }
@@ -155,6 +169,13 @@ if (scenario === "poll-while-sse-connected") {
     advance(3000);
 } else if (scenario === "poll-preserves-cursor") {
     htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" });
+    advance(3000);
+} else if (scenario === "poll-preserves-null-cursor") {
+    htmxRequest({ cursor_at: "", cursor_id: "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e", cursor_dir: "next", sort: "started_at", order: "desc" });
+    advance(3000);
+} else if (scenario === "poll-preserves-deep-linked-sort") {
+    advance(3000);
+} else if (scenario === "poll-preserves-deep-linked-cursor") {
     advance(3000);
 } else if (scenario === "filter-submit-repages") {
     htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" });
@@ -357,6 +378,102 @@ def test_poll_while_on_a_cursor_page_fetches_that_page() -> None:
         assert parsed["cursor_at"] == ["2026-09-16T12:00:00"], log
         assert parsed["cursor_id"] == ["j9"], log
         assert parsed["cursor_dir"] == ["next"], log
+
+
+@requires_node
+def test_poll_preserves_a_nullable_sort_cursor() -> None:
+    """A NULL sort key is a valid cursor whose empty value must survive the
+    poll; dropping it silently returns the reader to the first page."""
+    log = _drive("poll-preserves-null-cursor")
+
+    table_queries = [
+        parse_qs(log[index + 1][3:], keep_blank_values=True)
+        for index, entry in enumerate(log[:-1])
+        if entry == "fetch:/admin/jobs" and log[index + 1].startswith("qs:")
+    ]
+    assert len(table_queries) == 3, log
+    for query in table_queries:
+        assert query["cursor_at"] == [""], log
+        assert query["cursor_id"] == ["0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e"], log
+        assert query["cursor_dir"] == ["next"], log
+        assert query["sort"] == ["started_at"], log
+        assert query["order"] == ["desc"], log
+
+
+def test_jobs_page_supplies_the_deep_linked_sort_to_live_refresh(
+    make_app: Callable[..., Any],
+) -> None:
+    """The served page, not only the Node fixture, seeds the ordering that
+    refreshTable puts back into every poll."""
+    response = make_app().get("/jobs", params={"sort": "started_at", "order": "asc"})
+
+    assert response.status_code == 200
+    match = re.search(r"window\.__taskqJobConfig = (\{.*?\});", response.text, re.S)
+    assert match is not None
+    assert 'sort: "started_at"' in match.group(1)
+    assert 'order: "asc"' in match.group(1)
+
+
+@requires_node
+def test_poll_preserves_a_deep_linked_sort() -> None:
+    """A sorted first page must not snap back to created_at on its first
+    poll; the server emits the active ordering for exactly this deep link."""
+    log = _drive("poll-preserves-deep-linked-sort")
+
+    table_queries = [
+        parse_qs(log[index + 1][3:])
+        for index, entry in enumerate(log[:-1])
+        if entry == "fetch:/admin/jobs" and log[index + 1].startswith("qs:")
+    ]
+    assert len(table_queries) == 3, log
+    for query in table_queries:
+        assert query["sort"] == ["started_at"], log
+        assert query["order"] == ["asc"], log
+
+
+def test_jobs_page_supplies_a_deep_linked_cursor_to_live_refresh(
+    make_app: Callable[..., Any],
+) -> None:
+    """A reload of the URL HTMX pushed must seed the cursor as well as the
+    ordering; otherwise the first poll silently serves page one."""
+    response = make_app().get(
+        "/jobs",
+        params={
+            # The nullable parser accepts an omitted value as the NULL seam;
+            # the config must echo the applied empty value, not null.
+            "cursor_id": "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e",
+            "cursor_dir": "prev",
+            "sort": "started_at",
+            "order": "desc",
+        },
+    )
+
+    assert response.status_code == 200
+    match = re.search(r"window\.__taskqJobConfig = (\{.*?\});", response.text, re.S)
+    assert match is not None
+    assert 'cursorAt: ""' in match.group(1)
+    assert 'cursorId: "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e"' in match.group(1)
+    assert 'cursorDir: "prev"' in match.group(1)
+
+
+@requires_node
+def test_poll_preserves_a_deep_linked_nullable_cursor() -> None:
+    """The initial cursor survives every poll, including an empty NULL sort
+    key and a backward walk, rather than only cursors learned from clicks."""
+    log = _drive("poll-preserves-deep-linked-cursor")
+
+    table_queries = [
+        parse_qs(log[index + 1][3:], keep_blank_values=True)
+        for index, entry in enumerate(log[:-1])
+        if entry == "fetch:/admin/jobs" and log[index + 1].startswith("qs:")
+    ]
+    assert len(table_queries) == 3, log
+    for query in table_queries:
+        assert query["cursor_at"] == [""], log
+        assert query["cursor_id"] == ["0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e"], log
+        assert query["cursor_dir"] == ["prev"], log
+        assert query["sort"] == ["started_at"], log
+        assert query["order"] == ["desc"], log
 
 
 @requires_node

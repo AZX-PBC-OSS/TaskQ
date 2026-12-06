@@ -568,7 +568,7 @@ The route refuses query parameters it does not declare (`400`), answers an inval
 
 ### `GET /admin/leader`
 
-Maintenance leader detail. Shows the current leader worker (hostname, pid, last seen). If no leader is elected, renders the template with `leader=None`. A watchdog-health indicator marks the leader as healthy when `last_seen_at` is within 30 seconds of the current wall-clock time.
+Maintenance leader detail. Shows the current leader worker (hostname, pid, last seen). If no leader is elected, renders the template with `leader=None`. A watchdog-health indicator marks the leader as healthy while its stored lease `expires_at` is still ahead of PostgreSQL's clock. A leader row without a lease instead uses `last_seen_at` within the configured `TASKQ_ADMIN_WORKER_LIVENESS_SECONDS` window, also measured by PostgreSQL.
 
 ### `GET /admin/schedules`
 
@@ -930,9 +930,10 @@ Key features:
 - **Polling**: the Live Jobs tab polls on `poll_interval_ms` via
   `setInterval` while live refresh is on; the poll is the source of truth for
   the table. The poll refetches the page the operator is on: the keyset cursor
-  synced from the last pagination click rides along, so live mode never yanks
-  a reader back to page one, and the SSE refresh-forward is skipped while a
-  cursor is active (the poll already refreshes that page in place).
+  supplied by a deep-linked full render or synced from subsequent pagination
+  rides along, so live mode never yanks a reader back to page one, and the SSE
+  refresh-forward is skipped while a cursor is active (the poll already
+  refreshes that page in place).
 - **Live refresh toggle**: on, the poll runs and SSE is connected so a
   state-change event brings a refresh forward; paused, both stop and the table is
   frozen until the operator resumes (which reloads it) or acts on it.

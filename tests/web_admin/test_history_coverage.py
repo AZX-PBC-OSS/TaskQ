@@ -1097,6 +1097,22 @@ async def test_history_blank_error_class_means_no_filter(
     assert page.metrics["Total"] == str(len(plan))
 
 
+async def test_admin_performance_probe_tracks_the_history_filter_binds(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The repository's real-PG measurement caller supplies the same actor,
+    queue and error-class binds as the route instead of failing on $4."""
+    from benchmarks.perf_hunt_pg import measure_admin
+
+    times = await measure_admin(module_pg_pool, module_pg_schema.schema_name, runs=1)
+
+    assert {
+        "admin.history page[50, union]",
+        "admin.history_summary",
+    } <= times.samples.keys()
+
+
 @pytest.mark.parametrize(
     ("with_recorded_classes", "expected_classes"),
     [
