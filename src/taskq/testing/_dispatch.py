@@ -37,6 +37,22 @@ _DISPATCH_OVERSAMPLE: Final[int] = 2
 _DISPATCH_MAX_WINDOW_EXPANSIONS: Final[int] = 3
 
 
+def _queue_cap_folded_window(residual: int, queue_cap_headroom: int | None, oversample: int) -> int:
+    """One (actor, queue) candidate window under the queue-cap fold.
+
+    The admission window both candidate arms probe with, PG's
+    ``LEAST(residual, queue_cap_headroom) * oversample``: the label arm's
+    per-queue laterals and ``repend_capacity`` (keyed on the actor's stored
+    assignment) fold the same headroom, so the two sites share this one
+    expression rather than duplicating the arithmetic. A ``None`` headroom
+    means the actor holds nothing in that queue's cap bucket, and PG's
+    ``LEAST`` ignores NULL, leaving the residual untouched.
+    """
+    if queue_cap_headroom is None:
+        return residual * oversample
+    return min(residual, queue_cap_headroom) * oversample
+
+
 async def _dispatch_batch(
     self: "InMemoryBackend",
     worker_id: UUID,
@@ -46,8 +62,8 @@ async def _dispatch_batch(
 ) -> list[JobRow]:
     now = self._clock.now()
 
-    # The running count DIVERGES from PG's capped_running since #747: PG
-    # subtracts wf's live flow roots (status='running' AND
+    # The running count DIVERGES from PG's capped_running: PG subtracts
+    # wf's live flow roots (status='running' AND
     # step_key='__flow__') from wf's in-flight count, because a root is a
     # cache the dispatch fence never claims. The twin cannot express that
     # distinction: JobRow carries no step_key, so this loop counts every
@@ -202,10 +218,6 @@ async def _dispatch_batch(
     # routes by its own queue label while producer-placed (not
     # assignment_routed, producer placement governs, so post-move
     # strays and enqueue overrides keep their queue), and by the actor's
-    # Routing contract, mirroring PG's two candidate arms: a pending row
-    # routes by its own queue label while producer-placed (not
-    # assignment_routed, producer placement governs, so post-move
-    # strays and enqueue overrides keep their queue), and by the actor's
     # current stored assignment once a re-pend has handed it back
     # (assignment_routed, every re-pend path keeps the row's label as
     # audit trail but follows the assignment, so a move's tails drain
@@ -277,7 +289,6 @@ async def _dispatch_batch(
                 _residual = _headroom
             if _residual <= 0:
                 continue
-            _bound = _residual * oversample
             _by_queue: dict[str, list[JobRow]] = _dd(list)
             _repended_by_fk: dict[str, list[JobRow]] = _dd(list)
             for row in _dispatchable_by_actor.get(_actor, ()):
@@ -308,8 +319,7 @@ async def _dispatch_batch(
                 # this queue and leaves their claims on every other queue
                 # untouched.
                 _q_headroom = queue_cap_headroom.get((_actor, _queue_name))
-                _q_residual = _residual if _q_headroom is None else min(_residual, _q_headroom)
-                _q_bound = _q_residual * oversample
+                _q_bound = _queue_cap_folded_window(_residual, _q_headroom, oversample)
                 if _use_round_robin:
                     _fk_groups: dict[str, list[JobRow]] = _dd(list)
                     for r in _queue_rows:
@@ -331,11 +341,9 @@ async def _dispatch_batch(
                         # The oversample bound is per fairness partition (a global
                         # LIMIT would truncate before partitioning, PG filters
                         # ``fairness_rank <= residual * oversample`` instead), so
-                        # every cohort contributes candidates up to the bound.
-                        # _q_bound (not _bound): the queue-cap headroom rides
-                        # this per-(actor, queue) window, mirroring the rr
-                        # lateral's least(pac.residual, queue_cap_headroom)
-                        # cohort LIMIT.
+                        # every cohort contributes candidates up to the queue-cap
+                        # folded window, mirroring the rr lateral's
+                        # least(pac.residual, queue_cap_headroom) cohort LIMIT.
                         for _rank, _r in enumerate(_fk_rows, 1):
                             if _rank <= _q_bound:
                                 _fairness_rank[_r.id] = _rank
@@ -359,9 +367,20 @@ async def _dispatch_batch(
             # priority downstream, never starving either. In strict-FIFO
             # mode the rank is inert (that variant ranks by priority alone),
             # matching PG's NULL::bigint fairness_rank on its arm.
+            #
+            # The bound carries the queue-cap fold on the actor's stored
+            # assignment (PG: repend_capacity's LEAST(residual,
+            # queue_cap_headroom on ac.queue)): every row of this arm
+            # routes through that assignment, so the cap the consumer
+            # acquires post-claim is the assignment queue's, never the
+            # historical label's. A saturated assignment queue therefore
+            # admits none of its holder's re-pended rows.
+            _repend_bound = _queue_cap_folded_window(
+                _residual, queue_cap_headroom.get((_actor, _cfg.queue)), oversample
+            )
             for _fk_rows in _repended_by_fk.values():
                 _fk_rows.sort(key=lambda r: (-r.priority, r.scheduled_at, r.id))
-                for _rank, _r in enumerate(_fk_rows[:_bound], 1):
+                for _rank, _r in enumerate(_fk_rows[:_repend_bound], 1):
                     if _use_round_robin:
                         _fairness_rank[_r.id] = _rank
                     candidates.append(_r)
@@ -444,7 +463,8 @@ async def _dispatch_batch(
             # Every candidate's actor carries an actor_config row by
             # construction (candidates come FROM the registry), exactly as
             # PG's eligible_candidates LEFT JOIN always finds its row.
-            cap = self._actor_configs_meta[row.actor].max_concurrent
+            actor_config = self._actor_configs_meta[row.actor]
+            cap = actor_config.max_concurrent
 
             per_dispatch_cap = cap if cap is not None else limit
             if dispatched_per_actor.get(row.actor, 0) >= per_dispatch_cap:
@@ -499,7 +519,20 @@ async def _dispatch_batch(
             # claim is the unbounded-growth vector the row's aggregated
             # denial counters replaced. The transitions of record are the
             # terminal writes and the sweep/cancel audit entries.
-            dispatched.append(_read_copy(updated))
+            dispatched.append(
+                replace(
+                    _read_copy(updated),
+                    # The claim-scoped routing projection, the twin of the
+                    # claim SQL's RETURNING CASE: the actor's stored
+                    # assignment for a re-pended row, the row's own label
+                    # otherwise. It rides the returned copy only, stored
+                    # rows keep None, so get/list can never fabricate a
+                    # routing queue for a pending re-pended row.
+                    claimed_routing_queue=(
+                        actor_config.queue if row.assignment_routed else row.queue
+                    ),
+                )
+            )
 
         if dispatched or expansions >= _DISPATCH_MAX_WINDOW_EXPANSIONS:
             if dispatched:

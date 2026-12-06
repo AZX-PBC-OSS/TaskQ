@@ -52,13 +52,14 @@ def _args(
     payload: dict[str, object] | None = None,
     metadata: dict[str, object] | None = None,
     actor: str = "test_actor",
+    queue: str = "default",
     identity_key: str | None = None,
     unique_for: timedelta | None = None,
 ) -> EnqueueArgs:
     return EnqueueArgs(
         id=new_job_id(),
         actor=actor,
-        queue="default",
+        queue=queue,
         payload=payload if payload is not None else {"key": "value"},
         max_attempts=3,
         retry_kind="transient",
@@ -143,6 +144,56 @@ async def test_dispatch_batch_rows_do_not_alias_storage() -> None:
     claimed[0].payload["injected"] = True
 
     assert "injected" not in await _stored_payload(backend, row.id)
+
+
+async def test_claim_routing_queue_projection_stays_claim_scoped() -> None:
+    """The claim-time routing queue is a projection on the returned row, never
+    stored: ``get`` and ``list_jobs`` read the row back with the historical
+    label and no routing projection.
+
+    A stored projection would make a pending re-pended row read back as
+    routed before any claim, and would carry one claim's routing into every
+    later reader.
+    """
+    label_queue = "retired_queue"
+    target_queue = "assigned_queue"
+    backend = _make_backend()
+    backend.register_actor_config(actor="test_actor", queue=label_queue)
+    row = await backend.enqueue(_args(queue=label_queue))
+    worker_id = new_uuid()
+
+    claimed = await backend.dispatch_batch(worker_id, [label_queue], 10, timedelta(seconds=60))
+    assert [claimed_row.id for claimed_row in claimed] == [row.id]
+
+    # The actor moves, and its running row is handed back through the
+    # production re-pend seam: it keeps the label and routes by the target.
+    backend.register_actor_config(actor="test_actor", queue=target_queue)
+    outcome = await backend.mark_retry_after(
+        row.id,
+        worker_id,
+        timedelta(0),
+        attempt=claimed[0].attempt,
+        claim_epoch=claimed[0].claim_epoch,
+    )
+    assert outcome == "scheduled"
+
+    reclaimed = await backend.dispatch_batch(new_uuid(), [target_queue], 10, timedelta(seconds=60))
+    assert [reclaimed_row.id for reclaimed_row in reclaimed] == [row.id]
+    assert reclaimed[0].queue == label_queue
+    assert reclaimed[0].claimed_routing_queue == target_queue
+
+    fresh = await backend.get(row.id)
+    assert fresh is not None
+    assert fresh.queue == label_queue
+    assert fresh.claimed_routing_queue is None, (
+        "get() is not a claim-scoped read: it must not return the routing "
+        "projection a claim stamped on its own copy"
+    )
+
+    listed = await backend.list_jobs(JobFilter(actor="test_actor"))
+    assert [listed_row.id for listed_row in listed] == [row.id]
+    assert listed[0].queue == label_queue
+    assert listed[0].claimed_routing_queue is None
 
 
 async def test_mark_succeeded_does_not_store_caller_result_by_reference() -> None:

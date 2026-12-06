@@ -30,14 +30,20 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
+from taskq.backend._protocol import JobRow
 from taskq.backend.clock import Clock
 from taskq.constants import QUEUE_CONCURRENCY_PREFIX
+from taskq.testing._runner import set_queue_mode
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_enqueue_args
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 _LOCK_LEASE = timedelta(seconds=30)
+_LABEL_QUEUE = "retired_q"
+_ASSIGNMENT_QUEUE = "assigned_q"
 
 
 def _make_backend() -> InMemoryBackend:
@@ -55,6 +61,46 @@ async def _enqueue(backend: InMemoryBackend, *, actor: str, queue: str = "q") ->
 def _register(backend: InMemoryBackend, *actors: str) -> None:
     for actor in actors:
         backend.register_actor_config(actor=actor, queue="q")
+
+
+async def _repended_rows_after_move(
+    backend: InMemoryBackend,
+    *,
+    actor: str,
+    count: int,
+    label_queue: str = _LABEL_QUEUE,
+    assignment_queue: str = _ASSIGNMENT_QUEUE,
+) -> list[JobRow]:
+    """Seed the moved-actor tail the routing contract is about: *count* rows
+    claimed for *actor* on *label_queue*, then handed back through the
+    production re-pend seam once the actor's assignment moved on.
+
+    The twin's move is its actor_config registry row, the stored assignment
+    dispatch routes a re-pended row through. The rows keep the label, which
+    is the historical placement audit trail.
+    """
+    backend.register_actor_config(actor=actor, queue=label_queue)
+    for _ in range(count):
+        await _enqueue(backend, actor=actor, queue=label_queue)
+    claimed = await backend.dispatch_batch(backend._worker_id, [label_queue], count, _LOCK_LEASE)  # pyright: ignore[reportPrivateUsage]  # Why: the fixture worker identity, same seam the backend's own tests use.
+    assert len(claimed) == count, "setup: the label round must claim every seeded row"
+    backend.register_actor_config(actor=actor, queue=assignment_queue)
+    for row in claimed:
+        outcome = await backend.mark_retry_after(
+            row.id,
+            backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: same fixture worker identity as the claim above.
+            timedelta(0),
+            attempt=row.attempt,
+            claim_epoch=row.claim_epoch,
+        )
+        assert outcome == "scheduled", (
+            f"setup: the hand-back must reschedule the row, got {outcome}"
+        )
+        stored = await backend.get(row.id)
+        assert stored is not None and stored.status == "pending"
+        assert stored.queue == label_queue, "a re-pend keeps the historical placement label"
+        assert stored.assignment_routed, "a re-pend routes by the actor's current assignment"
+    return claimed
 
 
 async def test_full_held_bucket_gates_only_the_holder_actor() -> None:
@@ -304,3 +350,89 @@ async def test_queue_cap_fold_applies_in_round_robin_mode() -> None:
         "headroom fold, both dispatch variants must scope the queue-cap "
         "gate to the queue being probed"
     )
+
+
+@pytest.mark.parametrize("mode", ["strict_fifo", "round_robin"])
+async def test_queue_cap_headroom_damps_repended_rows_on_the_assignment_queue(mode: str) -> None:
+    """A holder actor's re-pended rows are damped on the cap of the queue
+    their stored assignment routes them through, never on their historical
+    label's (PG: ``repend_capacity``'s queue-cap fold on ``ac.queue``).
+
+    A saturated assignment-queue bucket admits none of the holder's
+    re-pended rows while a non-holder actor sharing that queue still makes
+    first-claim progress; releasing the slot admits them again. Both
+    dispatch variants carry the fold, so the pin runs under each.
+    """
+    backend = _make_backend()
+    set_queue_mode(backend, _ASSIGNMENT_QUEUE, mode)
+    holder_rows = await _repended_rows_after_move(backend, actor="holder", count=3)
+    healthy_rows = await _repended_rows_after_move(backend, actor="healthy", count=2)
+
+    cap_bucket = f"{QUEUE_CONCURRENCY_PREFIX}{_ASSIGNMENT_QUEUE}"
+    table = backend.slot_table
+    table.ensure_slots(cap_bucket, 1)
+    slot = table.acquire(
+        cap_bucket,
+        holder_rows[0].id,
+        backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: the fixture worker identity, same seam the backend's own tests use.
+        timedelta(minutes=10),
+        _START,
+    )
+    assert slot >= 0
+
+    claimed = await backend.dispatch_batch(backend._worker_id, [_ASSIGNMENT_QUEUE], 10, _LOCK_LEASE)  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+    assert {row.id for row in claimed} == {row.id for row in healthy_rows}, (
+        "a holder actor's re-pended rows were claimed into a saturated "
+        "assignment-queue cap: the queue-cap fold must key on the queue the "
+        "assignment routes them through, never their historical label, and "
+        "a non-holder actor sharing that queue must still take first claims"
+    )
+    assert all(row.queue == _LABEL_QUEUE for row in claimed)
+    assert all(row.claimed_routing_queue == _ASSIGNMENT_QUEUE for row in claimed)
+
+    # Capacity frees: the damped rows flow immediately (no starvation
+    # inversion - the gate damps un-runnable claims, it never holds work).
+    assert table.release(
+        cap_bucket,
+        slot,
+        backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+    )
+    claimed_after = await backend.dispatch_batch(
+        backend._worker_id, [_ASSIGNMENT_QUEUE], 10, _LOCK_LEASE
+    )  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+    assert {row.id for row in claimed_after} == {row.id for row in holder_rows}
+
+
+@pytest.mark.parametrize("mode", ["strict_fifo", "round_robin"])
+async def test_historical_label_cap_does_not_damp_assignment_routed_rows(mode: str) -> None:
+    """A saturated cap on the retired label is irrelevant to the moved tail.
+
+    Claim-time damping and post-claim admission share the same routing queue:
+    the actor's current assignment. Keying either one off the historical label
+    would stall work whose actual destination has capacity.
+    """
+    backend = _make_backend()
+    set_queue_mode(backend, _ASSIGNMENT_QUEUE, mode)
+    rows = await _repended_rows_after_move(backend, actor="holder", count=2)
+    retired_bucket = f"{QUEUE_CONCURRENCY_PREFIX}{_LABEL_QUEUE}"
+    table = backend.slot_table
+    table.ensure_slots(retired_bucket, 1)
+    slot = table.acquire(
+        retired_bucket,
+        rows[0].id,
+        backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: the fixture worker identity, same seam the backend's own tests use.
+        timedelta(minutes=10),
+        _START,
+    )
+    assert slot >= 0
+
+    claimed = await backend.dispatch_batch(
+        backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+        [_ASSIGNMENT_QUEUE],
+        10,
+        _LOCK_LEASE,
+    )
+
+    assert {row.id for row in claimed} == {row.id for row in rows}
+    assert all(row.queue == _LABEL_QUEUE for row in claimed)
+    assert all(row.claimed_routing_queue == _ASSIGNMENT_QUEUE for row in claimed)
