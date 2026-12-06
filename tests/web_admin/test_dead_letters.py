@@ -1782,8 +1782,16 @@ async def test_bulk_post_refreshes_db_clock_offset_before_rendering_ages(
     assert str(remaining[0].dead_letter_id) in resp.text, (
         "the remaining open dead letter must render in the returned HTML list"
     )
+    assert factory._db_clock_offset.expires_at > 0.0, (
+        "HTML-returning DLQ bulk POST must refresh an expired DB clock offset"
+    )
+    assert abs(factory._db_clock_offset.seconds) < 10.0, (
+        f"expected refreshed DB clock offset near 0 s, got {factory._db_clock_offset.seconds!r}"
+    )
     assert ">5 minutes ago</td>" not in resp.text, (
         "HTML-returning DLQ bulk POST rendered a just-created row using an "
         "expired, stale clock offset instead of refreshing it"
     )
-    assert ">now</td>" in resp.text
+    assert re.search(r">(?:now|a second ago|\d+ seconds ago)</td>", resp.text) is not None, (
+        "expected a just-created dead letter age (<1 min) after refreshing the DB clock offset"
+    )
