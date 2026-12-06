@@ -120,13 +120,21 @@
                            healthy running job. lease_expired is computed
                            server-side against the database clock; the dash is
                            every non-running row's state. #}
-                        {% if job.status == 'running' and job.lock_expires_at %}
+                        {% if job.status == 'running' %}
                         <div class="flex items-center gap-1.5">
+                            {% if job.lock_expires_at %}
                             {% if job.get('lease_expired') %}
                             <span class="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300">expired</span>
-                            <span class="font-mono" title="lease {{ job.lock_expires_at }} expired — held by {{ job.locked_by_worker or '?' }}">{{ (job.locked_by_worker or '?')[:8] }}</span>
+                            {% endif %}
+                            <span title="lease {{ job.lock_expires_at }}{% if job.get('lease_expired') %} expired{% endif %} — held by {{ job.locked_by_worker or '?' }}">{{ job.lock_expires_at[:19] }}</span>
                             {% else %}
-                            <span title="held by {{ job.locked_by_worker or '?' }}">{{ job.lock_expires_at[:19] }}</span>
+                            <span class="text-slate-400">—</span>
+                            {% endif %}
+                            {# The holder remains linked when a running row has no lease expiry; only an absent worker id gets no link. #}
+                            {% if job.locked_by_worker %}
+                            <a href="{{ base_path }}/workers/{{ job.locked_by_worker }}" class="font-mono text-blue-600 dark:text-blue-400 hover:underline" title="open worker {{ job.locked_by_worker }}">{{ job.locked_by_worker[:8] }}</a>
+                            {% elif job.lock_expires_at %}
+                            <span class="font-mono text-slate-400" title="held by unknown worker">?</span>
                             {% endif %}
                         </div>
                         {% else %}

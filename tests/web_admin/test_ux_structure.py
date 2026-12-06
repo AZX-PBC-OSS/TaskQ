@@ -199,9 +199,9 @@ def test_history_page_empty_state_is_styled_and_contrast_pinned(
 def test_workers_table_headers_match_the_cell_order(
     monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
 ) -> None:
-    """The thead order must read the row cells' order: NOTIFY, Last Seen,
-    Stall hotspots, Running / Max. A header order differing from the cells'
-    mislabels every row."""
+    """The thead order must read the row cells' order: NOTIFY, Liveness, Last
+    Seen, Stall hotspots, Running / Max. A header order differing from the
+    cells' mislabels every row."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]
     env = bundle.templates
@@ -215,6 +215,7 @@ def test_workers_table_headers_match_the_cell_order(
         "PID",
         "Queues",
         "NOTIFY",
+        "Liveness",
         "Last Seen",
         "Stall hotspots",
         "Running / Max",

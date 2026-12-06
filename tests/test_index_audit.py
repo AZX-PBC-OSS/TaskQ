@@ -90,6 +90,9 @@ from taskq.web.admin.jobs import (
     _build_paginated_sql,  # pyright: ignore[reportPrivateUsage]  # Why: the pin must EXPLAIN the statement the route actually dispatches.
     _build_where,  # pyright: ignore[reportPrivateUsage]  # Why: the predicate is the route's own, so a filter that stops being an equality-seeking clause fails the plan pin.
 )
+from taskq.web.admin.workers import (
+    _WORKER_RECENT_ATTEMPTS_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the worker detail page's own bounded read, not a drifting mirror.
+)
 from taskq.worker._leader_shared import (
     _ARCHIVE_CANDIDATE_ACTOR_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same as above - pin the production statement, not a copy.
     _ARCHIVE_CANDIDATE_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same.
@@ -1119,10 +1122,10 @@ async def test_cleanup_stale_workers_bound_is_index_qualified(
 #
 # The admin triage reads filter by an exact error_class and page in the tab's
 # own order, and the worker detail page reads one worker's recent attempts.
-# Each pin drives the real page builder (or the ticket's documented statement
-# for the not-yet-shipped worker read) against a corpus large enough that a
-# missing index is a Seq Scan/Sort, so the plan proves the access path rather
-# than the planner's preference on a tiny table.
+# Each pin drives the production statement (the page builder, or the worker
+# detail read's own SQL constant) against a corpus large enough that a missing
+# index is a Seq Scan/Sort, so the plan proves the access path rather than the
+# planner's preference on a tiny table.
 
 _TRIAGE_BACKGROUND_ROWS = 40_000
 _TRIAGE_ERROR_ROWS = 4_000
@@ -1133,7 +1136,6 @@ _TRIAGE_ERROR_CLASSES = (
 )
 _TRIAGE_NULL_WORKER_ATTEMPTS = 20_000
 _TRIAGE_BUSY_WORKER_ATTEMPTS = 4_000
-_TRIAGE_RECENT_ATTEMPTS_LIMIT = 50
 
 
 def _assert_ordered_seek_rides_index(
@@ -1433,18 +1435,18 @@ async def test_archived_jobs_error_class_filter_rides_the_triage_index_without_s
 async def test_worker_recent_attempts_ride_the_worker_started_index(
     triage_schema: Any, pg_dsn: str
 ) -> None:
-    """A worker's recent attempts (`worker_id = $1 ORDER BY started_at DESC
-    LIMIT 50`) must seek job_attempts_worker_started_idx in started_at order,
-    not sort every attempt the worker ever made."""
+    """The worker detail page's recent-attempts read (`worker_id = $1 ORDER BY
+    started_at DESC LIMIT 50`) must seek job_attempts_worker_started_idx in
+    started_at order, not sort every attempt the worker ever made. The
+    statement is the page's own constant, so a rewritten read is re-measured
+    rather than slipping past an unchanged mirror."""
     schema, busy_worker = triage_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
         plan = await _explain_json(
             conn,
-            f'SELECT * FROM "{schema}".job_attempts '  # Why: only this module's throwaway schema identifier is interpolated; the worker id is $-bound.
-            "WHERE worker_id = $1 ORDER BY started_at DESC LIMIT $2",
+            _WORKER_RECENT_ATTEMPTS_SQL.format(schema=schema),
             busy_worker,
-            _TRIAGE_RECENT_ATTEMPTS_LIMIT,
             analyze=True,
         )
         _assert_ordered_seek_rides_index(

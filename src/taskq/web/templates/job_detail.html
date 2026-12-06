@@ -216,12 +216,10 @@
                         {% endif %}
                     </dd>
                 </div>
-                {% if job.locked_by_worker %}
                 <div>
                     <dt class="text-xs text-slate-500 dark:text-slate-400">Locked By Worker</dt>
-                    <dd class="font-mono text-xs">{{ job.locked_by_worker }}</dd>
+                    <dd class="font-mono text-xs">{% if job.locked_by_worker %}<a href="{{ base_path }}/workers/{{ job.locked_by_worker }}" class="text-blue-600 dark:text-blue-400 hover:underline">{{ job.locked_by_worker }}</a>{% else %}—{% endif %}</dd>
                 </div>
-                {% endif %}
                 {% if job.lock_expires_at %}
                 <div>
                     <dt class="text-xs text-slate-500 dark:text-slate-400">Lock Expires At</dt>
@@ -396,7 +394,7 @@
                             <td class="px-3 py-2 text-xs text-slate-500 dark:text-slate-400">{{ a.finished_at }}</td>
                             <td class="px-3 py-2">{{ status_badge(a.outcome) }}</td>
                             <td class="px-3 py-2 text-xs font-mono text-slate-500 dark:text-slate-400">{% if a.duration_ms is not none %}{{ duration_fmt(a.duration_ms) }}{% else %}—{% endif %}</td>
-                            <td class="px-3 py-2 text-xs font-mono text-slate-500 dark:text-slate-400">{{ a.worker_id or '—' }}</td>
+                            <td class="px-3 py-2 text-xs font-mono text-slate-500 dark:text-slate-400">{% if a.worker_id %}<a href="{{ base_path }}/workers/{{ a.worker_id }}" class="text-blue-600 dark:text-blue-400 hover:underline">{{ a.worker_id }}</a>{% else %}—{% endif %}</td>
                             <td class="px-3 py-2 text-xs max-w-[200px] truncate" title="{{ a.error_message or '' }}">
                                 {% if a.error_message %}{{ a.error_class }}: {{ a.error_message }}{% else %}—{% endif %}
                                 {% if a.error_traceback %}

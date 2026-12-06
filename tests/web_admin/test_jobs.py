@@ -1943,3 +1943,152 @@ async def test_jobs_list_queries_never_read_the_error_text(
         assert "error_class" in projection, f"the Error cell's column was not selected: {sql}"
     offenders = [sql for sql in statements if "error_message" in sql or "error_traceback" in sql]
     assert not offenders, f"a page query read the TOAST-able error text: {offenders}"
+
+
+# ── Worker references: lease and attempt cells link to /workers/{id} ─────
+#
+# Which worker holds a job, and which worker ran each attempt, are lease and
+# attempt facts an operator follows to that worker's own page. The links are
+# base_path-prefixed, and an absent worker reference stays the plain marker
+# rather than a link to nowhere.
+
+
+def test_live_jobs_table_links_the_holding_worker_to_its_page(
+    stub_pool: _StubPool,
+) -> None:
+    worker_id = str(new_uuid())
+    html = _render_job_table(
+        stub_pool,
+        tab="live",
+        jobs=[_live_row(locked_by_worker=worker_id)],
+        statuses=["running"],
+        base_path="/taskq/admin",
+    )
+    assert f'href="/taskq/admin/workers/{worker_id}"' in html
+
+
+def test_live_jobs_table_links_the_worker_when_the_lease_expiry_is_missing(
+    stub_pool: _StubPool,
+) -> None:
+    """A restored or directly written running row can name its holder without
+    a lease expiry; the worker reference remains useful without the time."""
+    worker_id = str(new_uuid())
+    html = _render_live_table(
+        stub_pool, [_live_row(locked_by_worker=worker_id, lock_expires_at=None)]
+    )
+    assert f'href="/workers/{worker_id}"' in html
+
+
+def test_live_jobs_table_links_the_worker_on_an_expired_lease(
+    stub_pool: _StubPool,
+) -> None:
+    """The zombie shape links its holder too: the expired badge and tooltip
+    survive the link, so the row still reads as expired first."""
+    worker_id = str(new_uuid())
+    html = _render_live_table(
+        stub_pool, [_live_row(locked_by_worker=worker_id, lease_expired=True)]
+    )
+    assert f'href="/workers/{worker_id}"' in html
+    assert re.search(r"<span[^>]*>expired</span>", html)
+
+
+def test_live_jobs_table_renders_no_worker_link_when_the_holder_is_unknown(
+    stub_pool: _StubPool,
+) -> None:
+    """A lease whose locking worker id is absent renders the unknown marker,
+    never a link built from an empty value."""
+    row = _live_row()
+    row.pop("locked_by_worker")
+    html = _render_live_table(stub_pool, [row])
+    assert "/workers/" not in html
+    assert re.search(r"<span[^>]*>\?</span>", html)
+
+
+def test_job_detail_template_attempt_without_a_worker_renders_the_dash(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """An attempt row whose worker_id was cleared (the workers FK is ON
+    DELETE SET NULL) renders the dash every empty cell uses, not a link."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    env = bundle.templates
+    template = env.get_template("job_detail.html")
+    job_data = _detail_job_data(locked_by_worker=None)
+    attempts_data: list[dict[str, object]] = [
+        {
+            "attempt": 1,
+            "started_at": "2025-01-01T00:00:01+00:00",
+            "finished_at": "2025-01-01T00:00:10+00:00",
+            "outcome": "succeeded",
+            "duration_ms": 9000,
+            "worker_id": None,
+            "error_class": None,
+            "error_message": None,
+            "error_traceback": None,
+        }
+    ]
+    html = template.render(job=job_data, attempts=attempts_data, events=[])
+    assert "/workers/" not in html
+    assert "Attempt History" in html
+    assert re.search(r"<td[^>]*>—</td>", html)
+
+
+def test_job_detail_renders_a_dash_when_no_worker_holds_the_job(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """An unlocked job keeps its Job State field with the plain empty marker."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    html = bundle.templates.get_template("job_detail.html").render(
+        job=_detail_job_data(locked_by_worker=None), attempts=[], events=[]
+    )
+
+    assert re.search(r"<dt[^>]*>Locked By Worker</dt>\s*<dd[^>]*>—</dd>", html)
+    assert "/workers/" not in html
+
+
+async def test_served_pages_link_each_worker_reference_to_the_worker_page(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The seeded row's own values flow through the routes into the links: the
+    live list's lease cell and the job page's Locked By Worker / attempt
+    Worker cells all point at /workers/{id} under the mount prefix."""
+    schema = module_pg_schema.schema_name
+    worker_id = new_uuid()
+    job_id = new_uuid()
+    prefix = "/taskq/admin"
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".workers (id, hostname, pid, queues)
+            VALUES ($1, 'worker-1', 4321, '{{"default"}}'::text[])""",
+        worker_id,
+    )
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, scheduled_at, started_at, locked_by_worker, lock_expires_at)
+            VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
+                'running', 1, now(), now(), $2, now() + interval '60 seconds')""",
+        job_id,
+        worker_id,
+    )
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".job_attempts (
+                job_id, attempt, started_at, finished_at, outcome, duration_ms,
+                worker_id)
+            VALUES ($1, 1, now() - interval '5 minutes',
+                now() - interval '4 minutes', 'failed', 60000, $2)""",
+        job_id,
+        worker_id,
+    )
+
+    app = admin_app(module_pg_pool, schema, base_path=prefix)
+    list_html = await _get_page(app, f"{prefix}/jobs?status=running")
+    detail_html = await _get_page(app, f"{prefix}/jobs/{job_id}")
+    worker_href = f'href="{prefix}/workers/{worker_id}"'
+    assert list_html.count(worker_href) == 1, "the live list's lease cell must link the holder"
+    # Both the Job State's Locked By Worker and the attempt's Worker cell.
+    assert detail_html.count(worker_href) == 2, (
+        "the job page must link the locking worker and the attempt's worker"
+    )

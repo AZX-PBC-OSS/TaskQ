@@ -1,0 +1,20 @@
+{# Worker liveness badge, shared by the workers overview and worker detail
+   pages. The verdict arrives as the row's SQL-computed ``is_alive``
+   (statement_timestamp() against admin_worker_liveness_seconds), never a
+   Python-clock comparison; the visible word and the dot both carry the
+   state, so the badge never depends on colour alone. An absent verdict
+   (a direct template render, never a served page) renders an honest
+   unknown marker rather than claiming either state. #}
+{% macro liveness_badge(is_alive) %}
+{% if is_alive is none or is_alive is undefined %}
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-300" title="liveness unknown">— Unknown</span>
+{% elif is_alive %}
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-700 dark:bg-green-900/20 dark:text-green-300">
+    <span class="w-1.5 h-1.5 rounded-full bg-green-500" aria-hidden="true"></span> Live
+</span>
+{% else %}
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300">
+    <span class="w-1.5 h-1.5 rounded-full bg-red-500" aria-hidden="true"></span> Stale
+</span>
+{% endif %}
+{% endmacro %}
