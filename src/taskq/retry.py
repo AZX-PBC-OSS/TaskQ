@@ -994,12 +994,13 @@ def rate_limit_aware_classifier(
 
     This built-in is the ``claim_kind="indefinite"`` instance of
     :func:`make_rate_limit_aware_classifier`, the factory for consumers
-    whose intent differs: ``max_rate_limited_attempts`` to cap how many
-    1-based attempts receive ``kind="indefinite"`` before delegating back
-    to the static policy, ``claim_kind="transient"`` for 429 → BOUNDED
-    retry (the server's hint honored, ``max_attempts`` the stopper), and
-    ``claim_kind=None`` for a never-claiming identity that slots into a
-    composition unchanged.
+    whose intent differs: ``max_rate_limited_attempts=N`` to promote
+    1-based job attempts ``1..N-1`` to ``kind="indefinite"`` and fall back
+    to the static policy from absolute job attempt ``N`` onward (all spent
+    job attempts advance the counter, not only 429s),
+    ``claim_kind="transient"`` for 429 → BOUNDED retry (the server's hint
+    honored, ``max_attempts`` the stopper), and ``claim_kind=None`` for a
+    never-claiming identity that slots into a composition unchanged.
 
     Compose it after your domain-specific classifiers:
     ``compose_retry_classifiers(my_domain_classifier, rate_limit_aware_classifier)``;
@@ -1082,12 +1083,12 @@ def make_rate_limit_aware_classifier(
     ``claim_kind``    Override on a claimed signal                   What bounds it                                 The haunt hazard (per mode)
     ================  =============================================  =============================================  =========================================
     ``"indefinite"``  ``RetryOverride(kind="indefinite")``,          ``schedule_to_close``, or                      Without a deadline or
-                      ``delay=hint`` when the server sent one        ``max_rate_limited_attempts`` (when set)       ``max_rate_limited_attempts``, a
-                      (falls back to ``kind=None`` once              — the delay schedules *when*, never *whether*  ``transient`` actor has no
-                      ``attempt >= max_rate_limited_attempts``)                                                     ``schedule_to_close`` (``time_budget`` is
-                                                                                                                    only honored for an ``indefinite``-declared
-                                                                                                                    policy), so a sustained 429 storm retries
-                                                                                                                    the job FOREVER.
+                      ``delay=hint`` when the server sent one        ``max_rate_limited_attempts`` (when set and    ``max_rate_limited_attempts``, a
+                      (falls back to ``kind=None`` once              the restored static policy is bounded, e.g.    ``transient`` actor has no
+                      ``attempt >= max_rate_limited_attempts``)      ``transient`` or ``non_retryable``; an actor   ``schedule_to_close`` (``time_budget`` is
+                                                                     declared ``indefinite`` still needs a          only honored for an ``indefinite``-declared
+                                                                     deadline) — the delay schedules *when*,        policy), so a sustained 429 storm retries
+                                                                     never *whether*                                the job FOREVER.
     ``"transient"``   ``RetryOverride(kind="transient")``,           ``max_attempts`` — the budget STAYS the        None: the attempt budget terminates the
                       ``delay=hint`` when the server sent one        stopper; the hint (when present) sets          storm even with no deadline. The intent
                                                                      *when* within it. The bounded and              this mode exists for: "429 → bounded
@@ -1098,16 +1099,22 @@ def make_rate_limit_aware_classifier(
     ================  =============================================  =============================================  =========================================
 
     ``max_rate_limited_attempts`` (keyword-only, optional positive ``int``):
-    bounds how many 1-based attempts receive ``kind="indefinite"`` before
-    delegating retry-kind accounting back to the actor's static
-    :class:`RetryPolicy`. Valid only with ``claim_kind="indefinite"``;
+    sets a 1-based absolute job-attempt threshold ``N``: recognized
+    rate-limit failures on job attempts ``1..N-1`` receive
+    ``kind="indefinite"``, and failures from attempt ``N`` onward fall back
+    to ``kind=None`` (delegating retry-kind accounting back to the actor's
+    static :class:`RetryPolicy`). Valid only with ``claim_kind="indefinite"``;
     passing a non-int, ``bool``, value ``< 1``, or pairing it with
     ``claim_kind="transient"`` or ``claim_kind=None`` raises ``ValueError``
     at construction time.
 
     Attempt numbering matches :meth:`RetryClassifier.classify` (1-based:
     the first failure is ``attempt=1``, and a ``transient`` policy retries
-    while ``attempt < max_attempts`` and fails at ``attempt >= max_attempts``):
+    while ``attempt < max_attempts`` and fails at ``attempt >= max_attempts``).
+    The supplied ``attempt`` is the claimed row's absolute job attempt, so
+    earlier non-429 failures and crash/reclaim attempts advance the same
+    counter, and ``max_rate_limited_attempts=1`` never promotes even the
+    first attempt:
 
     * While ``attempt < max_rate_limited_attempts``, a claimed signal
       returns ``RetryOverride(kind="indefinite", delay=hint)`` (or
@@ -1117,12 +1124,14 @@ def make_rate_limit_aware_classifier(
       returns ``RetryOverride(kind=None, delay=hint)``: any parsed
       ``Retry-After`` delay is still honored, while ``kind=None`` lets the
       actor's static ``RetryPolicy`` decide whether to retry or fail. On a
-      ``transient`` actor with ``max_attempts <= max_rate_limited_attempts``,
-      a permanently rate-limited job makes exactly
-      ``max_rate_limited_attempts`` total attempts and then fails visibly
-      instead of retrying forever. On a ``transient`` actor with
-      ``max_attempts > max_rate_limited_attempts``, the remaining static
+      ``transient`` actor, a sustained 429 storm therefore fails terminally
+      at ``max(max_rate_limited_attempts, max_attempts)``: when
+      ``max_attempts <= max_rate_limited_attempts`` it makes exactly
+      ``max_rate_limited_attempts`` total attempts and fails; when
+      ``max_attempts > max_rate_limited_attempts`` the remaining static
       attempts still retry and still honor the parsed ``Retry-After`` delay.
+      On an actor whose static policy is itself ``indefinite``, falling back
+      to ``kind=None`` keeps retrying until a deadline stops it.
     * When ``max_rate_limited_attempts is None`` (default), the verdict
       does not depend on ``attempt`` and behavior is identical to
       :func:`rate_limit_aware_classifier`.

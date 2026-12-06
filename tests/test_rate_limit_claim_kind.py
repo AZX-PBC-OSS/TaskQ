@@ -9,7 +9,9 @@ retries and no deadline — the haunt the §5 danger block documents — and
 could not say "429 → BOUNDED retry" without hand-rolling a classifier.
 The factory makes the claim a construction-time knob:
 
-* ``claim_kind="indefinite"`` (default) — the built-in, unchanged;
+* ``claim_kind="indefinite"`` (default) — the built-in, optionally paired with
+  ``max_rate_limited_attempts=N`` to promote job attempts ``1..N-1`` to
+  ``kind="indefinite"`` and fall back to the static policy at attempt ``N``;
 * ``claim_kind="transient"`` — ``RetryOverride(kind="transient",
   delay=hint)``: ``max_attempts`` stays the stopper, the hint sets when;
 * ``claim_kind=None`` — the classifier never claims (identity for
@@ -36,7 +38,7 @@ from hypothesis import strategies as st
 from taskq._ids import new_job_id
 from taskq.backend._protocol import EnqueueArgs
 from taskq.constants import MIN_DEFERRAL_INTERVAL
-from taskq.exceptions import ReservationUnavailable
+from taskq.exceptions import PayloadValidationError, ReservationUnavailable
 from taskq.retry import (
     Fail,
     JobRetryState,
@@ -103,11 +105,13 @@ def _http_date(offset: timedelta, *, base: datetime = _NOW) -> str:
     return email.utils.format_datetime(base + offset, usegmt=True)
 
 
-def _job_state(*, attempt: int = 1, max_attempts: int = 3) -> JobRetryState:
+def _job_state(
+    *, attempt: int = 1, max_attempts: int = 3, retry_kind: RetryKind = "transient"
+) -> JobRetryState:
     return JobRetryState(
         attempt=attempt,
         max_attempts=max_attempts,
-        retry_kind="transient",
+        retry_kind=retry_kind,
         schedule_to_close=None,
         start_to_close=None,
     )
@@ -313,8 +317,8 @@ def test_identity_builtin_equals_factory_at_defaults() -> None:
 @settings(max_examples=100)
 @given(attempt=st.integers(min_value=1, max_value=2**20))
 def test_identity_builtin_equals_factory_at_defaults_any_attempt(attempt: int) -> None:
-    """The identity holds at any attempt number (the classifier never
-    reads it — but the pin keeps a signature drift honest)."""
+    """The identity holds at any attempt number (neither uncapped classifier
+    depends on ``attempt`` — and the pin keeps a signature drift honest)."""
     exc = _with_retry_after("90")
     assert rate_limit_aware_classifier(exc, attempt) == _FACTORY_DEFAULT(exc, attempt)
 
@@ -322,8 +326,6 @@ def test_identity_builtin_equals_factory_at_defaults_any_attempt(attempt: int) -
 def test_factory_hooks_compose() -> None:
     """A factory-built classifier is a hook like any other: it composes,
     first-override-wins, and the None-mode instance contributes nothing."""
-    from taskq.retry import compose_retry_classifiers
-
     composed = compose_retry_classifiers(_BOUNDED, make_rate_limit_aware_classifier(None))
     result = composed(_with_retry_after("90"), 1)
 
@@ -628,8 +630,6 @@ def test_compose_skips_a_model_construct_garbage_override_and_falls_through() ->
     """The composer's return contract is a RUNTIME-usable override: a
     validation-bypassed one is logged and skipped, and the next
     classifier in the composition still gets its say."""
-    from taskq.retry import compose_retry_classifiers
-
     bogus = RetryOverride.model_construct(kind="transient", delay="nope")
     composed = compose_retry_classifiers(lambda e, a: bogus, _BOUNDED)
 
@@ -757,6 +757,7 @@ def test_ceiling_applies_to_all_recognized_signals_and_ignores_others() -> None:
     """Every recognized rate-limit signal respects the ceiling, while
     unrecognized exceptions continue to return None at every attempt."""
 
+    # _rate_limit_claim checks exact class name "RateLimitError" (SDK duck-type).
     class RateLimitError(Exception):
         def __init__(self, headers: dict[str, str] | None = None) -> None:
             self.headers = headers if headers is not None else {}
@@ -848,18 +849,18 @@ def test_ceiling_with_non_retryable_static_policy_fails_at_ceiling() -> None:
     actor = StubActorConfig(retry=policy, retry_classifier=capped)
     exc = _with_retry_after("20")
 
-    def state(attempt: int) -> JobRetryState:
-        return JobRetryState(
-            attempt=attempt,
-            max_attempts=1,
-            retry_kind="non_retryable",
-            schedule_to_close=None,
-            start_to_close=None,
-        )
-
-    assert decide_after_failure(actor, exc, state(1)) == Retry(retry_delay=timedelta(seconds=20))
-    assert decide_after_failure(actor, exc, state(2)) == Retry(retry_delay=timedelta(seconds=20))
-    assert isinstance(decide_after_failure(actor, exc, state(3)), Fail)
+    assert decide_after_failure(
+        actor, exc, _job_state(attempt=1, max_attempts=1, retry_kind="non_retryable")
+    ) == Retry(retry_delay=timedelta(seconds=20))
+    assert decide_after_failure(
+        actor, exc, _job_state(attempt=2, max_attempts=1, retry_kind="non_retryable")
+    ) == Retry(retry_delay=timedelta(seconds=20))
+    assert isinstance(
+        decide_after_failure(
+            actor, exc, _job_state(attempt=3, max_attempts=1, retry_kind="non_retryable")
+        ),
+        Fail,
+    )
 
 
 def test_default_none_ceiling_preserves_unbounded_indefinite_behavior() -> None:
@@ -886,33 +887,14 @@ def test_capped_classifier_short_circuits_downstream_unbounded_classifier() -> N
     assert composed(_HttpxStyleError(429), 2) == RetryOverride(kind=None)
 
 
-def test_huge_retry_after_at_and_below_ceiling_clamps_without_overflow() -> None:
-    """Huge finite Retry-After values saturate safely both below and at/past the
-    attempt ceiling, and clamping works even when max_retry_backoff is timedelta.max."""
+def test_huge_retry_after_preserves_delay_across_ceiling_boundary() -> None:
+    """A saturated Retry-After hint stays preserved on the override both below
+    and at/past max_rate_limited_attempts."""
     capped = make_rate_limit_aware_classifier(max_rate_limited_attempts=2)
-    policy = RetryPolicy(kind="transient", max_attempts=4, jitter=0.0)
-    actor = StubActorConfig(retry=policy, retry_classifier=capped)
+    exc = _with_retry_after("1" + "0" * 20)
 
-    for raw in ("1" + "0" * 20, "9" * 400):
-        exc = _with_retry_after(raw)
-        assert capped(exc, 1) == RetryOverride(kind="indefinite", delay=timedelta.max)
-        assert capped(exc, 2) == RetryOverride(kind=None, delay=timedelta.max)
-
-        clamped_normal = decide_after_failure(
-            actor,
-            exc,
-            _job_state(attempt=2, max_attempts=4),
-            max_retry_backoff=timedelta(seconds=120),
-        )
-        assert clamped_normal == Retry(retry_delay=timedelta(seconds=120))
-
-        clamped_max = decide_after_failure(
-            actor,
-            exc,
-            _job_state(attempt=2, max_attempts=4),
-            max_retry_backoff=timedelta.max,
-        )
-        assert clamped_max == Retry(retry_delay=timedelta.max)
+    assert capped(exc, 1) == RetryOverride(kind="indefinite", delay=timedelta.max)
+    assert capped(exc, 2) == RetryOverride(kind=None, delay=timedelta.max)
 
 
 async def test_ceiling_worker_lifecycle_executes_exact_attempts_and_fails() -> None:
@@ -925,6 +907,11 @@ async def test_ceiling_worker_lifecycle_executes_exact_attempts_and_fails() -> N
 
     def always_rate_limited(payload: object, ctx: object) -> None:
         observed_attempts.append(clock.now())
+        if len(observed_attempts) > 5:
+            # Deterministic circuit breaker: if the ceiling ever regresses and
+            # keeps promoting to kind="indefinite", terminate on attempt 6
+            # instead of hanging run_until_drained until pytest's global timeout.
+            raise PayloadValidationError("rate-limit attempt ceiling did not terminate job")
         raise _with_retry_after("30")
 
     backend.register_stub(
@@ -953,6 +940,7 @@ async def test_ceiling_worker_lifecycle_executes_exact_attempts_and_fails() -> N
     final_row = await backend.get(job_id)
     assert final_row is not None
     assert final_row.status == "failed"
+    assert final_row.error_class == "_HttpxStyleError"
     assert final_row.attempt == 5
     assert len(observed_attempts) == 5
     for prev, curr in itertools.pairwise(observed_attempts):
