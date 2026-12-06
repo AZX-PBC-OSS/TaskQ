@@ -36,11 +36,19 @@ class _FakePool:
         self.name = name
         self.server_version_num = server_version_num
         self.closed = asyncio.Event()
+        self.get_max_size_calls = 0
 
     def acquire(self, timeout: float | None = None) -> Any:
         # The startup and rotation probes read startup metadata, so their
         # checkout settles without adding a statement to these lifecycle tests.
         return pg_capability_checkout(self.server_version_num)
+
+    def get_max_size(self) -> int:
+        # The admin SSE routes read the pool's size face when reserving a
+        # dedicated LISTEN connection; counting the calls makes the route's
+        # per-request pool read observable across a rotation.
+        self.get_max_size_calls += 1
+        return 4
 
     async def close(self) -> None:
         self.closed.set()
@@ -118,12 +126,12 @@ async def test_sighup_rebuilds_the_admin_pool_on_a_fresh_lease(
         async with asyncio.timeout(10):
             async with app.router.lifespan_context(app):
                 assert provider.calls == 1
-                assert app.state.pg_pool is built[0]
+                assert app.state.taskq_pg_pool is built[0]
 
                 os.kill(os.getpid(), signal.SIGHUP)
                 await wait_for(built[0].closed, timeout=5.0)
                 assert provider.calls == 2
-                assert app.state.pg_pool is built[1]
+                assert app.state.taskq_pg_pool is built[1]
                 assert built[1].closed.is_set() is False
             # Shutdown closes the pool that was live at exit, not the one
             # the lifespan started with.
@@ -145,7 +153,7 @@ async def test_rotation_cadence_is_derived_from_the_granted_lease(
             async with app.router.lifespan_context(app):
                 await wait_for(built[0].closed, timeout=5.0)
                 assert provider.calls >= 2
-                assert app.state.pg_pool is not built[0]
+                assert app.state.taskq_pg_pool is not built[0]
 
     armed = [e for e in logs if e["event"] == "ui-credential-rotation-armed"]
     assert len(armed) == 1
@@ -202,7 +210,7 @@ async def test_a_failed_rebuild_leaves_the_live_pool_serving(
                 # it has logged and gone back to waiting.
                 for _ in range(20):
                     await asyncio.sleep(0)
-                assert app.state.pg_pool is built[0]
+                assert app.state.taskq_pg_pool is built[0]
                 assert built[0].closed.is_set() is False
     entry = next(e for e in logs if e["event"] == "credentials-reload-failed")
     assert entry["error_type"] == "RuntimeError"
@@ -231,11 +239,47 @@ async def test_a_below_floor_rebuild_is_closed_and_never_published(
                 await wait_for(replacement.closed, timeout=5.0)
                 for _ in range(20):
                     await asyncio.sleep(0)
-                assert app.state.pg_pool is built[0]
+                assert app.state.taskq_pg_pool is built[0]
                 assert built[0].closed.is_set() is False
 
     entry = next(e for e in logs if e["event"] == "credentials-reload-failed")
     assert entry["error_type"] == "UnsupportedPostgresVersionError"
+
+
+async def test_admin_routes_read_the_rotated_pool_through_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An admin route resolves its pool per request from
+    ``app.state.taskq_pg_pool``: after a rotation the route reads the
+    replacement pool — the one live reference, with no legacy mirror to
+    drift out of sync."""
+    import httpx
+
+    provider = _LeaseProvider(lease_duration=None)
+    factory = _lease_factory(provider, configured=3600.0)
+    built, create_pool = _pools()
+    app = _capture_ui_app(monkeypatch, factory)
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        async with asyncio.timeout(10):
+            async with app.router.lifespan_context(app):
+                os.kill(os.getpid(), signal.SIGHUP)
+                await wait_for(built[0].closed, timeout=5.0)
+                assert app.state.taskq_pg_pool is built[1]
+
+                # The route's own read: HEAD on the admin SSE feed runs the
+                # handler — the SSE slot acquire and the per-request pool
+                # resolution — and short-circuits the body. The replacement
+                # pool must be the one the handler touched.
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    head = await client.head("/admin/sse/queues")
+                assert head.status_code == 200
+    assert built[1].get_max_size_calls >= 1, (
+        "the admin route did not read the rotated pool from app.state.taskq_pg_pool"
+    )
+    assert built[0].get_max_size_calls == 0, "the route must not read the pre-rotation pool"
 
 
 # ── Provider lifecycle ────────────────────────────────────────────────

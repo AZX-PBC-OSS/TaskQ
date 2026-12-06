@@ -178,7 +178,8 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
             redis_client = aioredis.from_url(str(settings.redis_url))
             stack.push_async_callback(redis_client.aclose)
 
-        application.state.redis_client = redis_client
+        # The host's own pool handle (host routes below read it); TaskQ's
+        # admin state is wired exclusively through setup_admin_state below.
         application.state.pg_pool = pg_pool
 
         tq = await stack.enter_async_context(
@@ -190,12 +191,10 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
         )
         application.state.tq = tq
 
-        # the drive loop's task + the mounted WorkflowApp — the admin's typed
-        # resolve/deliver doors validate through it (no untyped deliver surface
-        # ships).
+        # the drive loop's task; the mounted WorkflowApp rides the admin
+        # bundle below
         from examples.workflows import drive_loop, wf_app
 
-        application.state.workflow_app = wf_app
         drive_task = asyncio.create_task(drive_loop(pg_pool, settings.schema_name))
         # Task.cancel is a sync method (it returns bool) — pushed as a
         # sync callback. push_async_callback would await the bool at
@@ -207,6 +206,8 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
         # The Backend the client built reaches the admin router too: without
         # it the admin UI's backend-mediated mutation buttons (job cancel,
         # job retry, schedule run-now) render but every one answers 503.
+        # workflow_app is the admin's typed resolve/deliver door (no
+        # untyped deliver surface ships).
         admin_bundle = create_router(
             pg_pool,
             schema=settings.schema_name,

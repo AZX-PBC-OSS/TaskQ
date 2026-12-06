@@ -550,7 +550,9 @@ _SERIES_LABELS: dict[str, frozenset[str]] = {
     "taskq_jobs_scheduled_horizon_seconds": frozenset(),
     "taskq_ratelimit_bucket_tokens": frozenset({"bucket", "kind"}),
     "taskq_admin_sse_connections": frozenset({"topic", "surface"}),
-    "taskq_admin_sse_rejections_total": frozenset({"topic", "surface"}),
+    "taskq_admin_sse_rejections_total": frozenset({"topic", "surface", "reason"}),
+    "taskq_admin_sse_listen_connections": frozenset({"topic"}),
+    "taskq_admin_sse_listen_degradations_total": frozenset({"topic", "reason"}),
     "taskq_jobs_cancels_actored_total": frozenset({"actor"}),
     "taskq_jobs_stranded": frozenset({"actor", "reason"}),
     # The armed-barrier pair: fleet-level, label-free, sampled on every worker.

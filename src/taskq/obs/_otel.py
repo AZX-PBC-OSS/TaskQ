@@ -76,6 +76,9 @@ an operator cancel outlasting its graces and never a consumer outcome.
 __all__ = [
     "INSTRUMENTATION_NAME",
     "ConsumedOutcome",
+    "SseListenDegradationReason",
+    "SseRejectionReason",
+    "SseSurface",
     "StrandedReason",
     "TimeoutKind",
     "clear_run_reservations_cache",
@@ -119,6 +122,9 @@ __all__ = [
     "record_reservation_reclaim_heal_failure",
     "record_sse_connection_closed",
     "record_sse_connection_opened",
+    "record_sse_listen_closed",
+    "record_sse_listen_degraded",
+    "record_sse_listen_opened",
     "record_sse_rejection",
     "record_sub_enqueue_failure",
     "record_sweep_timeout",
@@ -4223,40 +4229,67 @@ def record_error_reporter_failure(reporter_type: str) -> None:
 
 # ── Admin SSE health ──────────────────────────────────────────────────
 #
-# The SSE endpoints cap concurrency with per-topic semaphores and answer
-# 429 past the cap, but none of that reached a scrape: 55 open streams
-# and 5 rejections were invisible in metrics (the cap's only trace was a
-# client-side error). Two instruments, both recorded in the admin
-# process (the one that serves the streams), so they are exported on the
+# The SSE endpoints cap concurrency and fail fast past the cap, but none of
+# that reached a scrape: 55 open streams and 5 rejections were invisible in
+# metrics (the cap's only trace was a client-side error). The instruments are
+# recorded in the admin process (the one that serves the streams), so they are
+# exported on the
 # admin's own /jobs/health/metrics — a worker scrape never carries them.
 #
 # Cardinality: ``surface`` is the closed two-value enum {admin, progress}
 # (the admin topic stream, the per-job progress stream). ``topic`` is the
-# closed enum from source: the admin endpoint validates its topic against
-# the fixed four-value vocabulary (queues/jobs/workers/history) and 400s
-# anything else before the semaphore lookup, and the progress stream's
-# topic is its one constant family key (progress-stream). No
-# caller-supplied string reaches a label, so the series set is bounded
-# at (2 surfaces x 5 topics) by construction.
+# closed eight-value vocabulary below: the admin endpoint validates its
+# state-feed topic before the semaphore lookup, and the other endpoint
+# families pass fixed constants. No caller-supplied string reaches a label,
+# so the series set is bounded at 2 surfaces x (8 topics + overflow).
 
 
 type SseSurface = Literal["admin", "progress"]
 """Which SSE endpoint family a connection or rejection belongs to.
 
-``admin`` is the admin UI's ``/sse/{topic}`` state_change stream;
-``progress`` is the per-job progress stream. A closed enum, never
-caller-supplied text.
+``admin`` is the admin UI's SSE endpoints (the ``/sse/{topic}`` state feed,
+the flow progress stream, the workflow run stream); ``progress`` is the
+per-job progress stream. A closed enum, never caller-supplied text.
 """
 
-_SSE_TOPICS: frozenset[str] = frozenset({"queues", "jobs", "workers", "history", "progress-stream"})
-"""The closed topic vocabulary: the admin endpoint's own 400-guarded
-four values (``web/admin/sse.py``'s ``_valid_topics``) plus the progress
-stream's one family key (the constant ``web/progress.py`` passes
-``acquire_sse_slot``). Enforced AT the instrument — a topic string from
-outside the vocabulary collapses onto the fixed ``_other_`` value, the
-``_bounded_queue`` mechanism — so the shared ``acquire_sse_slot``
-helper's family key (any string by signature, one constant in
-production) can never grow the label set."""
+type SseRejectionReason = Literal["sse_cap", "listen_cap", "pool_saturated"]
+"""Why an SSE connection attempt was refused: the process-wide SSE permit
+budget was full (``sse_cap``), the pool's dedicated LISTEN budget was full
+(``listen_cap``), or the pool itself had no capacity to spare for a LISTEN
+connection (``pool_saturated`` — which is also what a ``max_size=1`` pool
+maps to: it cannot spare a dedicated LISTEN connection at all). A closed
+enum, never caller-supplied text.
+"""
+
+type SseListenDegradationReason = Literal["listen_cap", "pool_saturated"]
+"""Why a stream degraded to short-lived polling instead of holding a
+dedicated LISTEN connection: the same two pool-side causes as the
+rejection reasons minus the SSE-cap one (a full SSE cap rejects the
+request outright rather than degrading it). A closed enum.
+"""
+
+_SSE_TOPICS: frozenset[str] = frozenset(
+    {
+        "queues",
+        "jobs",
+        "workers",
+        "history",
+        "holds",
+        "progress-stream",
+        "flow-progress-stream",
+        "wf-run-stream",
+    }
+)
+"""The closed topic vocabulary: every topic the four SSE endpoint families
+pass their permit helpers — the admin state feed's 400-guarded values
+(``web/admin/sse.py``'s ``_valid_topics``, holds included), the flow
+progress stream and the workflow run stream (the admin router's other two
+SSE endpoints), and the per-job progress stream's one family key. Enforced
+AT the instrument — a topic string from outside the vocabulary collapses
+onto the fixed ``_other_`` value, the ``_bounded_queue`` mechanism — so
+the shared ``acquire_sse_slot`` helper's family key (any string by
+signature, one constant per endpoint in production) can never grow the
+label set."""
 
 _SSE_TOPIC_OVERFLOW: str = "_other_"
 
@@ -4267,21 +4300,16 @@ def _bounded_sse_topic(topic: str) -> str:
     return topic if topic in _SSE_TOPICS else _SSE_TOPIC_OVERFLOW
 
 
-def _sse_cache_rebind(
-    cache: dict[tuple[str, str], int], surface: str, topic: str, delta: int
-) -> dict[tuple[str, str], int]:
-    """Compute the next SSE-connection level for *(surface, topic)*.
+def _rebound_level[K](cache: dict[K, int], key: K, delta: int) -> dict[K, int]:
+    """Compute the next level for *key*: rebind, never write in place.
 
-    Rebind, never write in place: the OTel reader thread iterates the
-    cache from the gauge callback while this runs on the event-loop
-    thread (the copy-on-write discipline every gauge cache in this
-    module follows). Both writers are event-loop coroutines, so the
-    read-modify-write cannot interleave; a level that drops to zero
-    leaves the series, not a frozen zero, matching every other
-    population gauge here. The topic is admitted through the closed
-    vocabulary before the key is formed.
+    The OTel reader thread iterates the cache from a gauge callback while
+    the recorders run on the event-loop thread (the copy-on-write
+    discipline every population gauge in this module follows). A level
+    that drops to zero leaves the series, not a frozen zero, and a level
+    that would drop below zero clamps at zero: a double close is a caller
+    bug, never a negative level.
     """
-    key = (surface, _bounded_sse_topic(topic))
     level = cache.get(key, 0) + delta
     if level < 0:
         # A double close is a caller bug, never a negative level: clamp
@@ -4293,6 +4321,19 @@ def _sse_cache_rebind(
     else:
         merged.pop(key, None)
     return merged
+
+
+def _sse_cache_rebind(
+    cache: dict[tuple[str, str], int], surface: str, topic: str, delta: int
+) -> dict[tuple[str, str], int]:
+    """Compute the next SSE-connection level for *(surface, topic)*.
+
+    Both writers are event-loop coroutines, so the read-modify-write
+    cannot interleave (see :func:`_rebound_level` for the shared
+    copy-on-write and zero-clamp discipline). The topic is admitted
+    through the closed vocabulary before the key is formed.
+    """
+    return _rebound_level(cache, (surface, _bounded_sse_topic(topic)), delta)
 
 
 _sse_connections_cache: dict[tuple[str, str], int] = {}
@@ -4331,12 +4372,13 @@ _sse_connections_gauge = get_meter().create_observable_gauge(
     name="taskq.admin.sse.connections",
     description=(
         "SSE streams currently open, per (topic, surface). surface is the "
-        "closed enum 'admin' (the admin UI's /sse/{topic} stream) or "
-        "'progress' (the per-job progress stream); topic is the closed "
-        "vocabulary the endpoints validate before the slot lookup "
-        "(queues/jobs/workers/history for admin, the one constant "
-        "progress-stream family key for progress). Recorded in the "
-        "process that serves the streams, so this series is exported on "
+        "closed enum 'admin' (the admin UI's SSE endpoints) or 'progress' "
+        "(the per-job progress stream); topic is the closed vocabulary the "
+        "endpoints validate before the slot lookup (queues/jobs/workers/"
+        "history/holds for the state feed, flow-progress-stream and "
+        "wf-run-stream for the admin router's other SSE endpoints, and the "
+        "one constant progress-stream family key for progress). Recorded in "
+        "the process that serves the streams, so this series is exported on "
         "the admin's /jobs/health/metrics and never on a worker scrape. "
         "A value pinned at the configured cap with "
         "taskq.admin.sse.rejections_total rising is SSE saturation."
@@ -4346,30 +4388,120 @@ _sse_connections_gauge = get_meter().create_observable_gauge(
 )
 
 
-def record_sse_rejection(surface: SseSurface, topic: str) -> None:
-    """Count one SSE connection refused at the cap (the 429 site).
+def record_sse_rejection(
+    surface: SseSurface, topic: str, *, reason: SseRejectionReason = "sse_cap"
+) -> None:
+    """Count one SSE connection attempt refused at a capacity boundary.
 
-    Called from the two 429 sites (the admin topic endpoint's inline
-    cap check, and the shared ``acquire_sse_slot`` helper the progress
-    stream uses). Same closed label vocabulary as the connections
-    gauge, so the two join: rejections rising beside connections pinned
-    at the cap is saturation; rejections alone is a burst the cap
-    absorbed.
-    Respects ``_otel_enabled``, no-op when False.
+    *reason* separates the three refusal causes operators act on
+    differently: ``sse_cap`` is the process-wide SSE permit budget (HTTP
+    503 with ``Retry-After`` on the admin surface, HTTP 429 on the
+    progress surface), ``listen_cap`` is the pool's dedicated LISTEN
+    budget, and ``pool_saturated`` is the pool itself having no capacity
+    to spare for a LISTEN connection (including a ``max_size=1`` pool,
+    which cannot spare one at all). Called from the shared
+    ``acquire_sse_slot`` / ``acquire_pool_listen_slot`` helpers. Same
+    closed label vocabulary as the connections gauge, so the two join:
+    rejections rising beside connections pinned at the cap is saturation;
+    rejections alone is a burst the cap absorbed. Respects
+    ``_otel_enabled``, no-op when False.
     """
     if not _otel_enabled:
         return
     _lazy_counter(
         "taskq.admin.sse.rejections",
         description=(
-            "SSE connection attempts refused because the topic's "
-            "connection cap was already held (HTTP 429). Attributes: "
-            "topic, surface (the same closed enums as "
-            "taskq.admin.sse.connections, so the two join). The other "
-            "half of the saturation signature: connections pinned at "
-            "the configured cap beside a rising rejection rate."
+            "SSE connection attempts refused at a capacity boundary, by "
+            "cause. Attributes: topic, surface (the same closed enums as "
+            "taskq.admin.sse.connections, so the two join), and reason — "
+            "sse_cap (the process-wide SSE permit budget), listen_cap (the "
+            "pool's dedicated LISTEN budget), or pool_saturated (no pool "
+            "capacity for a LISTEN connection). The other half of the "
+            "saturation signature: connections pinned at the configured "
+            "cap beside a rising rejection rate."
         ),
-    ).add(1, {"topic": _bounded_sse_topic(topic), "surface": surface})
+    ).add(1, {"topic": _bounded_sse_topic(topic), "surface": surface, "reason": reason})
+
+
+# ── The dedicated LISTEN occupancy gauge and its degradation counter ────
+#
+# The pool-side twin of the connections gauge: how many dedicated PG LISTEN
+# connections the SSE streams currently hold (taskq.admin.sse.listen_
+# connections, one attribute — the same closed topic vocabulary) and how
+# often streams degraded to short-lived polling instead (taskq.admin.sse.
+# listen_degradations, attributes topic and reason). Occupancy at the
+# pool's LISTEN budget (max_size // 2) beside a rising listen_cap
+# rejection rate is the LISTEN-side saturation signature; a degradation
+# count with quiet rejections is a fleet quietly losing its live feeds.
+
+_sse_listen_cache: dict[str, int] = {}
+
+
+def record_sse_listen_opened(topic: str) -> None:
+    """Record one dedicated LISTEN connection taken (the level gauge's +1).
+
+    Called by ``acquire_pool_listen_slot`` after the LISTEN permit is
+    held, so the gauge and the permit budget move together; the close is
+    recorded at the same site the permit is released
+    (``record_sse_listen_closed``).
+    """
+    global _sse_listen_cache
+    _sse_listen_cache = _rebound_level(_sse_listen_cache, _bounded_sse_topic(topic), +1)
+
+
+def record_sse_listen_closed(topic: str) -> None:
+    """Record one dedicated LISTEN connection released (the level gauge's -1)."""
+    global _sse_listen_cache
+    _sse_listen_cache = _rebound_level(_sse_listen_cache, _bounded_sse_topic(topic), -1)
+
+
+def _observe_sse_listen_connections(options: CallbackOptions) -> Iterable[Observation]:
+    for topic, count in _sse_listen_cache.items():
+        yield Observation(count, {"topic": topic})
+
+
+_sse_listen_gauge = get_meter().create_observable_gauge(
+    name="taskq.admin.sse.listen_connections",
+    description=(
+        "Dedicated PostgreSQL LISTEN connections currently held by SSE "
+        "streams, per topic (the same closed vocabulary as "
+        "taskq.admin.sse.connections). The pool caps dedicated LISTEN "
+        "connections at half its size, so a value pinned at max_size // 2 "
+        "with taskq.admin.sse.rejections_total{reason='listen_cap'} rising "
+        "is LISTEN-side saturation. Recorded in the process that serves "
+        "the streams."
+    ),
+    unit="1",
+    callbacks=[_observe_sse_listen_connections],
+)
+
+
+def record_sse_listen_degraded(topic: str, *, reason: SseListenDegradationReason) -> None:
+    """Count one stream degrading to short-lived polling instead of holding
+    a dedicated LISTEN connection.
+
+    A degradation is not a rejection: the stream still serves, but on
+    bounded pool checkouts per tick instead of a LISTEN feed — the
+    operator-side signal that live updates are quietly slower, which no
+    rejection or 5xx ever surfaces. *reason* is ``listen_cap`` or
+    ``pool_saturated``, the two pool-side causes. Respects
+    ``_otel_enabled``, no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _lazy_counter(
+        "taskq.admin.sse.listen_degradations",
+        description=(
+            "SSE streams that degraded to short-lived polling instead of "
+            "holding a dedicated LISTEN connection, by cause. Attributes: "
+            "topic (the closed vocabulary shared with taskq.admin.sse."
+            "connections) and reason — listen_cap (the pool's LISTEN "
+            "budget was full) or pool_saturated (the pool had no capacity "
+            "to spare). The stream still serves, so no rejection is "
+            "counted; this counter is the only visible trace of live "
+            "updates quietly slowing down."
+        ),
+    ).add(1, {"topic": _bounded_sse_topic(topic), "reason": reason})
 
 
 # ── The workflow deps factory lifecycle ────────────────────────────────

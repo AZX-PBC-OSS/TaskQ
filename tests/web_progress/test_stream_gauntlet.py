@@ -48,6 +48,7 @@ from sse_starlette.event import ServerSentEvent
 
 import taskq.web.progress as progress_mod
 from taskq.constants import progress_channel
+from taskq.obs import record_sse_connection_closed
 from taskq.progress._events import ProgressEvent
 from taskq.web._sse_limit import acquire_sse_slot
 from taskq.web.progress import (
@@ -216,7 +217,11 @@ async def test_hung_broker_read_raises_fail_visible_and_releases_everything(
     assert pubsub.closed
     assert slot.locked() is False, "the SSE slot must be released on the raise"
     # The cap is a live budget again, not a slot burned for process life.
-    await acquire_sse_slot("progress-stream", 1)
+    # Return the proof's own permit and gauge sample so this test is isolated
+    # from later users of the process-global progress budget.
+    recovered_slot = await acquire_sse_slot("progress-stream", 1)
+    recovered_slot.release()
+    record_sse_connection_closed("progress", "progress-stream")
 
 
 # ── Gauntlet 2: the proxy-lying envelopes (malformed, discard + survive) ─

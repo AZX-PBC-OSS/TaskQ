@@ -1877,7 +1877,7 @@ explicit+DI co-presence likewise)
 → the module-level `registry` singleton (the backwards-compatible default).
 Actor-declared primitive instances are collected into the resolved registry
 at bootstrap before `validate()` runs. The admin app mirrors the same default
-via `create_router(..., rate_limit_registry=)` → `app.state.rate_limit_registry`
+via `create_router(..., rate_limit_registry=)` → `app.state.taskq_rate_limit_registry`
 → `Depends(get_rl_registry)`. Keyed idle-eviction sweeps run on every
 worker's own registry (not leader-gated) since eviction is process-local
 bookkeeping.

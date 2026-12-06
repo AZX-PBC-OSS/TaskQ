@@ -843,6 +843,58 @@ turns a live run into a wedged one.
 
 ---
 
+## Embedded admin `app.state` keys are namespaced (`taskq_*`)
+
+The admin UI's router factories read everything they need from
+**namespaced** `app.state` keys — `app.state.taskq_settings`,
+`app.state.taskq_pg_pool`, `app.state.taskq_schema`, and so on — so
+embedding the TaskQ admin UI inside a host FastAPI app never clobbers
+generic host state like `app.state.settings` or `app.state.templates`.
+`create_router(...)` builds the bundle and `setup_admin_state(app, bundle)`
+(lifespan time, before the first request) writes those keys; the
+un-namespaced legacy keys (`app.state.pg_pool`, `app.state.settings`, …)
+still work as a fallback so hand-assembled apps keep running.
+
+**Migrating manual legacy wiring to the bundle.** If your lifespan sets
+`app.state.settings = TaskQSettings(...)`, `app.state.pg_pool`,
+`app.state.schema`, `app.state.templates`, `app.state.rate_limit_registry`,
+`app.state.actor_fire_policies` or `app.state.workflow_app` by hand, move
+those values into the corresponding `create_router(...)` arguments and call
+`setup_admin_state`:
+
+```python
+admin_bundle = create_router(
+    pg_pool,
+    schema=settings.schema_name,
+    redis_client=redis_client,
+    base_path="/taskq",
+    rate_limit_registry=rl_registry,  # was app.state.rate_limit_registry
+    actor_fire_policies=policies,  # was app.state.actor_fire_policies
+    workflow_app=wf_app,  # was app.state.workflow_app
+    backend=tq.backend,
+)
+setup_admin_state(app, admin_bundle)
+app.include_router(admin_bundle.router, prefix="/taskq")
+```
+
+From that call on, the admin routes read **only** the `taskq_*` names. A
+host that still carries TaskQ-typed values on the legacy keys gets one
+structured startup warning, `admin-state-legacy-keys-shadowed`, naming the
+shadowed keys: writes to the legacy keys after that point silently do
+nothing, which is exactly what the warning exists to say. A host's own
+objects on the same key names (its own settings class, its own pool
+handle) never warn — only TaskQ-typed values do.
+
+**Migrating host code that reads TaskQ state.** Host routes or middleware
+that read the admin's state should read the namespaced keys
+(`request.app.state.taskq_pg_pool`, `request.app.state.taskq_schema`, …).
+Reading the legacy keys keeps working only while nothing has called
+`setup_admin_state`; afterwards the `taskq_*` keys are authoritative.
+`taskq ui serve` publishes its live pool reference as
+`app.state.taskq_pg_pool` and replaces it in place on every credential
+rotation — reading that key per request keeps host-side health probes on
+the live pool across rotations.
+
 ## Breaking import path changes
 
 ### `taskq.worker.actor_config` → `taskq.actor_config`

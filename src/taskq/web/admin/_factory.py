@@ -41,6 +41,7 @@ from taskq.web.admin._constants import (
     STATUS_TEXT_CLASSES,
 )
 from taskq.web.admin._pool_backend import AdminReadBackend, read_backend_over_pool
+from taskq.web.admin._state import resolve_state_attr, resolve_state_optional
 from taskq.web.admin.auth._session import current_sso_logout_token
 
 logger = structlog.get_logger("taskq.web.admin")
@@ -230,20 +231,6 @@ async def get_realtime_mode(
 _STATIC_DIR: Path = Path(__file__).resolve().parent.parent / "static"
 
 
-def _resolve_state_attr(state: Any, namespaced: str, legacy: str) -> Any:
-    """Read TaskQ's namespaced ``app.state`` key, falling back to the legacy key only when absent."""
-    if hasattr(state, namespaced):
-        return getattr(state, namespaced)
-    return getattr(state, legacy)
-
-
-def _resolve_state_optional(state: Any, namespaced: str, legacy: str, default: Any = None) -> Any:
-    """Read an optional TaskQ-namespaced ``app.state`` key with legacy fallback when absent."""
-    if hasattr(state, namespaced):
-        return getattr(state, namespaced)
-    return getattr(state, legacy, default)
-
-
 def get_pg_pool(request: Request) -> asyncpg.Pool:
     """Dependency: yields the asyncpg pool from ``app.state``.
 
@@ -252,7 +239,7 @@ def get_pg_pool(request: Request) -> asyncpg.Pool:
     through :func:`get_admin_pool` instead, whose every checkout is
     bounded.
     """
-    pool: asyncpg.Pool = _resolve_state_attr(request.app.state, "taskq_pg_pool", "pg_pool")
+    pool: asyncpg.Pool = resolve_state_attr(request.app.state, "taskq_pg_pool", "pg_pool")
     return pool
 
 
@@ -304,7 +291,7 @@ async def _refresh_clock_offset(
 
 def get_backend(request: Request) -> Backend | None:
     """Dependency: yields the Backend from ``app.state`` if configured."""
-    return _resolve_state_optional(request.app.state, "taskq_backend", "backend", None)
+    return resolve_state_optional(request.app.state, "taskq_backend", "backend", None)
 
 
 class ActorFirePolicyLike(Protocol):
@@ -331,7 +318,7 @@ def get_actor_fire_policies(request: Request) -> Mapping[str, ActorFirePolicyLik
     ``setup_admin_state`` always sets the namespaced key; the fallback keeps
     hand-assembled ``app.state`` setups working identically.
     """
-    return _resolve_state_optional(
+    return resolve_state_optional(
         request.app.state, "taskq_actor_fire_policies", "actor_fire_policies", None
     )
 
@@ -343,7 +330,7 @@ def get_rl_registry(request: Request) -> RateLimitRegistry:
     singleton). The fallback keeps hand-assembled ``app.state`` setups working
     with the module singleton. Internal, deliberately not exported.
     """
-    rl: RateLimitRegistry | None = _resolve_state_optional(
+    rl: RateLimitRegistry | None = resolve_state_optional(
         request.app.state, "taskq_rate_limit_registry", "rate_limit_registry", None
     )
     return rl if rl is not None else _rl_singleton
@@ -357,7 +344,7 @@ def get_schema(request: Request) -> str:
     runtime mutation of ``app.state.taskq_schema`` (or legacy
     ``app.state.schema``) cannot reach SQL interpolation.
     """
-    s: str = _resolve_state_attr(request.app.state, "taskq_schema", "schema")
+    s: str = resolve_state_attr(request.app.state, "taskq_schema", "schema")
     if not _IDENT_RE.match(s):
         raise HTTPException(status_code=500, detail="invalid schema configuration")
     return s
@@ -388,14 +375,14 @@ def get_read_backend(
     configured: Backend | None = get_backend(request)
     if configured is not None:
         return configured
-    cached: AdminReadBackend | None = _resolve_state_optional(
+    cached: AdminReadBackend | None = resolve_state_optional(
         request.app.state, "taskq_pool_backend", "pool_backend", None
     )
     if cached is not None:
         return cached
     app = request.app
     built = read_backend_over_pool(
-        lambda: _resolve_state_attr(app.state, "taskq_pg_pool", "pg_pool"),
+        lambda: resolve_state_attr(app.state, "taskq_pg_pool", "pg_pool"),
         schema=schema,
         acquire_timeout=settings.admin_acquire_timeout,
     )
@@ -409,14 +396,12 @@ def get_workflow_app(request: Request) -> Any | None:
     Falls back to ``None`` when no workflow definitions were mounted — the
     doors answer their honest 501 residual.
     """
-    return _resolve_state_optional(request.app.state, "taskq_workflow_app", "workflow_app", None)
+    return resolve_state_optional(request.app.state, "taskq_workflow_app", "workflow_app", None)
 
 
 def get_redis_client(request: Request) -> Any | None:
     """Dependency: yields the redis client from ``app.state``."""
-    client: Any | None = _resolve_state_attr(
-        request.app.state, "taskq_redis_client", "redis_client"
-    )
+    client: Any | None = resolve_state_attr(request.app.state, "taskq_redis_client", "redis_client")
     return client
 
 
@@ -436,7 +421,7 @@ def get_session_verifier(request: Request) -> Callable[[Request], Awaitable[bool
 
 def get_templates(request: Request) -> Environment:
     """Dependency: yields the Jinja2 Environment from ``app.state``."""
-    env: Environment = _resolve_state_attr(request.app.state, "taskq_templates", "templates")
+    env: Environment = resolve_state_attr(request.app.state, "taskq_templates", "templates")
     return env
 
 
@@ -449,7 +434,7 @@ async def get_realtime_ctx(
 
 def get_base_path(request: Request) -> str:
     """Dependency: yields the admin UI base path from ``app.state``."""
-    s: str = _resolve_state_attr(request.app.state, "taskq_base_path", "base_path")
+    s: str = resolve_state_attr(request.app.state, "taskq_base_path", "base_path")
     return s
 
 
@@ -741,6 +726,33 @@ class AdminBundle:
     session_verifier: Callable[[Request], Awaitable[bool]] | None = None
 
 
+def _legacy_taskq_keys_being_shadowed(state: Any, bundle: AdminBundle) -> list[str]:
+    """The un-namespaced ``app.state`` attributes that carry TaskQ-typed
+    values and are about to be shadowed by ``setup_admin_state``.
+
+    Type-narrowed per key, never name-only: a host's own settings object,
+    its own pool, or its own registry on a legacy key is foreign state the
+    admin never reads and must not warn about — only attributes that are
+    actually TaskQ's (or that duplicate an optional the bundle does not
+    carry) are the host's old manual wiring, silently ignored once the
+    ``taskq_*`` keys are written.
+    """
+    shadowed: list[str] = []
+    if isinstance(getattr(state, "settings", None), TaskQSettings):
+        shadowed.append("settings")
+    if isinstance(getattr(state, "backend", None), Backend):
+        shadowed.append("backend")
+    if isinstance(getattr(state, "rate_limit_registry", None), RateLimitRegistry):
+        shadowed.append("rate_limit_registry")
+    if getattr(state, "actor_fire_policies", None) is not None and (
+        bundle.actor_fire_policies is None
+    ):
+        shadowed.append("actor_fire_policies")
+    if getattr(state, "workflow_app", None) is not None and bundle.workflow_app is None:
+        shadowed.append("workflow_app")
+    return shadowed
+
+
 def setup_admin_state(app: _AppLike, bundle: AdminBundle) -> None:
     """Populate TaskQ-namespaced ``app.state`` attributes from *bundle*.
 
@@ -749,6 +761,14 @@ def setup_admin_state(app: _AppLike, bundle: AdminBundle) -> None:
     names (such as ``app.state.taskq_settings`` and ``app.state.taskq_pg_pool``)
     so embedding TaskQ admin inside a host FastAPI app never clobbers generic
     host state like ``app.state.settings`` or ``app.state.templates``.
+
+    When *app.state* already carries TaskQ-typed values on the legacy
+    un-namespaced keys (a host upgraded from the old manual wiring — see
+    ``docs/guides/upgrading.md``), one structured startup warning names the
+    shadowed keys: the admin routes read only the ``taskq_*`` names, so
+    writes to the legacy keys after this call silently do nothing. Foreign
+    host state on the same key names never warns — only TaskQ-typed values
+    do.
 
     This also installs the admin error handlers on the host app:
     the Postgres-connection failure family becomes a 503 (the JSON
@@ -760,6 +780,20 @@ def setup_admin_state(app: _AppLike, bundle: AdminBundle) -> None:
     ``/jobs/count``, ``/sse/*``) always keep JSON, and a host route
     outside the admin base path is never touched.
     """
+    shadowed = _legacy_taskq_keys_being_shadowed(app.state, bundle)
+    if shadowed:
+        logger.warning(
+            "admin-state-legacy-keys-shadowed",
+            keys=shadowed,
+            detail=(
+                "app.state carries TaskQ values on un-namespaced legacy keys that "
+                "the taskq_* keys now shadow: the admin routes read only the "
+                "taskq_* names, so updates written to the legacy keys from here "
+                "on silently do nothing. Wire the values through create_router(...) "
+                "and setup_admin_state and read app.state.taskq_* instead "
+                "(docs/guides/upgrading.md has both migration directions)."
+            ),
+        )
     app.state.taskq_pg_pool = bundle.pg_pool
     app.state.taskq_schema = bundle.schema
     app.state.taskq_redis_client = bundle.redis_client
@@ -1043,6 +1077,25 @@ def create_router(
     the re-check; otherwise the admin ``/sse/{topic}`` streams authenticate
     once at subscribe with no mid-stream re-check, and a one-per-router
     ``admin-sse-no-session-verifier`` warning fires at startup.
+
+    ``include_in_schema`` (default ``False``) controls whether this router's
+    routes appear in the host app's OpenAPI schema. It covers the admin
+    routes and the nested progress routes this router mounts; the SSO
+    routes are governed by the same parameter on ``create_oidc_auth()`` /
+    ``create_saml_auth()``. Streaming endpoints make poor codegen targets
+    (the SSE wire shape is not expressible as a JSON schema, and the GET/HEAD
+    route pairs emit duplicate-operation warnings in some tooling), so the
+    default keeps the schema clean; pass ``True`` only when an API explorer
+    needs to discover the routes. The standalone ``taskq ui serve`` passes no
+    override, so its admin and SSO routes stay out of the schema.
+
+    ``redirect_bare_prefix`` (default ``False``) registers a GET route on
+    the empty sub-path so a request for the bare mount prefix itself —
+    ``/admin`` with no trailing slash, which Starlette would otherwise
+    404 because the router's own root route only serves ``/admin/`` —
+    answers a 307 redirect to ``{base_path}/`` that preserves the query
+    string. Requires ``base_path`` to be set, and the prefix is validated
+    (same-origin relative path) before any redirect is built from it.
     """
     require_schema(schema)
 

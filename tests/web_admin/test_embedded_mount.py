@@ -17,6 +17,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
+import structlog.types
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import HTMLResponse
 from fastapi.testclient import TestClient
@@ -116,6 +117,74 @@ def test_host_setting_app_state_after_setup_admin_state_does_not_affect_taskq(
     assert app.state.settings.app_name == "post-setup"
 
 
+def test_setup_admin_state_warns_once_naming_shadowed_legacy_taskq_keys(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_pool: _StubPool,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A host upgraded from the old manual wiring carries TaskQ-typed values
+    on the un-namespaced keys; ``setup_admin_state`` shadows them with its
+    ``taskq_*`` keys and must say so once, naming the keys — the admin reads
+    only the ``taskq_*`` names, so writes to the legacy keys silently stop
+    mattering from that call on."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    import time
+
+    from taskq.ratelimit.registry import RateLimitRegistry
+    from taskq.testing import InMemoryBackend
+
+    class _MonotonicClock:
+        def monotonic(self) -> float:
+            return time.monotonic()
+
+        def time(self) -> float:
+            return time.time()
+
+    app = FastAPI()
+    app.state.settings = TaskQSettings.load()
+    app.state.backend = InMemoryBackend(clock=_MonotonicClock())
+    app.state.rate_limit_registry = RateLimitRegistry()
+    app.state.actor_fire_policies = {"billing": object()}
+    app.state.workflow_app = object()
+
+    bundle = create_router(stub_pool, base_path="/taskq")  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    setup_admin_state(app, bundle)
+
+    shadowed = [e for e in structlog_capture if e["event"] == "admin-state-legacy-keys-shadowed"]
+    assert len(shadowed) == 1, (
+        f"exactly one shadowing warning expected, saw {len(shadowed)}: "
+        f"{[e.get('keys') for e in shadowed]}"
+    )
+    assert set(shadowed[0]["keys"]) == {
+        "settings",
+        "backend",
+        "rate_limit_registry",
+        "actor_fire_policies",
+        "workflow_app",
+    }
+
+
+def test_setup_admin_state_does_not_warn_for_foreign_host_state(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_pool: _StubPool,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A host's own settings object, pool, and templates on the legacy key
+    names are foreign state the admin never reads: no shadowing warning,
+    ever — the warning is for TaskQ-typed values only."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    app = FastAPI()
+    app.state.settings = _HostSettings()
+    app.state.pg_pool = object()  # the host's own pool handle (examples/app.py's shape)
+    app.state.templates = object()
+    app.state.backend = object()
+
+    bundle = create_router(stub_pool, base_path="/taskq")  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    setup_admin_state(app, bundle)
+
+    assert not [e for e in structlog_capture if e["event"] == "admin-state-legacy-keys-shadowed"]
+
+
 def test_legacy_manual_app_state_fallback_when_taskq_keys_absent(
     monkeypatch: pytest.MonkeyPatch,
     stub_pool: _StubPool,
@@ -212,11 +281,15 @@ def test_admin_router_include_in_schema_opt_in(
     stub_pool: _StubPool,
 ) -> None:
     """Passing include_in_schema=True opts admin routes into /openapi.json."""
+    from tests.web_admin._fixtures import admin_app
+
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    app = FastAPI()
-    bundle = create_router(stub_pool, base_path="/taskq", include_in_schema=True)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
-    setup_admin_state(app, bundle)
-    app.include_router(bundle.router, prefix="/taskq")
+    app = admin_app(
+        stub_pool,
+        schema="taskq",
+        base_path="/taskq",
+        include_in_schema=True,
+    )
 
     client = TestClient(app)
     paths = set(client.get("/openapi.json").json()["paths"].keys())
@@ -247,6 +320,71 @@ def test_standalone_progress_router_excluded_from_openapi_by_default(
     opt_in_paths = set(TestClient(app_opt_in).get("/openapi.json").json()["paths"].keys())
     assert "/jobs/api/job/{job_id}/progress/stream" in opt_in_paths
     assert "/jobs/api/job/{job_id}/state" in opt_in_paths
+
+
+def test_oidc_sso_routes_excluded_from_openapi_by_default_and_opt_in() -> None:
+    """The OIDC bundle's routes stay out of the host's OpenAPI schema by
+    default (the same opt-out the admin router ships) and opt in through
+    include_in_schema=True on create_oidc_auth itself — the SSO routes are
+    mounted from the SSO factory, never from the admin router's flag."""
+    pytest.importorskip("authlib")
+    from taskq.web.admin.auth.oidc import OIDCAuthConfig, create_oidc_auth
+
+    def _paths(*, include_in_schema: bool) -> set[str]:
+        bundle = create_oidc_auth(
+            OIDCAuthConfig(
+                issuer="https://idp.test.invalid",
+                client_id="test-client",
+                client_secret="test-secret",
+                redirect_uri="http://localhost:8080/admin/callback",
+                session_secret="x" * 32,
+                secure_cookie=False,
+            ),
+            base_path="/admin",
+            include_in_schema=include_in_schema,
+        )
+        app = FastAPI()
+        app.include_router(bundle.router, prefix="/admin")
+        return set(TestClient(app).get("/openapi.json").json()["paths"].keys())
+
+    assert _paths(include_in_schema=False) == set()
+    assert _paths(include_in_schema=True) == {"/admin/login", "/admin/callback", "/admin/logout"}
+
+
+def test_saml_sso_routes_excluded_from_openapi_by_default_and_opt_in() -> None:
+    """The SAML bundle's routes stay out of the host's OpenAPI schema by
+    default and opt in through include_in_schema=True on create_saml_auth
+    itself — the SSO routes are mounted from the SSO factory, never from
+    the admin router's flag."""
+    pytest.importorskip("onelogin.saml2.auth")
+    from taskq.web.admin.auth.saml import SAMLAuthConfig, create_saml_auth
+    from tests._sso_saml_crypto import ACS_URL, IDP_CERT_PEM, IDP_ENTITY_ID, SP_ENTITY_ID
+
+    def _paths(*, include_in_schema: bool) -> set[str]:
+        bundle = create_saml_auth(
+            SAMLAuthConfig(
+                entity_id=SP_ENTITY_ID,
+                acs_url=ACS_URL,
+                idp_entity_id=IDP_ENTITY_ID,
+                idp_sso_url="https://idp.test.invalid/sso",
+                idp_x509_cert=IDP_CERT_PEM,
+                session_secret="s" * 32,
+                secure_cookie=False,
+            ),
+            base_path="/admin",
+            include_in_schema=include_in_schema,
+        )
+        app = FastAPI()
+        app.include_router(bundle.router, prefix="/admin")
+        return set(TestClient(app).get("/openapi.json").json()["paths"].keys())
+
+    assert _paths(include_in_schema=False) == set()
+    assert _paths(include_in_schema=True) == {
+        "/admin/login",
+        "/admin/metadata",
+        "/admin/callback",
+        "/admin/logout",
+    }
 
 
 # ── Opt-in bare-prefix redirect ahead of SPA catch-all ───────────────────

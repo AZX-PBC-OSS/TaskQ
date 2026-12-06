@@ -134,6 +134,7 @@ from taskq.web.admin.auth import IdentityClaims
 from taskq.web.admin.ops import (  # pyright: ignore[reportPrivateUsage]  # Why: the run-now differential must wait out the real cooldown constant, not a drifting copy.
     _SCHEDULE_RUN_COOLDOWN_SECONDS,  # pyright: ignore[reportPrivateUsage]
 )
+from tests._sse_asgi import settle_sse_library_watcher
 
 pytestmark = pytest.mark.integration
 
@@ -1490,19 +1491,11 @@ async def _stream_until(
         disconnected.set()  # the client disconnect, delivered for real
         with contextlib.suppress(Exception, TimeoutError):
             await asyncio.wait_for(task, 15)
-        # sse-starlette's detached ``_shutdown_watcher`` parks forever (it
-        # waits for a uvicorn shutdown flag no in-process test ever sets)
-        # and holds no retrievable reference — cancel it by name and
-        # retrieve the cancellation, the same reap
-        # tests/web_progress/test_integration.py applies.
-        for leftover in asyncio.all_tasks():
-            if (
-                leftover is not asyncio.current_task()
-                and getattr(leftover.get_coro(), "__name__", None) == "_shutdown_watcher"
-            ):
-                leftover.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await leftover
+        # The library's shutdown watcher, if this stream minted one, is
+        # ended through its public application-exit contract — the same
+        # settle the web_progress reap applies
+        # (tests._sse_asgi.settle_sse_library_watcher).
+        await settle_sse_library_watcher(baseline)
         # The drain race, closed deterministically - see _drain_stream_tail.
         await _drain_stream_tail(baseline)
     return buf

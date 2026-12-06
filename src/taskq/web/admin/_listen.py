@@ -61,6 +61,20 @@ async def listen_with_reconnect(
             backoff=backoff,
         )
 
+    def _log_give_up(exc: Exception, attempts: int) -> None:
+        # The terminal failure: no backoff will be slept, the feed ENDS.
+        # A distinct event (not one more listen-reconnect with a backoff
+        # that never happens) so log alerts can tell "recovering" apart
+        # from "gave up" - the stream's consumer sees the feed stop and
+        # reconnects, the operator sees why.
+        _log.warning(
+            "listen-give-up",
+            channel=channel,
+            attempts=attempts,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+
     inner = pump(
         resolve_pool,
         (channel,),
@@ -71,6 +85,7 @@ async def listen_with_reconnect(
         overflow_log=_log,
         closed_message="LISTEN connection was closed underneath the stream",
         on_reconnect=_log_reconnect,
+        on_give_up=_log_give_up,
         max_consecutive_failures=max_consecutive_failures,
     )
     # The adapter's own finally closes the inner pump: a bare ``async

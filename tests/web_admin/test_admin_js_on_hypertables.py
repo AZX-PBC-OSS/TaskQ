@@ -93,6 +93,7 @@ from taskq.testing._shared_containers import (
 from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
 from taskq.timescale import enable_hypertables
 from taskq.web.admin import create_router, setup_admin_state
+from tests._sse_asgi import settle_sse_library_watcher
 
 from .test_admin_on_hypertables import _drain_stream_tail
 
@@ -1851,18 +1852,11 @@ async def _stream_request(
         disconnected.set()  # the client disconnect, delivered for real
         with contextlib.suppress(Exception, TimeoutError):
             await asyncio.wait_for(task, 15)
-        # sse-starlette's detached ``_shutdown_watcher`` parks forever (it
-        # waits for a uvicorn shutdown flag no in-process test ever sets);
-        # cancel it by name and retrieve the cancellation, the same reap
-        # tests/web_progress/test_integration.py applies.
-        for leftover in asyncio.all_tasks():
-            if (
-                leftover is not asyncio.current_task()
-                and getattr(leftover.get_coro(), "__name__", None) == "_shutdown_watcher"
-            ):
-                leftover.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await leftover
+        # The library's shutdown watcher, if this stream minted one, is
+        # ended through its public application-exit contract — the same
+        # settle the web_progress reap applies
+        # (tests._sse_asgi.settle_sse_library_watcher).
+        await settle_sse_library_watcher(baseline)
         # The drain race, closed deterministically - see _drain_stream_tail
         # in test_admin_on_hypertables.py (this module's twin harness): the
         # stream's exit under the disconnect cancellation detaches its own

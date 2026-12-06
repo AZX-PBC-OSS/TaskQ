@@ -207,9 +207,9 @@ async def test_stream_opened_before_revocation_ends_after_recheck() -> None:
     received: list[bytes] = []
 
     # The SSE interaction mints loop tasks the test cannot hold references
-    # to (sse-starlette's _shutdown_watcher parks until a shutdown flag no
-    # in-process server ever sets); the reap belongs in the call, before
-    # the module-loop guard's snapshot.
+    # to (sse-starlette's shutdown watcher parks until the application-exit
+    # signal); the reap — settle first, then the finalizer waves — belongs
+    # in the call, before the module-loop guard's snapshot.
     baseline: frozenset[asyncio.Task[object]] = frozenset(asyncio.all_tasks())
 
     # Why this blocks: a real ASGI server's receive() parks until the client

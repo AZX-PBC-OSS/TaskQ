@@ -2049,13 +2049,13 @@ async def _build_ui_pool(pool_factory: PoolFactory) -> asyncpg.Pool:
 def _ui_live_pool(application: Any) -> asyncpg.Pool:
     """The admin pool currently serving requests.
 
-    ``app.state.pg_pool`` is the single live reference: admin routes
-    resolve it per request through ``get_pg_pool`` and a credential
-    rotation replaces it there, so anything that runs across a rotation
-    (the readiness probe, the shutdown close) reads it here instead of
-    capturing the pool it started with.
+    ``app.state.taskq_pg_pool`` is the single live reference — the same
+    key every admin route resolves per request through ``get_pg_pool``:
+    a credential rotation replaces it there, so anything that runs across
+    a rotation (the readiness probe, the shutdown close) reads it here
+    instead of capturing the pool it started with.
     """
-    pool: asyncpg.Pool = application.state.pg_pool
+    pool: asyncpg.Pool = application.state.taskq_pg_pool
     return pool
 
 
@@ -2077,7 +2077,7 @@ async def _ui_credential_rotation(
     can derive nothing only rotates on SIGHUP, and has already warned.
 
     A rebuild builds the new pool first and swaps it into
-    ``app.state.pg_pool`` only once it exists, so a failed factory call
+    ``app.state.taskq_pg_pool`` only once it exists, so a failed factory call
     leaves the live pool serving; the old pool is then closed with the
     same bounded drain the shutdown uses. SIGHUP is registered on the
     running loop where the platform allows it (not Windows, not a
@@ -2105,9 +2105,7 @@ async def _ui_credential_rotation(
             await close_pool_bounded(new_pool, "ui-admin-reload", CLOSE_TIMEOUT_SECS)
             raise
         old_pool = _ui_live_pool(application)
-        application.state.pg_pool = new_pool
-        if hasattr(application.state, "taskq_pg_pool"):
-            application.state.taskq_pg_pool = new_pool
+        application.state.taskq_pg_pool = new_pool
         await close_pool_bounded(old_pool, "ui-admin-reload", CLOSE_TIMEOUT_SECS)
 
     loop = asyncio.get_running_loop()
@@ -2338,12 +2336,13 @@ def _ui_serve(
                     **direct_tls_kwargs(settings.pg_direct_tls, dsn=pg_dsn),
                 )
             assert pg_pool is not None, "asyncpg.create_pool returned None"
-            # application.state.pg_pool is the one live pool: every admin
-            # route resolves it per request (get_pg_pool), so a credential
-            # rotation swaps it there and nothing holds a stale reference.
-            # Publish and register its close before probing: a refused or
-            # otherwise failed startup must not leak the TaskQ-built pool.
-            application.state.pg_pool = pg_pool
+            # application.state.taskq_pg_pool is the one live pool — the same
+            # key every admin route resolves per request (get_pg_pool), so a
+            # credential rotation swaps it there and nothing holds a stale
+            # reference. Publish and register its close before probing: a
+            # refused or otherwise failed startup must not leak the
+            # TaskQ-built pool.
+            application.state.taskq_pg_pool = pg_pool
 
             async def _close_ui_pool() -> None:
                 # Why module-global reads at call time: tests monkeypatch
@@ -2351,7 +2350,9 @@ def _ui_serve(
                 # observation and timeout-shrink seams (same convention as
                 # taskq.worker.deps). Read off app.state, not the local: a
                 # rotation may have replaced the pool built above.
-                await close_pool_bounded(application.state.pg_pool, "ui-admin", CLOSE_TIMEOUT_SECS)
+                await close_pool_bounded(
+                    application.state.taskq_pg_pool, "ui-admin", CLOSE_TIMEOUT_SECS
+                )
 
             # Why a pushed callback instead of stack.enter_async_context(pool):
             # Pool.__aexit__ closes unbounded, a dead PG would wedge UI
@@ -2450,7 +2451,7 @@ def _ui_serve(
                 redis_client = client
 
             bundle = create_router(
-                application.state.pg_pool,
+                application.state.taskq_pg_pool,
                 schema=schema,
                 redis_client=redis_client,
                 auth_dependency=auth_dependency,

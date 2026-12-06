@@ -221,6 +221,7 @@ class HitlListener(_BroadcastListener[HoldEvent]):
     _log = logger
     _task_name = "taskq-hitl-listener"
     _reconnect_event = "hitl-listener-reconnect"
+    _give_up_event = "hitl-listener-give-up"
     _overflow_event = "hitl-listener-queue-overflow-drop-oldest"
     _closed_message = "the HITL listener's connection was closed underneath the pump"
 

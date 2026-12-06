@@ -163,6 +163,7 @@ async def pump(
     closed_message: str = "the LISTEN connection was closed underneath the pump",
     closing: Callable[[], bool] | None = None,
     on_reconnect: Callable[[Exception, float], None] | None = None,
+    on_give_up: Callable[[Exception, int], None] | None = None,
     max_consecutive_failures: int | None = None,
 ) -> AsyncGenerator[tuple[str, str] | None, None]:
     """The reconnect loop every LISTEN tail rides: acquire a dedicated
@@ -184,9 +185,16 @@ async def pump(
     connect, a bouncer rejecting the session-scoped LISTEN — is logged
     through *on_reconnect* when given, then the backoff doubles up to
     *backoff_max* and the loop reconnects: the feed degrades to
-    keepalives only until a connect succeeds, never to silence.  When
-    *closing* is given and returns True, the loop ends instead of
-    reconnecting (the task-driven listeners' stop flag).
+    keepalives only until a connect succeeds. When *max_consecutive_failures*
+    is set and that many failures land in a row, the loop TERMINATES
+    instead: the terminal failure is reported through *on_give_up* (the
+    exception and the attempt count) rather than *on_reconnect*, so the
+    operator sees a distinct end-of-stream signal instead of one more
+    reconnect warning carrying a backoff that will never be slept — and
+    the task-driven listeners end every subscriber with their own
+    sentinel rather than spinning on keepalives while holding the
+    connection budget. When *closing* is given and returns True, the loop
+    ends instead of reconnecting (the task-driven listeners' stop flag).
 
     *resolve_pool* is called on every (re)connect rather than a pool being
     captured once: the admin pool is replaced by a credential rotation
@@ -212,7 +220,20 @@ async def pump(
         )
         try:
             pool = resolve_pool()
-            conn = await asyncio.wait_for(pool.acquire(), timeout=acquire_timeout)
+            acquisition = asyncio.ensure_future(pool.acquire())
+            try:
+                conn = await asyncio.wait_for(acquisition, timeout=acquire_timeout)
+            except BaseException:
+                # wait_for can report the caller's cancellation after the
+                # inner task has won a connection. That connection never
+                # reaches conn/the outer finally, so hand it back here.
+                if (
+                    acquisition.done()
+                    and not acquisition.cancelled()
+                    and acquisition.exception() is None
+                ):
+                    await release_listen_connection(acquisition.result(), pool, (), cb)
+                raise
             for channel in channels:
                 await conn.execute(f'LISTEN "{channel}"')
                 await conn.add_listener(channel, cb)  # pyright: ignore[reportArgumentType]  # Why: stubs over-narrow callback type; runtime asyncpg accepts sync callbacks
@@ -235,13 +256,21 @@ async def pump(
             if closing is not None and closing():
                 return
             consecutive_failures += 1
-            if on_reconnect is not None:
-                on_reconnect(exc, backoff)
+            # The terminal check precedes on_reconnect: the give-up is not
+            # one more reconnect (no backoff will be slept), so the last
+            # failure reports through on_give_up instead — a reconnect
+            # warning with a backoff field on the failure that ends the
+            # feed is the misleading log the terminal callback exists to
+            # replace.
             if (
                 max_consecutive_failures is not None
                 and consecutive_failures >= max_consecutive_failures
             ):
+                if on_give_up is not None:
+                    on_give_up(exc, consecutive_failures)
                 return
+            if on_reconnect is not None:
+                on_reconnect(exc, backoff)
             yield None
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, backoff_max)
@@ -310,8 +339,13 @@ class _FanOut[EventT]:
         """End EVERY subscriber with its OWN sentinel, then clear the
         registry and the history (stop's second half)."""
         for queue in list(self._subs.values()):
-            with suppress(asyncio.QueueFull):
-                queue.put_nowait(None)  # each subscriber's OWN sentinel
+            if queue.full():
+                # Termination must not queue behind stale backlog: make the
+                # same oldest-event sacrifice as live overflow, then deliver
+                # the sentinel that lets the subscriber finish.
+                with suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+            queue.put_nowait(None)  # each subscriber's OWN sentinel
         self._subs.clear()
         self._history.clear()
 
@@ -341,6 +375,7 @@ class _BroadcastListener[EventT]:
     _log: structlog.stdlib.BoundLogger
     _task_name: str
     _reconnect_event: str
+    _give_up_event: str
     _overflow_event: str
     _closed_message: str
 
@@ -471,6 +506,19 @@ class _BroadcastListener[EventT]:
             backoff=backoff,
         )
 
+    def _log_give_up(self, exc: Exception, attempts: int) -> None:
+        """The pump's terminal report: after *attempts* consecutive
+        failures the feed ENDS (no backoff will be slept), so this is a
+        distinct end-of-stream warning, not one more reconnect line."""
+        self._log.warning(
+            self._give_up_event,
+            schema=self._schema,
+            **self._reconnect_fields(),
+            attempts=attempts,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+
     async def _pump_loop(self) -> None:
         try:
             async for item in pump(
@@ -487,6 +535,7 @@ class _BroadcastListener[EventT]:
                 closed_message=self._closed_message,
                 closing=lambda: self._fanout.closing,
                 on_reconnect=self._log_reconnect,
+                on_give_up=self._log_give_up,
                 max_consecutive_failures=self._max_consecutive_failures,
             ):
                 if item is None:

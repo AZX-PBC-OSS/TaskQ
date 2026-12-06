@@ -10,7 +10,7 @@ The dead-letter queue is the third such surface: `GET /admin/dead-letters` lists
     dead-letter `POST /admin/dead-letters/...` redrive/discard routes — answer **503 `Backend not
     configured for admin operations`** from the standalone `taskq ui serve` process once their
     configuration and CSRF gates pass (redrive needs both opt-ins): `_ui_serve` never configures a Backend, and
-    `create_router(backend=None)` keeps `None` on `app.state.backend` (see the `backend` parameter
+    `create_router(backend=None)` keeps `None` on `app.state.taskq_backend` (see the `backend` parameter
     row below). The pages know the bundle: with no Backend (or with
     `TASKQ_ADMIN_ACTIONS_ENABLED=false`, the default) the buttons do not render at all — a button
     that can only answer an error is not rendered. The pool-mediated mutations (schedule
@@ -484,11 +484,11 @@ The job detail page includes a **Cancel** button (for non-terminal jobs) and a *
 
 ### `POST /admin/jobs/{job_id}/cancel`
 
-Cancels a non-terminal job by writing a cancel request via `backend.write_cancel_request`. The heartbeat loop will observe the cancel flag and drive the three-phase cancellation protocol. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is already in a terminal state **or is a non-terminal workflow row** (the body names the run and the door that owns it — cancel the run), and `503` when no Backend is configured on `app.state.backend` — which is always the case under the standalone `taskq ui serve`. Redirects to the job detail page on success.
+Cancels a non-terminal job by writing a cancel request via `backend.write_cancel_request`. The heartbeat loop will observe the cancel flag and drive the three-phase cancellation protocol. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is already in a terminal state **or is a non-terminal workflow row** (the body names the run and the door that owns it — cancel the run), and `503` when no Backend is configured on `app.state.taskq_backend` — which is always the case under the standalone `taskq ui serve`. Redirects to the job detail page on success.
 
 ### `POST /admin/jobs/{job_id}/retry`
 
-Puts a job that has come to rest back to `pending` via `backend.retry_job`, allowing it to be re-dispatched by a worker. Every resting state is a valid source (`failed`, `crashed`, `cancelled`, `abandoned` and `succeeded`), so the replay path after a bad deploy and the put-back path after a worker restart are both supported. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is `running` (re-pending a live attempt could run it twice), already queued as `pending`/`scheduled`, **or is a workflow graph node / `__flow__` root** (the body names the run and, for a failed node in a non-cancelled run, `taskq flows retry <run_id> <node_key>`; other terminal node states, cancelled runs, and roots require a new run), and `503` when no Backend is configured on `app.state.backend` — always the case under the standalone `taskq ui serve` (the CLI's `taskq job retry` is the standalone path). Redirects to the job detail page on success. The retry leaves `attempt` where it is and raises `max_attempts` just enough to fund one more run, clears error fields and any stored result, and sets `status='pending'`. It also clears `schedule_to_close` **only when that deadline has already elapsed**; dispatch never claims a row whose deadline has passed, so keeping a stale deadline would leave the retried row undispatchable (swept back to `failed` on the next tick) even though the retry reported success. A still-future `schedule_to_close` is preserved unchanged: the original time budget still applies to the re-run.
+Puts a job that has come to rest back to `pending` via `backend.retry_job`, allowing it to be re-dispatched by a worker. Every resting state is a valid source (`failed`, `crashed`, `cancelled`, `abandoned` and `succeeded`), so the replay path after a bad deploy and the put-back path after a worker restart are both supported. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is `running` (re-pending a live attempt could run it twice), already queued as `pending`/`scheduled`, **or is a workflow graph node / `__flow__` root** (the body names the run and, for a failed node in a non-cancelled run, `taskq flows retry <run_id> <node_key>`; other terminal node states, cancelled runs, and roots require a new run), and `503` when no Backend is configured on `app.state.taskq_backend` — always the case under the standalone `taskq ui serve` (the CLI's `taskq job retry` is the standalone path). Redirects to the job detail page on success. The retry leaves `attempt` where it is and raises `max_attempts` just enough to fund one more run, clears error fields and any stored result, and sets `status='pending'`. It also clears `schedule_to_close` **only when that deadline has already elapsed**; dispatch never claims a row whose deadline has passed, so keeping a stale deadline would leave the retried row undispatchable (swept back to `failed` on the next tick) even though the retry reported success. A still-future `schedule_to_close` is preserved unchanged: the original time budget still applies to the re-run.
 
 ### `GET /admin/jobs/count`
 
@@ -561,7 +561,7 @@ Advances `next_fire_at` to the next computed fire time after the current one. Re
 
 ### `POST /admin/schedules/{schedule_id}/run`
 
-Enqueues a job for the schedule's actor immediately, using the schedule's `payload_factory` and the actor's stored `actor_config` row for queue, `max_attempts`, and `retry_kind`. Returns `403` if `admin_actions_enabled` is `false`, `404` if the schedule does not exist, `303` redirect with an error query parameter if the payload factory fails or the actor is not configured, and `503` when no Backend is configured on `app.state.backend` — always the case under the standalone `taskq ui serve`. A per-process 10-second cooldown prevents rapid re-triggering of the same schedule.
+Enqueues a job for the schedule's actor immediately, using the schedule's `payload_factory` and the actor's stored `actor_config` row for queue, `max_attempts`, and `retry_kind`. Returns `403` if `admin_actions_enabled` is `false`, `404` if the schedule does not exist, `303` redirect with an error query parameter if the payload factory fails or the actor is not configured, and `503` when no Backend is configured on `app.state.taskq_backend` — always the case under the standalone `taskq ui serve`. A per-process 10-second cooldown prevents rapid re-triggering of the same schedule.
 
 !!! warning "Singleton parity needs the actor registry in the admin process"
     The stored `actor_config` row cannot carry code-declared actor flags, so
@@ -1060,11 +1060,24 @@ absent. `get_settings` falls back to `app.state.settings` only if that value is
 actually a `TaskQSettings` instance, so a foreign host settings object is never
 misread as TaskQ configuration.
 
-Admin routes (HTML pages, fragments, SSE endpoints, static assets, nested
-progress routes, and SSO login/callback routes) default to
-`include_in_schema=False`, keeping your host application's `/openapi.json` and
-generated API clients clean. Pass `include_in_schema=True` to `create_router()`
-if you explicitly want them included.
+Admin routes (HTML pages, fragments, SSE endpoints, static assets, and the
+nested progress routes) default to `include_in_schema=False`, keeping your
+host application's `/openapi.json` and generated API clients clean. Pass
+`include_in_schema=True` to `create_router()` if you explicitly want them
+included. The SSO routes (login/callback/logout, and SAML's metadata
+endpoint) are governed by the same parameter on **their own factories** —
+`create_oidc_auth(include_in_schema=True)` / `create_saml_auth(include_in_schema=True)`
+— because they are mounted from the SSO bundle, not from the admin router;
+setting the flag on `create_router()` alone does not reach them. The
+standalone `taskq ui serve` follows the same default: its admin and SSO
+routes stay out of the served app's OpenAPI schema unless the operator
+composes a host app and opts in.
+
+Treat the opt-in as for API explorers, not codegen: the streaming
+endpoints' SSE wire shape is not expressible as a JSON schema, and the
+GET/HEAD route pairs that serve browsers emit duplicate-`operationId`
+warnings in some OpenAPI tooling, so generated clients are not a supported
+target for `include_in_schema=True`.
 
 When your host app registers an SPA catch-all route such as
 `GET /{full_path:path}`, mount `bundle.router` before the catch-all with

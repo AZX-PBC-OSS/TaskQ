@@ -26,43 +26,17 @@ cron_mod = importlib.import_module("taskq.cron")
 pytest.importorskip("fastapi")
 
 
-# ── taskq.web._sse_limit global admin budget ─────────────────────────────
-
-
-def test_admin_sse_budget_bounded_to_single_global_key_per_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """All admin SSE topics share one global budget key per configured limit."""
-    from taskq.web import _sse_limit
-
-    monkeypatch.setattr(_sse_limit, "_SEMAPHORES", {})
-    for _ in range(10_000):
-        _sse_limit._semaphore(_sse_limit.ADMIN_SSE_BUDGET_KEY, 10)
-    assert len(_sse_limit._SEMAPHORES) == 1
-
-
-def test_admin_sse_budget_keyed_by_limit_does_not_leak(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Two limits on the global admin SSE budget create two semaphores and no more."""
-    from taskq.web import _sse_limit
-
-    monkeypatch.setattr(_sse_limit, "_SEMAPHORES", {})
-    for _ in range(1_000):
-        _sse_limit._semaphore(_sse_limit.ADMIN_SSE_BUDGET_KEY, 10)
-        _sse_limit._semaphore(_sse_limit.ADMIN_SSE_BUDGET_KEY, 20)
-    assert len(_sse_limit._SEMAPHORES) == 2
-
-
 # ── taskq.web._sse_limit._SEMAPHORES ─────────────────────────────────────
 
 
-def test_sse_limit_semaphores_bounded_by_endpoint_family() -> None:
+def test_sse_limit_semaphores_bounded_by_endpoint_family(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """N acquire/release rounds for the one family key -> the map gains one key.
 
-    Every caller passes a fixed endpoint-family string (``progress-stream``
-    is the only production call site) and a settings-derived limit, so the
-    map is keyed by the (family, limit) cross product of closed sets.
+    Every caller passes one of the fixed SSE endpoint-family strings and a
+    settings-derived limit, so the map is keyed by the (family, limit) cross
+    product of closed sets.
 
     The count is HERMETIC, not absolute: ``_SEMAPHORES`` is process-global,
     and other test files legitimately populate it with their own (family,
@@ -73,21 +47,21 @@ def test_sse_limit_semaphores_bounded_by_endpoint_family() -> None:
     are exactly the one key it creates, and (b) the map grew by at most
     the churn's distinct-key count.
     """
-    from taskq.web._sse_limit import _SEMAPHORES, acquire_sse_slot, release_after
+    import taskq.obs._otel as otel_mod
+    from taskq.web._sse_limit import _SEMAPHORES, SlotLease, acquire_sse_slot
 
+    # The churn's leases carry no gauge hook, so the connections cache is
+    # swapped for the test's duration (monkeypatch restores it at teardown).
+    monkeypatch.setattr(otel_mod, "_sse_connections_cache", {})
     keys_before = set(_SEMAPHORES)
-
-    async def _noop_stream():
-        yield ""
 
     async def _rounds(n: int) -> None:
         # One loop for every round: an asyncio.Semaphore binds to the
         # first loop that awaits it, which is exactly the process-lifetime
         # sharing the module map exists to provide.
         for _ in range(n):
-            sem = await acquire_sse_slot("progress-stream", 4)
-            async for _ in release_after(sem, _noop_stream()):
-                pass
+            slot = await acquire_sse_slot("progress-stream", 4)
+            SlotLease(slot).release()
 
     asyncio.run(_rounds(1_000))
 

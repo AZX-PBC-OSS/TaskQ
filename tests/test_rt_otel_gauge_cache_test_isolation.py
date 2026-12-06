@@ -107,6 +107,8 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     resurfacing as the next order-dependent flake.
     """
     obs_mod.update_queue_depth_cache({"default": 5})
+    obs_mod.record_sse_connection_opened("admin", "jobs")
+    obs_mod.record_sse_listen_opened("jobs")
     obs_mod.update_stranded_jobs_cache({("orphan_actor", "no_actor_config"): 3})
     obs_mod.update_reservation_slots_cache({"bucket_a": 2})
     obs_mod.update_keyed_reclaim_pending(7)
@@ -141,6 +143,8 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     reset_otel_gauge_caches()
 
     assert otel_mod._queue_depth_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: the reset's completeness is the point of the test.
+    assert otel_mod._sse_connections_cache == {}  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._sse_listen_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_paused_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_paused_age_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._stranded_jobs_cache == {}  # pyright: ignore[reportPrivateUsage]

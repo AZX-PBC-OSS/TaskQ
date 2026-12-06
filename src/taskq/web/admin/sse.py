@@ -27,11 +27,14 @@ from taskq.settings import TaskQSettings
 from taskq.web._sse_limit import (
     ADMIN_SSE_BUDGET_KEY,
     ADMIN_SSE_RETRY_AFTER,
+    ManagedStreamingResponse,
+    SlotLease,
     acquire_pool_listen_slot,
     acquire_sse_slot,
-    release_semaphore_after,
+    release_stream_slot,
     session_gate,
 )
+from taskq.web.admin._constants import MAX_STREAM_CONSECUTIVE_FAILURES
 from taskq.web.admin._factory import (
     get_pg_pool,
     get_realtime_mode,
@@ -50,10 +53,6 @@ _RECONNECT_BACKOFF_INITIAL: float = 1.0
 
 _RECONNECT_BACKOFF_MAX: float = 30.0
 
-#: Consecutive LISTEN acquire/connect failures before terminating the stream
-#: instead of spinning indefinitely on keepalives while holding an SSE slot.
-_MAX_LISTEN_FAILURES: int = 3
-
 _SSE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-cache",
     "X-Accel-Buffering": "no",
@@ -61,7 +60,7 @@ _SSE_HEADERS: dict[str, str] = {
 
 
 async def _sse_generator(
-    semaphore: asyncio.Semaphore,
+    semaphore: asyncio.Semaphore | SlotLease,
     resolve_pool: Callable[[], asyncpg.Pool | None],
     schema: str | None,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
@@ -112,7 +111,7 @@ async def _sse_generator(
                 keepalive_interval=_KEEPALIVE_INTERVAL,
                 backoff_initial=_RECONNECT_BACKOFF_INITIAL,
                 backoff_max=_RECONNECT_BACKOFF_MAX,
-                max_consecutive_failures=_MAX_LISTEN_FAILURES,
+                max_consecutive_failures=MAX_STREAM_CONSECUTIVE_FAILURES,
             )
             try:
                 async for payload in feed:
@@ -198,16 +197,17 @@ async def _sse_generator(
                 await asyncio.sleep(_KEEPALIVE_INTERVAL)
                 yield ": keepalive\n\n"
     finally:
-        semaphore.release()
-        # The connections gauge moves where the slot moves: this
-        # finally is the only release site the topic's semaphore has
-        # (the 429 path never constructed this generator), so the level
-        # counts a stream for exactly the span its slot was held.
-        record_sse_connection_closed("admin", topic)
+        # The streaming exit's hand-back: the lease (production) owns the
+        # gauge decrement idempotently; a bare semaphore (direct-generation
+        # tests) takes the gauge step here. The managed response's
+        # finalizer releases the same lease on the exits that never
+        # started this generator (HEAD, pre-first-chunk aborts), and the
+        # 503 path never constructed it.
+        release_stream_slot(semaphore, "admin", topic)
 
 
 async def _holds_generator(
-    semaphore: asyncio.Semaphore,
+    semaphore: asyncio.Semaphore | SlotLease,
     resolve_pool: Callable[[], asyncpg.Pool | None],
     schema: str | None,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
@@ -259,7 +259,7 @@ async def _holds_generator(
             pool,
             schema=schema,
             keepalive_interval=_KEEPALIVE_INTERVAL,
-            max_consecutive_failures=_MAX_LISTEN_FAILURES,
+            max_consecutive_failures=MAX_STREAM_CONSECUTIVE_FAILURES,
         )
         frames = listener.frames()
         try:
@@ -317,8 +317,7 @@ async def _holds_generator(
 
             await shield_with_retrieval(teardown())
     finally:
-        semaphore.release()
-        record_sse_connection_closed("admin", topic)
+        release_stream_slot(semaphore, "admin", topic)
 
 
 def register(router: APIRouter) -> None:
@@ -358,23 +357,37 @@ def register(router: APIRouter) -> None:
         _valid_topics = frozenset({"queues", "jobs", "workers", "history", "holds"})
         if topic not in _valid_topics:
             raise HTTPException(status_code=400, detail=f"unknown SSE topic: {topic!r}")
-        semaphore = await acquire_sse_slot(
-            ADMIN_SSE_BUDGET_KEY,
-            settings.admin_max_sse_connections,
-            surface="admin",
-            status_code=503,
-            headers={"Retry-After": ADMIN_SSE_RETRY_AFTER},
-            metric_topic=topic,
-        )
-        listen_semaphore: asyncio.Semaphore | None = None
+        # Every permit below is a SlotLease released exactly once: by this
+        # handler's except-arm on the exits that never returned a response,
+        # or by the managed response's finalizer once ASGI owns it (the
+        # streaming generators release the same leases idempotently on
+        # their own exits). The acquire itself sits inside the try so a
+        # cancellation between acquire and construction cannot strand a
+        # permit.
+        leases: list[SlotLease] = []
         try:
+            sse_semaphore = await acquire_sse_slot(
+                ADMIN_SSE_BUDGET_KEY,
+                settings.admin_max_sse_connections,
+                surface="admin",
+                status_code=503,
+                headers={"Retry-After": ADMIN_SSE_RETRY_AFTER},
+                metric_topic=topic,
+            )
+            sse_lease = SlotLease(
+                sse_semaphore, on_release=lambda: record_sse_connection_closed("admin", topic)
+            )
+            leases.append(sse_lease)
+            listen_lease: SlotLease | None = None
             if schema is not None:
-                listen_semaphore = await acquire_pool_listen_slot(
+                listen_lease = await acquire_pool_listen_slot(
                     request.app.state,
                     get_pg_pool(request),
                     topic=topic,
                     fail_fast=True,
                 )
+                if listen_lease is not None:
+                    leases.append(listen_lease)
             # Bind the request into the re-check once: the verifier reads the same
             # session cookie the request arrived with, and a session revoked
             # mid-stream fails the re-check even though those bytes are unchanged.
@@ -387,7 +400,7 @@ def register(router: APIRouter) -> None:
                 # the typed listener's events — backfilled at subscribe, then the
                 # live NOTIFYs.
                 gen = _holds_generator(
-                    semaphore,
+                    sse_lease,
                     lambda: get_pg_pool(request),
                     schema,
                     _session_verifier,
@@ -395,25 +408,19 @@ def register(router: APIRouter) -> None:
                 )
             else:
                 gen = _sse_generator(
-                    semaphore,
+                    sse_lease,
                     lambda: get_pg_pool(request),
                     schema,
                     _session_verifier,
                     topic=topic,
                 )
-            stream = (
-                release_semaphore_after(listen_semaphore, gen)
-                if listen_semaphore is not None
-                else gen
-            )
-            return StreamingResponse(
-                content=stream,
+            return ManagedStreamingResponse(
+                content=gen,
+                leases=leases,
                 media_type="text/event-stream; charset=utf-8",
                 headers=_SSE_HEADERS,
             )
         except BaseException:
-            if listen_semaphore is not None:
-                listen_semaphore.release()
-            semaphore.release()
-            record_sse_connection_closed("admin", topic)
+            for lease in leases:
+                lease.release()
             raise

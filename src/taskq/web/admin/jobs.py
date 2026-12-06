@@ -4,6 +4,7 @@ Also includes the /jobs list page with live/archived tabs
 to ensure route registration order (static paths before {job_id}).
 """
 
+import asyncio
 import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, replace
@@ -16,6 +17,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
+from taskq._close import CLOSE_TIMEOUT_SECS
+from taskq._shield import shield_with_retrieval
 from taskq._text import truncate_with_dropped_count
 from taskq.backend._cursor import CursorValue, JobOrdering, SortColumn
 from taskq.backend._protocol import Backend, JobId
@@ -24,14 +27,16 @@ from taskq.backend._sql_fragments import (
     workflow_retry_excluded_row,
 )
 from taskq.exceptions import WorkflowCancellationRequiredError
+from taskq.obs import record_sse_connection_closed
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._sse_limit import (
     ADMIN_SSE_BUDGET_KEY,
     ADMIN_SSE_RETRY_AFTER,
+    ManagedEventSourceResponse,
+    SlotLease,
     acquire_pool_listen_slot,
     acquire_sse_slot,
-    release_after,
 )
 from taskq.web.admin._audit import (
     ACTION_JOB_CANCEL,
@@ -45,6 +50,7 @@ from taskq.web.admin._constants import (
     _FETCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _TERMINAL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
+    MAX_STREAM_CONSECUTIVE_FAILURES,
     parse_job_statuses,
     parse_job_tags,
     parse_text_filter,
@@ -65,6 +71,8 @@ from taskq.web.admin._factory import (
     validate_csrf,
 )
 from taskq.web.admin._jsonb import decode_jsonb
+
+logger = structlog.get_logger("taskq.web.admin.jobs")
 
 # ── Jobs list page constants ─────────────────────────────────────────────
 
@@ -1112,7 +1120,6 @@ def register(router: APIRouter) -> None:
         never imports ``taskq.workflows`` at module scope.
         """
         from sse_starlette.event import ServerSentEvent
-        from sse_starlette.sse import EventSourceResponse as _EventSourceResponse
 
         from taskq.workflows._progress_read import progress_stream_generator
         from taskq.workflows.engine import render_workflow_sql
@@ -1145,43 +1152,50 @@ def register(router: APIRouter) -> None:
         wsql = render_workflow_sql(schema)
 
         # All admin SSE routes share one global concurrency budget so concurrent
-        # streams cannot multiply across endpoints. Acquire here (after the
-        # cheap 400 guards); release_after releases once in the generator's
-        # finally on every exit.
-        sse_slot = await acquire_sse_slot(
-            ADMIN_SSE_BUDGET_KEY,
-            settings.admin_max_sse_connections,
-            surface="admin",
-            status_code=503,
-            headers={"Retry-After": ADMIN_SSE_RETRY_AFTER},
-            metric_topic="flow-progress-stream",
-        )
-        listen_slot: Any = None
+        # streams cannot multiply across endpoints. Every permit below is a
+        # SlotLease released exactly once: by this handler's except-arm on the
+        # exits that never returned a response, or by the managed response's
+        # finalizer once ASGI owns it.
+        leases: list[SlotLease] = []
         try:
+            sse_semaphore = await acquire_sse_slot(
+                ADMIN_SSE_BUDGET_KEY,
+                settings.admin_max_sse_connections,
+                surface="admin",
+                status_code=503,
+                headers={"Retry-After": ADMIN_SSE_RETRY_AFTER},
+                metric_topic="flow-progress-stream",
+            )
+            sse_lease = SlotLease(
+                sse_semaphore,
+                on_release=lambda: record_sse_connection_closed("admin", "flow-progress-stream"),
+            )
+            leases.append(sse_lease)
             # ProgressListener is an optional latency accelerator on top of
             # progress_stream_generator's 1s bounded poll. Only reserve a
             # dedicated LISTEN connection when the pool has safe headroom;
-            # otherwise degrade cleanly to short-lived BoundedPool reads with
-            # zero held connections across idle ticks.
-            listen_slot = await acquire_pool_listen_slot(
+            # otherwise the acquire degrades loudly to short-lived
+            # BoundedPool reads with zero held connections across idle ticks.
+            listen_lease = await acquire_pool_listen_slot(
                 request.app.state,
                 pool.pool,
                 topic="flow-progress-stream",
                 fail_fast=False,
             )
-            _jobs_log = structlog.get_logger("taskq.web.admin.jobs")
+            if listen_lease is not None:
+                leases.append(listen_lease)
 
             async def _frames() -> AsyncGenerator[ServerSentEvent, None]:
                 listener: Any = None
                 try:
-                    if listen_slot is not None:
+                    if listen_lease is not None:
                         from taskq.workflows.api._progress_listen import ProgressListener
 
                         listener = ProgressListener(
                             pool.pool,
                             schema,
                             flow_id=JobId(flow_id),
-                            max_consecutive_failures=3,
+                            max_consecutive_failures=MAX_STREAM_CONSECUTIVE_FAILURES,
                         )
                         await listener.start()
                     async for frame in progress_stream_generator(
@@ -1196,26 +1210,38 @@ def register(router: APIRouter) -> None:
                         )
                 except HTTPException as exc:
                     if exc.status_code == 503:
-                        _jobs_log.warning(
-                            "flow-progress-stream-pool-exhausted", flow_id=str(flow_id)
-                        )
+                        logger.warning("flow-progress-stream-pool-exhausted", flow_id=str(flow_id))
                         return
                     raise
                 finally:
                     if listener is not None:
-                        await listener.stop()
-                    if listen_slot is not None:
-                        listen_slot.release()
+                        # Bounded and shielded: the pump stop is what returns
+                        # the dedicated LISTEN connection, so it must survive
+                        # the cancellation that can land on this teardown.
+                        # The LISTEN lease itself is the managed response's
+                        # innermost finally — after this close completes — so
+                        # a stop that fails or hangs past the bound can never
+                        # strand the permit.
+                        try:
+                            await shield_with_retrieval(
+                                asyncio.wait_for(listener.stop(), timeout=CLOSE_TIMEOUT_SECS)
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "flow-progress-listener-stop-failed",
+                                flow_id=str(flow_id),
+                                error_type=type(exc).__name__,
+                                error=str(exc),
+                            )
 
-            return _EventSourceResponse(
-                release_after(sse_slot, _frames(), "flow-progress-stream", surface="admin"),
+            return ManagedEventSourceResponse(
+                _frames(),
+                leases=leases,
                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
             )
         except BaseException:
-            if listen_slot is not None:
-                listen_slot.release()
-            sse_slot.release()
-            from taskq.obs import record_sse_connection_closed
-
-            record_sse_connection_closed("admin", "flow-progress-stream")
+            for lease in leases:
+                lease.release()
             raise

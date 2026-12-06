@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from taskq.constants import (
     require_schema,
 )
+from taskq.web.admin._state import resolve_state_optional
 from taskq.web.admin.auth._session import (
     AuthBundle,
     IdentityClaims,
@@ -259,7 +260,8 @@ class _InProcessSamlReplayStore:
     """Process-local fallback for the two shared gates.
 
     Used only when the request's app carries no admin pool (``app.state``
-    without both ``pg_pool`` and ``schema``): an embedder mounting this
+    without both ``taskq_pg_pool`` and ``taskq_schema``, or their legacy
+    ``pg_pool`` / ``schema`` fallbacks): an embedder mounting this
     router on a bare FastAPI app of its own, and the test suite's bare
     fixtures. The shipped wiring (``taskq ui serve``, through
     ``setup_admin_state``) always sets both keys, so every deployment that
@@ -292,10 +294,12 @@ class _PostgresSamlReplayStore:
     Closes the cross-replica replay the process-local records could not see:
     a captured, correctly-signed response re-POSTed to a SIBLING process now
     hits the same rows the accepting process wrote. The pool and schema come
-    from the admin app's per-request state (``app.state.pg_pool`` /
-    ``app.state.schema``, the same keys every admin route resolves
-    dependencies from), so a credential rotation that swaps the pool is
-    picked up on the next request and nothing here outlives a request.
+    from the admin app's per-request state (``app.state.taskq_pg_pool`` /
+    ``app.state.taskq_schema``, with the legacy ``pg_pool`` / ``schema``
+    keys as fallback — the same resolution rule every admin route's
+    dependencies use, shared through ``admin/_state.py``), so a credential
+    rotation that swaps the pool is picked up on the next request and
+    nothing here outlives a request.
 
     Atomicity: the consume and the answered-record write are one statement,
     ``INSERT ... ON CONFLICT (kind, id) DO UPDATE ... WHERE <row expired>
@@ -389,12 +393,8 @@ def _replay_store_for(request: Request, fallback: _SamlReplayStore) -> _SamlRepl
     and keep the bundle's in-process store.
     """
     state = request.app.state
-    pool = (
-        state.taskq_pg_pool if hasattr(state, "taskq_pg_pool") else getattr(state, "pg_pool", None)
-    )
-    schema = (
-        state.taskq_schema if hasattr(state, "taskq_schema") else getattr(state, "schema", None)
-    )
+    pool = resolve_state_optional(state, "taskq_pg_pool", "pg_pool", None)
+    schema = resolve_state_optional(state, "taskq_schema", "schema", None)
     if pool is not None and isinstance(schema, str):
         return _PostgresSamlReplayStore(pool, schema)
     return fallback

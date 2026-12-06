@@ -17,7 +17,7 @@ Design notes
 - The PG connection is released immediately after the initial row fetch; no
   PG connection is held during streaming.
 - The Redis subscribe and PG query happen in the handler body (before
-  ``EventSourceResponse`` is created) so that 404/503 errors produce proper
+  the response is created) so that 404/503 errors produce proper
   HTTP status codes rather than appearing inside an already-started SSE stream.
 - Keepalive comments are emitted every ``sse_heartbeat_interval`` seconds via
   a ``get_message(timeout=...)`` polling loop (avoids blocking ``listen()``
@@ -64,6 +64,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from taskq import _json
 from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
+from taskq._shield import shield_with_retrieval
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.client._taskq import orjson_response_class
 from taskq.constants import (
@@ -74,7 +75,13 @@ from taskq.obs import get_meter, record_sse_connection_closed
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._routing import HeadForGetRoute
-from taskq.web._sse_limit import acquire_sse_slot, session_gate
+from taskq.web._sse_limit import (
+    ManagedEventSourceResponse,
+    SlotLease,
+    acquire_sse_slot,
+    release_stream_slot,
+    session_gate,
+)
 
 logger = structlog.get_logger("taskq.web.progress")
 
@@ -258,7 +265,7 @@ async def _event_generator(
     progress_data: str,
     resolved_last_event_id: int | None,
     heartbeat_secs: float,
-    sse_slot_semaphore: asyncio.Semaphore | None = None,
+    sse_slot_semaphore: asyncio.Semaphore | SlotLease | None = None,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncGenerator[ServerSentEvent, None]:
     """Yield SSE events from Redis pub/sub after the initial PG snapshot.
@@ -463,27 +470,23 @@ async def _event_generator(
             )
 
     finally:
-        # Released here, not in the route handler: the slot is held for the
-        # life of the stream, and a client disconnect arrives as CancelledError
-        # thrown into this generator. Releasing in the handler would free the
-        # slot the instant the response was constructed, making the cap a no-op.
-        if sse_slot_semaphore is not None:
-            sse_slot_semaphore.release()
-            # The connections gauge moves where the slot moves: this
-            # finally is the streaming life's release site (the early
-            # exits release through progress_stream's _release_slot
-            # below), so the level counts a stream for exactly the span
-            # its slot was held.
-            record_sse_connection_closed("progress", "progress-stream")
-        # always release the Redis subscription; errors here
-        # must not mask the primary exception.
-        with contextlib.suppress(Exception):
-            await pubsub.unsubscribe(channel)
-        # Why bounded: keeps "every TaskQ-initiated close is bounded" true ,
-        # the helper never raises, so the redundant suppress is dropped and a
-        # hung broker cannot wedge the stream finalizer. Module-global read
-        # at call time: tests monkeypatch CLOSE_TIMEOUT_SECS to shrink it.
-        await close_redis_bounded(pubsub, "web-progress", CLOSE_TIMEOUT_SECS)
+        try:
+            # Always release the Redis subscription; errors here must not mask
+            # the primary exception.
+            with contextlib.suppress(Exception):
+                await pubsub.unsubscribe(channel)
+            # Bounded so a hung broker cannot wedge the stream finalizer.
+            # Module-global read at call time: tests shrink the close timeout.
+            await close_redis_bounded(pubsub, "web-progress", CLOSE_TIMEOUT_SECS)
+        finally:
+            # Admission returns only after broker cleanup, so a replacement
+            # cannot subscribe while this stream's pubsub is still open. The
+            # nested finally preserves that hand-back if cleanup is cancelled.
+            if sse_slot_semaphore is not None:
+                # Production's lease owns the gauge decrement idempotently;
+                # direct-generation tests use a bare semaphore and step the
+                # gauge here. The managed response covers unstarted bodies.
+                release_stream_slot(sse_slot_semaphore, "progress", "progress-stream")
 
 
 # ------------------------------------------------------------------
@@ -565,6 +568,12 @@ def create_router(
         to keep the re-check: without the attribute the router logs a
         one-per-router ``progress-stream-no-session-verifier`` warning and
         the streams authenticate once, with no per-frame re-check.
+    include_in_schema:
+        Whether this router's routes appear in the host app's OpenAPI schema
+        (default ``False``). Streaming endpoints make poor codegen targets
+        (the SSE wire shape is not expressible as a JSON schema), so the
+        routes stay out of the schema unless an embedding host explicitly
+        opts in.
     """
     require_schema(schema)
 
@@ -743,38 +752,27 @@ def create_router(
         # not consume a slot) and before any pubsub subscription is created,
         # so a rejected connection allocates nothing.
         sse_slot_semaphore = await acquire_sse_slot("progress-stream", _max_sse)
-        # The slot is held for the life of the stream, so ownership transfers
-        # to the generator on the success path only. Every early exit below
-        # (503 subscribe failure, PG error, 404 job not found) has to give it
-        # back -- otherwise a run of requests for missing jobs would exhaust
-        # the cap without a single stream ever opening. Idempotent so the
-        # generator's own release can never double-release.
-        _slot_released = False
-
-        def _release_slot() -> None:
-            nonlocal _slot_released
-            if not _slot_released:
-                _slot_released = True
-                sse_slot_semaphore.release()
-                # The gauge's matching close for the early-exit paths
-                # (503 subscribe failure, PG error, 404): the slot and
-                # the level move together here exactly as they do in the
-                # generator's own finally on the streaming paths.
-                record_sse_connection_closed("progress", "progress-stream")
-
+        # One idempotent owner for the permit and the gauge: whichever exit
+        # reaches release first -- this handler's except-arm before a
+        # response exists, the streaming generator's finally, or the managed
+        # response's finalizer when the body never started (HEAD,
+        # pre-first-chunk aborts) -- hands the slot back exactly once.
+        slot_lease = SlotLease(
+            sse_slot_semaphore,
+            on_release=lambda: record_sse_connection_closed("progress", "progress-stream"),
+        )
         try:
             return await _serve_progress_stream(
                 job_id=job_id,
                 request=request,
                 last_event_id=last_event_id,
-                sse_slot_semaphore=sse_slot_semaphore,
-                release_slot=_release_slot,
+                slot_lease=slot_lease,
                 pg_pool=pg_pool,
                 redis_client=redis_client,
                 session_verifier=session_verifier,
             )
         except BaseException:
-            _release_slot()
+            slot_lease.release()
             raise
 
     async def _serve_progress_stream(  # pyright: ignore[reportUnusedFunction]  # Why: called by progress_stream above; not a route.
@@ -782,8 +780,7 @@ def create_router(
         job_id: UUID,
         request: Request,
         last_event_id: int | None,
-        sse_slot_semaphore: asyncio.Semaphore,
-        release_slot: Callable[[], None],
+        slot_lease: SlotLease,
         pg_pool: BoundedPool,
         redis_client: Any,
         session_verifier: Callable[[Request], Awaitable[bool]] | None,
@@ -795,12 +792,32 @@ def create_router(
         # Phase 1: subscribe-before-query.
         #
         # Both the Redis subscribe and the PG query run in the handler body
-        # (before EventSourceResponse is constructed) so that 404/503 errors
-        # are returned as proper HTTP status codes rather than appearing mid-
+        # (before the response is constructed) so that 404/503 errors are
+        # returned as proper HTTP status codes rather than appearing mid-
         # stream after a 200 has already been sent.
         # ------------------------------------------------------------------
 
         pubsub = redis_client.pubsub()
+
+        async def _release_pubsub() -> None:
+            """The exactly-once hand-back of the broker subscription.
+
+            The streaming generator's ``finally`` on the exits that started
+            it, the managed response's ``on_close`` on the exits that never
+            did (HEAD, pre-first-chunk aborts) — one closure, so the two
+            owners cannot double-close or skip. Unsubscribe is suppressed (a
+            dead broker must not mask the primary error) and the close is
+            bounded (a hung broker cannot wedge either path). The shield lets
+            cleanup finish when a repeat cancellation interrupts this await.
+            """
+
+            async def _cleanup() -> None:
+                with contextlib.suppress(Exception):
+                    await pubsub.unsubscribe(channel)
+                await close_redis_bounded(pubsub, "web-progress", CLOSE_TIMEOUT_SECS)
+
+            await shield_with_retrieval(_cleanup())
+
         try:
             await pubsub.subscribe(channel)
         except Exception as exc:
@@ -810,37 +827,31 @@ def create_router(
                 channel=channel,
                 error=str(exc),
             )
-            # Why bounded: same close contract as the generator finally ,
-            # helper never raises (suppress dropped), hung broker cannot
-            # wedge the 503 path.
-            await close_redis_bounded(pubsub, "web-progress", CLOSE_TIMEOUT_SECS)
-            release_slot()
+            await _release_pubsub()
+            slot_lease.release()
             return _OrjsonJSONResponse(
                 status_code=503,
                 content=_REDIS_503_BODY,
                 headers={"Retry-After": "2"},
             )
+        except BaseException:
+            # Cancellation (or any BaseException) between subscribe and the
+            # response: the subscription is given back before it propagates.
+            await _release_pubsub()
+            raise
 
         # short-lived PG connection, released before any SSE
         # byte is written.
         try:
             async with pg_pool.acquire() as conn:
                 row = await conn.fetchrow(_progress_sql, job_id)
-        except Exception:
+        except BaseException:
             # Cleanup must not mask the original exception from the PG query.
-            with contextlib.suppress(Exception):
-                await pubsub.unsubscribe(channel)
-            # Why bounded: helper never raises (suppress dropped), so the
-            # original PG error always propagates even with a dead broker.
-            await close_redis_bounded(pubsub, "web-progress", CLOSE_TIMEOUT_SECS)
+            await _release_pubsub()
             raise
 
         if row is None:
-            with contextlib.suppress(Exception):
-                await pubsub.unsubscribe(channel)
-            # Why bounded: helper never raises (suppress dropped), so the 404
-            # is raised even with a dead broker.
-            await close_redis_bounded(pubsub, "web-progress", CLOSE_TIMEOUT_SECS)
+            await _release_pubsub()
             raise HTTPException(status_code=404, detail="job not found")
 
         # Extract snapshot data from PG row.
@@ -851,7 +862,7 @@ def create_router(
         # host-installed custom jsonb codec surfacing through
         # _serialize_progress_state; unreachable with stock codecs, where
         # asyncpg hands back a str/dict the serializer never fails on)
-        # propagates to progress_stream's release_slot with the subscription
+        # propagates to progress_stream's lease release with the subscription
         # still open: a leaked broker subscription per failed request. Every
         # early exit between subscribe and the generator has to give it
         # back, so the same cleanup runs here - suppressed and bounded, the
@@ -864,11 +875,11 @@ def create_router(
             progress_data = _serialize_progress_state(raw_progress_state)
 
             # ------------------------------------------------------------------
-            # Phase 2: build and return EventSourceResponse.
+            # Phase 2: build and return the managed response.
             #
-            # The generator owns pubsub from here; the try/finally inside
-            # _event_generator ensures cleanup even on client disconnect
-            # (CancelledError).
+            # The generator owns pubsub from here; its finally ensures
+            # cleanup even on client disconnect (CancelledError), and the
+            # response's on_close covers the exits that never start it.
             # ------------------------------------------------------------------
 
             # Bind the request into the re-check once: the verifier reads the
@@ -880,8 +891,8 @@ def create_router(
                 (lambda: session_verifier(request)) if session_verifier is not None else None
             )
 
-            return EventSourceResponse(
-                content=_event_generator(
+            return ManagedEventSourceResponse(
+                _event_generator(
                     pubsub=pubsub,
                     channel=channel,
                     job_id=job_id,
@@ -889,10 +900,12 @@ def create_router(
                     progress_seq=progress_seq,
                     progress_data=progress_data,
                     resolved_last_event_id=resolved_last_event_id,
-                    sse_slot_semaphore=sse_slot_semaphore,
+                    sse_slot_semaphore=slot_lease,
                     heartbeat_secs=_effective_heartbeat_secs,
                     session_verifier=_session_verifier,
                 ),
+                leases=(slot_lease,),
+                on_close=_release_pubsub,
                 headers=_SSE_HEADERS,
                 # We emit our own keepalive comments via the get_message timeout
                 # loop; sse-starlette's ping is only a fallback. Bounded at twice
@@ -905,11 +918,7 @@ def create_router(
         except BaseException:
             # Cleanup must not mask the original exception from the snapshot
             # region.
-            with contextlib.suppress(Exception):
-                await pubsub.unsubscribe(channel)
-            # Why bounded: helper never raises (suppress dropped), so the
-            # original error always propagates even with a dead broker.
-            await close_redis_bounded(pubsub, "web-progress", CLOSE_TIMEOUT_SECS)
+            await _release_pubsub()
             raise
 
     # ----------------------------------------------------------------

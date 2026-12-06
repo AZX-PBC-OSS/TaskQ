@@ -62,15 +62,18 @@ from taskq._json import loads as _json_loads
 from taskq.backend._protocol import JobId
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import BIGINT_MAX, SMALLINT_MAX
+from taskq.obs import record_sse_connection_closed
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._sse_limit import (
     ADMIN_SSE_BUDGET_KEY,
     ADMIN_SSE_RETRY_AFTER,
+    ManagedStreamingResponse,
+    SlotLease,
     acquire_sse_slot,
-    release_after,
     session_gate,
 )
+from taskq.web.admin._constants import MAX_STREAM_CONSECUTIVE_FAILURES
 from taskq.web.admin._factory import (
     get_admin_pool,
     get_base_path,
@@ -188,7 +191,7 @@ class _RevisionMemo:
 
     The POOL is part of the key, not just the schema and run: one admin process
     can front more than one database, and a rotated pool (``reload_credentials``
-    swaps ``app.state.pg_pool``) answers from a different server. An answer
+    swaps ``app.state.taskq_pg_pool``) answers from a different server. An answer
     cached against one pool must never reach a viewer reading through another,
     whose stream would then hold a revision no row in its own database matches.
     Each entry keeps the pool it came from and is served only while that is
@@ -1049,7 +1052,6 @@ async def _stream_generator(
     last_revision: str | None = None
     since_keepalive = 0.0
     consecutive_errors = 0
-    _max_consecutive_poll_errors = 3
     _session_still_valid = session_gate(
         session_verifier,
         logger,
@@ -1093,7 +1095,7 @@ async def _stream_generator(
                 run_id=str(run_id),
                 consecutive_errors=consecutive_errors,
             )
-            if consecutive_errors >= _max_consecutive_poll_errors:
+            if consecutive_errors >= MAX_STREAM_CONSECUTIVE_FAILURES:
                 return
             yield ": keepalive\n\n"
             await asyncio.sleep(_STREAM_POLL_S * (2 ** (consecutive_errors - 1)))
@@ -1368,34 +1370,43 @@ def register_actions(router: APIRouter) -> None:
             except ValueError:
                 cursor = 0
         # All admin SSE routes share one global concurrency budget so
-        # concurrent streams across topics and endpoints stay bounded.
-        sse_slot = await acquire_sse_slot(
-            ADMIN_SSE_BUDGET_KEY,
-            settings.admin_max_sse_connections,
-            surface="admin",
-            status_code=503,
-            headers={"Retry-After": ADMIN_SSE_RETRY_AFTER},
-            metric_topic="wf-run-stream",
-        )
-        # The session law's binding (the sse.py re-check pattern): the
-        # verifier reads the same session cookie the request arrived
-        # with; a session revoked mid-stream fails the re-check at the
-        # next tick even though those bytes are unchanged.
-        _session_verifier: Callable[[], Awaitable[bool]] | None = (
-            (lambda: session_verifier(request)) if session_verifier is not None else None
-        )
-        return StreamingResponse(
-            release_after(
-                sse_slot,
+        # concurrent streams across topics and endpoints stay bounded. The
+        # permit is a SlotLease released exactly once: by this handler's
+        # except-arm on the exits that never returned a response, or by the
+        # managed response's finalizer once ASGI owns it (HEAD included).
+        sse_lease: SlotLease | None = None
+        try:
+            sse_semaphore = await acquire_sse_slot(
+                ADMIN_SSE_BUDGET_KEY,
+                settings.admin_max_sse_connections,
+                surface="admin",
+                status_code=503,
+                headers={"Retry-After": ADMIN_SSE_RETRY_AFTER},
+                metric_topic="wf-run-stream",
+            )
+            sse_lease = SlotLease(
+                sse_semaphore,
+                on_release=lambda: record_sse_connection_closed("admin", "wf-run-stream"),
+            )
+            # The session law's binding (the sse.py re-check pattern): the
+            # verifier reads the same session cookie the request arrived
+            # with; a session revoked mid-stream fails the re-check at the
+            # next tick even though those bytes are unchanged.
+            _session_verifier: Callable[[], Awaitable[bool]] | None = (
+                (lambda: session_verifier(request)) if session_verifier is not None else None
+            )
+            return ManagedStreamingResponse(
                 _stream_generator(
                     pool, schema, run_id, cursor, _session_verifier, memo=run_revision_memo
                 ),
-                "wf-run-stream",
-                surface="admin",
-            ),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+                leases=(sse_lease,),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+        except BaseException:
+            if sse_lease is not None:
+                sse_lease.release()
+            raise
 
     @router.post("/api/runs/{run_id}/resolve")
     async def run_resolve(  # pyright: ignore[reportUnusedFunction]

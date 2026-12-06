@@ -224,7 +224,8 @@ def reset_otel_gauge_caches() -> None:
     exists to desynchronize.
 
     Covers the gauge-fed caches (queue depth — including the derived
-    per-status, utilization, and pause-state/age families — stranded jobs, reservation
+    per-status, utilization, and pause-state/age families — SSE connections and
+    dedicated LISTEN occupancy, stranded jobs, reservation
     slots, keyed-reclaim pending, sweep success/batch-size stamps, the
     leader lease TTL, jobs-by-status, actor backlog and oldest-pending
     age, oldest-due age, scheduled count, running-lease-expired count,
@@ -245,6 +246,8 @@ def reset_otel_gauge_caches() -> None:
     ``_otel_enabled_guard``).
     """
     otel_mod._queue_depth_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: test isolation seam, the suite's established pattern for module-global caches with no other reset surface.
+    otel_mod._sse_connections_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
+    otel_mod._sse_listen_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._stranded_jobs_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._queue_live_workers_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._reservation_slots_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.

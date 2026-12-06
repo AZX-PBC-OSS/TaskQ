@@ -139,6 +139,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
     _log = logger
     _task_name = "taskq-progress-listener"
     _reconnect_event = "progress-listener-reconnect"
+    _give_up_event = "progress-listener-give-up"
     _overflow_event = "progress-listener-queue-overflow-drop-oldest"
     _closed_message = "the progress listener's connection was closed underneath the pump"
 

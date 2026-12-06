@@ -370,7 +370,7 @@ async def test_read_pages_follow_a_rotated_admin_pool(
 ) -> None:
     """The pool-backed adapter resolves the app's current pool per checkout.
 
-    ``taskq ui serve`` swaps ``app.state.pg_pool`` on a credential rotation; an
+    ``taskq ui serve`` swaps ``app.state.taskq_pg_pool`` on a credential rotation; an
     adapter that captured its construction-time pool would then read from a
     closed one. Swapping the pool and closing the original proves the adapter
     follows.
