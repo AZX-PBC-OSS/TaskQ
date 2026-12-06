@@ -511,9 +511,10 @@ async def _acquire_pg_gcra(
     acquire FAILS CLOSED, the limiter's denial outcome, ``allowed=False``
     with a retry hint of one more budget, never an exception and never
     an admission: a racer that could not read the TAT can never advance
-    it. ``lock_timeout_ms <= 0`` waits indefinitely (one autocommit
-    statement, no transaction and no GUC), the ``lock_timeout`` GUC
-    convention shared with migrate.py and ``taskq._advisory``.
+    it. A zero resolved ``lock_timeout_ms`` waits indefinitely (one
+    autocommit statement, no transaction and no GUC). Negative values retain
+    that meaning only when sourced from worker settings; an explicit negative
+    override is rejected by the lock-budget resolver.
     """
     pg_pool, schema = _require_pg(pg_pool, settings, "postgres backend")
     lock_timeout_ms = resolve_sliding_window_lock_timeout_ms(

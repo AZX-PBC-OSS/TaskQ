@@ -359,7 +359,12 @@ def _report_release_failure(
     line is actionable without reading this module's constants.
     """
     error_class = safe_type_name(exc)
-    backend = handle.decision.backend if isinstance(handle, RateLimitHandle) else "postgres"
+    if isinstance(handle, RateLimitHandle):
+        backend = handle.decision.backend
+    elif isinstance(handle, ReservationHandle):
+        backend = "postgres" if handle.pool is not None else "memory"
+    else:
+        backend = "postgres"
     logger.error(
         "ratelimit-rollback-failure",
         handle_name=handle.name,

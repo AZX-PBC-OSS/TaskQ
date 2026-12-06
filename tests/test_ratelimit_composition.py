@@ -1471,6 +1471,38 @@ async def test_release_failure_is_best_effort_without_cancellation() -> None:
     assert sibling.release_count == 1
 
 
+async def test_memory_reservation_release_failure_reports_memory_backend(
+    refund_failures_reader: InMemoryMetricReader,
+) -> None:
+    """A failed pool-less reservation release is attributed to its memory store."""
+
+    class _FailingReservation(ConcurrencyReservation):
+        async def release(self, slot_index: int, worker_id: UUID, pool: Any = None) -> None:
+            raise RuntimeError("memory slot release failed")
+
+    reservation = _FailingReservation(
+        "memory-reservation", slots=1, lease=timedelta(seconds=10), clock=FakeClock(_START)
+    )
+    handle = ReservationHandle(
+        name=reservation.name,
+        reservation=reservation,
+        slot_index=0,
+        job_id=new_uuid(),
+        worker_id=new_uuid(),
+        pool=None,
+    )
+
+    await RateLimitRegistry().release_for_actor([handle])
+
+    points = counter_data_points(refund_failures_reader, "taskq.ratelimit.refund_failures")
+    assert len(points) == 1
+    assert points[0].attributes == {
+        "bucket": "memory-reservation",
+        "backend": "memory",
+        "error_type": "RuntimeError",
+    }
+
+
 async def test_release_absorbs_second_cancellation_and_reports_failure(
     refund_failures_reader: InMemoryMetricReader,
 ) -> None:

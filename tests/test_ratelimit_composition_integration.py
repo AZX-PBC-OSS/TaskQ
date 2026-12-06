@@ -765,6 +765,10 @@ async def test_cancelled_consumer_acquire_restores_real_store_resources(
         assert len(rows) == 1
         assert rows[0]["job_id"] is None
         assert fake_backend.mark_succeeded_calls == []
+        assert fake_backend.mark_cancelled_calls == []
+        assert fake_backend.mark_failed_or_retry_calls == []
+        assert fake_backend.mark_retry_after_calls == []
+        assert fake_backend.mark_interrupted_calls == []
         assert fake_backend.mark_snoozed_calls == []
     finally:
         await redis_client.aclose()

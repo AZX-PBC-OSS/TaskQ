@@ -968,9 +968,10 @@ class TokenBucket:
         refund look like a completed one (the tokens stay spent; for a
         fixed-quota bucket nothing ever puts them back). The raise surfaces
         one level up as the release path's rollback-failure ERROR and
-        ``ratelimit.refund_failures`` counter. ``lock_timeout_ms <= 0``
-        waits indefinitely, the ``lock_timeout`` GUC convention shared
-        with migrate.py and ``taskq._advisory``.
+        ``ratelimit.refund_failures`` counter. A zero resolved
+        ``lock_timeout_ms`` waits indefinitely; negative values retain that
+        meaning only when sourced from worker settings, while an explicit
+        negative override is rejected by the lock-budget resolver.
         """
         pg_pool, schema = _require_pg(pg_pool, settings, "postgres backend refund")
         lock_timeout_ms = resolve_token_bucket_lock_timeout_ms(
@@ -1246,9 +1247,10 @@ class TokenBucket:
         budget, never an exception, never an admission: a racer that
         could not write the bucket spent and admitted nothing, because
         the whole spend was one statement that either landed or raised.
-        ``lock_timeout_ms <= 0`` waits indefinitely (one autocommit
-        statement, no transaction and no GUC), the ``lock_timeout`` GUC
-        convention shared with migrate.py and ``taskq._advisory``.
+        A zero resolved ``lock_timeout_ms`` waits indefinitely (one
+        autocommit statement, no transaction and no GUC). Negative values
+        retain that meaning only when sourced from worker settings; an
+        explicit negative override is rejected by the lock-budget resolver.
         """
         pg_pool, schema = _require_pg(pg_pool, settings, "postgres backend")
         lock_timeout_ms = resolve_token_bucket_lock_timeout_ms(
