@@ -62,6 +62,10 @@ from taskq.backend._protocol import RateLimitBackend
 from taskq.backend._records import jsonb_param, jsonb_to_dict
 from taskq.backend.clock import Clock
 from taskq.exceptions import RateLimitStoreCorrupt
+from taskq.ratelimit._config_validation import (
+    require_non_negative_float,
+    require_positive_float,
+)
 from taskq.ratelimit._decision_log import log_decision
 from taskq.ratelimit._dependency_guards import _require_pg, _require_redis
 from taskq.ratelimit._lock_budget import resolve_token_bucket_lock_timeout_ms
@@ -371,8 +375,10 @@ class _InMemoryBucket:
 class TokenBucket:
     """Token-bucket rate limiter with pluggable backends.
 
-    Raises :class:`ValueError` if ``capacity <= 0`` or
-    ``refill_per_second < 0``.
+    Raises :class:`ValueError` if ``capacity`` is not a finite number
+    ``> 0`` or ``refill_per_second`` is not a finite number ``>= 0``;
+    ``bool``, non-numeric, and ``nan``/``inf`` values are rejected rather
+    than coerced.
 
     ``keyed`` (default ``False``) marks a bucket materialised from a
     :class:`~taskq.ratelimit.refs.KeyedRateLimitRef` whose
@@ -424,10 +430,12 @@ class TokenBucket:
         *,
         keyed: bool = False,
     ) -> None:
-        if capacity <= 0:
-            raise ValueError(f"capacity must be > 0, got {capacity}")
-        if refill_per_second < 0:
-            raise ValueError(f"refill_per_second must be >= 0, got {refill_per_second}")
+        # Validate without replacing: a caller's int capacity feeds the
+        # registry's operator-facing conflict message ("capacity: 10 vs 20"),
+        # where storing 10.0 would change an otherwise identical config's
+        # diagnostic.
+        require_positive_float(capacity, field="capacity")
+        require_non_negative_float(refill_per_second, field="refill_per_second")
 
         self._name = name
         self._capacity = capacity

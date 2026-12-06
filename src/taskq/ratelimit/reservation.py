@@ -54,6 +54,7 @@ from taskq.constants import (
     require_schema,
 )
 from taskq.exceptions import ReservationUnavailable
+from taskq.ratelimit._config_validation import require_positive_duration, require_positive_int
 
 if TYPE_CHECKING:
     import asyncpg
@@ -827,7 +828,10 @@ def _validate_schema(schema: str) -> None:
 class ConcurrencyReservation:
     """Concurrency reservation using pre-allocated slot rows.
 
-    Raises :class:`ValueError` if ``slots < 1`` or ``lease <= 0``.
+    Raises :class:`ValueError` if ``slots`` is not an integer ``>= 1`` or
+    ``lease`` is not a positive ``timedelta``/finite numeric seconds
+    representable as a positive ``timedelta``. ``bool``, non-integral, and
+    non-finite values are rejected rather than coerced.
     Raises :class:`ReservationUnavailable` when no slot is available.
 
     ``keyed`` (default ``False``) marks a reservation materialised from a
@@ -867,17 +871,8 @@ class ConcurrencyReservation:
         schema: str = "taskq",
         keyed: bool = False,
     ) -> None:
-        if slots < 1:
-            raise ValueError(f"slots must be >= 1, got {slots}")
-
-        if isinstance(lease, timedelta):
-            if lease <= timedelta(0):
-                raise ValueError(f"lease must be > 0, got {lease!r}")
-            lease_td = lease
-        else:
-            if lease <= 0:
-                raise ValueError(f"lease must be > 0, got {lease}")
-            lease_td = timedelta(seconds=lease)
+        slots = require_positive_int(slots, field="slots")
+        lease_td = require_positive_duration(lease, field="lease")
 
         self._name = name
         self._slots = slots

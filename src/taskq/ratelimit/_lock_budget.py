@@ -11,6 +11,8 @@ drift onto different values.
 
 from typing import TYPE_CHECKING
 
+from taskq.ratelimit._config_validation import require_finite_float, require_non_negative_float
+
 if TYPE_CHECKING:
     from taskq.settings import WorkerSettings
 
@@ -29,19 +31,24 @@ def _resolve(
     """Pick the budget an admission lock waits for.
 
     An explicit *override* wins so a caller can bound a single acquire
-    more tightly than the deployment-wide knob. Otherwise the operator's
-    settings value governs, read without a fallback: the field is declared
-    on WorkerSettings and that declaration is pinned by the settings
-    contract tests, so a settings object lacking it is a wiring bug. The
-    resulting AttributeError surfaces that bug at the acquire, a silent
-    fallback to the shipped constant would ignore the operator's setting
-    while looking like success.
+    more tightly than the deployment-wide knob. It must be a finite,
+    non-negative number: a negative override would silently select the
+    ``<= 0`` indefinite-wait branch, and a ``nan``/``inf`` override would
+    defeat the ``> 0`` bound the caller asked for. Otherwise the
+    operator's settings value governs, read without a fallback: the field
+    is declared on WorkerSettings and that declaration is pinned by the
+    settings contract tests, so a settings object lacking it is a wiring
+    bug. The resulting AttributeError surfaces that bug at the acquire, a
+    silent fallback to the shipped constant would ignore the operator's
+    setting while looking like success. A settings value may be zero or
+    negative (the ``lock_timeout`` GUC convention: no server-side bound),
+    but must still be a finite number.
     """
     if override is not None:
-        return override
+        return require_non_negative_float(override, field=field)
     if settings is None:
         return default
-    return float(getattr(settings, field))
+    return require_finite_float(getattr(settings, field), field=field)
 
 
 def resolve_token_bucket_lock_timeout_ms(

@@ -33,6 +33,7 @@ import structlog
 from taskq._ids import new_uuid
 from taskq.backend._protocol import RateLimitBackend
 from taskq.backend.clock import Clock
+from taskq.ratelimit._config_validation import require_positive_int, require_positive_timedelta
 from taskq.ratelimit._decision_log import log_decision
 from taskq.ratelimit._sliding_window_pg import (
     _acquire_pg_gcra,
@@ -330,8 +331,10 @@ class _InMemorySlidingWindowGCRA:
 class SlidingWindow:
     """Sliding-window rate limiter with pluggable backends.
 
-    Raises :class:`ValueError` if ``limit < 1``, ``window <= timedelta(0)``,
-    or ``style`` is not ``"log"`` or ``"gcra"``.
+    Raises :class:`ValueError` if ``limit`` is not an integer ``>= 1``,
+    ``window`` is not a ``timedelta`` of at least one millisecond, or
+    ``style`` is not ``"log"`` or ``"gcra"``. ``bool``, non-integral, and
+    ``nan``/``inf`` limits are rejected rather than coerced.
     """
 
     __slots__ = (
@@ -361,10 +364,12 @@ class SlidingWindow:
         style: SlidingWindowStyle = "log",
         ttl: timedelta | None = None,
     ) -> None:
-        if limit < 1:
-            raise ValueError(f"limit must be >= 1, got {limit}")
-        if window <= timedelta(0):
-            raise ValueError(f"window must be > timedelta(0), got {window}")
+        limit = require_positive_int(limit, field="limit")
+        window = require_positive_timedelta(window, field="window")
+        if window < timedelta(milliseconds=1):
+            raise ValueError(
+                f"window must be > timedelta(0) and at least 1 millisecond, got {window!r}"
+            )
         if style not in _VALID_STYLES:
             raise ValueError(f"style must be 'log' or 'gcra', got {style!r}")
 

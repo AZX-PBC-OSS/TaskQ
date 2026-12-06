@@ -132,8 +132,16 @@ async def test_count_exceeds_capacity_denied() -> None:
 
 
 @pytest.mark.parametrize(
-    "bad_count",
-    [True, "2", None, float("nan"), float("inf"), -0.5, 10**400],
+    ("bad_count", "message"),
+    [
+        (True, "acquire count must be a number, got bool"),
+        ("2", "acquire count must be a number, got str"),
+        (None, "acquire count must be a number, got NoneType"),
+        (float("nan"), "acquire count must be a finite float >= 0, got nan"),
+        (float("inf"), "acquire count must be a finite float >= 0, got inf"),
+        (-0.5, "acquire count must be a finite float >= 0, got -0.5"),
+        (10**400, "acquire count must be finite, got an int past the float range"),
+    ],
     ids=[
         "bool",
         "str",
@@ -144,14 +152,15 @@ async def test_count_exceeds_capacity_denied() -> None:
         "int-overflow",
     ],
 )
-async def test_acquire_rejects_invalid_count(bad_count: object) -> None:
+async def test_acquire_rejects_invalid_count(bad_count: object, message: str) -> None:
     """A bool, non-number, non-finite, negative, or out-of-range count is a
     ValueError before any token arithmetic (negative would ADD tokens,
-    nan/inf would corrupt the stored state)."""
+    nan/inf would corrupt the stored state), with its established message."""
     tb = _bucket(capacity=10, refill=0)
-    with pytest.raises(ValueError, match=r"acquire count must be"):
+    with pytest.raises(ValueError) as exc_info:
         await tb.acquire(bad_count, clock=FakeClock(_START))  # type: ignore[arg-type]  # Why: hostile runtime values are the guard's subject.
 
+    assert str(exc_info.value) == message
     state = await tb.peek(clock=FakeClock(_START))
     assert state.tokens_remaining == 10.0
 

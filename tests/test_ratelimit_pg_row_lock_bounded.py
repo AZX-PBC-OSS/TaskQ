@@ -40,6 +40,7 @@ import asyncio
 import time
 from collections.abc import Callable
 from datetime import timedelta
+from types import SimpleNamespace
 
 import asyncpg
 import pytest
@@ -744,6 +745,12 @@ class TestRowLockBoundedWaitPg:
 _OPERATOR_TOKEN_BUCKET_BUDGET_MS = 150.0
 _OPERATOR_SLIDING_WINDOW_BUDGET_MS = 250.0
 
+_LOCK_BUDGET_RESOLVERS: list[tuple[Callable[..., float], str]] = [
+    (resolve_token_bucket_lock_timeout_ms, "token_bucket_lock_timeout_ms"),
+    (resolve_sliding_window_lock_timeout_ms, "sliding_window_lock_timeout_ms"),
+]
+_RESOLVER_IDS = ["token_bucket", "sliding_window"]
+
 
 def _operator_settings(**overrides: object) -> WorkerSettings:
     """Fake-pool settings carrying operator-set lock budgets.
@@ -841,11 +848,8 @@ class TestRowLockBudgetsAreOperatorSettings:
 
     @pytest.mark.parametrize(
         ("resolve", "field"),
-        [
-            (resolve_token_bucket_lock_timeout_ms, "token_bucket_lock_timeout_ms"),
-            (resolve_sliding_window_lock_timeout_ms, "sliding_window_lock_timeout_ms"),
-        ],
-        ids=["token_bucket", "sliding_window"],
+        _LOCK_BUDGET_RESOLVERS,
+        ids=_RESOLVER_IDS,
     )
     def test_settings_double_lacking_the_knob_fails_loud(
         self,
@@ -871,6 +875,95 @@ class TestRowLockBudgetsAreOperatorSettings:
                 _PreKnobSettings(),  # type: ignore[arg-type]  # Why: the double deliberately lacks the field - its absence is the behaviour under test.
                 DEFAULT_TOKEN_BUCKET_LOCK_TIMEOUT_MS,
             )
+
+    @pytest.mark.parametrize(
+        ("resolve", "field"),
+        _LOCK_BUDGET_RESOLVERS,
+        ids=_RESOLVER_IDS,
+    )
+    @pytest.mark.parametrize(
+        "override",
+        [float("nan"), float("inf"), float("-inf"), True, False, "1000", 10**400, -1.0],
+        ids=[
+            "nan",
+            "inf",
+            "-inf",
+            "bool-true",
+            "bool-false",
+            "str",
+            "int-past-float-range",
+            "negative",
+        ],
+    )
+    def test_override_must_be_a_finite_non_negative_number(
+        self,
+        resolve: Callable[..., float],
+        field: str,
+        override: object,
+    ) -> None:
+        """An explicit per-acquire budget is validated before it can select
+        the indefinite-wait branch or defeat the bound: bool and non-numeric
+        values are caller bugs, non-finite or overflowing values cannot bound
+        a wait, and a negative value would silently mean ``wait forever``."""
+        with pytest.raises(ValueError, match=field):
+            resolve(override, None, DEFAULT_TOKEN_BUCKET_LOCK_TIMEOUT_MS)  # type: ignore[arg-type]  # Why: hostile runtime values are the guard's subject.
+
+    @pytest.mark.parametrize(
+        ("resolve", "field"),
+        _LOCK_BUDGET_RESOLVERS,
+        ids=_RESOLVER_IDS,
+    )
+    @pytest.mark.parametrize(
+        "value",
+        [float("nan"), float("inf"), float("-inf"), True, False, "1000", None, 10**400],
+        ids=[
+            "nan",
+            "inf",
+            "-inf",
+            "bool-true",
+            "bool-false",
+            "str",
+            "none",
+            "int-past-float-range",
+        ],
+    )
+    def test_settings_value_must_be_a_finite_number(
+        self,
+        resolve: Callable[..., float],
+        field: str,
+        value: object,
+    ) -> None:
+        """A resolved settings value is validated at the seam too: a stale
+        or mis-wired settings double must fail loudly rather than resolve
+        into a wait bound no clamp can honour."""
+        settings = SimpleNamespace(**{field: value})
+        with pytest.raises(ValueError, match=field):
+            resolve(None, settings, DEFAULT_TOKEN_BUCKET_LOCK_TIMEOUT_MS)
+
+    def test_settings_value_may_be_zero_or_negative_for_an_unbounded_wait(self) -> None:
+        """The ``lock_timeout`` GUC convention survives resolution: settings
+        may spell an unbounded server-side wait as ``0`` or a negative value,
+        so the operator's knob reaches the acquire unchanged."""
+        settings = SimpleNamespace(
+            token_bucket_lock_timeout_ms=-1.0,
+            sliding_window_lock_timeout_ms=0.0,
+        )
+        assert (
+            resolve_token_bucket_lock_timeout_ms(
+                None,
+                settings,
+                DEFAULT_TOKEN_BUCKET_LOCK_TIMEOUT_MS,  # type: ignore[arg-type]  # Why: the double carries exactly the fields the resolver reads.
+            )
+            == -1.0
+        )
+        assert (
+            resolve_sliding_window_lock_timeout_ms(
+                None,
+                settings,
+                DEFAULT_SLIDING_WINDOW_LOCK_TIMEOUT_MS,  # type: ignore[arg-type]  # Why: the double carries exactly the fields the resolver reads.
+            )
+            == 0.0
+        )
 
     async def test_operator_budget_governs_the_token_bucket_acquire_wait(self) -> None:
         """A token-bucket PG acquire called the way production calls it,

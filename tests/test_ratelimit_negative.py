@@ -1,4 +1,11 @@
-"""Negative tests for TokenBucket constructor validation (..)."""
+"""Negative tests for TokenBucket constructor validation.
+
+A bucket whose capacity or refill rate cannot drive the admission arithmetic
+must fail at construction with a field-specific ``ValueError``. A ``bool``
+would silently become zero or one token, ``nan``/``inf`` defeat every later
+comparison, and an int past the float range used to escape as a bare
+``OverflowError``.
+"""
 
 from datetime import timedelta
 
@@ -6,34 +13,61 @@ import pytest
 
 from taskq.ratelimit import TokenBucket
 
-# ── capacity=0 → ValueError ────────────────────────────────────
+
+@pytest.mark.parametrize(
+    "capacity",
+    [float("nan"), float("inf"), float("-inf"), True, False, "10", None, 10**400],
+    ids=[
+        "nan",
+        "inf",
+        "-inf",
+        "bool-true",
+        "bool-false",
+        "str",
+        "none",
+        "int-past-float-range",
+    ],
+)
+def test_capacity_must_be_a_finite_number(capacity: object) -> None:
+    """A non-numeric, non-finite, bool, or overflowing capacity is rejected."""
+    with pytest.raises(ValueError, match="capacity must be"):
+        TokenBucket(name="b", capacity=capacity, refill_per_second=10, backend="memory")  # type: ignore[arg-type]  # Why: hostile runtime values are the guard's subject.
 
 
-def test_capacity_zero_raises_value_error() -> None:
-    """capacity=0 raises ValueError."""
-    with pytest.raises(ValueError, match=r"capacity must be > 0, got 0"):
-        TokenBucket(name="b", capacity=0, refill_per_second=10, backend="memory")
+@pytest.mark.parametrize(
+    ("capacity", "message"),
+    [(0, "capacity must be > 0, got 0"), (-1, "capacity must be > 0, got -1")],
+)
+def test_capacity_out_of_range_names_the_offending_value(capacity: int, message: str) -> None:
+    """A non-positive capacity keeps its value-specific message."""
+    with pytest.raises(ValueError, match=message):
+        TokenBucket(name="b", capacity=capacity, refill_per_second=10, backend="memory")
 
 
-# ── capacity=-1 → ValueError ──────────────────────────────────
-
-
-def test_capacity_negative_raises_value_error() -> None:
-    """capacity=-1 raises ValueError."""
-    with pytest.raises(ValueError, match=r"capacity must be > 0, got -1"):
-        TokenBucket(name="b", capacity=-1, refill_per_second=10, backend="memory")
-
-
-# ── refill_per_second=-0.01 → ValueError ──────────────────────
+@pytest.mark.parametrize(
+    "refill_per_second",
+    [float("nan"), float("inf"), float("-inf"), True, False, "0.5", None, 10**400],
+    ids=[
+        "nan",
+        "inf",
+        "-inf",
+        "bool-true",
+        "bool-false",
+        "str",
+        "none",
+        "int-past-float-range",
+    ],
+)
+def test_refill_per_second_must_be_a_finite_number(refill_per_second: object) -> None:
+    """A non-numeric, non-finite, bool, or overflowing refill rate is rejected."""
+    with pytest.raises(ValueError, match="refill_per_second must be"):
+        TokenBucket(name="b", capacity=100, refill_per_second=refill_per_second, backend="memory")  # type: ignore[arg-type]  # Why: hostile runtime values are the guard's subject.
 
 
 def test_refill_negative_raises_value_error() -> None:
-    """refill_per_second=-0.01 raises ValueError."""
+    """refill_per_second=-0.01 is rejected with its value in the message."""
     with pytest.raises(ValueError, match=r"refill_per_second must be >= 0, got -0.01"):
         TokenBucket(name="b", capacity=100, refill_per_second=-0.01, backend="memory")
-
-
-# ── refill_per_second=0 → no error; ttl defaults to 86400s ────
 
 
 def test_refill_zero_no_error_ttl_86400() -> None:

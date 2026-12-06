@@ -46,12 +46,12 @@ class TokenBucket:
 | Parameter | Description |
 |---|---|
 | `name` | Unique bucket name. Used as part of the Redis key and the Postgres `bucket_name` column. |
-| `capacity` | Maximum tokens. Must be `> 0`. |
-| `refill_per_second` | Token refill rate. Must be `>= 0`. Use `0` for a fixed daily/window quota. |
+| `capacity` | Maximum tokens. Must be a finite number `> 0`. |
+| `refill_per_second` | Token refill rate. Must be a finite number `>= 0`. Use `0` for a fixed daily/window quota. |
 | `backend` | Storage backend. Default `"redis"`. **`"memory"` is per-process only; state is not shared across worker processes. Not suitable for multi-worker deployments.** |
 | `ttl` | Override the Redis key TTL. Default: `ceil(capacity / refill * 2) + 60` seconds. For `refill=0`, defaults to 86 400 s (24 h). |
 
-Raises `ValueError` if `capacity <= 0` or `refill_per_second < 0`. The keyword-only `keyed: bool = False` parameter is **internal**: it marks keyed-materialised instances as fleet-reclaimable and is not intended for hand-written code.
+Raises `ValueError` if `capacity` is not a finite number `> 0` or `refill_per_second` is not a finite number `>= 0`. `bool`, non-numeric, `nan`, and `inf` values are rejected rather than coerced. The keyword-only `keyed: bool = False` parameter is **internal**: it marks keyed-materialised instances as fleet-reclaimable and is not intended for hand-written code.
 
 ### `acquire(count=1.0, *, redis_client, pg_pool, clock, settings) -> RateLimitDecision`
 
@@ -126,13 +126,13 @@ class SlidingWindow:
 | Parameter | Description |
 |---|---|
 | `name` | Unique bucket name. |
-| `limit` | Maximum requests within `window`. Must be `>= 1`. |
-| `window` | The rolling time window. Must be `> timedelta(0)`. |
+| `limit` | Maximum requests within `window`. Must be an integer `>= 1`. |
+| `window` | The rolling time window. Must be a `timedelta` of at least 1 millisecond (the backends' storage resolution). |
 | `backend` | Storage backend. Default `"redis"`. **`"memory"` is per-process only; state is not shared across worker processes. Not suitable for multi-worker deployments.** |
 | `style` | Algorithm. `"log"` tracks individual request timestamps; `"gcra"` uses a single theoretical-arrival-time cell. |
 | `ttl` | Override the Redis key TTL. Default for `"log"`: `2 * window + 60 s`. Default for `"gcra"`: `window + 60 s`. |
 
-Raises `ValueError` if `limit < 1`, `window <= timedelta(0)`, or `style` is not `"log"` or `"gcra"`.
+Raises `ValueError` if `limit` is not an integer `>= 1`, `window` is not a `timedelta` of at least 1 millisecond, or `style` is not `"log"` or `"gcra"`. `bool`, non-integral, and `nan`/`inf` limits are rejected rather than coerced.
 
 ### `SlidingWindowStyle`: `"log"` vs `"gcra"`
 
@@ -219,13 +219,13 @@ class ConcurrencyReservation:
 | Parameter | Description |
 |---|---|
 | `name` | Unique reservation name. Must match `[A-Za-z_][A-Za-z0-9_]*`. |
-| `slots` | Number of concurrent slots. Must be `>= 1`. |
-| `lease` | Duration a slot is held. Accepts `timedelta` or seconds as `float`. Must be `> 0`. |
+| `slots` | Number of concurrent slots. Must be an integer `>= 1`. |
+| `lease` | Duration a slot is held. Accepts `timedelta` or seconds as a finite number. Must remain `> 0` after conversion to `timedelta`. |
 | `lock_lease` | If provided and `lease < lock_lease`, a warning is logged. Used to detect misconfiguration with the worker lock lease. |
 | `clock` | Pass a `Clock` (or `FakeClock`) to use the in-memory backend for testing. If `None`, a real Postgres pool must be provided at acquire time. |
 | `schema` | Postgres schema name. Default `"taskq"`. **Must match `TASKQ_SCHEMA_NAME`** when using a non-default schema. Pass `settings.schema_name` from `WorkerSettings.load()`. |
 
-Raises `ValueError` if `slots < 1` or `lease <= 0`. Raises `asyncpg.UndefinedTableError` if the `reservation_slots` table has not been created; run `taskq migrate up` first. The keyword-only `keyed: bool = False` parameter is **internal**: it marks keyed-materialised instances as fleet-reclaimable and is not intended for hand-written code.
+Raises `ValueError` if `slots` is not an integer `>= 1` or `lease` is not a positive `timedelta`/finite numeric seconds representable as a positive `timedelta`. `bool`, non-integral, non-numeric, and non-finite values are rejected rather than coerced. Raises `asyncpg.UndefinedTableError` if the `reservation_slots` table has not been created; run `taskq migrate up` first. The keyword-only `keyed: bool = False` parameter is **internal**: it marks keyed-materialised instances as fleet-reclaimable and is not intended for hand-written code.
 
 ### `acquire(job_id, worker_id, pool=None, *, timeout=None) -> SlotLease`
 

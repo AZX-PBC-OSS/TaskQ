@@ -41,6 +41,37 @@ def test_limit_negative_raises(style: str) -> None:
         )
 
 
+@pytest.mark.parametrize("style", ["log", "gcra"])
+@pytest.mark.parametrize(
+    "limit",
+    [float("nan"), float("inf"), float("-inf"), True, False, 1.0, 1.5, "10", None, 10**400],
+    ids=[
+        "nan",
+        "inf",
+        "-inf",
+        "bool-true",
+        "bool-false",
+        "whole-float",
+        "fractional-float",
+        "str",
+        "none",
+        "int-past-float-range",
+    ],
+)
+def test_limit_must_be_a_strict_integer(style: str, limit: object) -> None:
+    """A non-integral, bool, non-finite, or overflowing limit is rejected
+    rather than coerced: ``nan`` would make ``len(deque) >= limit`` false
+    forever and admit every request."""
+    with pytest.raises(ValueError, match="limit must be an integer >= 1"):
+        SlidingWindow(
+            name="test",
+            limit=limit,  # type: ignore[arg-type]  # Why: hostile runtime values are the guard's subject.
+            window=timedelta(seconds=60),
+            backend="memory",
+            style=style,
+        )
+
+
 # ── window=timedelta(0) raises ValueError (both styles) ───────
 
 
@@ -65,6 +96,39 @@ def test_window_negative_raises(style: str) -> None:
             name="test",
             limit=10,
             window=timedelta(seconds=-1),
+            backend="memory",
+            style=style,
+        )
+
+
+@pytest.mark.parametrize("style", ["log", "gcra"])
+@pytest.mark.parametrize(
+    "window",
+    [float("nan"), float("inf"), True, False, 60.0, "60s", None],
+    ids=["nan", "inf", "bool-true", "bool-false", "float-seconds", "str", "none"],
+)
+def test_window_must_be_a_positive_timedelta(style: str, window: object) -> None:
+    """A non-``timedelta``, bool, or non-finite window is rejected with a
+    field-specific error instead of a bare ``TypeError`` from the compare."""
+    with pytest.raises(ValueError, match="window must be"):
+        SlidingWindow(
+            name="test",
+            limit=10,
+            window=window,  # type: ignore[arg-type]  # Why: hostile runtime values are the guard's subject.
+            backend="memory",
+            style=style,
+        )
+
+
+@pytest.mark.parametrize("style", ["log", "gcra"])
+def test_window_must_be_representable_in_milliseconds(style: str) -> None:
+    """A positive window below the stores' millisecond resolution must not
+    truncate to zero and admit every request."""
+    with pytest.raises(ValueError, match="window must be"):
+        SlidingWindow(
+            name="test",
+            limit=1,
+            window=timedelta(microseconds=1),
             backend="memory",
             style=style,
         )
