@@ -194,7 +194,8 @@ def queue_concurrency_reservation_name(queue: str) -> str:
     The ``taskq:global:queue:`` prefix namespaces these internally-generated
     reservations apart from user-declared ones.  A reservation only exists
     in the registry for a queue if that queue's ``max_concurrent`` column
-    was set in the ``queues`` table (read from Postgres at worker startup);
+    was set in the ``queues`` table (read from Postgres at worker startup and
+    re-read live on each queue-control notification);
     there is no other config source. All workers sharing the schema
     register and acquire against the same PG ``reservation_slots`` rows,
     giving a true fleet-wide cap per queue.
@@ -741,6 +742,76 @@ class RateLimitRegistry:
                 f"{QUEUE_CONCURRENCY_PREFIX!r}, got {reservation.name!r}"
             )
         self._register_reservation_unchecked(reservation)
+
+    def upsert_queue_cap_reservation(
+        self,
+        reservation: ConcurrencyReservation,
+    ) -> bool:
+        """Install a queue cap's current slot count, replacing any earlier copy.
+
+        Returns whether the registry changed. The live-refresh half of the
+        reserved-namespace API: a stored ``queues.max_concurrent`` change must
+        reach a running process's registry, and the difference is the whole
+        point — the public :meth:`register` (and
+        :meth:`register_queue_cap_reservation`, which keeps its strict
+        duplicate rule) raises on a differing config precisely so a user's two
+        declarations cannot silently disagree. Here the database is the single
+        authority and the new value is simply the truth.
+
+        Replacing the dict entry never touches a job already in flight: an
+        acquired slot's :class:`~taskq.ratelimit.composition.ReservationHandle`
+        captured the reservation instance it acquired from, so its release
+        runs against that instance's bucket, not the replaced entry's config.
+        The bucket's rows are the authority for what can still be acquired
+        (``reservation_slots.draining`` marks the surplus), so a stale copy
+        can never re-open capacity a shrink closed.
+        """
+        if not reservation.name.startswith(QUEUE_CONCURRENCY_PREFIX):
+            raise ValueError(
+                f"upsert_queue_cap_reservation() requires a name starting with "
+                f"{QUEUE_CONCURRENCY_PREFIX!r}, got {reservation.name!r}"
+            )
+        existing = self._reservations.get(reservation.name)
+        if (
+            existing is not None
+            and existing.schema == reservation.schema
+            and _same_config(existing, reservation)
+        ):
+            logger.debug(
+                "registry-register-idempotent-noop",
+                kind="reservation",
+                name=reservation.name,
+            )
+            return False
+        self._reservations[reservation.name] = reservation
+        logger.info(
+            "registry-queue-cap-upserted",
+            name=reservation.name,
+            slots=reservation.slots,
+            prior_slots=existing.slots if existing is not None else None,
+        )
+        return True
+
+    def unregister_queue_cap_reservation(self, name: str) -> bool:
+        """Drop a queue cap's reservation; returns whether one was registered.
+
+        The retire half of the live-refresh API: a cap cleared to unlimited
+        (or a queue this worker no longer consumes) must stop being prepended
+        to dispatch (``worker.dispatch._effective_reservations``), or every
+        job on that queue keeps acquiring a slot the operator retired. Jobs
+        already holding a slot release through their captured
+        :class:`~taskq.ratelimit.composition.ReservationHandle`, so removing
+        the entry strands nothing.
+        """
+        if not name.startswith(QUEUE_CONCURRENCY_PREFIX):
+            raise ValueError(
+                f"unregister_queue_cap_reservation() requires a name starting with "
+                f"{QUEUE_CONCURRENCY_PREFIX!r}, got {name!r}"
+            )
+        removed = self._reservations.pop(name, None)
+        if removed is not None:
+            logger.info("registry-queue-cap-unregistered", name=name)
+        return removed is not None
 
     def get_rate_limit(self, name: str) -> TokenBucket | SlidingWindow:
         try:

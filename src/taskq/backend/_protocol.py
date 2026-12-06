@@ -1914,13 +1914,13 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    54 async methods plus four sync methods (``subscribe_wake``,
-    ``subscribe_cancel_wake``, ``subscribe_leader_wake``, and
-    ``subscribe_wf_emit_capacity``) and two class-level capability flags
-    (60 public members) covering enqueue, dispatch, queue pause/resume,
-    heartbeat, terminal writes, attempt history, cancel signals,
-    scheduling / sweeps, read, NOTIFY hooks, schedule CRUD, batch
-    operations, and the dead-letter queue. Method order grouped for
+    55 async methods plus five sync methods (``subscribe_wake``,
+    ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
+    ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
+    two class-level capability flags (61 public members) covering enqueue,
+    dispatch, queue pause/resume, heartbeat, terminal writes, attempt history,
+    cancel signals, scheduling / sweeps, read, NOTIFY hooks, schedule CRUD,
+    batch operations, and the dead-letter queue. Method order grouped for
     review-grep ergonomics.
 
     Why monomorphic (no ``Generic[P, R]``): the backend is the DB
@@ -2890,6 +2890,17 @@ class Backend(Protocol):
 
         Delivery is a hint only: durable pending intents and the bounded
         maintenance selection remain the correctness authority.
+        """
+        ...
+
+    def subscribe_queue_control_wake(self) -> AsyncContextManager[asyncio.Event]:
+        """Yield the event set when a queue-configuration change is announced.
+
+        Fired by every write to the ``queues`` table (the change broadcast on
+        ``queue_control_channel``). The worker's queue-cap refresh loop uses
+        it to re-read ``queues.max_concurrent`` immediately; delivery is a
+        hint only, since the table read is the authority and the loop's own
+        fallback poll bounds a missed notification.
         """
         ...
 

@@ -348,7 +348,7 @@ configuration, not a decorator argument, deliberately: a per-worker
 settings/env-var approach was considered and rejected because it risks configuration drift
 across a fleet during rolling deploys (two workers disagreeing on a queue's cap would make
 `RateLimitRegistry.register()`'s idempotency check raise `ValueError`). A single
-Postgres-resident value read at worker startup avoids that drift, mirroring how `queues.mode`
+Postgres-resident value avoids that drift, mirroring how `queues.mode`
 already works for dispatch fairness.
 
 ### At worker startup
@@ -364,6 +364,32 @@ is registered before its slot rows are synced, and dispatch has no retry path, s
 warn-and-continue would leave every dispatch on that queue denied until a manual restart. A
 crashed worker is retried by the process supervisor, and the sync is idempotent: the next boot
 reconciles the rows.
+
+### Live updates (no worker restart)
+
+A cap change reaches running workers through the `queue_control_channel` notification every
+`queues` write already broadcasts. Each worker's queue-cap refresh loop re-reads the stored
+caps for its own `settings.queues` and applies them: a new or resized cap replaces the
+registry's reservation and reconciles the bucket, and a cleared cap retires the reservation and
+drains the bucket. The wake rides the worker's existing NOTIFY connection, so live refresh costs
+no extra PostgreSQL connection; a bounded fallback poll
+(`TASKQ_QUEUE_CAP_REFRESH_INTERVAL`, default 30 s) covers a missed notification and the
+reconnect backfill re-reads immediately after the listener reconnects.
+
+For a cap a worker already holds, admission does not depend on that worker having heard the
+latest change. The `reservation_slots` rows are the authority: a shrink marks the surplus
+`draining`, every acquire and every headroom probe skips a marked row, and a marked row is
+deleted when its holder releases. A worker still running the pre-change cap therefore cannot
+serve the retired surplus; a cleared cap whose reservation it has not yet dropped can only
+under-admit. A newly created cap is the propagation boundary: until a worker's first refresh
+learns it, that worker has no reservation to acquire. The notification and fallback poll bound
+that convergence window.
+
+The maintenance leader's `leader.queue_caps` loop is the backstop for edits that move no slot
+row: a direct `UPDATE queues SET max_concurrent = ...` notifies the fleet (so workers refresh
+their registries) but reconciles nothing, and a queue no worker consumes has nobody to notice
+either. The leader reconciles every stored queue in bounded rotation batches; see
+[maintenance-sweeps.md](maintenance-sweeps.md#1-what-the-sweeps-are).
 
 ### At dispatch time
 

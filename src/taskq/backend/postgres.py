@@ -422,6 +422,16 @@ class PostgresBackend:
         self._wf_emit_capacity_subscribers: set[asyncio.Event] = set()
         self._wf_emit_capacity_lock: asyncio.Lock = asyncio.Lock()
 
+        # The queue-configuration registry: events set when ANY rows change in
+        # ``queues`` arrives on ``queue_control_channel`` (see
+        # ``taskq.worker.queue_caps.queue_config_refresh_loop``). Deliberately
+        # separate from ``_wake_subscribers``: that registry is the dispatch
+        # wake, filtered by the payload's routing queue and fired by every
+        # enqueue, while a cap refresh only cares about operator writes to
+        # ``queues``. Same shape and lock discipline as the two above.
+        self._queue_control_subscribers: set[asyncio.Event] = set()
+        self._queue_control_lock: asyncio.Lock = asyncio.Lock()
+
         self._sql_bundles: dict[tuple[str, bool], SqlTemplates] = {}
         self._sql_override: SqlTemplates | None = None
         self._schedule_sql = ScheduleSql.build(self._schema_name)
@@ -1705,6 +1715,19 @@ class PostgresBackend:
         return _SubscriberContext(
             event, self._wf_emit_capacity_subscribers, self._wf_emit_capacity_lock
         )
+
+    def subscribe_queue_control_wake(self) -> AsyncContextManager[asyncio.Event]:
+        """Subscribe to queue-configuration changes (see ``queue_control_channel``).
+
+        The worker's queue-cap refresh loop uses this to re-read
+        ``queues.max_concurrent`` the moment an operator (or a raw SQL edit)
+        changes it, instead of waiting out its fallback poll. The wake is a
+        hint: the refresh re-reads the table, and the leader's
+        ``leader.queue_caps`` backstop reconciles drift no notification
+        announced.
+        """
+        event = asyncio.Event()
+        return _SubscriberContext(event, self._queue_control_subscribers, self._queue_control_lock)
 
     # ── Schedule crud ────────────────────────────────────────────────────
 

@@ -1588,6 +1588,24 @@ def test_sso_backend_invalid_raises() -> None:
         _load(TASKQ_SSO_BACKEND="bogus")
 
 
+# ── queue-cap refresh fallback interval ─────────────────────────────
+
+
+def test_queue_cap_refresh_interval_loads_a_finite_positive_cadence() -> None:
+    """The live-refresh fallback has a bounded, operator-configurable cadence."""
+    assert _load().queue_cap_refresh_interval == 30.0
+    assert _load(TASKQ_QUEUE_CAP_REFRESH_INTERVAL="2.5").queue_cap_refresh_interval == 2.5
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_queue_cap_refresh_interval_rejects_an_unbounded_or_invalid_cadence(
+    value: str,
+) -> None:
+    """Zero, negative, NaN and infinity cannot disable or wedge the fallback."""
+    with pytest.raises(DotEnvModelError):
+        _load(TASKQ_QUEUE_CAP_REFRESH_INTERVAL=value)
+
+
 # ── poll_interval gt=0 ───────────────────────────────────────────────
 
 

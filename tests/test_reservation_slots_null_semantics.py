@@ -69,7 +69,7 @@ _LOCK_LEASE = timedelta(seconds=30)
 #: that takes the conflicting lock sits well past the default
 #: ``track_activity_query_size``, and several other statements touch the same
 #: table, so the statement's own first line is the marker.
-_RECONCILE_SQL_MARKER = "WITH snapshot AS%"
+_RECONCILE_SQL_MARKER = "WITH authority AS%"
 
 
 class _SessionPayload(BaseModel):

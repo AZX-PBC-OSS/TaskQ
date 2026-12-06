@@ -49,6 +49,7 @@ from taskq.backend._protocol import ConnLike
 from taskq.backend.clock import Clock
 from taskq.constants import (
     DEFAULT_RESERVATION_BACKOFF,
+    QUEUE_CONCURRENCY_PREFIX,
     RESERVATION_RETRY_HINT_MARGIN,
     require_schema,
 )
@@ -266,10 +267,29 @@ ORDER BY slot_index"""
 # Desired-row upserts and excess rows are disjoint by index, so the upsert
 # never contends with the two excess arms.
 _SYNC_SLOTS_SQL_TEMPLATE = """\
-WITH snapshot AS (
+WITH authority AS MATERIALIZED (
+    -- A queue-cap reconcile is fenced by the stored cap it read. Locking that
+    -- row makes a concurrent operator write either win before this statement
+    -- (which then no-ops) or land after it, never be overwritten by stale
+    -- capacity. Ordinary reservations pass $4 = NULL and bypass this guard.
+    SELECT q.max_concurrent
+    FROM "{schema}".queues q
+    WHERE $4::text IS NOT NULL
+      AND q.name = $4
+    FOR UPDATE
+),
+authorized AS MATERIALIZED (
+    SELECT $4::text IS NULL OR (
+        ($2::int = 0 OR EXISTS (SELECT 1 FROM authority))
+        AND (SELECT a.max_concurrent FROM authority a)
+            IS NOT DISTINCT FROM NULLIF($2::int, 0)
+    ) AS matches
+),
+snapshot AS (
     SELECT coalesce(array_agg(slot_index), array[]::int[]) AS existing
     FROM "{schema}".reservation_slots
     WHERE bucket_name = $1
+      AND (SELECT matches FROM authorized)
 ),
 excess AS MATERIALIZED (
     SELECT slot_index,
@@ -285,6 +305,7 @@ excess AS MATERIALIZED (
     FROM "{schema}".reservation_slots
     WHERE bucket_name = $1
       AND slot_index >= $2::int
+      AND (SELECT matches FROM authorized)
     ORDER BY slot_index
     FOR UPDATE
 ),
@@ -308,6 +329,7 @@ deleted AS (
 upserted AS (
     INSERT INTO "{schema}".reservation_slots (bucket_name, slot_index, keyed, last_used_at)
     SELECT $1, generate_series(0, $2::int - 1), $3::bool, clock_timestamp()
+    WHERE (SELECT matches FROM authorized)
     ON CONFLICT (bucket_name, slot_index) DO UPDATE SET
         keyed = reservation_slots.keyed AND EXCLUDED.keyed,
         draining = false,
@@ -1284,7 +1306,9 @@ async def sync_slots_with_conn(
     wrapper. One statement per bucket (see ``_SYNC_SLOTS_SQL_TEMPLATE``),
     each atomic on its own, so a caller inside a transaction gets the whole
     pass in that transaction and a concurrent reader never observes a
-    half-reconciled bucket.
+    half-reconciled bucket. Queue-cap targets are additionally fenced against
+    the current ``queues.max_concurrent`` under that row's lock, so a reconcile
+    based on a stale read no-ops rather than overwriting a newer cap.
 
     A *target* with ``slots=0`` drains its bucket (a cleared cap): every
     existing row is excess, so held rows are marked ``draining`` and free
@@ -1317,8 +1341,13 @@ async def sync_slots_with_conn(
     all_deleted: list[tuple[str, int]] = []
     all_skipped: list[tuple[str, int]] = []
     for target in targets:
+        queue = (
+            target.name.removeprefix(QUEUE_CONCURRENCY_PREFIX)
+            if target.name.startswith(QUEUE_CONCURRENCY_PREFIX)
+            else None
+        )
         # Exactly one row: the snapshot CTE is an ungrouped aggregate.
-        (row,) = await conn.fetch(sync_sql, target.name, target.slots, target.keyed)
+        (row,) = await conn.fetch(sync_sql, target.name, target.slots, target.keyed, queue)
 
         existing = [int(i) for i in row["existing"]]
         inserted = sorted(int(i) for i in row["inserted"])

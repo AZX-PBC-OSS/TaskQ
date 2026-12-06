@@ -405,6 +405,11 @@ class InMemoryBackend:
         # only; the durable pending intents and the bounded maintenance
         # selection remain the correctness authority.
         self._wf_emit_capacity_subscribers: set[asyncio.Event] = set()
+        # The queue-configuration seam's subscribers (the queue-cap refresh
+        # loop's event): the same discipline again, and again nothing in
+        # memory emits it - there is no ``queues`` table here to write, so a
+        # test drives the wake by hand.
+        self._queue_control_subscribers: set[asyncio.Event] = set()
         self._actor_stubs: dict[str, StubFn] = {}
         self._actor_configs: dict[str, _InMemoryActorConfig] = {}
         self._actor_configs_meta: dict[str, ActorConfig] = {}
@@ -1296,6 +1301,14 @@ class InMemoryBackend:
         selection remain the correctness authority."""
         event = asyncio.Event()
         return _SubscriberContext(event, self._wf_emit_capacity_subscribers)
+
+    def subscribe_queue_control_wake(self) -> AsyncContextManager[asyncio.Event]:
+        """Parity with the PG backend: subscribe to queue-configuration
+        changes. Nothing in-memory emits this notification (no LISTEN wire),
+        so the queue-cap refresh loop keeps its fallback poll cadence - the
+        documented degradation for a missed hint."""
+        event = asyncio.Event()
+        return _SubscriberContext(event, self._queue_control_subscribers)
 
     # ── Cancel polling ─────────────────────────────────────────────────
 

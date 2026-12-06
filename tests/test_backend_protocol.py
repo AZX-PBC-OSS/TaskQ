@@ -3,10 +3,10 @@
 Covers the Definition of Done items:
 - Protocol is @runtime_checkable
 - BACKEND_PROTOCOL_VERSION == 3
-- All 60 public members present (54 async methods + 4 sync
+- All 61 public members present (55 async methods + 5 sync
   subscribe_wake/subscribe_cancel_wake/subscribe_leader_wake/
-  subscribe_wf_emit_capacity + supports_transactional_simulation +
-  supports_progress_stream)
+  subscribe_wf_emit_capacity/subscribe_queue_control_wake +
+  supports_transactional_simulation + supports_progress_stream)
 - Five bool-returning terminal-write methods have bool return annotations
 - mark_snoozed returns tri-state Literal; mark_retry_after returns cause-specific failed Literal
 - mark_failed_or_retry returns JobRow; write_attempt returns None
@@ -224,9 +224,9 @@ class TestRuntimeCheckable:
 
 
 class TestMethodCount:
-    def test_exactly_sixty_public_members(self) -> None:
+    def test_exactly_sixty_one_public_members(self) -> None:
         public = [m for m in dir(Backend) if not m.startswith("_")]
-        assert len(public) == 60, f"Expected 60 public members, got {len(public)}: {public}"
+        assert len(public) == 61, f"Expected 61 public members, got {len(public)}: {public}"
 
     def test_all_member_names_present(self) -> None:
         expected = {
@@ -270,6 +270,7 @@ class TestMethodCount:
             "subscribe_cancel_wake",
             "subscribe_leader_wake",
             "subscribe_wf_emit_capacity",
+            "subscribe_queue_control_wake",
             "create_schedule",
             "list_schedules",
             "update_schedule",

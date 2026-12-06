@@ -45,8 +45,8 @@ class AcquiredResource(Protocol):
 class ReservationHandle:
     """Handle for a successfully acquired reservation slot.
 
-    ``release()`` calls ``ConcurrencyReservation.release(slot_index, worker_id, pool)``
-    which sets the slot row's ``job_id`` to ``NULL``.  Idempotent.
+    ``release()`` calls ``ConcurrencyReservation.release(slot_index, worker_id, pool)``,
+    which frees a covered slot or deletes one marked ``draining``. Idempotent.
 
     ``slot_index`` is whatever ``acquire()`` returned, in practice a
     :class:`~taskq.ratelimit.reservation.SlotLease`, an ``int`` subclass that

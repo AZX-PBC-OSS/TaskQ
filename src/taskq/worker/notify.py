@@ -189,11 +189,17 @@ def _make_queue_control_callback(
 ) -> Callable[[asyncpg.Connection, int, str, str], None]:
     """Return a sync closure for the schema's queue-control channel.
 
-    The payload is the queue name. Two duties, in this order:
+    The payload is the queue name. Three duties, in this order:
 
     * Empty every live queue-state cache in this process first, so the very
       next dispatch round re-reads the queue's paused flag. A pause must stop
       claims on the next round, not after a TTL.
+    * Then set every queue-configuration subscriber: a queue-config write is
+      when a queue's ``max_concurrent`` can move, so the worker's queue-cap
+      refresh loop re-reads the table now rather than at its fallback poll.
+      Unlike the pause, a missed cap notification costs latency only: the
+      leader's ``leader.queue_caps`` backstop reconciles the rows and the
+      fallback poll re-reads the registry.
     * Then offer the payload to the wake filter: a resume wakes exactly the
       subscribers polling that queue, so draining starts immediately instead
       of waiting out one ``notify_poll_interval``. A pause wake is harmless,
@@ -217,6 +223,13 @@ def _make_queue_control_callback(
         payload: str,
     ) -> None:
         invalidate_queue_state_caches()
+        # Every queue-config change can move a queue's ``max_concurrent``, so
+        # the queue-cap refresh loop is woken unconditionally: its own re-read
+        # of the table decides whether anything changed, and filtering here
+        # would need the callback to know which queues carry a cap - the very
+        # question the refresh exists to answer.
+        for event in list(backend._queue_control_subscribers):  # pyright: ignore[reportPrivateUsage]  # Why: snapshot iteration, the same registry shape as the cancel subscribers; event.set() is idempotent.
+            event.set()
         wake(conn, pid, channel, payload)
         # Guarded like the wake callback above it: every queue-config write
         # in the schema lands here, and structlog runs its whole processor

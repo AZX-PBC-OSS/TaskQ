@@ -663,6 +663,11 @@ async def test_pg_dispatch_headroom_ignores_a_draining_queue_cap_slot(
 
     holder_worker, other_worker = new_uuid(), new_uuid()
     async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'INSERT INTO "{schema}".queues (name, max_concurrent) VALUES ($1, $2)',  # Why: the fixture's validated schema name; values are $n-bound.
+            queue,
+            2,
+        )
         await conn.executemany(
             f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',  # Why: the fixture's validated schema name; values are $n-bound.
             [(actor, queue), (other_actor, queue)],
@@ -675,6 +680,10 @@ async def test_pg_dispatch_headroom_ignores_a_draining_queue_cap_slot(
     assert int(await reservation.acquire(other_id, other_worker, module_pg_pool)) == 1
 
     async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{schema}".queues SET max_concurrent = 1 WHERE name = $1',  # Why: the fixture's validated schema name; the queue is bound.
+            queue,
+        )
         await sync_slots_with_conn(conn, [SlotSyncTarget(name=bucket, slots=1)], schema=schema)
         await conn.execute(
             f'UPDATE "{schema}".reservation_slots '  # Why: as above.
@@ -691,6 +700,10 @@ async def test_pg_dispatch_headroom_ignores_a_draining_queue_cap_slot(
     # The same expired slot DOES count once the cap grows back over it, which
     # is what makes the assertion above about the drain mark, not the expiry.
     async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{schema}".queues SET max_concurrent = 2 WHERE name = $1',  # Why: the fixture's validated schema name; the queue is bound.
+            queue,
+        )
         await sync_slots_with_conn(conn, [SlotSyncTarget(name=bucket, slots=2)], schema=schema)
     assert len(await _pg_claims(module_pg_pool, schema, queue)) == 1
 

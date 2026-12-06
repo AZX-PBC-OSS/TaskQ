@@ -173,6 +173,7 @@ from taskq.worker._leader_sweeps import (
     _backlog_detection_loop,
     _is_deadline_family,  # pyright: ignore[reportPrivateUsage]  # Why: the one deadline-family classifier, shared by every leader loop's timeout accounting instead of each site re-deriving it.
     _prune_loop,
+    _queue_caps_loop,
     _queue_depth_loop,
     _ratelimit_buckets_loop,
     _reservation_slots_loop,
@@ -1019,6 +1020,7 @@ class MaintenanceLeader:
                     self._reservation_slots_loop(shutdown), name="leader.reservation_slots"
                 )
                 tg.create_task(self._stranded_jobs_loop(shutdown), name="leader.stranded_jobs")
+                tg.create_task(self._queue_caps_loop(shutdown), name="leader.queue_caps")
                 tg.create_task(
                     self._ratelimit_buckets_loop(shutdown), name="leader.ratelimit_buckets"
                 )
@@ -2650,6 +2652,9 @@ class MaintenanceLeader:
 
     async def _reservation_slots_loop(self, shutdown: asyncio.Event) -> None:
         await _reservation_slots_loop(self._sweep_ctx, shutdown)
+
+    async def _queue_caps_loop(self, shutdown: asyncio.Event) -> None:
+        await _queue_caps_loop(self._sweep_ctx, shutdown)
 
     async def _stranded_jobs_loop(self, shutdown: asyncio.Event) -> None:
         await _stranded_jobs_loop(self._sweep_ctx, shutdown)

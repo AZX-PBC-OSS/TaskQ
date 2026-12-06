@@ -90,7 +90,7 @@ from taskq.obs import (
 from taskq.progress._flush import progress_flush_loop
 from taskq.ratelimit._provider import register_rate_limit_registry, register_redis_pool
 from taskq.ratelimit.refs import KeyedRateLimitRef
-from taskq.ratelimit.registry import RateLimitRegistry
+from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
 from taskq.ratelimit.registry import registry as rl_registry
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.ratelimit.sliding_window import SlidingWindow
@@ -114,6 +114,10 @@ from taskq.worker.health import HealthServer, HealthTcpBindError, HealthUnixBind
 from taskq.worker.heartbeat import heartbeat_loop
 from taskq.worker.leader import MaintenanceLeader
 from taskq.worker.notify import notify_listener_loop
+from taskq.worker.queue_caps import (
+    queue_config_refresh_loop,
+    refresh_subscribed_queue_caps,
+)
 from taskq.worker.queue_ops import list_queues
 from taskq.worker.shutdown import ShutdownPhase, install_signal_handlers
 from taskq.worker.startup import read_stored_queue_assignments, sync_actor_config
@@ -2547,49 +2551,41 @@ async def _main(
                 cohorts=sorted(c.actor for c in _wf_cohort_configs),
             )
 
-        # Fleet-wide per-queue concurrency caps (DB-driven): query the
-        # queues table for queues this worker consumes that have a
-        # max_concurrent set, register a ConcurrencyReservation for each,
-        # and sync their slot rows to match. The DB is the single source
-        # of truth, read at worker startup, avoiding configuration drift
-        # across a fleet of workers during rolling deploys (the footgun
-        # the settings-based design had). The lease is set to lock_lease
-        # so the heartbeat extends it in lockstep with job locks; if a
-        # worker dies, both the job lock and the queue reservation slot
-        # expire at roughly the same time and the recovery sweep reclaims
-        # them. register_queue_cap_reservation() is idempotent for identical
-        # config (the public register() rejects names in the reserved
-        # queue-cap namespace to prevent user shadowing). sync_slots
-        # (not ensure_slots) is used so that both growing and shrinking a
-        # cap take effect on restart, ensure_slots can never remove
-        # excess slots (its conflict arm only flips the fleet-reclaim
-        # keyed mark; INSERT ... ON CONFLICT otherwise) so lowering
-        # max_concurrent was a silent no-op.
-        # sync_slots inserts missing slots, deletes excess free slots, and
-        # skips held slots (reporting them), a strict superset of
-        # ensure_slots, so initial registration works identically.
-        from taskq.ratelimit.registry import queue_concurrency_reservation_name
-
-        require_schema(settings.schema_name)
-        # This query is as hard-required as sync_actor_config / register_worker
-        # elsewhere in this same _main function, neither of those is wrapped
-        # in a broad try/except. The only exception we catch specifically is
-        # UndefinedColumnError, which signals that migration 01.00.04 has not
-        # been applied (the queues.max_concurrent column is absent). That is
-        # a deployment mistake that must crash startup loudly, not a
-        # best-effort condition to warn about. Any other exception (connection
-        # errors, etc.) propagates and crashes startup exactly like every
-        # other hard-required startup step in this function already does ,
-        # this is a deliberate consistency choice, not an oversight.
+        # Fleet-wide per-queue concurrency caps (DB-driven): register a
+        # ConcurrencyReservation for every queue this worker consumes that
+        # has a max_concurrent set, and reconcile each bucket's slot rows to
+        # match. The table is the single source of truth, so a rolling deploy
+        # cannot leave a fleet with two different caps for one queue.
+        #
+        # The same pass is what queue_config_refresh_loop re-runs on every
+        # queue_control_channel wake; sharing it keeps the startup and the
+        # live path from drifting apart. The lease is lock_lease so the
+        # heartbeat extends it in lockstep with job locks: a dead worker's
+        # queue slot expires with its job locks and the crash sweep reclaims
+        # it. register/upsert are the only ways into the reserved queue-cap
+        # namespace (the public register() rejects those names so a user
+        # cannot shadow an internal cap).
+        #
+        # This query is as hard-required as sync_actor_config /
+        # register_worker elsewhere in this same _main function, neither of
+        # those is wrapped in a broad try/except. The only exception
+        # classified specifically is UndefinedColumnError, which signals that
+        # migration 01.00.04 has not been applied (the
+        # queues.max_concurrent column is absent). That is a deployment
+        # mistake that must crash startup loudly, not a best-effort condition
+        # to warn about. Any other exception (connection errors, etc.)
+        # propagates and crashes startup exactly like every other
+        # hard-required startup step in this function already does, this is a
+        # deliberate consistency choice, not an oversight.
         try:
-            async with deps.dispatcher_pool.acquire(
-                timeout=settings.dispatcher_command_timeout
-            ) as conn:
-                cap_rows = await conn.fetch(
-                    f'SELECT name, max_concurrent FROM "{settings.schema_name}".queues '  # noqa: S608  # Why: schema validated at construction and re-checked above; asyncpg cannot bind identifiers.
-                    f"WHERE name = ANY($1) AND max_concurrent IS NOT NULL",
-                    settings.queues,
-                )
+            await refresh_subscribed_queue_caps(
+                deps.dispatcher_pool,
+                resolved_rl_registry,
+                settings.queues,
+                lease=timedelta(seconds=settings.lock_lease),
+                schema=settings.schema_name,
+                acquire_timeout=settings.dispatcher_command_timeout,
+            )
         except asyncpg.exceptions.UndefinedColumnError as exc:
             raise RuntimeError(
                 f"queues.max_concurrent column is missing in schema "
@@ -2597,49 +2593,29 @@ async def _main(
                 f"01.00.04_01_pre_queue_concurrency.sql has not been applied. "
                 f"Apply pending migrations before starting workers."
             ) from exc
-
-        queue_cap_reservations: list[ConcurrencyReservation] = []
-        for row in cap_rows:
-            res_name = queue_concurrency_reservation_name(row["name"])
-            reservation = ConcurrencyReservation(
-                name=res_name,
-                slots=row["max_concurrent"],
-                lease=timedelta(seconds=settings.lock_lease),
-                schema=settings.schema_name,
-            )
-            resolved_rl_registry.register_queue_cap_reservation(reservation)
-            queue_cap_reservations.append(reservation)
-
-        if queue_cap_reservations:
+        except Exception as exc:
             # Fail loudly, deliberately not warn-and-continue. The
             # reservations were registered above, and dispatch prepends the
             # cap name as a plain string, so the acquire path has no
-            # ensure_slots retry: a sync_slots failure here would leave the
-            # cap registered with zero (or stale) slot rows, and every
-            # dispatch on those queues would snooze with
-            # ReservationUnavailable until a human restarted the worker ,
-            # a whole queue silently refusing work. Crashing startup
-            # instead lets the process supervisor retry, and sync_slots is
-            # idempotent, so the next boot reconciles the rows. Same
-            # rationale as the missing-column raise above, with a larger
-            # blast radius: a queue silently refusing all work is worse
-            # than a worker that will not start.
-            try:
-                await sync_slots(
-                    queue_cap_reservations,
-                    deps.dispatcher_pool,
-                    schema=settings.schema_name,
-                )
-            except Exception as exc:
-                raise RuntimeError(
-                    f"failed to sync slot rows for queue-cap reservations "
-                    f"{[r.name for r in queue_cap_reservations]} in schema "
-                    f"{settings.schema_name!r}: {exc!r}, refusing to start "
-                    f"with queue caps registered but unslotted, which would "
-                    f"deny every dispatch on those queues until restart. Fix "
-                    f"the underlying error and restart the worker; startup "
-                    f"retries re-run this sync idempotently."
-                ) from exc
+            # ensure_slots retry: a reconcile failure here would leave the cap
+            # registered with zero (or stale) slot rows, and every dispatch on
+            # those queues would snooze with ReservationUnavailable until a
+            # human restarted the worker, a whole queue silently refusing
+            # work. Crashing startup instead lets the process supervisor
+            # retry, and the reconcile is idempotent, so the next boot
+            # converges the rows. Same rationale as the missing-column raise
+            # above, with a larger blast radius: a queue silently refusing all
+            # work is worse than a worker that will not start.
+            raise RuntimeError(
+                f"failed to reconcile queue-cap slot rows for "
+                f"{[queue_concurrency_reservation_name(q) for q in settings.queues]} "
+                f"in schema {settings.schema_name!r}: "
+                f"{exc!r}, refusing to start with queue caps that may be "
+                f"registered but unslotted, which would deny every dispatch on "
+                f"those queues until restart. Fix the underlying error and "
+                f"restart the worker; startup retries re-run this reconcile "
+                f"idempotently."
+            ) from exc
 
         if _cron_registry:
             await _register_cron_schedules(backend, deps, settings, _cron_registry)
@@ -2881,6 +2857,20 @@ async def _main(
                             actor_policies=actor_fire_policies,
                             cron_specs=_cron_registry,
                         ).run(shutdown_event)
+                    )
+                    # Live queue-cap refresh: the wake rides the notify
+                    # listener's existing queue_control_channel subscription
+                    # (no second PG connection), and the loop's own fallback
+                    # poll bounds a missed notification. Every worker runs it,
+                    # leader or not: each process drives its own registry.
+                    _spawn(
+                        queue_config_refresh_loop(
+                            deps,
+                            backend,
+                            resolved_rl_registry,
+                            shutdown_event,
+                        ),
+                        name="worker.queue_config_refresh",
                     )
                     # One event shared by the producer and every consumer
                     # loop: each consumer sets it when it releases a

@@ -6,8 +6,10 @@ The `queues` table drives three features that are otherwise unreachable:
   and round-robin fairness engages only when it is ``round_robin`` -- so
   a job's ``fairness_key`` is carried through the dispatch CTE and then
   discarded unless a row here says otherwise.
-* ``max_concurrent`` is the per-queue leased-slot concurrency cap, read
-  once at worker startup.
+* ``max_concurrent`` is the per-queue leased-slot concurrency cap, read by
+  every worker at startup and re-read live on each queue-control
+  notification (see ``taskq.worker.queue_caps``), so setting or clearing it
+  reaches a running fleet without a restart.
 * ``paused_at`` stops new claims on the queue without touching the jobs
   already running (``NULL`` = running, non-``NULL`` = paused since that
   instant). The dispatch statement reads the column itself, so a pause is
