@@ -1,8 +1,7 @@
 """Integration tests for and-composition against real PG + Redis backends.
 
-through These verify the
-full and-composition acquire_for_actor / release_for_actor lifecycle
-against real Postgres (reservation slots) and Redis (token bucket,
+These verify the full and-composition acquire_for_actor / release_for_actor
+lifecycle against real Postgres (reservation slots) and Redis (token bucket,
 sliding window) via testcontainers.
 """
 

@@ -1,18 +1,23 @@
-"""Integration and chaos tests for and-composition against real backends.
+"""Integration tests for and-composition against real backends.
 
-through (chaos / failure-mode), (property test with
-Hypothesis), and (consumer snooze translation). These verify rollback resilience, composition
-invariants, and the consumer's rate-limit / reservation denial translation
-against real Postgres and Redis via testcontainers.
+Covers rollback resilience (including cancellation), composition invariants
+(Hypothesis), and the consumer's rate-limit / reservation denial and
+cancellation translation against real Postgres and Redis via testcontainers.
 """
 
+import asyncio
+import contextlib
+import gc
+from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import asyncpg
 import pytest
 import redis.asyncio as redis_async
 from hypothesis import given, settings
 from hypothesis.strategies import integers
+from pydantic import BaseModel
 
 from taskq._ids import new_base62, new_uuid
 from taskq.backend.clock import Clock, SystemClock
@@ -25,17 +30,58 @@ from taskq.ratelimit.sliding_window import SlidingWindow
 from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
-from taskq.testing.actor import FakeBackend, StubActorConfig, as_backend
+from taskq.testing.actor import (
+    EmptyPayload,
+    FakeBackend,
+    StubActorConfig,
+    as_backend,
+    default_actor_config,
+)
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.jobs import make_job_row
 from taskq.worker._consumer import consume_one_job
+from tests._ratelimit_store_gates import GatedReservation, GatedTokenBucket, RecordingSlidingWindow
 
 pytestmark = [pytest.mark.integration, pytest.mark.redis]
 
 
 def _unique_name() -> str:
     return f"test_{new_base62()}"
+
+
+@contextlib.contextmanager
+def _assert_no_unretrieved_task_outcomes() -> Generator[None]:
+    """Fail when asyncio collects a task whose outcome nobody retrieved.
+
+    The loop reports a never-retrieved task when it is collected, not when it
+    fails, so stale tasks left by earlier tests are collected before the
+    handler is installed and the reports are checked after a final collection.
+    """
+    gc.collect()
+    loop = asyncio.get_running_loop()
+    reports: list[dict[str, object]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reports.append(dict(context)))
+    try:
+        yield
+        gc.collect()
+        unreported = [
+            report for report in reports if "never retrieved" in str(report.get("message", ""))
+        ]
+        assert not unreported, unreported
+    finally:
+        loop.set_exception_handler(previous)
+
+
+async def _expect_cancellation(task: "asyncio.Task[object]", *, reason: str) -> None:
+    """Assert *task* re-raised the exact cancellation it was given."""
+    with pytest.raises(asyncio.CancelledError) as cancelled:
+        await task
+    assert cancelled.value.args == (reason,)
+    # Drop the traceback so nothing it references outlives the test's own
+    # collection window for the unretrieved-task check.
+    del cancelled
 
 
 # ── Rollback failure → over-acquisition bounded by TTL ──────────────
@@ -361,6 +407,122 @@ async def test_composition_invariants(
     await reg.release_for_actor(acquired)
 
 
+# ── Cancellation rollback against real stores ──────────────
+
+
+@pytest.mark.parametrize("rate_limit_backend", ["redis", "postgres"])
+async def test_cancelled_composition_restores_real_store_tokens_and_slots(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    redis_url: str,
+    rate_limit_backend: Literal["redis", "postgres"],
+) -> None:
+    """A cancellation refunds real-store spend and frees the real slot.
+
+    The fixed-quota token bucket is the last rate limit and parks after its
+    real store write committed, so the cancellation meets the in-flight shape
+    where only the returned decision can drive the refund; the sliding window
+    and reservation acquired ahead of it are completed acquisitions. Every
+    store is read back: the bucket and window must be exactly full again and
+    the reservation slot must be free, which proves the refund followed the
+    store that spent it rather than landing nowhere.
+    """
+    schema = module_pg_schema.schema_name
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": module_pg_schema.pg_dsn,
+            "redis_url": redis_url,
+            "schema_name": schema,
+        },
+    )
+    clock = SystemClock()
+    redis_client = redis_async.from_url(redis_url, decode_responses=False, socket_timeout=None)
+    released: list[str] = []
+    res_name = _unique_name()
+    sw_name = _unique_name()
+    tb_name = _unique_name()
+
+    try:
+        reservation = GatedReservation(
+            res_name, slots=1, lease=timedelta(seconds=30), schema=schema, release_log=released
+        )
+        await reservation.ensure_slots(module_pg_pool)
+        window = RecordingSlidingWindow(
+            sw_name,
+            limit=5,
+            window=timedelta(minutes=1),
+            backend=rate_limit_backend,
+            release_log=released,
+        )
+        bucket = GatedTokenBucket(
+            tb_name,
+            capacity=4.0,
+            refill_per_second=0.0,
+            backend=rate_limit_backend,
+            release_log=released,
+        )
+
+        registry = RateLimitRegistry()
+        for primitive in (reservation, window, bucket):
+            registry.register(primitive)
+
+        with _assert_no_unretrieved_task_outcomes():
+            composition = asyncio.create_task(
+                registry.acquire_for_actor(
+                    rate_limits=[sw_name, tb_name],
+                    reservations=[res_name],
+                    job_id=new_uuid(),
+                    worker_id=new_uuid(),
+                    redis_client=redis_client,
+                    pg_pool=module_pg_pool,
+                    clock=clock,
+                    settings=settings,
+                )
+            )
+            await bucket.acquire_started.wait()
+            assert bucket.committed is not None
+            assert bucket.committed.allowed
+            in_flight = await bucket.peek(
+                redis_client=redis_client, pg_pool=module_pg_pool, settings=settings
+            )
+            assert in_flight.tokens_remaining == 3.0, (
+                "the real store must have committed the spend before the cancellation"
+            )
+
+            reason = "cancelled while the last acquire returns"
+            composition.cancel(reason)
+            await asyncio.sleep(0)
+            bucket.return_gate.set()
+            await _expect_cancellation(composition, reason=reason)
+
+            bucket_state = await bucket.peek(
+                redis_client=redis_client, pg_pool=module_pg_pool, settings=settings
+            )
+            assert bucket_state.tokens_remaining == 4.0, (
+                "a fixed-quota bucket must get every cancelled token back"
+            )
+            window_state = await window.peek(
+                redis_client=redis_client, pg_pool=module_pg_pool, settings=settings
+            )
+            assert window_state.remaining == 5.0, (
+                "the cancelled admission must be removed from the real window"
+            )
+            # Reverse acquisition order: the recovering bucket, the window
+            # before it, then the reservation acquired ahead of both.
+            assert released == [tb_name, sw_name, res_name]
+
+        async with module_pg_pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"SELECT job_id FROM {schema}.reservation_slots "  # noqa: S608 # Why: schema is fixture-derived; bucket_name is $1-bound
+                "WHERE bucket_name = $1",
+                res_name,
+            )
+        assert len(rows) == 1
+        assert rows[0]["job_id"] is None, "the cancelled composition must free the real slot"
+    finally:
+        await redis_client.aclose()
+
+
 # ── Shared helpers for consumer tests ───────────────────────
 
 
@@ -504,5 +666,200 @@ async def test_reservation_denial_snooze_with_awaiting(
         assert len(backend.mark_snoozed_calls) == 1
         snooze_call = backend.mark_snoozed_calls[0]
         assert snooze_call["metadata_update"] == {"awaiting": f"reservation:{res_name}"}
+    finally:
+        await redis_client.aclose()
+
+
+# ── Consumer cancellation during acquisition and teardown ──────────
+
+
+async def test_cancelled_consumer_acquire_restores_real_store_resources(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    redis_url: str,
+) -> None:
+    """Cancelling a job during acquisition stays all-or-nothing on real stores.
+
+    The consumer's acquire path (``consume_one_job`` -> the registry
+    composition) is cancelled mid-flight: the bucket's write has committed and
+    the job has been cancelled. The consumer must propagate the cancellation
+    and leave the real stores exactly as it found them - bucket full, slot free
+    - without running the actor or writing a terminal outcome.
+    """
+    schema = module_pg_schema.schema_name
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": module_pg_schema.pg_dsn,
+            "redis_url": redis_url,
+            "schema_name": schema,
+        },
+    )
+    redis_client = redis_async.from_url(redis_url, decode_responses=False, socket_timeout=None)
+    released: list[str] = []
+    res_name = _unique_name()
+    tb_name = _unique_name()
+
+    try:
+        reservation = GatedReservation(
+            res_name, slots=1, lease=timedelta(seconds=30), schema=schema, release_log=released
+        )
+        await reservation.ensure_slots(module_pg_pool)
+        bucket = GatedTokenBucket(
+            tb_name,
+            capacity=3.0,
+            refill_per_second=0.0,
+            backend="redis",
+            release_log=released,
+        )
+
+        registry = RateLimitRegistry()
+        registry.register(reservation)
+        registry.register(bucket)
+
+        fake_backend = FakeBackend()
+        job = make_job_row()
+
+        async def never_called_actor(_job: object, _ctx: JobContext[BaseModel]) -> object:
+            raise AssertionError("actor body should not run for a cancelled acquisition")
+
+        with _assert_no_unretrieved_task_outcomes():
+            dispatch = asyncio.create_task(
+                consume_one_job(
+                    as_backend(fake_backend),
+                    job,
+                    job.locked_by_worker,
+                    run_actor=never_called_actor,
+                    actor_config=default_actor_config(),
+                    payload_type=EmptyPayload,
+                    clock=FakeClock(_NOW),
+                    rate_limit_registry=registry,
+                    rate_limits=[tb_name],
+                    reservations=[res_name],
+                    redis_client=redis_client,
+                    worker_pool=module_pg_pool,
+                    settings=settings,
+                )
+            )
+            await bucket.acquire_started.wait()
+            assert bucket.committed is not None
+            assert bucket.committed.allowed
+
+            reason = "cancelled while the job's last acquire returns"
+            dispatch.cancel(reason)
+            await asyncio.sleep(0)
+            bucket.return_gate.set()
+            await _expect_cancellation(dispatch, reason=reason)
+
+            bucket_state = await bucket.peek(
+                redis_client=redis_client, pg_pool=module_pg_pool, settings=settings
+            )
+            assert bucket_state.tokens_remaining == 3.0
+            assert released == [tb_name, res_name]
+
+        async with module_pg_pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"SELECT job_id FROM {schema}.reservation_slots "  # noqa: S608 # Why: schema is fixture-derived; bucket_name is $1-bound
+                "WHERE bucket_name = $1",
+                res_name,
+            )
+        assert len(rows) == 1
+        assert rows[0]["job_id"] is None
+        assert fake_backend.mark_succeeded_calls == []
+        assert fake_backend.mark_snoozed_calls == []
+    finally:
+        await redis_client.aclose()
+
+
+async def test_cancelled_consumer_teardown_frees_slot_and_keeps_tokens_spent(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    redis_url: str,
+) -> None:
+    """Teardown cancellation frees the slot without handing the token back.
+
+    The actor has run, so its rate-limit token is spent for good; only the
+    reservation slot is a resource to return. The cancellation arrives while
+    the real slot release is in flight, which must not stop that release, and
+    the eventual outcome must be read (no unretrieved task) even though the
+    consumer has already re-raised.
+    """
+    schema = module_pg_schema.schema_name
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": module_pg_schema.pg_dsn,
+            "redis_url": redis_url,
+            "schema_name": schema,
+        },
+    )
+    redis_client = redis_async.from_url(redis_url, decode_responses=False, socket_timeout=None)
+    released: list[str] = []
+    res_name = _unique_name()
+    tb_name = _unique_name()
+
+    try:
+        reservation = GatedReservation(
+            res_name, slots=1, lease=timedelta(seconds=30), schema=schema, release_log=released
+        )
+        reservation.release_gate.clear()
+        await reservation.ensure_slots(module_pg_pool)
+        bucket = TokenBucket(tb_name, capacity=3.0, refill_per_second=0.0, backend="redis")
+
+        registry = RateLimitRegistry()
+        registry.register(reservation)
+        registry.register(bucket)
+
+        fake_backend = FakeBackend()
+        job = make_job_row()
+        actor_calls: list[str] = []
+
+        async def completes_actor(_job: object, _ctx: JobContext[BaseModel]) -> object:
+            actor_calls.append("ran")
+            return None
+
+        with _assert_no_unretrieved_task_outcomes():
+            dispatch = asyncio.create_task(
+                consume_one_job(
+                    as_backend(fake_backend),
+                    job,
+                    job.locked_by_worker,
+                    run_actor=completes_actor,
+                    actor_config=default_actor_config(),
+                    payload_type=EmptyPayload,
+                    clock=FakeClock(_NOW),
+                    rate_limit_registry=registry,
+                    rate_limits=[tb_name],
+                    reservations=[res_name],
+                    redis_client=redis_client,
+                    worker_pool=module_pg_pool,
+                    settings=settings,
+                )
+            )
+            await reservation.release_started.wait()
+
+            reason = "cancelled during post-acquisition teardown"
+            dispatch.cancel(reason)
+            await asyncio.sleep(0)
+            reservation.release_gate.set()
+            await reservation.release_finished.wait()
+            await _expect_cancellation(dispatch, reason=reason)
+
+            bucket_state = await bucket.peek(
+                redis_client=redis_client, pg_pool=module_pg_pool, settings=settings
+            )
+            assert bucket_state.tokens_remaining == 2.0, (
+                "a post-actor release must keep the consumed token spent"
+            )
+            assert released == [res_name]
+
+        assert actor_calls == ["ran"]
+        assert len(fake_backend.mark_succeeded_calls) == 1
+        async with module_pg_pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"SELECT job_id FROM {schema}.reservation_slots "  # noqa: S608 # Why: schema is fixture-derived; bucket_name is $1-bound
+                "WHERE bucket_name = $1",
+                res_name,
+            )
+        assert len(rows) == 1
+        assert rows[0]["job_id"] is None, "the teardown must still free the real slot"
     finally:
         await redis_client.aclose()
