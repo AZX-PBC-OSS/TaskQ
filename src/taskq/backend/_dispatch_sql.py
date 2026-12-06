@@ -871,7 +871,7 @@ capped_running AS MATERIALIZED (
               ELSE (SELECT count(*) FROM "{schema}".jobs rj
                     WHERE rj.actor = live.actor
                       AND rj.status = 'running')
-                   -- #747: a flow ROOT is a cache, never work (the fence's
+                   -- A flow ROOT is a cache, never work (the fence's
                    -- ROOT-MARKER leg), so it holds no unit of the cap. Every
                    -- root the engine writes lives on 'wf' (FlowEntryShim.actor).
                    -- Uncorrelated on purpose: an InitPlan is priced once per

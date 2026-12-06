@@ -1285,3 +1285,103 @@ async def test_saturated_routing_queue_cap_damps_repended_claims_identically(
         f"freed: PG claimed {len(pg_after)} damped row(s), InMemory claimed "
         f"{len(mem_after)}"
     )
+
+
+@pytest.mark.parametrize("mode", ["strict_fifo", "round_robin"])
+async def test_partial_routing_queue_headroom_bounds_repended_claims_identically(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+    mode: str,
+) -> None:
+    """One free slot admits one oversampled re-pended candidate window.
+
+    The holder remains running with one of two routing-queue slots occupied.
+    Its four pending re-pended rows share one fairness cohort, so both backends
+    must admit exactly ``headroom * dispatch_oversample`` (two), neither clamp
+    partial capacity to zero nor claim the whole tail.
+    """
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_routing_partial_holder"
+    label_queue = f"parity_partial_label_{mode}"
+    target_queue = f"parity_partial_target_{mode}"
+    pg_worker = new_uuid()
+    mem_worker = new_uuid()
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING JobsApp shim; WorkerDeps has worker_pool at runtime.
+        for queue in (label_queue, target_queue):
+            await _setup_pg_queue(conn, schema, queue, mode)
+        await _ensure_pg_actor(conn, schema, actor, queue=label_queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    for queue in (label_queue, target_queue):
+        set_queue_mode(mem_backend, queue, mode)
+    mem_backend.register_actor_config(actor=actor, queue=label_queue)
+
+    args_list = [_args(job_id=new_job_id(), actor=actor, queue=label_queue) for _ in range(5)]
+    pg_running = await _claim_rows(pg_backend, args_list, queue=label_queue, worker_id=pg_worker)
+    mem_running = await _claim_rows(mem_backend, args_list, queue=label_queue, worker_id=mem_worker)
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: see above.
+        await move_actor_queue(conn, actor, target_queue, schema=schema)
+    mem_backend.register_actor_config(actor=actor, queue=target_queue)
+    await _hand_back(pg_backend, pg_running, worker_id=pg_worker, label_queue=label_queue)
+    await _hand_back(mem_backend, mem_running, worker_id=mem_worker, label_queue=label_queue)
+
+    # Reclaim the moved tail through its assignment, then leave one row running
+    # as the cap holder and hand the other four back for the measured round.
+    pg_routed = await pg_backend.dispatch_batch(pg_worker, [target_queue], 10, _LEASE)
+    mem_routed = await mem_backend.dispatch_batch(mem_worker, [target_queue], 10, _LEASE)
+    assert (
+        {row.id for row in pg_routed}
+        == {row.id for row in mem_routed}
+        == {args.id for args in args_list}
+    )
+    holder_id = args_list[0].id
+    await _hand_back(
+        pg_backend,
+        [row for row in pg_routed if row.id != holder_id],
+        worker_id=pg_worker,
+        label_queue=label_queue,
+    )
+    await _hand_back(
+        mem_backend,
+        [row for row in mem_routed if row.id != holder_id],
+        worker_id=mem_worker,
+        label_queue=label_queue,
+    )
+
+    cap_bucket = queue_concurrency_reservation_name(target_queue)
+    pg_cap = ConcurrencyReservation(
+        name=cap_bucket,
+        slots=2,
+        lease=timedelta(minutes=10),
+        schema=schema,
+    )
+    pg_pool = clean_jobs_app.deps.worker_pool  # type: ignore[union-attr]  # Why: the real WorkerDeps pool is what the reservation statements run on.
+    await pg_cap.ensure_slots(pg_pool)
+    pg_slot = await pg_cap.acquire(holder_id, pg_worker, pg_pool)
+    mem_table = mem_backend.slot_table
+    mem_table.ensure_slots(cap_bucket, 2)
+    mem_slot = mem_table.acquire(
+        cap_bucket,
+        holder_id,
+        mem_worker,
+        timedelta(minutes=10),
+        _IN_MEMORY_NOW,
+    )
+    assert mem_slot >= 0
+
+    pg_claimed = await pg_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+    mem_claimed = await mem_backend.dispatch_batch(new_uuid(), [target_queue], 10, _LEASE)
+
+    assert len(pg_claimed) == 2, (
+        "PostgreSQL must bound the holder's one-cohort re-pended window to "
+        "one free slot times the default oversample of two"
+    )
+    assert {row.id for row in mem_claimed} == {row.id for row in pg_claimed}
+    for rows in (pg_claimed, mem_claimed):
+        assert all(row.queue == label_queue for row in rows)
+        assert all(row.claimed_routing_queue == target_queue for row in rows)
+
+    await pg_cap.release(pg_slot, pg_worker, pg_pool)
+    assert mem_table.release(cap_bucket, mem_slot, mem_worker)
