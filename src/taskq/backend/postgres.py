@@ -80,11 +80,15 @@ from taskq.backend._cancel_notify import (
 )
 from taskq.backend._claim_cursor import ClaimCursor
 from taskq.backend._dispatch import (
-    QueueModeCache,
+    QueueStateCache,
+    _paused_queues,
     _resolve_queue_modes,
 )
 from taskq.backend._dispatch import (
     _dispatch_batch as _dispatch,
+)
+from taskq.backend._dispatch import (
+    set_queue_paused as _set_queue_paused,
 )
 from taskq.backend._dlq import (
     _discard_dead_letters,
@@ -384,13 +388,13 @@ class PostgresBackend:
         # calls, so the objects are cached for the backend's lifetime.
         self._sweep_sizers: dict[str, SweepBatchSizer] = {}
 
-        # Worker-side queue-mode cache, owned by this backend instance:
+        # Worker-side queue-state cache, owned by this backend instance:
         # the worker's single dispatch loop hits it every round, and the
-        # operator queue-writing seams clear it (see QueueModeCache's docstring for
-        # the per-instance and concurrency contract). The TTL clock is
-        # the backend's own clock, so tests drive expiry through
+        # operator queue-writing seams clear it (see QueueStateCache's
+        # docstring for the per-instance and concurrency contract). The TTL
+        # clock is the backend's own clock, so tests drive expiry through
         # FakeClock exactly like every other clocked seam.
-        self._queue_mode_cache = QueueModeCache(clock=self._clock.monotonic)
+        self._queue_state_cache = QueueStateCache(clock=self._clock.monotonic)
 
         # The claim cursor: this backend's per-queue high-water mark of
         # successfully-claimed ids (backend/_claim_cursor.py). One per
@@ -578,6 +582,19 @@ class PostgresBackend:
         assert self._dispatcher_pool is not None, (
             "dispatcher_pool must be set before dispatch_batch"
         )
+        # The queue-state cache does this round's pause work inside
+        # _dispatch_batch, on the round's own connection: the resolve that
+        # already picks the SQL variant also carries each queue's pause flag,
+        # so the claim statement receives only the claimable queues (a paused
+        # queue's index range is never entered) and an all-paused round
+        # returns without issuing a claim. Neither replaces the statement's
+        # own paused gate (backend/_dispatch_sql.py), which refuses a queue
+        # whose pause this process has not observed yet: an out-of-band
+        # ``UPDATE ... SET paused_at`` is honoured on the very next round even
+        # with a stale cache, while an out-of-band RESUME is picked up within
+        # one queue-state TTL - immediately when the queue-control
+        # notification reaches this process.
+        #
         # The knob is re-read per round (the oversample plumbing pattern):
         # a settings change applies without rebuilding the backend, and 0
         # (the documented off switch) hands the round no cursor at all -
@@ -597,9 +614,28 @@ class PostgresBackend:
             queues,
             limit,
             lock_lease,
-            queue_mode_cache=self._queue_mode_cache,
+            queue_state_cache=self._queue_state_cache,
             claim_cursor=claim_cursor,
         )
+
+    async def paused_queues(self, queues: Sequence[str]) -> set[str]:
+        assert self._dispatcher_pool is not None, "dispatcher_pool must be set before paused_queues"
+        return await _paused_queues(
+            self._dispatcher_pool,
+            list(queues),
+            self._schema_name,
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
+        )
+
+    async def set_queue_paused(self, name: str, paused: bool) -> None:
+        assert self._dispatcher_pool is not None, (
+            "dispatcher_pool must be set before set_queue_paused"
+        )
+        # The helper validates the name and clears every live queue-state
+        # cache in this process (including this backend's own), so the next
+        # dispatch round re-reads the row.
+        async with _bounded_checkout(self._dispatcher_pool, "set_queue_paused") as conn:
+            await _set_queue_paused(conn, name, paused, schema=self._schema_name)
 
     @staticmethod
     async def resolve_queue_modes(

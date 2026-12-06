@@ -173,3 +173,25 @@ async def get_csrf_then_post(
         csrf_token = get_resp.cookies.get("taskq_csrf_token", "")
         assert csrf_token, "GET must set the taskq_csrf_token cookie"
         return await client.post(post_url, data={"csrf_token": csrf_token, **(data or {})})
+
+
+def admin_app(pool: Any, schema: str, **router_kwargs: Any) -> FastAPI:
+    """An admin app bound to *pool* and *schema*: router, state, routes.
+
+    The real-PG admin modules each grew their own copy of these five lines;
+    this is the shared source they can move to (migrated here for the queue
+    suite). Environment stays the caller's business -
+    the module's autouse ``_dev_env`` fixture already sets the dev defaults
+    for the whole suite, and a test that needs a different toggle (admin
+    actions disabled, say) sets it *before* the call, because
+    ``create_router`` loads ``TaskQSettings`` internally.
+    """
+    from fastapi import FastAPI
+
+    from taskq.web.admin import create_router, setup_admin_state
+
+    bundle = create_router(pool, schema=schema, base_path="", **router_kwargs)
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+    return app

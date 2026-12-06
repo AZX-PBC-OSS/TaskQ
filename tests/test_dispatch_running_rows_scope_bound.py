@@ -55,6 +55,7 @@ from taskq.backend._dispatch_sql import (
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining.
 )
+from tests._dispatch_explain import plan_node_row_counts, plan_nodes
 
 pytestmark = pytest.mark.integration
 
@@ -225,39 +226,16 @@ async def _seed(
     return worker_id
 
 
-def _plan_node_row_counts(plan: dict[str, Any]) -> list[tuple[float, str]]:
-    """(rows * loops, node label) for every plan node, widest first."""
-    counted: list[tuple[float, str]] = []
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
-        rows = float(node.get("Actual Rows", 0) or 0)
-        loops = int(node.get("Actual Loops", 1) or 1)
-        node_type = str(node.get("Node Type", "unknown node"))
-        relation = node.get("Relation Name")
-        label = node_type if relation is None else f"{node_type} on {relation}"
-        counted.append((rows * loops, label))
-        stack.extend(node.get("Plans") or [])
-    counted.sort(key=lambda entry: entry[0], reverse=True)
-    return counted
-
-
 def _count_subplan_row_work(plan: dict[str, Any]) -> float:
     """Total row work of the running-count subplans: every scan of jobs
     under the statement's ``rj`` count alias, whether the planner served
     it from a running partial index or a seq scan (at small fleet sizes
     it picks either)."""
-    total = 0.0
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
-        alias = node.get("Alias")
-        if isinstance(alias, str) and alias.startswith("rj"):
-            rows = float(node.get("Actual Rows", 0) or 0)
-            loops = int(node.get("Actual Loops", 1) or 1)
-            total += rows * loops
-        stack.extend(node.get("Plans") or [])
-    return total
+    return sum(
+        node.rows * node.loops
+        for node in plan_nodes(plan)
+        if node.alias is not None and node.alias.startswith("rj")
+    )
 
 
 async def _explain_row_work(
@@ -274,7 +252,7 @@ async def _explain_row_work(
     raw = rows[0]["QUERY PLAN"]
     document: Any = json.loads(raw) if isinstance(raw, str) else raw
     top: dict[str, Any] = document[0]
-    return float(top["Execution Time"]), _plan_node_row_counts(top["Plan"])
+    return float(top["Execution Time"]), plan_node_row_counts(top["Plan"])
 
 
 @pytest.mark.parametrize(("variant", "sql"), _VARIANTS, ids=[v for v, _ in _VARIANTS])

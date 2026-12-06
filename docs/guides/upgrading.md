@@ -565,6 +565,46 @@ out. Workflows that declare only `on_exhaustion` keep their schema-2
 floor and workflows that declare only `run_reservations` keep schema 3, so this
 upgrade changes nothing for them.
 
+## Per-queue pause/resume (01.00.49)
+
+Two pre-phase migrations add operator pause, and both are forward-only
+(`01.00.49_01` adds the column, `01.00.49_02` the control trigger):
+
+- `01.00.49_01_pre_queue_paused_at.sql` adds the nullable `queues.paused_at`.
+  `ADD COLUMN` with no default is metadata-only (no table rewrite) and takes
+  `ACCESS EXCLUSIVE` on `queues` for the catalog update only.
+- `01.00.49_02_pre_queue_control_notify_trigger.sql` replaces
+  `notify_queue_control()` and its trigger. `CREATE TRIGGER` takes
+  `SHARE ROW EXCLUSIVE` on `queues`; the file runs in the runner's single
+  transaction with no backfill or index build.
+
+**Lock window, stated honestly:** `queues` is one row per declared queue and
+has no hot-path *writer*, but as of this release the dispatch statement reads
+it on every admission (the pause gate). The column addition's `ACCESS
+EXCLUSIVE` therefore makes in-flight dispatch rounds wait instead of failing.
+The trigger's `SHARE ROW EXCLUSIVE` blocks queue-configuration writes, but does
+not block those dispatch reads, which take `ACCESS SHARE`. Both catalog
+operations are brief; lock queuing behind existing holders is the reason to
+apply during a quiet moment on a very busy fleet. Escape hatches are the ones in
+[If a migration goes wrong](#if-a-migration-goes-wrong).
+
+**Rolling deploys:**
+
+1. Apply the migrations first (the runner refuses to boot a worker with a
+   pending `pre` migration, so no new worker runs against the old schema).
+2. Pause/resume only takes effect on workers running this release: a pod still
+   on a pre-`01.00.49` build has no pause gate in its claim statement and no
+   queue-control listener, so it keeps claiming from a paused queue until it is
+   replaced. Treat a pause during the roll as taking effect pod by pod.
+3. Rolling back is code-first: revert the worker image, then leave the column
+   and trigger in place (they are inert for an older worker - it never reads
+   `paused_at` and never lists the control channel). Dropping them is
+   unnecessary and would lose the pause state of any queue still held.
+
+**Verifying:** `taskq queues get <queue>` shows the pause instant, and
+`SELECT name, paused_at FROM taskq.queues` is the raw truth the dispatch gate
+reads.
+
 ## `BackendSettings.lock_lease` (embedder settings stand-ins)
 
 The `BackendSettings` protocol gained `lock_lease` (the claim lease the

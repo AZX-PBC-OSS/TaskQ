@@ -66,6 +66,7 @@ from taskq.backend._dispatch_sql import dispatch_batch as dispatch_batch_sql
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it.
 )
+from tests._dispatch_explain import plan_node_row_counts
 
 pytestmark = pytest.mark.integration
 
@@ -207,23 +208,6 @@ async def _seed_fleet(conn: asyncpg.Connection, schema: str, fleet_size: int) ->
     await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs, "{schema}".actor_config')
 
 
-def _plan_node_row_counts(plan: dict[str, Any]) -> list[tuple[float, str]]:
-    """(rows * loops, node label) for every plan node, widest first."""
-    counted: list[tuple[float, str]] = []
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
-        rows = float(node.get("Actual Rows", 0) or 0)
-        loops = int(node.get("Actual Loops", 1) or 1)
-        node_type = str(node.get("Node Type", "unknown node"))
-        relation = node.get("Relation Name")
-        label = node_type if relation is None else f"{node_type} on {relation}"
-        counted.append((rows * loops, label))
-        stack.extend(node.get("Plans") or [])
-    counted.sort(key=lambda entry: entry[0], reverse=True)
-    return counted
-
-
 async def _explain_row_work(
     conn: asyncpg.Connection, sql: str, worker_id: UUID
 ) -> tuple[float, int, list[tuple[float, str]]]:
@@ -248,7 +232,7 @@ async def _explain_row_work(
     buffers = int(plan.get("Shared Hit Blocks", 0) or 0) + int(
         plan.get("Shared Read Blocks", 0) or 0
     )
-    return execution_ms, buffers, _plan_node_row_counts(plan)
+    return execution_ms, buffers, plan_node_row_counts(plan)
 
 
 @pytest.mark.parametrize(("variant", "sql"), _VARIANTS, ids=[v for v, _ in _VARIANTS])

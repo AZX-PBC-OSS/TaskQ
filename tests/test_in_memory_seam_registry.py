@@ -226,6 +226,11 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "retry_job": "returns bool",
     "scheduled_to_pending": "returns a count",
     "set_queue_mode": "returns None; scalar arguments",
+    "set_queue_paused": "returns None; scalar arguments",
+    "paused_queues": (
+        "returns a fresh set of queue names derived from the pause set - "
+        "strings, never stored objects, so mutating it cannot reach storage"
+    ),
     "write_cancel_escalation": "returns bool; scalar arguments",
     "write_cancel_request": "returns bool; builds its own event detail",
 }

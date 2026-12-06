@@ -15,7 +15,7 @@ from typing import Any
 from uuid import UUID
 
 from taskq._ids import new_job_id, new_uuid
-from taskq.backend._dispatch import QueueModeCache, _dispatch_batch
+from taskq.backend._dispatch import QueueState, QueueStateCache, _dispatch_batch
 from taskq.backend._enqueue import _enqueue, _enqueue_batch, _enqueue_with_conn
 from taskq.backend._protocol import EnqueueArgs, JobRow
 from taskq.backend._sql_templates import render as render_sql
@@ -194,8 +194,8 @@ def _shape(wire: list[str]) -> list[str]:
 
 
 async def _dispatch(conn: _RecordingConn) -> Any:
-    cache = QueueModeCache()
-    cache.store({_QUEUE: "strict_fifo"})
+    cache = QueueStateCache()
+    cache.store({_QUEUE: QueueState(mode="strict_fifo", paused=False)})
     return await _dispatch_batch(
         _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
         _SQL,
@@ -206,7 +206,7 @@ async def _dispatch(conn: _RecordingConn) -> Any:
         [_QUEUE],
         10,
         _LEASE,
-        queue_mode_cache=cache,
+        queue_state_cache=cache,
     )
 
 
@@ -227,6 +227,29 @@ async def test_an_empty_dispatch_round_is_claim_then_probe() -> None:
     rows = await _dispatch(conn)
     assert rows == []
     assert _shape(conn.wire) == ["claim", "probe"]
+
+
+async def test_a_warm_all_paused_round_spends_no_round_trip() -> None:
+    """Every polled queue paused, cache warm: the round ends before the pool
+    checkout, so the budget is zero statements - the cheap end of the same
+    scale the claim/probe pins above measure."""
+    conn = _RecordingConn()
+    cache = QueueStateCache()
+    cache.store({_QUEUE: QueueState(mode="strict_fifo", paused=True)})
+    rows = await _dispatch_batch(
+        _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
+        _SQL,
+        2,
+        5.0,
+        _SCHEMA_LABEL,
+        new_uuid(),
+        [_QUEUE],
+        10,
+        _LEASE,
+        queue_state_cache=cache,
+    )
+    assert rows == []
+    assert conn.wire == [], f"an all-paused round sent {_shape(conn.wire)}"
 
 
 # ── enqueue ───────────────────────────────────────────────────────────────

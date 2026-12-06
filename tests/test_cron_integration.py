@@ -298,6 +298,47 @@ async def test_ti1_cron_fire_past_schedule(pg_dsn: str) -> None:
         assert sched["next_fire_at"] > datetime.now(UTC) - timedelta(hours=1)
 
 
+async def test_cron_fire_reads_the_actor_queues_pause_state(pg_dsn: str) -> None:
+    """The real actor-config read supplies the pause flag used by the
+    commit-gated report; the schedule still enqueues while claims are held."""
+    import structlog
+
+    async with _open_cron_single(pg_dsn, f"test_cron_{new_base62()}") as (
+        schema,
+        _stack,
+        deps,
+        backend,
+        worker_id,
+    ):
+        async with deps.dispatcher_pool.acquire() as conn:
+            await _insert_actor_config(conn, schema, "paused_actor", queue="held")
+            await conn.execute(
+                f'INSERT INTO "{schema}".queues (name, paused_at) VALUES ($1, clock_timestamp())',
+                "held",
+            )
+            schedule_id = await _insert_schedule(
+                conn,
+                schema,
+                "paused_actor",
+                next_fire_at=datetime.now(UTC) - timedelta(hours=2),
+            )
+
+        with structlog.testing.capture_logs() as captured:
+            await _tick(deps.dispatcher_pool, deps.settings, backend, schema, worker_id)
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            job = await conn.fetchrow(
+                f'SELECT queue, status FROM "{schema}".jobs WHERE actor = $1',
+                "paused_actor",
+            )
+
+        assert job is not None and job["queue"] == "held" and job["status"] == "pending"
+        reports = [e for e in captured if e["event"] == "cron fired to paused queue"]
+        assert len(reports) == 1
+        assert reports[0]["queue"] == "held"
+        assert reports[0]["schedule_id"] == str(schedule_id)
+
+
 # ── Auto-disable after 3 failures ──────────────────────────────────
 
 

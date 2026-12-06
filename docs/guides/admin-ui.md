@@ -1,6 +1,6 @@
 # Admin UI
 
-The TaskQ admin UI is a read-only-by-default observability dashboard built with FastAPI and Jinja2. It shows live job, queue, worker, schedule, rate-limit, and reservation state drawn from Postgres. CSRF-protected write operations are available for job cancellation, job retry, and cron schedule management (enable, disable, skip, run-now), gated by `TASKQ_ADMIN_ACTIONS_ENABLED` (default `false`; set to `true` to enable them). The rate-limit reset endpoint is not gated by that flag: it carries its own dedicated opt-in, `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` (also default `false`) — enable just the reset knob without opening cancel/retry/run-now, or the reverse.
+The TaskQ admin UI is a read-only-by-default observability dashboard built with FastAPI and Jinja2. It shows live job, queue, worker, schedule, rate-limit, and reservation state drawn from Postgres. CSRF-protected write operations are available for job cancellation, job retry, cron schedule management (enable, disable, skip, run-now), and queue pause/resume, gated by `TASKQ_ADMIN_ACTIONS_ENABLED` (default `false`; set to `true` to enable them). The rate-limit reset endpoint is not gated by that flag: it carries its own dedicated opt-in, `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` (also default `false`) — enable just the reset knob without opening cancel/retry/run-now, or the reverse.
 
 !!! warning "Standalone `taskq ui serve` cannot cancel, retry, or run-now"
     The three backend-mediated mutation routes — `POST /admin/jobs/{job_id}/cancel`,
@@ -44,7 +44,7 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema containing TaskQ tables. |
 | `TASKQ_ENVIRONMENT` | _(none)_ | Set to `dev` or `development` to bypass the fail-closed auth check (local development only). |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | When `true` (the default), `create_router()` raises `RuntimeError` in non-dev environments if no `auth_dependency` is configured. Set to `false` to suppress the error and allow an unauthenticated admin UI behind a reverse proxy (not recommended unless you have an external auth layer). |
-| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, and schedule run-now. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, these three routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
+| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, and queue pause/resume. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Per-topic cap on concurrent SSE connections. |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | Seconds a request waits for a Postgres pool checkout or a Redis read before answering `503` (`Retry-After: 2`). A wedged pool or a black-holed broker fails the request visibly instead of hanging it and every request behind it. |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, health and metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
@@ -239,6 +239,8 @@ What is recorded per mutation:
 | `POST /schedules/{id}/run` | `schedule.run` | `schedule` | detail: the enqueued job id |
 | `POST /actors/{actor}/deregister` | `actor.deregister` | `actor` | detail: the `force` / `purge_queue` flags, and the purge's scope (the queue name, whether its definition row was purged, jobs cancelled, schedules disabled, terminal jobs left) |
 | `POST /rate-limits/{bucket}/reset` | `rate_limit.reset` | `rate_limit_bucket` | only when reset is enabled (`TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true`) |
+| `POST /queues/{queue}/pause` | `queue.pause` | `queue` | detail: `paused=true` and the exact queue name (preserved even when `target_id` is truncated) |
+| `POST /queues/{queue}/resume` | `queue.resume` | `queue` | detail: `paused=false` and the exact queue name (preserved even when `target_id` is truncated) |
 
 Semantics worth knowing:
 
@@ -254,8 +256,9 @@ Semantics worth knowing:
   512 characters. A buggy or hostile auth dependency therefore cannot write
   an unbounded row, forge a log/page structure, or break the text bind -
   it also cannot block the mutation it arrived on.
-- **Same transaction where possible.** The schedule mutations and actor
-  deregistration write their mutation and audit row in one transaction: an
+- **Same transaction where possible.** The schedule mutations, actor
+  deregistration, and the queue pause/resume routes write their mutation and
+  audit row in one transaction: an
   audit insert that fails rolls the mutation back (pinned against real
   PostgreSQL, including a COMMIT that fails after both statements
   succeeded - both roll back). The job cancel/retry
@@ -308,7 +311,7 @@ bound, archive and truncate the table deliberately on your own schedule.
 
 ## Routes
 
-All `GET` routes are read-only HTML pages. `POST` routes (cancel, retry, schedule management, rate-limit reset) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader); the job detail page is linked from any job ID in the lists.
+All `GET` routes are read-only HTML pages. Admin-action `POST` routes are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader); the job detail page is linked from any job ID in the lists.
 
 Every route checks its database connection out with a bound: a checkout that does not arrive within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default 5 s; the pool is exhausted or Postgres is not answering) is answered with `503` and `Retry-After: 2`, and logged as `pool-acquire-timeout` with the pool's occupancy. The query itself is bounded by the pool's `command_timeout` (`taskq ui serve` sets one).
 
@@ -318,7 +321,9 @@ Redirects (302) to `/admin/queues`.
 
 ### `GET /admin/queues`
 
-Queue overview. Lists all queues that have jobs in `pending`, `scheduled`, `running`, or `failed` state. For each queue shows the count of jobs in each of those four statuses, the number of live workers subscribed to it, and a stranded count. The roll-up is capped at 200 queue labels and says so when the cap is reached; there is no pagination.
+Queue overview. Lists all queues that have jobs in `pending`, `scheduled`, `running`, or `failed` state, plus every queue that has a stored `queues` row even when it holds no active jobs (its pause state is the reason an operator opened the page). For each queue shows the count of jobs in each of those four statuses, the number of live workers subscribed to it, a stranded count, and its **State**: `Running`, or `Paused <age>` with the pause instant in the tooltip. The roll-up is capped at 200 queue labels and says so when the cap is reached; there is no pagination.
+
+The **State** column also carries the pause/resume control (`POST /admin/queues/{queue}/pause` and `/resume`, below). It renders read-only when admin actions are disabled on the deployment, like every other mutation control. Pause is intentional operator state and is shown as a neutral badge, never as a fault: it stops new claims while running jobs finish and cron keeps producing onto the queue, so a paused queue's depth climbing is expected, not starvation. See [ops.md: Pausing a queue](ops.md#pausing-a-queue).
 
 The page refreshes with exactly one transport per mode: in real-time mode the htmx poll re-renders the table fragment alone (no full-page meta refresh), so a poll tick costs one fragment request, not a whole-document reload; in polling mode the meta refresh is the page's only refresh and it keeps working without JavaScript — the two never run together (that was the double-fetch).
 
@@ -341,6 +346,14 @@ Queue detail page. Lists jobs in the named queue filtered by `status` (query par
 Returns `400` if `status` is not an allowed value, if only one of `cursor_at` / `cursor_id` is provided, or if the request carries a query parameter the page does not declare (the declared set is exactly the table above).
 
 **The undeclared-filter contract.** FastAPI silently drops query parameters a route does not declare, so a mistyped filter (`actr=` for `actor=`) would render the page 200-unfiltered — the ask ignored without a word. The jobs list, the queues overview, the queue detail page, and the batches pages refuse instead: any query parameter outside the route's declared set is a `400` naming the offending key and what the route accepts. A bookmarked URL or integration carrying an undeclared parameter receives the `400`; remove the stale parameter from the URL.
+
+### `POST /admin/queues/{queue}/pause`
+
+Pauses a queue: new claims stop on every worker's next dispatch round, running jobs finish, and cron keeps producing onto the queue. Creates the queue's `queues` row if it has none, and keeps the original pause instant on a repeated pause (so the state and `taskq.queue.paused_age_seconds` never reset under a controller that re-asserts the hold). The mutation and its `queue.pause` audit row commit in one transaction, so the queue can never change state without the record of who changed it. Returns `403` if `admin_actions_enabled` is `false` (checked before CSRF, so a disabled deployment answers the configuration message) or if the CSRF token is missing/mismatched, `400` if the queue name is not a valid queue name, and redirects (`303`) to `/admin/queues` on success. See [ops.md: Pausing a queue](ops.md#pausing-a-queue).
+
+### `POST /admin/queues/{queue}/resume`
+
+Resumes a paused queue: every worker listening on the queue-control channel is woken as the row commits, so draining starts within the notification's latency rather than at the next poll interval. A worker that misses the notification picks the resume up when the 30-second queue-state cache TTL expires. Audited as `queue.resume` in the same transaction. Same status codes and redirect as pause.
 
 ### `GET /admin/insights`
 

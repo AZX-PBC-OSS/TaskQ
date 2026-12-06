@@ -30,6 +30,7 @@ from taskq.backend.postgres import PostgresBackend
 from taskq.constants import (
     events_channel,
     leader_wake_channel,
+    queue_control_channel,
     wake_channel,
     wf_emit_capacity_channel,
     worker_channel,
@@ -176,13 +177,14 @@ class TestListenerStartup:
 
         await asyncio.wait_for(_runner(), timeout=2.0)
 
-        assert conn.add_listener.call_count == 5
+        assert conn.add_listener.call_count == 6
         channels_registered = [c[0][0] for c in conn.add_listener.call_args_list]
         assert wake_channel("taskq_test") in channels_registered
         assert events_channel("taskq_test") in channels_registered
         assert worker_channel("taskq_test", str(_WORKER_ID)) in channels_registered
         assert leader_wake_channel("taskq_test") in channels_registered
         assert wf_emit_capacity_channel("taskq_test") in channels_registered
+        assert queue_control_channel("taskq_test") in channels_registered
 
 
 # ---- Fan-out (wake channel) ----------------------------------------------------------------------
@@ -420,13 +422,14 @@ class TestShutdownPath:
 
         await asyncio.wait_for(_runner(), timeout=2.0)
 
-        assert conn.remove_listener.call_count == 5
+        assert conn.remove_listener.call_count == 6
         channels_removed = [c[0][0] for c in conn.remove_listener.call_args_list]
         assert wake_channel("taskq_test") in channels_removed
         assert events_channel("taskq_test") in channels_removed
         assert worker_channel("taskq_test", str(_WORKER_ID)) in channels_removed
         assert wf_emit_capacity_channel("taskq_test") in channels_removed
         assert leader_wake_channel("taskq_test") in channels_removed
+        assert queue_control_channel("taskq_test") in channels_removed
 
         unlisten_calls = [
             c[0][0]
@@ -809,6 +812,48 @@ class TestReconnectInternal:
 
             assert deps.notify_conn is new_conn
             assert new_conn.add_listener.call_count == len(channels)
+
+    async def test_reconnect_backfill_flushes_the_queue_state_caches(self) -> None:
+        """The queue-control entry's reconnect-backfill hook empties the
+        process's queue-state caches.
+
+        A reconnect is exactly the window in which queue-control
+        notifications were missed (a pause committed while the listener was
+        down fires nothing this process hears), so the simulated wake the
+        reconnect offers that entry has to flush the caches or every dispatch
+        round keeps acting on the pre-reconnect state for a whole TTL.
+        """
+        from taskq.backend._dispatch import QueueState, QueueStateCache
+        from taskq.constants import queue_control_channel
+        from taskq.worker.notify import (  # pyright: ignore[reportPrivateUsage]  # Why: the production callback constructor is what the backfill runs.
+            _make_queue_control_callback,
+        )
+
+        deps = _make_mock_deps()
+        backend = _make_backend()
+        cache = QueueStateCache()
+        cache.store({"held": QueueState(mode="strict_fifo", paused=True)})
+        backend._queue_state_cache = cache  # pyright: ignore[reportPrivateUsage]  # Why: the cache is per-backend private state; the backfill flushes it through the module-level cache registry.
+        channels = [
+            _NotifyEntry(
+                queue_control_channel("taskq_test"),
+                _make_queue_control_callback(backend),
+                reconnect_backfill=True,
+            )
+        ]
+
+        import taskq.worker.notify as notify_mod
+
+        with pytest.MonkeyPatch().context() as monkeypatch:
+            monkeypatch.setattr(notify_mod, "logger", Mock())
+
+            await reconnect_notify_conn(deps, backend, channels)
+
+        assert cache.resolved_states(["held"]) is None, (
+            "the reconnect left the queue-state cache populated; a pause committed "
+            "while the listener was down keeps being ignored until the TTL expires"
+        )
+        assert cache.generation > 0
 
 
 # ---- _health_check_loop shutdown exit ------------------------------------------------------------------

@@ -424,10 +424,11 @@ taskq actor-config move-queue <ACTOR> <NEW_QUEUE>
 ```
 
 The actor's pending/scheduled backlog is rewritten onto the target queue as
-bounded committed batches, then one final transaction locks the stored
-assignment, carries the old queue's `queues` row (mode + `max_concurrent`) to
-the target when the target has no row of its own, and flips it;
-old-queue strays drain through the target's consumers, and a crash mid-drain
+bounded committed batches, and one final transaction flips the stored
+assignment; the target inherits the old queue's `queues` row (mode +
+`max_concurrent` + pause) first, when it has no row of its own, so no moved row
+is claimable under a configuration the target has not inherited.
+Old-queue strays drain through the target's consumers, and a crash mid-drain
 re-runs cleanly (the abort logs `actor-queue-move-aborted` with the count
 already committed). Running jobs finish on the workers that claimed them;
 any that re-pend instead (failure retry, crash reclaim, operator retry) keep
@@ -963,7 +964,7 @@ A long detail is truncated with the dropped-character count named. The job must 
 
 ## `taskq queues`
 
-Read the stored `queues` rows and tune the two settings they hold: the dispatch ordering mode and the fleet-wide leased-slot concurrency cap. Queues are implicit - enqueueing onto a name creates the work without creating a row - and a queue with no row runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect) and no concurrency cap. See [workers.md: Queue dispatch modes](workers.md#queue-dispatch-modes) for the modes and [rate-limiting.md: Queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap) for the cap's mechanics.
+Read the stored `queues` rows and tune the settings they hold: the dispatch ordering mode, the fleet-wide leased-slot concurrency cap, and the pause state. Queues are implicit - enqueueing onto a name creates the work without creating a row - and a queue with no row runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect), no concurrency cap, and not paused. See [workers.md: Queue dispatch modes](workers.md#queue-dispatch-modes) for the modes, [rate-limiting.md: Queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap) for the cap's mechanics, and [ops.md: Pausing a queue](ops.md#pausing-a-queue) for the pause contract.
 
 ### `taskq queues depth`
 
@@ -996,11 +997,11 @@ taskq queues list
 ```
 
 ```
-default  mode=strict_fifo  max_concurrent=unlimited
-email  mode=round_robin  max_concurrent=8
+default  mode=strict_fifo  max_concurrent=unlimited  state=running
+email  mode=round_robin  max_concurrent=8  state=paused_since=2026-01-02T03:04:05+00:00
 ```
 
-Queues absent from this list are not missing - queues are implicit and are created by enqueueing onto them. An absent queue runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect) and no concurrency cap. An empty table prints `no configured queues (all queues run on defaults: mode=strict_fifo, max_concurrent=unlimited)`.
+Queues absent from this list are not missing - queues are implicit and are created by enqueueing onto them. An absent queue runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect), no concurrency cap, and not paused. An empty table prints `no configured queues (all queues run on defaults: mode=strict_fifo, max_concurrent=unlimited, not paused)`.
 
 ### `taskq queues get`
 
@@ -1011,7 +1012,7 @@ taskq queues get email
 ```
 
 ```
-email  mode=round_robin  max_concurrent=8
+email  mode=round_robin  max_concurrent=8  state=running
 ```
 
 A queue with no stored row is not an error: the command prints the same runs-on-defaults explanation an absent list row implies - including that `fairness_key` has NO effect on a `strict_fifo` queue - and exits 0.
@@ -1066,6 +1067,44 @@ There is no 0 state: NULL (via `--clear`) is uncapped, and an emergency drain to
 | `0` | Row written and printed |
 | `1` | Both `--max-concurrent` and `--clear` given, neither given, or the queue name is not a valid queue name |
 | `2` | `--max-concurrent` below 1 (option range check, before any database access) |
+
+### `taskq queues pause`
+
+Pauses a queue: new claims stop, running jobs finish, schedules keep producing onto it (so the
+backlog keeps growing until you resume). Creates the row if the queue has none.
+
+```shell
+taskq queues pause email
+```
+
+The write is an UPSERT, and the effect is live on every worker's next dispatch round - no
+restart. A repeated pause keeps the original pause instant, so the reported state never resets
+under a controller that re-asserts the hold. Resuming wakes every worker subscribed to the queue
+as the row commits.
+
+**Exit codes:**
+
+| Code | Condition |
+|---|---|
+| `0` | Row written, printed with `state=paused_since=<instant>` |
+| `1` | The queue name is not a valid queue name |
+
+### `taskq queues resume`
+
+Resumes a paused queue. Listening workers wake as the resume commits; a worker
+that misses the notification picks it up when the 30-second queue-state cache
+TTL expires.
+
+```shell
+taskq queues resume email
+```
+
+**Exit codes:**
+
+| Code | Condition |
+|---|---|
+| `0` | Row written, printed with `state=running` |
+| `1` | The queue name is not a valid queue name |
 
 ---
 

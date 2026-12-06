@@ -54,6 +54,7 @@ from taskq.backend._dispatch_sql import (
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it.
 )
+from tests._dispatch_explain import plan_node_row_counts, plan_nodes
 
 pytestmark = pytest.mark.integration
 
@@ -135,29 +136,6 @@ async def _seed_due_backlog(conn: asyncpg.Connection, schema: str, depth: int) -
     await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
 
 
-def _plan_node_row_counts(plan: dict[str, Any]) -> list[tuple[float, str]]:
-    """(rows * loops, node label) for every plan node, widest first.
-
-    ``Actual Rows`` is per loop and ``Actual Loops`` is the node's
-    execution count, so the product is the node's total row work - exact
-    counts for a fixed seed, the assertion medium this module shares with
-    the loop-count oracle in tests/test_sweepaudit_dispatch_bound.py.
-    """
-    counted: list[tuple[float, str]] = []
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
-        rows = float(node.get("Actual Rows", 0) or 0)
-        loops = int(node.get("Actual Loops", 1) or 1)
-        node_type = str(node.get("Node Type", "unknown node"))
-        relation = node.get("Relation Name")
-        label = node_type if relation is None else f"{node_type} on {relation}"
-        counted.append((rows * loops, label))
-        stack.extend(node.get("Plans") or [])
-    counted.sort(key=lambda entry: entry[0], reverse=True)
-    return counted
-
-
 async def _explain_row_work(
     conn: asyncpg.Connection, sql: str, worker_id: UUID
 ) -> tuple[float, list[tuple[float, str]]]:
@@ -180,7 +158,7 @@ async def _explain_row_work(
     top: dict[str, Any] = document[0]
     plan: dict[str, Any] = top["Plan"]
     execution_ms = float(top["Execution Time"])
-    return execution_ms, _plan_node_row_counts(plan)
+    return execution_ms, plan_node_row_counts(plan)
 
 
 @pytest.mark.parametrize(("variant", "sql"), _VARIANTS, ids=[v for v, _ in _VARIANTS])
@@ -252,7 +230,7 @@ async def test_claimable_probe_row_work_is_depth_bounded(pg_dsn: str, depth_sche
             raw = rows[0]["QUERY PLAN"]
             document: Any = json.loads(raw) if isinstance(raw, str) else raw
             top: dict[str, Any] = document[0]
-            nodes = _plan_node_row_counts(top["Plan"])
+            nodes = plan_node_row_counts(top["Plan"])
             widest, label = nodes[0]
             widest_by_depth[depth] = widest
             assert widest <= 100, (
@@ -386,19 +364,14 @@ def _worst_bitmap_row_work(plan: dict[str, Any]) -> tuple[float, str]:
     when the cohort-key expression has no statistics); a bounded round's
     bitmap work stops at the claim window regardless of depth.
     """
-    worst = 0.0
-    label = "no jobs bitmap node"
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
-        if node.get("Relation Name") == "jobs" and "Bitmap" in str(node.get("Node Type", "")):
-            rows = float(node.get("Actual Rows", 0) or 0)
-            loops = max(int(node.get("Actual Loops", 1) or 1), 1)
-            if rows * loops > worst:
-                worst = rows * loops
-                label = str(node.get("Node Type"))
-        stack.extend(node.get("Plans") or [])
-    return worst, label
+    return max(
+        (
+            (node.rows * node.loops, node.label)
+            for node in plan_nodes(plan)
+            if node.relation == "jobs" and "Bitmap" in node.label
+        ),
+        default=(0.0, "no jobs bitmap node"),
+    )
 
 
 @pytest.mark.parametrize(("variant", "sql"), _VARIANTS, ids=[v for v, _ in _VARIANTS])

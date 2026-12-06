@@ -791,6 +791,25 @@ def _build_promtool_cases(live: Exposition) -> list[dict[str, Any]]:
         )
     )
 
+    # The pause exclusion: a deliberately paused queue grows its oldest-due age
+    # without bound while admission is stopped, so the rule must stay silent on
+    # exactly the pathology the case above fires on. Fed the pause series the
+    # emitter probe serves (`probe_paused_queue` is paused in that scrape).
+    cases.append(
+        _silent_case(
+            "TaskQQueueDepthHigh",
+            [
+                (
+                    "taskq_jobs_oldest_pending_age_seconds",
+                    {"actor": "probe_ok_actor", "queue": "probe_paused_queue"},
+                    "950+0x30",
+                ),
+                ("taskq_queue_paused", {"queue": "probe_paused_queue"}, "1+0x30"),
+            ],
+            "8m",
+        )
+    )
+
     cases.append(
         _firing_case(
             "TaskQHeartbeatMisses",

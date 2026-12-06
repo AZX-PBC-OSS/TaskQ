@@ -31,6 +31,7 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     QueueMode,
+    _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name rule, shared with the operator seam so the twin cannot accept a name production rejects.
 )
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.batch import BatchCompletionStatus, apply_batch_terminal_outcome, decide_batch_status
@@ -573,6 +574,28 @@ def set_queue_mode(backend: "InMemoryBackend", queue_name: str, mode: QueueMode)
     per actor within the dispatch window.
     """
     backend._queues[queue_name] = mode  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
+
+
+def set_queue_paused(backend: "InMemoryBackend", queue_name: str, paused: bool) -> None:
+    """Pause or resume a queue (test-only): the twin of ``queues.paused_at``.
+
+    Validates the name through the same rule the PostgreSQL operator seam
+    applies, so the twin cannot be driven into a state production could not
+    reach (a ``:`` name is a reservation-namespace collision there).
+
+    A resume wakes the subscribers that serve the queue, mirroring the
+    queue-control notification's wake half on PostgreSQL: a dispatch loop
+    parked on its idle wait has no other reason to look at the queue until
+    its next scheduled poll.
+    """
+    _validate_queue_name(queue_name)
+    if paused:
+        backend._paused_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern as set_queue_mode above.
+    else:
+        backend._paused_queues.discard(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern as set_queue_mode above.
+        for event, queues in backend._wake_queues.items():  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern; the queue-scoped wake registry.
+            if queues is None or queue_name in queues:
+                event.set()
 
 
 # ── Event and archive accessors ────────────────────────────────────────

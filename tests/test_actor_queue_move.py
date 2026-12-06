@@ -1,4 +1,4 @@
-"""Moving an actor between queues is one atomic operator action,
+"""Moving an actor between queues is one coordinated operator action,
 and worker boot stays consistent at every intermediate state of the rolling
 deploy that ships the matching ``@actor(queue=...)`` literal.
 
@@ -11,16 +11,17 @@ until the other write landed, while the stranding half (a queue nobody
 consumes, a missing ``queues`` row degrading round_robin to strict_fifo) was
 silent. The move therefore is:
 
-* one operator action in two phases - the actor's pending/scheduled backlog
-  is rewritten onto the target queue as bounded committed batches (the
-  deregister force-drain doctrine: windowed CTE, per-batch
-  statement_timeout, termination on the window count), then one final
-  transaction locks the assignment row, carries the source queue's
-  ``queues`` row (mode + max_concurrent) to the target when the target has
-  none, and flips the stored assignment. Running jobs are untouched: their
-  queue is inert once claimed. The flip lands last so a crash mid-drain
-  re-runs cleanly (the drain's queue predicate skips rows earlier batches
-  moved);
+* one operator action in three steps - the source queue's ``queues`` row
+  (mode + max_concurrent + paused_at) is carried to the target when the target
+  has none, then the actor's pending/scheduled backlog is rewritten onto the
+  target queue as bounded committed batches (the deregister force-drain
+  doctrine: windowed CTE, per-batch statement_timeout, termination on the
+  window count), then one final transaction locks the assignment row and flips
+  the stored assignment. The carry lands before the batches so no moved row is
+  claimable under a configuration the target has not inherited, pause
+  included. Running jobs are untouched: their queue is inert once claimed. The
+  flip lands last so a crash mid-drain re-runs cleanly (the drain's queue
+  predicate skips rows earlier batches moved);
 * boot semantics that hold across the window - the stored queue is the
   operator-owned assignment once a row exists (a differing literal logs
   ``actor-config-queue-override`` and boots; the startup UPSERT never
@@ -37,6 +38,7 @@ dispatch paths.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -61,9 +63,9 @@ from taskq.backend._protocol import EnqueueArgs
 from taskq.backend._sql_templates import render
 from taskq.cli import app
 from taskq.exceptions import ActorConfigDriftList, ActorNotFoundError
-from taskq.testing.assertions import plain_cli_output
+from taskq.testing.assertions import plain_cli_output, wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
-from taskq.worker.queue_ops import set_queue_max_concurrent, set_queue_mode
+from taskq.worker.queue_ops import set_queue_max_concurrent, set_queue_mode, set_queue_paused
 from taskq.worker.startup import sync_actor_config
 
 from .test_rt_cron_harness import cron_settings, make_backend
@@ -326,7 +328,7 @@ def _plan_buffers(node: dict[str, Any]) -> int:
 
 
 class TestMoveActorQueue:
-    """The one-transaction move and the boot window it must survive."""
+    """The coordinated move and the boot window it must survive."""
 
     pytestmark = pytest.mark.integration
 
@@ -336,9 +338,8 @@ class TestMoveActorQueue:
         schema = module_pg_schema.schema_name
         conn = clean_pg_conn
 
-        # Steady state: the actor (and a neighbor) live on the old queue, which
-        # is operator-configured round_robin with a cap - the config a naive
-        # move silently loses.
+        # Steady state: the actor (and a neighbor) live on the old queue, whose
+        # mode, cap, and pause are the dispatch config a naive move loses.
         await sync_actor_config(
             conn,
             [
@@ -357,6 +358,8 @@ class TestMoveActorQueue:
         claimed = await _dispatch(conn, schema, [_OLD_QUEUE], 1)
         assert len(claimed) == 1 and claimed[0]["actor"] == _ACTOR
         await _enqueue(conn, schema, actor=_OTHER_ACTOR, queue=_OLD_QUEUE, count=1)
+        paused = await set_queue_paused(conn, _OLD_QUEUE, True, schema=schema)
+        assert paused.paused_at is not None
 
         result = await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema)
 
@@ -396,22 +399,94 @@ class TestMoveActorQueue:
             == 0
         )
 
-        # The target queue inherited the source queue's row; the source row
-        # itself is untouched (the neighbor still lives there).
+        # The target queue inherited the source queue's whole dispatch config;
+        # the source row itself is untouched (the neighbor still lives there).
+        # In particular, moving a paused actor must not silently resume its work.
         new_q = await conn.fetchrow(
-            f'SELECT mode, max_concurrent FROM "{schema}".queues WHERE name = $1',
+            f'SELECT mode, max_concurrent, paused_at FROM "{schema}".queues WHERE name = $1',
             _NEW_QUEUE,
         )
         assert new_q is not None
         assert new_q["mode"] == "round_robin"
         assert new_q["max_concurrent"] == 4
+        assert new_q["paused_at"] == paused.paused_at
         old_q = await conn.fetchrow(
-            f'SELECT mode, max_concurrent FROM "{schema}".queues WHERE name = $1',
+            f'SELECT mode, max_concurrent, paused_at FROM "{schema}".queues WHERE name = $1',
             _OLD_QUEUE,
         )
         assert old_q is not None
         assert old_q["mode"] == "round_robin"
         assert old_q["max_concurrent"] == 4
+        assert old_q["paused_at"] == paused.paused_at
+        assert await _dispatch(conn, schema, [_NEW_QUEUE], 10) == []
+
+    async def test_paused_source_gates_target_before_the_first_move_batch_commits(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_pool: asyncpg.Pool,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """A committed drain batch must not become claimable before the pause carry.
+
+        The drain commits before the final assignment flip, so a target-queue
+        worker polling in between sees moved rows on a queue whose
+        configuration has not been decided yet. Holding the assignment row's
+        lock on another connection parks the move exactly there: the drain has
+        committed and the flip is waiting.
+        """
+        schema = module_pg_schema.schema_name
+        await sync_actor_config(
+            clean_pg_conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(clean_pg_conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=3)
+        paused = await set_queue_paused(clean_pg_conn, _OLD_QUEUE, True, schema=schema)
+
+        async def backlog_reached_target() -> bool:
+            """The drain commits before the flip, so its rows appearing is that boundary."""
+            return (
+                await _count_jobs(
+                    clean_pg_conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending"
+                )
+                >= 3
+            )
+
+        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            await blocker.execute("BEGIN")
+            await blocker.execute(
+                f'SELECT queue FROM "{schema}".actor_config WHERE actor = $1 FOR UPDATE',
+                _ACTOR,
+            )
+            async with module_pg_pool.acquire() as move_conn:
+                move_task = asyncio.create_task(
+                    move_actor_queue(move_conn, _ACTOR, _NEW_QUEUE, schema=schema)
+                )
+                try:
+                    await wait_for_condition(
+                        backlog_reached_target,
+                        description="the drain to publish the actor's backlog on the target",
+                    )
+                    claimed = await _dispatch(clean_pg_conn, schema, [_NEW_QUEUE], 10)
+                    assert claimed == [], (
+                        "a committed move batch claimed through the target before "
+                        "that queue inherited the source's pause"
+                    )
+                finally:
+                    await blocker.execute("ROLLBACK")
+                    async with asyncio.timeout(10):
+                        result = await move_task
+
+            assert result.jobs_moved == 3
+            assert result.queues_row_carried is True
+            target = await clean_pg_conn.fetchrow(
+                f'SELECT paused_at FROM "{schema}".queues WHERE name = $1', _NEW_QUEUE
+            )
+            assert target is not None
+            assert target["paused_at"] == paused.paused_at
+        finally:
+            await blocker.close()
 
     async def test_mid_transition_boots_both_sides_and_strays_drain(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
@@ -997,19 +1072,13 @@ def test_queue_migrate_with_zero_residual_omits_the_keep_consuming_advice(
     )
 
 
-def test_queue_migrate_leaves_no_partial_move_on_failure(
+def test_queue_migrate_reports_concurrent_assignment_refusal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A failed migrate must not leave the deployment half-moved.
+    """A concurrent-assignment refusal exits 2 with its reason intact.
 
-    The coordinated writes of a move - the stored assignment, the target
-    ``queues`` row carrying the source's mode and cap - are what make the
-    target queue able to serve the actor at all. Landing the assignment
-    without the queues row silently degrades a round_robin queue to
-    strict_fifo and drops its cap; landing the queues row without the
-    assignment configures a queue nothing routes to. Applied in one
-    transaction, a failure leaves the deployment exactly where it started
-    and the operator with one action to take: run it again.
+    The real-PG move tests own durable partial progress; this CLI double
+    checks only that the refusal reaches the operator without a traceback.
     """
     _patch_move(monkeypatch, exc=ValueError("assignment changed concurrently"))
 

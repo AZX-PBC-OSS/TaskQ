@@ -141,6 +141,8 @@ from taskq.obs import (  # pyright: ignore[reportPrivateUsage]  # Why: the sweep
     update_queue_depth_by_status_cache,
     update_queue_depth_cache,
     update_queue_live_workers_cache,
+    update_queue_paused_age_cache,
+    update_queue_paused_cache,
     update_queue_utilization_cache,
     update_ratelimit_bucket_tokens_cache,
     update_reservation_slots_cache,
@@ -793,6 +795,8 @@ class MaintenanceLeader:
         update_queue_depth_by_status_cache({})
         update_queue_live_workers_cache({})
         update_queue_utilization_cache({})
+        update_queue_paused_cache({})
+        update_queue_paused_age_cache({})
         update_reservation_slots_cache({})
         # The run-coupled hold split is the same leader-sample authority, and it
         # clears to ABSENT rather than zero: a demoted process exporting zeros

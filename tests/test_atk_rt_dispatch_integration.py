@@ -101,14 +101,16 @@ class _StageConn:
         self._exc = exc
         self._fail_delay = fail_delay
 
-    async def fetch(self, sql: str, *args: object) -> list[dict[str, str]]:
+    async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         if self._fail_mark is not None and self._fail_mark in sql:
             if self._fail_delay:
                 await asyncio.sleep(self._fail_delay)
             raise self._exc
         if _RESOLVE_MARK in sql:
-            return [{"name": _QUEUE, "mode": "strict_fifo"}]
-        return []  # the probe (nothing else reaches fetch)
+            # The resolve is one statement for mode AND pause state, so the
+            # fake row carries both columns the real SELECT returns.
+            return [{"name": _QUEUE, "mode": "strict_fifo", "paused_at": None}]
+        return []  # the claimable probe / dispatch claim (nothing else fetches)
 
     async def execute(self, *_args: object) -> str:
         return "INSERT 0 1"
@@ -201,7 +203,7 @@ class _StageScriptBackend:
                 [_QUEUE],
                 10,
                 timedelta(seconds=30),
-                queue_mode_cache=None,
+                queue_state_cache=None,
             )
         except asyncio.CancelledError:
             raise  # a cancelled round is neither a failure nor a success
@@ -403,7 +405,7 @@ async def test_pool_waits_and_query_durations_stay_on_disjoint_histograms(
             [_QUEUE],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
     waits_a = histogram_points(reader_a, "taskq.dispatch.pool_acquire_duration")
     queries_a = histogram_points(reader_a, "taskq.dispatch.duration")
@@ -433,7 +435,7 @@ async def test_pool_waits_and_query_durations_stay_on_disjoint_histograms(
             [_QUEUE],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
     waits_b = histogram_points(reader_b, "taskq.dispatch.pool_acquire_duration")
     queries_b = histogram_points(reader_b, "taskq.dispatch.duration")
@@ -533,7 +535,7 @@ async def test_real_pool_mixed_rounds_keep_the_checkout_count_at_baseline(
             [_QUEUE],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
 
     tasks = [asyncio.ensure_future(one_round()) for _ in range(rounds)]

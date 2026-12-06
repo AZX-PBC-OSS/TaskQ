@@ -35,6 +35,7 @@ from taskq.constants import (
     events_channel,
     progress_channel,
     progress_global_channel,
+    queue_control_channel,
     schema_channel_tag,
     wake_channel,
     worker_channel,
@@ -69,6 +70,7 @@ def _every_channel(schema: str) -> list[str]:
         progress_channel(schema, _WIDEST_UUID),
         progress_global_channel(schema),
         cron_commit_gate_channel(schema),
+        queue_control_channel(schema),
     ]
 
 
@@ -145,6 +147,35 @@ async def test_enqueue_wake_arrives_under_a_long_schema(pg_dsn: str) -> None:
             await woken.wait()
     finally:
         await conn.close()
+
+
+@pytest.mark.integration
+async def test_queue_control_notify_arrives_under_a_long_schema(pg_dsn: str) -> None:
+    """The queue-control trigger (SQL) and ``queue_control_channel`` (Python)
+    derive the same name for a 40-char schema, so a pause reaches a listener."""
+    await _migrated(pg_dsn, _LONG_SCHEMA)
+    received: list[str] = []
+    arrived = asyncio.Event()
+
+    def _on_notify(_c: object, _pid: int, _channel: str, payload: str) -> None:
+        received.append(payload)
+        arrived.set()
+
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.add_listener(
+            queue_control_channel(_LONG_SCHEMA),
+            _on_notify,  # pyright: ignore[reportArgumentType]  # Why: asyncpg stubs over-narrow the callback type - same pattern as worker/notify.py
+        )
+        await conn.execute(
+            f'INSERT INTO "{_LONG_SCHEMA}".queues (name) VALUES ($1)',  # noqa: S608  # Why: schema is a test constant matching _IDENT_RE; the name is bound.
+            "long_schema_queue",
+        )
+        async with asyncio.timeout(5.0):
+            await arrived.wait()
+    finally:
+        await conn.close()
+    assert received == ["long_schema_queue"]
 
 
 @pytest.mark.integration

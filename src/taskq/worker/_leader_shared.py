@@ -266,6 +266,24 @@ _QUERY_QUEUE_DEPTH_SQL_TEMPLATE = (
     "WHERE status IN ('pending', 'scheduled') GROUP BY queue"
 )
 
+#: Queue pause state: one row per configured queue, the flag and the
+#: seconds since it was paused (NULL while running). Read in the same tick
+#: and on the same connection as the depth gauges so an operator can join
+#: ``taskq.queue.paused`` against ``taskq.queue.depth`` on ``queue`` and
+#: read one moment. The age is computed server-side: subtracting this
+#: process's clock from a database timestamp measures the clock skew
+#: between the leader pod and Postgres, not the pause.
+#:
+#: Only configured queues appear (a queue with no row runs on the
+#: defaults), which is the same population every other queue-config read
+#: in TaskQ uses. statement_timestamp() (stable) for the same reason as
+#: the sibling samplers: one tick is one moment.
+_QUERY_QUEUE_PAUSED_SQL_TEMPLATE = (
+    "SELECT name, CASE WHEN paused_at IS NULL THEN 0 ELSE 1 END AS paused, "
+    "EXTRACT(EPOCH FROM (statement_timestamp() - paused_at))::float8 AS paused_age_seconds "
+    'FROM "{schema}".queues'
+)
+
 #: Due-now depth per queue — the dispatch index's own population (pending
 #: and scheduled_at <= statement_timestamp()): the work a worker could
 #: claim this instant. This is the depth numerator

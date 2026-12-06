@@ -221,8 +221,8 @@ worker-consumes-no-queues  worker_queues=[]
 ### Queue dispatch modes
 
 Each queue has a `mode` column in the `queues` table that controls how the dispatch CTE
-orders candidates. The mode is resolved by querying the `queues` table at dispatch time
-(one indexed lookup per batch). Queues not present in the table default to `strict_fifo`.
+orders candidates. The mode is resolved through the worker's 30-second queue-state cache, with one
+indexed lookup on a cache miss. Queues not present in the table default to `strict_fifo`.
 
 | Mode | Behaviour |
 |---|---|
@@ -770,7 +770,7 @@ Clearing a field (`--clear-max-concurrent` etc.) writes NULL. For `max_concurren
 taskq actor-config move-queue mailer email_tier
 ```
 
-The actor's pending/scheduled backlog is rewritten onto the target queue as bounded committed batches, then one final transaction locks the stored assignment, carries the old queue's `queues` row (mode + `max_concurrent`) to the target when the target has no row of its own, and flips the assignment, so old-queue strays drain through the target's consumers, and a crash mid-drain re-runs cleanly (the abort logs `actor-queue-move-aborted` with the count already committed). Running jobs finish on the workers that claimed them; any that re-pend instead (failure retry, crash reclaim, operator retry) keep their old queue label as an audit trail but are routed at dispatch by the actor's *current* assignment, so the running-job tail drains through the target queue's consumers; other actors on the old queue are untouched; cron fires follow the moved assignment from the flip on. Deploy the matching `@actor(queue=...)` literal before, during, or after the move, in any order, and keep workers consuming the old queue until every producer runs the new literal (stale producers keep enqueueing to it). The same rule governs a per-job `enqueue(queue=...)` override: it places the job's **first attempt** only, and any re-pend follows the actor's current assignment; see [Queue overrides: first placement only](jobs-clients.md#queue-overrides-first-placement-only).
+The actor's pending/scheduled backlog is rewritten onto the target queue as bounded committed batches, and one final transaction flips the stored assignment; the target inherits the old queue's `queues` row (mode + `max_concurrent` + pause) first, when it has no row of its own, so no moved row is claimable under a configuration the target has not inherited, old-queue strays drain through the target's consumers, and a crash mid-drain re-runs cleanly (the abort logs `actor-queue-move-aborted` with the count already committed). Running jobs finish on the workers that claimed them; any that re-pend instead (failure retry, crash reclaim, operator retry) keep their old queue label as an audit trail but are routed at dispatch by the actor's *current* assignment, so the running-job tail drains through the target queue's consumers; other actors on the old queue are untouched; cron fires follow the moved assignment from the flip on. Deploy the matching `@actor(queue=...)` literal before, during, or after the move, in any order, and keep workers consuming the old queue until every producer runs the new literal (stale producers keep enqueueing to it). The same rule governs a per-job `enqueue(queue=...)` override: it places the job's **first attempt** only, and any re-pend follows the actor's current assignment; see [Queue overrides: first placement only](jobs-clients.md#queue-overrides-first-placement-only).
 
 The fields checked for structural drift are: `metadata`. Actor name changes require a migration; rename detection is not implemented.
 

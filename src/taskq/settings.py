@@ -3160,7 +3160,7 @@ class WorkerSettings(TaskQSettings):
         # wrapped in asyncio.timeout (dispatch_batch is a multi-statement
         # transaction, begin + dispatch CTE + INSERTs + COMMIT, plus a
         # queue-mode resolve on cache miss (the worker-side TTL cache in
-        # taskq.backend._dispatch.QueueModeCache), each bounded
+        # taskq.backend._dispatch.QueueStateCache), each bounded
         # separately by the pool's command_timeout), so the timeout +
         # period model does not hold. The actual worst-case
         # gap is k * timeout + period for k statements, which the invariant

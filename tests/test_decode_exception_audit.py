@@ -213,9 +213,9 @@ class _FakePool:
         return _FakeAcquire(self.conn)
 
 
-def _strict_cache() -> _dispatch_mod.QueueModeCache:
-    cache = _dispatch_mod.QueueModeCache()
-    cache.store({"default": "strict_fifo"})
+def _strict_cache() -> _dispatch_mod.QueueStateCache:
+    cache = _dispatch_mod.QueueStateCache()
+    cache.store({"default": _dispatch_mod.QueueState(mode="strict_fifo", paused=False)})
     return cache
 
 
@@ -236,7 +236,7 @@ async def _run_round(
             queues=["default"],
             limit=5,
             lock_lease=timedelta(seconds=30),
-            queue_mode_cache=_strict_cache(),
+            queue_state_cache=_strict_cache(),
         )
     )
     return rows

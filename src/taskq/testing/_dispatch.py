@@ -17,7 +17,7 @@ from taskq.testing._reads import _read_copy
 if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
 
-__all__ = ["_dispatch_batch", "_set_queue_mode"]
+__all__ = ["_dispatch_batch", "_set_queue_mode", "_set_queue_paused"]
 
 # Mirrors WorkerSettings.dispatch_oversample's default (settings.py): each
 # per-(actor, queue) candidate read is bounded by residual * oversample ,
@@ -154,10 +154,12 @@ async def _dispatch_batch(
     # so the mirror dispatched work a real worker polling the same empty
     # list never would, the mirror was greener than production.
     #
-    # Why: `or []` cannot re-admit an empty queue list here, the candidate
-    # filter above matches NOTHING for `[]`, so no row survives to be
-    # round-robin-ordered; it is only a None guard, never a selection.
-    _use_round_robin = any(self._queues.get(q) == "round_robin" for q in (queues or []))
+    # Paused queues are absent from the round's mode decision and cursor set
+    # as well as its candidates: a paused round-robin row must not disable a
+    # running strict queue's claim cursor or change its ordering, and a paused
+    # label's cursor must not advance through the assignment-routed arm.
+    _queues_set = set(queues) - self._paused_queues
+    _use_round_robin = any(self._queues.get(q) == "round_robin" for q in _queues_set)
 
     # ── claim cursor (backend/_claim_cursor.py) ────────────────────────
     # The twin mirrors the PG claim cursor: the backend's per-queue
@@ -170,7 +172,6 @@ async def _dispatch_batch(
     cursor = self._claim_cursor
     cursor.reset_seconds = self._claim_cursor_reset_seconds
     _cursor_active = cursor.reset_seconds > 0
-    _queues_set = set(queues)
 
     # ── per_actor_capacity + repend_capacity + candidates laterals ────
     # Candidates come FROM the actor_config registry, exactly PG's
@@ -225,6 +226,14 @@ async def _dispatch_batch(
 
     oversample = _DISPATCH_OVERSAMPLE
     expansions = 0
+    # The paused queues this round must not claim from: the mirror of the
+    # claim SQL's paused gate (_QUEUE_PAUSED_GATE_SQL), which refutes a
+    # paused queue before its candidate arm can read a jobs row. Here the
+    # filter rides the two arms' queue tests below - a paused label-routed
+    # queue contributes no candidates, and an actor whose stored assignment
+    # is a paused queue contributes no re-pended ones - so pause stops new
+    # claims and never touches a running row.
+    _paused = self._paused_queues
     while True:
         # The bound re-reads per attempt (the jitter reset can expire a
         # cursor mid-round): the oldest live per-queue cursor among the
@@ -260,7 +269,7 @@ async def _dispatch_batch(
                     # Label-routed arm: PG's per_actor_capacity x
                     # unnest(queues) probes, queue label against the
                     # subscription.
-                    if row.queue in queues:
+                    if row.queue in queues and row.queue not in _paused:
                         # The claim cursor's bound (strict rounds only):
                         # PG's candidates lateral probes carry
                         # ``and j2.id >= $6::uuid`` - a below-bound row is
@@ -268,7 +277,7 @@ async def _dispatch_batch(
                         if _round_bound is not None and row.id < _round_bound:
                             continue
                         _by_queue[row.queue].append(row)
-                elif _cfg.queue in queues:
+                elif _cfg.queue in queues and _cfg.queue not in _paused:
                     # Assignment-routed arm: PG's repend_capacity gate (the
                     # actor's stored assignment against the subscription) ,
                     # the row's own label is irrelevant once claimed.
@@ -505,3 +514,9 @@ def _set_queue_mode(self: "InMemoryBackend", queue_name: str, mode: QueueMode) -
     from taskq.testing._runner import set_queue_mode as _set_queue_mode_impl
 
     _set_queue_mode_impl(self, queue_name, mode)
+
+
+def _set_queue_paused(self: "InMemoryBackend", queue_name: str, paused: bool) -> None:
+    from taskq.testing._runner import set_queue_paused as _set_queue_paused_impl
+
+    _set_queue_paused_impl(self, queue_name, paused)

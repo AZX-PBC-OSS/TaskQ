@@ -86,6 +86,8 @@ def test_gauge_caches_are_at_construction_state_for_each_reader() -> None:
     assert otel_mod._disabled_schedules_count == 0  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_depth_by_status_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_utilization_cache == {}  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._queue_paused_cache == {}  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._queue_paused_age_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._cancel_pending_count is None  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._wf_progress_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._slot_pool_occupancy_source is None  # pyright: ignore[reportPrivateUsage]
@@ -120,6 +122,8 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     obs_mod.update_disabled_schedules_count(1)
     obs_mod.update_queue_depth_by_status_cache({("default", "pending"): 5})
     obs_mod.update_queue_utilization_cache({"default": 0.5})
+    obs_mod.update_queue_paused_cache({"default": 1})
+    obs_mod.update_queue_paused_age_cache({"default": 60.0})
     obs_mod.update_cancel_pending_cache(3)
     obs_mod.update_wf_progress_cache({("wf_probe", "blocked"): 2})
     otel_mod.set_slot_pool_occupancy_source(
@@ -134,6 +138,8 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     reset_otel_gauge_caches()
 
     assert otel_mod._queue_depth_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: the reset's completeness is the point of the test.
+    assert otel_mod._queue_paused_cache == {}  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._queue_paused_age_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._stranded_jobs_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._reservation_slots_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._keyed_reclaim_pending == 0  # pyright: ignore[reportPrivateUsage]

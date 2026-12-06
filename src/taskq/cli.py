@@ -140,6 +140,7 @@ from taskq.worker.queue_ops import (
     list_queues,
     set_queue_max_concurrent,
     set_queue_mode,
+    set_queue_paused,
 )
 from taskq.worker.run import worker_main as _worker_main
 
@@ -1425,10 +1426,10 @@ def actor_config_move_queue(
 ) -> None:
     """Move an actor to a different queue in one operator action.
 
-    Rewrites the stored queue assignment, carries the old queue's mode and
-    max_concurrent to the target when the target has no row of its own, and
-    moves the actor's pending/scheduled backlog onto the target (bounded
-    batches, then one final transaction for the flip) so old-queue strays
+    Carries the old queue's mode, max_concurrent, and pause to the target when
+    the target has no row of its own, moves the actor's pending/scheduled
+    backlog onto the target (bounded batches, then one final transaction for
+    the flip), and rewrites the stored queue assignment, so old-queue strays
     drain through the target's consumers. Running jobs finish on the
     workers that claimed them; any that re-pend instead (failure retry,
     crash reclaim, operator retry) keep their old queue label as an audit
@@ -1507,11 +1508,11 @@ def queue_migrate(
 ) -> None:
     """Move an actor onto a different queue, and report the residual.
 
-    Applies the coordinated writes of a move, the stored assignment and
-    the target `queues` row carrying the source's mode and cap, in one
-    transaction, so a failure leaves the deployment exactly where it
-    started rather than half-moved. The actor's pending/scheduled backlog
-    is rewritten onto the target first, as bounded committed batches.
+    Carries the source's mode, cap, and pause to an unconfigured target
+    before rewriting the actor's pending/scheduled backlog in bounded
+    committed batches, then flips the stored assignment in one final
+    transaction. An abort leaves the carried row and committed batches in
+    place; re-running the command continues from that durable progress.
 
     The target is named by `--to` rather than positionally: the two
     arguments of a move are an actor and a queue, both plain strings, and
@@ -2789,7 +2790,8 @@ def workgroup_validate(
 
 def _print_queue_row(row: QueueRow) -> None:
     cap = "unlimited" if row.max_concurrent is None else str(row.max_concurrent)
-    typer.echo(f"{row.name}  mode={row.mode}  max_concurrent={cap}")
+    state = "running" if row.paused_at is None else f"paused_since={row.paused_at.isoformat()}"
+    typer.echo(f"{row.name}  mode={row.mode}  max_concurrent={cap}  state={state}")
 
 
 @queues_app.command("list")
@@ -2814,7 +2816,7 @@ async def _queues_list(settings: TaskQSettings) -> None:
     if not rows:
         typer.echo(
             "no configured queues (all queues run on defaults: "
-            "mode=strict_fifo, max_concurrent=unlimited)"
+            "mode=strict_fifo, max_concurrent=unlimited, not paused)"
         )
         return
     for row in rows:
@@ -2839,7 +2841,7 @@ async def _queues_get(settings: TaskQSettings, name: str) -> None:
     if row is None:
         typer.echo(
             f"queue {name!r} has no stored row; it runs on defaults "
-            "(mode=strict_fifo, max_concurrent=unlimited). "
+            "(mode=strict_fifo, max_concurrent=unlimited, not paused). "
             "fairness_key has NO effect on a strict_fifo queue."
         )
         return
@@ -2921,6 +2923,56 @@ async def _queues_set_max_concurrent(
             raise typer.Exit(code=1) from exc
     finally:
         await close_conn_bounded(conn, "queues-set-max-concurrent", CLOSE_TIMEOUT_SECS)
+    _print_queue_row(row)
+
+
+@queues_app.command("pause")
+def queues_pause(
+    name: Annotated[str, typer.Argument(help="Queue name.")],
+) -> None:
+    """Pause a queue: stop new claims, leave running jobs alone.
+
+    Paused work stays queued (cron keeps producing onto a paused queue), so a
+    long pause grows the backlog rather than dropping it. Takes effect on the
+    next dispatch round in every worker: the claim statement reads the pause
+    column itself, and the queue-control notification empties each worker's
+    cached view immediately. Creates the queue's row if it has none.
+
+    Re-asserting a pause is harmless and keeps the original pause instant, so
+    the reported pause age stays truthful under a controller that keeps the
+    state applied.
+    """
+    settings = TaskQSettings.load()
+    asyncio.run(_queues_set_paused(settings, name, True))
+
+
+@queues_app.command("resume")
+def queues_resume(
+    name: Annotated[str, typer.Argument(help="Queue name.")],
+) -> None:
+    """Resume a paused queue: claiming restarts after the state propagates.
+
+    Every worker listening on the schema's queue-control channel wakes as the
+    resume commits, so draining starts within the notification's latency
+    rather than at the next poll interval. A missed notification falls back to
+    the 30-second queue-state cache TTL.
+    """
+    settings = TaskQSettings.load()
+    asyncio.run(_queues_set_paused(settings, name, False))
+
+
+async def _queues_set_paused(settings: TaskQSettings, name: str, paused: bool) -> None:
+    conn = await _connect_pg(settings)
+    try:
+        try:
+            row = await set_queue_paused(conn, name, paused, schema=settings.schema_name)
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from exc
+    finally:
+        await close_conn_bounded(
+            conn, "queues-pause" if paused else "queues-resume", CLOSE_TIMEOUT_SECS
+        )
     _print_queue_row(row)
 
 

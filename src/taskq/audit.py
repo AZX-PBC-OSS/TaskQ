@@ -87,6 +87,8 @@ __all__ = [
     "ACTION_ACTOR_DEREGISTER",
     "ACTION_JOB_CANCEL",
     "ACTION_JOB_RETRY",
+    "ACTION_QUEUE_PAUSE",
+    "ACTION_QUEUE_RESUME",
     "ACTION_RATE_LIMIT_RESET",
     "ACTION_SCHEDULE_DISABLE",
     "ACTION_SCHEDULE_ENABLE",
@@ -97,6 +99,7 @@ __all__ = [
     "SUBJECT_MAX_LENGTH",
     "TARGET_TYPE_ACTOR",
     "TARGET_TYPE_JOB",
+    "TARGET_TYPE_QUEUE",
     "TARGET_TYPE_RATE_LIMIT_BUCKET",
     "TARGET_TYPE_SCHEDULE",
     "bound_reason",
@@ -369,11 +372,14 @@ ACTION_SCHEDULE_DISABLE: str = "schedule.disable"
 ACTION_SCHEDULE_SKIP: str = "schedule.skip"
 ACTION_SCHEDULE_RUN: str = "schedule.run"
 ACTION_ACTOR_DEREGISTER: str = "actor.deregister"
+ACTION_QUEUE_PAUSE: str = "queue.pause"
+ACTION_QUEUE_RESUME: str = "queue.resume"
 ACTION_RATE_LIMIT_RESET: str = "rate_limit.reset"
 
 TARGET_TYPE_JOB: str = "job"
 TARGET_TYPE_SCHEDULE: str = "schedule"
 TARGET_TYPE_ACTOR: str = "actor"
+TARGET_TYPE_QUEUE: str = "queue"
 TARGET_TYPE_RATE_LIMIT_BUCKET: str = "rate_limit_bucket"
 
 _INSERT_SQL = (

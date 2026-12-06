@@ -218,7 +218,7 @@ async def test_round_robin_rounds_ignore_the_cursor(
     # Flip the mode the way a queue-ops writer does: the table row, then
     # the seam invalidation (a writer that skipped it would serve the
     # mode cache's 5s-stale strict mode - the stale-mode shape
-    # QueueModeCache's docstring documents, not the rr exemption).
+    # QueueStateCache's docstring documents, not the rr exemption).
     schema = app.deps.settings.schema_name
     async with app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
         await conn.execute(
@@ -227,9 +227,9 @@ async def test_round_robin_rounds_ignore_the_cursor(
             "default",
             "round_robin",
         )
-    from taskq.backend._dispatch import invalidate_queue_mode_caches
+    from taskq.backend._dispatch import invalidate_queue_state_caches
 
-    invalidate_queue_mode_caches()
+    invalidate_queue_state_caches()
     rows = await app.backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
     assert [r.id for r in rows] == [below.id], (
         "an RR round must ignore the claim cursor: the id-bound would "

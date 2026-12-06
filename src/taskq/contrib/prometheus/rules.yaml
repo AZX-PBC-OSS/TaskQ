@@ -2,7 +2,7 @@ groups:
   - name: taskq.rules
     rules:
       - alert: TaskQQueueDepthHigh
-        expr: max by (actor, queue) (taskq_jobs_oldest_pending_age_seconds) > 900
+        expr: max by (actor, queue) (taskq_jobs_oldest_pending_age_seconds) > 900 unless on(queue) (taskq_queue_paused == 1)
         for: 5m
         labels:
           severity: warning
@@ -22,8 +22,11 @@ groups:
             own age series rises without bound while its queue-mates stay
             flat. Age rather than depth, because a deep queue that drains
             is healthy throughput. Check that some worker's TASKQ_QUEUES
-            includes this actor's declared queue. Operators should override
-            the threshold in their own rule configuration.
+            includes this actor's declared queue. A paused queue is excluded
+            (taskq_queue_paused, via `unless`): its depth and age grow by
+            design while admission is stopped, so the remedy here would be
+            the wrong one - resume the queue instead. Operators should
+            override the threshold in their own rule configuration.
 
       - alert: TaskQHeartbeatMisses
         expr: rate(taskq_heartbeat_misses_total[5m]) > 0
@@ -291,7 +294,8 @@ groups:
             says which: sweep names are aborted batches; the sampler names
             (queue_depth, backlog_detection, actor_backlog,
             reservation_slots, wf_progress, chain_barriers, terminal_hooks,
-            cancel_pending, retry_ladder, ratelimit_buckets) are reads that did
+            cancel_pending, retry_ladder, ratelimit_buckets, queue_paused) are
+            reads that did
             not happen for ANY
             reason, counted every failure because a dead sampler's gauges
             go stale or absent while nothing else names the loss — the

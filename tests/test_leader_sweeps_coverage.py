@@ -776,6 +776,109 @@ async def test_queue_depth_loop_success_updates_cache() -> None:
     assert "jobs" in conn.fetch_calls[0][0]
 
 
+async def test_queue_depth_loop_isolates_paused_read_failure_from_depth_gauges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure fetching paused queue state must be isolated so it does not
+    skip updating the established queue-depth gauge on that tick."""
+    import taskq.obs as obs_mod
+    import taskq.obs._otel as otel_mod
+
+    obs_mod.update_queue_depth_cache({})
+    seen_paused = False
+
+    class _PerQueryConn:
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            nonlocal seen_paused
+            if "AS paused_age_seconds" in sql:  # the paused-queue sampler's own projection
+                seen_paused = True
+                raise RuntimeError("queues read failed")
+            if "GROUP BY queue, status" in sql:
+                return [{"queue": "default", "status": "pending", "count": 4}]
+            if "FROM" in sql and ".workers" in sql:
+                return [{"queue": "default", "count": 1}]
+            if ".actor_config" in sql:
+                return [{"queue": "default", "actor_capacity": 4}]
+            if "scheduled_at <=" in sql:
+                return [{"queue": "default", "count": 4}]
+            if ".jobs" in sql and "GROUP BY queue" in sql:
+                return [{"queue": "default", "count": 4}]
+            return []
+
+        async def fetchval(self, sql: str, *args: object) -> int:
+            return 0
+
+    async def _stop_after_one_tick(shutdown_ev: asyncio.Event, _seconds: float) -> None:
+        shutdown_ev.set()
+
+    monkeypatch.setattr(_leader_sweeps, "_sleep_interruptible", _stop_after_one_tick)
+
+    pool = FakePool(conn=_PerQueryConn())  # type: ignore[arg-type]  # Why: per-query test double for _queue_depth_loop.
+    leader = _make_leader(
+        backend=_mem_backend(),
+        deps=_make_deps(dispatcher_pool=pool, is_leader=True),
+    )
+    shutdown = asyncio.Event()
+    try:
+        await asyncio.wait_for(leader._queue_depth_loop(shutdown), timeout=2.0)
+        assert seen_paused, "expected the tick to attempt the paused-queue fetch"
+        assert otel_mod._queue_depth_cache == {"default": 4}, (
+            "a failure in the paused-queue fetch aborted the tick and prevented "
+            f"queue-depth gauge updates; got cache={otel_mod._queue_depth_cache!r}"
+        )
+    finally:
+        obs_mod.update_queue_depth_cache({})
+
+
+async def test_queue_depth_loop_populates_the_paused_gauges_from_its_own_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The paused supplier's rows reach both gauges in the tick that read them,
+    and a running row's NULL age is excluded from the age series (a 0 there
+    would read as "just paused")."""
+    import taskq.obs as obs_mod
+    import taskq.obs._otel as otel_mod
+
+    obs_mod.update_queue_paused_cache({})
+    obs_mod.update_queue_paused_age_cache({})
+
+    class _PerQueryConn:
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            if "AS paused_age_seconds" in sql:  # the paused-queue sampler's own projection
+                return [
+                    {"name": "held", "paused": 1, "paused_age_seconds": 600.0},
+                    {"name": "running", "paused": 0, "paused_age_seconds": None},
+                ]
+            return []
+
+        async def fetchval(self, sql: str, *args: object) -> int:
+            return 0
+
+    async def _stop_after_one_tick(shutdown_ev: asyncio.Event, _seconds: float) -> None:
+        shutdown_ev.set()
+
+    monkeypatch.setattr(_leader_sweeps, "_sleep_interruptible", _stop_after_one_tick)
+
+    pool = FakePool(conn=_PerQueryConn())  # type: ignore[arg-type]  # Why: per-query test double for _queue_depth_loop.
+    leader = _make_leader(
+        backend=_mem_backend(),
+        deps=_make_deps(dispatcher_pool=pool, is_leader=True),
+    )
+    shutdown = asyncio.Event()
+    try:
+        await asyncio.wait_for(leader._queue_depth_loop(shutdown), timeout=2.0)
+        assert otel_mod._queue_paused_cache == {"held": 1, "running": 0}, (
+            "a configured running queue must report 0 (absent would read as unconfigured), "
+            f"got {otel_mod._queue_paused_cache!r}"
+        )
+        assert otel_mod._queue_paused_age_cache == {"held": 600.0}, (
+            f"only paused queues carry an age, got {otel_mod._queue_paused_age_cache!r}"
+        )
+    finally:
+        obs_mod.update_queue_paused_cache({})
+        obs_mod.update_queue_paused_age_cache({})
+
+
 async def test_queue_depth_loop_sampling_failure_is_warned() -> None:
     """A fetch error logs a warning and the loop survives."""
     conn = FakeConn(fetch_exc=asyncpg.PostgresConnectionError("lost"))

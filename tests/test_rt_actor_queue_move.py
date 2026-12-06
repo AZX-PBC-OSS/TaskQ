@@ -18,10 +18,10 @@ The author's own pins cover the happy-path move, the both-sides boot
 window, the refusal errors, and the configured-target carry.  This file
 attacks what those pins do not: the running-job tail (every re-pend path -
 failure retry, lease-expiry reclaim, operator retry - keeps the row's OLD
-queue label, and dispatch candidates match ``jobs.queue`` against the
-consumer's subscription, not the stored assignment), the mid-drain abort's
-report, two concurrent moves of one actor, and the
-unconfigured-to-unconfigured queue-row carry.  Integration tier only:
+queue label as an audit trail while ``assignment_routed`` sends it through
+the actor's current assignment), the mid-drain abort's report, two
+concurrent moves of one actor, and the unconfigured-to-unconfigured
+queue-row carry.  Integration tier only:
 every attack runs against a real migrated schema (``module_pg_schema``)
 through the production enqueue, dispatch, terminal-write, and sweep paths.
 """
@@ -31,6 +31,8 @@ through the production enqueue, dispatch, terminal-write, and sweep paths.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -48,6 +50,7 @@ from taskq.backend._dispatch_sql import dispatch_batch as dispatch_batch_sql
 from taskq.backend._protocol import EnqueueArgs, ErrorInfo, JobId
 from taskq.backend._sweeps import sweep_expired_locks, sweep_scheduled_to_pending
 from taskq.testing.fixtures import ModulePgSchema
+from taskq.worker.queue_ops import set_queue_paused
 from taskq.worker.startup import sync_actor_config
 
 from .test_rt_cron_harness import cron_settings, make_backend, pool_backend
@@ -159,6 +162,23 @@ async def _make_tail_due(conn: asyncpg.Connection, schema: str, job_id: UUID) ->
     await conn.execute(f'UPDATE "{schema}".jobs SET scheduled_at = $2 WHERE id = $1', job_id, _DUE)
 
 
+@asynccontextmanager
+async def _held_row_lock(dsn: str, sql: str, *args: object) -> AsyncGenerator[None]:
+    """Hold one row's ``FOR UPDATE`` lock on its own connection for the block.
+
+    The interlock every mid-drain abort needs: a statement that reaches the
+    locked row blocks until its ``statement_timeout`` cancels it.
+    """
+    blocker = await asyncpg.connect(dsn)
+    try:
+        await blocker.execute("BEGIN")
+        await blocker.execute(sql, *args)
+        yield
+    finally:
+        await blocker.execute("ROLLBACK")
+        await blocker.close()
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # The running-job tail: the move's left-behind rows re-enter the dispatchable
 # pool through the retry/reclaim paths - on the old queue.
@@ -166,15 +186,12 @@ async def _make_tail_due(conn: asyncpg.Connection, schema: str, job_id: UUID) ->
 
 
 class TestRunningJobTail:
-    """``ActorQueueMoveResult`` claims the left-behind running rows' "queue
-    field is inert once claimed and they finish on the worker that claimed
-    them".  Every re-pend path sends the row back into the pending pool
-    still carrying the OLD queue label, and dispatch matches ``jobs.queue``
-    against the consumer's subscription - so the tail is claimable only by
-    consumers of the queue the operator is told to retire once the producers
-    have moved."""
+    """The left-behind running rows keep their OLD queue label as an audit
+    trail when they re-pend, but ``assignment_routed`` sends them through the
+    actor's current assignment. These pins prove the tail drains through the
+    target queue's consumers rather than stranding on the retired source."""
 
-    async def test_failure_retry_tail_is_served_only_by_the_retired_source_queue(
+    async def test_failure_retry_tail_is_served_by_the_target_queue(
         self,
         clean_pg_conn: asyncpg.Connection,
         module_pg_schema: ModulePgSchema,
@@ -216,7 +233,7 @@ class TestRunningJobTail:
             f"source queue's consumers claimed {len(claimed_old)}"
         )
 
-    async def test_lease_expiry_reclaim_tail_is_served_only_by_the_retired_source_queue(
+    async def test_lease_expiry_reclaim_tail_is_served_by_the_target_queue(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
     ) -> None:
         """The crash tail: the claiming worker dies, the leader's reclaim
@@ -245,7 +262,7 @@ class TestRunningJobTail:
             f"the retired source queue's consumers claimed {len(claimed_old)}"
         )
 
-    async def test_operator_retry_tail_is_served_only_by_the_retired_source_queue(
+    async def test_operator_retry_tail_is_served_by_the_target_queue(
         self,
         clean_pg_conn: asyncpg.Connection,
         module_pg_schema: ModulePgSchema,
@@ -304,7 +321,7 @@ class TestMidDrainAbort:
     must surface what it began - the count already moved - to whoever
     operates the queue."""
 
-    async def test_mid_drain_abort_is_re_runnable_but_leaves_partial_progress_unreported(
+    async def test_mid_drain_abort_is_re_runnable_and_reports_partial_progress(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
     ) -> None:
         schema = module_pg_schema.schema_name
@@ -321,13 +338,12 @@ class TestMidDrainAbort:
         assert len(id_rows) == 12
         blocked_id: Any = id_rows[6]["id"]
 
-        blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
         surfaced = False
-        try:
-            await blocker.execute("BEGIN")
-            await blocker.execute(
-                f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE', blocked_id
-            )
+        async with _held_row_lock(
+            module_pg_schema.pg_dsn,
+            f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE',
+            blocked_id,
+        ):
             with (
                 structlog.testing.capture_logs() as logs,
                 pytest.raises(QueryCanceledError) as exc_info,
@@ -352,9 +368,6 @@ class TestMidDrainAbort:
             surfaced = "moved" in str(exc_info.value).lower() or any(
                 "move" in str(event.get("event", "")).lower() for event in logs
             )
-        finally:
-            await blocker.execute("ROLLBACK")
-            await blocker.close()
 
         result = await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema, batch_size=5)
         assert result.jobs_moved == 7
@@ -434,7 +447,9 @@ class TestQueueRowCarry:
     source contributes nothing - so an unconfigured-to-unconfigured move must
     leave the ``queues`` table exactly as it found it (no row created for
     the target) while the moved backlog stays dispatchable from the target
-    on the queue-table defaults."""
+    on the queue-table defaults. It also commits before the backlog drain, so
+    a move that aborts leaves its moved rows on a target that already holds
+    the source's pause."""
 
     async def test_unconfigured_to_unconfigured_carry_creates_no_queue_row(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
@@ -459,6 +474,60 @@ class TestQueueRowCarry:
         claimed = await _dispatch(conn, schema, [_NEW_QUEUE], 5)
         assert len(claimed) == 2
         assert all(r["queue"] == _NEW_QUEUE for r in claimed)
+
+    async def test_aborted_move_leaves_the_carried_pause_over_its_moved_rows(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        """The carry commits before the drain, so a mid-drain abort cannot
+        leave already-moved rows on a target still running the defaults: the
+        pause the source queue carried keeps them held until the operator
+        re-runs (which finds the carry already in place and finishes the
+        drain).
+        """
+        schema = module_pg_schema.schema_name
+        conn = clean_pg_conn
+        await sync_actor_config(
+            conn,
+            [ActorConfig(actor=_ACTOR, max_concurrent=None, queue=_OLD_QUEUE)],
+            schema=schema,
+        )
+        await _enqueue(conn, schema, actor=_ACTOR, queue=_OLD_QUEUE, count=12)
+        id_rows = await conn.fetch(
+            f'SELECT id FROM "{schema}".jobs WHERE actor = $1 ORDER BY id', _ACTOR
+        )
+        assert len(id_rows) == 12
+        paused = await set_queue_paused(conn, _OLD_QUEUE, True, schema=schema)
+
+        async with _held_row_lock(
+            module_pg_schema.pg_dsn,
+            f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE',
+            id_rows[6]["id"],
+        ):
+            with pytest.raises(QueryCanceledError):
+                await move_actor_queue(
+                    conn,
+                    _ACTOR,
+                    _NEW_QUEUE,
+                    schema=schema,
+                    batch_size=5,
+                    statement_timeout_ms=1000,
+                )
+
+        assert (
+            await _count_jobs(conn, schema, actor=_ACTOR, queue=_NEW_QUEUE, status="pending") == 5
+        )
+        target = await conn.fetchrow(
+            f'SELECT paused_at FROM "{schema}".queues WHERE name = $1', _NEW_QUEUE
+        )
+        assert target is not None, "the carry must commit before the drain it gates"
+        assert target["paused_at"] == paused.paused_at
+        assert await _dispatch(conn, schema, [_NEW_QUEUE], 5) == []
+
+        result = await move_actor_queue(conn, _ACTOR, _NEW_QUEUE, schema=schema, batch_size=5)
+        assert result.jobs_moved == 7
+        assert result.queues_row_carried is False, (
+            "the re-run reports only its own write; the aborted attempt carried the row"
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

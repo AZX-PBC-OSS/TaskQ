@@ -30,6 +30,7 @@ import asyncio
 import os
 import re
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
@@ -361,9 +362,9 @@ async def test_doctor_reports_queue_cap_staleness(
             _row("doctor_beta", queue="batch"),
         ],
         queue_rows=[
-            QueueRow(name="default", mode="strict_fifo", max_concurrent=None),
-            QueueRow(name="batch", mode="strict_fifo", max_concurrent=4),
-            QueueRow(name="retired_tier", mode="round_robin", max_concurrent=2),
+            QueueRow(name="default", mode="strict_fifo", max_concurrent=None, paused_at=None),
+            QueueRow(name="batch", mode="strict_fifo", max_concurrent=4, paused_at=None),
+            QueueRow(name="retired_tier", mode="round_robin", max_concurrent=2, paused_at=None),
         ],
     )
 
@@ -457,7 +458,7 @@ async def test_doctor_reports_queue_cap_below_actor_cap_as_incoherent(
         pg_dsn=module_pg_schema.pg_dsn,
         schema=module_pg_schema.schema_name,
         actor_rows=[_row("doctor_alpha", queue="default", max_concurrent=20)],
-        queue_rows=[QueueRow(name="default", mode="strict_fifo", max_concurrent=2)],
+        queue_rows=[QueueRow(name="default", mode="strict_fifo", max_concurrent=2, paused_at=None)],
     )
 
     result = await asyncio.to_thread(_invoke)
@@ -486,7 +487,9 @@ async def test_doctor_never_exits_non_zero_on_warnings(
             # having no row) the never-dispatches case.
             _row("doctor_alpha", queue="default", max_concurrent=0, max_pending=1),
         ],
-        queue_rows=[QueueRow(name="retired_tier", mode="strict_fifo", max_concurrent=1)],
+        queue_rows=[
+            QueueRow(name="retired_tier", mode="strict_fifo", max_concurrent=1, paused_at=None)
+        ],
     )
 
     result = await asyncio.to_thread(_invoke)
@@ -725,7 +728,9 @@ async def test_doctor_is_read_only(
         pg_dsn=module_pg_schema.pg_dsn,
         schema=module_pg_schema.schema_name,
         actor_rows=[_row("doctor_alpha", queue="default", max_concurrent=0)],
-        queue_rows=[QueueRow(name="retired_tier", mode="strict_fifo", max_concurrent=1)],
+        queue_rows=[
+            QueueRow(name="retired_tier", mode="strict_fifo", max_concurrent=1, paused_at=None)
+        ],
     )
 
     result = await asyncio.to_thread(_invoke)
@@ -756,8 +761,8 @@ async def test_doctor_on_a_healthy_deployment_exits_zero_without_condition_findi
             _row("doctor_beta", queue="batch", max_concurrent=2, max_pending=100),
         ],
         queue_rows=[
-            QueueRow(name="default", mode="strict_fifo", max_concurrent=None),
-            QueueRow(name="batch", mode="strict_fifo", max_concurrent=None),
+            QueueRow(name="default", mode="strict_fifo", max_concurrent=None, paused_at=None),
+            QueueRow(name="batch", mode="strict_fifo", max_concurrent=None, paused_at=None),
         ],
     )
 
@@ -1477,6 +1482,59 @@ async def test_doctor_reports_starved_queue_and_names_the_capacity_levers(
     assert "worker" in result.output
     assert "max_concurrent" in result.output
     assert "doctor_beta" in result.output
+
+
+async def test_doctor_reports_paused_queue_as_paused_not_starved(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deliberately paused queue accumulates depth and age by design.
+    ``doctor`` must report it as paused rather than misdiagnosing it as
+    STARVED or STRANDED WORK with bogus scale-up remedies."""
+    _patch_db(
+        monkeypatch,
+        pg_dsn=module_pg_schema.pg_dsn,
+        schema=module_pg_schema.schema_name,
+        actor_rows=[_row("doctor_beta", queue="batch", max_concurrent=4)],
+        queue_rows=[
+            QueueRow(
+                name="batch",
+                mode="strict_fifo",
+                max_concurrent=None,
+                paused_at=datetime(2025, 1, 1, tzinfo=UTC),
+            )
+        ],
+        imbalance_rows=[
+            _imbalance_row(
+                queue="batch",
+                depth=12,
+                live_workers=3,
+                actor_capacity=4,
+                utilization=6.0,
+                oldest_due_age_s=600.0,
+            )
+        ],
+        wait_rows=[_wait_row(queue="batch", p95_wait_s=5.0)],
+        drain_rows=[_drain_row(queue="batch", depth=12)],
+        overprovisioning_rows=[
+            _overprovisioning_row(queue="batch", live_workers=3, overprovisioned=True)
+        ],
+        cron_rows=[_cron_row(actor="doctor_beta")],
+    )
+
+    result = await asyncio.to_thread(_invoke)
+
+    assert "batch" in result.output
+    assert "STARVED" not in result.output, result.output
+    assert "STRANDED WORK" not in result.output, result.output
+    assert "SLOW DRAIN" not in result.output, result.output
+    assert "OVERPROVISIONED" not in result.output, result.output
+    assert "CRON LAG" not in result.output, result.output
+    assert "start another worker" not in result.output, result.output
+    assert "Consolidate the workers" not in result.output, result.output
+    assert "PAUSED" in result.output, result.output
+    assert "taskq queues resume batch" in result.output, result.output
 
 
 async def test_doctor_is_silent_on_a_burst_younger_than_the_persistence_floor(

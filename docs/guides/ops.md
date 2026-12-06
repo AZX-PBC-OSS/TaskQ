@@ -472,10 +472,11 @@ Two viable ownership postures; pick one deliberately:
    document that.
 
 The queue assignment is operator-owned once a row exists: move an actor between queues
-with `taskq actor-config move-queue ACTOR NEW_QUEUE`: the actor's pending/scheduled
-backlog moves to the target queue in bounded batches, then one final transaction flips
-the stored assignment and carries the old queue's mode/cap to the target (when the
-target has no row of its own), so old-queue strays drain through the target's consumers.
+with `taskq actor-config move-queue ACTOR NEW_QUEUE`: the target inherits the old queue's
+mode, cap, and pause first (when it has no row of its own) and only then does the actor's
+pending/scheduled backlog move to it in bounded batches, so no moved row can be claimed
+there under a configuration the target has not inherited; one final transaction flips
+the stored assignment, and old-queue strays drain through the target's consumers.
 Workers boot on either side of the matching code deploy (a
 stale literal logs `actor-config-queue-override` and adopts the stored queue); ensure
 workers consume the new queue, and keep consuming the old one until every producer runs
@@ -490,6 +491,67 @@ is the remaining structural field: changing it after a row
 exists **refuses to boot** (`ActorConfigDriftList`); set
 `TASKQ_FORCE_UPDATE_ACTOR_CONFIG=true` for exactly one boot. Never leave it set. See
 [workers.md: ActorConfig sync](workers.md#actorconfig-sync).
+
+### Pausing a queue
+
+Pause is the operator's "stop taking new work here" switch, and it is the answer to a
+class of incident that has no other safe remedy: a downstream system is melting down, a shard is
+being migrated, a tenant is suspended pending payment. Cancelling the backlog throws work away;
+scaling workers multiplies the damage. Pausing holds the queue exactly where it is.
+
+```bash
+taskq queues pause email       # stop new claims on `email`
+taskq queues resume email      # start claiming again
+taskq queues get email         # show mode, cap and the pause instant
+```
+
+The same two actions are buttons on the admin UI's `/queues` page.
+
+**What pause does, exactly:**
+
+- **No new claims.** The claim statement itself reads `queues.paused_at`, so every worker stops
+  admitting the queue's jobs on its very next dispatch round. A worker that never heard the
+  control notification (a disabled listener, a dropped NOTIFY) still honours the pause: the
+  column is the authority and the notification is only the latency accelerator.
+- **Running jobs are untouched.** They keep their lease, finish, and record their outcomes. That
+  is the point of pause over cancel: in-flight work drains, queued work waits.
+- **Schedules keep firing.** Cron is a producer, so a paused queue's backlog keeps growing while
+  it is paused. This is deliberate (the work is preserved, not dropped), and it is counted: see
+  `taskq.cron.fired_to_paused_queue` and the `cron fired to paused queue` log line.
+- **Workflow nodes are the one exception, and it depends which driver runs them.** A workflow
+  node the FLEET executes (`taskq.workflows.run(..., execute=False)`) is claimed through the same
+  dispatch path as any job and honours the pause. The default in-process driver
+  (`taskq.workflows.run(..., execute=True)`) claims its nodes itself and does not read
+  `queues.paused_at`, so such a run keeps advancing while its queue is paused. Do not rely on a
+  pause to stop an in-process DAG; gating that path is a product decision about mid-DAG pause
+  semantics, not an oversight.
+- **Depth stops draining.** A paused queue's `taskq.queue.depth` climbs while `taskq.queue.paused`
+  is `1`. `TaskQQueueDepthHigh` carries the exclusion itself (`unless on(queue)
+  (taskq_queue_paused == 1)`), and `taskq doctor` reports such a queue as `PAUSED` instead of
+  `STARVED` / `STRANDED WORK` / `SLOW DRAIN` / `OVERPROVISIONED` / `CRON LAG`. Any rule of your own that keys on
+  queue age needs the same exclusion, or the pause will page.
+- **Nothing is stranded.** Paused queues stay in `workers.queues`, no new `jobs.stranded` reason
+  exists, and the stranded-jobs detector is not taught about pause: an intentional operator state
+  must not page like a fault.
+
+Pausing a queue that has no `queues` row creates the row (the same UPSERT the mode and cap
+setters use), so `taskq queues pause new-queue` works on a fresh deployment. Repeating the pause
+is harmless and **keeps the original pause instant**, so
+`taskq.queue.paused_age_seconds` reports how long the hold has really been in place rather than
+resetting every time a controller re-asserts it. Alert on that age: a queue paused for hours is
+usually a forgotten pause, and once the pause flag suppresses the starvation rules nothing else
+reports the backlog behind it.
+
+Resuming wakes every worker subscribed to the queue as the row commits, so draining starts
+within the notification's latency rather than at the next poll interval. A worker that missed
+the notification picks the resume up within one queue-state cache TTL (30 s).
+
+The "next round" guarantee above is scoped to workers running this release: a pod still on a
+pre-`01.00.49` build has no pause gate in its claim statement and no queue-control listener, so
+during a rolling deploy it keeps claiming from a paused queue until it is replaced. Pause a queue
+for an incident once the fleet is fully rolled, or expect the hold to take effect as each pod
+restarts. See [upgrading.md: Per-queue pause/resume
+(01.00.49)](upgrading.md#per-queue-pauseresume-010049).
 
 ### Starvation: priority and fairness
 
@@ -673,9 +735,9 @@ credentials from `pg_credential_provider` or the direct DSN. Full reference:
 **The notify reconnect lock's worst-case hold.** A NOTIFY connection reconnect (health-check
 failure, or a `SIGHUP` credential reload) serializes on `notify_reconnect_lock` for the sum of
 every step inside it: the credential factory call (`TASKQ_RELOAD_FACTORY_TIMEOUT`, 30s default),
-each of the three channels' `LISTEN` execute and `add_listener` registration
-(`TASKQ_NOTIFY_LISTENER_SETUP_TIMEOUT`, 10s default, ×2 steps ×3 channels = 60s), and the failed
-connection's bounded close (5s): **~95s at shipped defaults**. Every individual step is bounded,
+each of the six channels' `LISTEN` execute and `add_listener` registration
+(`TASKQ_NOTIFY_LISTENER_SETUP_TIMEOUT`, 10s default, ×2 steps ×6 channels = 120s), and the failed
+connection's bounded close (5s): **~155s at shipped defaults**. Every individual step is bounded,
 so this is never a hang, but for that whole span a concurrent `SIGHUP` reload reports the notify
 connection as failed and dispatch runs on the poll fallback instead of NOTIFY wakeups; to an
 operator watching a rotation that looks identical to a wedged worker. It resolves on its own;
@@ -1592,7 +1654,7 @@ The condensed "know this before your first incident" list. Each row links to the
 | BYO `PoolFactory` counted as one pool | three full-sized pools (plus the conditional per-slot pool on that path), budget blown | factory is invoked once per role ([§4](#bring-your-own-pools-change-the-arithmetic)) |
 | TaskQ client handed the request handlers' pool | silent whole-process deadlock at `pool_max` | dedicated small pool; see [§4](#bring-your-own-pools-change-the-arithmetic) |
 | Token auth without reload | healthy for an hour, then cannot connect | `TASKQ_RELOAD_INTERVAL` inside token lifetime, all five roles ([§4](#managed-identities-and-token-rotation)) |
-| NOTIFY reconnect mid-rotation looks like a hang | dispatch on poll fallback, `SIGHUP` reload reports notify as failed, for up to ~95s | `notify_reconnect_lock`'s worst-case hold is the sum of its bounded steps, not a hang; see [§4](#managed-identities-and-token-rotation) |
+| NOTIFY reconnect mid-rotation looks like a hang | dispatch on poll fallback, `SIGHUP` reload reports notify as failed, for up to ~155s | `notify_reconnect_lock`'s worst-case hold is the sum of its bounded steps, not a hang; see [§4](#managed-identities-and-token-rotation) |
 | `terminationGracePeriodSeconds` < shutdown worst case | SIGKILL mid-drain, `crashed` jobs | grace ≥ cancellation + cleanup + ~42 s tail ([deployment.md](deployment.md#health-probes)) |
 | DDL run against live tables mid-deploy | brief `InvalidCachedStatementError` (0A000) in worker logs | transient by design: the pool re-prepares next tick, no restart ([deployment.md](deployment.md#migrations-under-a-running-fleet-what-rides-what-must-wait)) |
 | Migration hangs "waiting for lock" and the whole fleet's queries freeze with it | a queued `ACCESS EXCLUSIVE` parks every later statement on the table behind itself | the runner's 30 s `ddl_lock_timeout` gives up cleanly (`MigrationLockTimeoutError`); find the holder, re-run `migrate up` ([deployment.md](deployment.md#migrations-under-a-running-fleet-what-rides-what-must-wait)) |

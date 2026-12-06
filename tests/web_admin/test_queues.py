@@ -4,6 +4,7 @@
 # identifier, and every value is $-bound (the tests/web_admin/test_batch_detail_pg.py
 # header's own rule for the real-PG seeding this file carries).
 
+import json
 import re
 from collections.abc import Callable
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 import asyncpg
 import httpx
 import pytest
+import structlog
 
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
@@ -19,9 +21,10 @@ from fastapi import FastAPI  # Why: importorskip guard must precede.
 
 from taskq._ids import new_uuid
 from taskq.testing.fixtures import ModulePgSchema
-from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import create_router
 
 from . import _StubPool
+from ._fixtures import admin_app
 
 # ── Queue routes: discovery and registration ───────────────────────────
 
@@ -29,16 +32,8 @@ from . import _StubPool
 pytestmark = [pytest.mark.fastapi]
 
 
-def _admin_app(pool: asyncpg.Pool, schema: str) -> FastAPI:
-    bundle = create_router(pool, schema=schema, base_path="")
-    app = FastAPI()
-    setup_admin_state(app, bundle)
-    app.include_router(bundle.router)
-    return app
-
-
 async def _render_queues_page(pool: asyncpg.Pool, schema: str) -> str:
-    app = _admin_app(pool, schema)
+    app = admin_app(pool, schema)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -716,3 +711,331 @@ def test_queue_detail_rejects_unknown_filter_params(
     assert "bogus" in response.text
     ok = client.get("/queues/default?status=running")
     assert ok.status_code == 200
+
+
+# ── pause / resume: the operator mutation surface ──────────────────────
+#
+# One transaction per mutation (the row change and its audit row commit
+# together), require_actions_enabled BEFORE validate_csrf (a disabled
+# deployment answers the configuration message, never a CSRF error that
+# reads as a bug), and the pause state rendered with its age so a forgotten
+# pause is visible.
+
+_ACTIONS_DISABLED_DETAIL = (
+    "Actions are disabled on this deployment (TASKQ_ADMIN_ACTIONS_ENABLED=false)"
+)
+
+
+def _mutable_admin_app(
+    pool: asyncpg.Pool,
+    schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    admin_actions_enabled: bool = True,
+) -> FastAPI:
+    """The shared admin app with the actions toggle set for this test.
+
+    Only the toggle is set here: the suite's autouse ``_dev_env`` fixture
+    already answers the dev environment and the Secure-cookie override httpx
+    needs over http://test, and the shared builder owns the app wiring. The
+    setenv must precede the build: ``create_router`` loads ``TaskQSettings``
+    internally.
+    """
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true" if admin_actions_enabled else "false")
+    return admin_app(pool, schema)
+
+
+async def _post_with_csrf(app: FastAPI, url: str) -> httpx.Response:
+    from tests.web_admin._fixtures import get_csrf_then_post
+
+    return await get_csrf_then_post(app, "/queues", url)
+
+
+async def _paused_at(conn: asyncpg.Connection, schema: str, queue: str) -> Any:
+    return await conn.fetchval(
+        f'SELECT paused_at FROM "{schema}".queues WHERE name = $1',  # Why: fixture-derived schema; name bound.
+        queue,
+    )
+
+
+async def _audit_rows(conn: asyncpg.Connection, schema: str) -> list[dict[str, Any]]:
+    records = await conn.fetch(
+        f'SELECT action, target_type, target_id, detail FROM "{schema}".admin_audit '  # Why: fixture-derived schema.
+        "ORDER BY id"
+    )
+    return [dict(r) for r in records]
+
+
+async def test_pause_post_pauses_the_queue_and_audits_it(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The button pauses the queue and records who did it, in one write."""
+    schema = module_pg_schema.schema_name
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    with structlog.testing.capture_logs() as captured:
+        resp = await _post_with_csrf(app, "/queues/email/pause")
+
+    assert resp.status_code == 303, resp.text
+    assert [e["event"] for e in captured if e.get("kind") == "admin_queue_pause"] == [
+        "admin-queue-paused"
+    ]
+    assert resp.headers["location"] == "/queues"
+    assert await _paused_at(clean_pg_conn, schema, "email") is not None, (
+        "the POST did not pause the queue; the audit row alone would then "
+        "describe a mutation that never happened"
+    )
+    audit = await _audit_rows(clean_pg_conn, schema)
+    assert [(r["action"], r["target_type"], r["target_id"]) for r in audit] == [
+        ("queue.pause", "queue", "email")
+    ]
+
+
+async def test_pause_post_preserves_the_full_queue_name_in_its_audit_detail(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A maximum-length queue name must remain identifiable in its audit row.
+
+    ``target_id`` is deliberately bounded, so the action detail carries the
+    exact name as well; otherwise two valid names sharing the bounded prefix
+    are indistinguishable in the trail.
+    """
+    schema = module_pg_schema.schema_name
+    queue = "q" + "x" * 254  # 255 characters: the queue-name boundary, not an invalid input.
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    resp = await _post_with_csrf(app, f"/queues/{queue}/pause")
+
+    assert resp.status_code == 303, resp.text
+    audit = await _audit_rows(clean_pg_conn, schema)
+    assert len(audit) == 1
+    detail = audit[0]["detail"]
+    if isinstance(detail, str):
+        detail = json.loads(detail)
+    assert detail["queue"] == queue
+
+
+async def test_pause_post_rolls_back_when_the_audit_write_fails(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An audit failure must not leave an unaudited pause committed."""
+    schema = module_pg_schema.schema_name
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+    # Fail at the real database boundary, not by replacing the route's audit
+    # collaborator: the INSERT itself must drive the transaction rollback.
+    # RENAMED, not dropped, and restored in the finally: this module shares
+    # one schema, so a dropped table would break every later test in it (the
+    # rename keeps the OID, so the pool's cached plans stay valid too).
+    await clean_pg_conn.execute(
+        f'ALTER TABLE "{schema}".admin_audit RENAME TO admin_audit_fault_probe'
+    )
+    try:
+        with pytest.raises(asyncpg.UndefinedTableError):
+            await _post_with_csrf(app, "/queues/email/pause")
+
+        queue_rows = await clean_pg_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".queues WHERE name = $1',
+            "email",
+        )
+        assert queue_rows == 0, "the queue mutation survived its failed audit transaction"
+    finally:
+        await clean_pg_conn.execute(
+            f'ALTER TABLE "{schema}".admin_audit_fault_probe RENAME TO admin_audit'
+        )
+
+
+async def test_resume_post_clears_the_pause_and_audits_it(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = module_pg_schema.schema_name
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, paused_at) '  # Why: fixture-derived schema.
+        "VALUES ('email', clock_timestamp())",
+    )
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    with structlog.testing.capture_logs() as captured:
+        resp = await _post_with_csrf(app, "/queues/email/resume")
+
+    assert resp.status_code == 303, resp.text
+    assert [e["event"] for e in captured if e.get("kind") == "admin_queue_resume"] == [
+        "admin-queue-resumed"
+    ]
+    assert not any(e.get("kind") == "admin_queue_pause" for e in captured)
+    assert await _paused_at(clean_pg_conn, schema, "email") is None
+    audit = await _audit_rows(clean_pg_conn, schema)
+    assert [(r["action"], r["target_type"], r["target_id"]) for r in audit] == [
+        ("queue.resume", "queue", "email")
+    ]
+
+
+async def test_pause_post_on_a_disabled_deployment_names_the_config(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """require_actions_enabled precedes validate_csrf: a disabled deployment
+    answers the actionable configuration message even for a POST with no
+    CSRF token at all, instead of a CSRF error that reads as a bug."""
+    schema = module_pg_schema.schema_name
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch, admin_actions_enabled=False)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        resp = await client.post("/queues/email/pause")
+
+    assert resp.status_code == 403
+    assert _ACTIONS_DISABLED_DETAIL in resp.text
+
+
+async def test_pause_post_without_a_csrf_token_is_refused(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The synchronizer token still guards the route when actions are on."""
+    schema = module_pg_schema.schema_name
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        await client.get("/queues")
+        resp = await client.post("/queues/email/pause")
+
+    assert resp.status_code == 403
+    assert "CSRF" in resp.text
+    assert await _paused_at(clean_pg_conn, schema, "email") is None, (
+        "a refused request must not have written the pause"
+    )
+
+
+async def test_queue_overview_renders_pause_state_age_and_control(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A paused queue with no active jobs still renders (its pause state is
+    why the operator opened the page), showing the age and a Resume control;
+    a running queue shows a Pause control."""
+    schema = module_pg_schema.schema_name
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, paused_at) '  # Why: fixture-derived schema.
+        "VALUES ('paused-q', clock_timestamp() - interval '3 days'), "
+        "('running-q', NULL)",
+    )
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = (await client.get("/queues")).text
+
+    assert "paused-q" in html, "a configured queue with no active jobs must still render"
+    assert "Paused" in html and "3 days" in html, (
+        "the pause age is the whole point of storing the instant: a forgotten "
+        "pause must be visible on the page"
+    )
+    assert 'action="/queues/paused-q/resume"' in html
+    assert 'action="/queues/running-q/pause"' in html
+
+
+async def test_queue_overview_omits_controls_when_actions_are_disabled(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read-only deployment renders the state without a dead button."""
+    schema = module_pg_schema.schema_name
+    await clean_pg_conn.execute(
+        f"INSERT INTO \"{schema}\".queues (name) VALUES ('readonly-q')",  # Why: fixture-derived schema.
+    )
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch, admin_actions_enabled=False)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = (await client.get("/queues")).text
+
+    assert "readonly-q" in html
+    assert "/queues/readonly-q/pause" not in html
+
+
+async def test_queue_overview_prioritizes_active_and_paused_queues_over_idle_configured_overflow(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When idle unpaused configured queues fill the 200-row cap, active
+    job-bearing queues and paused queues (with their Resume control) must
+    still be surfaced ahead of idle unpaused configured rows."""
+    schema = module_pg_schema.schema_name
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name) '  # Why: fixture-derived schema.
+        "SELECT 'a-cfg-' || lpad(g::text, 3, '0') FROM generate_series(1, 200) AS g"
+    )
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, paused_at) '  # Why: fixture-derived schema.
+        "VALUES ('z-paused', clock_timestamp() - interval '1 hour')"
+    )
+    await _seed_pending_job(clean_pg_conn, schema, queue="z-backlog")
+
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = (await client.get("/queues")).text
+
+    assert 'href="/queues/z-backlog"' in html, (
+        "active job-bearing queue was hidden behind 200 idle configured rows"
+    )
+    assert 'href="/queues/z-paused"' in html, (
+        "paused queue was hidden behind 200 idle configured rows"
+    )
+    assert 'action="/queues/z-paused/resume"' in html, (
+        "paused queue Resume control was hidden behind 200 idle configured rows"
+    )
+    assert "taskq queues list" in html, (
+        "truncation notice must direct operators to `taskq queues list` for omitted queues"
+    )
+
+
+async def test_queue_overview_pause_and_resume_buttons_carry_accessible_names(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated Pause/Resume buttons across rows must expose distinct
+    accessible names naming both the action and the target queue."""
+    schema = module_pg_schema.schema_name
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, paused_at) '  # Why: fixture-derived schema.
+        "VALUES ('paused-q', clock_timestamp()), ('running-q', NULL)"
+    )
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = (await client.get("/queues")).text
+
+    assert 'aria-label="Resume queue paused-q"' in html
+    assert 'aria-label="Pause queue running-q"' in html

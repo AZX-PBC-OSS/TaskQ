@@ -3,11 +3,13 @@
 The queue-ops SQL layer has its own unit (test_queue_ops_validation.py) and
 integration (test_queue_ops_integration.py) tiers; nothing exercises the CLI
 commands that wrap it. These tests pin the operator-visible contract of
-``queues list`` / ``get`` / ``set-mode`` / ``set-max-concurrent``:
+``queues list`` / ``get`` / ``set-mode`` / ``set-max-concurrent`` / ``pause`` /
+``resume``:
 
 * an unconfigured deployment is reported as running on defaults, never as an
   error or an empty table with no explanation;
-* a stored row renders its mode and its cap (or ``unlimited`` for NULL);
+* a stored row renders its mode, its cap (or ``unlimited`` for NULL), and its
+  pause state;
 * ``set-max-concurrent`` refuses to guess between ``--max-concurrent`` and
   ``--clear`` before any connection is opened;
 * a queue-ops ``ValueError`` (bad mode, bad name) surfaces as exit code 1
@@ -19,6 +21,7 @@ run against the fake connection, so the commands' rendering and error paths
 are pinned end-to-end while Postgres behavior stays out of scope.
 """
 
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -62,9 +65,12 @@ def _patch_conn(monkeypatch: pytest.MonkeyPatch, conn: _FakeConn) -> None:
 
 
 def _stored(
-    name: str = "tenants", mode: str = "round_robin", cap: int | None = None
+    name: str = "tenants",
+    mode: str = "round_robin",
+    cap: int | None = None,
+    paused_at: datetime | None = None,
 ) -> dict[str, Any]:
-    return {"name": name, "mode": mode, "max_concurrent": cap}
+    return {"name": name, "mode": mode, "max_concurrent": cap, "paused_at": paused_at}
 
 
 # ── queues list ──────────────────────────────────────────────────────────
@@ -75,7 +81,8 @@ def test_list_on_a_fresh_deployment_reports_defaults_not_an_error(
 ) -> None:
     """No stored rows is the normal state of a fresh deployment: queues are
     implicit and created by enqueueing. The command must say so (and that
-    the defaults are strict_fifo / uncapped), not print nothing."""
+    the defaults are strict_fifo / uncapped / not paused), not print
+    nothing."""
     _patch_conn(monkeypatch, _FakeConn(rows=[]))
 
     result = runner.invoke(app, ["queues", "list"])
@@ -84,6 +91,7 @@ def test_list_on_a_fresh_deployment_reports_defaults_not_an_error(
     assert "no configured queues" in plain_cli_output(result.output)
     assert "strict_fifo" in plain_cli_output(result.output)
     assert "unlimited" in plain_cli_output(result.output)
+    assert "not paused" in plain_cli_output(result.output)
 
 
 def test_list_renders_each_stored_row_with_its_cap(
@@ -122,6 +130,7 @@ def test_get_absent_row_says_the_queue_runs_on_defaults(
     assert result.exit_code == 0
     assert "no stored row" in plain_cli_output(result.output)
     assert "strict_fifo" in plain_cli_output(result.output)
+    assert "not paused" in plain_cli_output(result.output)
     assert "fairness_key has NO effect" in plain_cli_output(result.output)
 
 
@@ -229,3 +238,60 @@ def test_set_max_concurrent_invalid_name_exits_nonzero(
 
     assert result.exit_code == 1
     assert conn.executed == [], "the name guard must fire before any statement is written"
+
+
+# ── queues pause / resume ────────────────────────────────────────────────
+
+
+def test_pause_renders_the_paused_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``queues pause`` writes the row and renders the new state, so the
+    operator sees the pause instant the row now carries (the age whose
+    staleness the gauge alerts on)."""
+    paused_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    conn = _FakeConn(stored_row=_stored("tenants", "strict_fifo", None, paused_at))
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, ["queues", "pause", "tenants"])
+
+    assert result.exit_code == 0
+    output = plain_cli_output(result.output)
+    assert f"paused_since={paused_at.isoformat()}" in output
+    assert any("INSERT INTO" in q for q in conn.executed), (
+        "pause must be an UPSERT: a plain UPDATE is a silent no-op on a queue "
+        "that has no row yet, which is every queue by default"
+    )
+    assert any("paused_at" in q for q in conn.executed)
+
+
+def test_resume_renders_the_running_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _FakeConn(stored_row=_stored("tenants", "strict_fifo", None, None))
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, ["queues", "resume", "tenants"])
+
+    assert result.exit_code == 0
+    assert "state=running" in plain_cli_output(result.output)
+
+
+def test_pause_invalid_name_exits_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _FakeConn()
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, ["queues", "pause", "bad:name"])
+
+    assert result.exit_code == 1
+    assert conn.executed == [], "the name guard must fire before any statement is written"
+
+
+def test_get_renders_a_paused_row_with_the_pause_instant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paused_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    _patch_conn(
+        monkeypatch, _FakeConn(stored_row=_stored("tenants", "strict_fifo", None, paused_at))
+    )
+
+    result = runner.invoke(app, ["queues", "get", "tenants"])
+
+    assert result.exit_code == 0
+    assert f"paused_since={paused_at.isoformat()}" in plain_cli_output(result.output)

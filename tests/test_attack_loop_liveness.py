@@ -539,7 +539,7 @@ class _RealDispatchBackend:
             list(cast("list[str]", kwargs["queues"])),
             int(cast(int, kwargs["limit"])),
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
 
 
@@ -608,7 +608,7 @@ async def test_successful_rounds_known_wait_lands_on_pool_histogram(
         ["default"],
         10,
         timedelta(seconds=30),
-        queue_mode_cache=None,
+        queue_state_cache=None,
     )
     assert rows == []
     wait_points = histogram_points(reader, "taskq.dispatch.pool_acquire_duration")
@@ -660,7 +660,7 @@ async def test_failed_acquire_known_wait_full_accounting(
             ["default"],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
     wait_points = histogram_points(reader, "taskq.dispatch.pool_acquire_duration")
     assert len(wait_points) == 1 and wait_points[0].count == 1
@@ -704,7 +704,7 @@ async def test_mixed_rounds_delta_accounting(monkeypatch: pytest.MonkeyPatch) ->
             ["default"],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
 
     class _OkCtx:
@@ -725,7 +725,7 @@ async def test_mixed_rounds_delta_accounting(monkeypatch: pytest.MonkeyPatch) ->
         ["default"],
         10,
         timedelta(seconds=30),
-        queue_mode_cache=None,
+        queue_state_cache=None,
     )
     assert counter_value(reader, "taskq.dispatch.failures") == 1
     wait_points = histogram_points(reader, "taskq.dispatch.pool_acquire_duration")
@@ -764,7 +764,7 @@ async def test_cancelled_acquires_no_double_record(monkeypatch: pytest.MonkeyPat
                 ["default"],
                 10,
                 timedelta(seconds=30),
-                queue_mode_cache=None,
+                queue_state_cache=None,
             )
     wait_points = histogram_points(reader, "taskq.dispatch.pool_acquire_duration")
     assert sum(p.count for p in wait_points) == 2, "double-recorded the cancelled waits"
@@ -838,7 +838,7 @@ async def test_cancel_mid_acquire_records_wait_not_failure(
             ["default"],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
     )
     await parked.wait()
@@ -889,7 +889,7 @@ async def test_cancel_mid_dispatch_pool_keeps_serving(
             ["default"],
             10,
             timedelta(seconds=30),
-            queue_mode_cache=None,
+            queue_state_cache=None,
         )
     )
     await started.wait()
@@ -914,7 +914,7 @@ async def test_cancel_mid_dispatch_pool_keeps_serving(
         ["default"],
         10,
         timedelta(seconds=30),
-        queue_mode_cache=None,
+        queue_state_cache=None,
     )
     assert rows == []
 
@@ -1056,7 +1056,7 @@ async def _explicit_dispatch(pool: _TrackingPool) -> list[Any]:
         ["default"],
         10,
         timedelta(seconds=30),
-        queue_mode_cache=None,
+        queue_state_cache=None,
     )
 
 
@@ -1286,7 +1286,7 @@ async def _run_round(pool: Any) -> list[Any]:
         ["default"],
         10,
         timedelta(seconds=30),
-        queue_mode_cache=None,
+        queue_state_cache=None,
     )
 
 

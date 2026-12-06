@@ -2,22 +2,37 @@
 
 import uuid
 from datetime import datetime
+from typing import Any
 
 import asyncpg
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
+from taskq.backend._dispatch import (
+    set_queue_paused,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-pause seam (validation + cache invalidation live with the row write); importing the worker's wrapper instead would make the admin package depend on taskq.worker (test_no_worker_import).
+)
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
+from taskq.web.admin._audit import (
+    ACTION_QUEUE_PAUSE,
+    ACTION_QUEUE_RESUME,
+    TARGET_TYPE_QUEUE,
+    record_admin_action,
+)
 from taskq.web.admin._constants import parse_text_filter, reject_unknown_query_params
 from taskq.web.admin._factory import (
     get_admin_pool,
+    get_base_path,
+    get_csrf_token,
+    get_principal,
     get_realtime_ctx,
     get_schema,
     get_settings,
     get_templates,
+    require_actions_enabled,
+    validate_csrf,
 )
 
 logger = structlog.get_logger("taskq.web.admin.queues")
@@ -32,6 +47,22 @@ _FETCH_SIZE: int = _PAGE_SIZE + 1
 # the batches page: one row per queue, capped. The overview GROUP BY takes
 # the same cap: high queue-label cardinality is unbounded otherwise.
 _QUEUE_ROW_CAP: int = 200
+
+# The queues table's pause state, one row per CONFIGURED queue. Read
+# separately from the jobs-derived census below because the two populations
+# differ both ways: a configured queue may hold no active jobs (it still has
+# a pause state an operator must be able to see and clear), and a queue with
+# jobs may have no row at all (it runs on the defaults, unpaused). The two
+# are merged by name below.
+#
+# PAUSED FIRST, alphabetical within each half: this read is capped, and a
+# plain name order let 200 idle unpaused configured rows push a paused queue
+# (and its Resume control) off the page entirely - the one state on this
+# page an operator must be able to clear. The merged list below applies its
+# own active/paused-first ranking for the same reason.
+_QUEUE_CONFIG_SQL = (
+    'SELECT name, paused_at FROM "{schema}".queues ORDER BY (paused_at IS NULL), name LIMIT {cap}'
+)
 
 _QUEUE_OVERVIEW_SQL = (
     "SELECT queue, "
@@ -156,6 +187,22 @@ _QUEUE_DETAIL_SQL_CURSOR_BACKWARD = (
 )
 
 
+def _overview_rank(row: dict[str, Any]) -> tuple[int, int, str]:
+    """Display-and-priority rank for one merged overview row: rows that are
+    ACTIVE (any live job) or PAUSED first, then idle list-only rows; paused
+    ahead of active inside the first tier; alphabetical within each tier.
+
+    One key for both jobs - the display order and the ``_QUEUE_ROW_CAP`` cut -
+    so the page can never show a differently-ordered subset than it kept.
+    """
+    active = any(
+        int(row[key] or 0) > 0
+        for key in ("pending_count", "scheduled_count", "running_count", "failed_count")
+    )
+    paused = row.get("paused_at") is not None
+    return (0 if (active or paused) else 1, 0 if paused else 1, str(row["queue"]))
+
+
 def register(router: APIRouter) -> None:
     """Attach queue overview and queue detail routes to *router*."""
 
@@ -167,6 +214,7 @@ def register(router: APIRouter) -> None:
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
         settings: TaskQSettings = Depends(get_settings),
+        csrf_token: str = Depends(get_csrf_token),
     ) -> HTMLResponse:
         # The page declares no filters: any query param is undeclared, and
         # an undeclared param is refused, never silently dropped.
@@ -177,16 +225,59 @@ def register(router: APIRouter) -> None:
         )
         live_workers_sql = _QUEUE_LIVE_WORKERS_SQL.format(schema=schema)
         stranded_sql = _QUEUE_STRANDED_SQL.format(schema=schema)
+        config_sql = _QUEUE_CONFIG_SQL.format(schema=schema, cap=_QUEUE_ROW_CAP)
         rows: list[asyncpg.Record] = []
         orphan_rows: list[asyncpg.Record] = []
         worker_rows: list[asyncpg.Record] = []
         stranded_rows: list[asyncpg.Record] = []
+        config_rows: list[asyncpg.Record] = []
         async with pool.acquire() as conn:
             rows = await conn.fetch(overview_sql)
             orphan_rows = await conn.fetch(orphan_sql)
             worker_rows = await conn.fetch(live_workers_sql, settings.admin_worker_liveness_seconds)
             stranded_rows = await conn.fetch(stranded_sql, settings.admin_worker_liveness_seconds)
+            config_rows = await conn.fetch(config_sql)
         queues = [dict(r) for r in rows]
+        paused_by_queue: dict[str, datetime | None] = {
+            str(r["name"]): r["paused_at"] for r in config_rows
+        }
+        # A configured queue with no active jobs still belongs on this page:
+        # its pause state is the reason an operator opened it.
+        seen = {str(q["queue"]) for q in queues}
+        for name in paused_by_queue:
+            if name not in seen:
+                queues.append(
+                    {
+                        "queue": name,
+                        "pending_count": 0,
+                        "scheduled_count": 0,
+                        "running_count": 0,
+                        "failed_count": 0,
+                    }
+                )
+        # Every row (jobs-derived or config-only) carries its pause state
+        # before the ranking, because the rank - not just the template - reads
+        # it.
+        for q in queues:
+            q["paused_at"] = paused_by_queue.get(str(q["queue"]))
+        # The merged population can exceed either read's own cap; the page's
+        # contract is one bounded table that says when it truncated, so the
+        # cap applies to the MERGED list and the notice fires when any of the
+        # three reads (jobs census, config census, merge) hit it.
+        #
+        # The cut keeps the rows an operator came for: active job-bearing
+        # queues and paused queues rank ahead of idle unpaused configured
+        # rows, so 200 idle configured queues cannot bury a backlog or a
+        # Resume control. Residual bound, stated: the jobs census itself is
+        # `ORDER BY queue LIMIT _QUEUE_ROW_CAP`, so this ranks two populations
+        # of at most the cap each - it does not promise that more than the cap
+        # simultaneously active queues fit on one page.
+        truncated = (
+            len(rows) == _QUEUE_ROW_CAP
+            or len(config_rows) == _QUEUE_ROW_CAP
+            or len(queues) > _QUEUE_ROW_CAP
+        )
+        queues = sorted(queues, key=_overview_rank)[:_QUEUE_ROW_CAP]
         orphan_queues: frozenset[str] = frozenset(str(r["queue"]) for r in orphan_rows)
         live_by_queue: dict[str, int] = {
             str(r["queue"]): int(r["worker_count"]) for r in worker_rows
@@ -210,17 +301,113 @@ def register(router: APIRouter) -> None:
         context = {
             "queues": queues,
             "orphan_queues": orphan_queues,
-            "truncated": len(rows) == _QUEUE_ROW_CAP,
+            "truncated": truncated,
             "page_size": _QUEUE_ROW_CAP,
             "realtime_mode": realtime_mode,
             "mode_label": mode_label,
             "suppress_refresh": realtime_mode == "realtime",
+            "csrf_token": csrf_token,
+            "admin_actions_enabled": settings.admin_actions_enabled,
         }
         if request.headers.get("HX-Request") == "true":
             html = tmpl.get_template("_partials/queue_table.html").render(**context)
         else:
             html = tmpl.get_template("queues.html").render(**context)
         return HTMLResponse(content=html)
+
+    async def _set_paused(
+        queue: str,
+        *,
+        paused: bool,
+        pool: BoundedPool,
+        schema: str,
+        base_path: str,
+        principal: Any,
+    ) -> RedirectResponse:
+        """Apply a pause/resume and record it, in one transaction.
+
+        One transaction for the same reason actor deregistration uses one: a
+        queue must never change state with the record of who changed it
+        missing, or the reverse. ``set_queue_paused`` is the operator seam
+        the CLI uses too, so both surfaces write the same row shape and
+        preserve a repeated pause's original instant.
+        """
+        # The queue name reaches the audit row's target_id (a text bind)
+        # besides the mutation: the same NUL guard every other audited text
+        # applies, so a %00 is a clean 400 rather than an opaque driver
+        # error swallowed into a trail-less mutation.
+        parse_text_filter(queue, "queue")
+        # The button is a form POST, the page it came from may be stale, and
+        # the endpoint is idempotent by construction: pausing an already
+        # paused queue keeps its original instant, resuming a running queue
+        # is a no-op write. No precondition to enforce, no 409 to raise.
+        action = ACTION_QUEUE_PAUSE if paused else ACTION_QUEUE_RESUME
+        async with pool.acquire() as conn, conn.transaction():
+            try:
+                await set_queue_paused(conn, queue, paused, schema=schema)
+            except ValueError as exc:
+                # A name the rest of TaskQ would reject: the operator typed
+                # or linked something invalid, which is a client error.
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            await record_admin_action(
+                conn,
+                schema=schema,
+                principal=principal,
+                action=action,
+                target_type=TARGET_TYPE_QUEUE,
+                target_id=queue,
+                # target_id is bounded for the audit index; keep the exact
+                # name in the detail too so maximum-length queue names (and
+                # names sharing that bounded prefix) remain distinguishable.
+                detail={"paused": paused, "queue": queue},
+            )
+        logger.info(
+            "admin-queue-paused" if paused else "admin-queue-resumed",
+            kind="admin_queue_pause" if paused else "admin_queue_resume",
+            queue=queue,
+            paused=paused,
+        )
+        return RedirectResponse(url=f"{base_path}/queues", status_code=303)
+
+    # Declared before the greedy GET /queues/{queue:path} so a POST is never
+    # answered with that route's 405.
+    @router.post("/queues/{queue:path}/pause")
+    async def queue_pause(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        queue: str,
+        _actions: None = Depends(require_actions_enabled),
+        _csrf: None = Depends(validate_csrf),
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        base_path: str = Depends(get_base_path),
+        principal: Any = Depends(get_principal),
+    ) -> RedirectResponse:
+        return await _set_paused(
+            queue,
+            paused=True,
+            pool=pool,
+            schema=schema,
+            base_path=base_path,
+            principal=principal,
+        )
+
+    @router.post("/queues/{queue:path}/resume")
+    async def queue_resume(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        queue: str,
+        _actions: None = Depends(require_actions_enabled),
+        _csrf: None = Depends(validate_csrf),
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        base_path: str = Depends(get_base_path),
+        principal: Any = Depends(get_principal),
+    ) -> RedirectResponse:
+        return await _set_paused(
+            queue,
+            paused=False,
+            pool=pool,
+            schema=schema,
+            base_path=base_path,
+            principal=principal,
+        )
 
     @router.get("/queues/{queue:path}", response_class=HTMLResponse)
     async def queue_detail(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.

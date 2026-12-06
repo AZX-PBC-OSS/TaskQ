@@ -43,6 +43,7 @@ from taskq.backend._dispatch_sql import (
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it.
 )
+from tests._dispatch_explain import plan_node_row_counts, plan_nodes
 
 pytestmark = pytest.mark.integration
 
@@ -131,34 +132,11 @@ async def _seed(conn: asyncpg.Connection, schema: str, registry_size: int) -> No
     await conn.execute(f'VACUUM (ANALYZE) "{schema}".actor_config, "{schema}".jobs')
 
 
-def _plan_node_row_counts(plan: dict[str, Any]) -> list[tuple[float, str]]:
-    counted: list[tuple[float, str]] = []
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
-        rows = float(node.get("Actual Rows", 0) or 0)
-        loops = int(node.get("Actual Loops", 1) or 1)
-        node_type = str(node.get("Node Type", "unknown node"))
-        relation = node.get("Relation Name")
-        label = node_type if relation is None else f"{node_type} on {relation}"
-        counted.append((rows * loops, label))
-        stack.extend(node.get("Plans") or [])
-    counted.sort(key=lambda entry: entry[0], reverse=True)
-    return counted
-
-
 def _actor_config_scan_work(plan: dict[str, Any]) -> float:
     """Total row work done by any plan node scanning actor_config."""
-    total = 0.0
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
-        if node.get("Relation Name") == "actor_config":
-            rows = float(node.get("Actual Rows", 0) or 0)
-            loops = int(node.get("Actual Loops", 1) or 1)
-            total += rows * loops
-        stack.extend(node.get("Plans") or [])
-    return total
+    return sum(
+        node.rows * node.loops for node in plan_nodes(plan) if node.relation == "actor_config"
+    )
 
 
 async def _explain_row_work(
@@ -183,7 +161,7 @@ async def _explain_row_work(
     return (
         execution_ms,
         buffers,
-        _plan_node_row_counts(plan),
+        plan_node_row_counts(plan),
         _actor_config_scan_work(plan),
     )
 

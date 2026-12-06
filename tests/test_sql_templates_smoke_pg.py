@@ -291,15 +291,54 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
     ),
     "taskq.backend._dispatch_sql:_RR_KEYS_CTE": (
         ("taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",),
-        None,
+        "SELECT nxt.actor, nxt.queue, nxt.fkey",
         "a CTE fragment, never a statement; interpolated verbatim into the "
-        "round-robin dispatch variant",
+        "round-robin dispatch variant. The marker pins the walk's recursive "
+        "step (the seed reads the pause-filtered params array); the fragment's "
+        "scan behaviour is pinned by "
+        "tests/test_dispatch_paused_backlog_bound.py's EXPLAIN oracle",
     ),
     "taskq.backend._dispatch_sql:_PA_KEYS_CTE": (
         ("taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",),
-        None,
+        "SELECT nxt.queue, nxt.actor",
         "a CTE fragment, never a statement; interpolated verbatim into the "
-        "strict-FIFO dispatch variant",
+        "strict-FIFO dispatch variant. The marker pins the walk's recursive "
+        "step (see the _RR_KEYS_CTE note); the scan behaviour is pinned by "
+        "tests/test_dispatch_paused_backlog_bound.py's EXPLAIN oracle",
+    ),
+    "taskq.backend._dispatch_sql:_QUEUE_PAUSED_GATE_SQL": (
+        (
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",
+        ),
+        "AND pz.paused_at IS NOT NULL",
+        "a pause-gate fragment, never a statement; _queue_paused_gate specializes "
+        "its {queue_expr} slot, and the dispatch render expands it once in the "
+        "params CTE whose filtered array every downstream CTE reads (the two "
+        "claimable probes apply it directly, having no params CTE)",
+    ),
+    "taskq.backend._dispatch_sql:_ROUND_QUEUES_SQL": (
+        (
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",
+        ),
+        "WHERE u.q = ANY((SELECT queues FROM params)::text[])",
+        "the round's pause-filtered queue set, never a statement; the dispatch "
+        "render expands __ROUND_QUEUES__ at both fan-outs (the per-actor "
+        "capacity probe and the label-routed candidates arm)",
+    ),
+    "taskq.backend._dispatch_sql:_RR_TAIL_CLAIMABLE_SQL": (
+        (
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",
+            "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_CURSOR_SQL",
+        ),
+        "AND rrk.queue = ANY(p.queues)",
+        "the re-pended walk's claimability predicate, never a statement; "
+        "__RR_TAIL_CLAIMABLE__(...) specializes its {actor_expr} slot into "
+        "both dispatch variants' cohort walks",
     ),
     "taskq.backend._dispatch_sql:_STRICT_FIFO_CANDIDATES_LATERAL": (
         (

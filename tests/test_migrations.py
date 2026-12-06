@@ -503,6 +503,38 @@ async def test_queues_has_max_concurrent_column(
     assert col["is_nullable"] == "YES"
 
 
+async def test_queues_has_paused_at_column(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """``01.00.49_01_pre_queue_paused_at`` adds a nullable ``paused_at``
+    timestamp whose default state is NULL (running).
+
+    Nullable with no default is the metadata-only property the migration's
+    lock note claims: an existing ``queues`` row is not rewritten and reads
+    back unpaused.
+    """
+    await migrate_mod.apply_pending(pg_conn, schema=settings.schema_name)
+
+    rows = await pg_conn.fetch(
+        """
+        SELECT column_name, data_type, is_nullable, column_default
+        FROM information_schema.columns
+        WHERE table_schema = $1
+            AND table_name = 'queues'
+            AND column_name = 'paused_at'
+        """,
+        settings.schema_name,
+    )
+    assert len(rows) == 1, "paused_at column missing from queues"
+    col = rows[0]
+    assert col["data_type"] == "timestamp with time zone"
+    assert col["is_nullable"] == "YES"
+    assert col["column_default"] is None, (
+        "a column default would rewrite the table on ADD COLUMN and would "
+        "make a fresh queue look paused; NULL is the running state"
+    )
+
+
 # ── The fence-probe index migration's ops NOTE escape hatch ────────────
 
 

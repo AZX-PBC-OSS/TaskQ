@@ -52,6 +52,7 @@ from taskq.obs import (
     record_backpressure_error,
     record_cron_budget_deferral,
     record_cron_failure,
+    record_cron_fired_to_paused_queue,
     record_cron_lock_contention,
     record_cron_skipped_slots,
     record_published_message,
@@ -129,6 +130,10 @@ class _ActorConfig:
     retry_base: timedelta | None = None
     retry_cap: timedelta | None = None
     retry_backoff: str | None = None
+    # Whether the actor's queue is paused at plan time. A paused queue still
+    # receives cron fires (pause holds claims, not production); the flag only
+    # decides whether the fire is reported as fired-to-paused-queue.
+    queue_paused: bool = False
     retry_jitter: float | None = None
 
 
@@ -693,6 +698,10 @@ class _FireSuccess:
     actor: str
     queue: str
     prev_consecutive: int
+    # Whether the fired jobs landed on a paused queue (the actor's queue at
+    # plan time). Reported by the commit-gated emission; the fire itself is
+    # identical either way.
+    queue_paused: bool = False
     # How many schedule occurrences the catch-up skip branch dropped for
     # this fire, in fire units (see _plan_fire's skip branch): zero for a
     # fire that owed nothing. The counter and gauge ride the tick's
@@ -1414,11 +1423,19 @@ async def tick_cron(
     # into a per-schedule failure with the same message the per-row lookup
     # raised before batching.
     actors: list[str] = sorted({str(row["actor"]) for row in rows})
+    # The actor's queue PAUSE state rides this same read (a primary-key join
+    # on the tiny queues table), so the plan knows whether a fire lands on a
+    # paused queue without a second round trip and without the tick's
+    # snapshot disagreeing with itself. Pause does not stop the fire: the
+    # schedule keeps advancing and its job is enqueued (a paused queue is a
+    # hold on claims, not on production), but the emission reports it.
     ac_rows: list[asyncpg.Record] = await conn.fetch(
-        f"SELECT actor, queue, max_attempts, retry_kind, max_pending, "
-        f"retry_base, retry_cap, retry_backoff, retry_jitter "
-        f'FROM "{schema}".actor_config '
-        f"WHERE actor = ANY($1::text[])",
+        f"SELECT ac.actor, ac.queue, ac.max_attempts, ac.retry_kind, ac.max_pending, "
+        f"ac.retry_base, ac.retry_cap, ac.retry_backoff, ac.retry_jitter, "
+        f"(qs.paused_at IS NOT NULL) AS queue_paused "
+        f'FROM "{schema}".actor_config ac '
+        f'LEFT JOIN "{schema}".queues qs ON qs.name = ac.queue '
+        f"WHERE ac.actor = ANY($1::text[])",
         actors,
     )
     actor_configs: dict[str, _ActorConfig] = {
@@ -1431,6 +1448,7 @@ async def tick_cron(
             retry_cap=ac_row["retry_cap"],
             retry_backoff=ac_row["retry_backoff"],
             retry_jitter=ac_row["retry_jitter"],
+            queue_paused=bool(ac_row["queue_paused"]),
         )
         for ac_row in ac_rows
     }
@@ -1710,6 +1728,21 @@ async def tick_cron(
             )
             if plan.skipped_slots:
                 record_cron_skipped_slots(plan.actor, plan.skipped_slots)
+            if plan.queue_paused:
+                # The fire was durable (this closure runs post-commit), so
+                # the reached-paused-queue fact is real, not a plan. Both a
+                # dedicated line and a counter: a dashboard filters the
+                # counter, a log search names the schedule and the queue.
+                log.info(
+                    "cron fired to paused queue",
+                    kind="cron_fired_to_paused_queue",
+                    actor=plan.actor,
+                    worker_id=str(worker_id),
+                    schedule_id=str(plan.schedule_id),
+                    queue=plan.queue,
+                    next_fire_at=plan.next_fire_at.isoformat(),
+                )
+                record_cron_fired_to_paused_queue(plan.actor)
             # A clean fire re-observes its actor at 0: the depth decays on
             # the next committed observation, never stranding a stale level.
             slots_behind[plan.actor] = max(slots_behind.get(plan.actor, 0), plan.skipped_slots)
@@ -2228,6 +2261,7 @@ async def _plan_fire(
         actor=actor,
         queue=ac.queue,
         prev_consecutive=row["consecutive_failures"] or 0,
+        queue_paused=ac.queue_paused,
         skipped_slots=skipped_slots,
         skipped_slots_partial=skipped_slots_partial,
     )

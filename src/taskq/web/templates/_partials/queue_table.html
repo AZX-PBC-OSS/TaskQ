@@ -29,12 +29,38 @@
 
 {% if queues %}
 {% call styled_table() %}
-    {{ table_header(["Queue", "Pending", "Scheduled", "Running", "Failed", "Live Workers", "Stranded"]) }}
+    {{ table_header(["Queue", "State", "Pending", "Scheduled", "Running", "Failed", "Live Workers", "Stranded"]) }}
     {% call table_body() %}
     {% for q in queues %}
         {% call table_row() %}
             <td class="px-4 py-2.5">
                 <a href="{{ base_path }}/queues/{{ q.queue|urlencode }}" class="font-medium text-blue-600 dark:text-blue-400 hover:underline">{{ q.queue }}</a>
+            </td>
+            <td class="px-4 py-2.5">
+                {# Pause is intentional operator state, never a fault: it is
+                   shown as a neutral badge with its age, so a long-forgotten
+                   pause is visible without reading as an error. The control
+                   is an admin action; on a deployment with actions disabled
+                   it renders read-only, like every other mutation control. #}
+                {% if q.paused_at %}
+                <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-medium bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      title="Paused at {{ q.paused_at | iso_attr }} — new claims are stopped, running jobs continue">
+                    Paused {{ q.paused_at | time_ago }}
+                </span>
+                {% else %}
+                <span class="text-green-600 dark:text-green-400 text-xs">Running</span>
+                {% endif %}
+                {% if admin_actions_enabled %}
+                <form method="post"
+                      action="{{ base_path }}/queues/{{ q.queue | urlencode }}/{{ 'resume' if q.paused_at else 'pause' }}"
+                      class="inline ml-2">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="px-2 py-1 text-xs font-medium border border-slate-300 dark:border-slate-600 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                            aria-label="{{ 'Resume' if q.paused_at else 'Pause' }} queue {{ q.queue }}">
+                        {{ 'Resume' if q.paused_at else 'Pause' }}
+                    </button>
+                </form>
+                {% endif %}
             </td>
             <td class="px-4 py-2.5">
                 {% if orphan_queues and q.queue in orphan_queues and q.pending_count > 0 %}
@@ -98,7 +124,7 @@
     {% endcall %}
 {% endcall %}
 {% if truncated %}
-<p class="text-xs text-slate-500 dark:text-slate-400 mt-2">Showing the first {{ page_size }} queues; queues beyond the cap are visible in the jobs table directly.</p>
+<p class="text-xs text-slate-500 dark:text-slate-400 mt-2">Showing the first {{ page_size }} queues (paused and active queues first); run <code class="font-mono">taskq queues list</code> to see every configured queue.</p>
 {% endif %}
 {% else %}
 <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-12 text-center">

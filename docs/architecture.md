@@ -346,6 +346,13 @@ loudly whatever the job's state. `retry_job` now refuses workflow graph nodes
 and `__flow__` roots with `WorkflowRetryRequiredError`: an older implementation
 would silently re-pend them without the workflow root lock, closure reopen, or
 run-epoch advance, so this existing-member change also folds into v3.
+`set_queue_paused` / `paused_queues` added as required members (the per-queue
+pause seam; a v2 implementation lacks both methods, so a caller gating on a
+pause raises `AttributeError` rather than admitting into a deliberately
+stopped queue), and `dispatch_batch` gained the pause-refusal obligation: it
+must not claim a row whose queue row carries `paused_at`. A v2 implementation
+has no pause concept and keeps claiming, so a queue an operator paused drains
+silently instead of holding.
 
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical
@@ -729,13 +736,31 @@ two dispatch SQL variants selected per-queue at dispatch time:
 ### Queue modes
 
 Each queue has a `mode` column in the `queues` table: `strict_fifo` (default) or
-`round_robin`. The dispatch batch method selects the SQL variant via
-`_resolve_queue_modes()`, served from a per-worker TTL cache (30 s): a cache hit
-adds no query to the round, the miss path runs the one indexed
-`queues` read and refills the cache, and `taskq queues set-mode` invalidates the
-caches of the process it runs in, so a mode flip reaches every worker within
-the TTL.
-Queues absent from the table default to `strict_fifo`.
+`round_robin`. A dispatch round resolves each polled queue's mode AND pause flag
+in one read: `_dispatch_batch` asks the per-worker `QueueStateCache` (30 s TTL)
+first, and only a miss runs `_resolve_queue_states_by_queue`, the one indexed
+`queues` read whose result refills the cache. A cache hit adds no query to the
+round; `taskq queues set-mode` / `set-max-concurrent` / `pause` / `resume`
+(`set_queue_paused`) invalidate every live cache in the process that wrote, and
+the queue-control notification does the same in every listening process, so a
+mode or pause flip reaches the fleet within the TTL even when a notification is
+lost. (`max_concurrent` remains startup-read, as the CLI guide documents.)
+Queues absent from the table default to `strict_fifo` and unpaused.
+
+Mode selection uses the CLAIMABLE queues only - a paused round-robin row must
+neither switch a running strict-FIFO round to the round-robin variant nor disable
+its claim cursor. The pause-aware round shapes are:
+
+| Cache state | Pool checkout | SQL |
+|---|---|---|
+| warm, every polled queue paused | none | none (the `dispatch-skipped-all-paused` debug line, no pool-acquire observation) |
+| cold/stale, resolved queues all paused | one (the resolve) | the resolve only |
+| warm or cold, some queue claimable | one | resolve on a miss, then the claim |
+
+The statement itself still gates every admission on `queues.paused_at`
+(`_QUEUE_PAUSED_GATE_SQL`), so the cache and the claimable-only queue list are
+accelerators and that gate is the authority for any state this process has not
+observed yet.
 
 A dispatch round runs in autocommit: no `BEGIN`/`COMMIT` around the claim.
 The claim is one atomic `UPDATE … RETURNING` whose row locks end with the
@@ -1283,13 +1308,23 @@ Source: `src/taskq/worker/notify.py`, `src/taskq/constants.py`.
 
 ### Channels
 
-Three Postgres LISTEN channels are subscribed per worker:
+Six Postgres LISTEN channels are subscribed per worker (one connection, one
+registry — see `notify_listener_loop`):
 
 | Channel | Format | Payload |
 |---|---|---|
 | `taskq_wake_{tag}` | `wake_channel(schema)` | The changed row's dispatch-routing queue (empty = wake every subscriber; see below) |
 | `taskq_events_{tag}` | `events_channel(schema)` | JSON: `{"type": "cancel", "worker_id": "...", "job_id": "..."}` |
 | `taskq_worker_{tag}_{worker_id}` | `worker_channel(schema, worker_id)` | Same JSON format; no worker_id filtering needed |
+| `taskq_leader_wake_{tag}` | `leader_wake_channel(schema)` | JSON `{"type": "leader_resigned", "worker_id": "..."}`: the resigning leader's vacancy broadcast, so a waiting pod re-elects instead of sleeping to its heartbeat tick |
+| `taskq_qctrl_{tag}` | `queue_control_channel(schema)` | The queue name, on every `queues` row INSERT/UPDATE/DELETE. Its callback flushes the process's queue-state caches and then wakes only the subscribers polling that queue, so a resume drains immediately rather than at the next poll. `reconnect_backfill`: a reconnect is exactly the window those notifications were missed, so the reconnect pass replays it |
+| `taskq_wf_emit_capacity_{tag}` | `wf_emit_capacity_channel(schema)` | The emit-capacity drain signal; only the current fenced leader arms its event, `reconnect_backfill` like the wake and queue-control entries |
+
+`reconnect_backfill=True` on an entry means the reconnect path hands that
+entry one simulated wake (its own channel, its own callback, empty payload)
+after every LISTEN succeeds, so state cached from notifications (the queue
+config, the armed capacity event) is re-read instead of trusted across the
+gap.
 
 `{tag}` is `schema_channel_tag(schema)`: the first 10 hex digits of
 `sha224(schema)` (`taskq` → `124a200651`). Channels are Postgres identifiers
@@ -1350,7 +1385,7 @@ does, rather than its retained original queue label.
 ### Consumer path
 
 `notify_listener_loop` holds a dedicated `deps.notify_conn` (non-pooled, direct
-DSN, TCP keepalives enabled) and subscribes to all three channels:
+DSN, TCP keepalives enabled) and subscribes to all six channels:
 
 - **Wake channel**: the callback iterates `backend._wake_subscribers` and calls
   `event.set()` on each. The payload selects which subscribers wake (the queue filter); an empty payload wakes all of them.
@@ -1359,6 +1394,14 @@ DSN, TCP keepalives enabled) and subscribes to all three channels:
   Matching cancel events set `backend._cancel_subscribers` events.
 - **Worker channel**: `_make_worker_events_callback` does the same but without
   worker_id filtering (the channel is already targeted to this worker).
+- **Leader-wake channel**: `_make_leader_wake_callback` accepts only a peer's
+  `leader_resigned` envelope and arms the election loop's wake subscribers.
+- **Queue-control channel**: `_make_queue_control_callback` clears every live
+  queue-state cache, then applies the wake channel's queue filter. Reconnect
+  backfill repeats that flush with an empty payload, which also wakes everyone.
+- **Workflow emit-capacity channel**: `_make_wf_emit_capacity_callback` arms the
+  current fenced leader's emit-capacity subscribers; durable intents remain the
+  authority.
 
 Consumer loops register via `backend.subscribe_wake()` (an async context manager)
 which adds a fresh `asyncio.Event` to `_wake_subscribers` on enter and removes it

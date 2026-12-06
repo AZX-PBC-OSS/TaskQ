@@ -137,7 +137,7 @@ from taskq.testing._batch import (
     _reset_batch_failures,
 )
 from taskq.testing._cancel_bulk import _cancel_where
-from taskq.testing._dispatch import _dispatch_batch, _set_queue_mode
+from taskq.testing._dispatch import _dispatch_batch, _set_queue_mode, _set_queue_paused
 from taskq.testing._dlq import (
     _discard_dead_letters,
     _get_dead_letter,
@@ -427,6 +427,11 @@ class InMemoryBackend:
         self._archive_attempts: dict[JobId, list[AttemptRow]] = {}
         self._schedules: dict[UUID, ScheduleRecord] = {}
         self._queues: dict[str, QueueMode] = {}
+        # The paused queue set: the mirror of `queues.paused_at IS NOT NULL`.
+        # A set, not a timestamp map: the twin simulates claim selection and
+        # nothing on the claim path reads a pause's age (the age belongs to
+        # the admin UI and the gauge, both PG reads).
+        self._paused_queues: set[str] = set()
         self._batches: dict[UUID, BatchRow] = {}
 
     # ── Test helpers ────────────────────────────────────────────────────
@@ -680,6 +685,21 @@ class InMemoryBackend:
     def set_queue_mode(self, queue_name: str, mode: QueueMode) -> None:
         _set_queue_mode(self, queue_name, mode)
 
+    async def set_queue_paused(self, name: str, paused: bool) -> None:
+        """Pause or resume a queue (the mirror of ``queues.paused_at``).
+
+        The mirror of the ``Backend.set_queue_paused`` seam rather than of
+        the operator's connection-level setter: a test that pauses through
+        this method drives the same contract production exposes. Raises the
+        same :class:`ValueError` the PostgreSQL operator seam raises for a
+        name TaskQ would reject, so a test cannot pause a queue production
+        could never have created.
+        """
+        _set_queue_paused(self, name, paused)
+
+    async def paused_queues(self, queues: Sequence[str]) -> set[str]:
+        return {queue for queue in queues if queue in self._paused_queues}
+
     async def dispatch_batch(
         self,
         worker_id: UUID,
@@ -687,6 +707,13 @@ class InMemoryBackend:
         limit: int,
         lock_lease: timedelta,
     ) -> list[JobRow]:
+        # The all-paused accelerator, the PG round's twin (_dispatch_batch):
+        # nothing to claim when every polled queue is paused, so the round
+        # returns without walking the job store. A PARTIAL pause needs no
+        # filter here - the twin's own row gate (_testing/_dispatch.py) is the
+        # authority, exactly as the claim SQL's paused gate is on PG.
+        if queues and not (set(queues) - self._paused_queues):
+            return []
         return await _dispatch_batch(self, worker_id, queues, limit, lock_lease)
 
     # ── Heartbeat ──────────────────────────────────────────────────────

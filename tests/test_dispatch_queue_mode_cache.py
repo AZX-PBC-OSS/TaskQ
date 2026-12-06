@@ -3,7 +3,7 @@
 Every ``dispatch_batch`` opened its transaction with a queue-mode resolve
 round trip (``SELECT name, mode FROM queues WHERE name = any($1)``) for
 data that changes only through queue ops. The worker-side
-:class:`~taskq.backend._dispatch.QueueModeCache` collapses that per-round
+:class:`~taskq.backend._dispatch.QueueStateCache` collapses that per-round
 statement to a per-TTL resolve. These pins hold the two halves that make
 the collapse safe:
 
@@ -37,12 +37,13 @@ from datetime import UTC, datetime, timedelta
 
 import asyncpg
 import pytest
+import structlog
 
 from taskq._ids import new_base62, new_uuid
 from taskq.actor_config_ops import deregister_actor, move_actor_queue
 from taskq.backend._dispatch import (
-    QUEUE_MODE_CACHE_TTL_SECONDS,
-    QueueModeCache,
+    QUEUE_STATE_CACHE_TTL_SECONDS,
+    QueueStateCache,
     _dispatch_batch,
 )
 from taskq.backend._sql_templates import render
@@ -78,6 +79,7 @@ class _RecordingDispatchPool:
     ) -> None:
         self._pool = pool
         self._resolve_pause = resolve_pause
+        self.acquire_calls = 0
         self.resolve_fetches = 0
         self.dispatch_fetches = 0
         self.dispatch_sqls: list[str] = []
@@ -88,6 +90,7 @@ class _RecordingDispatchPool:
         **kwargs: object,  # Why: asyncpg.Pool.acquire's own kwargs forwarded verbatim.
     ) -> AsyncGenerator[asyncpg.Connection]:
         outer = self
+        self.acquire_calls += 1
         async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]
 
             class _RecordingConn:
@@ -123,7 +126,7 @@ async def _seed_queue(
 
 async def _dispatch(
     pool: _RecordingDispatchPool,
-    cache: QueueModeCache | None,
+    cache: QueueStateCache | None,
     *,
     queues: list[str],
     schema: str = "taskq",
@@ -139,7 +142,7 @@ async def _dispatch(
         queues,
         10,
         timedelta(seconds=30),
-        queue_mode_cache=cache,
+        queue_state_cache=cache,
     )
 
 
@@ -160,7 +163,7 @@ async def test_resolve_runs_once_per_ttl_not_once_per_round(
     await _seed_queue(module_pg_pool, schema, "qm_default")
     clock = _fake_clock()
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=clock.monotonic)
+    cache = QueueStateCache(clock=clock.monotonic)
 
     for _ in range(5):
         await _dispatch(pool, cache, queues=["qm_default"], schema=schema)
@@ -183,7 +186,7 @@ async def test_mode_change_is_picked_up_within_the_ttl(
     await _seed_queue(module_pg_pool, schema, "qm_ttl_flip", mode="strict_fifo")
     clock = _fake_clock()
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=clock.monotonic)
+    cache = QueueStateCache(clock=clock.monotonic)
     tmpl = render(schema)
 
     await _dispatch(pool, cache, queues=["qm_ttl_flip"], schema=schema)
@@ -192,7 +195,7 @@ async def test_mode_change_is_picked_up_within_the_ttl(
     # Out-of-band flip on the real row - invisible to this process until
     # the TTL expires.
     await _seed_queue(module_pg_pool, schema, "qm_ttl_flip", mode="round_robin")
-    clock.advance(timedelta(seconds=QUEUE_MODE_CACHE_TTL_SECONDS + 0.1))
+    clock.advance(timedelta(seconds=QUEUE_STATE_CACHE_TTL_SECONDS + 0.1))
     await _dispatch(pool, cache, queues=["qm_ttl_flip"], schema=schema)
 
     assert pool.resolve_fetches == 2, "an expired entry must re-resolve"
@@ -213,7 +216,7 @@ async def test_idle_poll_cadence_rounds_reuse_one_resolve(
     so a TTL a poll cadence can catch up with (the miss this pins away)
     fails here.
     """
-    assert QUEUE_MODE_CACHE_TTL_SECONDS == 30.0, (
+    assert QUEUE_STATE_CACHE_TTL_SECONDS == 30.0, (
         "the queue-mode cache contract is explicitly 30 seconds; a shorter "
         "TTL can accidentally survive the five-round cadence probe"
     )
@@ -226,7 +229,7 @@ async def test_idle_poll_cadence_rounds_reuse_one_resolve(
     )
     clock = _fake_clock()
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=clock.monotonic)
+    cache = QueueStateCache(clock=clock.monotonic)
 
     for _ in range(5):
         clock.advance(poll_interval)
@@ -239,6 +242,37 @@ async def test_idle_poll_cadence_rounds_reuse_one_resolve(
         "so idle polls miss the cache and re-read the queues table"
     )
     assert pool.dispatch_fetches == 5, "every round must still dispatch"
+
+
+async def test_paused_queue_mode_does_not_select_the_running_round_variant(
+    module_pg_pool: asyncpg.Pool, module_pg_schema: ModulePgSchema
+) -> None:
+    """A paused queue is absent from the round's mode decision as well as
+    its claim list: its round-robin mode must not change how a running
+    strict-FIFO queue dispatches or disable that queue's claim cursor."""
+    schema = module_pg_schema.schema_name
+    running = "qm_running_strict"
+    paused = "qm_paused_round_robin"
+    await _seed_queue(module_pg_pool, schema, running, mode="strict_fifo")
+    await _seed_queue(module_pg_pool, schema, paused, mode="round_robin")
+    await module_pg_pool.execute(
+        f'UPDATE "{schema}".queues SET paused_at = clock_timestamp() WHERE name = $1',  # noqa: S608  # Why: schema is the fixture-derived test identifier; name is $-bound.
+        paused,
+    )
+    pool = _RecordingDispatchPool(module_pg_pool)
+
+    await _dispatch(
+        pool,
+        QueueStateCache(clock=_fake_clock().monotonic),
+        queues=[running, paused],
+        schema=schema,
+    )
+
+    tmpl = render(schema)
+    assert pool.dispatch_sqls == [tmpl.dispatch_strict_fifo], (
+        "a queue the round does not poll must not select the SQL variant; "
+        "the paused round-robin row changed the running strict-FIFO round"
+    )
 
 
 # ── Explicit invalidation at the queue-ops seam ─────────────────────────
@@ -255,7 +289,7 @@ async def test_mode_change_is_picked_up_immediately_after_queue_ops_invalidation
     await _seed_queue(module_pg_pool, schema, "qm_seam", mode="strict_fifo")
     clock = _fake_clock()
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=clock.monotonic)
+    cache = QueueStateCache(clock=clock.monotonic)
     tmpl = render(schema)
 
     await _dispatch(pool, cache, queues=["qm_seam"], schema=schema)
@@ -295,7 +329,7 @@ async def test_invalidation_during_resolve_does_not_restore_a_stale_mode(
         module_pg_pool,
         resolve_pause=(resolve_read, resume_resolve),
     )
-    cache = QueueModeCache(clock=_fake_clock().monotonic)
+    cache = QueueStateCache(clock=_fake_clock().monotonic)
     tmpl = render(schema)
 
     in_flight = asyncio.create_task(_dispatch(pool, cache, queues=[queue], schema=schema))
@@ -337,7 +371,7 @@ async def test_actor_queue_move_invalidates_a_carried_queue_mode(
         "VALUES ('qm_move_actor', 'qm_move_source')",
     )
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=_fake_clock().monotonic)
+    cache = QueueStateCache(clock=_fake_clock().monotonic)
     tmpl = render(schema)
 
     # The absent target negatively caches the strict-FIFO fallback.
@@ -383,7 +417,7 @@ async def test_actor_deregistration_invalidates_a_purged_queue_mode(
         queue,
     )
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=_fake_clock().monotonic)
+    cache = QueueStateCache(clock=_fake_clock().monotonic)
     tmpl = render(schema)
 
     await _dispatch(pool, cache, queues=[queue], schema=schema)
@@ -417,7 +451,7 @@ async def test_unknown_queue_resolves_via_the_query_and_caches_the_fallback(
     schema = module_pg_schema.schema_name
     clock = _fake_clock()
     pool = _RecordingDispatchPool(module_pg_pool)
-    cache = QueueModeCache(clock=clock.monotonic)
+    cache = QueueStateCache(clock=clock.monotonic)
     tmpl = render(schema)
 
     missing = f"qm_missing_{new_base62()}"
@@ -432,7 +466,7 @@ async def test_unknown_queue_resolves_via_the_query_and_caches_the_fallback(
 async def test_without_a_cache_every_round_resolves(
     module_pg_pool: asyncpg.Pool, module_pg_schema: ModulePgSchema
 ) -> None:
-    """queue_mode_cache=None preserves the helper's standalone contract:
+    """queue_state_cache=None preserves the helper's standalone contract:
     resolve per call, exactly the pre-cache behaviour."""
     schema = module_pg_schema.schema_name
     await _seed_queue(module_pg_pool, schema, "qm_nocache")
@@ -507,3 +541,103 @@ async def test_backend_instances_cache_independently(
         "backend instances couples workers that share a process (two "
         "workers, two schemas) into one mode view"
     )
+
+
+async def test_paused_queues_reads_authoritatively_past_warm_cache(
+    module_pg_pool: asyncpg.Pool, module_pg_schema: ModulePgSchema
+) -> None:
+    """``PostgresBackend.paused_queues`` must read authoritatively from
+    ``queues`` even when ``QueueStateCache`` is warm, matching
+    ``InMemoryBackend``'s exact-read contract after an out-of-band SQL pause."""
+    from taskq.backend.postgres import PostgresBackend
+
+    schema = module_pg_schema.schema_name
+    queue = f"qm_auth_pause_{new_base62()}".lower()
+    await _seed_queue(module_pg_pool, schema, queue)
+    clock = _fake_clock()
+    pool = _RecordingDispatchPool(module_pg_pool)
+
+    class _Deps:
+        dispatcher_pool = pool
+        worker_pool = pool
+        settings = WorkerSettings.load_from_dict(
+            {"pg_dsn": module_pg_schema.pg_dsn, "schema_name": schema}
+        )
+
+    backend = PostgresBackend(  # type: ignore[arg-type]  # Why: stub deps matches BackendDeps structurally.
+        deps=_Deps(),
+        clock=clock,
+        cancellation_grace_period=timedelta(seconds=30),
+        cleanup_grace_period=timedelta(seconds=30),
+    )
+
+    # Warm QueueStateCache with the queue running.
+    await backend.dispatch_batch(
+        worker_id=new_uuid(),
+        queues=[queue],
+        limit=10,
+        lock_lease=timedelta(seconds=30),
+    )
+    assert await backend.paused_queues([queue]) == set()
+
+    # Out-of-band SQL pause (does not invalidate this process's QueueStateCache).
+    await module_pg_pool.execute(
+        f'UPDATE "{schema}".queues SET paused_at = clock_timestamp() WHERE name = $1',  # noqa: S608  # Why: schema is the fixture-derived test identifier; name is $-bound.
+        queue,
+    )
+
+    # Without advancing TTL, paused_queues must see the authoritative DB state.
+    assert await backend.paused_queues([queue]) == {queue}, (
+        "PostgresBackend.paused_queues returned a stale QueueStateCache view "
+        "after an out-of-band SQL pause instead of reading the queues table authoritatively"
+    )
+
+
+async def test_warm_all_paused_round_skips_pool_checkout_and_sql(
+    module_pg_pool: asyncpg.Pool, module_pg_schema: ModulePgSchema
+) -> None:
+    """Once ``QueueStateCache`` is warm and every polled queue is paused,
+    ``_dispatch_batch`` must short-circuit before checking out a pool
+    connection or issuing any SQL, while an unpaused control round still
+    acquires and dispatches."""
+    schema = module_pg_schema.schema_name
+    paused_q = f"qm_all_paused_{new_base62()}".lower()
+    running_q = f"qm_all_running_{new_base62()}".lower()
+    await module_pg_pool.execute(
+        f'INSERT INTO "{schema}".queues (name, paused_at) '  # noqa: S608  # Why: schema is the fixture-derived test identifier; names are $-bound.
+        "VALUES ($1, clock_timestamp()), ($2, NULL) "
+        "ON CONFLICT (name) DO UPDATE SET paused_at = EXCLUDED.paused_at",
+        paused_q,
+        running_q,
+    )
+    clock = _fake_clock()
+    pool = _RecordingDispatchPool(module_pg_pool)
+    cache = QueueStateCache(clock=clock.monotonic)
+
+    # Cold round acquires once to resolve, then short-circuits with zero claim SQL.
+    await _dispatch(pool, cache, queues=[paused_q], schema=schema)
+    assert pool.acquire_calls == 1
+    assert pool.resolve_fetches == 1
+    assert pool.dispatch_fetches == 0
+
+    # Steady-state warm all-paused rounds must not even check out a connection.
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(3):
+            await _dispatch(pool, cache, queues=[paused_q], schema=schema)
+
+    assert [entry["event"] for entry in logs].count("dispatch-skipped-all-paused") == 3, (
+        "a skipped all-paused round must stay observable on the debug line: an "
+        "idle paused worker and an idle running one are otherwise identical in the logs"
+    )
+    assert all(entry["queues"] == [paused_q] for entry in logs if "queues" in entry)
+    assert pool.acquire_calls == 1, (
+        f"expected 0 additional pool checkouts on 3 warm all-paused rounds "
+        f"(total acquire_calls=1), got {pool.acquire_calls}"
+    )
+    assert pool.resolve_fetches == 1
+    assert pool.dispatch_fetches == 0
+
+    # Control: an unpaused queue still checks out a connection and dispatches.
+    await _dispatch(pool, cache, queues=[running_q], schema=schema)
+    assert pool.acquire_calls == 2
+    assert pool.dispatch_fetches == 1

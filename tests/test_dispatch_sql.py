@@ -422,9 +422,10 @@ class TestDispatchStrictFifoSql:
         threshold, so usually never analyzed; the planner defaults to
         ~440 rows even for a one-actor fleet). The LATERAL shape removes
         the option: the correlation on ac.actor denies the hashable
-        inner path, and the per-queue equality from unnest(p.queues)
-        plus the ORDER BY pins the probe to an index-ordered first-entry
-        read (LIMIT 1) on jobs_unrouted_actor_dispatch_idx (the
+        inner path, and the per-queue equality from the round's
+        claimable-queue set (_ROUND_QUEUES_SQL) plus the ORDER BY pins the
+        probe to an index-ordered first-entry read (LIMIT 1) on
+        jobs_unrouted_actor_dispatch_idx (the
         marker-partial twin of jobs_actor_dispatch_idx, so the probe
         never reads a re-pended row).
 
@@ -449,10 +450,11 @@ class TestDispatchStrictFifoSql:
                 "probe - an EXISTS form is a semi-join the planner can "
                 "execute as a hash over a whole-backlog Seq Scan"
             )
-            assert "unnest(p.queues)" in body, (
-                f"{variant}: the probe must fan out over the round's queues from params"
+            assert "FROM unnest($1::text[]) AS u(q)" in body, (
+                f"{variant}: the probe must fan out over the round's claimable "
+                "queues (the pause-filtered params array)"
             )
-            assert "j.queue = pq.q" in body, (
+            assert "j.queue = pq.queue_name" in body, (
                 f"{variant}: one plain-equality probe per round queue - a "
                 "queue = ANY(...) array predicate cannot serve the "
                 "ORDER BY that pins the index-ordered read"

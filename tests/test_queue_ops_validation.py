@@ -39,7 +39,7 @@ class _RecordingConn:
         self.statements.append(query)
         # A plausible stored row, so a call that misses the guard fails on
         # "did not raise" rather than on a downstream assert.
-        return {"name": "q", "mode": "strict_fifo", "max_concurrent": 0}
+        return {"name": "q", "mode": "strict_fifo", "max_concurrent": 0, "paused_at": None}
 
 
 # ── ops tier ─────────────────────────────────────────────────────────────
