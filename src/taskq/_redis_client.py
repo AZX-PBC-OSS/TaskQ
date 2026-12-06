@@ -19,7 +19,11 @@ the resilience defaults over the fork-guard:
   of failing the next real command (and a pubsub connection's blocked read
   is covered by the retry arm below).
 - ``socket_keepalive=True`` — TCP keepalive probes hold the socket through
-  stateful middleboxes and NAT gateways that silently reap idle TCP.
+  stateful middleboxes and NAT gateways that silently reap idle TCP
+  (TCP-only: ``redis://`` and ``rediss://`` carry it, a ``unix://`` URL
+  does not — ``UnixDomainSocketConnection`` subclasses
+  ``AbstractConnection`` directly, not TCP ``Connection``, and rejects the
+  option at instantiation).
 - ``retry`` — :class:`~redis.asyncio.retry.Retry` with
   :class:`~redis.backoff.ExponentialBackoff` (0.02s base, 0.1s cap, 1
   attempt) and ``retry_on_error=[ConnectionError, TimeoutError]``. The
@@ -64,6 +68,7 @@ Azure deployment should set on its own factory-built clients.
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
 
 from taskq._forkguard import guarded_redis_connection_class
 
@@ -119,12 +124,18 @@ unavailability.
 def build_redis_client(url: str, *, decode_responses: bool = False) -> Any:
     """Build the one redis client shape every TaskQ-internal surface uses.
 
-    ``redis.asyncio.from_url`` over *url* with the fork-guard connection
-    class (a forked child's command write is refused before a byte reaches
-    the inherited socket) plus the resilience defaults: health checks every
-    30s of idleness, TCP keepalive, a 1-attempt exponential-backoff
-    retry for connection errors and socket timeouts (see
-    ``RETRY_RETRIES`` for why one), and a 5s
+    ``redis.asyncio.from_url`` over *url* with the scheme-appropriate
+    fork-guard connection class (``rediss://`` gets a guarded
+    ``SSLConnection``, ``unix://`` a guarded
+    ``UnixDomainSocketConnection``, ``redis://`` the guarded plaintext
+    ``Connection`` — redis-py lets a caller-supplied ``connection_class=``
+    overwrite its own scheme detection, so the guard must resolve the
+    scheme itself; a forked child's command write is refused before a byte
+    reaches the inherited socket) plus the resilience defaults: health
+    checks every 30s of idleness, TCP keepalive on TCP URLs (omitted for
+    ``unix://``, whose connection class rejects the TCP-only option), a
+    1-attempt exponential-backoff retry for connection errors and socket
+    timeouts (see ``RETRY_RETRIES`` for why one), and a 5s
     ``socket_timeout`` pinned to redis-py 8.x's asyncio default (a
     bound-pin — see the module docstring for why the fail-closed wall
     depends on it).
@@ -144,17 +155,20 @@ def build_redis_client(url: str, *, decode_responses: bool = False) -> Any:
     from redis.exceptions import ConnectionError as RedisConnectionError
     from redis.exceptions import TimeoutError as RedisTimeoutError
 
-    return from_url(
-        url,
-        decode_responses=decode_responses,
-        connection_class=guarded_redis_connection_class(),
-        health_check_interval=HEALTH_CHECK_INTERVAL_SECS,
-        socket_keepalive=True,
-        socket_timeout=SOCKET_TIMEOUT_SECS,
-        socket_connect_timeout=SOCKET_CONNECT_TIMEOUT_SECS,
-        retry=Retry(
+    kwargs: dict[str, Any] = {
+        "decode_responses": decode_responses,
+        "connection_class": guarded_redis_connection_class(url),
+        "health_check_interval": HEALTH_CHECK_INTERVAL_SECS,
+        "socket_timeout": SOCKET_TIMEOUT_SECS,
+        "socket_connect_timeout": SOCKET_CONNECT_TIMEOUT_SECS,
+        "retry": Retry(
             ExponentialBackoff(cap=RETRY_BACKOFF_CAP_SECS, base=RETRY_BACKOFF_BASE_SECS),
             retries=RETRY_RETRIES,
         ),
-        retry_on_error=[RedisConnectionError, RedisTimeoutError],
-    )
+        "retry_on_error": [RedisConnectionError, RedisTimeoutError],
+    }
+    # socket_keepalive is a TCP socket option; a unix:// connection is not
+    # a TCP stream and its class rejects the kwarg at instantiation.
+    if urlparse(url).scheme != "unix":
+        kwargs["socket_keepalive"] = True
+    return from_url(url, **kwargs)

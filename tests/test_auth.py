@@ -1364,6 +1364,54 @@ async def test_make_redis_client_factory_no_warning_on_tls_scheme() -> None:
     assert not any("plaintext" in str(e.get("event", "")) for e in warnings)
 
 
+async def test_make_redis_client_factory_preserves_tls_for_rediss_url() -> None:
+    """rediss:// selects a TLS-capable connection class on initial open and reload."""
+    from redis.asyncio import SSLConnection
+
+    provider = _FakeRedisProvider()
+    factory = make_redis_client_factory("rediss://cache.test.invalid:6380/0", provider)
+
+    first = await factory()
+    second = await factory()
+    try:
+        assert issubclass(first.connection_pool.connection_class, SSLConnection)
+        assert issubclass(second.connection_pool.connection_class, SSLConnection)
+    finally:
+        await first.aclose()
+        await second.aclose()
+
+
+async def test_make_redis_client_factory_preserves_explicit_connection_class_across_reloads() -> (
+    None
+):
+    """Repeated factory calls preserve an explicit connection_class.
+
+    The factory runs on the initial open AND on every credential reload, so
+    its closed-over kwargs must be read-only: a ``pop`` here made the second
+    call lose the caller's class and fall back to the guard's default.
+    """
+    from redis.asyncio import SSLConnection
+
+    class _CustomSSLConnection(SSLConnection):
+        pass
+
+    provider = _FakeRedisProvider()
+    factory = make_redis_client_factory(
+        "rediss://cache.test.invalid:6380/0", provider, connection_class=_CustomSSLConnection
+    )
+
+    first = await factory()
+    second = await factory()
+    try:
+        assert first.connection_pool.connection_class is _CustomSSLConnection
+        assert second.connection_pool.connection_class is _CustomSSLConnection
+        assert first.connection_pool.connection_kwargs["decode_responses"] is False
+        assert second.connection_pool.connection_kwargs["decode_responses"] is False
+    finally:
+        await first.aclose()
+        await second.aclose()
+
+
 class _HttpResponseShapedError(Exception):
     """Mimics azure.core's ``HttpResponseError``: ``str(exc)`` appends the
     HTTP response body, which is where a managed-identity token lives.

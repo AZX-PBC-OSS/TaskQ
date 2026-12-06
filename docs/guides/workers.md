@@ -941,8 +941,11 @@ and what it put at risk.
 - An application that pre-builds its own pools in a master process either
   moves that creation after the fork, or passes the guard explicitly:
   `connection_class=taskq._forkguard.guarded_connection_class()` for
-  asyncpg (and `guarded_redis_connection_class()` for redis clients). A
-  caller-supplied class of its own still wins everywhere TaskQ threads
+  asyncpg (and `guarded_redis_connection_class(redis_url)` for redis
+  clients - pass the URL: the guard picks the TLS class for `rediss://`
+  and the socket class for `unix://`, because redis-py's `from_url` lets a
+  caller-supplied `connection_class=` overwrite its own scheme detection).
+  A caller-supplied class of its own still wins everywhere TaskQ threads
   `connection_class=` - the guard never silently wraps a class the caller
   chose.
 

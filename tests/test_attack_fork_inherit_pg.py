@@ -39,7 +39,6 @@ from pydantic import BaseModel
 from taskq._forkguard import (
     ForkedInheritedProcessError,
     guarded_connection_class,
-    guarded_redis_connection_class,
     install_fork_guard,
 )
 from taskq.actor import ActorRef
@@ -218,16 +217,6 @@ async def test_forked_child_inherits_the_pools_sockets_and_is_refused(pg_dsn: st
         await pool.release(conn)
     finally:
         await pool.close()
-
-
-def test_redis_class_is_pinned_for_the_wire_sites() -> None:
-    """The redis twin ships from the same module and subclasses redis's own
-    Connection, so every ``from_url(connection_class=...)`` site threads the
-    guard without a second mechanism."""
-    import redis.asyncio as redis_async
-
-    cls = guarded_redis_connection_class()
-    assert issubclass(cls, redis_async.Connection)
 
 
 async def test_forked_child_is_refused_on_the_live_copy_wire(pg_dsn: str) -> None:

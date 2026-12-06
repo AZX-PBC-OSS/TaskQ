@@ -50,8 +50,9 @@ CONTRACT (fail loud at the wire, report loud in the parent)
    without passing TaskQ's guarded connection class - carries no guard, no
    matter that the same process also opened a TaskQ. The guard cannot see
    sockets it did not create; the operator docs carry the remediation
-   (import the guard and pass the class, or open those resources after
-   the fork).
+   (import the guard and pass the class - for redis, pass the URL too, or
+   the guard's plaintext class silently downgrades ``rediss://`` - or
+   open those resources after the fork).
 
    And one boundary the ``connection_class=`` cannot close at any price:
    the guard's checks live on the CONNECTION's methods, evaluated at call
@@ -100,6 +101,7 @@ import os
 import time
 from collections.abc import Iterable, Sequence
 from typing import Any
+from urllib.parse import urlparse
 
 __all__ = [
     "ForkedInheritedProcessError",
@@ -149,9 +151,9 @@ _parent_fork_at: float | None = None
 _guarded_connection_class: "type[Any] | None" = None
 """The process-wide guarded ``asyncpg.Connection`` subclass, built once."""
 
-_guarded_redis_connection_class: "type[Any] | None" = None
-"""The process-wide guarded ``redis.asyncio.Connection`` subclass, built
-once."""
+_guarded_redis_connection_classes: "dict[str, type[Any]]" = {}
+"""The guarded ``redis.asyncio`` connection subclasses, keyed by URL scheme
+(``redis`` / ``rediss`` / ``unix``), each built once."""
 
 
 def _after_in_child() -> None:
@@ -588,14 +590,34 @@ def guarded_connection_class() -> "type[Any]":
 
 def guarded_or_own_redis_connection_class(
     connection_class: "type[Any] | None",
+    *,
+    url: str | None = None,
 ) -> "type[Any]":
     """The redis twin of :func:`guarded_or_own_connection_class`: a
-    caller-supplied class wins, ``None`` means TaskQ's guarded class."""
-    return connection_class if connection_class is not None else guarded_redis_connection_class()
+    caller-supplied class wins, ``None`` means TaskQ's guarded class for
+    *url*'s scheme (see :func:`guarded_redis_connection_class`)."""
+    if connection_class is not None:
+        return connection_class
+    return guarded_redis_connection_class(url)
 
 
-def guarded_redis_connection_class() -> "type[Any]":
-    """The ``redis.asyncio.Connection`` subclass guarding command writes.
+def guarded_redis_connection_class(url: str | None = None) -> "type[Any]":
+    """The fork-guarded subclass of the connection class *url*'s scheme
+    selects: ``redis.asyncio.SSLConnection`` for ``rediss://``,
+    ``UnixDomainSocketConnection`` for ``unix://``, and plaintext
+    ``Connection`` for ``redis://`` (the zero-argument default and the
+    fallback for any other scheme).
+
+    The scheme argument exists because redis-py's ``from_url`` resolves the
+    connection class from the scheme itself - and then lets a
+    caller-supplied ``connection_class=`` overwrite that choice
+    unconditionally (``ConnectionPool.from_url`` assigns over
+    ``parse_url``'s scheme-derived class). Passing one fixed plaintext
+    subclass would therefore silently downgrade every ``rediss://`` URL to
+    plaintext RESP on a TLS port and break ``unix://`` instantiation
+    outright. Callers pass this function their URL so the guard rides the
+    class the scheme actually needs; the scheme is matched
+    case-insensitively (``urlparse`` normalizes it).
 
     Passed as ``connection_class=`` to every Redis client TaskQ builds (the
     worker's terminal-publish and rate-limit clients, the jobs client, the
@@ -607,18 +629,35 @@ def guarded_redis_connection_class() -> "type[Any]":
     ._execute_pipeline`` and ``._execute_transaction`` never call
     ``send_command``) - the shape TaskQ's own progress publisher rides
     (``progress/_publish.py`` builds a ``pipeline(transaction=False)`` and
-    executes two PUBLISHes). Both entries are guarded, so a forked child's
-    pipeline execute is refused before a byte reaches the inherited socket.
+    executes two PUBLISHes). Both methods are defined once on
+    ``AbstractConnection``, the shared base of all three concrete classes,
+    so the single subclass shape below guards every scheme's pipeline wire
+    and plain commands alike: a forked child's write is refused before a
+    byte reaches the inherited socket.
     """
     from redis.asyncio import Connection as RedisConnection
+    from redis.asyncio import SSLConnection as RedisSSLConnection
+    from redis.asyncio import UnixDomainSocketConnection as RedisUnixDomainSocketConnection
 
-    global _guarded_redis_connection_class
-    if _guarded_redis_connection_class is not None:
-        return _guarded_redis_connection_class
+    scheme = urlparse(url).scheme if url is not None else "redis"
+    if scheme == "rediss":
+        key: str = "rediss"
+        base: type[Any] = RedisSSLConnection
+    elif scheme == "unix":
+        key = "unix"
+        base = RedisUnixDomainSocketConnection
+    else:
+        # "redis", an empty scheme, and anything redis-py's own parse_url
+        # rejects anyway: the plaintext TCP class, one cache entry.
+        key = "redis"
+        base = RedisConnection
+
+    cached = _guarded_redis_connection_classes.get(key)
+    if cached is not None:
+        return cached
     _assert = assert_own_process
-    _base = RedisConnection
 
-    class GuardedRedisConnection(_base):  # type: ignore[misc, valid-type]  # Why: redis-py types Connection without a parameteriser the runtime subclass needs.
+    class GuardedRedisConnection(base):  # type: ignore[misc, valid-type]  # Why: redis-py types its connection classes without a parameteriser the runtime subclass needs.
         """Redis connection whose command writes refuse a forked child."""
 
         async def send_command(self, *args: object, **kwargs: object) -> None:
@@ -629,5 +668,5 @@ def guarded_redis_connection_class() -> "type[Any]":
             _assert("redis connection.send_packed_command (the pipeline wire)")
             await super().send_packed_command(*args, **kwargs)  # type: ignore[arg-type]  # Why: redis-py's stubs type the packed path loosely; the delegate is the base's exact signature at runtime.
 
-    _guarded_redis_connection_class = GuardedRedisConnection
+    _guarded_redis_connection_classes[key] = GuardedRedisConnection
     return GuardedRedisConnection
