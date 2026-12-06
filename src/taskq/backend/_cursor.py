@@ -17,7 +17,7 @@ made every non-default ``order_by`` reject cursors outright.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Final, Literal
 from uuid import UUID
 
@@ -40,6 +40,12 @@ __all__ = [
 
 _INT4_MIN: Final[int] = -(2**31)
 _INT4_MAX: Final[int] = 2**31 - 1
+
+
+def _parse_timestamp(text: str) -> datetime:
+    """Read an ISO timestamp, using UTC when the cursor omitted its offset."""
+    parsed = datetime.fromisoformat(text)
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
 
 
 def _parse_int4(text: str) -> int:
@@ -70,7 +76,7 @@ def decode_cursor(cursor: str) -> tuple[int, datetime, UUID]:
     if len(parts) != 3:
         raise ValueError(f"Invalid cursor format: {cursor!r}")
     priority = _parse_int4(parts[0])
-    scheduled_at = datetime.fromisoformat(parts[1])
+    scheduled_at = _parse_timestamp(parts[1])
     job_id = UUID(parts[2])
     return priority, scheduled_at, job_id
 
@@ -98,7 +104,7 @@ def decode_batch_cursor(cursor: str) -> tuple[datetime, UUID]:
     parts = cursor.split("|", 1)
     if len(parts) != 2:
         raise ValueError(f"Invalid batch cursor format: {cursor!r}")
-    return datetime.fromisoformat(parts[0]), UUID(parts[1])
+    return _parse_timestamp(parts[0]), UUID(parts[1])
 
 
 # ── orderings ───────────────────────────────────────────────────────────
@@ -163,7 +169,7 @@ class SortColumn:
             case "int":
                 return _parse_int4(text)
             case "ts":
-                return datetime.fromisoformat(text)
+                return _parse_timestamp(text)
             case "uuid":
                 return UUID(text)
             case "text":

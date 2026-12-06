@@ -91,6 +91,7 @@ def _job_row(job_id: str) -> StubRecord:
 
 _JOB_ID = "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e"
 _BATCH_ID = "00000000-0000-0000-0000-000000000001"
+_WORKER_ID = "00000000-0000-0000-0000-000000000002"
 
 
 def _make_client(pool: Any, *, base_path: str = "") -> TestClient:
@@ -139,6 +140,10 @@ _MATRIX: dict[str, tuple[dict[str, bool], dict[str, bool]]] = {
         {"meta": True, "htmx": False, "admin.js": False, "realtime.js": False},
     ),
     "/workers": (
+        {"meta": True, "htmx": False, "admin.js": False, "realtime.js": False},
+        {"meta": True, "htmx": False, "admin.js": False, "realtime.js": False},
+    ),
+    f"/workers/{_WORKER_ID}": (
         {"meta": True, "htmx": False, "admin.js": False, "realtime.js": False},
         {"meta": True, "htmx": False, "admin.js": False, "realtime.js": False},
     ),

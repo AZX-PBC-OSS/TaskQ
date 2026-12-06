@@ -1,35 +1,53 @@
-"""Coverage tests for taskq.web.admin.history (history list + stats routes).
+"""Behavioural tests for taskq.web.admin.history (history list + stats routes).
 
 The module lives at ``history.py`` (no leading underscore), so it sits on
 the admin factory's auto-discovery path ``create_router`` already walks
 (the /history panel is registered by its own ``register()``, the routes
 arrive with the router).
 
-A configurable stub pool/connection lets us drive the cursor-pagination and
-summary branches that the default empty ``StubPool`` cannot reach.
+A configurable stub pool/connection drives the cursor-pagination and summary
+branches that the default empty ``StubPool`` cannot reach, and the
+``error_class`` triage section seeds real PostgreSQL through the module's own
+fixtures so the exact filter, the metrics bar, the facet and the page turns are
+verified against the UNION of both tables and the real FastAPI router.
 """
 
-from collections.abc import Callable
-from datetime import UTC, datetime
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 from typing import Any
+from urllib.parse import quote, urlencode
 from uuid import UUID
 
+import asyncpg
 import pytest
 
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
+# ruff: noqa: S608  # Why: every schema interpolation below is a fixture-derived
+# test identifier, and every value is $-bound (the same rule the other real-PG
+# admin suites carry).
 from fastapi import FastAPI  # Why: importorskip guard must precede.
 from fastapi.testclient import TestClient
 
 from taskq._ids import new_uuid
+from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin._constants import (
+    _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the seed is one page over the production page size, so a page turn is exercised rather than asserted twice.
+)
 from taskq.web.admin.history import (
     _CURSOR_NULL_SENTINEL,
+    _ERROR_CLASS_FACET_LIMIT,  # pyright: ignore[reportPrivateUsage]  # Why: the facet's documented bound is the contract the page must hold to.
     _compute_success_rate,
+    _ErrorClassFacetMemo,  # pyright: ignore[reportPrivateUsage]  # Why: the memo's window, key and bound are the behaviours under test.
 )
 
-from . import StubRecord, _StubPool
+from . import StubRecord, _StubPool, bounded
+from ._fixtures import admin_app, admin_client
 
 # ── Configurable stub pool/connection ───────────────────────────────────
 
@@ -237,6 +255,20 @@ def test_history_invalid_cursor_at_returns_400(
         "/history?cursor_at=not-a-date&cursor_id=00000000-0000-0000-0000-000000000000"
     )
     assert response.status_code == 400  # pyright: ignore[reportUnknownMemberType]
+
+
+def test_history_invalid_cursor_created_returns_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed created_at half of the three-part cursor is a clean 400."""
+    client = _build_history_app(_StubPool(), monkeypatch)
+    response = client.get(  # pyright: ignore[reportUnknownMemberType]
+        "/history?cursor_at=2025-01-01T00:00:00Z"
+        "&cursor_created=not-a-date"
+        "&cursor_id=00000000-0000-0000-0000-000000000000"
+    )
+    assert response.status_code == 400  # pyright: ignore[reportUnknownMemberType]
+    assert "cursor_created" in response.text  # pyright: ignore[reportUnknownMemberType]
 
 
 def test_history_invalid_cursor_id_returns_400(
@@ -595,3 +627,720 @@ def test_history_queries_select_retry_kind() -> None:
             f"{name} must select retry_kind so the history Attempt cell can "
             "mark an indefinite row's ceiling inert"
         )
+
+
+# ── error_class triage: exact filter, Error badge, facet & page turns ────
+#
+# The history page unions the live terminal rows with the archived ones, so a
+# filter has to reach BOTH branches and the summary metrics that describe them.
+# These tests seed real PostgreSQL through the module's own fixtures and read
+# the page the way an operator does: the table's headings and cells, the filter
+# form's submitted values, the metric cards, and the links a page turn travels.
+
+_FILTERED_CLASS = "ValueError"
+_ERROR_CLASS_BASE = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
+
+
+def _squash(text: list[str]) -> str:
+    return " ".join("".join(text).split())
+
+
+class _HistoryPage(HTMLParser):
+    """The history page's observable render.
+
+    A row's cells are keyed by their column HEADING, so inserting a column
+    cannot silently move an assertion onto a neighbouring cell, and each row
+    keeps the job id its ID cell links to.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.headings: list[str] = []
+        self.rows: list[dict[str, str]] = []
+        self.hrefs: list[str] = []
+        self.filter_values: dict[str, str] = {}
+        self.filter_input_ids: dict[str, str] = {}
+        self.filter_lists: dict[str, str] = {}
+        self.filter_maxlengths: dict[str, str] = {}
+        self.label_targets: set[str] = set()
+        self.facet_options: list[str] = []
+        self.metrics: dict[str, str] = {}
+        self._in_filters = False
+        self._in_facet = False
+        self._text: list[str] = []
+        self._cells: list[str] = []
+        self._row_id: str | None = None
+        self._dt: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag == "form":
+            self._in_filters = (attributes.get("action") or "").endswith("/history")
+        elif tag == "label" and self._in_filters:
+            target = attributes.get("for")
+            if target is not None:
+                self.label_targets.add(target)
+        elif tag == "input" and self._in_filters:
+            name = attributes.get("name")
+            if name is not None:
+                self.filter_values[name] = attributes.get("value") or ""
+                self.filter_input_ids[name] = attributes.get("id") or ""
+                self.filter_lists[name] = attributes.get("list") or ""
+                self.filter_maxlengths[name] = attributes.get("maxlength") or ""
+        elif tag == "datalist":
+            self._in_facet = attributes.get("id") == "history-error-class-options"
+        elif tag == "option" and self._in_facet:
+            self.facet_options.append(attributes.get("value") or "")
+        elif tag == "a":
+            href = attributes.get("href")
+            if href is not None:
+                self.hrefs.append(href)
+                if "/jobs/" in href:
+                    self._row_id = href.rsplit("/", 1)[-1]
+        elif tag in ("th", "td", "dt", "dd"):
+            self._text = []
+        elif tag == "tr":
+            self._cells = []
+            self._row_id = None
+
+    def handle_data(self, data: str) -> None:
+        self._text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form":
+            self._in_filters = False
+        elif tag == "datalist":
+            self._in_facet = False
+        elif tag == "th":
+            self.headings.append(_squash(self._text))
+        elif tag == "td":
+            self._cells.append(_squash(self._text))
+        elif tag == "dt":
+            self._dt = _squash(self._text)
+        elif tag == "dd" and self._dt is not None:
+            self.metrics[self._dt] = _squash(self._text)
+        elif tag == "tr" and self._cells:
+            row = dict(zip(self.headings, self._cells, strict=False))
+            row["__id__"] = self._row_id or ""
+            self.rows.append(row)
+
+    @property
+    def row_ids(self) -> list[str]:
+        return [row["__id__"] for row in self.rows]
+
+    def cell(self, job_id: str, heading: str) -> str:
+        for row in self.rows:
+            if row["__id__"] == job_id:
+                return row[heading]
+        raise AssertionError(f"row {job_id} is not on the page: {self.row_ids}")
+
+    def turn_href(self, direction: str) -> str:
+        """The rendered page-turn href in *direction*."""
+        marker = f"cursor_dir={direction}"
+        if direction == "next":
+            # The Next link is the forward walk's default, so it carries no
+            # cursor_dir; it is identified by the cursor it forwards.
+            candidates = [
+                href for href in self.hrefs if "cursor_at=" in href and marker not in href
+            ]
+        else:
+            candidates = [href for href in self.hrefs if marker in href]
+        assert len(candidates) == 1, f"expected exactly one {direction} link, got {candidates}"
+        return candidates[0]
+
+
+def _read_history_page(html: str) -> _HistoryPage:
+    page = _HistoryPage()
+    page.feed(html)
+    return page
+
+
+@dataclass(frozen=True)
+class _SeededJob:
+    job_id: UUID
+    status: str
+    error_class: str | None
+    finished_at: datetime
+    archived: bool
+
+
+def _history_seed_plan() -> list[_SeededJob]:
+    """The corpus, one page over the page size so a page turn is exercised.
+
+    51 rows carry the filtered class across BOTH tables; the rest are the
+    decoys an inexact or dropped filter would serve instead of the tail: a
+    class that merely CONTAINS the filter, another class, rows with no class,
+    and succeeded rows the filtered success rate must not count.
+    """
+    plan: list[_SeededJob] = []
+
+    def add(count: int, *, status: str, error_class: str | None, archived: bool) -> None:
+        for _ in range(count):
+            plan.append(
+                _SeededJob(
+                    new_uuid(),
+                    status,
+                    error_class,
+                    _ERROR_CLASS_BASE + timedelta(minutes=len(plan)),
+                    archived,
+                )
+            )
+
+    add(_PAGE_SIZE + 1 - 3, status="failed", error_class=_FILTERED_CLASS, archived=True)
+    add(3, status="failed", error_class=_FILTERED_CLASS, archived=False)
+    # The substring decoys sit in BOTH tables: a branch whose predicate
+    # degrades to ILIKE serves its own decoys, so one branch's exactness
+    # cannot hide behind the other's.
+    add(2, status="failed", error_class="ValueErrorInHandler", archived=True)
+    add(2, status="failed", error_class="ValueErrorInHandler", archived=False)
+    add(2, status="failed", error_class="TimeoutError", archived=True)
+    add(2, status="failed", error_class="TimeoutError", archived=False)
+    add(2, status="succeeded", error_class="DatabaseError", archived=True)
+    add(1, status="succeeded", error_class=None, archived=False)
+    add(1, status="cancelled", error_class=None, archived=True)
+    add(1, status="failed", error_class=None, archived=True)
+    return plan
+
+
+async def _seed_history_jobs(conn: asyncpg.Connection, schema: str, plan: list[_SeededJob]) -> None:
+    live = [job for job in plan if not job.archived]
+    archived = [job for job in plan if job.archived]
+    if live:
+        await conn.executemany(
+            f"""INSERT INTO "{schema}".jobs (
+                    id, actor, queue, payload, max_attempts, retry_kind, status,
+                    attempt, metadata, created_at, scheduled_at, started_at,
+                    finished_at, error_class)
+                VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
+                    $2, 1, '{{}}'::jsonb, $3, $3, $3, $3, $4)""",
+            [(job.job_id, job.status, job.finished_at, job.error_class) for job in live],
+        )
+    if archived:
+        await conn.executemany(
+            f"""INSERT INTO "{schema}".jobs_archive (
+                    id, actor, queue, payload, max_attempts, retry_kind, status,
+                    attempt, metadata, created_at, scheduled_at, started_at,
+                    finished_at, archived_at, expire_at, error_class)
+                VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
+                    $2, 1, '{{}}'::jsonb, $3, $3, $3, $3, $4, $5, $6)""",
+            [
+                (
+                    job.job_id,
+                    job.status,
+                    job.finished_at,
+                    job.finished_at + timedelta(days=1),
+                    job.finished_at + timedelta(days=365),
+                    job.error_class,
+                )
+                for job in archived
+            ],
+        )
+
+
+def _matching_ids(plan: list[_SeededJob], error_class: str = _FILTERED_CLASS) -> list[str]:
+    """The filtered rows in the page's own order (newest finish first)."""
+    matching = sorted(
+        (job for job in plan if job.error_class == error_class),
+        key=lambda job: (job.finished_at, job.job_id),
+        reverse=True,
+    )
+    return [str(job.job_id) for job in matching]
+
+
+async def _get_history(app: FastAPI, path: str) -> str:
+    async with admin_client(app) as client:
+        response = await client.get(path)
+    assert response.status_code == 200, f"{path} -> {response.status_code}: {response.text[:400]}"
+    return response.text
+
+
+async def test_history_filters_an_exact_error_class_across_both_tables(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """An exact error_class filter returns exactly the rows carrying it, from
+    the archive AND the live table, with its Error cell on every row.
+
+    The substring-only class ("ValueErrorInHandler"), another class, and the
+    rows carrying none are the decoys: an ILIKE or a dropped predicate serves
+    them; exact equality must not. The Source column proves the filter reached
+    both union branches rather than one of them.
+    """
+    schema = module_pg_schema.schema_name
+    plan = _history_seed_plan()
+    await _seed_history_jobs(clean_pg_conn, schema, plan)
+    expected = _matching_ids(plan)
+
+    page = _read_history_page(
+        await _get_history(
+            admin_app(module_pg_pool, schema), f"/history?error_class={_FILTERED_CLASS}"
+        )
+    )
+
+    assert "Error" in page.headings
+    decoys = {str(job.job_id) for job in plan if job.error_class != _FILTERED_CLASS}
+    assert not decoys & set(page.row_ids), "a row outside the exact match reached the page"
+    assert page.row_ids == expected[:_PAGE_SIZE]
+    assert page.filter_values["error_class"] == _FILTERED_CLASS
+    assert {page.cell(job_id, "Error") for job_id in page.row_ids} == {_FILTERED_CLASS}
+    assert {page.cell(job_id, "Source") for job_id in page.row_ids} == {"live", "archived"}
+
+
+async def test_history_summary_metrics_describe_the_filtered_set(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The metrics bar counts the filtered result set, not the table: the
+    filter would otherwise read as a view of rows the operator never asked
+    for, with a success rate inflated by the successes it excluded."""
+    schema = module_pg_schema.schema_name
+    plan = _history_seed_plan()
+    await _seed_history_jobs(clean_pg_conn, schema, plan)
+    app = admin_app(module_pg_pool, schema)
+
+    filtered = _read_history_page(
+        await _get_history(app, f"/history?error_class={_FILTERED_CLASS}")
+    )
+    assert filtered.metrics["Total"] == str(len(_matching_ids(plan)))
+    assert filtered.metrics["failed"] == str(len(_matching_ids(plan)))
+    assert filtered.metrics["Success Rate"] == "0.0%"
+    assert "succeeded" not in filtered.metrics, "a filtered-out status must not be counted"
+
+    unfiltered = _read_history_page(await _get_history(app, "/history"))
+    assert unfiltered.metrics["Total"] == str(len(plan))
+    assert unfiltered.metrics["succeeded"] == str(
+        sum(1 for job in plan if job.status == "succeeded")
+    )
+    assert unfiltered.metrics["Success Rate"] != "0.0%"
+
+
+async def test_history_page_turns_carry_the_filter_and_walk_every_row_once(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Both page turns carry status, actor, queue and error_class from one
+    definition; the second page is the matching tail (no decoy, no repeat),
+    and Previous returns to the same filtered first page."""
+    schema = module_pg_schema.schema_name
+    plan = _history_seed_plan()
+    await _seed_history_jobs(clean_pg_conn, schema, plan)
+    expected = _matching_ids(plan)
+    app = admin_app(module_pg_pool, schema)
+
+    page1 = _read_history_page(
+        await _get_history(
+            app,
+            f"/history?status=failed&actor=send_email&queue=default&error_class={_FILTERED_CLASS}",
+        )
+    )
+    assert page1.row_ids == expected[:_PAGE_SIZE]
+    next_href = page1.turn_href("next")
+    for filter_param in (
+        "status=failed",
+        "actor=send_email",
+        "queue=default",
+        f"error_class={_FILTERED_CLASS}",
+    ):
+        assert filter_param in next_href, next_href
+
+    page2 = _read_history_page(await _get_history(app, next_href))
+    assert page2.row_ids == expected[_PAGE_SIZE:]
+    previous_href = page2.turn_href("prev")
+    for filter_param in (
+        "status=failed",
+        "actor=send_email",
+        "queue=default",
+        f"error_class={_FILTERED_CLASS}",
+    ):
+        assert filter_param in previous_href, previous_href
+
+    round_trip = _read_history_page(await _get_history(app, previous_href))
+    assert round_trip.row_ids == expected[:_PAGE_SIZE]
+    assert len(page1.row_ids + page2.row_ids) == len(set(page1.row_ids + page2.row_ids))
+
+
+async def test_history_naive_cursor_timestamps_are_read_as_utc(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A well-formed ISO cursor without an explicit offset uses UTC, matching
+    the admin's absolute-time filter contract, rather than shifting the real
+    database seam and serving rows from the wrong page."""
+    schema = module_pg_schema.schema_name
+    plan = _history_seed_plan()
+    await _seed_history_jobs(clean_pg_conn, schema, plan)
+    ordered = sorted(
+        (job for job in plan if job.error_class == _FILTERED_CLASS),
+        key=lambda job: (job.finished_at, job.job_id),
+        reverse=True,
+    )
+    seam = ordered[_PAGE_SIZE - 1]
+    naive_seam = seam.finished_at.replace(tzinfo=None).isoformat()
+    query = urlencode(
+        {
+            "error_class": _FILTERED_CLASS,
+            "cursor_at": naive_seam,
+            "cursor_created": naive_seam,
+            "cursor_id": str(seam.job_id),
+        }
+    )
+
+    page = _read_history_page(
+        await _get_history(admin_app(module_pg_pool, schema), f"/history?{query}")
+    )
+
+    assert page.row_ids == [str(job.job_id) for job in ordered[_PAGE_SIZE:]]
+
+
+async def test_history_row_without_an_error_class_renders_a_dash(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A row with no classifier shows the empty-value dash, not a blank cell
+    or a badge whose missing value looks like a recorded error class."""
+    schema = module_pg_schema.schema_name
+    job = _SeededJob(new_uuid(), "succeeded", None, _ERROR_CLASS_BASE, False)
+    await _seed_history_jobs(clean_pg_conn, schema, [job])
+
+    page = _read_history_page(await _get_history(admin_app(module_pg_pool, schema), "/history"))
+
+    assert page.cell(str(job.job_id), "Error") == "—"
+
+
+async def test_history_error_class_facet_is_bounded_sorted_and_spans_both_tables(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The filter's suggestions are the recorded classes from both tables,
+    sorted, deduplicated, NULL-free and capped at the documented bound, so a
+    schema with many distinct labels cannot turn the page into a full DISTINCT."""
+    schema = module_pg_schema.schema_name
+    archive_classes = [f"Class{index:02d}" for index in range(40)]
+    live_classes = [f"Class{index:02d}" for index in range(40, 55)]
+    plan = [
+        *(
+            _SeededJob(new_uuid(), "failed", cls, _ERROR_CLASS_BASE + timedelta(minutes=i), True)
+            for i, cls in enumerate(archive_classes)
+        ),
+        *(
+            _SeededJob(
+                new_uuid(),
+                "failed",
+                cls,
+                _ERROR_CLASS_BASE + timedelta(minutes=100 + i),
+                False,
+            )
+            for i, cls in enumerate(live_classes)
+        ),
+        _SeededJob(new_uuid(), "succeeded", None, _ERROR_CLASS_BASE + timedelta(minutes=200), True),
+    ]
+    await _seed_history_jobs(clean_pg_conn, schema, plan)
+    expected = sorted({*archive_classes, *live_classes})[:_ERROR_CLASS_FACET_LIMIT]
+
+    page = _read_history_page(await _get_history(admin_app(module_pg_pool, schema), "/history"))
+
+    assert page.facet_options == expected
+    assert page.facet_options == sorted(page.facet_options)
+    assert len(page.facet_options) == _ERROR_CLASS_FACET_LIMIT
+    assert page.filter_lists["error_class"] == "history-error-class-options"
+    assert page.filter_maxlengths["error_class"] == "128"
+
+
+async def test_history_error_class_filter_input_is_labelled(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The visible label targets the input's id: the placeholder is an
+    example, not the control's accessible name."""
+    page = _read_history_page(
+        await _get_history(admin_app(module_pg_pool, module_pg_schema.schema_name), "/history")
+    )
+    assert page.filter_input_ids["error_class"] in page.label_targets
+
+
+async def test_history_error_class_renders_escaped_and_survives_the_form(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A markup-bearing class renders as text in the cell and the input, and
+    travels URL-encoded in the page-turn links: no filter value may become
+    executable markup or break a generated URL."""
+    schema = module_pg_schema.schema_name
+    payload = '<script>alert("xss")</script>'
+    plan = [
+        _SeededJob(
+            new_uuid(), "failed", payload, _ERROR_CLASS_BASE + timedelta(minutes=index), False
+        )
+        for index in range(_PAGE_SIZE + 1)
+    ]
+    await _seed_history_jobs(clean_pg_conn, schema, plan)
+    app = admin_app(module_pg_pool, schema)
+
+    html = await _get_history(app, f"/history?{urlencode({'error_class': payload})}")
+    page = _read_history_page(html)
+
+    assert payload not in html, "the cell, the title or an href emitted executable markup"
+    assert "&lt;script&gt;" in html
+    assert page.filter_values["error_class"] == payload
+    assert {page.cell(job_id, "Error") for job_id in page.row_ids} == {payload}
+    for href in (href for href in page.hrefs if "error_class=" in href):
+        assert quote(payload, safe="/") in href, href
+        assert "<script>" not in href
+
+
+async def test_history_refuses_an_undeclared_query_parameter(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A mistyped filter is refused, not silently dropped: FastAPI ignores
+    undeclared keys, and the unfiltered render would read as the answer to the
+    operator's ask."""
+    app = admin_app(module_pg_pool, module_pg_schema.schema_name)
+    async with admin_client(app) as client:
+        misspelt = await client.get("/history", params={"error_clas": _FILTERED_CLASS})
+        valid = await client.get("/history", params={"error_class": _FILTERED_CLASS})
+    assert misspelt.status_code == 400
+    assert "error_clas" in misspelt.text
+    assert valid.status_code == 200
+
+
+async def test_history_error_class_filter_fails_closed_at_the_boundary(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A NUL is a clean 400 (not the driver's opaque 22021 500) and a value
+    over the declared 128-character bound is a 422 before any bind."""
+    app = admin_app(module_pg_pool, module_pg_schema.schema_name)
+    async with admin_client(app) as client:
+        nul = await client.get("/history", params={"error_class": "bad\x00name"})
+        longest = await client.get("/history", params={"error_class": "x" * 128})
+        too_long = await client.get("/history", params={"error_class": "x" * 129})
+    assert nul.status_code == 400
+    assert longest.status_code == 200
+    assert too_long.status_code == 422
+
+
+async def test_history_blank_error_class_means_no_filter(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A submitted-but-empty field is the operator clearing the filter, not an
+    equality against the empty string (which would match nothing)."""
+    schema = module_pg_schema.schema_name
+    plan = _history_seed_plan()
+    await _seed_history_jobs(clean_pg_conn, schema, plan)
+
+    page = _read_history_page(
+        await _get_history(admin_app(module_pg_pool, schema), "/history?error_class=")
+    )
+
+    assert page.metrics["Total"] == str(len(plan))
+
+
+async def test_admin_performance_measurement_tracks_the_history_filter_binds(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The repository's real-PG measurement caller supplies the same actor,
+    queue and error-class binds as the route instead of failing on $4."""
+    from benchmarks.perf_hunt_pg import measure_admin
+
+    times = await measure_admin(module_pg_pool, module_pg_schema.schema_name, runs=1)
+
+    assert {
+        "admin.history page[50, union]",
+        "admin.history_summary",
+    } <= times.samples.keys()
+
+
+@pytest.mark.parametrize(
+    ("with_recorded_classes", "expected_classes"),
+    [
+        (False, []),
+        (True, ["DatabaseError", "TimeoutError", "ValueError", "ValueErrorInHandler"]),
+    ],
+    ids=["empty-schema", "recorded-classes"],
+)
+async def test_history_facet_is_read_once_per_cache_window(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    with_recorded_classes: bool,
+    expected_classes: list[str],
+) -> None:
+    """Two renders inside the 30-second window share one facet read while each
+    still queries its own rows. A successful empty answer is cached too: an
+    empty history schema must not pay for the DISTINCT on every render."""
+    schema = module_pg_schema.schema_name
+    if with_recorded_classes:
+        await _seed_history_jobs(clean_pg_conn, schema, _history_seed_plan())
+    recording = _StatementLoggingPool(module_pg_pool)
+    app = admin_app(recording, schema)  # pyright: ignore[reportArgumentType]  # Why: the logging proxy satisfies the pool surface the router uses.
+
+    first = _read_history_page(await _get_history(app, "/history"))
+    second = _read_history_page(await _get_history(app, "/history"))
+
+    facet_reads = [sql for sql in recording.statements if "SELECT DISTINCT error_class" in sql]
+    list_reads = [sql for sql in recording.statements if sql.startswith("SELECT * FROM (")]
+    assert len(facet_reads) == 1, f"the facet was re-read inside its window: {facet_reads}"
+    assert len(list_reads) == 2, f"the page stopped reading its rows: {list_reads}"
+    assert first.facet_options == second.facet_options == expected_classes
+
+
+async def test_history_facet_cache_is_isolated_between_router_instances(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Two apps over the same pool and schema own separate cache windows.
+
+    The second app must read the classes currently in its database rather than
+    inheriting the first app's answer merely because both cache keys match.
+    """
+    schema = module_pg_schema.schema_name
+    first_job = _SeededJob(new_uuid(), "failed", "FirstAppError", _ERROR_CLASS_BASE, False)
+    await _seed_history_jobs(clean_pg_conn, schema, [first_job])
+    first = _read_history_page(await _get_history(admin_app(module_pg_pool, schema), "/history"))
+    assert first.facet_options == ["FirstAppError"]
+
+    await clean_pg_conn.execute(f'TRUNCATE "{schema}".jobs, "{schema}".jobs_archive CASCADE')
+    second_job = _SeededJob(new_uuid(), "failed", "SecondAppError", _ERROR_CLASS_BASE, False)
+    await _seed_history_jobs(clean_pg_conn, schema, [second_job])
+    second = _read_history_page(await _get_history(admin_app(module_pg_pool, schema), "/history"))
+
+    assert second.facet_options == ["SecondAppError"]
+
+
+@pytest.mark.parametrize(
+    "facet_failure",
+    [
+        pytest.param(asyncpg.PostgresError("facet read failed"), id="sql-error"),
+        pytest.param(asyncpg.InterfaceError("connection is closed"), id="connection-loss"),
+    ],
+)
+async def test_history_facet_failure_degrades_without_poisoning_the_cache(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    structlog_capture: list[Any],
+    facet_failure: Exception,
+) -> None:
+    """A failed facet read leaves the operator a working page (the exact-class
+    filter still filters) and is logged; a failure is never cached as an empty
+    answer, so the next render retries instead of serving no suggestions for
+    the window. Connection loss on this optional third read must degrade the
+    same way as a SQL error, not turn the otherwise-readable page into a 503."""
+    schema = module_pg_schema.schema_name
+    await _seed_history_jobs(clean_pg_conn, schema, _history_seed_plan())
+    failing = _FacetFailingPool(module_pg_pool, facet_failure)
+    app = admin_app(failing, schema)  # pyright: ignore[reportArgumentType]  # Why: the proxy satisfies the pool surface the router uses.
+
+    degraded = _read_history_page(
+        await _get_history(app, f"/history?error_class={_FILTERED_CLASS}")
+    )
+    assert degraded.filter_values["error_class"] == _FILTERED_CLASS
+    assert degraded.metrics["Total"] == str(_PAGE_SIZE + 1)
+    assert degraded.facet_options == []
+    assert any(
+        entry.get("event") == "admin-history-facet-degraded" for entry in structlog_capture
+    ), structlog_capture
+
+    recovered = _read_history_page(await _get_history(app, "/history"))
+    assert recovered.facet_options, "the failed read must not be cached as an empty facet"
+    assert failing.facet_reads == 2
+
+
+class _StatementLoggingPool:
+    """Recording proxy over the real pool: logs each statement, answers none."""
+
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+        self.statements: list[str] = []
+
+    @asynccontextmanager
+    async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
+        async with self._pool.acquire(**kwargs) as conn:  # type: ignore[call-overload]  # Why: the real pool's acquire kwargs pass through untouched.
+            recorded = self.statements
+
+            class _Recorder:
+                async def fetch(self, sql: str, *args: object) -> Any:
+                    recorded.append(sql)
+                    return await conn.fetch(sql, *args)
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(conn, name)
+
+            yield _Recorder()
+
+
+class _FacetFailingPool:
+    """Pool whose first error-class facet read fails; later reads delegate."""
+
+    def __init__(self, pool: asyncpg.Pool, failure: Exception) -> None:
+        self._pool = pool
+        self._failure = failure
+        self.facet_reads = 0
+
+    @asynccontextmanager
+    async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
+        async with self._pool.acquire(**kwargs) as conn:  # type: ignore[call-overload]  # Why: the real pool's acquire kwargs pass through untouched.
+            owner = self
+
+            class _Recorder:
+                async def fetch(self, sql: str, *args: object) -> Any:
+                    if "SELECT DISTINCT error_class" in sql:
+                        owner.facet_reads += 1
+                        if owner.facet_reads == 1:
+                            raise owner._failure
+                    return await conn.fetch(sql, *args)
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(conn, name)
+
+            yield _Recorder()
+
+
+class TestErrorClassFacetMemo:
+    """The facet memo's window, key and bound: the behaviours the page's
+    freshness and cross-app isolation rest on, driven by an injected clock."""
+
+    def test_reuses_the_answer_inside_the_window_and_expires_after_it(self) -> None:
+        now = [1000.0]
+        memo = _ErrorClassFacetMemo(ttl=30.0, clock=lambda: now[0])
+        pool = bounded(object())
+
+        assert memo.fresh(pool, "taskq") is None
+        memo.store(pool, "taskq", ["ValueError", "TimeoutError"])
+
+        now[0] += 29.9
+        assert memo.fresh(pool, "taskq") == ("ValueError", "TimeoutError")
+        now[0] += 0.1
+        assert memo.fresh(pool, "taskq") is None
+
+    def test_answers_belong_to_one_pool_and_one_schema(self) -> None:
+        raw_pool = object()
+        memo = _ErrorClassFacetMemo(ttl=30.0, clock=lambda: 0.0)
+        memo.store(bounded(raw_pool), "taskq", ["ValueError"])
+
+        assert memo.fresh(bounded(raw_pool), "taskq") == ("ValueError",)
+        assert memo.fresh(bounded(raw_pool), "other_schema") is None
+        assert memo.fresh(bounded(object()), "taskq") is None
+
+    def test_entries_are_bounded_evicting_the_oldest(self) -> None:
+        memo = _ErrorClassFacetMemo(ttl=30.0, clock=lambda: 0.0, max_entries=2)
+        first, second, third = object(), object(), object()
+        memo.store(bounded(first), "taskq", ["A"])
+        memo.store(bounded(second), "taskq", ["B"])
+        memo.store(bounded(third), "taskq", ["C"])
+
+        assert memo.fresh(bounded(first), "taskq") is None
+        assert memo.fresh(bounded(second), "taskq") == ("B",)
+        assert memo.fresh(bounded(third), "taskq") == ("C",)

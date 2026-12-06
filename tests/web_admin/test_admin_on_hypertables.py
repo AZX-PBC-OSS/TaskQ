@@ -62,15 +62,20 @@ schema and proves every surface the audit names:
    invisible-and-harmless to every other job's page.
 9. Pagination across chunk boundaries: with a synthetic 1-day chunk
    grid on ``jobs_archive``, the archive tab's keyset walk — plain and
-   with a time-window filter CARRIED THROUGH the page turns (the
-   render's own Next link drops ``time_from``/``time_to``, so the walk
-   constructs the cursor URLs the server must honor) — crosses the
-   chunk seams with no skipped rows and no duplicates, and the count
+   with a time-window filter carried through the page turns — crosses
+   the chunk seams with no skipped rows and no duplicates, and the count
    endpoint with the same window proves chunk exclusion ate nothing.
 10. The failure renderings: a missing job, a hand-edited (malformed)
     cursor, a partial/invalid history cursor, a garbage time filter, a
     NUL filter, an invalid status, disabled admin actions — every
     error status and body identical across engines.
+11. The assembled triage surface: the exact-match ``error_class`` filter
+    (jobs list on both tabs, ``/jobs/count``, history with its bounded
+    facet and filter-carrying page turns), the workers overview's
+    server-side liveness badges, the ``/workers/{worker_id}`` detail
+    page (running jobs, live recent attempts, the honest 404 for a
+    stale lease reference), and the cross-page navigation links that
+    resolve through the mounted ``base_path``.
 
 the PARENTLESS-ATTEMPT WINDOW (the conversion's one honest behavioral
 change the admin surface can see): dropping
@@ -940,11 +945,9 @@ async def test_jobs_list_filters_are_row_identical_on_hypertable(lab: _Lab) -> N
         ),
         # identity_key exact filter.
         ("/admin/jobs?tab=live&identity_key=ik-running", [str(plan.census["running"])], True),
-        # absolute from/to window: the list page forms a window only
-        # when both bounds are present (a lone bound is ignored by
-        # _parse_time_range — pre-existing page semantics, pinned here
-        # because the differential must exercise the real shapes). The
-        # windows partition the seeds: bulk inside, census before.
+        # Absolute from/to windows partition the seeds: bulk inside,
+        # census before. Both bounds are present in these differential
+        # shapes; _parse_time_range also accepts either bound alone.
         (
             f"/admin/jobs?tab=live&time_from={quote_plus(_BASE.isoformat())}"
             f"&time_to={quote_plus((_BASE + timedelta(hours=2)).isoformat())}",
@@ -970,12 +973,8 @@ async def test_jobs_list_filters_are_row_identical_on_hypertable(lab: _Lab) -> N
             van = await _walk(lab.vanilla.app, path)
             ht = await _walk(lab.ht.app, path)
         else:
-            # Page 1 only: the pagination macro (filter_qs) does not
-            # carry time_from/time_to, so the walk's page turns silently
-            # drop the window — a pre-existing UI quirk this differential
-            # refuses to launder (the window applies to the queried page;
-            # the engines agree page-by-page either way). The expectation
-            # is the window's top page, not the whole window.
+            # The dedicated chunk-boundary walk below covers every page of
+            # these windows; this matrix compares their first pages.
             van = _ordered_job_ids(await _html(lab.vanilla.app, path))
             ht = _ordered_job_ids(await _html(lab.ht.app, path))
             expected = expected[:50]
@@ -2852,13 +2851,10 @@ async def test_archive_keyset_walk_is_exact_across_chunk_boundaries(lab: _Lab) -
 
 
 async def test_archive_walk_carries_the_time_window_through_page_turns(lab: _Lab) -> None:
-    """Operator question: the render's own Next link drops the absolute
-    ``time_from``/``time_to`` window on page turn (the pagination
-    macro's known gap) — when the window IS carried through the cursor
-    URLs the server honors, does the keyset seam survive the filter
-    across chunk boundaries, with chunk exclusion eating no in-window
-    row? Walked to exhaustion on both engines against the Python
-    oracle, plus the count endpoint with the same windows."""
+    """Does the absolute ``time_from``/``time_to`` window survive the
+    keyset seam across chunk boundaries, with chunk exclusion eating no
+    in-window row? Walked to exhaustion on both engines against the
+    Python oracle, plus the count endpoint with the same windows."""
     planted = _boundary_rows()
     conn = await asyncpg.connect(lab.dsn)
     try:
@@ -2876,10 +2872,8 @@ async def test_archive_walk_carries_the_time_window_through_page_turns(lab: _Lab
         async def _windowed_walk(
             engine: _Engine, time_from: datetime, time_to: datetime
         ) -> list[str]:
-            """Walk the archive tab carrying the window through every
-            page turn: each turn's cursor is built from the row the
-            ordering just served (the exact values the rendered Next
-            link would carry, had the macro not dropped the window)."""
+            """Carry the window through every page turn, with each cursor
+            built from the row the ordering just served."""
             q_from = quote_plus(time_from.isoformat())
             q_to = quote_plus(time_to.isoformat())
             expected = _expected_archived_order(_window_rows(time_from, time_to))
@@ -3013,3 +3007,444 @@ async def test_missing_job_detail_renders_identically(lab: _Lab) -> None:
     resp_h = await _get(lab.ht.app, f"/admin/jobs/{ghost}")
     assert resp_v.status_code == resp_h.status_code == 404
     _diff("missing job 404 body", resp_v.text, resp_h.text)
+
+
+# ── 11. The assembled triage surface: error_class, worker liveness & detail ─
+
+#: How many failed rows the history-filter test plants to push the
+#: filtered walk (32 seeded rows: 15 live + 17 archived) past the 50-row
+#: page boundary.
+_HISTORY_FILTER_OVERFLOW_ROWS = 25
+
+
+def _live_rows_with_error_class(plan: _SeedPlan, error_class: str) -> list[_JobRow]:
+    """The seeded LIVE rows whose error_class is exactly *error_class*.
+
+    The seeder stamps every terminal census row (``WorkerCrashed`` for
+    the crashed one, ``ValueError`` for the rest) and the failed bulk
+    rows ``ValueError``; everything else carries no class."""
+    census_ids = set(plan.census.values())
+
+    def _seeded_class(r: _JobRow) -> str | None:
+        if r.id in census_ids:
+            if r.status not in _TERMINAL:
+                return None
+            return "WorkerCrashed" if r.status == "crashed" else "ValueError"
+        return "ValueError" if r.status == "failed" else None
+
+    return [r for r in _all_live_rows(plan) if _seeded_class(r) == error_class]
+
+
+def _archive_rows_with_error_class(plan: _SeedPlan, error_class: str) -> list[_JobRow]:
+    """The seeded archive rows whose error_class is exactly *error_class*.
+
+    The archive seed stamps ``ValueError`` on every failed row and no class
+    on any other, so any other class matches no archived row."""
+    if error_class != "ValueError":
+        return []
+    return [r for r in plan.archive if r.status == "failed"]
+
+
+async def test_jobs_error_class_filter_is_exact_and_row_identical(lab: _Lab) -> None:
+    """``/jobs?error_class=``: exact equality on both tabs — walked to
+    exhaustion, row-identical across engines, and blind to a near-miss
+    class a substring match would wrongly return."""
+    plan = lab.plan
+    near_miss = await _plant_live_jobs(
+        lab,
+        [
+            {
+                "status": "failed",
+                "created_at": _BASE + timedelta(days=3),
+                "started_at": _BASE + timedelta(days=3, minutes=1),
+                "finished_at": _BASE + timedelta(days=3, minutes=5),
+                "error_class": "ValueErrorInHandler",
+            }
+        ],
+    )
+    try:
+        expected_by_tab = {
+            "live": _expected_live_order(_live_rows_with_error_class(plan, "ValueError")),
+            "archived": _expected_archived_order(
+                _archive_rows_with_error_class(plan, "ValueError")
+            ),
+        }
+        for tab, expected in expected_by_tab.items():
+            path = f"/admin/jobs?tab={tab}&error_class=ValueError"
+            van = await _walk(lab.vanilla.app, path)
+            ht = await _walk(lab.ht.app, path)
+            _diff(f"error_class filter walk ({tab} tab)", van, ht)
+            assert ht == expected, f"the {tab} tab's error_class filter returned the wrong rows"
+            # Exact match, never a substring match: ValueErrorInHandler is
+            # not ValueError.
+            assert str(near_miss[0]) not in ht
+
+        # A class only one seeded row carries narrows to exactly it.
+        crashed = await _walk(lab.ht.app, "/admin/jobs?tab=live&error_class=WorkerCrashed")
+        assert crashed == [str(plan.census["crashed"])]
+
+        # The filter input carries the applied value back to the operator
+        # and the Error column badges the class (the page-1 failed rows).
+        html = await _html(lab.ht.app, "/admin/jobs?tab=live&error_class=ValueError")
+        assert 'value="ValueError"' in html
+        assert ">ValueError<" in html
+    finally:
+        await _cleanup_live_jobs(lab, near_miss)
+
+
+async def test_jobs_count_honors_error_class_and_refuses_unknown_params(lab: _Lab) -> None:
+    """``/jobs/count`` narrows by error_class exactly as the page's rows
+    do (the header's 'of N' must not lie), and refuses a parameter it
+    does not count with instead of silently answering the unfiltered
+    total."""
+    plan = lab.plan
+    shapes: list[tuple[str, int]] = [
+        (
+            "/admin/jobs/count?tab=live&error_class=ValueError",
+            len(_live_rows_with_error_class(plan, "ValueError")),
+        ),
+        (
+            "/admin/jobs/count?tab=archived&error_class=ValueError",
+            len(_archive_rows_with_error_class(plan, "ValueError")),
+        ),
+        ("/admin/jobs/count?tab=live&error_class=WorkerCrashed", 1),
+        ("/admin/jobs/count?tab=live&error_class=NoSuchClass", 0),
+    ]
+    for path, expected in shapes:
+        van = await _json(lab.vanilla.app, path)
+        ht = await _json(lab.ht.app, path)
+        _diff(f"count {path}", van, ht)
+        assert ht == {"count": expected}, f"count shape {path} is wrong on the hypertable"
+
+    # The fail-closed contract: an undeclared parameter (a mistyped
+    # filter, or the table-only live toggle) is a clean 400 on both
+    # engines, never a dropped one.
+    resp_v = await _get(
+        lab.vanilla.app,
+        "/admin/jobs/count",
+        params={"tab": "live", "error_class": "ValueError", "error_classs": "ValueError"},
+    )
+    resp_h = await _get(
+        lab.ht.app,
+        "/admin/jobs/count",
+        params={"tab": "live", "error_class": "ValueError", "error_classs": "ValueError"},
+    )
+    assert resp_v.status_code == resp_h.status_code == 400
+    _diff("count unknown-param 400 body", resp_v.text, resp_h.text)
+
+
+async def test_history_error_class_filter_facet_and_page_turns(lab: _Lab) -> None:
+    """``/history?error_class=``: the exact-match filter narrows the union
+    walk and its summary identically on both engines, the bounded facet
+    suggests the classes the fleet actually recorded, and a page turn
+    carries the filter through (proven past the 50-row page boundary)."""
+    plan = lab.plan
+    # The seeded filtered population is 32 rows — inside one page — so the
+    # filter-carrying page turn is proven by planting enough failed rows
+    # to push the filtered walk past the 50-row page boundary.
+    planted_specs = [
+        {
+            "status": "failed",
+            "created_at": _BASE + timedelta(days=3, minutes=i),
+            "started_at": _BASE + timedelta(days=3, minutes=i, seconds=10),
+            "finished_at": _BASE + timedelta(days=3, minutes=i, seconds=20),
+            "error_class": "ValueError",
+        }
+        for i in range(_HISTORY_FILTER_OVERFLOW_ROWS)
+    ]
+    planted = await _plant_live_jobs(lab, planted_specs)
+    planted_rows = [
+        _JobRow(
+            id=jid,
+            actor="mutation_probe",
+            queue="bulk",
+            status="failed",
+            created_at=spec["created_at"],
+            finished_at=spec["finished_at"],
+        )
+        for jid, spec in zip(planted, planted_specs, strict=True)
+    ]
+    try:
+        filtered_rows = [
+            *_archive_rows_with_error_class(plan, "ValueError"),
+            *_live_rows_with_error_class(plan, "ValueError"),
+            *planted_rows,
+        ]
+        expected = _expected_history_order(filtered_rows)
+        path = "/admin/history?error_class=ValueError"
+        van = await _walk(lab.vanilla.app, path)
+        ht = await _walk(lab.ht.app, path)
+        _diff("history error_class walk", van, ht)
+        assert ht == expected
+        # The planted rows pushed the filtered walk past the page boundary.
+        assert len(ht) > 50
+
+        # The one WorkerCrashed row is the class's entire result.
+        crashed = await _walk(lab.ht.app, "/admin/history?error_class=WorkerCrashed")
+        assert crashed == [str(plan.census["crashed"])]
+
+        # The bounded facet fills the suggestion datalist with the classes
+        # the seed recorded (membership, not exhaustiveness: the facet is a
+        # 30s-cached suggestion list, never the filter's source of truth).
+        html = await _html(lab.ht.app, "/admin/history")
+        assert '<datalist id="history-error-class-options">' in html
+        for cls in ("ValueError", "WorkerCrashed"):
+            assert f'<option value="{cls}"></option>' in html
+
+        # A page turn preserves the filter: the rendered Next link of the
+        # filtered first page carries the error_class parameter, and the
+        # summary metrics count the filtered set, not the unfiltered total.
+        first = await _html(lab.ht.app, path)
+        next_href = _next_link(first)
+        assert next_href is not None, "the filtered walk must paginate"
+        assert "error_class=ValueError" in next_href
+        total = str(len(ht))
+        assert re.search(rf">Total</dt>\s*<dd[^>]*>{total}</dd>", first), (
+            "the summary's total must count the filtered set"
+        )
+        failed_total = sum(1 for r in filtered_rows if r.status == "failed")
+        assert re.search(rf">failed</dt>\s*<dd[^>]*>{failed_total}</dd>", first), (
+            "the per-status counts must agree with the filtered set"
+        )
+
+        # The fail-closed contract: an undeclared parameter is refused, and
+        # identically so across engines.
+        resp_v = await _get(
+            lab.vanilla.app, "/admin/history", params={"error_class": "x", "bogus": "1"}
+        )
+        resp_h = await _get(lab.ht.app, "/admin/history", params={"error_class": "x", "bogus": "1"})
+        assert resp_v.status_code == resp_h.status_code == 400
+        _diff("history unknown-param 400 body", resp_v.text, resp_h.text)
+    finally:
+        await _cleanup_live_jobs(lab, planted)
+
+
+async def _plant_workers(lab: _Lab, workers: list[dict[str, Any]]) -> list[uuid.UUID]:
+    """Insert worker rows IDENTICALLY on both engines; returns the
+    residue key (the ids to clean up)."""
+    ids = [new_uuid() for _ in workers]
+    conn = await asyncpg.connect(lab.dsn)
+    try:
+        for engine in (lab.vanilla, lab.ht):
+            await conn.executemany(
+                f'''INSERT INTO "{engine.schema}".workers (id, hostname, pid, queues,
+                    started_at, last_seen_at, metadata)
+                VALUES ($1, $2, $3, $4::text[], $5, $6, $7::jsonb)''',
+                [
+                    (
+                        wid,
+                        spec["hostname"],
+                        spec["pid"],
+                        spec["queues"],
+                        spec["last_seen_at"],
+                        spec["last_seen_at"],
+                        json.dumps(spec.get("metadata", {})),
+                    )
+                    for wid, spec in zip(ids, workers, strict=True)
+                ],
+            )
+    finally:
+        await conn.close()
+    return ids
+
+
+async def _cleanup_workers(lab: _Lab, ids: list[uuid.UUID]) -> None:
+    """Remove planted worker rows from both engines (the attempts that
+    referenced them were deleted by their own planter first)."""
+    if not ids:
+        return
+    conn = await asyncpg.connect(lab.dsn)
+    try:
+        for engine in (lab.vanilla, lab.ht):
+            await conn.execute(f'DELETE FROM "{engine.schema}".workers WHERE id = ANY($1)', ids)
+    finally:
+        await conn.close()
+
+
+async def _plant_triage_fleet(lab: _Lab) -> tuple[uuid.UUID, uuid.UUID]:
+    """A worker, the running job its lease holds (attempt 2 in flight,
+    after attempt 1 failed), and that finished first attempt — inserted
+    IDENTICALLY on both engines (the differential's premise). Returns
+    ``(worker_id, job_id)`` as the residue key."""
+    seen = datetime.now(UTC)
+    (worker_id,) = await _plant_workers(
+        lab,
+        [{"hostname": "triage-fleet", "pid": 210, "queues": ["bulk"], "last_seen_at": seen}],
+    )
+    job_id = new_job_id()
+    attempt_started = seen - timedelta(minutes=5)
+    attempt_finished = attempt_started + timedelta(seconds=1, microseconds=500000)
+    conn = await asyncpg.connect(lab.dsn)
+    try:
+        for engine in (lab.vanilla, lab.ht):
+            await conn.execute(
+                f'''INSERT INTO "{engine.schema}".jobs (id, actor, queue, payload,
+                    max_attempts, retry_kind, status, attempt, created_at, scheduled_at,
+                    started_at, locked_by_worker, lock_expires_at)
+                VALUES ($1, 'triage_actor', 'bulk', '{{"v":1}}'::jsonb, 3, 'transient',
+                    'running', 2, $2, $2, $2, $3, $4)''',
+                job_id,
+                seen,
+                worker_id,
+                seen + timedelta(minutes=10),
+            )
+            await conn.execute(
+                f'''INSERT INTO "{engine.schema}".job_attempts (job_id, attempt,
+                    started_at, finished_at, outcome, error_class, duration_ms, worker_id)
+                VALUES ($1, 1, $2, $3, 'failed', 'ValueError', 1500, $4)''',
+                job_id,
+                attempt_started,
+                attempt_finished,
+                worker_id,
+            )
+    finally:
+        await conn.close()
+    return worker_id, job_id
+
+
+async def _cleanup_triage_fleet(lab: _Lab, worker_id: uuid.UUID, job_id: uuid.UUID) -> None:
+    """Remove the planted fleet: the attempt first, then the job, then
+    the worker — children before the rows their FKs reference."""
+    conn = await asyncpg.connect(lab.dsn)
+    try:
+        for engine in (lab.vanilla, lab.ht):
+            await conn.execute(
+                f'DELETE FROM "{engine.schema}".job_attempts WHERE job_id = $1', job_id
+            )
+            await conn.execute(f'DELETE FROM "{engine.schema}".jobs WHERE id = $1', job_id)
+    finally:
+        await conn.close()
+    await _cleanup_workers(lab, [worker_id])
+
+
+def _worker_row(html: str, hostname: str) -> str:
+    """The ``<tr>`` the workers overview renders for *hostname*.
+
+    The liveness verdicts are read off the row they belong to: a page-wide
+    badge check passes on an inverted or mis-windowed predicate, because a
+    fleet holding both a fresh and a silent worker renders both words
+    either way."""
+    rows = [r for r in re.findall(r"<tr[^>]*>.*?</tr>", html, re.S) if f">{hostname}</a>" in r]
+    assert len(rows) == 1, f"expected exactly one workers row for {hostname}, got {len(rows)}"
+    return rows[0]
+
+
+async def test_workers_liveness_badges_are_the_server_verdict(lab: _Lab) -> None:
+    """The Liveness badge is PostgreSQL's statement_timestamp() verdict on
+    ``last_seen_at`` against the liveness window — not the admin process's
+    clock — so a freshly-seen worker and a long-silent one render Live and
+    Stale identically on both engines, and each hostname links to its page."""
+    now = datetime.now(UTC)
+    ids = await _plant_workers(
+        lab,
+        [
+            {"hostname": "triage-live", "pid": 201, "queues": ["bulk"], "last_seen_at": now},
+            {"hostname": "triage-stale", "pid": 202, "queues": ["bulk"], "last_seen_at": _BASE},
+        ],
+    )
+    try:
+        for engine in (lab.vanilla, lab.ht):
+            html = await _html(engine.app, "/admin/workers")
+            # Each verdict on its own row, with the other word absent from
+            # it: the badge carries its state as visible text, never colour
+            # alone, so the row is what says which worker is which.
+            for hostname, verdict, contradicted in (
+                ("triage-live", "Live", "Stale"),
+                ("triage-stale", "Stale", "Live"),
+            ):
+                row = _worker_row(html, hostname)
+                assert re.search(rf">\s*{verdict}\s*<", row), (
+                    f"{engine.schema}: {hostname} rendered no {verdict} badge"
+                )
+                assert not re.search(rf">\s*{contradicted}\s*<", row), (
+                    f"{engine.schema}: {hostname} rendered {contradicted} too"
+                )
+            for wid in ids:
+                assert f'href="/admin/workers/{wid}"' in html
+    finally:
+        await _cleanup_workers(lab, ids)
+
+
+async def test_worker_detail_running_jobs_and_live_attempts_on_hypertable(
+    lab: _Lab,
+) -> None:
+    """The detail page's two bounded reads on the converted schema: the
+    running rows the worker holds and its freshest live ``job_attempts``
+    — fact-identical across engines, honest that the archive's attempts
+    are not part of the list."""
+    worker_id, job_id = await _plant_triage_fleet(lab)
+    try:
+        pages = [
+            await _html(engine.app, f"/admin/workers/{worker_id}")
+            for engine in (lab.vanilla, lab.ht)
+        ]
+        for html in pages:
+            assert "triage-fleet" in html
+            assert re.search(r">\s*Live\s*<", html)
+            # The running job links back to its job page...
+            assert f'href="/admin/jobs/{job_id}"' in html
+            # ...and the recent-attempts section says what it is.
+            assert "job_attempts" in html
+        # Fact-level differential: both engines link exactly the same job
+        # population (the running row and the attempt row share one id).
+        van_job_links = _ordered_job_ids(pages[0])
+        ht_job_links = _ordered_job_ids(pages[1])
+        _diff("worker detail job links", van_job_links, ht_job_links)
+        assert str(job_id) in ht_job_links
+    finally:
+        await _cleanup_triage_fleet(lab, worker_id, job_id)
+
+
+async def test_worker_detail_error_contracts_on_hypertable(lab: _Lab) -> None:
+    """The detail route's error contracts, identical across engines: a
+    valid UUID with no workers row (a lease reference whose worker was
+    pruned) is an honest 404 naming why, a malformed UUID is a 422, and
+    an undeclared query parameter is a clean 400."""
+    ghost = new_uuid()
+    resp_v = await _get(lab.vanilla.app, f"/admin/workers/{ghost}")
+    resp_h = await _get(lab.ht.app, f"/admin/workers/{ghost}")
+    assert resp_v.status_code == resp_h.status_code == 404
+    _diff("worker detail 404 body", resp_v.text, resp_h.text)
+    assert "stale lease reference" in resp_h.text
+
+    resp_v = await _get(lab.vanilla.app, "/admin/workers/not-a-uuid")
+    resp_h = await _get(lab.ht.app, "/admin/workers/not-a-uuid")
+    assert resp_v.status_code == resp_h.status_code == 422
+    _diff("worker detail 422 body", resp_v.text, resp_h.text)
+
+    resp_v = await _get(lab.vanilla.app, f"/admin/workers/{ghost}", params={"bogus": "1"})
+    resp_h = await _get(lab.ht.app, f"/admin/workers/{ghost}", params={"bogus": "1"})
+    assert resp_v.status_code == resp_h.status_code == 400
+    _diff("worker detail unknown-param 400 body", resp_v.text, resp_h.text)
+
+
+async def test_triage_navigation_links_resolve_under_base_path(lab: _Lab) -> None:
+    """The operator's journey through the mounted ``base_path``: a running
+    job's lease on /jobs names its holder, the holder's page names the job
+    back (running row and attempt row), and the job page links the worker
+    again — every hop an absolute URL inside the mount prefix."""
+    worker_id, job_id = await _plant_triage_fleet(lab)
+    try:
+        worker_href = f"/admin/workers/{worker_id}"
+        job_href = f"/admin/jobs/{job_id}"
+
+        jobs_html = await _html(lab.ht.app, "/admin/jobs?tab=live")
+        assert worker_href in jobs_html, "the lease cell must link its holding worker"
+
+        worker_html = await _html(lab.ht.app, worker_href)
+        assert worker_html.count(job_href) >= 2, (
+            "the worker page must link the job from both its running row and its attempt row"
+        )
+
+        job_html = await _html(lab.ht.app, job_href)
+        assert worker_href in job_html, "the job page must link its locking worker back"
+
+        for html in (jobs_html, worker_html, job_html):
+            stray = [
+                h
+                for h in re.findall(r'href="(/[^"#]*)"', html)
+                if not h.startswith("/admin/") and not h.startswith("//")
+            ]
+            assert stray == [], f"a hop left the mount prefix: {stray}"
+    finally:
+        await _cleanup_triage_fleet(lab, worker_id, job_id)

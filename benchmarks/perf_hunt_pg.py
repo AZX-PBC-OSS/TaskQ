@@ -291,6 +291,7 @@ async def measure_admin(
                 statuses,
                 None,
                 None,
+                None,
             )
             times.add("admin.history page[50, union]", time.perf_counter() - t0)
 
@@ -299,6 +300,7 @@ async def measure_admin(
             await pool.fetch(
                 admin_history._SUMMARY_SQL.format(schema=schema),  # pyright: ignore[reportPrivateUsage]
                 statuses,
+                None,
                 None,
                 None,
             )

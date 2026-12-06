@@ -835,8 +835,8 @@ def _error_wants_html(request: Request, base_path: str) -> bool:
     """True when *request* is an operator (browser) hit on an admin page.
 
     The API-ish routes the admin surface itself ships (the progress
-    bridge under ``/api/``, the ``/jobs/count`` feed the header wires to,
-    the SSE endpoints) always answer JSON - a script's error must stay
+    bridge under ``/api/``, the ``/jobs/count`` JSON endpoint, the SSE
+    endpoints) always answer JSON - a script's error must stay
     machine-readable. Outside the admin base path the host's own error
     handling stands.
     """

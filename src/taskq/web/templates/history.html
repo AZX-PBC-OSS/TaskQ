@@ -3,6 +3,14 @@
 {% from "_partials/table.html" import styled_table, table_header, table_body, table_row %}
 {% from "_partials/job_card.html" import status_badge, duration_fmt, attempt_budget, timestamp_cell %}
 
+{# Every page turn carries the same filter state; one definition so a filter
+   added to the page cannot be dropped by one of the two links. A cursor keys
+   into a result set, so a turn that dropped error_class would serve rows
+   outside the operator's ask while looking like the next page of it. The
+   names match the query parameters exactly, so urlencode is the only
+   transformation they get. #}
+{% macro filter_qs() %}{% for s in statuses %}&status={{ s | urlencode }}{% endfor %}{% if actor_filter %}&actor={{ actor_filter | urlencode }}{% endif %}{% if queue_filter %}&queue={{ queue_filter | urlencode }}{% endif %}{% if error_class_filter %}&error_class={{ error_class_filter | urlencode }}{% endif %}{% endmacro %}
+
 {% block title %}History — TaskQ Admin{% endblock %}
 
 {% block content %}
@@ -38,8 +46,8 @@
     <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-3">
         <form method="GET" action="{{ base_path }}/history" class="flex flex-wrap gap-2 items-end">
             <div class="min-w-[140px]">
-                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Status</label>
-                <select name="status" multiple size="{{ 4 if all_statuses | length > 4 else all_statuses | length }}"
+                <label for="history-filter-status" class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Status</label>
+                <select id="history-filter-status" name="status" multiple size="{{ 4 if all_statuses | length > 4 else all_statuses | length }}"
                         class="w-full px-2.5 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none">
                     {% for s in all_statuses %}
                     <option value="{{ s }}"{% if s in statuses %} selected{% endif %}>{{ s }}</option>
@@ -47,14 +55,28 @@
                 </select>
             </div>
             <div class="flex-1 min-w-[140px]">
-                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Actor</label>
-                <input type="text" name="actor" value="{{ actor_filter or '' }}" placeholder="e.g. send_email"
+                <label for="history-filter-actor" class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Actor</label>
+                <input type="text" id="history-filter-actor" name="actor" value="{{ actor_filter or '' }}" placeholder="e.g. send_email"
                        class="w-full px-2.5 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none">
             </div>
             <div class="flex-1 min-w-[120px]">
-                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Queue</label>
-                <input type="text" name="queue" value="{{ queue_filter or '' }}" placeholder="e.g. default"
+                <label for="history-filter-queue" class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Queue</label>
+                <input type="text" id="history-filter-queue" name="queue" value="{{ queue_filter or '' }}" placeholder="e.g. default"
                        class="w-full px-2.5 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none">
+            </div>
+            {# Exact equality, never a substring: triage names the whole
+               classifier label, and an ILIKE would answer with rows the
+               operator did not ask for. The datalist suggests the classes
+               actually recorded (the bounded facet) while still accepting any
+               exact class typed by hand. #}
+            <div class="flex-1 min-w-[140px]">
+                <label for="history-filter-error-class" class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Error class</label>
+                <input type="text" id="history-filter-error-class" name="error_class" value="{{ error_class_filter or '' }}"
+                       maxlength="128" list="history-error-class-options" placeholder="exact, e.g. ValueError"
+                       class="w-full px-2.5 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none">
+                <datalist id="history-error-class-options">
+                    {% for cls in error_class_facet | default([]) %}<option value="{{ cls }}"></option>{% endfor %}
+                </datalist>
             </div>
             <div class="flex gap-2">
                 <button type="submit"
@@ -71,7 +93,7 @@
 
     {% if jobs %}
     {% call styled_table() %}
-        {{ table_header(["ID", "Actor", "Queue", "Status", "Enqueued", "Started", "Finished", "Duration", "Attempt", "Source"]) }}
+        {{ table_header(["ID", "Actor", "Queue", "Status", "Error", "Enqueued", "Started", "Finished", "Duration", "Attempt", "Source"]) }}
         {% call table_body() %}
         {% for job in jobs %}
             {% call table_row() %}
@@ -82,6 +104,16 @@
                 <td class="px-4 py-2.5 font-medium max-w-[150px] truncate" title="{{ job.actor }}">{{ job.actor }}</td>
                 <td class="px-4 py-2.5 max-w-[120px] truncate" title="{{ job.queue }}">{{ job.queue }}</td>
                 <td class="px-4 py-2.5">{{ status_badge(job.status) }}</td>
+                {# The triage signal beside the status it explains: the classifier
+                   name, escaped like every other cell value, or the muted dash
+                   when the row recorded none. #}
+                <td class="px-4 py-2.5 max-w-[150px] truncate">
+                    {% if job.error_class %}
+                    <span class="font-mono text-xs inline-flex items-center px-1.5 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300" title="{{ job.error_class }}">{{ job.error_class }}</span>
+                    {% else %}
+                    <span class="text-xs text-slate-400">—</span>
+                    {% endif %}
+                </td>
                 <td class="px-4 py-2.5 text-xs whitespace-nowrap">{{ timestamp_cell(job.created_at) }}</td>
                 <td class="px-4 py-2.5 text-xs whitespace-nowrap">{{ timestamp_cell(job.started_at) }}</td>
                 <td class="px-4 py-2.5 text-xs whitespace-nowrap">{{ timestamp_cell(job.finished_at) }}</td>
@@ -108,7 +140,7 @@
            (cursor_dir=prev); Next continues down it. #}
         <div>
             {% if has_prev %}
-            <a href="{{ base_path }}/history?{% for s in statuses %}status={{ s|urlencode }}&{% endfor %}{% if actor_filter %}actor={{ actor_filter|urlencode }}&{% endif %}{% if queue_filter %}queue={{ queue_filter|urlencode }}&{% endif %}cursor_at={{ prev_cursor_at|urlencode }}&cursor_created={{ prev_cursor_created|urlencode }}&cursor_id={{ prev_cursor_id|urlencode }}&cursor_dir=prev"
+            <a href="{{ base_path }}/history?cursor_at={{ prev_cursor_at|urlencode }}&cursor_created={{ prev_cursor_created|urlencode }}&cursor_id={{ prev_cursor_id|urlencode }}&cursor_dir=prev{{ filter_qs() }}"
                class="inline-flex items-center gap-1 px-3 py-1.5 text-sm font-medium border border-slate-300 dark:border-slate-600 rounded-md text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">
                 <i data-lucide="chevron-left" class="w-3.5 h-3.5"></i> Previous
             </a>
@@ -121,7 +153,7 @@
         </div>
         <div>
             {% if has_next %}
-            <a href="{{ base_path }}/history?{% for s in statuses %}status={{ s|urlencode }}&{% endfor %}{% if actor_filter %}actor={{ actor_filter|urlencode }}&{% endif %}{% if queue_filter %}queue={{ queue_filter|urlencode }}&{% endif %}cursor_at={{ next_cursor_at|urlencode }}&cursor_created={{ next_cursor_created|urlencode }}&cursor_id={{ next_cursor_id|urlencode }}"
+            <a href="{{ base_path }}/history?cursor_at={{ next_cursor_at|urlencode }}&cursor_created={{ next_cursor_created|urlencode }}&cursor_id={{ next_cursor_id|urlencode }}{{ filter_qs() }}"
                class="inline-flex items-center gap-1 px-3 py-1.5 text-sm font-medium border border-slate-300 dark:border-slate-600 rounded-md text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">
                 Next page <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
             </a>

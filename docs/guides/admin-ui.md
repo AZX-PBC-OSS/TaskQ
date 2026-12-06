@@ -386,10 +386,11 @@ The page also carries the queue's **capacity section** (`#queue-capacity`): the 
 | `status` | No (default `pending`) | Filter by job status. |
 | `cursor_at` | No | ISO 8601 timestamp cursor for the next page. Must be provided together with `cursor_id`. |
 | `cursor_id` | No | UUID cursor for the next page. Must be provided together with `cursor_at`. |
+| `cursor_dir` | No | `next` (default) or `prev`: a `prev` turn walks from the cursor back toward the top of the display order. |
 
 Returns `400` if `status` is not an allowed value, if only one of `cursor_at` / `cursor_id` is provided, or if the request carries a query parameter the page does not declare (the declared set is exactly the table above).
 
-**The undeclared-filter contract.** FastAPI silently drops query parameters a route does not declare, so a mistyped filter (`actr=` for `actor=`) would render the page 200-unfiltered — the ask ignored without a word. The jobs list, the queues overview, the queue detail page, and the batches pages refuse instead: any query parameter outside the route's declared set is a `400` naming the offending key and what the route accepts. A bookmarked URL or integration carrying an undeclared parameter receives the `400`; remove the stale parameter from the URL.
+**The undeclared-filter contract.** FastAPI silently drops query parameters a route does not declare, so a mistyped filter (`actr=` for `actor=`) would render the page 200-unfiltered — the ask ignored without a word. The routes that share this contract — including the jobs list and count, history page, queues overview and detail, batches pages, and workers overview and detail — refuse instead: any query parameter outside the route's declared set is a `400` naming the offending key and what the route accepts. A bookmarked URL or integration carrying an undeclared parameter receives the `400`; remove the stale parameter from the URL.
 
 ### `POST /admin/queues/{queue}/pause`
 
@@ -431,31 +432,42 @@ Read `docs/guides/insights.md` for each metric's confounds (wait-per-attempt sem
 
 ### `GET /admin/history`
 
-Historical job list. Shows completed (terminal) jobs from both the live `jobs` table (not yet pruned) and the `jobs_archive` table (already pruned). Rows are ordered most-recent-first by `finished_at`. Results are paginated at 50 rows using keyset pagination on `(finished_at DESC, id DESC)`.
+Historical job list. Shows completed (terminal) jobs from both the live `jobs` table (not yet pruned) and the `jobs_archive` table (already pruned). Rows are ordered newest-first by the walk's sort key `(COALESCE(finished_at, '9999-12-31 23:59:59+00') DESC, created_at DESC, id DESC)` — a row with no `finished_at` sorts to the top of the walk under the COALESCE ceiling rather than sitting on the far side of a seam the cursor could not describe. Results are paginated at 50 rows using keyset pagination on that same three-column tuple.
 
 A metrics bar at the top of the page shows the total result count (capped at "1000+" for large result sets), per-status counts, and the overall success rate for the filtered result set.
+
+The **Error** column carries the job's `error_class` as a monospace badge (`—` when the row has none). The `error_class` filter is exact equality on that class, never a substring match: `?error_class=ValueError` must not return `ValueErrorInHandler`. The filter field suggests the classes the fleet actually recorded through a bounded facet (up to 50 candidates from each of the archive and live tables, capped at 50 overall, refreshed at most once every 30 seconds and shared by every render in that window); a failed facet read degrades to no suggestions, and the exact-match filter keeps working from a typed class. The filter rides both page-turn links.
 
 **Query parameters:**
 
 | Parameter | Required | Description |
 |---|---|---|
-| `status` | No (default: all terminal) | Filter by one or more terminal statuses. Repeatable: `?status=succeeded&status=failed`. Allowed values: `succeeded`, `failed`, `cancelled`, `crashed`, `abandoned`. |
+| `status` | No (default: all terminal) | Filter by status. Repeatable: `?status=succeeded&status=failed`. The closed set is the eight job statuses and the page's filter offers all eight; the default selection is the five terminal ones (`succeeded`, `failed`, `cancelled`, `crashed`, `abandoned`). A non-terminal value matches the live table's not-yet-terminal rows — `jobs_archive` holds terminal rows only. |
 | `actor` | No | Substring match on actor name (case-insensitive `ILIKE '%...%'`), the same match the jobs page applies. |
 | `queue` | No | Exact match on queue name. |
-| `cursor_at` | No | ISO 8601 timestamp cursor for the next page. Must be provided together with `cursor_id`. |
-| `cursor_id` | No | UUID cursor for the next page. Must be provided together with `cursor_at`. |
+| `error_class` | No | Exact match on the job's `error_class`. Blank means no filter; over 128 characters is `422`. |
+| `cursor_at` | No | ISO 8601 `finished_at` cursor for the page turn (the `__NULL__` sentinel for a row with no `finished_at`). All three cursor parameters must be provided together. |
+| `cursor_created` | No | ISO 8601 `created_at` cursor — the sort key's middle column. |
+| `cursor_id` | No | UUID cursor — the sort key's final tie-breaker. |
+| `cursor_dir` | No | `next` (default) or `prev`: a `prev` turn walks from the cursor back toward the top of the display order. |
 
-Returns `400` if a `status` value is not a terminal status, or if only one of `cursor_at` / `cursor_id` is provided.
+Returns `400` if a `status` value is not one of the eight job statuses, if the three cursor parameters are not all provided together, if a cursor value does not parse, or if any query parameter the page does not declare is present — a filter the page does not declare is refused, never silently ignored.
 
 Archived rows (from `jobs_archive`) are shown with an "archived" badge in the Source column. Still-live terminal rows (not yet pruned from `jobs`) are shown as "live".
 
 ### `GET /admin/jobs`
 
-Job listing page with "Live Jobs" and "Archived" tabs. Supports filtering by status (multi-select), actor (substring match), queue, time range, identity key, fairness key, free-text search (matches job ID or actor), and tags. Results are paginated at 50 rows using keyset pagination and can be sorted by created_at, started_at, actor, queue, status, or attempt. HTMX partial refreshes update the table without a full page reload. The table is polled at `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` whenever the Live Jobs tab is open; with the live toggle on, an SSE stream (`/admin/sse/jobs`, PG `LISTEN` on the schema's events channel) additionally brings a refresh forward the moment an event arrives. The events channel carries only the running-job cancel fast-path today; terminal writes and dispatch do not NOTIFY it, which is why polling stays the source of truth and SSE is an accelerator, never a replacement.
+Job listing page with "Live Jobs" and "Archived" tabs. Supports filtering by status (multi-select), actor (substring match), queue, error class (exact match), time range, identity key, fairness key, free-text search (matches job ID or actor), and tags. Results are paginated at 50 rows using keyset pagination and can be sorted by created_at, started_at, actor, queue, status, or attempt. HTMX partial refreshes update the table without a full page reload. The table is polled at `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` whenever the Live Jobs tab is open; with the live toggle on, an SSE stream (`/admin/sse/jobs`, PG `LISTEN` on the schema's events channel) additionally brings a refresh forward the moment an event arrives. The events channel carries only the running-job cancel fast-path today; terminal writes and dispatch do not NOTIFY it, which is why polling stays the source of truth and SSE is an accelerator, never a replacement.
 
 Sorting by `started_at` ascending together with a `status=running` filter is the "running longest" view: the jobs that have held a worker the longest come first. `started_at` is NULL for jobs that have not started, and those rows sort last in both directions (NULLS LAST) so paging through live rows is never interrupted by the not-yet-started tail.
 
 The **Duration** column carries a live twin for exactly that view: a running row has no `finished_at`, so its settled `duration_ms` is NULL while it runs; the cell renders `running_for_ms` instead, the elapsed span since `started_at` computed by the database at render time (`clock_timestamp() - started_at`, the same single-arbiter shape the lease column uses; a Python-clock span would skew by the admin process's offset from the database clock). The live span renders amber with a "still running" tooltip so it cannot be misread as a settled duration, and disappears the row transitions terminal, where `duration_ms` takes over. Because the value is computed server-side on each request, both refresh modes (polling and the SSE-accelerated refresh) re-render it through the same table partial, as fresh as the last refresh.
+
+The **Lease** column (live tab) names the worker holding a running row's lease, and that worker id links to `/workers/{worker_id}`. A lease already past renders the `expired` badge with the full holder in the tooltip, so the zombie-running shape (running row, lease past) reads as expired rather than as a healthy running job; rows with a cancel in flight are carved out of that verdict, as the reclaim sweep carves them. A lease whose locking worker id is absent renders the plain unknown marker instead of a link built from an empty value.
+
+The **Error** column carries the job's `error_class` as a monospace badge beside its status (`—` when the row has recorded no error), so a failure class is visible while the row is still live and after it is archived. The filter is exact equality on that class, never a substring match: `?error_class=ValueError` must not return `ValueErrorInHandler`. The list query selects `error_class` and never `error_message`/`error_traceback`, so triage never drags a job's (unbounded, possibly TOASTed) error text out of the database. The filter rides the sort headers and the Next/Previous links, and so does a page turn of the live poll.
+
+The header's "Showing 1–N of M results" counts the filtered set: `M` is the server's own total for the exact filters that produced the table below, carried on the swapped table fragment itself (`data-total` on `#job-table-container`) and re-read by the page's JS on every swap and poll — never a second count request that could race the swap or describe a different filter set. A visually hidden `role="status"` `aria-live="polite"` region beside it announces the new range once per operator-initiated swap (filter, tab, pagination, sort); the background live poll updates the visible counter silently so a busy queue does not chatter at screen readers. Operator-initiated pagination and sort swaps also move keyboard focus to the start of the swapped table (`#job-table-container` carries `tabindex="-1"`), where a background refresh never steals it.
 
 **Query parameters (selected):**
 
@@ -465,6 +477,7 @@ The **Duration** column carries a live twin for exactly that view: a running row
 | `status` | all (live) or terminal (archived) | Repeatable status filter: `?status=pending&status=running`. |
 | `actor` | n/a | Substring match on actor name (ILIKE). |
 | `queue` | n/a | Exact match on queue name. |
+| `error_class` | n/a | Exact match on the job's `error_class` (ignores rows with no class). Blank means no filter; over 128 characters is `422`. |
 | `sort` / `order` | `created_at` / `desc` | Sort column and direction. |
 | `cursor_at` / `cursor_id` | n/a | Keyset pagination cursor (both required together). |
 
@@ -477,6 +490,8 @@ If the job has already been pruned to `jobs_archive`, the page loads from the ar
 **The event log of an archived job is empty by design, and the page says so honestly.** The archive sweep moves the job row to `jobs_archive` and deletes it from the live table; `job_events.job_id` references `jobs` with `ON DELETE CASCADE` and there is no `job_events_archive`, so the move removes the job's event rows with it. The archived page renders the ledger read like the live page does (so it will render events the day an event archive exists) and, when the ledger comes back empty — the only state production reaches — says the history was removed at archive rather than "No events recorded.", which would misread as the job never emitted any.
 
 The job detail page includes a **Cancel** button (for non-terminal jobs) and a **Retry** button (for jobs in any terminal state: `succeeded`, `failed`, `cancelled`, `crashed`, or `abandoned`). Both are CSRF-protected POST forms guarded by a browser `confirm()` dialog, so a double-click or stray Enter cannot fire the write. The forms render only when the deployment can serve them: with `admin_actions_enabled` `false` (the default) the page renders the disabled-actions banner and no forms; with no Backend on the bundle the backend-mediated forms are hidden the same way. On a disabled deployment a direct POST still answers the actionable `403` naming the setting.
+
+The Job State section's **Locked By Worker** value and each attempt row's **Worker** cell link to that worker's page (`/workers/{worker_id}`). A job with no locking worker and an attempt whose worker reference was cleared (the `job_attempts` foreign key is `ON DELETE SET NULL`) render the dash every empty cell uses, so an absent reference never leaves a link to nowhere.
 
 **A non-terminal workflow row renders no Cancel button.** Its cancel belongs to the run, not the node, so the button is replaced by a run-door panel naming the workflow run, its page link, and both doors that do own the cancel (`taskq flows cancel <run_id>` and `POST /api/runs/<run_id>/cancel`), with the workflow page link and `POST` path prefixed by the admin `base_path` when the router is mounted under one. A vanilla job whose `metadata` happens to carry a `flow_id` (with no `step_key`) still gets the ordinary form.
 
@@ -493,11 +508,16 @@ Puts a job that has come to rest back to `pending` via `backend.retry_job`, allo
 ### `GET /admin/jobs/count`
 
 Returns `{"count": <int>}` for the given `tab` (`live` or `archived`) and the same filter
-query params as `GET /admin/jobs` (`status`, `actor`, `queue`,
+query params as `GET /admin/jobs` (`status`, `actor`, `queue`, `error_class`,
 `time_range`/`time_from`/`time_to`, `identity_key`, `fairness_key`, `search`, `tags`) —
-the jobs page's header ("Showing 1–N of M results") counts against this route from the
-same filter parse the page's rows come from, and the page's own JS re-fetches it on every
-poll and filter submit.
+the same filter parse the page's rows come from, so a scripted reader of this
+route always sees the number the jobs page's header shows. The page itself
+does not poll this route: the header's "Showing 1–N of M results" reads the
+filtered total the server already computed for the table fragment it renders
+(the `data-total` attribute on `#job-table-container`), refreshed on every
+swap and poll from that same fragment. Like the page, the route refuses any
+parameter it does not count with (`400`) — the jobs page's table-only live
+toggle is not a filter and is refused here.
 
 ### `GET /admin/api/history/stats`
 
@@ -535,11 +555,25 @@ Duration percentiles are derived from the attempt rows' `duration_ms` via `perce
 
 Workers overview. Lists all rows from the `workers` table ordered by `last_seen_at DESC`, with an `is_leader` flag computed by a LEFT JOIN on `maintenance_leader`, and a **Running / Max** column: the count of `jobs` rows in `status = 'running'` locked by that worker (one index seek per worker over `jobs_locked_by_worker_running_idx`, the same population the `taskq.worker.active_jobs` metric counts per process) against the `max_concurrency` the worker registered in its row metadata. Amber when the worker is at capacity; a dash when an older registration carried no capacity. Reserved-but-unclaimed capacity (rate-limit slots, in-flight dispatch probes) is in neither number.
 
+The **Liveness** column is the server's verdict on the worker's own heartbeat: `Live` when `last_seen_at` falls inside the `TASKQ_ADMIN_WORKER_LIVENESS_SECONDS` window, `Stale` otherwise. Both the comparison and the age are computed by PostgreSQL (`statement_timestamp()` against the stored `last_seen_at`), the same single-arbiter shape the queues page's live-worker census uses, so the page, the orphan banner and the stranded-jobs detector agree on which workers count as alive — and an admin process whose clock is offset from the database's cannot flip the verdict. The badge carries its state as visible text as well as colour. Each hostname links to that worker's own page.
+
 The **Stall hotspots** column renders the worker's rolling tally of attributed event-loop stalls from the same metadata (`send_email x12 (gil_held)`, hottest actor first), the actors whose synchronous code blocked that worker's event loop, as the lag watchdog attributed them. Empty when the worker attributed none. The tally counts ATTRIBUTED stalls per actor; the Running / Max column counts running rows. See [runbooks.md: Event-loop stall attribution](runbooks.md#event-loop-stall-attribution-worker-warnings).
+
+The overview is capped at 200 workers and says so when the cap is reached; there is no pagination. It declares no query parameters: any parameter present is refused with a clean `400`, never silently ignored.
+
+### `GET /admin/workers/{worker_id}`
+
+Worker detail: one registered worker's identity (`worker_id`, `hostname`, `pid`), its queue subscriptions (each linking to the queue page), registered metadata (`max_concurrency`, NOTIFY, stall hotspots), its leader/liveness status, the jobs it holds right now, and the attempts it executed most recently.
+
+**Running jobs** is the same population the overview's Running / Max column counts: `jobs` rows with `status = 'running'` and `locked_by_worker = <worker_id>`, newest-started first, bounded to 200 rows and saying so when the bound is reached. Each row links to its job page and marks a lease that is already past (server-side, against the database clock, with rows in an in-flight cancel carved out as the jobs list carves them). Only display columns are selected: the list never drags a job's `error_message` or `payload` out of TOAST.
+
+**Recent attempts** is the freshest 50 rows of the live `job_attempts` table for this worker (`WHERE worker_id = $1 ORDER BY started_at DESC LIMIT 50`, an ordered walk of `job_attempts_worker_started_idx` that stops at the limit rather than sorting the worker's whole history). The section says what it is: attempts archived with their job live in `job_attempts_archive` and are **not** part of this list, so the page never reads as the worker's complete attempt history. Each row links to its job page; the error class is shown when the attempt failed; `error_message` and `error_traceback` are not read here.
+
+The route refuses query parameters it does not declare (`400`), answers an invalid UUID with `422`, and answers a valid UUID with no `workers` row — a lease reference whose worker was pruned — with `404` and the detail `worker no longer registered — stale lease reference`, so a dead link says why it is dead.
 
 ### `GET /admin/leader`
 
-Maintenance leader detail. Shows the current leader worker (hostname, pid, last seen). If no leader is elected, renders the template with `leader=None`. A watchdog-health indicator marks the leader as healthy when `last_seen_at` is within 30 seconds of the current wall-clock time.
+Maintenance leader detail. Shows the current leader worker (hostname, pid, last seen). If no leader is elected, renders the template with `leader=None`. A watchdog-health indicator marks the leader as healthy while its stored lease `expires_at` is still ahead of PostgreSQL's clock. A leader row without a lease instead uses `last_seen_at` within the configured `TASKQ_ADMIN_WORKER_LIVENESS_SECONDS` window, also measured by PostgreSQL.
 
 ### `GET /admin/schedules`
 
@@ -890,20 +924,25 @@ and streams over Redis pub/sub, capped independently by
 
 ### Alpine.js components
 
-**`jobsPage`** (`admin.js:47-185`): the main job listing page component. Registered via
+**`jobsPage`** (`admin.js`): the main job listing page component. Registered via
 `Alpine.data("jobsPage", ...)` and wired in `jobs.html` with `x-data="jobsPage"`.
 Configuration is passed from the Jinja2 template via `window.__taskqJobConfig`, set in
 a `<script>` block in the page's `{% block head %}`.
 
 Key features:
 - **Tab switching** (`switchTab`): switches between "Live Jobs" and "Archived" views
-  by submitting the filter form with `tab` parameter.
+  by submitting the filter form with `tab` parameter, and reconciles the live
+  transport with the tab it lands on: switching to Live with the toggle on
+  starts the poll and SSE (a page that opened on Archived never started
+  them), switching away stops both, and a paused page stays paused —
+  resuming is the operator's own act, never a side effect of a tab switch.
 - **Polling**: the Live Jobs tab polls on `poll_interval_ms` via
   `setInterval` while live refresh is on; the poll is the source of truth for
   the table. The poll refetches the page the operator is on: the keyset cursor
-  synced from the last pagination click rides along, so live mode never yanks
-  a reader back to page one, and the SSE refresh-forward is skipped while a
-  cursor is active (the poll already refreshes that page in place).
+  supplied by a deep-linked full render or synced from subsequent pagination
+  rides along, so live mode never yanks a reader back to page one, and the SSE
+  refresh-forward is skipped while a cursor is active (the poll already
+  refreshes that page in place).
 - **Live refresh toggle**: on, the poll runs and SSE is connected so a
   state-change event brings a refresh forward; paused, both stop and the table is
   frozen until the operator resumes (which reloads it) or acts on it.
@@ -915,9 +954,14 @@ Key features:
   table does not show) refreshes the table from the server.
 - **Table refresh**: `refreshTable()` fetches `{base_path}/jobs` with current
   filter parameters via HTMX (`HX-Request: true` header), swaps the
-  `#job-table-container` element.
+  `#job-table-container` element, and re-syncs the page's row count and the
+  header's filtered total from the swapped fragment's `data-total` — the total
+  the server already computed for exactly those rows, so no separate count
+  request exists. The background refresh never moves focus and never
+  announces; operator-initiated HTMX swaps (pagination, sort) move focus to
+  the swapped container and update the polite `role="status"` region once.
 
-**`statusCombobox`** (`admin.js:187-217`): a reactive multi-select dropdown for
+**`statusCombobox`** (`admin.js`): a reactive multi-select dropdown for
 job status filtering. Supports Select All, Active, Terminal, and Clear presets.
 Statuses are rendered with color-coded classes from `STATUS_COLORS` and `CHIP_COLORS`
 lookup maps.

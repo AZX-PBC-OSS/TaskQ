@@ -7,6 +7,10 @@ pagination bar's disabled states, and the job-detail progress driver being
 loaded in polling mode.
 """
 
+import re
+from datetime import UTC, datetime
+from html.parser import HTMLParser
+
 import pytest
 
 pytest.importorskip("fastapi")
@@ -15,7 +19,7 @@ pytest.importorskip("jinja2")
 from fastapi import FastAPI  # Why: importorskip guard must precede.
 from fastapi.testclient import TestClient
 
-from taskq._ids import new_job_id
+from taskq._ids import new_job_id, new_uuid
 from taskq.web.admin import (  # Why: importorskip guard must precede.
     create_router,
     setup_admin_state,
@@ -143,8 +147,6 @@ def test_history_page_renders_uuid_row_ids_from_real_rows(
     string: slicing it directly raised TypeError and 500ed the page on the
     first render with data, which the empty-render test cannot see."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    from datetime import UTC, datetime
-
     from taskq._ids import new_uuid
 
     bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]
@@ -196,25 +198,28 @@ def test_history_page_empty_state_is_styled_and_contrast_pinned(
 # ── Workers table header/cell alignment ─────────────────────────────────
 
 
-def test_workers_table_headers_match_the_cell_order(
+def test_workers_table_renders_headers_in_column_order(
     monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
 ) -> None:
-    """The thead order must read the row cells' order: NOTIFY, Last Seen,
-    Stall hotspots, Running / Max. A header order differing from the cells'
-    mislabels every row."""
+    """The rendered table labels the columns in the same order as their cells."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]
-    env = bundle.templates
-    source = env.loader.get_source(env, "workers.html")[0]  # pyright: ignore[reportOptionalMemberAccess]
-    thead = source[source.find("<thead>") : source.find("</thead>")]
-    import re
+    html = bundle.templates.get_template("workers.html").render(
+        workers=[{"hostname": "worker-one", "pid": 101, "queues": [], "last_seen_at": ""}]
+    )
+    thead = re.search(r"<thead>(.*?)</thead>", html, re.S)
+    assert thead is not None
 
-    labels = re.findall(r">([A-Za-z /]+)</th>", thead)
+    labels = [
+        re.sub(r"<[^>]+>", "", header).strip()
+        for header in re.findall(r"<th[^>]*>(.*?)</th>", thead.group(1), re.S)
+    ]
     assert labels == [
         "Hostname",
         "PID",
         "Queues",
         "NOTIFY",
+        "Liveness",
         "Last Seen",
         "Stall hotspots",
         "Running / Max",
@@ -222,16 +227,113 @@ def test_workers_table_headers_match_the_cell_order(
     ]
 
 
-def test_workers_page_sets_the_active_nav_entry(
+# ── Worker detail page ──────────────────────────────────────────────────
+
+
+def _script_worker_detail_row(pool: StubPool, worker_id: object) -> None:
+    """Script the worker-detail route's three reads for one registered
+    worker: its identity row, no running jobs, no live attempts."""
+    pool.scripts["SELECT w.*, (ml.worker_id IS NOT NULL) AS is_leader"] = [
+        {
+            "id": worker_id,
+            "hostname": "worker-one",
+            "pid": 101,
+            "queues": ["default"],
+            "started_at": datetime.now(UTC),
+            "last_seen_at": datetime.now(UTC),
+            "metadata": "{}",
+            "is_leader": False,
+            "is_alive": True,
+            "last_seen_age_s": 1.0,
+            "running_jobs": 0,
+        }
+    ]
+    pool.scripts["WHERE locked_by_worker = $1"] = []
+    pool.scripts["WHERE worker_id = $1"] = []
+
+
+def test_worker_detail_page_highlights_the_workers_nav_entry(
     monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
 ) -> None:
-    """workers.html pins active_page so the nav highlights the Workers tab
-    (the actors page shipped without this and never highlighted)."""
+    """GET /workers/{worker_id} highlights the Workers tab, under the mount
+    prefix — the detail route inherits its section's nav entry, not a
+    page of its own."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]
-    env = bundle.templates
-    source = env.loader.get_source(env, "actors.html")[0]  # pyright: ignore[reportOptionalMemberAccess]
-    assert 'set active_page = "actors"' in source
+    worker_id = new_uuid()
+    _script_worker_detail_row(stub_pool, worker_id)
+    client = _make_prefixed_app(stub_pool)
+    resp = client.get(f"{_PREFIX}/workers/{worker_id}")
+    assert resp.status_code == 200
+    assert _active_nav_hrefs(_nav_block(resp.text)) == [f"{_PREFIX}/workers"]
+
+
+def test_worker_detail_page_links_stay_inside_the_mount_prefix(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
+) -> None:
+    """Every absolute link the worker page renders — All workers, the
+    queue chips — resolves inside the mount prefix, host-app style."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    worker_id = new_uuid()
+    _script_worker_detail_row(stub_pool, worker_id)
+    client = _make_prefixed_app(stub_pool)
+    resp = client.get(f"{_PREFIX}/workers/{worker_id}")
+    assert resp.status_code == 200
+    hrefs = re.findall(r'href="(/[^"#]*)"', resp.text)
+    stray = [h for h in hrefs if not h.startswith(_PREFIX) and not h.startswith("//")]
+    assert stray == [], f"worker detail links outside the prefix: {stray}"
+
+
+def test_worker_detail_empty_states_use_contrast_pinned_text_classes(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
+) -> None:
+    """Both worker-detail empty states (Running Jobs and Recent Attempts) must
+    use the readable light/dark contrast pair (text-slate-500 dark:text-slate-400)
+    rather than bare text-slate-400 (2.51:1 on slate-50 in light mode)."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    worker_id = new_uuid()
+    _script_worker_detail_row(stub_pool, worker_id)
+    client = _make_prefixed_app(stub_pool)
+    resp = client.get(f"{_PREFIX}/workers/{worker_id}")
+    assert resp.status_code == 200
+
+    paragraphs: list[tuple[set[str], str]] = []
+
+    class _ParagraphParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._current: tuple[set[str], list[str]] | None = None
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag == "p":
+                classes = set((dict(attrs).get("class") or "").split())
+                self._current = (classes, [])
+
+        def handle_data(self, data: str) -> None:
+            if self._current is not None:
+                self._current[1].append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "p" and self._current is not None:
+                classes, parts = self._current
+                paragraphs.append((classes, " ".join("".join(parts).split())))
+                self._current = None
+
+    _ParagraphParser().feed(resp.text)
+
+    for expected_text in (
+        "No running jobs held by this worker.",
+        "No attempts recorded for this worker.",
+    ):
+        matches = [classes for classes, text in paragraphs if text == expected_text]
+        assert len(matches) == 1, f"missing empty state {expected_text!r} in rendered page"
+        classes = matches[0]
+        assert "text-slate-500" in classes and "dark:text-slate-400" in classes, (
+            f"empty state {expected_text!r} must use text-slate-500 dark:text-slate-400, "
+            f"got {sorted(classes)!r}"
+        )
+        assert "text-slate-400" not in classes, (
+            f"empty state {expected_text!r} still carries low-contrast light-mode text-slate-400"
+        )
 
 
 # ── Pagination bar ──────────────────────────────────────────────────────

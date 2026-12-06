@@ -1,14 +1,20 @@
 """Historical job list and per-actor metrics for completed/archived jobs."""
 
+import time
 import uuid
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import asyncpg
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from jinja2 import Environment
 
+from taskq.backend._protocol import ConnLike
 from taskq.client._taskq import orjson_response_class
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._actor_stats import fetch_actor_stats, resolve_stats_window
@@ -18,8 +24,11 @@ from taskq.web.admin._constants import (
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     parse_job_statuses,
     parse_text_filter,
+    parse_time_filter,
+    reject_unknown_query_params,
 )
 from taskq.web.admin._factory import (
+    _PG_UNAVAILABLE_FAMILY,  # pyright: ignore[reportPrivateUsage]  # Why: the admin's one declaration of the Postgres-unreachable family; private prefix scopes it within the admin package.
     get_admin_pool,
     get_realtime_ctx,
     get_schema,
@@ -32,6 +41,22 @@ _COUNT_CAP: int = 1001  # fetch one over 1000 so we can display "1000+"
 _CURSOR_NULL_SENTINEL: str = "__NULL__"
 _CURSOR_FAR_FUTURE: datetime = datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
 
+#: Every query parameter the page declares. FastAPI drops the rest, so an
+#: undeclared key (``actorr`` typed for ``actor``) would render the page
+#: unfiltered and read as the answer to the operator's ask; the guard below
+#: refuses it instead. The route signature below must name every entry here;
+#: keeping the signature and allow-list adjacent makes that drift visible.
+_ACCEPTED_QUERY_PARAMS: tuple[str, ...] = (
+    "status",
+    "actor",
+    "queue",
+    "error_class",
+    "cursor_at",
+    "cursor_id",
+    "cursor_created",
+    "cursor_dir",
+)
+
 # JSON responses render through orjson (taskq._json), never stdlib json ,
 # byte-identical bodies to starlette's stdlib JSONResponse for these payloads.
 _OrjsonJSONResponse: "type[JSONResponse]" = orjson_response_class()
@@ -41,13 +66,16 @@ _OrjsonJSONResponse: "type[JSONResponse]" = orjson_response_class()
 # Shared column list, both tables have identical core columns.
 # retry_kind feeds the attempt_budget macro: an indefinite row's stored
 # max_attempts is inert, and a column the query never fetches can never be
-# rendered (the jobs-list pin's shape).
+# rendered (the jobs-list pin's shape). error_class is the short classifier
+# name the Error cell badges - inline in the row, unlike the unbounded,
+# actor-derived error_message/error_traceback text, which these list queries
+# never read (a TOASTed value per row, per page turn).
 _SELECT_COLS = (
     "id, actor, queue, status, finished_at, created_at, started_at, "
     "CASE WHEN started_at IS NOT NULL AND finished_at IS NOT NULL "
     "  THEN extract(epoch from finished_at - started_at) * 1000 "
     "  ELSE NULL END AS duration_ms, "
-    "attempt, max_attempts, retry_kind, "
+    "attempt, max_attempts, retry_kind, error_class, "
     "true AS is_archived"
 )
 _SELECT_COLS_LIVE = (
@@ -55,7 +83,7 @@ _SELECT_COLS_LIVE = (
     "CASE WHEN started_at IS NOT NULL AND finished_at IS NOT NULL "
     "  THEN extract(epoch from finished_at - started_at) * 1000 "
     "  ELSE NULL END AS duration_ms, "
-    "attempt, max_attempts, retry_kind, "
+    "attempt, max_attempts, retry_kind, error_class, "
     "false AS is_archived"
 )
 
@@ -92,7 +120,7 @@ _SELECT_COLS_LIVE = (
 # seam, the page's cost independent of the archive's size.
 _HISTORY_SEAM_PREDICATE = (
     "  AND (COALESCE(finished_at, '9999-12-31 23:59:59+00'::timestamptz), "
-    "created_at, id) < ($4, $5, $6)"
+    "created_at, id) < ($5, $6, $7)"
 )
 
 # The prev walk's arms: the reversed seam and ordering (the walk moves
@@ -101,7 +129,7 @@ _HISTORY_SEAM_PREDICATE = (
 # jobs page walks with.
 _HISTORY_SEAM_PREDICATE_BACKWARD = (
     "  AND (COALESCE(finished_at, '9999-12-31 23:59:59+00'::timestamptz), "
-    "created_at, id) > ($4, $5, $6)"
+    "created_at, id) > ($5, $6, $7)"
 )
 
 _HISTORY_ORDER_BY = (
@@ -120,7 +148,8 @@ SELECT * FROM (
       FROM "{schema}".jobs_archive
       WHERE status = ANY($1)
         AND ($2::text IS NULL OR actor ILIKE '%' || $2 || '%')
-        AND ($3::text IS NULL OR queue = $3){seam}
+        AND ($3::text IS NULL OR queue = $3)
+        AND ($4::text IS NULL OR error_class = $4){seam}
       {order_by}
       LIMIT {limit})
 UNION ALL
@@ -128,7 +157,8 @@ UNION ALL
       FROM "{schema}".jobs
       WHERE status = ANY($1)
         AND ($2::text IS NULL OR actor ILIKE '%' || $2 || '%')
-        AND ($3::text IS NULL OR queue = $3){seam}
+        AND ($3::text IS NULL OR queue = $3)
+        AND ($4::text IS NULL OR error_class = $4){seam}
       {order_by}
       LIMIT {limit})
 ) sub
@@ -148,7 +178,8 @@ SELECT * FROM (
       FROM "{schema}".jobs_archive
       WHERE status = ANY($1)
         AND ($2::text IS NULL OR actor ILIKE '%' || $2 || '%')
-        AND ($3::text IS NULL OR queue = $3){seam}
+        AND ($3::text IS NULL OR queue = $3)
+        AND ($4::text IS NULL OR error_class = $4){seam}
       {branch_order_by}
       LIMIT {limit})
 UNION ALL
@@ -156,7 +187,8 @@ UNION ALL
       FROM "{schema}".jobs
       WHERE status = ANY($1)
         AND ($2::text IS NULL OR actor ILIKE '%' || $2 || '%')
-        AND ($3::text IS NULL OR queue = $3){seam}
+        AND ($3::text IS NULL OR queue = $3)
+        AND ($4::text IS NULL OR error_class = $4){seam}
       {branch_order_by}
       LIMIT {limit})
 ) sub
@@ -166,8 +198,8 @@ UNION ALL
 def _history_list_sql(schema: str, *, cursor: bool, limit: int, backward: bool = False) -> str:
     """Return the history list SELECT for *schema*, paged or not.
 
-    ``cursor=True`` binds the keyset seam ($4 finished-or-ceiling, $5
-    created_at, $6 id) into both sides' WHERE; each branch's ORDER BY is
+    ``cursor=True`` binds the keyset seam ($5 finished-or-ceiling, $6
+    created_at, $7 id) into both sides' WHERE; each branch's ORDER BY is
     exactly the tuple that predicate compares, so the seam can neither
     replay nor skip a row the ordering places on one side of it. Each
     branch is sorted and limited to the page itself, and the outer sort
@@ -212,14 +244,125 @@ _SUMMARY_SQL = (
     f"    WHERE status = ANY($1)"
     f"      AND ($2::text IS NULL OR actor ILIKE '%' || $2 || '%')"
     f"      AND ($3::text IS NULL OR queue = $3)"
+    f"      AND ($4::text IS NULL OR error_class = $4)"
     f"    UNION ALL"
     f'    SELECT status FROM "{{schema}}".jobs'
     f"    WHERE status = ANY($1)"
     f"      AND ($2::text IS NULL OR actor ILIKE '%' || $2 || '%')"
     f"      AND ($3::text IS NULL OR queue = $3)"
+    f"      AND ($4::text IS NULL OR error_class = $4)"
     f"    LIMIT {_COUNT_CAP}"
     f") sub GROUP BY status"
 )
+
+# ── Error-class facet (the filter's suggestion list) ────────────────────
+
+#: How many distinct classes the facet suggests: each branch returns at most
+#: this many groups, so the ANSWER cannot grow with the number of distinct
+#: labels a schema accumulates. The bound caps output groups, not scan work:
+#: with fewer than 50 distinct classes the plan's ``Unique`` must walk every
+#: non-null index entry before concluding no more groups exist, so the read's
+#: cost scales with the distinct-class cardinality and the non-null failure
+#: density, not with the table's row count alone. On the error_class-leading
+#: partial indexes that walk is an ordered index-only read; the 30-second
+#: cache below keeps it to one read per window, not per request.
+_ERROR_CLASS_FACET_LIMIT: int = 50
+
+#: Both populated branches, not just the archive: a class recorded only on
+#: live terminal rows is exactly the one an operator triaging now wants.
+_ERROR_CLASS_FACET_SQL = (
+    f'(SELECT DISTINCT error_class FROM "{{schema}}".jobs_archive'
+    f" WHERE error_class IS NOT NULL ORDER BY 1 LIMIT {_ERROR_CLASS_FACET_LIMIT})"
+    f" UNION "
+    f'(SELECT DISTINCT error_class FROM "{{schema}}".jobs'
+    f" WHERE error_class IS NOT NULL ORDER BY 1 LIMIT {_ERROR_CLASS_FACET_LIMIT})"
+    f" ORDER BY 1 LIMIT {_ERROR_CLASS_FACET_LIMIT}"
+)
+
+#: What the optional facet read degrades on: the admin's Postgres-unreachable
+#: family (the shapes a required read answers 503 with) plus SQL errors, which
+#: the family deliberately excludes - a broken facet query is a missing
+#: suggestion list, not a page the operator cannot triage from.
+_FACET_DEGRADED_FAMILY: tuple[type[BaseException], ...] = (
+    asyncpg.PostgresError,
+    *_PG_UNAVAILABLE_FAMILY,
+)
+
+#: How long one facet answer is shared before it is queried again. Thirty
+#: seconds of staleness is acceptable for suggestions, and the cache makes the
+#: read behind them a once-per-window cost instead of a per-request one.
+_ERROR_CLASS_FACET_TTL_S: float = 30.0
+
+#: One entry per (database, schema) pair the router serves. An admin process
+#: mounts one or two; the bound keeps a sequence of rotated pools from growing
+#: the memo without limit.
+_ERROR_CLASS_FACET_MAX_ENTRIES: int = 16
+
+
+@dataclass(slots=True)
+class _FacetEntry:
+    """One cached facet answer: its classes, when they were read, and by which pool."""
+
+    stored_at: float
+    classes: tuple[str, ...]
+    pool: object
+
+
+#: ``(id(pool), schema)``: the axes a facet answer is valid for.
+type _FacetKey = tuple[int, str]
+
+
+class _ErrorClassFacetMemo:
+    """A router's short-TTL cache of the bounded error-class facet.
+
+    Keyed on the RAW pool behind the per-request ``BoundedPool`` wrapper and
+    on the schema, and served only while the entry's pool is still the same
+    object (``is``: a recycled ``id()`` names a different database). One
+    router instance owns one memo, so two apps - or two parallel tests - never
+    answer each other's classes, and a pool rotation starts from its own
+    query instead of a sibling's answer. Entries are bounded and evicted
+    oldest-first; a failed query never reaches :meth:`store`, so it cannot
+    poison the window. The clock is injectable because the TTL is the
+    behaviour under test.
+    """
+
+    __slots__ = ("_clock", "_entries", "_max_entries", "_ttl")
+
+    def __init__(
+        self,
+        *,
+        ttl: float,
+        clock: Callable[[], float],
+        max_entries: int = _ERROR_CLASS_FACET_MAX_ENTRIES,
+    ) -> None:
+        self._ttl = ttl
+        self._clock = clock
+        self._max_entries = max_entries
+        self._entries: OrderedDict[_FacetKey, _FacetEntry] = OrderedDict()
+
+    def fresh(self, pool: BoundedPool, schema: str) -> tuple[str, ...] | None:
+        """The cached classes for this pool and schema, or ``None`` on a miss."""
+        raw_pool = pool.pool
+        key = (id(raw_pool), schema)
+        entry = self._entries.get(key)
+        if entry is None or self._clock() - entry.stored_at >= self._ttl:
+            return None
+        if entry.pool is not raw_pool:
+            return None
+        self._entries.move_to_end(key)
+        return entry.classes
+
+    def store(self, pool: BoundedPool, schema: str, classes: Iterable[str]) -> None:
+        """Remember *classes* for this pool and schema for one TTL window."""
+        raw_pool = pool.pool
+        key = (id(raw_pool), schema)
+        self._entries[key] = _FacetEntry(
+            stored_at=self._clock(), classes=tuple(classes), pool=raw_pool
+        )
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
 
 # ── Stats SQL ───────────────────────────────────────────────────────────
 # The per-actor aggregate lives in _actor_stats.py, shared with the
@@ -233,11 +376,49 @@ def _compute_success_rate(summary: dict[str, int]) -> float | None:
     return round(summary.get("succeeded", 0) / terminal * 100, 1)
 
 
+async def _load_error_class_facet(
+    conn: ConnLike,
+    memo: _ErrorClassFacetMemo,
+    pool: BoundedPool,
+    *,
+    schema: str,
+) -> tuple[str, ...]:
+    """Read the bounded error-class facet and remember it for one TTL window.
+
+    The facet only fills the filter's suggestion list, so a read that fails is
+    a logged degrade to no suggestions rather than a page the operator cannot
+    triage from: the exact-match filter keeps working from a typed class. The
+    failure is deliberately not stored, so the next render retries - and not
+    cached, so it cannot serve an empty list for the whole window.
+    """
+    try:
+        classes = tuple(
+            row["error_class"]
+            for row in await conn.fetch(_ERROR_CLASS_FACET_SQL.format(schema=schema))
+        )
+    except _FACET_DEGRADED_FAMILY as exc:
+        logger.warning(
+            "admin-history-facet-degraded",
+            schema=schema,
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
+        return ()
+    memo.store(pool, schema, classes)
+    return classes
+
+
 def register(router: APIRouter) -> None:
     """Attach history list and stats routes to *router*."""
 
+    # The facet memo belongs to this router instance: two apps, two schemas, or
+    # two parallel tests never answer from each other's cached classes (see
+    # _ErrorClassFacetMemo).
+    facet_memo = _ErrorClassFacetMemo(ttl=_ERROR_CLASS_FACET_TTL_S, clock=time.monotonic)
+
     @router.get("/history", response_class=HTMLResponse)
     async def history_list(  # pyright: ignore[reportUnusedFunction]  # Why: FastAPI decorator pattern prevents pyright from seeing registration via router.get().
+        request: Request,
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         tmpl: Environment = Depends(get_templates),
@@ -245,15 +426,22 @@ def register(router: APIRouter) -> None:
         status: list[str] = Query(default=[]),
         actor: str | None = Query(default=None, max_length=128),
         queue: str | None = Query(default=None),
+        error_class: str | None = Query(default=None, max_length=128),
         cursor_at: str | None = Query(default=None),
         cursor_id: str | None = Query(default=None),
         cursor_created: str | None = Query(default=None),
         cursor_dir: str = Query(default="next"),
     ) -> HTMLResponse:
+        # The undeclared-param refusal first: FastAPI would drop any key this
+        # signature does not name, and a dropped filter renders the page
+        # 200-unfiltered - the operator's ask silently ignored.
+        reject_unknown_query_params(request, _ACCEPTED_QUERY_PARAMS)
         if actor == "":
             actor = None
         if queue == "":
             queue = None
+        if error_class == "":
+            error_class = None
         if cursor_at == "":
             cursor_at = None
         if cursor_id == "":
@@ -261,11 +449,12 @@ def register(router: APIRouter) -> None:
         if cursor_created == "":
             cursor_created = None
 
-        # NUL guard before the text binds ($2/$3): asyncpg rejects a NUL in
+        # NUL guard before the text binds ($2-$4): asyncpg rejects a NUL in
         # a text parameter with an opaque 22021, the same class the jobs
         # list filters guard against via parse_text_filter.
         actor = parse_text_filter(actor, "actor")
         queue = parse_text_filter(queue, "queue")
+        error_class = parse_text_filter(error_class, "error_class")
 
         statuses = parse_job_statuses(status)
 
@@ -288,22 +477,8 @@ def register(router: APIRouter) -> None:
             if cursor_at == _CURSOR_NULL_SENTINEL:
                 parsed_at = _CURSOR_FAR_FUTURE
             else:
-                try:
-                    parsed_at = datetime.fromisoformat(cursor_at)
-                except (ValueError, TypeError):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"cursor_at is not a valid ISO 8601 timestamp: {cursor_at!r}",
-                    ) from None
-            try:
-                parsed_created = datetime.fromisoformat(cursor_created)
-            except (ValueError, TypeError):
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"cursor_created is not a valid ISO 8601 timestamp: {cursor_created!r}"
-                    ),
-                ) from None
+                parsed_at = parse_time_filter(cursor_at, "cursor_at")
+            parsed_created = parse_time_filter(cursor_created, "cursor_created")
             try:
                 parsed_id = uuid.UUID(cursor_id)
             except (ValueError, TypeError):
@@ -321,6 +496,9 @@ def register(router: APIRouter) -> None:
             schema, cursor=True, limit=_FETCH_SIZE, backward=backward
         )
         summary_sql = _SUMMARY_SQL.format(schema=schema)
+        # A fresh facet short-circuits the read; a miss is fetched on the same
+        # connection the page already holds (no second checkout to wait on).
+        facet = facet_memo.fresh(pool, schema)
 
         async with pool.acquire() as conn:
             if parsed_at is not None and parsed_id is not None and parsed_created is not None:
@@ -329,13 +507,16 @@ def register(router: APIRouter) -> None:
                     statuses,
                     actor,
                     queue,
+                    error_class,
                     parsed_at,
                     parsed_created,
                     parsed_id,
                 )
             else:
-                rows = await conn.fetch(list_first_sql, statuses, actor, queue)
-            summary_rows = await conn.fetch(summary_sql, statuses, actor, queue)
+                rows = await conn.fetch(list_first_sql, statuses, actor, queue, error_class)
+            summary_rows = await conn.fetch(summary_sql, statuses, actor, queue, error_class)
+            if facet is None:
+                facet = await _load_error_class_facet(conn, facet_memo, pool, schema=schema)
 
         overfetched = len(rows) > _PAGE_SIZE
         # Direction-aware display truncation (the jobs page's
@@ -398,6 +579,8 @@ def register(router: APIRouter) -> None:
             all_statuses=sorted(_ALL_STATUSES),
             actor_filter=actor,
             queue_filter=queue,
+            error_class_filter=error_class,
+            error_class_facet=facet,
             has_next=has_next,
             has_prev=has_prev,
             next_cursor_at=next_cursor_at,

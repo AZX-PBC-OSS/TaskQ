@@ -131,6 +131,8 @@ async def test_history_round_trip_forward_then_backward_is_row_exact(
     first_sql = _history_list_sql(walk_schema, cursor=False, limit=_FETCH)
     next_sql = _history_list_sql(walk_schema, cursor=True, limit=_FETCH)
     prev_sql = _history_list_sql(walk_schema, cursor=True, limit=_FETCH, backward=True)
+    # The statement's filter binds: no actor, no queue, no error_class.
+    _no_filters: tuple[str | None, ...] = (None, None, None)
 
     # ── the forward walk ──
     seen: list[uuid_mod.UUID] = []
@@ -140,9 +142,9 @@ async def test_history_round_trip_forward_then_backward_is_row_exact(
     cursor: tuple[Any, ...] | None = None
     while True:
         if cursor is None:
-            fetched = list(await walk_conn.fetch(first_sql, ["succeeded"], None, None))
+            fetched = list(await walk_conn.fetch(first_sql, ["succeeded"], *_no_filters))
         else:
-            fetched = list(await walk_conn.fetch(next_sql, ["succeeded"], None, None, *cursor))
+            fetched = list(await walk_conn.fetch(next_sql, ["succeeded"], *_no_filters, *cursor))
         page = fetched[:_PAGE_SIZE]
         if not page:
             break
@@ -173,7 +175,7 @@ async def test_history_round_trip_forward_then_backward_is_row_exact(
     seen_backward: list[uuid_mod.UUID] = []
     cursor = prev_cursors[-1]
     while True:
-        fetched = list(await walk_conn.fetch(prev_sql, ["succeeded"], None, None, *cursor))
+        fetched = list(await walk_conn.fetch(prev_sql, ["succeeded"], *_no_filters, *cursor))
         if not fetched:
             break
         # The backward fetch arrives re-sorted into display order; the

@@ -122,6 +122,64 @@ async def test_concurrent_migrations_serialize_rather_than_racing(pg_dsn: str) -
             await cleanup.close()
 
 
+async def test_locked_apply_leaves_the_triage_indexes_valid(pg_dsn: str) -> None:
+    """The startup path (``apply_pending_locked``, the one-shot deploy shape
+    replicas use) must leave the triage round's five indexes VALID and the
+    superseded single-column worker key gone - the same end state the
+    unlocked apply pins, proven through the advisory-lock path."""
+    schema = "lock_triage_indexes"
+    try:
+        applied = await migrate_mod.apply_pending_locked(pg_dsn, schema=schema)
+        applied_keys = {m.key for m in applied}
+        assert {
+            "01.00.51_01:pre",
+            "01.00.51_02:pre",
+            "01.00.51_03:pre",
+            "01.00.51_04:pre",
+            "01.00.51_05:pre",
+            "01.00.51_06:pre",
+        } <= applied_keys, sorted(applied_keys)
+
+        probe = await asyncpg.connect(pg_dsn)
+        try:
+            rows = await probe.fetch(
+                """
+                SELECT i.relname AS name, ix.indisvalid AS valid
+                FROM pg_class i
+                JOIN pg_index ix ON ix.indexrelid = i.oid
+                JOIN pg_namespace n ON n.oid = i.relnamespace
+                WHERE n.nspname = $1 AND i.relname = ANY($2::text[])
+                """,
+                schema,
+                [
+                    "jobs_error_class_created_idx",
+                    "jobs_archive_error_class_finished_idx",
+                    "job_attempts_worker_started_idx",
+                    "job_attempts_worker_id_idx",
+                    "jobs_error_class_seam_idx",
+                    "jobs_archive_error_class_seam_idx",
+                ],
+            )
+        finally:
+            await probe.close()
+
+        found = {str(row["name"]): bool(row["valid"]) for row in rows}
+        assert set(found) == {
+            "jobs_error_class_created_idx",
+            "jobs_archive_error_class_finished_idx",
+            "job_attempts_worker_started_idx",
+            "jobs_error_class_seam_idx",
+            "jobs_archive_error_class_seam_idx",
+        }, f"triage index inventory: {found}"
+        assert all(found.values()), f"a triage index is INVALID after the locked apply: {found}"
+    finally:
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
 async def _wait_for_a_waiter(monitor: asyncpg.Connection, relname: str) -> None:
     """Block until some session is queued for a lock on *relname*."""
     async with asyncio.timeout(10):

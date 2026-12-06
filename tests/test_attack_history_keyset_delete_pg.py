@@ -168,9 +168,11 @@ class TestHistoryKeysetDeleteTolerance:
         first_sql = _history_list_sql(schema, cursor=False, limit=_PAGE)
         cursor_sql = _history_list_sql(schema, cursor=True, limit=_PAGE)
         statuses = ["succeeded"]
+        # The statement's filter binds: no actor, no queue, no error_class.
+        no_filters: tuple[str | None, ...] = (None, None, None)
 
         # Page 1: the top of the walk, before any delete.
-        page1 = await clean_pg_conn.fetch(first_sql, statuses, None, None)
+        page1 = await clean_pg_conn.fetch(first_sql, statuses, *no_filters)
         assert len(page1) == _PAGE
         cursor = _tuple(page1[-1])
         # The seam's own prediction about which row the cursor is: af4.
@@ -214,7 +216,7 @@ class TestHistoryKeysetDeleteTolerance:
         # Page 2, resumed from a cursor whose row no longer exists: the
         # seam is a tuple compare, no existence probe, no error.
         page2 = await clean_pg_conn.fetch(
-            cursor_sql, statuses, None, None, cursor[0], cursor[1], cursor[2]
+            cursor_sql, statuses, *no_filters, cursor[0], cursor[1], cursor[2]
         )
         got2 = [r["id"] for r in page2]
         assert got2 == [rows["lf2"][0], rows["lf1"][0]], (
@@ -225,7 +227,7 @@ class TestHistoryKeysetDeleteTolerance:
         # A third turn from the last row: empty, no error (the walk ends).
         last = _tuple(page2[-1])
         page3 = await clean_pg_conn.fetch(
-            cursor_sql, statuses, None, None, last[0], last[1], last[2]
+            cursor_sql, statuses, *no_filters, last[0], last[1], last[2]
         )
         assert page3 == []
 
@@ -233,7 +235,7 @@ class TestHistoryKeysetDeleteTolerance:
         # a post-delete full walk (an unlimited render, the page limit is
         # the walk's own), no dupes, no gaps.
         full_sql = _history_list_sql(schema, cursor=False, limit=100)
-        full = await clean_pg_conn.fetch(full_sql, statuses, None, None)
+        full = await clean_pg_conn.fetch(full_sql, statuses, *no_filters)
         assert [r["id"] for r in full] == (
             [r["id"] for r in page1 if r["id"] != rows["af4"][0]] + got2
         )
@@ -250,20 +252,19 @@ class TestHistoryKeysetDeleteTolerance:
             new_uuid(),
             _NOW,
         )
-        with_null = await clean_pg_conn.fetch(first_sql, ["succeeded", "running"], None, None)
+        with_null = await clean_pg_conn.fetch(first_sql, ["succeeded", "running"], *no_filters)
         assert with_null[0]["finished_at"] is None
         top = _tuple(with_null[0])
         assert top[0] == _CURSOR_CEILING
         after = await clean_pg_conn.fetch(
             _history_list_sql(schema, cursor=True, limit=100),
             ["succeeded", "running"],
-            None,
-            None,
+            *no_filters,
             top[0],
             top[1],
             top[2],
         )
-        full_both = await clean_pg_conn.fetch(full_sql, ["succeeded", "running"], None, None)
+        full_both = await clean_pg_conn.fetch(full_sql, ["succeeded", "running"], *no_filters)
         assert [r["id"] for r in after] == [r["id"] for r in full_both[1:]], (
             "the sentinel ceiling cursor must describe the same seam the "
             "ordering uses, deleted rows or not"

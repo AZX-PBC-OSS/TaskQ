@@ -5,11 +5,13 @@ produced migration 01.00.06_01_pre_cancel_and_cascade_indexes.sql and
 the statement_timestamp()/ORDER BY sweep-bound rewrite in
 taskq.backend._sweeps / taskq.worker.cron_loop:
 
-1. Migration pins - the three audit indexes exist, are VALID, the
-   ledger records the file as transactional (plain CREATE INDEX by
-   deliberate choice: the CONCURRENTLY form deadlocks with the
-   migration advisory lock - see the migration header), and a re-run
-   is a clean no-op.
+1. Migration pins - the audited indexes exist, are VALID, the
+   retired single-column worker key is absent, and a re-run is a clean
+   no-op. The audit set spans the cancel/cascade round (01.00.06_01) and
+   the triage round (01.00.51); the transactional 01.00.06_01 ledger
+   record is pinned too (plain CREATE INDEX by deliberate choice: the
+   CONCURRENTLY form deadlocks with the migration advisory lock - see the
+   migration header).
 2. Plan pins - bulk-seeded (the same discipline as
    test_postgres_max_pending.py: plans are only stable at realistic
    volumes), each audited statement's EXPLAIN names the index it is
@@ -97,8 +99,17 @@ pytestmark = pytest.mark.integration
 _AUDIT_INDEXES = (
     "jobs_queue_active_idx",
     "jobs_actor_active_id_idx",
-    "job_attempts_worker_id_idx",
+    "jobs_error_class_created_idx",
+    "jobs_archive_error_class_finished_idx",
+    "job_attempts_worker_started_idx",
+    "jobs_error_class_seam_idx",
+    "jobs_archive_error_class_seam_idx",
 )
+
+#: Indexes a shipped migration deliberately retires. The migration pins assert
+#: their absence so a re-created index cannot silently come back alongside the
+#: superset that replaced it.
+_RETIRED_INDEXES = ("job_attempts_worker_id_idx",)
 
 # cancel_where's pending/scheduled driving statement: the window, the
 # restriction clause and the EPQ re-check exactly as
@@ -246,7 +257,8 @@ async def test_audit_indexes_exist_and_valid(pg_dsn: str) -> None:
 
         rows = await conn.fetch(
             """
-            SELECT i.relname AS indexname, ix.indisvalid AS valid
+            SELECT i.relname AS indexname, ix.indisvalid AS valid,
+                   pg_get_expr(ix.indpred, ix.indrelid) AS predicate
             FROM pg_class i
             JOIN pg_index ix ON ix.indexrelid = i.oid
             JOIN pg_namespace n ON n.oid = i.relnamespace
@@ -255,10 +267,34 @@ async def test_audit_indexes_exist_and_valid(pg_dsn: str) -> None:
             schema,
             list(_AUDIT_INDEXES),
         )
-        found = {r["indexname"]: r["valid"] for r in rows}
+        found = {r["indexname"]: r for r in rows}
         for name in _AUDIT_INDEXES:
             assert name in found, f"{name} missing after apply_pending"
-            assert found[name], f"{name} exists but is INVALID - apply_pending left broken debris"
+            assert found[name]["valid"], (
+                f"{name} exists but is INVALID - apply_pending left broken debris"
+            )
+        triage_predicates = {
+            "jobs_error_class_created_idx": "(error_class IS NOT NULL)",
+            "jobs_archive_error_class_finished_idx": "(error_class IS NOT NULL)",
+            "jobs_error_class_seam_idx": "(error_class IS NOT NULL)",
+            "jobs_archive_error_class_seam_idx": "(error_class IS NOT NULL)",
+        }
+        actual_predicates = {name: found[name]["predicate"] for name in triage_predicates}
+        assert actual_predicates == triage_predicates
+        retired = await conn.fetch(
+            """
+            SELECT i.relname AS indexname
+            FROM pg_class i
+            JOIN pg_namespace n ON n.oid = i.relnamespace
+            WHERE n.nspname = $1 AND i.relname = ANY($2::text[])
+            """,
+            schema,
+            list(_RETIRED_INDEXES),
+        )
+        assert not retired, (
+            "a retired index is still present after apply_pending: "
+            f"{[r['indexname'] for r in retired]}"
+        )
     finally:
         await _drop_schema(conn, schema)
         await conn.close()
@@ -302,6 +338,17 @@ async def test_audit_migration_is_transactional_and_reapplies_cleanly(pg_dsn: st
             list(_AUDIT_INDEXES),
         )
         assert valid is True, "re-run left an INVALID index behind"
+        retired = await conn.fetchval(
+            """
+            SELECT count(*)
+            FROM pg_class i
+            JOIN pg_namespace n ON n.oid = i.relnamespace
+            WHERE n.nspname = $1 AND i.relname = ANY($2::text[])
+            """,
+            schema,
+            list(_RETIRED_INDEXES),
+        )
+        assert retired == 0, "re-run resurrected a retired index"
     finally:
         await _drop_schema(conn, schema)
         await conn.close()
@@ -1016,22 +1063,23 @@ async def test_cancel_and_deregister_by_actor_is_index_served(
 async def test_worker_delete_cascade_probe_is_index_served(audit_schema: Any, pg_dsn: str) -> None:
     """The job_attempts_worker_id_fkey ON DELETE SET NULL RI trigger
     probes `worker_id = $1` once per deleted worker: with the partial
-    job_attempts_worker_id_idx that probe is an index seek; without it
-    (pre-migration) it was a full seq scan of job_attempts per deleted
-    worker (measured 688 ms per 100 workers at 123k attempts). The
-    probe shape below is the trigger's, parameterized like the cached
-    RI plan is."""
+    job_attempts_worker_started_idx (leading worker_id) that probe is an
+    index seek; without an index (pre-01.00.06_01) it was a full seq scan
+    of job_attempts per deleted worker (measured 688 ms per 100 workers at
+    123k attempts). The single-column job_attempts_worker_id_idx served
+    this probe for the same reason and is retired by 01.00.51_04; the
+    probe shape below is the trigger's, parameterized like the cached RI
+    plan is."""
     schema, stale_worker = audit_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
-        plan = await _explain(
+        plan = await _explain_json(
             conn,
             f'SELECT 1 FROM "{schema}".job_attempts WHERE worker_id = $1 FOR KEY SHARE',
             stale_worker,
+            analyze=True,
         )
-        assert "job_attempts_worker_id_idx" in plan, (
-            f"RI probe must use job_attempts_worker_id_idx:\n{plan}"
-        )
+        _assert_seek_rides_index(plan, "job_attempts", "job_attempts_worker_started_idx")
     finally:
         await conn.close()
 
@@ -1055,6 +1103,575 @@ async def test_cleanup_stale_workers_bound_is_index_qualified(
         assert "statement_timestamp()" in plan, (
             f"staleness bound should be STABLE statement_timestamp():\n{plan}"
         )
+    finally:
+        await conn.close()
+
+
+# ── 2b. triage index plan pins ──────────────────────────────────────
+#
+# The admin triage reads filter by an exact error_class and page in the tab's
+# own order, and the worker detail page reads one worker's recent attempts.
+# Each pin drives the production statement (the page builder, or the worker
+# detail read's own SQL constant) against a corpus large enough that a missing
+# index is a Seq Scan/Sort, so the plan proves the access path rather than the
+# planner's preference on a tiny table.
+
+_TRIAGE_BACKGROUND_ROWS = 40_000
+_TRIAGE_ERROR_ROWS = 4_000
+_TRIAGE_RARE_ERROR_ROWS = 80
+_TRIAGE_RARE_ERROR_CLASS = "RareCircuitTrip"
+_TRIAGE_ERROR_CLASSES = (
+    "DeadlineExceeded",
+    "MaxAttemptsExceeded",
+    "PayloadValidationError",
+)
+_TRIAGE_NULL_WORKER_ATTEMPTS = 20_000
+_TRIAGE_BUSY_WORKER_ATTEMPTS = 4_000
+
+
+def _assert_history_branches_ride_error_class_seam_indexes(
+    plan: dict[str, object], *, cursor: bool = False
+) -> None:
+    """Both branches of the history UNION ALL must seek their seam-shaped
+    error_class indexes in display order without a per-branch Sort, Seq Scan,
+    or post-scan error_class filter. Cursor plans must also put the whole
+    seam tuple in the index condition, not filter-walk from the class's start."""
+    flat = _plan_nodes(plan)
+    assert not [node for node in flat if node.get("Node Type") == "Seq Scan"], (
+        f"history error_class page fell back to Seq Scan: {flat!r}"
+    )
+
+    branch_nodes = [node for node in flat if node.get("Node Type") == "Subquery Scan"]
+    expected_by_relation = {
+        "jobs_archive": "jobs_archive_error_class_seam_idx",
+        "jobs": "jobs_error_class_seam_idx",
+    }
+    seen_relations: set[str] = set()
+    for branch in branch_nodes:
+        sub_nodes = _plan_nodes(branch)
+        branch_sorts = [node for node in sub_nodes if "Sort" in str(node.get("Node Type", ""))]
+        assert not branch_sorts, (
+            f"a history branch still sorts instead of riding the error_class seam index: {sub_nodes!r}"
+        )
+        for relation, expected_index in expected_by_relation.items():
+            rel_nodes = [node for node in sub_nodes if node.get("Relation Name") == relation]
+            if not rel_nodes:
+                continue
+            seen_relations.add(relation)
+            index_scans = [
+                node
+                for node in rel_nodes
+                if node.get("Node Type") == "Index Scan"
+                and node.get("Index Name") == expected_index
+            ]
+            assert index_scans, (
+                f"{relation} branch did not use ordered Index Scan on {expected_index}: {sub_nodes!r}"
+            )
+            assert any(
+                "error_class =" in str(node.get("Index Cond", "")) for node in index_scans
+            ), f"error_class equality is not an Index Cond on {expected_index}: {index_scans!r}"
+            if cursor:
+                assert any(
+                    all(
+                        key in str(node.get("Index Cond", ""))
+                        for key in ("COALESCE", "created_at", "id")
+                    )
+                    for node in index_scans
+                ), f"the cursor seam is not an Index Cond on {expected_index}: {index_scans!r}"
+            assert not any("error_class" in str(node.get("Filter", "")) for node in rel_nodes), (
+                f"{relation} branch post-filtered error_class instead of seeking it: {rel_nodes!r}"
+            )
+
+    assert seen_relations == set(expected_by_relation), (
+        f"expected both history branches in plan, saw {seen_relations!r}: {flat!r}"
+    )
+
+
+def _assert_ordered_seek_rides_index(
+    plan: dict[str, object], relation: str, index: str, equality_column: str
+) -> None:
+    """*relation* seeks *index* by equality and rides its order: no Seq Scan,
+    post-scan equality filter, or (incremental) Sort."""
+    _assert_seek_rides_index(plan, relation, index)
+    nodes = _plan_nodes(plan)
+    index_nodes = [node for node in nodes if node.get("Index Name") == index]
+    assert any(f"{equality_column} =" in str(node.get("Index Cond", "")) for node in index_nodes), (
+        f"{equality_column} equality is not an Index Cond on {index}: {index_nodes!r}"
+    )
+    sorts = [node for node in nodes if "Sort" in str(node.get("Node Type", ""))]
+    assert not sorts, f"the page still sorts instead of riding {index}'s order: {sorts!r}"
+
+
+@pytest.fixture(scope="module")
+async def triage_schema(pg_dsn: str) -> Any:
+    """Throwaway schema, all migrations applied, bulk-seeded for the triage
+    access paths: a failure population carrying error_class values on both the
+    live queue and the archive, and a worker with a deep attempt history. The
+    sizes make a missing index expensive enough that the planner takes it: a
+    Seq Scan/Sort over 44k rows costs far more than the bounded seek these
+    pins assert, the same realistic-volume discipline as ``audit_schema``."""
+    # The triage access paths under test live in taskq.web.admin, which
+    # requires taskq[fastapi]; skip before building the schema so the core
+    # index pins in this module still run without the extra.
+    pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
+    schema = f"triage_audit_{new_base62()}".lower()
+    assert _IDENT_RE.match(schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+        # Durable commits, as in ``audit_schema`` above: the visibility map
+        # VACUUM completes below needs every COPY commit WAL-flushed.
+        await conn.execute("SET synchronous_commit = on")
+
+        now = datetime.now(UTC)
+        background_ids = [new_uuid() for _ in range(_TRIAGE_BACKGROUND_ROWS)]
+        error_ids = [new_uuid() for _ in range(_TRIAGE_ERROR_ROWS)]
+        live_columns = [
+            "id",
+            "actor",
+            "queue",
+            "payload",
+            "status",
+            "created_at",
+            "finished_at",
+            "max_attempts",
+            "retry_kind",
+            "error_class",
+        ]
+
+        def live_row(
+            job_id: object, i: int, status: str, error_class: str | None
+        ) -> tuple[object, ...]:
+            finished = now - timedelta(minutes=i)
+            return (
+                job_id,
+                "hist.actor",
+                "default",
+                '{"v": 1}',
+                status,
+                finished,
+                finished,
+                3,
+                "transient",
+                error_class,
+            )
+
+        await conn.copy_records_to_table(
+            "jobs",
+            schema_name=schema,
+            columns=live_columns,
+            records=[
+                live_row(job_id, i, "succeeded", None) for i, job_id in enumerate(background_ids)
+            ],
+        )
+        await conn.copy_records_to_table(
+            "jobs",
+            schema_name=schema,
+            columns=live_columns,
+            records=[
+                live_row(
+                    job_id,
+                    i,
+                    "failed",
+                    _TRIAGE_ERROR_CLASSES[i % len(_TRIAGE_ERROR_CLASSES)],
+                )
+                for i, job_id in enumerate(error_ids)
+            ],
+        )
+        await conn.copy_records_to_table(
+            "jobs",
+            schema_name=schema,
+            columns=live_columns,
+            records=[
+                live_row(
+                    new_uuid(),
+                    _TRIAGE_BACKGROUND_ROWS + 1_000 + i,
+                    "failed",
+                    _TRIAGE_RARE_ERROR_CLASS,
+                )
+                for i in range(_TRIAGE_RARE_ERROR_ROWS)
+            ],
+        )
+
+        archive_columns = [
+            "id",
+            "actor",
+            "queue",
+            "payload",
+            "max_attempts",
+            "retry_kind",
+            "status",
+            "priority",
+            "scheduled_at",
+            "schedule_to_close",
+            "finished_at",
+            "archived_at",
+            "expire_at",
+            "metadata",
+            "payload_schema_ver",
+            "error_class",
+        ]
+
+        def archive_row(
+            job_id: object, i: int, status: str, error_class: str | None
+        ) -> tuple[object, ...]:
+            finished = now - timedelta(minutes=i)
+            return (
+                job_id,
+                "hist.actor",
+                "default",
+                '{"v": 1}',
+                3,
+                "transient",
+                status,
+                0,
+                finished,
+                finished,
+                finished,
+                now,
+                now + timedelta(days=365),
+                "{}",
+                1,
+                error_class,
+            )
+
+        await conn.copy_records_to_table(
+            "jobs_archive",
+            schema_name=schema,
+            columns=archive_columns,
+            records=[
+                archive_row(new_uuid(), i, "succeeded", None)
+                for i in range(_TRIAGE_BACKGROUND_ROWS)
+            ],
+        )
+        await conn.copy_records_to_table(
+            "jobs_archive",
+            schema_name=schema,
+            columns=archive_columns,
+            records=[
+                archive_row(
+                    new_uuid(),
+                    i,
+                    "failed",
+                    _TRIAGE_ERROR_CLASSES[i % len(_TRIAGE_ERROR_CLASSES)],
+                )
+                for i in range(_TRIAGE_ERROR_ROWS)
+            ],
+        )
+        await conn.copy_records_to_table(
+            "jobs_archive",
+            schema_name=schema,
+            columns=archive_columns,
+            records=[
+                archive_row(
+                    new_uuid(),
+                    _TRIAGE_BACKGROUND_ROWS + 1_000 + i,
+                    "failed",
+                    _TRIAGE_RARE_ERROR_CLASS,
+                )
+                for i in range(_TRIAGE_RARE_ERROR_ROWS)
+            ],
+        )
+
+        busy_worker = new_uuid()
+        await conn.execute(
+            f'INSERT INTO "{schema}".workers (id, hostname, pid, queues) '
+            "VALUES ($1, 'busy.example', 1, '{default}')",
+            busy_worker,
+        )
+        attempt_columns = [
+            "job_id",
+            "attempt",
+            "started_at",
+            "finished_at",
+            "outcome",
+            "error_class",
+            "worker_id",
+        ]
+        attempts = [
+            (
+                error_ids[i],
+                1,
+                now - timedelta(minutes=i),
+                now - timedelta(minutes=i),
+                "failed",
+                _TRIAGE_ERROR_CLASSES[i % len(_TRIAGE_ERROR_CLASSES)],
+                busy_worker,
+            )
+            for i in range(_TRIAGE_BUSY_WORKER_ATTEMPTS)
+        ]
+        attempts.extend(
+            (
+                background_ids[i],
+                1,
+                now - timedelta(minutes=i),
+                now - timedelta(minutes=i),
+                "succeeded",
+                None,
+                None,
+            )
+            for i in range(_TRIAGE_NULL_WORKER_ATTEMPTS)
+        )
+        await conn.copy_records_to_table(
+            "job_attempts", schema_name=schema, columns=attempt_columns, records=attempts
+        )
+
+        await vacuum_until_all_visible(conn, schema, "jobs")
+        await vacuum_until_all_visible(conn, schema, "jobs_archive")
+        await conn.execute(f'ANALYZE "{schema}".job_attempts')
+        yield schema, busy_worker
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
+@pytest.mark.fastapi
+async def test_live_jobs_error_class_filter_rides_the_triage_index(
+    triage_schema: Any, pg_dsn: str
+) -> None:
+    """The live tab's exact-match error_class filter with its default order
+    (created_at DESC, id DESC) must seek jobs_error_class_created_idx in that
+    order - never walk and sort the live population. The predicate is the
+    page's own ``_build_where`` output, so the pin fails if the filter stops
+    being an index-condition equality."""
+    from taskq.web.admin._constants import _ALL_STATUSES
+    from taskq.web.admin.jobs import (
+        _LIVE_COLS,
+        _SORTABLE_LIVE,
+        _build_paginated_sql,
+        _build_where,
+    )
+
+    schema, _ = triage_schema
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        where, params = _build_where(
+            sorted(_ALL_STATUSES),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            error_class=_TRIAGE_ERROR_CLASSES[0],
+        )
+        sql, params = _build_paginated_sql(
+            schema,
+            "jobs",
+            _LIVE_COLS,
+            _SORTABLE_LIVE,
+            where,
+            params,
+            None,
+            None,
+            "next",
+            "created_at",
+            "desc",
+        )
+        plan = await _explain_json(conn, sql, *params, analyze=True)
+        _assert_ordered_seek_rides_index(
+            plan, "jobs", "jobs_error_class_created_idx", "error_class"
+        )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.fastapi
+async def test_archived_jobs_error_class_filter_rides_the_triage_index_without_sort(
+    triage_schema: Any, pg_dsn: str
+) -> None:
+    """The archive tab's exact-match error_class filter with its default order
+    (finished_at DESC NULLS LAST, id DESC) must seek
+    jobs_archive_error_class_finished_idx without a Sort node. A definition
+    that ordered NULLs on the wrong end (bare `DESC` means NULLS FIRST) would
+    serve the filter but leave the page sorting. The predicate is the page's
+    own ``_build_where`` output, as on the live arm."""
+    from taskq.web.admin._constants import _TERMINAL_STATUSES
+    from taskq.web.admin.jobs import (
+        _ARCHIVE_COLS,
+        _SORTABLE_ARCHIVE,
+        _build_paginated_sql,
+        _build_where,
+    )
+
+    schema, _ = triage_schema
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        where, params = _build_where(
+            sorted(_TERMINAL_STATUSES),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            error_class=_TRIAGE_ERROR_CLASSES[0],
+        )
+        sql, params = _build_paginated_sql(
+            schema,
+            "jobs_archive",
+            _ARCHIVE_COLS,
+            _SORTABLE_ARCHIVE,
+            where,
+            params,
+            None,
+            None,
+            "next",
+            "finished_at",
+            "desc",
+        )
+        plan = await _explain_json(conn, sql, *params, analyze=True)
+        _assert_ordered_seek_rides_index(
+            plan, "jobs_archive", "jobs_archive_error_class_finished_idx", "error_class"
+        )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.fastapi
+async def test_worker_recent_attempts_ride_the_worker_started_index(
+    triage_schema: Any, pg_dsn: str
+) -> None:
+    """The worker detail page's recent-attempts read (`worker_id = $1 ORDER BY
+    started_at DESC LIMIT 50`) must seek job_attempts_worker_started_idx in
+    started_at order, not sort every attempt the worker ever made. The
+    statement is the page's own constant, so a rewritten read is re-measured
+    rather than slipping past an unchanged mirror."""
+    from taskq.web.admin.workers import _WORKER_RECENT_ATTEMPTS_SQL
+
+    schema, busy_worker = triage_schema
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain_json(
+            conn,
+            _WORKER_RECENT_ATTEMPTS_SQL.format(schema=schema),
+            busy_worker,
+            analyze=True,
+        )
+        _assert_ordered_seek_rides_index(
+            plan, "job_attempts", "job_attempts_worker_started_idx", "worker_id"
+        )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.fastapi
+async def test_history_error_class_first_and_cursor_pages_ride_seam_indexes(
+    triage_schema: Any, pg_dsn: str
+) -> None:
+    """The history UNION ALL filtered by a sparse/deep error_class must seek
+    seam-shaped error_class indexes on both jobs_archive and jobs for first,
+    forward-cursor, and backward-cursor pages without per-branch sorting or
+    archive-depth filtering."""
+    from taskq.web.admin._constants import _ALL_STATUSES, _FETCH_SIZE
+    from taskq.web.admin.history import _history_list_sql
+
+    schema, _ = triage_schema
+    statuses = sorted(_ALL_STATUSES)
+    first_sql = _history_list_sql(schema, cursor=False, limit=_FETCH_SIZE)
+    next_sql = _history_list_sql(schema, cursor=True, limit=_FETCH_SIZE, backward=False)
+    prev_sql = _history_list_sql(schema, cursor=True, limit=_FETCH_SIZE, backward=True)
+
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        first_plan = await _explain_json(
+            conn, first_sql, statuses, None, None, _TRIAGE_RARE_ERROR_CLASS, analyze=True
+        )
+        _assert_history_branches_ride_error_class_seam_indexes(first_plan)
+
+        first_rows = await conn.fetch(first_sql, statuses, None, None, _TRIAGE_RARE_ERROR_CLASS)
+        assert len(first_rows) == _FETCH_SIZE
+        seam_row = first_rows[-2]
+
+        next_plan = await _explain_json(
+            conn,
+            next_sql,
+            statuses,
+            None,
+            None,
+            _TRIAGE_RARE_ERROR_CLASS,
+            seam_row["finished_at"],
+            seam_row["created_at"],
+            seam_row["id"],
+            analyze=True,
+        )
+        _assert_history_branches_ride_error_class_seam_indexes(next_plan, cursor=True)
+
+        prev_plan = await _explain_json(
+            conn,
+            prev_sql,
+            statuses,
+            None,
+            None,
+            _TRIAGE_RARE_ERROR_CLASS,
+            seam_row["finished_at"],
+            seam_row["created_at"],
+            seam_row["id"],
+            analyze=True,
+        )
+        _assert_history_branches_ride_error_class_seam_indexes(prev_plan, cursor=True)
+    finally:
+        await conn.close()
+
+
+@pytest.mark.fastapi
+async def test_error_class_facet_rides_the_error_class_leading_partial_indexes(
+    triage_schema: Any, pg_dsn: str
+) -> None:
+    """The suggestion facet's DISTINCT error_class read must walk an
+    error_class-leading partial index index-only on BOTH branches - no Seq
+    Scan, Sort, or HashAggregate - whatever the distinct-class cardinality:
+    with fewer distinct classes than the limit, Unique inspects every
+    non-null index entry before concluding, so the access path (not the
+    group count) is what keeps that walk cheap. Either error_class-leading
+    partial index legitimately serves a branch, so the pin accepts both
+    per table rather than hard-coding one planner choice. The fixture's
+    VACUUM discipline (an all-visible heap) is what lets PostgreSQL choose
+    Index Only Scan: if this pin ever fails with an aggregate in the
+    trace, suspect the visibility map before the query."""
+    from taskq.web.admin.history import _ERROR_CLASS_FACET_SQL
+
+    schema, _ = triage_schema
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain_json(conn, _ERROR_CLASS_FACET_SQL.format(schema=schema), analyze=True)
+        flat = _plan_nodes(plan)
+        assert not [node for node in flat if node.get("Node Type") == "Seq Scan"], (
+            f"the facet fell back to a table scan: {flat!r}"
+        )
+        assert not [node for node in flat if "Sort" in str(node.get("Node Type", ""))], (
+            f"the facet sorts instead of walking error_class order: {flat!r}"
+        )
+        # The DISTINCT-over-ordered-input shape uses Unique nodes; an
+        # Aggregate node of any strategy means the planner abandoned the
+        # ordered walk and hash/sort-aggregated the class population.
+        assert not [node for node in flat if "Aggregate" in str(node.get("Node Type", ""))], (
+            f"the facet aggregated instead of reading distinct groups in order: {flat!r}"
+        )
+        for relation, leading_indexes in (
+            ("jobs", ("jobs_error_class_created_idx", "jobs_error_class_seam_idx")),
+            (
+                "jobs_archive",
+                (
+                    "jobs_archive_error_class_finished_idx",
+                    "jobs_archive_error_class_seam_idx",
+                ),
+            ),
+        ):
+            index_only_scans = [
+                node
+                for node in flat
+                if node.get("Relation Name") == relation
+                and node.get("Index Name") in leading_indexes
+                and "Index Only Scan" in str(node.get("Node Type", ""))
+            ]
+            assert index_only_scans, (
+                f"the {relation} branch did not scan an error_class-leading "
+                f"partial index index-only: {flat!r}"
+            )
     finally:
         await conn.close()
 

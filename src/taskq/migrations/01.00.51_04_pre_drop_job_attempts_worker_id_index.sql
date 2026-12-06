@@ -1,0 +1,40 @@
+-- Retire the single-column worker index superseded by
+-- 01.00.51_03's (worker_id, started_at DESC). Forward-only; there is no down
+-- migration. To revert, recreate it with the definition below. The literal
+-- "{schema}" token is substituted at apply time by the migration runner.
+--
+-- WHY. Every reader of job_attempts_worker_id_idx (01.00.06_01) is served by
+-- the new key: the RI trigger's `worker_id = $1` probe is an equality on the
+-- leading column over the identical `worker_id IS NOT NULL` partial predicate,
+-- and the worker detail page's ordering now rides started_at DESC. Keeping
+-- both costs a second index entry on every attempt written, the hottest write
+-- in a worker's attempt history.
+--
+-- ── Why CONCURRENTLY, and why the no-transaction directive ──
+-- job_attempts is written on every execution attempt. A plain DROP INDEX
+-- takes ACCESS EXCLUSIVE on the table, queues behind every in-flight
+-- statement, and blocks all later ones for the drop's duration. DROP INDEX
+-- CONCURRENTLY takes ShareUpdateExclusive instead, waits only on the
+-- transactions holding a lock on the table or index (never on old snapshots),
+-- and never blocks writers. Unlike a concurrent CREATE, that wait does not
+-- form the advisory-lock deadlock the transactional files avoid (01.00.44_02
+-- carries the measurement and the derivation), which is why the no-transaction
+-- directive is reserved for concurrent DROPs.
+--
+-- The file is a single statement, so no earlier statement can commit
+-- independently. An interrupted concurrent drop can leave an INVALID index;
+-- IF EXISTS drops that debris cleanly on the next run, so the file is
+-- idempotent.
+--
+-- OPS NOTE (locks): the runner applies no lock_timeout to no-transaction
+-- files, so the wait for lock holders is unbounded - it ends when whoever
+-- holds the lock does. It never blocks writers; it only delays this
+-- migration's completion, and a restart re-executes it.
+--
+-- Revert DDL (concurrent: job_attempts stays write-available):
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS job_attempts_worker_id_idx
+--       ON "{schema}".job_attempts (worker_id)
+--       WHERE worker_id IS NOT NULL;
+-- taskq:no-transaction
+
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".job_attempts_worker_id_idx;

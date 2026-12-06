@@ -44,25 +44,63 @@
                 identityKey: cfg.identityKey || "",
                 fairnessKey: cfg.fairnessKey || "",
                 search: cfg.search || "",
+                sort: cfg.sort || "",
+                order: cfg.order || "desc",
                 liveOn: cfg.liveOn !== false,
                 selectedStatuses: cfg.selectedStatuses || [],
                 allStatuses: cfg.allStatuses || [],
                 totalRows: cfg.totalRows || 0,
-                // The filtered set's size, from /jobs/count (the header's
-                // "of N"). Seeded from the server render; refreshed on
-                // every poll and filter submit.
+                // The filtered set's size (the header's "of N"). Seeded from
+                // the server render and re-read from every swapped table
+                // fragment's data-total - the total the server already
+                // computed for exactly those rows, so no second count
+                // request exists to race or describe a different filter.
                 totalCount: cfg.totalCount || 0,
                 // The CURRENT page's row count, synced from the swapped
                 // table after every refresh (the range's upper bound).
                 pageRows: cfg.totalRows || 0,
+                // The polite live region's text (jobs.html's sr-only
+                // role="status" span). Updated only on operator-initiated
+                // swaps: the 2-second live poll updates the visual counter
+                // alone, or a busy queue would chatter at screen readers.
+                statusAnnouncement: "",
+                // Set when the HTMX request that is about to swap the table
+                // came from inside the table itself (a pagination link or a
+                // sort header): the swapped container takes focus so
+                // keyboard focus is not dropped to document.body.
+                pendingTableFocus: false,
+                // A clicked location becomes current only when its fragment
+                // actually swaps in. A failed request leaves the old page on
+                // screen, so its cursor and ordering must not leak into polls.
+                pendingTableLocation: null,
+                // HTMX captures the table target before its request starts.
+                // While that navigation owns the target, a poll must not
+                // replace it and strand the later swap on a detached tree.
+                tableNavigationPending: false,
+                // Background reads are latest-request-wins, and an HTMX
+                // navigation supersedes a poll already in flight. A late
+                // poll must not restore older rows or an older total.
+                tableRequestSerial: 0,
                 eventSource: null,
                 pollTimer: null,
-                // The page the operator is on, as the cursor of the last
-                // pagination click; null on the unpaged first page.
-                cursor: null,
+                // The page the operator is on. A full render seeds a
+                // deep-linked cursor; later HTMX navigation replaces it.
+                cursor: cfg.cursorId && cfg.cursorAt !== null && cfg.cursorAt !== undefined
+                    ? { at: cfg.cursorAt, id: cfg.cursorId, dir: cfg.cursorDir || "next" }
+                    : null,
 
                 init: function () {
+                    // Seeded to the exact text the server rendered so
+                    // Alpine's first x-text run is a no-op mutation: a
+                    // load-time announcement would speak over the operator
+                    // for no new information. Seeded above the archived
+                    // early return on purpose - the archived page's region
+                    // must carry the same initial range, and only an
+                    // operator swap ever changes it.
+                    this.statusAnnouncement = "Showing 1\u2013" + this.pageRows
+                        + " of " + this.totalCount.toLocaleString() + " results";
                     this.trackPagination();
+                    this.trackTableSwaps();
                     if (this.tab !== "live") return;
                     // Live refresh is the poll plus the SSE accelerator; paused
                     // is neither, so the table stays exactly as the operator
@@ -75,24 +113,17 @@
                     return "1\u2013" + this.pageRows + " of " + this.totalCount.toLocaleString();
                 },
 
-                refreshCount: function () {
-                    // The header's "of N" counts against /jobs/count with
-                    // the SAME filters the table polls with (the route
-                    // builds its count from the page's own filter parse).
-                    // Failure is non-fatal: the header keeps its last
-                    // value, the poll's table refresh is the truth.
-                    var self = this;
-                    var form = document.getElementById("job-filters");
-                    if (!form) return;
-                    var fd = new FormData(form);
-                    var params = new URLSearchParams(fd);
-                    params.set("tab", this.tab);
-                    fetch(this.basePath + "/jobs/count?" + params.toString())
-                        .then(function (r) { return r.json(); })
-                        .then(function (body) {
-                            if (body && typeof body.count === "number") self.totalCount = body.count;
-                        })
-                        .catch(function () {});
+                syncTotalFromContainer: function (container) {
+                    // The swapped fragment carries the filtered total the
+                    // server already computed for exactly those rows
+                    // (data-total). A fragment without the attribute (or an
+                    // unparsable value) keeps the last known total rather
+                    // than zeroing the header.
+                    if (!container) return;
+                    var raw = container.getAttribute("data-total");
+                    if (raw === null || raw === undefined) return;
+                    var parsed = parseInt(raw, 10);
+                    if (!isNaN(parsed) && parsed >= 0) this.totalCount = parsed;
                 },
 
                 startLive: function () {
@@ -121,31 +152,124 @@
                     if (!window.htmx) return;
                     var self = this;
                     this._onHtmxRequest = function (evt) {
-                        var cfg = evt.detail && evt.detail.requestConfig;
-                        var path = (evt.detail && evt.detail.path) || (cfg && cfg.path) || "";
-                        var qs = new URLSearchParams(path.split("?")[1] || "");
-                        var at = qs.get("cursor_at") || "";
-                        var id = qs.get("cursor_id") || "";
-                        if (at && id) {
-                            self.cursor = { at: at, id: id, dir: qs.get("cursor_dir") || "next" };
-                        } else {
-                            self.cursor = null;
+                        // Supersede a background read as soon as the operator
+                        // starts a navigation, not only after its swap lands.
+                        self.tableRequestSerial += 1;
+                        var detail = evt.detail || {};
+                        var cfg = detail.requestConfig;
+                        var target = detail.target || (cfg && cfg.target);
+                        if (target && target.id === "job-table-container") {
+                            self.tableNavigationPending = true;
                         }
+                        var path = detail.path || (cfg && cfg.path) || "";
+                        var qs = new URLSearchParams(path.split("?")[1] || "");
+                        var at = qs.get("cursor_at");
+                        var id = qs.get("cursor_id") || "";
+                        // An empty value is a real seam inside a nullable
+                        // sort's NULL range, not an absent cursor. Stage the
+                        // location until afterSwap: beforeRequest alone does
+                        // not mean the operator reached this page.
+                        var cursor = at !== null && id
+                            ? { at: at, id: id, dir: qs.get("cursor_dir") || "next" }
+                            : null;
+                        self.pendingTableLocation = {
+                            sort: qs.get("sort") || "",
+                            order: qs.get("order") || "desc",
+                            cursor: cursor,
+                        };
+                        // A request triggered from inside the table (a
+                        // pagination link or a sort header) is the operator
+                        // moving their own reading position, so the swapped
+                        // container will take focus when it lands. Any other
+                        // trigger (a filter submit, a tab switch, the live
+                        // toggle) leaves focus where the operator put it.
+                        // Guarded: closest is a DOM method some simplified
+                        // environments (and detached elements) lack.
+                        var trigger = detail.elt || evt.target;
+                        self.pendingTableFocus = !!(trigger
+                            && typeof trigger.closest === "function"
+                            && trigger.closest("#job-table-container") !== null);
                     };
                     document.body.addEventListener("htmx:beforeRequest", this._onHtmxRequest);
+                    this._onHtmxAfterRequest = function (evt) {
+                        // A failed navigation has no afterSwap. Release the
+                        // poll exclusion here so one refused request does not
+                        // freeze live refresh for the rest of the page's life.
+                        var detail = evt.detail || {};
+                        var cfg = detail.requestConfig;
+                        var target = detail.target || (cfg && cfg.target);
+                        if (target && target.id === "job-table-container") {
+                            self.tableNavigationPending = false;
+                            // Successful requests already committed this in
+                            // afterSwap. Here it is the failed/no-swap residue.
+                            self.pendingTableLocation = null;
+                        }
+                    };
+                    document.body.addEventListener("htmx:afterRequest", this._onHtmxAfterRequest);
+                },
+
+                syncPageRows: function () {
+                    var swapped = document.querySelector("#job-table-container tbody");
+                    this.pageRows = swapped ? swapped.querySelectorAll("tr").length : 0;
+                },
+
+                trackTableSwaps: function () {
+                    // Every table swap - archived has no poll to repair the
+                    // header after an HTMX filter submit - syncs the page's
+                    // row count and the filtered total from the swapped
+                    // fragment itself, and announces the new range politely.
+                    // On an outerHTML swap of the container the swap event's
+                    // detail.target is the OLD detached element (vendored
+                    // htmx.min.js), so the live element is always looked up
+                    // by id: reading data-total or focusing the detached node
+                    // would read stale state and silently do nothing.
+                    if (!window.htmx) return;
+                    var self = this;
+                    this._onHtmxSwap = function (evt) {
+                        var detail = evt.detail || {};
+                        var target = detail.target || detail.elt;
+                        if (!target || target.id !== "job-table-container") return;
+                        self.tableNavigationPending = false;
+                        if (self.pendingTableLocation) {
+                            self.sort = self.pendingTableLocation.sort;
+                            self.order = self.pendingTableLocation.order;
+                            self.cursor = self.pendingTableLocation.cursor;
+                            self.pendingTableLocation = null;
+                        }
+                        var liveContainer = document.getElementById("job-table-container");
+                        self.syncPageRows();
+                        self.syncTotalFromContainer(liveContainer);
+                        self.statusAnnouncement = "Showing " + self.rangeText() + " results";
+                        if (self.pendingTableFocus) {
+                            self.pendingTableFocus = false;
+                            if (liveContainer && typeof liveContainer.focus === "function") {
+                                liveContainer.focus();
+                            }
+                        }
+                    };
+                    document.body.addEventListener("htmx:afterSwap", this._onHtmxSwap);
                 },
 
                 switchTab: function (t) {
                     if (this.tab === t) return;
                     this.tab = t;
+                    // Reconcile the live transport with the tab the operator
+                    // is NOW on, before its request is even issued: Live with
+                    // the toggle on needs the poll and SSE running (they were
+                    // never started when the page opened on Archived), and
+                    // leaving them running would poll the archive view in the
+                    // background. Paused (liveOn === false) stays paused -
+                    // resuming is the operator's own act (toggleLive), never
+                    // a side effect of a tab switch.
+                    if (t === "live" && this.liveOn) this.startLive();
+                    else this.stopLive();
                     var form = document.getElementById("job-filters");
                     if (form) {
                         // The tab race: Alpine's :value binding on the hidden
                         // input flushes asynchronously, but requestSubmit()
                         // below runs synchronously - the submitted form would
                         // carry the PREVIOUS tab (the server then renders the
-                        // tab the operator just left, and the next poll
-                        // yanks the table back to it). The value is set
+                        // tab the operator just left). The value is set
                         // directly; the binding agrees on its next flush.
                         var tabInput = form.querySelector('input[name="tab"]');
                         if (tabInput) tabInput.value = t;
@@ -234,6 +358,12 @@
 
                 refreshTable: function () {
                     var self = this;
+                    // htmx resolved its target before the request. Starting a
+                    // poll now would let an earlier response replace that
+                    // target, so the operator's later fragment would swap
+                    // into a detached tree and never reach the visible page.
+                    if (this.tableNavigationPending) return;
+                    var requestSerial = ++this.tableRequestSerial;
                     var container = document.getElementById("job-table-container");
                     if (!container) return;
                     var form = document.getElementById("job-filters");
@@ -241,6 +371,8 @@
                     var fd = new FormData(form);
                     var params = new URLSearchParams(fd);
                     params.set("tab", this.tab);
+                    if (this.sort) params.set("sort", this.sort);
+                    params.set("order", this.order);
                     // The poll refetches the page the operator is on: the
                     // cursor synced from the last pagination click rides
                     // along, so live mode never yanks a reader back to page
@@ -255,18 +387,25 @@
                     fetch(this.basePath + "/jobs?" + params.toString(), { headers: { "HX-Request": "true" } })
                         .then(function (r) { return r.text(); })
                         .then(function (html) {
+                            if (requestSerial !== self.tableRequestSerial) return;
+                            // The operator's HTMX swap may have landed while
+                            // this read was in flight. Its captured container
+                            // is then detached, so neither its rows nor its
+                            // total describe the live page any more.
+                            if (document.getElementById("job-table-container") !== container) return;
                             var tmp = document.createElement("div");
                             tmp.innerHTML = html;
                             var el = tmp.querySelector("#job-table-container");
                             if (el) { container.outerHTML = el.outerHTML; }
                             if (window.lucide) lucide.createIcons();
-                            // The range's upper bound follows the table the
-                            // operator is actually reading (a tail page
-                            // shows fewer rows than 50), and the "of N"
-                            // refreshes alongside it.
-                            var swapped = document.querySelector("#job-table-container tbody");
-                            if (swapped) self.pageRows = swapped.querySelectorAll("tr").length;
-                            self.refreshCount();
+                            // The range follows the table the operator is
+                            // actually reading, and the filtered total comes
+                            // from the same swapped fragment - the poll never
+                            // announces (statusAnnouncement is untouched:
+                            // this is a background refresh, not an operator
+                            // action) and never steals focus.
+                            self.syncPageRows();
+                            self.syncTotalFromContainer(el);
                         })
                         .catch(function () {});
                 },
@@ -276,6 +415,14 @@
                     if (this._onHtmxRequest) {
                         document.body.removeEventListener("htmx:beforeRequest", this._onHtmxRequest);
                         this._onHtmxRequest = null;
+                    }
+                    if (this._onHtmxSwap) {
+                        document.body.removeEventListener("htmx:afterSwap", this._onHtmxSwap);
+                        this._onHtmxSwap = null;
+                    }
+                    if (this._onHtmxAfterRequest) {
+                        document.body.removeEventListener("htmx:afterRequest", this._onHtmxAfterRequest);
+                        this._onHtmxAfterRequest = null;
                     }
                 }
             };

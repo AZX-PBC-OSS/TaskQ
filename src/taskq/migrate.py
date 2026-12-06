@@ -666,8 +666,8 @@ def _strip_concurrently_for_scratch(statement: str) -> str:
     Only ``CREATE [UNIQUE] INDEX CONCURRENTLY`` and ``DROP INDEX CONCURRENTLY``
     are rewritten, and only after the statement's leading comments, which are
     left untouched. That is the whole non-transactional surface of the bundled
-    migrations (``01.00.44_02`` and ``01.00.44_10``, all ``DROP INDEX
-    CONCURRENTLY IF EXISTS`` on a private schema).
+    migrations (``01.00.44_02``, ``01.00.44_10`` and ``01.00.51_04``, all
+    ``DROP INDEX CONCURRENTLY IF EXISTS`` on a private schema).
     """
     head = _skip_sql_trivia(statement, 0)
     return statement[:head] + _INDEX_CONCURRENTLY_RE.sub(r"\1", statement[head:], count=1)
