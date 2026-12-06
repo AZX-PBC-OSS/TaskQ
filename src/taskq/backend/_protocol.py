@@ -1914,7 +1914,7 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    55 async methods plus five sync methods (``subscribe_wake``,
+    54 async methods plus five sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
     ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
     two class-level capability flags (61 public members) covering enqueue,

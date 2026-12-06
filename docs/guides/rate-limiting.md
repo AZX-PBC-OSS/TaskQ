@@ -342,7 +342,8 @@ ON CONFLICT (name) DO UPDATE SET max_concurrent = EXCLUDED.max_concurrent, updat
 
 The column is nullable: `NULL` means uncapped. This deliberately diverges from the
 `actor_config.max_concurrent` convention at one point: the actor setting accepts `0`
-as an emergency-drain mode, but a queue cap of `0` is rejected (minimum `1`); for a
+as an emergency-drain mode, but a queue cap of `0` is rejected (minimum `1`, maximum
+`2147483647`, the column's `integer` range); for a
 queue, uncapped is `NULL`, and a hard stop belongs at the actor level. This is DB
 configuration, not a decorator argument, deliberately: a per-worker
 settings/env-var approach was considered and rejected because it risks configuration drift
@@ -357,7 +358,8 @@ For every queue in `settings.queues` with a non-null `max_concurrent`, the worke
 `ConcurrencyReservation` named via the internal `queue_concurrency_reservation_name(queue)`
 helper (which returns `f"taskq:global:queue:{queue}"`) and pre-allocates its slots, reusing
 the exact same distributed, leased-slot machinery as any other `ConcurrencyReservation`
-(Postgres `FOR UPDATE SKIP LOCKED`, heartbeat-renewed leases), not a new mechanism.
+(Postgres `FOR UPDATE SKIP LOCKED`, heartbeat-renewed leases), not a new mechanism. It is the
+same pass the live refresh runs (see below), so boot and a live cap change cannot diverge.
 
 If the slot-sync step fails, **worker startup crashes loudly** rather than continuing: the cap
 is registered before its slot rows are synced, and dispatch has no retry path, so a

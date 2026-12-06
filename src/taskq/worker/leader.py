@@ -1,8 +1,7 @@
 """Maintenance leader: election, watchdog, and recovery sweeps.
-A single elected leader per cluster runs cooperative loops inside one
-asyncio.TaskGroup: election, watchdog, scheduled-wake (sweep 3), cron,
-sweep (sweeps 1/2/4), prune (sweep 5), archive expiry (sweep 6), stale
-worker cleanup, queue depth, reservation slots, and backlog detection.
+A single elected leader per cluster runs cooperative maintenance loops inside
+one asyncio.TaskGroup: election, watchdog, scheduled-wake, cron, recovery
+sweeps, retention, queue-cap reconciliation, and queue/rate-limit sampling.
 Non-leader pods retry election periodically and park the scheduled-wake,
 cron, and capacity-drain loops - no timer, no capacity subscription - until
 the role arrives; the backlog detector is the deliberate exception (every

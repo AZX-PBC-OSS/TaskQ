@@ -21,6 +21,8 @@ import pytest
 from typer.testing import CliRunner
 
 from taskq.cli import app
+from taskq.constants import INTEGER_MAX
+from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.testing.assertions import plain_cli_output
 from taskq.worker.queue_ops import set_queue_max_concurrent, set_queue_mode
 
@@ -38,6 +40,7 @@ class _RecordingConn:
 
     def __init__(self) -> None:
         self.statements: list[str] = []
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
 
     def transaction(self) -> Any:
         """The real setters open one; a stub transaction is a no-op scope."""
@@ -45,12 +48,14 @@ class _RecordingConn:
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, object]:
         self.statements.append(query)
+        self.calls.append((query, args))
         # A plausible stored row, so a call that misses the guard fails on
         # "did not raise" rather than on a downstream assert.
         return {"name": "q", "mode": "strict_fifo", "max_concurrent": 0, "paused_at": None}
 
     async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
         self.statements.append(query)
+        self.calls.append((query, args))
         # The slot reconcile: one row, no pre-existing indices, nothing
         # inserted or deleted.
         return [{"existing": [], "inserted": [], "deleted": []}]
@@ -91,6 +96,53 @@ async def test_one_and_none_pass_validation() -> None:
     await set_queue_max_concurrent(conn, "q", 1)
     await set_queue_max_concurrent(conn, "q", None)
     assert len(conn.statements) == 4, conn.statements
+
+
+async def test_rejects_a_cap_above_the_column_ceiling_without_writing() -> None:
+    """``queues.max_concurrent`` is ``integer``: a larger value cannot be
+    stored (the driver would answer a DataError traceback) and the reconcile
+    would try to materialise that many slot rows, so the seam refuses it
+    before either.
+
+    The ceiling itself is inside the domain: the boundary is inclusive."""
+    conn = _RecordingConn()
+    with pytest.raises(ValueError, match="max_concurrent"):
+        await set_queue_max_concurrent(conn, "q", INTEGER_MAX + 1)
+    assert conn.statements == []
+
+    conn = _RecordingConn()
+    await set_queue_max_concurrent(conn, "q", INTEGER_MAX)
+    assert len(conn.statements) == 2, conn.statements
+
+
+async def test_set_max_concurrent_reconciles_the_slot_bucket_in_the_same_call() -> None:
+    """The cap IS its slot bucket, so one call must write the ``queues`` row
+    and reconcile ``reservation_slots``: a committed cap whose bucket says
+    something else is a queue whose cap lies. Clearing drains the bucket
+    (``slots=0``) rather than registering a cap that can never admit."""
+    conn = _RecordingConn()
+    await set_queue_max_concurrent(conn, "q", 4)
+
+    assert len(conn.calls) == 2, conn.calls
+    upsert, reconcile = conn.calls
+    assert "INSERT INTO" in upsert[0] and "max_concurrent" in upsert[0], upsert[0]
+    assert upsert[1] == ("q", 4)
+    bucket = queue_concurrency_reservation_name("q")
+    assert reconcile[1][:2] == (bucket, 4), (
+        "the bucket must be reconciled to the new cap in the same call"
+    )
+    assert "generate_series" in reconcile[0], (
+        "the reconcile must stay set-based (one statement, generate_series), "
+        "never a per-slot Python loop"
+    )
+
+    conn = _RecordingConn()
+    await set_queue_max_concurrent(conn, "q", None)
+    upsert, reconcile = conn.calls
+    assert upsert[1] == ("q", None)
+    assert reconcile[1][:2] == (bucket, 0), (
+        "clearing a cap must drain the bucket, not register a zero-slot cap"
+    )
 
 
 # ── queue name charset ───────────────────────────────────────────────────
@@ -172,6 +224,20 @@ def test_cli_zero_max_concurrent_rejected_before_any_db_call(
     result = runner.invoke(app, ["queues", "set-max-concurrent", "q", "--max-concurrent", "0"])
     assert result.exit_code != 0, f"stdout: {result.output}"
     assert "set" not in captured, "0 must be rejected before any DB write"
+
+
+def test_cli_cap_above_the_column_ceiling_rejected_before_any_db_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cap the ``integer`` column cannot store is an argument error too, so
+    the operator gets the option's range rather than a driver traceback."""
+    captured = _patch_db(monkeypatch)
+    result = runner.invoke(
+        app,
+        ["queues", "set-max-concurrent", "q", "--max-concurrent", str(INTEGER_MAX + 1)],
+    )
+    assert result.exit_code != 0, f"stdout: {result.output}"
+    assert "set" not in captured, "an out-of-range cap must be rejected before any DB write"
 
 
 def test_cli_ops_value_error_exits_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -403,7 +403,7 @@ misconfiguration:
 |---|---|---|
 | `TASKQ_MAX_CONCURRENCY` | per worker **process** | Hard bound on simultaneously *executing* jobs (default 8). One consumer coroutine each. |
 | `@actor(max_concurrent=N)` | per actor, **fleet-wide** | **Best-effort admission damper, not a hard cap** (see below). Operator-tunable live. `0` = drain mode: no jobs of this actor dispatch, silently. |
-| `taskq queues set-max-concurrent` | per **queue**, fleet-wide | **Strict** leased-slot cap. Read at worker startup; needs a restart to change. |
+| `taskq queues set-max-concurrent` | per **queue**, fleet-wide | **Strict** leased-slot cap. Live: a change reaches running workers through the queue-control notification, and the slot rows are the authority, so a shrink or clear binds even a worker that has not refreshed yet. |
 | `ConcurrencyReservation` | per **bucket**, fleet-wide, cross-actor | **Strict** leased slots in Postgres, declarable inline on the actors: the only strict mechanism that can serialize two *different* actors (e.g. against one thread-unsafe library). See [rate-limiting.md](rate-limiting.md#concurrencyreservation). |
 | `@actor(singleton=True)` | per actor, fleet-wide | At most one *active* job (pending/scheduled/running). Second enqueue raises `SingletonCollisionError`. |
 
@@ -1644,7 +1644,7 @@ The condensed "know this before your first incident" list. Each row links to the
 | API and worker on different `TASKQ_SCHEMA_NAME` | every job stuck `pending`, no error anywhere | one source of truth for the schema, refuse-don't-default |
 | `round_robin` expected but never set (or no `fairness_key`) | fairness silently off; `__null__` cohort = plain FIFO | set the queue mode; key every enqueue; see [§3](#starvation-priority-and-fairness) |
 | `TASKQ_MIGRATE_ON_START=true` expected to run in the worker | warning `migrate-on-start-ignored-by-worker` | run migrations in a pre-deploy job / admin UI ([deployment.md](deployment.md#migration-strategy)) |
-| `taskq queues set-max-concurrent` changed, nothing happened | cap unchanged | queue caps are read at worker startup; restart workers |
+| `taskq queues set-max-concurrent` changed, jobs still run above the new cap | the stored cap is right; the holders were already running | a shrink or clear marks the surplus slots `draining`: they are jobs that started before the change and are never replaced as they finish (`/admin/queues` shows the draining count per queue). Only a raw `UPDATE queues SET max_concurrent = ...` bypasses the setter's bucket reconcile, and the leader's `leader.queue_caps` backstop converges it on a later pass |
 | `@actor(max_concurrent=...)` added in code, no effect | `actor-config-capacity-override` log | stored `actor_config` wins; NULL = uncapped; audit with `taskq actor-config list` ([§3](#capacity-ownership-the-seed-only-trap)) |
 | Actor's `metadata` changed after first registration | worker refuses to boot (`ActorConfigDriftList`) | one-boot `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` ([§3](#capacity-ownership-the-seed-only-trap)); a `queue` change is a move, not drift; `taskq actor-config move-queue` |
 | `.env` files expected to lose to (or beat) process env | config resolves "backwards" | dotenvmodel 1.x: **process env beats `.env`** unless `DOTENV_OVERRIDE=true` ([configuration.md](configuration.md); and mind the loading CWD |

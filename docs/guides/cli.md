@@ -1269,10 +1269,10 @@ Exactly one of `--max-concurrent` and `--clear` is required; passing both or nei
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `--max-concurrent` | `int` | `None` | New per-queue leased-slot cap. Must be `>= 1` (a lower value is rejected by the option parser as a usage error). |
+| `--max-concurrent` | `int` | `None` | New per-queue leased-slot cap. Must be between `1` and `2147483647` (the `queues.max_concurrent` column's `integer` range; an out-of-range value is rejected by the option parser as a usage error). |
 | `--clear` | flag | off | Remove the cap (unlimited): writes NULL. |
 
-There is no 0 state: NULL (via `--clear`) is uncapped, and an emergency drain to 0 belongs to `actor-config set --max-concurrent 0`, which is per-actor. Unlike a per-actor change via `actor-config set`, the write is not live the moment it lands: each running worker read the cap into memory at startup, so every worker keeps enforcing the old value until it restarts, and a cap change lands fleet-wide only after the workers serving the queue have been restarted. `taskq queues get` shows the database value; it cannot tell you which workers have restarted onto it. See [deployment.md: max_concurrent and max_pending](deployment.md#max_concurrent-and-max_pending) for the live-vs-restart asymmetry and a rolling-restart recipe.
+There is no 0 state: NULL (via `--clear`) is uncapped, and an emergency drain to 0 belongs to `actor-config set --max-concurrent 0`, which is per-actor. The write is live: it commits the `queues` row and the queue's slot bucket in one transaction, and the queue-control notification it fires makes every worker serving the queue re-read the cap. A shrink or clear also marks the surplus slots `draining`, so a worker that has not refreshed yet still cannot serve them - the slot rows are the authority, not the in-memory value. A worker that misses the notification converges on the bounded fallback poll (`TASKQ_QUEUE_CAP_REFRESH_INTERVAL`, default 30 s). See [rate-limiting.md: Queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap) for the mechanism.
 
 **Exit codes:**
 
@@ -1280,7 +1280,7 @@ There is no 0 state: NULL (via `--clear`) is uncapped, and an emergency drain to
 |---|---|
 | `0` | Row written and printed |
 | `1` | Both `--max-concurrent` and `--clear` given, neither given, or the queue name is not a valid queue name |
-| `2` | `--max-concurrent` below 1 (option range check, before any database access) |
+| `2` | `--max-concurrent` outside `1..2147483647` (option range check, before any database access) |
 
 ### `taskq queues pause`
 

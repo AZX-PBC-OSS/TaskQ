@@ -44,7 +44,7 @@ instead of subtracting in your own clock domain.
 
 1. No live worker subscribes to the queue: add the queue to some worker's `TASKQ_QUEUES` and restart it, or run a worker that serves it. The pile dispatches on its own once a consumer exists; nothing was lost.
 2. Live workers present and draining slowly: the queue is under-provisioned. Add workers or raise `TASKQ_MAX_CONCURRENCY` on the fleet that serves it.
-3. One actor aging while its queue-mates drain: check for a damper holding its rows back, the actor's own `max_concurrent` or a queue cap from `taskq queues set-max-concurrent`; the alert shows the head's age, the cap is the cause.
+3. One actor aging while its queue-mates drain: check for a damper holding its rows back, the actor's own `max_concurrent` or a queue cap from `taskq queues set-max-concurrent`; the alert shows the head's age, the cap is the cause. A queue cap the operator has just changed is live: `taskq queues get <queue>` shows the stored value, and the Admin UI's `/admin/queues` page shows the cap beside the slots it is spending plus a `draining` count for any surplus still running above it. A non-zero draining count that does not fall means those jobs are not finishing (see [TaskQAbandonedJobs](#taskqabandonedjobs) and the lease-expiry runbooks), not that the cap failed to apply.
 4. A queue that is (or should be) paused: `taskq queues resume <queue>` when the work should start again. The rule silences itself while the pause is visible to the leader's sample; the paused-queue runbook is under [ops.md: Pausing a queue](ops.md#pausing-a-queue).
 5. Confirm recovery: the age falls under the threshold and the depth drains.
 

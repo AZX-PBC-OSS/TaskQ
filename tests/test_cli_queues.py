@@ -219,6 +219,32 @@ def test_set_max_concurrent_writes_and_renders_the_row(
     assert "max_concurrent=4" in plain_cli_output(result.output)
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["queues", "set-max-concurrent", "q", "--max-concurrent", "4"],
+        ["queues", "set-max-concurrent", "q", "--clear"],
+    ],
+)
+def test_set_and_clear_reach_the_transactional_setter_that_reconciles_the_bucket(
+    argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A queue's cap IS its slot bucket, so the CLI must go through the setter
+    that writes the ``queues`` row and reconciles ``reservation_slots``
+    together: a bare ``queues`` UPDATE would leave the bucket enforcing the old
+    cap (or nothing at all for a fresh ``None -> N``)."""
+    conn = _FakeConn(stored_row=_stored("q", "strict_fifo", 4))
+    _patch_conn(monkeypatch, conn)
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 0, result.output
+    assert any("INSERT INTO" in q for q in conn.executed), "the queues row is an UPSERT"
+    assert any("generate_series" in q for q in conn.executed), (
+        "the CLI must reach the slot reconcile, not just write the queues row"
+    )
+
+
 def test_clear_max_concurrent_renders_the_uncapped_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

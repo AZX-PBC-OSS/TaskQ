@@ -20,9 +20,10 @@ Three writers keep the three in step:
   fallback poll, so a cap change reaches the fleet without a restart.
 * ``leader.queue_caps`` in :mod:`taskq.worker._leader_sweeps` — the
   maintenance leader's bounded backstop, reconciling every stored ``queues``
-  row's bucket in rotation. It is the writer that catches direct SQL edits no
-  notification announced and queues no live worker consumes; a cap change made
-  through the operator seam is already consistent, so the pass is a no-op.
+  row's bucket in rotation. It is the writer that catches direct SQL edits
+  whose slot rows no operator seam reconciled and queues no live worker
+  consumes; a cap change made through the operator seam is already consistent,
+  so the pass is a no-op.
 """
 
 import asyncio
@@ -192,14 +193,12 @@ async def refresh_subscribed_queue_caps(
 ) -> tuple[SlotSyncTarget, ...]:
     """One refresh pass on one checked-out connection: read, apply, reconcile.
 
-    The registry change and the slot rows it implies are reconciled through
-    the one transaction-free connection, so a worker never registers a cap
-    whose bucket it has not brought into line (the bootstrap's own refusal to
-    start "registered but unslotted" is the same invariant). If the write
-    fails, the registry returns to its pre-pass state so the next wake retries
-    rather than mistaking the registry change for a completed reconcile. A pass
-    that changed nothing issues the read alone: ``queue_control_channel`` also
-    carries pauses and mode changes, and those owe the slot table no write.
+    A successful pass returns with the registry and every changed bucket
+    aligned. If a slot write fails, the registry returns to its pre-pass state
+    so the next wake retries rather than mistaking the registry change for a
+    completed reconcile. A pass that changed nothing issues the read alone:
+    ``queue_control_channel`` also carries pauses and mode changes, and those
+    owe the slot table no write.
 
     *acquire_timeout* bounds the checkout (``None`` waits unboundedly, which a
     saturated pool turns into a hang); every worker caller passes its

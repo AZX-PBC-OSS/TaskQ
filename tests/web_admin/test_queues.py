@@ -6,7 +6,8 @@
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import asyncpg
@@ -20,6 +21,10 @@ pytest.importorskip("jinja2")
 from fastapi import FastAPI  # Why: importorskip guard must precede.
 
 from taskq._ids import new_uuid
+from taskq.audit import ACTION_QUEUE_SET_MAX_CONCURRENT
+from taskq.backend._dispatch import set_queue_max_concurrent
+from taskq.constants import INTEGER_MAX
+from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router
 
@@ -745,10 +750,12 @@ def _mutable_admin_app(
     return admin_app(pool, schema)
 
 
-async def _post_with_csrf(app: FastAPI, url: str) -> httpx.Response:
+async def _post_with_csrf(
+    app: FastAPI, url: str, data: dict[str, str] | None = None
+) -> httpx.Response:
     from tests.web_admin._fixtures import get_csrf_then_post
 
-    return await get_csrf_then_post(app, "/queues", url)
+    return await get_csrf_then_post(app, "/queues", url, data)
 
 
 async def _paused_at(conn: asyncpg.Connection, schema: str, queue: str) -> Any:
@@ -764,6 +771,25 @@ async def _audit_rows(conn: asyncpg.Connection, schema: str) -> list[dict[str, A
         "ORDER BY id"
     )
     return [dict(r) for r in records]
+
+
+@asynccontextmanager
+async def _audit_table_unavailable(
+    conn: asyncpg.Connection, schema: str
+) -> AsyncGenerator[None, None]:
+    """Make the next audit write fail at the real database boundary.
+
+    Renamed, not dropped, and restored on the way out: this module shares one
+    schema, so a dropped table would break every later test in it (the rename
+    keeps the OID, so the pool's cached plans stay valid too). Failing the
+    INSERT itself is what drives the route's transaction rollback, rather than
+    replacing the collaborator that would have written it.
+    """
+    await conn.execute(f'ALTER TABLE "{schema}".admin_audit RENAME TO admin_audit_unavailable')
+    try:
+        yield
+    finally:
+        await conn.execute(f'ALTER TABLE "{schema}".admin_audit_unavailable RENAME TO admin_audit')
 
 
 async def test_pause_post_pauses_the_queue_and_audits_it(
@@ -830,15 +856,8 @@ async def test_pause_post_rolls_back_when_the_audit_write_fails(
     """An audit failure must not leave an unaudited pause committed."""
     schema = module_pg_schema.schema_name
     app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
-    # Fail at the real database boundary, not by replacing the route's audit
-    # collaborator: the INSERT itself must drive the transaction rollback.
-    # RENAMED, not dropped, and restored in the finally: this module shares
-    # one schema, so a dropped table would break every later test in it (the
-    # rename keeps the OID, so the pool's cached plans stay valid too).
-    await clean_pg_conn.execute(
-        f'ALTER TABLE "{schema}".admin_audit RENAME TO admin_audit_fault_probe'
-    )
-    try:
+
+    async with _audit_table_unavailable(clean_pg_conn, schema):
         with pytest.raises(asyncpg.UndefinedTableError):
             await _post_with_csrf(app, "/queues/email/pause")
 
@@ -847,10 +866,6 @@ async def test_pause_post_rolls_back_when_the_audit_write_fails(
             "email",
         )
         assert queue_rows == 0, "the queue mutation survived its failed audit transaction"
-    finally:
-        await clean_pg_conn.execute(
-            f'ALTER TABLE "{schema}".admin_audit_fault_probe RENAME TO admin_audit'
-        )
 
 
 async def test_resume_post_clears_the_pause_and_audits_it(
@@ -975,6 +990,9 @@ async def test_queue_overview_omits_controls_when_actions_are_disabled(
 
     assert "readonly-q" in html
     assert "/queues/readonly-q/pause" not in html
+    assert "/queues/readonly-q/max-concurrent" not in html, (
+        "the cap control is a mutation too: a read-only deployment renders the state without it"
+    )
 
 
 async def test_queue_overview_prioritizes_active_and_paused_queues_over_idle_configured_overflow(
@@ -1039,3 +1057,399 @@ async def test_queue_overview_pause_and_resume_buttons_carry_accessible_names(
 
     assert 'aria-label="Resume queue paused-q"' in html
     assert 'aria-label="Pause queue running-q"' in html
+
+
+# ── queue cap: the /queues capacity column ─────────────────────────────
+#
+# The cap is a leased-slot bucket in reservation_slots, so the page reads the
+# stored cap from the queues row and the bucket's occupancy from one grouped
+# read: capacity in use (held) and the surplus a shrink or clear has marked
+# (draining), which is work still running ABOVE the cap and never replaced.
+
+_DRAINING_BADGE_RE = re.compile(r"(\d+) draining</span>")
+
+
+async def _seed_queue_cap(
+    conn: asyncpg.Connection, schema: str, queue: str, cap: int | None
+) -> None:
+    """Write *cap* through the operator seam, which materialises its bucket."""
+    await set_queue_max_concurrent(conn, queue, cap, schema=schema)
+
+
+async def _hold_slots(
+    conn: asyncpg.Connection, schema: str, queue: str, indices: list[int]
+) -> None:
+    """Mark slots of *queue*'s bucket as held by a live worker lease."""
+    await conn.execute(
+        f'UPDATE "{schema}".reservation_slots SET job_id = $1, held_by_worker_id = $2, '
+        "acquired_at = clock_timestamp(), "
+        "lease_expires_at = clock_timestamp() + interval '60 seconds' "
+        "WHERE bucket_name = $3 AND slot_index = ANY($4::int[])",
+        new_uuid(),
+        new_uuid(),
+        queue_concurrency_reservation_name(queue),
+        indices,
+    )
+
+
+async def test_queue_overview_renders_the_cap_held_and_draining_counts(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A queue capped at 5 whose cap shrank to 3 while four slots were held
+    shows the stored 3, the 4 slots in use, and the 2 surplus slots that are
+    draining (held by jobs that started above the new cap)."""
+    schema = module_pg_schema.schema_name
+    await _seed_queue_cap(clean_pg_conn, schema, "capped-q", 5)
+    await _hold_slots(clean_pg_conn, schema, "capped-q", [0, 1, 3, 4])
+    await _seed_queue_cap(clean_pg_conn, schema, "capped-q", 3)
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert 'title="Fleet-wide leased-slot cap for this queue">3</span>' in html, (
+        "the cell must show the STORED cap, not the shrunk slot count or the old one"
+    )
+    assert "4 held" in html, "both surviving and draining holders are still capacity in use"
+    badge = _DRAINING_BADGE_RE.search(html)
+    assert badge is not None and badge.group(1) == "2", (
+        "the two slots held above the shrunken cap must render as draining, got: "
+        f"{badge and badge.group(1)!r}"
+    )
+
+
+async def test_queue_overview_omits_the_draining_badge_when_none_is_marked(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A bucket inside its cap has no draining slots, so the badge must not
+    render a zero an operator would read as a state to act on."""
+    schema = module_pg_schema.schema_name
+    await _seed_queue_cap(clean_pg_conn, schema, "within-q", 3)
+    await _hold_slots(clean_pg_conn, schema, "within-q", [0])
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert "3 held" not in html, "the cap value must never be rendered as a held count"
+    assert "1 held" in html
+    assert _DRAINING_BADGE_RE.search(html) is None
+
+
+async def test_queue_overview_renders_unlimited_and_a_cleared_caps_draining_count(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Clearing a cap leaves its holders running while their slots retire: the
+    page must say unlimited AND still show the draining count, or an operator
+    clearing a cap would watch work above it disappear from the page."""
+    schema = module_pg_schema.schema_name
+    await _seed_queue_cap(clean_pg_conn, schema, "cleared-q", 5)
+    await _hold_slots(clean_pg_conn, schema, "cleared-q", [0, 4])
+    await _seed_queue_cap(clean_pg_conn, schema, "cleared-q", None)
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert "unlimited" in html
+    badge = _DRAINING_BADGE_RE.search(html)
+    assert badge is not None and badge.group(1) == "2"
+
+
+async def test_queue_overview_renders_unlimited_for_a_queue_without_a_stored_row(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A queue that has never been configured has no cap at all: the cell says
+    unlimited rather than rendering an empty or zero cap."""
+    schema = module_pg_schema.schema_name
+    await _seed_pending_job(clean_pg_conn, schema, queue="uncapped-q")
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert "uncapped-q" in html
+    assert "unlimited" in html
+
+
+async def test_queue_overview_cap_controls_carry_accessible_names(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both submit buttons name the action and the queue, and the number field
+    carries an associated label pre-filled with the stored cap, so repeated
+    controls across rows stay distinguishable and operable by keyboard."""
+    schema = module_pg_schema.schema_name
+    await _seed_queue_cap(clean_pg_conn, schema, "capped-q", 3)
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = (await client.get("/queues")).text
+
+    assert 'aria-label="Set max concurrent for queue capped-q"' in html
+    assert 'aria-label="Unlimited: remove the max concurrent cap from queue capped-q"' in html, (
+        "each accessible name must start with its visible text (WCAG Label in Name) "
+        "and name the queue"
+    )
+    assert '<label class="sr-only" for="cap-capped-q">' in html
+    assert 'id="cap-capped-q"' in html
+    assert 'action="/queues/capped-q/max-concurrent"' in html
+    assert 'value="3"' in html, "the field must start from the stored cap"
+
+
+# ── queue cap: the POST /queues/{queue}/max-concurrent mutation ────────
+#
+# One transaction for the row, its slot bucket and its audit row (an audit
+# failure rolls back all three), require_actions_enabled BEFORE validate_csrf,
+# and every invalid input refused before a connection is checked out.
+
+
+async def _stored_cap(conn: asyncpg.Connection, schema: str, queue: str) -> Any:
+    return await conn.fetchval(
+        f'SELECT max_concurrent FROM "{schema}".queues WHERE name = $1', queue
+    )
+
+
+async def _bucket_slots(conn: asyncpg.Connection, schema: str, queue: str) -> list[dict[str, Any]]:
+    records = await conn.fetch(
+        f'SELECT slot_index, job_id, draining FROM "{schema}".reservation_slots '
+        "WHERE bucket_name = $1 ORDER BY slot_index",
+        queue_concurrency_reservation_name(queue),
+    )
+    return [dict(r) for r in records]
+
+
+async def test_set_max_concurrent_post_sets_the_cap_and_audits_it(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cap write reaches the queues row AND materialises its slot bucket
+    in the same request, and the audit row records the action and new cap."""
+    schema = module_pg_schema.schema_name
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    with structlog.testing.capture_logs() as captured:
+        resp = await _post_with_csrf(
+            app, "/queues/email/max-concurrent", {"action": "set", "max_concurrent": "4"}
+        )
+
+    assert resp.status_code == 303, resp.text
+    assert resp.headers["location"] == "/queues"
+    assert [e["event"] for e in captured if e.get("kind") == "admin_queue_set_max_concurrent"] == [
+        "admin-queue-max-concurrent-set"
+    ]
+    assert await _stored_cap(clean_pg_conn, schema, "email") == 4
+    slots = await _bucket_slots(clean_pg_conn, schema, "email")
+    assert [int(s["slot_index"]) for s in slots] == [0, 1, 2, 3], (
+        "the cap must arrive with its slot rows, or every dispatch on the queue denies"
+    )
+    assert [s["draining"] for s in slots] == [False, False, False, False]
+
+    audit = await _audit_rows(clean_pg_conn, schema)
+    assert [(r["action"], r["target_type"], r["target_id"]) for r in audit] == [
+        (ACTION_QUEUE_SET_MAX_CONCURRENT, "queue", "email")
+    ]
+    detail = audit[0]["detail"]
+    if isinstance(detail, str):
+        detail = json.loads(detail)
+    assert detail == {"max_concurrent": 4, "queue": "email"}
+
+
+async def test_clear_max_concurrent_post_writes_null_and_drains_the_bucket(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clear-to-unlimited stores NULL and drains the bucket: the free slots go,
+    the held one stays marked so it can never be re-acquired, and the audit row
+    records the uncapped state."""
+    schema = module_pg_schema.schema_name
+    await _seed_queue_cap(clean_pg_conn, schema, "email", 4)
+    await _hold_slots(clean_pg_conn, schema, "email", [0])
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    resp = await _post_with_csrf(app, "/queues/email/max-concurrent", {"action": "clear"})
+
+    assert resp.status_code == 303, resp.text
+    assert await _stored_cap(clean_pg_conn, schema, "email") is None
+    slots = await _bucket_slots(clean_pg_conn, schema, "email")
+    assert [(int(s["slot_index"]), s["draining"]) for s in slots] == [(0, True)], (
+        "the free slots must go and the held one must stay marked, never acquirable again"
+    )
+    assert slots[0]["job_id"] is not None, "the running job keeps its slot until it finishes"
+
+    audit = await _audit_rows(clean_pg_conn, schema)
+    assert len(audit) == 1
+    detail = audit[0]["detail"]
+    if isinstance(detail, str):
+        detail = json.loads(detail)
+    assert detail == {"max_concurrent": None, "queue": "email"}
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        pytest.param({"action": "set", "max_concurrent": "0"}, id="zero"),
+        pytest.param({"action": "set", "max_concurrent": "-3"}, id="negative"),
+        pytest.param({"action": "set", "max_concurrent": "abc"}, id="not-a-number"),
+        pytest.param({"action": "set", "max_concurrent": ""}, id="empty"),
+        pytest.param({"action": "set", "max_concurrent": "2.5"}, id="fraction"),
+        pytest.param({"action": "set", "max_concurrent": "1_0"}, id="digit-separator"),
+        pytest.param({"action": "set", "max_concurrent": "\u0663"}, id="non-ascii-digit"),
+        pytest.param(
+            {"action": "set", "max_concurrent": str(INTEGER_MAX + 1)}, id="above-column-range"
+        ),
+        pytest.param({"action": "set", "max_concurrent": "9" * 5000}, id="over-int-limit"),
+        pytest.param({"action": "set"}, id="missing-value"),
+        pytest.param({"action": "grow", "max_concurrent": "3"}, id="unknown-action"),
+        pytest.param({"max_concurrent": "3"}, id="missing-action"),
+    ],
+)
+async def test_set_max_concurrent_post_rejects_an_invalid_form_before_writing(
+    form: dict[str, str],
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cap that is not a whole number inside the column's own range - and any
+    form that does not say set-or-clear - is a 400 with zero database writes.
+
+    ``over-int-limit`` is the case that must not become a 500: CPython refuses
+    to convert a very long digit string, so the bound has to be checked before
+    the conversion."""
+    schema = module_pg_schema.schema_name
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    resp = await _post_with_csrf(app, "/queues/email/max-concurrent", form)
+
+    assert resp.status_code == 400, resp.text
+    assert await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".queues') == 0
+    assert await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".reservation_slots') == 0
+    assert await _audit_rows(clean_pg_conn, schema) == []
+
+
+async def test_set_max_concurrent_post_rejects_an_invalid_queue_name_before_checkout(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A name the rest of TaskQ rejects (':' is the reservation-namespace
+    separator) is a 400 before the request checks out a database connection."""
+    schema = module_pg_schema.schema_name
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        await client.get("/queues")
+        csrf_token = client.cookies.get("taskq_csrf_token", "")
+        assert csrf_token
+
+        # Force the router-wide clock-offset probe cold. Otherwise the CSRF
+        # GET masks any checkout that runs before this route's own validation.
+        monkeypatch.setattr("taskq.web.admin._factory._db_clock_offset.expires_at", 0.0)
+
+        checkouts = 0
+
+        def fail_checkout(self: Any) -> Any:
+            nonlocal checkouts
+            checkouts += 1
+            raise AssertionError("an invalid queue name reached the database pool")
+
+        from taskq.web._pool import BoundedPool
+
+        monkeypatch.setattr(BoundedPool, "acquire", fail_checkout)
+        resp = await client.post(
+            "/queues/foo:eu/max-concurrent",
+            data={"csrf_token": csrf_token, "action": "set", "max_concurrent": "3"},
+        )
+
+    assert checkouts == 0, "an invalid queue name reached the database pool before validation"
+    assert resp.status_code == 400, resp.text
+    assert "invalid queue name" in resp.text
+    assert await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".queues') == 0
+    assert await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".reservation_slots') == 0
+    assert await _audit_rows(clean_pg_conn, schema) == []
+
+
+async def test_set_max_concurrent_post_on_a_disabled_deployment_names_the_config(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """require_actions_enabled precedes validate_csrf: a disabled deployment
+    answers the actionable configuration message even for a POST with no CSRF
+    token at all, instead of a CSRF error that reads as a bug."""
+    schema = module_pg_schema.schema_name
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch, admin_actions_enabled=False)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        resp = await client.post(
+            "/queues/email/max-concurrent", data={"action": "set", "max_concurrent": "4"}
+        )
+
+    assert resp.status_code == 403
+    assert _ACTIONS_DISABLED_DETAIL in resp.text
+
+
+async def test_set_max_concurrent_post_without_a_csrf_token_is_refused(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The synchronizer token still guards the route when actions are on, and a
+    refused request leaves the stored cap and its bucket untouched."""
+    schema = module_pg_schema.schema_name
+    await _seed_queue_cap(clean_pg_conn, schema, "email", 2)
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        await client.get("/queues")
+        resp = await client.post(
+            "/queues/email/max-concurrent", data={"action": "set", "max_concurrent": "7"}
+        )
+
+    assert resp.status_code == 403
+    assert "CSRF" in resp.text
+    assert await _stored_cap(clean_pg_conn, schema, "email") == 2
+    assert len(await _bucket_slots(clean_pg_conn, schema, "email")) == 2
+
+
+async def test_set_max_concurrent_post_rolls_back_the_row_and_the_bucket_together(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An audit failure must leave neither the new cap nor its slot rows: the
+    two writes share the transaction the audit row fails to commit."""
+    schema = module_pg_schema.schema_name
+    await _seed_queue_cap(clean_pg_conn, schema, "email", 2)
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with _audit_table_unavailable(clean_pg_conn, schema):
+        with pytest.raises(asyncpg.UndefinedTableError):
+            await _post_with_csrf(
+                app, "/queues/email/max-concurrent", {"action": "set", "max_concurrent": "7"}
+            )
+
+        assert await _stored_cap(clean_pg_conn, schema, "email") == 2, (
+            "the cap change survived its failed audit transaction"
+        )
+        assert len(await _bucket_slots(clean_pg_conn, schema, "email")) == 2, (
+            "the slot bucket survived its failed audit transaction"
+        )

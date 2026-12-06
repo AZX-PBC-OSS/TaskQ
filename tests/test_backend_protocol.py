@@ -3,7 +3,7 @@
 Covers the Definition of Done items:
 - Protocol is @runtime_checkable
 - BACKEND_PROTOCOL_VERSION == 3
-- All 61 public members present (55 async methods + 5 sync
+- All 61 public members present (54 async methods + 5 sync
   subscribe_wake/subscribe_cancel_wake/subscribe_leader_wake/
   subscribe_wf_emit_capacity/subscribe_queue_control_wake +
   supports_transactional_simulation + supports_progress_stream)

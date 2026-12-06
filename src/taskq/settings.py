@@ -594,7 +594,8 @@ class TaskQSettings(DotEnvConfig):
         default=False,
         description="TASKQ_ADMIN_ACTIONS_ENABLED. When True, the admin UI permits "
         "state-changing actions: run schedule now, enable/disable/skip a "
-        "schedule, retry job, cancel job. "
+        "schedule, retry job, cancel job, pause/resume a queue, and set or "
+        "clear a queue's max_concurrent cap. "
         "Default False - prevents on-demand triggering of registered business "
         "logic, and silent suppression of scheduled work, via the admin UI "
         "without explicit opt-in. Separate from "

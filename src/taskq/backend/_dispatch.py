@@ -45,6 +45,7 @@ from taskq.connections import (
     _bounded_release,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded pool release (bounded reset, never raises); the dispatch round acquires explicitly to time its wait, so it borrows only the release half.
 )
 from taskq.constants import (
+    INTEGER_MAX,
     require_schema,
 )
 from taskq.exceptions import CorruptJobDataError
@@ -806,18 +807,22 @@ async def set_queue_max_concurrent(
     The operator-grade seam: it validates *name* through the same rule the
     rest of TaskQ applies to a queue name, rejects a cap the table's CHECK
     would only reject after the round trip (``>= 1`` or ``None``; an
-    emergency drain to 0 belongs to ``actor_config.max_concurrent``), and
-    invalidates every live queue-state cache in this process. All three
+    emergency drain to 0 belongs to ``actor_config.max_concurrent``), bounds
+    it by the column's own ``integer`` ceiling - above which the value cannot
+    be stored and the reconcile would try to materialise that many slot rows
+    - and invalidates every live queue-state cache in this process. All three
     obligations belong here rather than to each caller, the same doctrine as
     :func:`set_queue_paused`: the CLI and the admin UI both write this row,
     and neither should be able to store a name the rest of TaskQ rejects or
     keep its own dispatch loop on a stale cached view.
     """
     _validate_queue_name(name)
-    if max_concurrent is not None and max_concurrent < 1:
+    if max_concurrent is not None and not 1 <= max_concurrent <= INTEGER_MAX:
         msg = (
-            f"max_concurrent must be >= 1 or None (NULL = uncapped), got {max_concurrent!r}; "
-            "an emergency drain to 0 belongs to actor_config.max_concurrent"
+            f"max_concurrent must be between 1 and {INTEGER_MAX} (the "
+            "queues.max_concurrent column's range) or None (NULL = uncapped), "
+            f"got {max_concurrent!r}; an emergency drain to 0 belongs to "
+            "actor_config.max_concurrent"
         )
         raise ValueError(msg)
     require_schema(schema)

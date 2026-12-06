@@ -90,6 +90,7 @@ __all__ = [
     "ACTION_JOB_RETRY",
     "ACTION_QUEUE_PAUSE",
     "ACTION_QUEUE_RESUME",
+    "ACTION_QUEUE_SET_MAX_CONCURRENT",
     "ACTION_RATE_LIMIT_RESET",
     "ACTION_SCHEDULE_DISABLE",
     "ACTION_SCHEDULE_ENABLE",
@@ -376,6 +377,7 @@ ACTION_SCHEDULE_RUN: str = "schedule.run"
 ACTION_ACTOR_DEREGISTER: str = "actor.deregister"
 ACTION_QUEUE_PAUSE: str = "queue.pause"
 ACTION_QUEUE_RESUME: str = "queue.resume"
+ACTION_QUEUE_SET_MAX_CONCURRENT: str = "queue.set_max_concurrent"
 ACTION_RATE_LIMIT_RESET: str = "rate_limit.reset"
 ACTION_DLQ_REDRIVE: str = "dlq.redrive"
 ACTION_DLQ_DISCARD: str = "dlq.discard"

@@ -48,6 +48,7 @@ __all__ = [
     "ERROR_CLASS_WORKER_CRASHED",
     "EVENTS_CHANNEL_FMT",
     "IDEMPOTENCY_KEY_BYTES_CEILING",
+    "INTEGER_MAX",
     "MAX_ATTEMPTS_SMALLINT_CEILING",
     "MAX_ENQUEUABLE_MAX_ATTEMPTS",
     "MAX_IDEMPOTENCY_KEY_BYTES",
@@ -742,6 +743,17 @@ BIGINT_MAX: Final[int] = 2**63 - 1
 The ``map_index`` record identity widens to ``bigint`` on all five
 carriers via the POST migration; this is the activated upper bound the
 engine resolves from the live schema once that migration commits.
+"""
+
+INTEGER_MAX: Final[int] = 2**31 - 1
+"""Upper bound of the Postgres ``integer`` domain.
+
+``queues.max_concurrent`` and ``reservation_slots.slot_index`` are both
+``integer``: a cap above this ceiling cannot be stored, and a value this
+large would materialise that many slot rows in one statement. Every layer
+accepting a queue cap (the CLI option, the Admin UI form, the backend
+setter) refuses above it for that reason, so the refusal cannot drift
+between the surfaces - the same doctrine as ``SMALLINT_MAX``.
 """
 
 SMALLINT_MAX: Final[int] = 32767

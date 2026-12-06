@@ -192,13 +192,12 @@ def queue_concurrency_reservation_name(queue: str) -> str:
     """Return the registry name for the fleet-wide concurrency cap of *queue*.
 
     The ``taskq:global:queue:`` prefix namespaces these internally-generated
-    reservations apart from user-declared ones.  A reservation only exists
-    in the registry for a queue if that queue's ``max_concurrent`` column
-    was set in the ``queues`` table (read from Postgres at worker startup and
-    re-read live on each queue-control notification);
-    there is no other config source. All workers sharing the schema
-    register and acquire against the same PG ``reservation_slots`` rows,
-    giving a true fleet-wide cap per queue.
+    reservations apart from user-declared ones. A reservation only exists in
+    the registry for a queue if that queue's ``max_concurrent`` column was set
+    in the ``queues`` table (read from Postgres at worker startup and re-read
+    live on each queue-control notification); there is no other config source.
+    All workers sharing the schema register and acquire against the same PG
+    ``reservation_slots`` rows, giving a true fleet-wide cap per queue.
     """
     return f"{QUEUE_CONCURRENCY_PREFIX}{queue}"
 
