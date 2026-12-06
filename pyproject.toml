@@ -854,10 +854,12 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "module"
 asyncio_default_test_loop_scope = "module"
-# Dump every thread's stack this long before pytest-timeout kills a stalled
-# test: pytest-timeout's own dump skips the current thread, so a hang on the
-# main thread otherwise fails with no frame naming what it blocked on.
-faulthandler_timeout = 250
+# Do NOT set a global faulthandler_timeout here: pytest's faulthandler timer
+# ignores per-test @pytest.mark.timeout(...) and --timeout=900 overrides, so a
+# short global value fires mid-test during legitimate 600s-2700s load-sensitive
+# and slow-suite runs (where CPython 3.12's unlocked frame walk can SIGSEGV
+# with exit code 139). The 300s CI lanes pass `-o faulthandler_timeout=300`
+# explicitly on their pytest command line instead.
 addopts = [
     "-ra",
     "--strict-markers",
