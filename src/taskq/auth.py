@@ -1035,6 +1035,13 @@ def make_redis_client_factory(
     (TLS) URL - with a plain ``redis://`` URL the bearer token is sent
     unencrypted, and the factory logs a warning.
 
+    Every invocation builds the same client: the closed-over
+    ``client_kwargs`` are read, never mutated, so the initial open and each
+    credential reload (``reload_credentials`` re-invokes this factory) see
+    identical kwargs - an explicit ``connection_class=`` survives every
+    reload, and ``None`` resolves through the fork guard's own
+    scheme-aware class for ``url``.
+
     If ``url`` is ``None`` the factory raises :class:`RuntimeError` when
     called (matches the worker's "Redis not configured" contract).
     """
@@ -1080,16 +1087,26 @@ def make_redis_client_factory(
                     "unencrypted; use rediss:// (TLS) instead."
                 ),
             )
-        client_kwargs.setdefault("decode_responses", False)
-        # Pop, not get: passing connection_class twice (here and via
-        # **client_kwargs) would be a TypeError, and the caller's class
-        # must win over the guard's default either way.
-        own_class = client_kwargs.pop("connection_class", None)
+        # Fresh kwargs per call, never a mutation of the closed-over dict:
+        # this factory runs on the initial open AND on every credential
+        # reload, so a pop or setdefault here would make each reload
+        # silently diverge from the call before it (an explicit
+        # connection_class vanished exactly this way). The caller's dict is
+        # only ever read.
+        per_call_kwargs: dict[str, Any] = {
+            key: value for key, value in client_kwargs.items() if key != "connection_class"
+        }
+        per_call_kwargs.setdefault("decode_responses", False)
         return redis_async.Redis.from_url(
             url,
             credential_provider=adapter,
-            connection_class=guarded_or_own_redis_connection_class(own_class),
-            **client_kwargs,
+            # connection_class is excluded from the splat and resolved here:
+            # passing it twice would be a TypeError, and the caller's class
+            # must win over the guard's scheme-aware default either way.
+            connection_class=guarded_or_own_redis_connection_class(
+                client_kwargs.get("connection_class"), url=url
+            ),
+            **per_call_kwargs,
         )
 
     return _declare_provider(factory, provider)

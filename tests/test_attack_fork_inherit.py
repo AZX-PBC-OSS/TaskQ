@@ -40,6 +40,7 @@ import os
 import signal
 import subprocess
 import sys
+from typing import Any
 
 import asyncpg
 import pytest
@@ -276,23 +277,23 @@ def test_guarded_wire_refuses_in_the_child_before_the_socket() -> None:
     assert verdict == "refused", verdict
 
 
-def test_guarded_redis_class_refuses_in_the_child() -> None:
-    install_fork_guard()
-    import redis.asyncio as redis_async
+def _assert_child_refused_on_both_redis_wires(cls: type[Any], label: str) -> None:
+    """A forked child must be refused on BOTH redis wire entries before a
+    byte reaches the inherited socket: ``send_command`` (plain commands) and
+    ``send_packed_command`` (the pipeline wire ``Pipeline.execute`` rides).
 
-    cls = guarded_redis_connection_class()
-    assert issubclass(cls, redis_async.Connection)
+    ``None`` self is the pin's shape - the refusal must fire before the
+    method body reaches self, so no connection instance and no socket is
+    needed to observe it.
+    """
+    import asyncio
 
     def child_tries_send(entry_point: str) -> str:
-        import asyncio
-
         try:
-            # None self: the connection pin's shape - the refusal must fire
-            # before the method body reaches self.
             if entry_point == "send_command":
-                asyncio.run(cls.send_command(None))  # type: ignore[arg-type]  # Why: deliberate None self, exactly the connection pin's shape.
+                asyncio.run(cls.send_command(None))
             else:
-                asyncio.run(cls.send_packed_command(None, b"PING"))  # type: ignore[arg-type]  # Why: as above; the packed path is the pipeline wire.
+                asyncio.run(cls.send_packed_command(None, b"PING"))
         except ForkedInheritedProcessError:
             return "refused"
         return "allowed"
@@ -300,8 +301,76 @@ def test_guarded_redis_class_refuses_in_the_child() -> None:
     for entry_point in ("send_command", "send_packed_command"):
         verdict = _run_in_forked_child(lambda ep=entry_point: child_tries_send(ep))
         assert verdict == "refused", (
-            f"redis connection.{entry_point}: a forked child was not refused (got {verdict!r})"
+            f"redis {label}.{entry_point}: a forked child was not refused (got {verdict!r})"
         )
+
+
+def test_guarded_redis_class_refuses_in_the_child() -> None:
+    install_fork_guard()
+    import redis.asyncio as redis_async
+
+    cls = guarded_redis_connection_class()
+    assert issubclass(cls, redis_async.Connection)
+    _assert_child_refused_on_both_redis_wires(cls, "connection")
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_base"),
+    [
+        ("rediss://localhost:6380/0", "SSLConnection"),
+        ("unix:///var/run/redis/redis.sock", "UnixDomainSocketConnection"),
+    ],
+    ids=["rediss_tls", "unix_socket"],
+)
+def test_guarded_redis_scheme_selected_classes_refuse_in_the_child(
+    url: str,
+    expected_base: str,
+) -> None:
+    """Every scheme-selected guarded class refuses a forked child on both
+    Redis wire entries - the same two overrides ride the TLS and the Unix
+    socket class, because both live on their shared ``AbstractConnection``
+    base. The plaintext class's refusal is pinned above; these are the
+    schemes whose classes the guard resolves from the URL."""
+    install_fork_guard()
+    import redis.asyncio as redis_async
+
+    from taskq._redis_client import build_redis_client
+
+    cls = build_redis_client(url).connection_pool.connection_class
+    assert issubclass(cls, getattr(redis_async, expected_base))
+    _assert_child_refused_on_both_redis_wires(cls, expected_base)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_base"),
+    [
+        ("redis://localhost:6379/0", "Connection"),
+        ("REDISS://localhost:6380/0", "SSLConnection"),
+        ("unix:///var/run/redis/redis.sock", "UnixDomainSocketConnection"),
+        (None, "Connection"),
+    ],
+    ids=["redis", "rediss_uppercase", "unix", "no_url_default"],
+)
+def test_guarded_redis_connection_class_resolves_the_url_scheme(
+    url: str | None,
+    expected_base: str,
+) -> None:
+    """The guarded class follows the URL's scheme (case-insensitively), and
+    a call with no URL keeps the plaintext ``Connection`` default - the
+    backwards-compatible contract ``docs/guides/workers.md``'s remediation
+    sends pre-fork external callers to. The construction path that threads
+    this resolution through ``from_url`` is pinned in
+    ``tests/test_redis_client_factory.py``."""
+    import redis.asyncio as redis_async
+
+    cls = guarded_redis_connection_class(url)
+    assert issubclass(cls, getattr(redis_async, expected_base))
+    if expected_base == "Connection":
+        # ``SSLConnection`` subclasses ``Connection``, so the positive
+        # assertion alone would also pass if the plaintext arm resolved to
+        # the TLS class - the default must stay plaintext.
+        assert not issubclass(cls, redis_async.SSLConnection)
+    assert guarded_redis_connection_class(url) is cls
 
 
 def test_forked_child_pipeline_execute_is_refused() -> None:
@@ -498,9 +567,11 @@ def test_transaction_default_kwargs_forward_unchanged(monkeypatch: pytest.Monkey
 
 def test_caller_supplied_connection_classes_win_over_the_guard() -> None:
     """The ``guarded_or_own_*`` resolvers: an explicit class is the caller's
-    wire (returned as-is, never wrapped), ``None`` means TaskQ's guarded
-    class. Returning None instead of the guarded class would silently strip
-    the guard from every TaskQ-built resource."""
+    wire (returned as-is, never wrapped, whatever the URL's scheme), and
+    ``None`` means TaskQ's guarded class - for the redis twin, the class the
+    URL's scheme selects when one is given, the plaintext default otherwise.
+    Returning None instead of the guarded class would silently strip the
+    guard from every TaskQ-built resource."""
     import redis.asyncio as redis_async
 
     from taskq._forkguard import (
@@ -518,6 +589,17 @@ def test_caller_supplied_connection_classes_win_over_the_guard() -> None:
     assert guarded_or_own_connection_class(None) is guarded_connection_class()
     assert guarded_or_own_redis_connection_class(_MyRedisConn) is _MyRedisConn
     assert guarded_or_own_redis_connection_class(None) is guarded_redis_connection_class()
+    # The url arm: the caller's class wins on a rediss:// URL too, and a
+    # None there resolves through the guard's scheme-aware TLS class
+    # (passing a Connection subclass unconditionally is the TLS-downgrade
+    # this resolver exists never to do).
+    assert (
+        guarded_or_own_redis_connection_class(_MyRedisConn, url="rediss://localhost:6380/0")
+        is _MyRedisConn
+    )
+    assert guarded_or_own_redis_connection_class(
+        None, url="rediss://localhost:6380/0"
+    ) is guarded_redis_connection_class("rediss://localhost:6380/0")
 
 
 # ── the subprocess cousin: the documented contract ────────────────────

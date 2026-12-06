@@ -1,11 +1,15 @@
 """Pins for ``build_redis_client`` — the kwargs TaskQ builds its own clients with.
 
 Born from the redis exposure audit: every client TaskQ builds internally
-carries the resilience kwargs (health checks, TCP keepalive, a real Retry
-with ``retry_on_error``) and deliberately no ``socket_timeout`` (see the
-builder's docstring for why a global socket timeout would change pubsub
-blocking-read semantics). The no-bare-``from_url`` construction pin lives
-in ``tests/test_redis_construction_pin.py``.
+carries the resilience kwargs (health checks, TCP keepalive on TCP URLs, a
+real Retry with ``retry_on_error``, and the socket/connect timeouts pinned
+to redis-py 8.x's own asyncio defaults — bound-pins, see the builder's
+docstring for why the fail-closed wall depends on them). The scheme pin:
+redis-py's ``from_url`` lets a caller-supplied ``connection_class=``
+overwrite its own scheme detection, so the fork-guard class the builder
+passes must itself resolve the URL's scheme (``rediss://`` → TLS,
+``unix://`` → the socket class). The no-bare-``from_url`` construction pin
+lives in ``tests/test_redis_construction_pin.py``.
 """
 
 from __future__ import annotations
@@ -14,6 +18,8 @@ from pathlib import Path
 
 import pytest
 from redis.asyncio import Connection as RedisAsyncConnection
+from redis.asyncio import SSLConnection as RedisAsyncSSLConnection
+from redis.asyncio import UnixDomainSocketConnection as RedisAsyncUnixDomainSocketConnection
 from redis.asyncio.retry import Retry
 from redis.backoff import ExponentialBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -51,6 +57,44 @@ def test_build_redis_client_keeps_fork_guard_connection_class() -> None:
 
     assert client.connection_pool.connection_class is guarded_redis_connection_class()
     assert isinstance(client.connection_pool.connection_class(), RedisAsyncConnection)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_base"),
+    [
+        ("rediss://localhost:6380/0", RedisAsyncSSLConnection),
+        ("REDISS://localhost:6380/0", RedisAsyncSSLConnection),
+        ("rediss://localhost:6380/0?ssl_cert_reqs=required", RedisAsyncSSLConnection),
+        ("unix:///var/run/redis/redis.sock", RedisAsyncUnixDomainSocketConnection),
+        ("redis://localhost:6379/0", RedisAsyncConnection),
+    ],
+    ids=["rediss", "rediss_uppercase", "rediss_with_ssl_query", "unix", "redis"],
+)
+def test_build_redis_client_selects_scheme_appropriate_connection_class(
+    url: str,
+    expected_base: type[object],
+) -> None:
+    client = build_redis_client(url)
+
+    conn_cls = client.connection_pool.connection_class
+    assert issubclass(conn_cls, expected_base)
+    if expected_base is RedisAsyncConnection:
+        assert not issubclass(conn_cls, RedisAsyncSSLConnection)
+        assert not issubclass(conn_cls, RedisAsyncUnixDomainSocketConnection)
+    connection = client.connection_pool.make_connection()
+    assert isinstance(connection, expected_base)
+
+
+def test_build_redis_client_omits_tcp_keepalive_on_unix_urls() -> None:
+    # socket_keepalive is a TCP socket option; UnixDomainSocketConnection
+    # subclasses AbstractConnection directly (not TCP Connection), so the
+    # kwarg would make make_connection() raise - the builder must omit it
+    # on unix://. The TCP half of the pin (keepalive present on redis://)
+    # is test_build_redis_client_sets_resilience_kwargs above.
+    kwargs = build_redis_client(
+        "unix:///var/run/redis/redis.sock"
+    ).connection_pool.connection_kwargs
+    assert "socket_keepalive" not in kwargs
 
 
 def test_build_redis_client_decode_responses_passthrough() -> None:
@@ -110,6 +154,7 @@ def test_build_redis_client_returns_fresh_retry_per_call() -> None:
         "client/_jobs.py",
         "cli.py",
         "_redis_client.py",
+        "_forkguard.py",
     ),
 )
 def test_import_discipline_redis_extras_are_optional(module: str) -> None:
