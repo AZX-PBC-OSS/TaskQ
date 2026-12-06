@@ -113,7 +113,7 @@ this table consolidates the constructor surface in one place.
 | `listen_conn` | `asyncpg.Connection \| None` | `None` | A pre-constructed LISTEN connection. Caller-owned; TaskQ does not close it. Share one across callers. |
 | `reload_interval` | `float \| None` | `None` | Seconds between automatic credential-reload rebuilds of a factory-built pool; the client-side `TASKQ_RELOAD_INTERVAL`. `None` derives the cadence from the credential's lease (a leaseless factory is never rebuilt automatically). Requires `pool_factory`/`pg_provider` and a positive value — a `ValueError` at construction otherwise, never a silent ignore. |
 | `poll_timeout` | `float` | `30.0` | Maximum seconds between transport wakeups before re-fetching job state. On Postgres alone, `stream()` has no wakeups and polls every `min(poll_timeout, 0.5)` seconds (never below 0.1 s, jittered ±20%). |
-| `reclaim_event_visibility_delay` | `timedelta \| None` | `None` (`taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY`, 2 s) | The margin `watch_reclaims()` assumes between a `job_events` writer's INSERT and its COMMIT. Must match the worker fleet's margin: the correctness depends on writer transaction duration, not reader preference. |
+| `reclaim_event_visibility_delay` | `timedelta \| None` | `None` (`taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY`, 2 s) | The margin `watch_reclaims()` and `watch_events()` assume between a `job_events` writer's INSERT and its COMMIT. Must match the worker fleet's margin: the correctness depends on writer transaction duration, not reader preference. |
 
 `TaskQ` is also the actor-management surface: `tq.actors` (an `ActorsClient`)
 exposes `list()` / `get()` / `set_capacity()` / `deregister()`; see
@@ -123,7 +123,7 @@ exposes `list()` / `get()` / `set_capacity()` / `deregister()`; see
 method except one — `invalidate_actor_capacity_cache()`, a knob for
 long-lived raw clients, is reachable only on `JobsClient` — and adds what
 the raw client does not carry: the lifecycle (`open()` / `close()`),
-`stream()` and `retry_job()`, `watch_reclaims()`,
+`stream()` and `retry_job()`, `watch_reclaims()`, `watch_events()`,
 `reload_credentials()`, and the `tq.actors` surface. When this guide
 shows `tq.some_method(...)`, the call works on both faces unless it is
 one of those.

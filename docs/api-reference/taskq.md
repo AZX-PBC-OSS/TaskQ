@@ -2,7 +2,9 @@
 
 TaskQ public API. The `taskq` package re-exports the primary types used by application
 code: the `@actor` decorator, `JobsClient` / `TaskQ`, `JobHandle`, exceptions,
-`RetryPolicy`, cron scheduling, and batch helpers.
+`RetryPolicy`, cron scheduling, and batch helpers. The lifecycle-event feed lives in
+[`taskq.events`](events.md): `TaskQ.watch_events` / `taskq.events.watch_events` plus the
+`EventRow` read model, its `EVENT_KIND_*` names, and `EventRetentionGapError`.
 
 ```python
 from taskq import actor, TaskQ, JobHandle, JobFailed, RetryPolicy

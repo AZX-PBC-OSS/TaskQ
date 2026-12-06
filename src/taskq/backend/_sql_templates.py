@@ -441,11 +441,14 @@ def _poll_job_events_sql(s: str, *, resolve_job_attributes: bool) -> str:
     ``occurred_at`` argument and the NTP step-back case they answer), and a
     copy per statement is a place for the two to drift apart.
 
-    The ``event_page`` CTE bounds the page by raw primary key BEFORE any
-    filter runs, so ``next_cursor`` advances by the scan rather than by the
-    matched rows: a sparse filter drains instead of re-reading the same page
-    forever, and ``has_more`` reports that this raw scan filled ``limit``. The
-    ``scan`` CTE is the always-one-row carrier for those two values; the
+    The ``raw_page`` CTE bounds the primary-key scan BEFORE the visibility
+    ceiling or any caller filter runs. The ceiling then searches only that
+    bounded page for its first held-back row: probing the whole remaining log
+    for a fresh row would make every page of an old backlog quadratic work.
+    ``next_cursor`` advances by the visible raw scan rather than by the
+    matched rows, so a sparse filter drains instead of re-reading the same
+    page forever, and ``has_more`` reports that this scan filled ``limit``.
+    The ``scan`` CTE is the always-one-row carrier for those two values; the
     outer ``LEFT JOIN`` keeps that row when the filters match nothing.
 
     *resolve_job_attributes* adds the ``jobs`` join that ``actors``/
@@ -463,19 +466,22 @@ def _poll_job_events_sql(s: str, *, resolve_job_attributes: bool) -> str:
         else ""
     )
     return f"""\
-WITH event_page AS (
+WITH raw_page AS (
     SELECT id, job_id, occurred_at, kind, detail
     FROM "{s}".job_events
     WHERE id > $1
-      AND occurred_at < clock_timestamp() - $3::interval
-      AND id < COALESCE((
-            SELECT min(held.id)
-            FROM "{s}".job_events held
-            WHERE held.id > $1
-              AND held.occurred_at >= clock_timestamp() - $3::interval
-          ), 9223372036854775807::bigint)
     ORDER BY id
     LIMIT $2
+),
+event_page AS (
+    SELECT id, job_id, occurred_at, kind, detail
+    FROM raw_page
+    WHERE occurred_at < clock_timestamp() - $3::interval
+      AND id < COALESCE((
+            SELECT min(held.id)
+            FROM raw_page held
+            WHERE held.occurred_at >= clock_timestamp() - $3::interval
+          ), 9223372036854775807::bigint)
 ),
 matched AS (
     SELECT w.id, w.job_id, w.occurred_at, w.kind, w.detail

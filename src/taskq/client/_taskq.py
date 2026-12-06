@@ -586,15 +586,17 @@ class TaskQ:
         ``ValueError`` at construction), which have nothing to rebuild
         from — it is not silently ignored, the docstring's earlier claim.
     reclaim_event_visibility_delay:
-        Overrides the margin :meth:`watch_reclaims` assumes between a
-        ``job_events`` writer's INSERT and its COMMIT (see
+        Overrides the margin :meth:`watch_reclaims` and
+        :meth:`watch_events` assume between a ``job_events`` writer's
+        INSERT and its COMMIT (see
         :data:`taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY`, default
-        2s). It is passed through to the constructed backend's
-        ``poll_reclaim_events`` and bounds the NOTIFY catch-up retry.
-        Must match whatever margin the worker fleet's sweep-adjacent
-        backend uses: the margin's correctness depends on writer
-        transaction duration, not reader preference, so a client that
-        widens it alone only silences the gap detection on itself.
+        2s). It is passed through to the constructed backend as the
+        default for ``poll_reclaim_events`` (where it also bounds the
+        NOTIFY catch-up retry) and ``poll_job_events``. Must match
+        whatever margin the worker fleet's sweep-adjacent backend uses:
+        the margin's correctness depends on writer transaction duration,
+        not reader preference, so a client that widens it alone only
+        silences the gap detection on itself.
         ``None`` (the default) uses the shipped constant.
     """
 
@@ -738,11 +740,10 @@ class TaskQ:
         self._pg_conn_factory = pg_conn_factory
         self._listen_conn = listen_conn
         self._poll_timeout = poll_timeout
-        # Passed through to the constructed PostgresBackend's poll_reclaim_events
-        # default, see RECLAIM_EVENT_VISIBILITY_DELAY. Must match whatever
-        # margin the worker fleet's sweep-adjacent backend uses, since the
-        # margin's correctness depends on writer transaction duration, not
-        # reader preference.
+        # Passed through as the constructed PostgresBackend's default for both
+        # poll_reclaim_events and poll_job_events. Must match the worker
+        # fleet's margin: correctness depends on writer transaction duration,
+        # not reader preference.
         self._reclaim_event_visibility_delay = reclaim_event_visibility_delay
         self._pool_factory = pool_factory
         # A pool TaskQ built (from a DSN or a factory) is TaskQ's to close; a

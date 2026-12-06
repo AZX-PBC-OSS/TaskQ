@@ -1,6 +1,6 @@
 """Resumable, poll-only subscription to the fleet's job-lifecycle events.
 
-Every observable job transition is appended to ``taskq.job_events``
+TaskQ's recorded job transitions are appended to ``taskq.job_events``
 (``state_change``, ``cancel_request``, ``heartbeat_miss``, ``progress``). This
 module tails that log from a caller-persisted ``event_id`` cursor and yields
 :class:`EventRow` objects::
@@ -20,10 +20,11 @@ Poll-only by design
 No ``LISTEN`` registration and no dedicated connection: every read goes
 through the client's existing backend pool, so any number of subscribers can
 sit behind a transaction-pooling proxy and a stopped subscriber returns its
-checkout immediately. When caught up the feed costs one primary-key index
-scan per ``poll_interval``; a batch that fills ``batch_size`` is re-polled
-immediately, so a consumer resuming far behind catches up at query speed
-instead of at one batch per interval.
+checkout immediately. When caught up the feed costs one bounded event-page
+scan per ``poll_interval``, plus two singleton prune-watermark reads once the
+cursor is above ``0`` on backends with the retention gate. A batch that fills
+``batch_size`` is re-polled immediately, so a consumer resuming far behind
+catches up at query speed instead of at one batch per interval.
 
 Cursor modes
 ------------
@@ -44,9 +45,11 @@ two filters is given. The cursor advances over the whole scanned window, not
 just the delivered rows, so a sparse filter neither starves nor re-reads.
 
 Nothing is delivered for a transition TaskQ does not record: ``pending ->
-running`` writes no ``job_events`` row, so an ordinary job's first lifecycle
-event is its terminal one, plus any cancel request or progress write. The
-``jobs`` row is the current-state source of truth; this feed is the history.
+running`` writes no ``job_events`` row. A job that succeeds on its first
+attempt therefore has no earlier ``state_change``; a retry or ``Snooze``
+writes ``running -> scheduled`` before the terminal event, and cancel requests
+are separate rows. The ``jobs`` row is the current-state source of truth;
+this feed is the history.
 
 Loss, and how loudly the feed reports it
 ----------------------------------------
@@ -174,8 +177,8 @@ async def watch_events(
         page = await poll_durable_events(tq, cursor, next_page, stream_name=_STREAM_NAME)
         for event in page.events:
             yield event
-        # The page's cursor covers the whole scanned window (not just the rows
-        # the filters delivered), so a window that matched nothing advances
+        # The page's cursor covers the whole visible raw window (not just the
+        # rows the filters delivered), so a window that matched nothing advances
         # instead of being re-read; it moves only once the page is fully
         # delivered, so a consumer that stops mid-page resumes from its own
         # persisted event_id and re-reads the rest.

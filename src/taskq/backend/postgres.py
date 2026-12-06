@@ -356,8 +356,8 @@ class PostgresBackend:
      ``timedelta`` values used by :meth:`reclaim_expired_locks`.
 
      ``reclaim_event_visibility_delay`` is the default trailing-watermark
-     margin :meth:`poll_reclaim_events` applies when a caller does not pass
-     an explicit ``visibility_delay``, see
+     margin :meth:`poll_reclaim_events` and :meth:`poll_job_events` apply when
+     a caller does not pass an explicit ``visibility_delay``, see
      ``taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY`` and
      ``WorkerSettings.reclaim_event_visibility_delay`` for the correctness
      assumption this encodes.

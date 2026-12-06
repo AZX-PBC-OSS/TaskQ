@@ -1247,18 +1247,21 @@ class EventRow:
 class EventBatch:
     """One bounded page of a forward ``job_events`` cursor scan.
 
-    ``next_cursor`` is the highest raw ``job_events.id`` the page scanned,
-    independent of the filters: a window whose rows all fail the caller's
-    ``kinds``/``actors``/``queues``/``job_ids`` predicate still advances
-    the cursor past itself, so a sparse filter drains instead of
-    re-reading the same window forever. It falls back to the requested
-    ``after_id`` when the scan admitted no rows at all.
+    ``next_cursor`` is the highest raw ``job_events.id`` admitted by the
+    visibility gate, independent of the caller's filters: a window whose rows
+    all fail the ``kinds``/``actors``/``queues``/``job_ids`` predicate still
+    advances the cursor past itself, so a sparse filter drains instead of
+    re-reading the same window forever. A held-back row and its higher-id tail
+    do not advance it. It falls back to the requested ``after_id`` when the
+    gate admitted no rows.
 
-    ``has_more`` reports whether the raw scan filled the caller's ``limit``
-    and therefore whether an immediate next poll is warranted. An exact
-    final page also reports true; that next poll establishes the caught-up
-    state. A caller that drains on ``has_more`` never paces a backlog at one
-    batch per poll interval.
+    ``has_more`` reports whether the visible raw page filled the caller's
+    ``limit`` and therefore whether an immediate next poll is warranted. A
+    page capped by a still-held-back row reports false, so the caller sleeps
+    rather than busy-polling an immovable cursor. An exact final page also
+    reports true; that next poll establishes the caught-up state. A caller
+    that drains on ``has_more`` never paces a backlog at one batch per poll
+    interval.
 
     Both values describe the scan, not the delivered events: ``events``
     may be empty while ``next_cursor`` moved and ``has_more`` is true.
@@ -2609,9 +2612,10 @@ class Backend(Protocol):
         never touch ``jobs``.
 
         Returns an :class:`EventBatch` whose ``next_cursor`` advances by
-        the raw scan (not by the delivered rows) and whose ``has_more``
-        reports whether the raw scan filled *limit*. A filtered window
-        that matches nothing therefore still advances and still drains.
+        the visible raw scan (not by the delivered rows) and whose
+        ``has_more`` reports whether that page filled *limit*. A filtered
+        window that matches nothing therefore still advances and still
+        drains, while a held-back row instead leaves ``has_more`` false.
 
         Raises ``ValueError`` for ``after_id < 0``, ``limit <= 0``, or a
         negative *visibility_delay*. Retention gaps are not detected

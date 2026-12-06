@@ -303,14 +303,16 @@ async def test_visibility_delay_holds_back_fresh_rows_and_their_higher_id_tail(
         "SET occurred_at = clock_timestamp() WHERE id = 2"
     )
 
-    withheld = await seeded.pg.poll_job_events(0, visibility_delay=timedelta(hours=1))
+    # Put the held-back row at the raw-page boundary: the visible prefix must
+    # advance, and the next bounded page must still refuse to skip over it.
+    withheld = await seeded.pg.poll_job_events(0, limit=2, visibility_delay=timedelta(hours=1))
 
     assert [event.event_id for event in withheld.events] == [1]
     assert withheld.next_cursor == 1
     assert withheld.has_more is False
 
     resumed = await seeded.pg.poll_job_events(
-        withheld.next_cursor, visibility_delay=timedelta(hours=1)
+        withheld.next_cursor, limit=2, visibility_delay=timedelta(hours=1)
     )
     assert resumed.events == ()
     assert resumed.next_cursor == 1
@@ -483,8 +485,10 @@ def _node_holds(node: dict[str, Any], predicate: Any) -> bool:
     return predicate(node) or any(_node_holds(child, predicate) for child in node.get("Plans", []))
 
 
-async def _explain(conn: Any, statement: str, arguments: str) -> dict[str, Any]:
-    """Plan *statement* with bound arguments, without executing it.
+async def _explain(
+    conn: Any, statement: str, arguments: str, *, analyze: bool = False
+) -> dict[str, Any]:
+    """Plan *statement* with bound arguments, optionally executing it.
 
     Seq scans are disabled: these statements only read a handful of rows in
     the test schema, so the planner's cost choice on a tiny table says nothing
@@ -494,7 +498,8 @@ async def _explain(conn: Any, statement: str, arguments: str) -> dict[str, Any]:
     await conn.execute("SET enable_seqscan = off")
     try:
         await conn.execute(f"PREPARE event_page AS {statement}")
-        rows = await conn.fetch(f"EXPLAIN (FORMAT JSON) EXECUTE event_page({arguments})")
+        prefix = "EXPLAIN (ANALYZE, FORMAT JSON)" if analyze else "EXPLAIN (FORMAT JSON)"
+        rows = await conn.fetch(f"{prefix} EXECUTE event_page({arguments})")
     finally:
         await conn.execute("DEALLOCATE event_page")
         await conn.execute("SET enable_seqscan = on")
@@ -514,6 +519,51 @@ def _index_names(plan: dict[str, Any]) -> set[str]:
 
 def _node_types(plan: dict[str, Any]) -> list[str]:
     return [str(node["Node Type"]) for node in _plan_nodes(plan)]
+
+
+async def test_page_scan_reads_only_the_requested_batch_when_no_rows_are_held_back(
+    seeded: Seeded,
+    clean_pg_conn: Any,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A small page over an old backlog must not inspect the whole tail.
+
+    The trailing-watermark ceiling has to find the first held-back row, but
+    when no such row exists an unbounded probe would read every remaining
+    event on every page. That turns a bounded backlog drain into quadratic
+    database work even though delivery still returns the right rows.
+    """
+    extra_event_ids = range(_LAST_EVENT_ID + 1, 507)
+    await clean_pg_conn.executemany(
+        f'INSERT INTO "{module_pg_schema.schema_name}".job_events '
+        "(id, job_id, occurred_at, kind, detail) "
+        "VALUES ($1, $2, $3, $4, '{}'::jsonb)",
+        [
+            (event_id, seeded.jobs["alpha"], _EVENT_TIME, EVENT_KIND_STATE_CHANGE)
+            for event_id in extra_event_ids
+        ],
+    )
+    statements = sql_render(module_pg_schema.schema_name)
+
+    plan = await _explain(
+        clean_pg_conn,
+        statements.poll_job_events,
+        "0, 5, '1 second', NULL::text[], NULL::uuid[]",
+        analyze=True,
+    )
+
+    assert int(plan["Actual Rows"]) == 5, "the fixture must produce a full five-row page"
+    scan_rows = [
+        (int(node.get("Actual Rows", 0)) + int(node.get("Rows Removed by Filter", 0)))
+        * int(node.get("Actual Loops", 1))
+        for node in _plan_nodes(plan)
+        if node.get("Relation Name") == "job_events"
+        or str(node.get("Index Name", "")).startswith("job_events")
+    ]
+    assert scan_rows and max(scan_rows) <= 5, (
+        "a five-row page read the remaining event log while looking for a "
+        f"held-back row: per-node rows inspected {scan_rows}; plan: {plan}"
+    )
 
 
 async def test_unfiltered_page_plan_reads_job_events_alone(
@@ -570,13 +620,13 @@ async def test_actor_filtered_page_plan_joins_jobs_inside_the_page_bound(
         f"the actor filter must reach jobs through an index, never a table scan: {jobs_access}"
     )
 
-    # The LIMIT survives as a materialized CTE, so the join's input is one
-    # bounded page rather than the event log.
+    # The LIMIT survives as a materialized raw-page CTE, so the visibility
+    # ceiling and the join both consume one bounded page rather than the log.
     def _is_page_cte_scan(node: dict[str, Any]) -> bool:
         return node.get("CTE Name") == "event_page" and node.get("Alias") == "w"
 
     assert any(
-        node.get("Node Type") == "Limit" and node.get("Subplan Name") == "CTE event_page"
+        node.get("Node Type") == "Limit" and node.get("Subplan Name") == "CTE raw_page"
         for node in _plan_nodes(plan)
     ), f"the page bound is gone: the join would read an unbounded log: {plan}"
 
