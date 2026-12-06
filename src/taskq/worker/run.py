@@ -1530,7 +1530,12 @@ async def _flow_rate_limit_gate(
             header=header,
             run_reservation_denied=True,
         )
-    queue_cap = queue_concurrency_reservation_name(job.queue)
+    # The cap binds the queue the claim was ROUTED through, not the historical
+    # label a re-pended row may still carry (the moved-actor tail): the same
+    # resolution the vanilla admission gate makes. Everything else here — the
+    # denial write, the logs, the snooze — keeps the label.
+    admission_queue = job.claimed_routing_queue or job.queue
+    queue_cap = queue_concurrency_reservation_name(admission_queue)
     capped = rl_registry.has_reservation(queue_cap)
     if not capped and not names and not res_names:
         # the common case: no caps anywhere
